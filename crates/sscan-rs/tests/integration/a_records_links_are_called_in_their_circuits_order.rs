@@ -4,10 +4,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
-use epics_base_rs::runtime::task::{Reactor, ioc_runtime_builder, sleep};
+use epics_base_rs::runtime::background::CallbackPriority;
+use epics_base_rs::runtime::task::{
+    Reactor, ioc_runtime_builder, sleep, spawn_blocking_background, timeout,
+};
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::EpicsValue;
@@ -42,11 +47,19 @@ impl Ioc {
     }
 
     async fn put(&self, record: &str, field: &str) {
-        let one = EpicsValue::Short(1);
+        self.write(record, field, EpicsValue::Short(1)).await;
+    }
+
+    async fn write(&self, record: &str, field: &str, value: EpicsValue) {
         let put = self
             .db
-            .put_record_field_from_ca_no_notify(record, field, one);
+            .put_record_field_from_ca_no_notify(record, field, value);
         put.await.expect("a put");
+    }
+
+    async fn monitor(&self, field: &str) -> DbSubscription {
+        let monitor = DbSubscription::subscribe(&self.db, field).await;
+        monitor.expect("a monitor")
     }
 
     fn get(&self, field: &str) -> f64 {
@@ -73,13 +86,42 @@ impl Ioc {
     }
 }
 
+/// The next values `monitor` brings.
+async fn next<const N: usize>(monitor: &mut DbSubscription) -> [f64; N] {
+    let mut values = [0.0; N];
+    for value in &mut values {
+        let event = timeout(FACT_BUDGET, monitor.recv_f64()).await;
+        *value = event.expect("an event").expect("a value");
+    }
+    values
+}
+
+/// Holds the callbacks of every record of `PRIO` LOW until dropped.
+fn hold_low_band() -> Sender<()> {
+    let (running_tx, running) = channel();
+    let (hold, held) = channel();
+    drop(spawn_blocking_background(
+        CallbackPriority::Low,
+        move |_| {
+            running_tx.send(()).unwrap();
+            let _ = held.recv();
+        },
+    ));
+    running.recv_timeout(FACT_BUDGET).unwrap();
+    hold
+}
+
 /// Runs `body` with an IOC of `records`, in a process of its own.
 fn with_ioc(records: &str, body: impl AsyncFnOnce(&Ioc)) {
+    with_server(async |server| body(&Ioc::new(server, records).await).await);
+}
+
+fn with_server(body: impl AsyncFnOnce(Arc<Server>)) {
     let Some(server) = Server::start(None) else {
         return;
     };
     let runtime = ioc_runtime_builder().build().expect("the IOC's runtime");
-    runtime.block_on(async { body(&Ioc::new(server, records).await).await });
+    runtime.block_on(body(server));
 }
 
 /// The record behind a wait record's output reads what the put's processing
@@ -105,6 +147,59 @@ fn a_wait_records_output_is_done_behind_the_values_it_posted() {
     });
 }
 
+/// The same with the completion of a higher `PRIO` than the record behind it,
+/// whose own callbacks are all still to come.
+#[test]
+fn a_record_of_a_lower_priority_reads_what_came_before_the_completion() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "1") field(OUTN, "P") field(OOPT, "Every Time") field(FLNK, "BEHIND")
+          field(PRIO, "HIGH")
+        }
+        record(swait, "BEHIND") { field(CALC, "A") field(INAN, "A") field(FLNK, "RUNS") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("SW.OUTV", |v| v == PV_OK).await;
+        ioc.until("BEHIND.INAV", |v| v == PV_OK).await;
+        drop(ioc.server.monitored("A").await);
+        let held = hold_low_band();
+        ioc.put("SW", "PROC").await;
+        ioc.put_posts("A", 5.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("BEHIND"), 5.0);
+        drop(held);
+    });
+}
+
+/// A positioner's readback is the last its circuit delivered, for whoever
+/// reads it behind another record's completion.
+#[test]
+fn a_scan_of_a_lower_priority_holds_the_position_from_before_the_completion() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "1") field(OUTN, "P") field(OOPT, "Every Time") field(FLNK, "BEHIND")
+          field(PRIO, "HIGH")
+        }
+        record(sscan, "S") { field(MPTS, "10") field(P1PV, "A") }
+        record(calc, "BEHIND") { field(CALC, "A") field(INPA, "S.P1CV") field(FLNK, "RUNS") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("SW.OUTV", |v| v == PV_OK).await;
+        ioc.until("S.P1NV", |v| v == PV_OK).await;
+        drop(ioc.server.monitored("A").await);
+        let held = hold_low_band();
+        ioc.put("SW", "PROC").await;
+        ioc.put_posts("A", 5.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("BEHIND"), 5.0);
+        drop(held);
+    });
+}
+
 /// A scan whose last positioner put is done holds the position it posted.
 #[test]
 fn a_scans_positioner_is_done_behind_the_position_it_posted() {
@@ -126,5 +221,189 @@ fn a_scans_positioner_is_done_behind_the_position_it_posted() {
         ioc.put_posts("P", 3.0).await;
         ioc.until("ENDS", |ends| ends != 0.0).await;
         assert_eq!(ioc.get("ENDS"), 3.0);
+    });
+}
+
+/// A scan that puts to a link whose disconnect it has not been told of ends
+/// with that put's failure: it does not go on without the put.
+#[test]
+fn a_put_before_the_disconnect_is_announced_ends_the_scan() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "1") field(BSPV, "b") field(T1PV, "P")
+        }
+    "#;
+    // On the circuit of `b`, which the name server's is not.
+    let last = LAST.replace(r#""L""#, r#""l""#);
+    const PV_OK: f64 = 0.0;
+    const BEFORE_SCAN: f64 = 2.0;
+    with_ioc(&[RECORDS, &last].concat(), async |ioc| {
+        for field in ["S.BSNV", "S.T1NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        let held = hold_low_band();
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == BEFORE_SCAN).await;
+        // `b` stays without a connection.
+        let _stall = ioc.server.stall('b');
+        {
+            let circuit = ioc.server.monitored("l").await;
+            circuit.segment([circuit.disconnect("b"), circuit.event("l", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        drop(held);
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!((ioc.get("S.ALRT"), ioc.get("S.CPT")), (1.0, 0.0));
+    });
+}
+
+/// Of a higher `PRIO` than the records under test: `LAST` is 1 once the
+/// circuit delivered `L`, and all that came before it.
+const LAST: &str = r#"
+    record(swait, "LAST") {
+      field(CALC, "A") field(INAN, "L") field(INAP, "1") field(SCAN, "I/O Intr") field(PRIO, "HIGH")
+    }
+"#;
+
+/// Each callback has the value it was called for, not the link's latest: a
+/// record of I/O Intr processes with each, and a positioner posts each.
+#[test]
+fn callbacks_that_waited_bring_their_own_values() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "VAL*10+A") field(INAN, "A") field(INAP, "1") field(SCAN, "I/O Intr")
+        }
+        record(sscan, "S") { field(MPTS, "10") field(P1PV, "B") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        for field in ["SW.INAV", "S.P1NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        let mut position = ioc.monitor("S.P1CV").await;
+        {
+            let circuit = ioc.server.monitored("AB").await;
+            circuit.segment(["A", "B"].map(|name| circuit.event(name, 9.0)));
+        }
+        while next(&mut position).await != [9.0] {}
+        ioc.until("SW", |v| v == 9.0).await;
+        let held = hold_low_band();
+        {
+            let circuit = ioc.server.monitored("ABL").await;
+            let values = [1.0, 2.0, 3.0].map(|value| {
+                let both = ["A", "B"].map(|name| circuit.event(name, value));
+                both.concat()
+            });
+            circuit.segment(values.into_iter().chain([circuit.event("L", 1.0)]));
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        drop(held);
+        ioc.until("SW", |v| v >= 9000.0).await;
+        assert_eq!(ioc.get("SW"), 9123.0);
+        assert_eq!(next(&mut position).await, [1.0, 2.0, 3.0]);
+    });
+}
+
+/// An outage that is over when its callback has its turn is announced.
+#[test]
+fn an_outage_shows_after_its_end() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") { field(CALC, "A") field(INAN, "A") }
+        record(sscan, "S") { field(MPTS, "10") field(P1PV, "B") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const SWAIT_PV_NC: f64 = 1.0;
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        for field in ["SW.INAV", "S.P1NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        let mut input = ioc.monitor("SW.INAV").await;
+        let mut positioner = ioc.monitor("S.P1NV").await;
+        let held = hold_low_band();
+        {
+            let circuit = ioc.server.monitored("AB").await;
+            circuit.segment(["A", "B"].map(|name| circuit.disconnect(name)));
+        }
+        {
+            let circuit = ioc.server.reconnected("AB").await;
+            circuit.segment([circuit.event("L", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        drop(held);
+        assert_eq!(next(&mut input).await, [SWAIT_PV_NC, PV_OK]);
+        assert_ne!(next(&mut positioner).await, [PV_OK]);
+        ioc.until("S.P1NV", |v| v == PV_OK).await;
+    });
+}
+
+/// A pass at the start of the IOC that read its input's first value puts,
+/// though the input's callback still waits.
+#[test]
+fn a_first_value_is_put_before_its_callback() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "A") field(INAN, "a") field(OUTN, "P") field(OOPT, "Every Time")
+        }
+    "#;
+    const PV_OK: f64 = 0.0;
+    with_server(async |server| {
+        let stall = server.stall('a');
+        let ioc = Ioc::new(
+            server.clone(),
+            &[RECORDS, &LAST.replace("\"L\"", "\"l\"")].concat(),
+        )
+        .await;
+        ioc.until("SW.OUTV", |v| v == PV_OK).await;
+        let held = hold_low_band();
+        drop(stall);
+        {
+            let circuit = ioc.server.monitored("al").await;
+            circuit.segment([circuit.event("l", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        ioc.put("SW", "PROC").await;
+        drop(ioc.server.written("P").await);
+        drop(held);
+    });
+}
+
+/// A link that has connected is read and written before the record's search
+/// callback had its turn.
+#[test]
+fn a_link_is_used_before_its_connection_is_announced() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "1") field(OUTN, "P") field(OOPT, "Every Time") field(FLNK, "BEHIND")
+          field(PRIO, "HIGH")
+        }
+        record(swait, "BEHIND") { field(CALC, "A") field(FLNK, "RUNS") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+        record(swait, "OUT") { field(CALC, "1") field(OOPT, "Every Time") field(FLNK, "NOPUT") }
+        record(calc, "NOPUT") { field(CALC, "VAL+1") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("SW.OUTV", |v| v == PV_OK).await;
+        let held = hold_low_band();
+        let name = |name: &str| EpicsValue::String(name.into());
+        ioc.write("BEHIND", "INAN", name("A")).await;
+        drop(ioc.server.monitored("A").await);
+        ioc.put("SW", "PROC").await;
+        ioc.put_posts("A", 5.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("BEHIND"), 5.0);
+
+        ioc.write("OUT", "OUTN", name("Q")).await;
+        // Forwards at once while it has no connection to put to.
+        let deadline = deadline_from_now(FACT_BUDGET);
+        let mut without = -1.0;
+        while ioc.get("NOPUT") != without {
+            assert!(Instant::now() < deadline, "OUT puts nothing");
+            without = ioc.get("NOPUT");
+            sleep(Duration::from_millis(1)).await;
+            ioc.put("OUT", "PROC").await;
+        }
+        drop(ioc.server.written("Q").await);
+        drop(held);
     });
 }

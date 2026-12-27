@@ -6,12 +6,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
-use epics_base_rs::runtime::task::{CallbackPriority, request_cell};
+use epics_base_rs::runtime::task::{
+    CallbackPriority, request_cell, spawn_blocking_background, timeout,
+};
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
 use motor_rs::devices::{device_support_factory, devices};
 use motor_rs::flags::MstaFlags;
 
@@ -250,6 +255,31 @@ async fn medium_band_drained() {
     let ran = CallbackCell::new(Ran(AtomicBool::new(false)));
     request_cell(CallbackPriority::Medium, &ran).unwrap();
     assert!(wait_until(|| ran.body().0.load(Ordering::Acquire)).await);
+}
+
+/// Readbacks that waited for their callbacks are each processed.
+#[epics_base_rs::epics_test]
+async fn each_readback_is_processed_with_its_own_value() {
+    let db = at_the_readback("").await;
+    let mut rmp = DbSubscription::subscribe(&db, "S:m.RMP").await.unwrap();
+    let (running_tx, running) = channel();
+    let (hold, held) = channel::<()>();
+    drop(spawn_blocking_background(
+        CallbackPriority::Medium,
+        move |_| {
+            running_tx.send(()).unwrap();
+            let _ = held.recv();
+        },
+    ));
+    running.recv_timeout(FACT_BUDGET).unwrap();
+    for readback in 2..=6 {
+        put(&db, "S:fb", f64::from(readback)).await;
+    }
+    drop(hold);
+    for steps in [200.0, 300.0, 400.0, 500.0, 600.0] {
+        let event = timeout(FACT_BUDGET, rmp.recv_f64()).await;
+        assert_eq!(event.expect("an event"), Some(steps));
+    }
 }
 
 /// C's `scanStop` takes `interruptAccept` back, without which devSoft drops

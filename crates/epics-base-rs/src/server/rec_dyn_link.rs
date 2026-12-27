@@ -12,19 +12,19 @@
 //! in post order. A name served elsewhere goes to one network dispatcher,
 //! which issues the owners' requests in their order.
 //!
-//! What a link learns reaches the record as a [`LinkEvent`] through the
-//! record's [`Deliver`], which takes the record's lock
+//! What a channel says is stored where it arrives, as the C callback stores
+//! it in `dynLinkPvt` under its lock, and every accessor here reads the
+//! latest: whoever runs behind an event reads what came before it, however
+//! long the record's own callbacks wait for their turn.
+//!
+//! Only those callbacks are the record's to queue. They reach it as a
+//! [`LinkEvent`] through its [`Deliver`], which takes the record's lock
 //! ([`AsyncDbHandle::with_record`]) and hands the event to
-//! [`RecDynLink::apply`]. `apply` updates the link the way the C callback
-//! updates `dynLinkPvt` and answers which of the record's callbacks to run.
+//! [`RecDynLink::apply`], which answers which of them to run.
 //!
-//! So the link state lives in the record and every accessor here is plain
-//! field access under the record's lock, which is where C's `dynLinkPvt`
-//! lock was taken anyway.
-//!
-//! A generation number orders the link's lifetimes: [`RecDynLink::clear`]
-//! and every add start a new one, and an event of an older lifetime is
-//! dropped, which is what `ca_set_puser(chid, NULL)` does for C.
+//! Each lifetime of a link, from an add to [`RecDynLink::clear`] or the next
+//! add, has its own store and generation number, and an event of an older one
+//! is dropped, which is what `ca_set_puser(chid, NULL)` does for C.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -171,6 +171,17 @@ pub enum LinkEvent {
     PutDone(Result<(), String>),
 }
 
+impl LinkEvent {
+    /// The first element a monitor brought. [`RecDynLink::get`] in that
+    /// monitor's turn may already read a later one's.
+    pub fn monitored(&self) -> Option<f64> {
+        match self {
+            LinkEvent::Monitor(values) => values.values.first().copied(),
+            _ => None,
+        }
+    }
+}
+
 /// The `DBR_CTRL_DOUBLE` fields `getCallback` keeps.
 #[derive(Debug, Clone, Default)]
 pub struct Metadata {
@@ -190,8 +201,9 @@ pub struct Values {
     pub severity: u16,
 }
 
-/// How a link's events reach the record: the record's lock, then
-/// [`RecDynLink::apply`] with the generation the link was added under.
+/// How a link's events reach the record, called with no lock held: the
+/// record's lock, then [`RecDynLink::apply`] with the generation the link was
+/// added under.
 pub type Deliver = Arc<dyn Fn(u64, LinkEvent) + Send + Sync>;
 
 /// A queued command's work on its link.
@@ -442,6 +454,8 @@ struct LinkChan {
     io: Io,
     ca_type: CaType,
     scalar: bool,
+    learned: Arc<UnlistedPriorityInheritanceMutex<Learned>>,
+    /// Stores the event in `learned`, then hands it to the record.
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     /// Set by the search, before the record can learn of a connect.
     route: OnceLock<Route>,
@@ -538,26 +552,99 @@ impl Drop for Served {
     }
 }
 
-/// `dynLinkPvt`.
-struct Pvt<K> {
-    io: Io,
-    ca_type: CaType,
+/// The part of `dynLinkPvt` the channel's callbacks write.
+struct Learned {
     scalar: bool,
     state: State,
     /// `ca_state(chid) == cs_conn`.
     connected: bool,
-    /// An input added while the gate was closed that has had no value.
-    first_due: bool,
-    /// `buffer` holds that input's first value, and whether it is one of a
-    /// record of this IOC.
-    first: Option<bool>,
     nelem: u32,
     access: (bool, bool),
     buffer: Vec<f64>,
     n_request: usize,
-    status: u16,
-    severity: u16,
+    /// A monitor has brought a value.
+    valued: bool,
     meta: Metadata,
+}
+
+impl Learned {
+    fn new(scalar: bool) -> Self {
+        Self {
+            scalar,
+            state: State::Starting,
+            connected: false,
+            nelem: 0,
+            access: (false, false),
+            buffer: Vec::new(),
+            n_request: 0,
+            valued: false,
+            meta: Metadata::default(),
+        }
+    }
+
+    fn learn(&mut self, event: &LinkEvent) {
+        match event {
+            LinkEvent::Up { nelem, access } => {
+                self.connected = true;
+                self.nelem = *nelem;
+                self.access = *access;
+                self.state = State::Getting;
+            }
+            LinkEvent::Ctrl(meta) => {
+                self.meta = meta.clone();
+                self.n_request = if self.scalar { 1 } else { self.nelem as usize };
+                // Sized, not cleared: on a reconnect the monitor is not added
+                // again, and its first value may already be in.
+                self.buffer.resize(self.n_request, 0.0);
+                self.state = State::Connected;
+            }
+            // C leaves `state` at `stateConnected`: only `ca_state` moves.
+            LinkEvent::Down => self.connected = false,
+            LinkEvent::Monitor(values) => {
+                self.valued = true;
+                self.store(&values.values);
+            }
+            LinkEvent::Read(values) => self.store(&values.values),
+            LinkEvent::GetDone(_) | LinkEvent::PutDone(_) => {}
+        }
+    }
+
+    /// `monitorCallback`'s copy: at most `nRequest` elements into a buffer
+    /// that exists once the link has connected.
+    fn store(&mut self, values: &[f64]) {
+        let n = values.len().min(self.n_request).min(self.buffer.len());
+        self.buffer[..n].copy_from_slice(&values[..n]);
+    }
+
+    /// Connected, and its metadata in: gets and puts go out.
+    fn is_ready(&self) -> bool {
+        self.connected && self.state == State::Connected
+    }
+}
+
+/// What the record's callbacks have said of the channel so far.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    Down,
+    Up,
+    Found,
+}
+
+/// The record's part of `dynLinkPvt`.
+struct Pvt<K> {
+    io: Io,
+    ca_type: CaType,
+    told: Told,
+    /// An input added while the gate was closed whose first value has not
+    /// been announced.
+    first_due: bool,
+    /// Nor read by [`RecDynLink::get`].
+    unread: bool,
+    /// The announced value is that input's first, and whether it is one of a
+    /// record of this IOC.
+    first: Option<bool>,
+    /// The copy [`RecDynLink::get`] lends out.
+    read: Vec<f64>,
     notify_in_progress: bool,
     search_callback: Option<K>,
     monitor_callback: Option<K>,
@@ -631,12 +718,19 @@ impl<K: Copy> RecDynLink<K> {
         let generation = self.generation;
         let starting = (!links.gate.is_open()).then(|| links.starting.claim());
         let first_due = starting.is_some() && spec.io == Io::Input;
+        let learned = Arc::new(UnlistedPriorityInheritanceMutex::new(Learned::new(
+            spec.scalar,
+        )));
         let chan = Arc::new(LinkChan {
             pvname: pvname.to_owned(),
             io: spec.io,
             ca_type: spec.ca_type,
             scalar: spec.scalar,
-            deliver: Arc::new(move |event| deliver(generation, event)),
+            learned: learned.clone(),
+            deliver: Arc::new(move |event| {
+                learned.lock().learn(&event);
+                deliver(generation, event)
+            }),
             route: OnceLock::new(),
             added: starting.is_some().then(Instant::now),
             searched: OnceLock::new(),
@@ -654,18 +748,11 @@ impl<K: Copy> RecDynLink<K> {
         self.pvt = Some(Pvt {
             io: spec.io,
             ca_type: spec.ca_type,
-            scalar: spec.scalar,
-            state: State::Starting,
-            connected: false,
+            told: Told::Down,
             first_due,
+            unread: first_due,
             first: None,
-            nelem: 0,
-            access: (false, false),
-            buffer: Vec::new(),
-            n_request: 0,
-            status: 0,
-            severity: 0,
-            meta: Metadata::default(),
+            read: Vec::new(),
             notify_in_progress: false,
             search_callback: spec.search_callback,
             monitor_callback: if spec.io == Io::Input {
@@ -721,56 +808,61 @@ impl<K: Copy> RecDynLink<K> {
         chan.added.and(chan.searched.get().copied())
     }
 
-    /// An input added before the `iocRun` whose first value is still to come.
-    pub(crate) fn first_due(&self) -> bool {
-        self.pvt.as_ref().is_some_and(|p| p.first_due)
+    /// An input added before the `iocRun` none of whose values the record has
+    /// got, by its callback or by [`Self::get`].
+    pub(crate) fn unread(&self) -> bool {
+        self.pvt.as_ref().is_some_and(|p| p.unread)
     }
 
     pub fn is_added(&self) -> bool {
         self.pvt.is_some()
     }
 
+    /// What `read` makes of the channel's state, if the link is added.
+    fn learned<T>(&self, read: impl FnOnce(&Learned) -> Option<T>) -> Option<T> {
+        read(&self.pvt.as_ref()?.chan.learned.lock())
+    }
+
     /// `recDynLinkConnectionStatus`: 0 connected, -1 not.
     pub fn connection_status(&self) -> i64 {
-        match &self.pvt {
-            Some(p) if p.connected => 0,
-            _ => -1,
+        match self.learned(|l| l.connected.then_some(())) {
+            Some(()) => 0,
+            None => -1,
         }
+    }
+
+    /// Whether the channel is one C's search callback calls `PV_OK`.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.learned(|l| l.is_ready().then_some(())).is_some()
     }
 
     /// `recDynLinkGetNelem`.
     pub fn nelem(&self) -> Option<usize> {
-        self.pvt
-            .as_ref()
-            .filter(|p| p.connected)
-            .map(|p| p.nelem as usize)
+        self.learned(|l| l.connected.then_some(l.nelem as usize))
     }
 
-    fn metadata(&self) -> Option<&Metadata> {
-        self.pvt
-            .as_ref()
-            .filter(|p| p.state == State::Connected)
-            .map(|p| &p.meta)
+    fn metadata<T>(&self, read: impl FnOnce(&Metadata) -> T) -> Option<T> {
+        self.learned(|l| (l.state == State::Connected).then(|| read(&l.meta)))
     }
 
     /// `recDynLinkGetControlLimits` as `(low, high)`.
     pub fn control_limits(&self) -> Option<(f64, f64)> {
-        self.metadata().map(|m| (m.control_low, m.control_high))
+        self.metadata(|m| (m.control_low, m.control_high))
     }
 
     /// `recDynLinkGetGraphicLimits` as `(low, high)`.
     pub fn graphic_limits(&self) -> Option<(f64, f64)> {
-        self.metadata().map(|m| (m.graphic_low, m.graphic_high))
+        self.metadata(|m| (m.graphic_low, m.graphic_high))
     }
 
     /// `recDynLinkGetPrecision`.
     pub fn precision(&self) -> Option<i16> {
-        self.metadata().map(|m| m.precision)
+        self.metadata(|m| m.precision)
     }
 
     /// `recDynLinkGetUnits(.., maxlen)`: at most `maxlen - 1` bytes.
     pub fn units(&self, maxlen: usize) -> Option<String> {
-        self.metadata().map(|m| {
+        self.metadata(|m| {
             let mut end = m.units.len().min(maxlen.saturating_sub(1));
             while !m.units.is_char_boundary(end) {
                 end -= 1;
@@ -781,12 +873,12 @@ impl<K: Copy> RecDynLink<K> {
 
     /// `recDynLinkCheckReadWriteAccess`.
     pub fn check_access(&self) -> i32 {
-        match &self.pvt {
-            Some(p) if p.connected => {
-                (if p.access.0 { ACCESS_READ } else { 0 })
-                    | (if p.access.1 { ACCESS_WRITE } else { 0 })
+        let access = self.learned(|l| l.connected.then_some(l.access));
+        match access {
+            Some((read, write)) => {
+                (if read { ACCESS_READ } else { 0 }) | (if write { ACCESS_WRITE } else { 0 })
             }
-            _ => 0,
+            None => 0,
         }
     }
 
@@ -794,9 +886,22 @@ impl<K: Copy> RecDynLink<K> {
     /// most what the link holds. `None` while not connected.
     pub fn get(&mut self, n_request: usize) -> Option<&[f64]> {
         self.status = 0;
-        let p = self.pvt.as_ref().filter(|p| p.connected)?;
-        let n = n_request.min(p.n_request).min(p.buffer.len());
-        Some(&p.buffer[..n])
+        let p = self.pvt.as_mut()?;
+        let learned = p.chan.learned.lock();
+        if !learned.connected {
+            return None;
+        }
+        let n = n_request.min(learned.n_request).min(learned.buffer.len());
+        p.read.clear();
+        p.read.extend_from_slice(&learned.buffer[..n]);
+        p.unread &= !learned.valued;
+        Some(&p.read)
+    }
+
+    /// The first element of the latest value any monitor of this link brought,
+    /// connected or not.
+    pub fn last_monitored(&self) -> Option<f64> {
+        self.learned(|l| l.valued.then(|| l.buffer.first().copied())?)
     }
 
     /// `recDynLinkGetCallback`. `n_request` is clamped to the channel's
@@ -807,12 +912,15 @@ impl<K: Copy> RecDynLink<K> {
         let Some(p) = self.pvt.as_mut() else {
             return -1;
         };
-        if p.io != Io::Input || p.state != State::Connected || !p.connected {
-            return -1;
+        {
+            let mut learned = p.chan.learned.lock();
+            if p.io != Io::Input || !p.takes_requests(&learned) {
+                return -1;
+            }
+            *n_request = (*n_request).min(learned.nelem as usize);
+            learned.n_request = *n_request;
         }
         p.user_get_callback = Some(callback);
-        *n_request = (*n_request).min(p.nelem as usize);
-        p.n_request = *n_request;
         let get = Request::GetCallback {
             count: *n_request as u32,
         };
@@ -837,7 +945,7 @@ impl<K: Copy> RecDynLink<K> {
         let Some(p) = self.pvt.as_mut() else {
             return -1;
         };
-        if p.io != Io::Output || p.state != State::Connected || !p.connected {
+        if p.io != Io::Output || !p.takes_requests(&p.chan.learned.lock()) {
             return -1;
         }
         // C raises `notifyInProgress` when its out-task dispatches the put;
@@ -851,7 +959,7 @@ impl<K: Copy> RecDynLink<K> {
             p.notify_in_progress = true;
         }
         // Every sscan put is one element (`rdlSCALAR`, or `nRequest` 1).
-        p.n_request = 1;
+        p.chan.learned.lock().n_request = 1;
         let value = p.ca_type.value(value);
         let put = if callback.is_some() {
             Request::PutCallback(value)
@@ -865,47 +973,38 @@ impl<K: Copy> RecDynLink<K> {
         0
     }
 
-    /// Apply what the link learned and answer the callback C would
-    /// call from it. An event of an earlier lifetime of this link answers
-    /// nothing.
+    /// The callback C calls from `event`, whose turn it is. An event of an
+    /// earlier lifetime of this link answers nothing.
     pub fn apply(&mut self, generation: u64, event: LinkEvent) -> Option<K> {
         if generation != self.generation {
             return None;
         }
         let p = self.pvt.as_mut()?;
         match event {
-            LinkEvent::Up { nelem, access } => {
-                p.connected = true;
-                p.nelem = nelem;
-                p.access = access;
-                p.state = State::Getting;
+            LinkEvent::Up { .. } => {
+                p.told = Told::Up;
                 None
             }
-            LinkEvent::Ctrl(meta) => {
-                p.meta = meta;
-                p.n_request = if p.scalar { 1 } else { p.nelem as usize };
-                // Sized, not cleared: on a reconnect the monitor is not added
-                // again, and its first value may already be in.
-                p.buffer.resize(p.n_request, 0.0);
-                p.state = State::Connected;
+            LinkEvent::Read(_) => None,
+            LinkEvent::Ctrl(_) => {
                 if p.io == Io::Output {
                     p.chan.started();
                 }
+                // The get outlived its connection.
+                if p.told == Told::Down {
+                    return None;
+                }
+                p.told = Told::Found;
                 p.search_callback
             }
             LinkEvent::Down => {
-                // C leaves `state` at `stateConnected`: only `ca_state` moves.
-                p.connected = false;
+                p.told = Told::Down;
                 p.search_callback
             }
-            LinkEvent::Monitor(values) => {
-                p.store(values);
+            LinkEvent::Monitor(_) => {
+                p.unread = false;
                 p.first = std::mem::take(&mut p.first_due).then(|| p.chan.started());
                 p.monitor_callback
-            }
-            LinkEvent::Read(values) => {
-                p.store(values);
-                None
             }
             LinkEvent::GetDone(result) => {
                 // C's `userGetCallback` returns on a bad `eha.status`
@@ -933,6 +1032,12 @@ impl<K: Copy> RecDynLink<K> {
 }
 
 impl<K> Pvt<K> {
+    /// A record that has yet to be told of a disconnect counts on the answer
+    /// its request gets from the channel.
+    fn takes_requests(&self, learned: &Learned) -> bool {
+        self.told == Told::Found || learned.is_ready()
+    }
+
     /// Queue `request` for `recDynOut`, where C queues every get and put;
     /// `false` when the queue is full, reported as `caller` reports it.
     fn request(&self, request: Request, caller: &str) -> bool {
@@ -942,22 +1047,6 @@ impl<K> Pvt<K> {
             tracing::error!("{caller}: epicsMessageQueueTrySend error");
         }
         queued
-    }
-
-    /// `monitorCallback`'s copy: at most `nRequest` elements into a buffer
-    /// that exists once the link has connected.
-    fn store(&mut self, values: Values) {
-        if self.buffer.is_empty() {
-            return;
-        }
-        let n = values
-            .values
-            .len()
-            .min(self.n_request)
-            .min(self.buffer.len());
-        self.buffer[..n].copy_from_slice(&values.values[..n]);
-        self.status = values.status;
-        self.severity = values.severity;
     }
 }
 
@@ -1648,6 +1737,23 @@ mod tests {
         asked: Notify,
         /// Whether a get is answered; one asked while not waits.
         answering: watch::Sender<bool>,
+        /// The link events whose turn has not come; `None` has each applied
+        /// where it arrives.
+        later: watch::Sender<Option<Vec<(u64, LinkEvent)>>>,
+    }
+
+    impl Scripted {
+        /// Give each event kept back its turn: what it calls, and the value it
+        /// brought.
+        fn turns(&self, db: &PvDatabase) -> Vec<(Option<Cb>, Option<f64>)> {
+            let events = self.later.send_replace(None).unwrap();
+            let turn = |(generation, event): (u64, LinkEvent)| {
+                let value = event.monitored();
+                let called = with_t(db, |t| t.links[0].apply(generation, event));
+                (called, value)
+            };
+            events.into_iter().map(turn).collect()
+        }
     }
 
     #[async_trait::async_trait]
@@ -1760,6 +1866,7 @@ mod tests {
             get: Mutex::default(),
             asked: Notify::new(),
             answering: watch::channel(true).0,
+            later: watch::channel(None).0,
         });
         let network = ScriptedNet(chan.clone());
         let (db, _) = IocBuilder::new()
@@ -1785,7 +1892,16 @@ mod tests {
                 monitor_callback: Some(Cb::Monitor),
             };
             let on = handle.clone();
+            let to = chan.clone();
             let deliver: Deliver = Arc::new(move |generation, event| {
+                let mut event = Some(event);
+                to.later.send_if_modified(|later| {
+                    let kept = later
+                        .as_mut()
+                        .map(|l| l.push((generation, event.take().unwrap())));
+                    kept.is_some()
+                });
+                let Some(event) = event else { return };
                 on.with_record("T", |r| {
                     if let Some(cb) = in_out(r).links[0].apply(generation, event) {
                         calls.send_modify(|calls| calls.push(cb));
@@ -1873,6 +1989,137 @@ mod tests {
             with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
             Some(vec![12.3])
         );
+    }
+
+    fn holds(db: &PvDatabase) -> Option<f64> {
+        with_t(db, |t| t.links[0].get(1).map(|values| values[0]))
+    }
+
+    /// The record reads what its circuit delivered whatever callbacks are
+    /// still to come, and each of those still brings its own value.
+    #[epics_macros_rs::epics_test]
+    async fn what_a_circuit_delivered_is_read_before_its_callbacks() {
+        let (db, chan, handler, monitor, called) = scripted_link().await;
+        let before = called.borrow().len();
+        chan.later.send_replace(Some(Vec::new()));
+
+        monitor(value(1.0));
+        monitor(value(2.0));
+        assert_eq!(holds(&db), Some(2.0));
+        handler(Connection::Disconnected);
+        assert_eq!(holds(&db), None, "the link is down");
+        assert_ne!(with_t(&db, |t| t.links[0].connection_status()), 0);
+        handler(Connection::Connected(DOUBLE));
+        let mut later = chan.later.subscribe();
+        let ctrl = later.wait_for(|later| {
+            let is_ctrl = |(_, event): &(u64, LinkEvent)| matches!(event, LinkEvent::Ctrl(_));
+            later.as_ref().unwrap().iter().any(is_ctrl)
+        });
+        drop(within(ctrl, "the reconnect's control get never answered").await);
+        assert_eq!(with_t(&db, |t| t.links[0].connection_status()), 0);
+        monitor(value(3.0));
+        assert_eq!(holds(&db), Some(3.0));
+        assert_eq!(called.borrow().len(), before, "a callback before its turn");
+
+        let calls = chan.turns(&db).into_iter();
+        let calls: Vec<_> = calls.filter_map(|(cb, v)| Some((cb?, v))).collect();
+        assert_eq!(
+            calls,
+            [
+                (Cb::Monitor, Some(1.0)),
+                (Cb::Monitor, Some(2.0)),
+                (Cb::Search, None),
+                (Cb::Search, None),
+                (Cb::Monitor, Some(3.0)),
+            ]
+        );
+        assert_eq!(holds(&db), Some(3.0));
+    }
+
+    /// A connect's control get that ends behind the disconnect announces no
+    /// connection; the next connect's does.
+    #[epics_macros_rs::epics_test]
+    async fn a_get_behind_the_disconnect_announces_nothing() {
+        let (db, chan, handler, _monitor, mut called) = scripted_link().await;
+        chan.later.send_replace(Some(Vec::new()));
+        chan.answering.send_replace(false);
+        handler(Connection::Disconnected);
+        handler(Connection::Connected(DOUBLE));
+        handler(Connection::Disconnected);
+        chan.answering.send_replace(true);
+        let mut later = chan.later.subscribe();
+        let all = later.wait_for(|later| later.as_ref().unwrap().len() == 4);
+        drop(within(all, "the control get never ended").await);
+
+        let before = called.borrow().len();
+        let calls: Vec<_> = chan.turns(&db).into_iter().map(|(cb, _)| cb).collect();
+        assert_eq!(calls, [Some(Cb::Search), None, Some(Cb::Search), None]);
+        handler(Connection::Connected(DOUBLE));
+        let searched = called.wait_for(|calls| calls.len() > before);
+        let _ = within(searched, "the next connect was not announced").await;
+        assert_eq!(called.borrow()[before..], [Cb::Search]);
+    }
+
+    /// A record not told of a disconnect gets the failure of what it asks for
+    /// from its callback, as one that asked before the disconnect; one told
+    /// is refused.
+    #[epics_macros_rs::epics_test]
+    async fn a_get_before_the_disconnect_is_announced_is_answered() {
+        let (db, chan, handler, _monitor, called) = scripted_link().await;
+        chan.later.send_replace(Some(Vec::new()));
+        handler(Connection::Disconnected);
+        let get = || with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get));
+        assert_eq!(get(), 0);
+        within(chan.asked.notified(), "no get asked").await;
+        let before = called.borrow().len();
+        assert_eq!(chan.turns(&db), [(Some(Cb::Search), None)]);
+        let answer = chan.get.lock().unwrap().take().unwrap();
+        answer(Err("disconnected".into()));
+        assert_eq!(called.borrow()[before..], [Cb::Get]);
+        assert_eq!(with_t(&db, |t| t.links[0].status), FATAL_ERROR);
+        assert_eq!(get(), -1);
+    }
+
+    /// What the circuit of a cleared link delivers reaches neither the link
+    /// added since nor its record.
+    #[epics_macros_rs::epics_test]
+    async fn a_cleared_links_values_stay_its_own() {
+        let (db, chan, old_handler, old, _called) = scripted_link().await;
+        chan.later.send_replace(Some(Vec::new()));
+        old(value(1.0));
+        chan.monitor.send_replace(None);
+        with_t(&db, |t| {
+            t.links[0].clear();
+            assert_eq!(t.links[0].get(1), None);
+            let handle = t.handle.clone().unwrap();
+            let spec = LinkSpec {
+                io: Io::Input,
+                ca_type: CaType::Double,
+                scalar: true,
+                search_callback: Some(Cb::Search),
+                monitor_callback: Some(Cb::Monitor),
+            };
+            let host = LinkHost {
+                handle: &handle,
+                record: b"T",
+            };
+            let deliver: Deliver = Arc::new(|_, _| {});
+            assert_eq!(t.links[0].add(host, "NET:NEW", spec, deliver), 0);
+        });
+        let mut handler = chan.handler.subscribe();
+        let is_new = |now: &Option<Arc<Handler>>| !Arc::ptr_eq(now.as_ref().unwrap(), &old_handler);
+        let handler = within(handler.wait_for(is_new), "no connection handler").await;
+        let handler = handler.unwrap().clone().unwrap();
+        handler(Connection::Connected(DOUBLE));
+        let mut monitor = chan.monitor.subscribe();
+        let monitor = within(monitor.wait_for(Option::is_some), "no monitor").await;
+        let monitor = monitor.unwrap().clone().unwrap();
+
+        monitor(value(5.0));
+        old(value(2.0));
+        assert_eq!(holds(&db), Some(5.0));
+        assert!(chan.turns(&db).iter().all(|(called, _)| called.is_none()));
+        assert_eq!(holds(&db), Some(5.0));
     }
 
     /// A database in its iocBuild, with record `T`.

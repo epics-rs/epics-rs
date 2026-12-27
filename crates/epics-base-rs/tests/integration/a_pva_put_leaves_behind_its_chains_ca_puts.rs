@@ -696,8 +696,8 @@ record(calc, "ALONE2") { }"#,
     });
 }
 
-/// The same chain puts to `GROUP` while that is of another IOC, a group of this
-/// one, which may have `HELD` for a member, and of another again.
+/// The same chain puts to `GROUP` and `TANK.1` while they are of another IOC, groups
+/// of this one, which may have `HELD` for a member, and of another again.
 #[cfg(tokio_backend)]
 #[test]
 fn a_pva_put_to_a_group_of_this_ioc_waits_for_a_ca_put_in_it() {
@@ -705,13 +705,13 @@ fn a_pva_put_to_a_group_of_this_ioc_waits_for_a_ca_put_in_it() {
         let ioc = Held::beside(
             r#"
 record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }
-record(fanout, "V") { field(LNK1, {pva:"GROUP"}) field(LNK2, {pva:"AWAY"}) }"#,
+record(fanout, "V") { field(LNK1, {pva:"GROUP"}) field(LNK2, {pva:"TANK.1"}) field(LNK3, {pva:"AWAY"}) }"#,
         )
         .await;
         for (groups, first, last) in [
-            (&[][..], &["GROUP", "AWAY"][..], &[][..]),
-            (&["GROUP"], &["AWAY"], &["GROUP"]),
-            (&[], &["GROUP", "AWAY"], &[]),
+            (&[][..], &["GROUP", "TANK.1", "AWAY"][..], &[][..]),
+            (&["GROUP", "TANK.1"], &["AWAY"], &["GROUP", "TANK.1"]),
+            (&[], &["GROUP", "TANK.1", "AWAY"], &[]),
         ] {
             ioc.db.set_served_groups(groups.iter().copied());
             ioc.db.process_record("FIRST").await.unwrap();
@@ -878,7 +878,8 @@ record(calc, "T") { field(INPB, "U") }"#,
     });
 }
 
-/// `PV.X` is a PV of this IOC, and no field of a record. `T` goes by two names.
+/// `PV.X` is a PV of this IOC, and no field of a record. `T` goes by two names,
+/// and by a third after a put to that.
 #[cfg(tokio_backend)]
 #[test]
 fn a_put_goes_to_what_serves_its_channel() {
@@ -889,18 +890,25 @@ record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
 record(ao, "FIRST") { field(OUT, "PV.X CA") field(FLNK, "V") }
 record(fanout, "V") { field(LNK1, {pva:"T"}) field(LNK2, {pva:"AWAY"}) }
 record(ao, "OTHER") { field(OUT, {pva:"T_TOO"}) }
+record(ao, "THIRD") { field(OUT, {pva:"T_NEW"}) }
 record(calc, "T") { alias("T_TOO") }"#,
         )
         .await;
+        ioc.db.process_record("THIRD").await.unwrap();
+        ioc.leaves(&["T_NEW"]).await;
+        ioc.db.add_alias("T_NEW", "T").await.unwrap();
         ioc.db.add_pv("PV.X", EpicsValue::Long(0)).await.unwrap();
         ioc.db.process_record("STRANGER").await.unwrap();
         until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
         ioc.db.process_record("FIRST").await.unwrap();
-        ioc.stays(&["AWAY"], "behind PV.X").await;
-        ioc.db.process_record("OTHER").await.unwrap();
-        ioc.stays(&["AWAY"], "behind the put to T").await;
+        ioc.stays(&["T_NEW", "AWAY"], "behind PV.X").await;
+        for other in ["OTHER", "THIRD"] {
+            ioc.db.process_record(other).await.unwrap();
+        }
+        ioc.stays(&["T_NEW", "AWAY"], "behind the put to T").await;
         ioc.go_on.send(()).unwrap();
-        ioc.leaves(&["AWAY", "PV.X", "T", "T_TOO"]).await;
+        let after = ["T_NEW", "AWAY", "PV.X", "T", "T_TOO", "T_NEW"];
+        ioc.leaves(&after).await;
     });
 }
 

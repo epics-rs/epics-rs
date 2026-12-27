@@ -6638,23 +6638,20 @@ impl PvDatabase {
     }
 
     fn link_target_at(&self, channel: &[u8]) -> Option<Serves> {
-        let Some((entry, channel)) = self.channel_entry_no_resolve(channel) else {
+        let Some((entry, _)) = self.channel_entry_no_resolve(channel) else {
             let groups = self.inner.served_groups.lock();
             return groups.get(channel).map(|group| Serves {
                 name: group.clone(),
-                record: None,
                 at: TargetAt::Pv,
             });
         };
         Some(match entry {
             PvEntry::Simple(pv) => Serves {
                 name: pv.name.clone(),
-                record: None,
                 at: TargetAt::Pv,
             },
             PvEntry::Record(rec) => Serves {
-                name: channel.record,
-                record: Some(rec.name().clone()),
+                name: rec.name().clone(),
                 at: TargetAt::Record(rec.lock_record().clone()),
             },
         })
@@ -6670,10 +6667,7 @@ impl PvDatabase {
 
     /// A record, alias, simple PV or group has come or gone.
     pub(super) fn link_targets_moved(&self) {
-        (self.inner.link_puts).targets_moved(|name| {
-            self.link_target_at(name)
-                .map_or(TargetAt::Away, |serves| serves.at)
-        });
+        (self.inner.link_puts).targets_moved(|channel| self.link_target_at(channel));
     }
 
     /// The lset's `scanForward` handle stored in an external forward link, so

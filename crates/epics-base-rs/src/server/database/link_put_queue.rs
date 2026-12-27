@@ -474,8 +474,8 @@ impl OnceRequest {
     }
 }
 
-/// What the puts of the links to one record or group go to, one for every
-/// link that names it.
+/// What the puts of the links to one channel go to, one for every link that
+/// names it.
 #[derive(Clone, Default)]
 pub(crate) struct PutTarget(Arc<TargetCell>);
 
@@ -484,11 +484,23 @@ struct TargetCell {
     /// The `ca` place the last `pva` put to it stays behind. Used under
     /// [`LinkPutQueue::inner`].
     last: AtomicU64,
-    /// Used under [`LinkPutQueue::lines`].
-    at: parking_lot::Mutex<TargetAt>,
-    /// The target of the record's own name, of one that an alias names: it
-    /// keeps the order of the puts to both.
-    record: Option<PutTarget>,
+    /// Changed under [`LinkPutQueue::inner`] and [`LinkPutQueue::lines`].
+    leads_to: parking_lot::Mutex<LeadsTo>,
+}
+
+#[derive(Default)]
+struct LeadsTo {
+    at: TargetAt,
+    /// The target of what serves the channel, under its own name if that is
+    /// another: it keeps the order of the puts to all of its channels.
+    of: Option<PutTarget>,
+}
+
+impl LeadsTo {
+    /// What keeps the order of the puts to `own`, which leads here.
+    fn keeper<'a>(&'a self, own: &'a PutTarget) -> &'a TargetCell {
+        &self.of.as_ref().unwrap_or(own).0
+    }
 }
 
 impl std::fmt::Debug for PutTarget {
@@ -497,7 +509,7 @@ impl std::fmt::Debug for PutTarget {
     }
 }
 
-/// Where a link's name leads.
+/// Where a channel leads.
 #[derive(Clone, Default)]
 pub(super) enum TargetAt {
     /// Out of this process.
@@ -510,10 +522,8 @@ pub(super) enum TargetAt {
 
 /// What serves the channel of a link in this database.
 pub(super) struct Serves {
-    /// The record, alias, PV or group the channel names.
+    /// The own name of the record, PV or group.
     pub name: RecordName,
-    /// The record's own name.
-    pub record: Option<RecordName>,
     pub at: TargetAt,
 }
 
@@ -523,14 +533,24 @@ impl PutTarget {
     /// one does: puts to a target leave in the order they were staged in,
     /// whichever chain has `ca` puts to wait for.
     fn behind(&self, chain: &mut ChainPuts, link: LinkSerial) {
-        let last = &self.ordered().0.last;
+        let leads_to = self.0.leads_to.lock();
+        let last = &leads_to.keeper(self).last;
         chain.stay_behind(last.load(Ordering::Relaxed), link);
         last.store(chain.last_ca, Ordering::Relaxed);
     }
 
-    /// The target whose order the puts to this one keep.
-    fn ordered(&self) -> &Self {
-        self.0.record.as_ref().unwrap_or(self)
+    /// Whether one keeps the order of the puts to both.
+    fn is_ordered_with(&self, other: &Self) -> bool {
+        let keeper = |target: &Self| std::ptr::from_ref(target.0.leads_to.lock().keeper(target));
+        keeper(self) == keeper(other)
+    }
+
+    /// The channel leads elsewhere. The puts to it stay behind what they did.
+    fn lead_to(&self, elsewhere: LeadsTo) {
+        let mut leads_to = self.0.leads_to.lock();
+        let last = leads_to.keeper(self).last.load(Ordering::Relaxed);
+        *leads_to = elsewhere;
+        (leads_to.keeper(self).last).fetch_max(last, Ordering::Relaxed);
     }
 
     /// Whether the one, as it processes, may read the other: through DB links
@@ -540,7 +560,7 @@ impl PutTarget {
         if self.is(other) {
             return true;
         }
-        match (&*self.0.at.lock(), &*other.0.at.lock()) {
+        match (&self.0.leads_to.lock().at, &other.0.leads_to.lock().at) {
             (TargetAt::Record(one), TargetAt::Record(other)) => one.shares_set_with(other),
             (one, other) => matches!(one, TargetAt::Away) == matches!(other, TargetAt::Away),
         }
@@ -552,7 +572,7 @@ impl PutTarget {
 
     /// Whether both are in this database, or neither.
     fn beside(&self, other: &Self) -> bool {
-        let away = |target: &Self| matches!(*target.0.at.lock(), TargetAt::Away);
+        let away = |target: &Self| matches!(target.0.leads_to.lock().at, TargetAt::Away);
         away(self) == away(other)
     }
 }
@@ -782,7 +802,7 @@ impl IssueLines {
         let parked = || {
             let ahead = (self.parked.0).partition_point(|parked| parked.number < put.number);
             (self.parked.0.range(..ahead)).rfind(|parked| {
-                parked.target.ordered().is(put.target.ordered())
+                parked.target.is_ordered_with(&put.target)
                     || (parked.behind.runs.meet(&put.behind.runs)
                         && parked.target.beside(&put.target))
             })
@@ -1215,7 +1235,7 @@ struct QueueInner {
     /// Puts whose turn came and that are not finished, by
     /// [`PutTurn::number`].
     in_flight: HashMap<u64, InFlight>,
-    /// By the record, alias, PV or group its puts name.
+    /// By the channel its puts name.
     targets: HashMap<RecordName, PutTarget>,
     /// Links whose plain put the lset makes wait: a target that does not take
     /// puts gets one at a time, then the latest.
@@ -1376,53 +1396,47 @@ impl QueueInner {
 
     /// The target of the puts to `channel`.
     fn target_of<'a>(&mut self, channel: &'a Channel) -> &'a PutTarget {
-        (channel.link).put_target(|| self.put_target(&channel.name, |_| None))
+        (channel.link).put_target(|| self.put_target(&channel.name, &|_| None))
     }
 
-    /// [`LinkPutQueue::put_target`]. A channel that nothing `serves` is that of
-    /// a field elsewhere.
-    fn put_target(
-        &mut self,
-        name: &[u8],
-        serves: impl FnOnce(&[u8]) -> Option<Serves>,
-    ) -> PutTarget {
-        fn before(end: char, name: &[u8]) -> &[u8] {
-            let mut parts = name.split(|&byte| char::from(byte) == end);
-            parts.next().unwrap_or_default()
-        }
+    /// [`LinkPutQueue::put_target`].
+    fn put_target(&mut self, name: &[u8], serves: &dyn Fn(&[u8]) -> Option<Serves>) -> PutTarget {
         let channel = before(PVAJSON_IDENTITY_SEP, name);
-        let Serves { name, record, at } = serves(channel).unwrap_or_else(|| Serves {
-            name: before('.', channel).into(),
-            record: None,
-            at: TargetAt::Away,
-        });
-        let record = record
-            .filter(|record| *record != name)
-            .map(|record| self.target_named(record, at.clone(), None));
-        self.target_named(name, at, record)
-    }
-
-    fn target_named(
-        &mut self,
-        name: RecordName,
-        at: TargetAt,
-        record: Option<PutTarget>,
-    ) -> PutTarget {
-        if let Some(target) = self.targets.get(&*name) {
+        if let Some(target) = self.targets.get(channel) {
             return target.clone();
         }
+        let leads_to = self.leads_to(channel, serves);
+        self.new_target(channel.into(), leads_to)
+    }
+
+    /// Where `channel` leads. One that nothing `serves` is that of a field
+    /// elsewhere.
+    fn leads_to(&mut self, channel: &[u8], serves: &dyn Fn(&[u8]) -> Option<Serves>) -> LeadsTo {
+        let Serves { name, at } = serves(channel).unwrap_or_else(|| Serves {
+            name: before('.', channel).into(),
+            at: TargetAt::Away,
+        });
+        let of = (name.as_bytes() != channel).then(|| self.put_target(name.as_bytes(), serves));
+        LeadsTo { at, of }
+    }
+
+    fn new_target(&mut self, name: RecordName, leads_to: LeadsTo) -> PutTarget {
         if self.targets.len() == self.targets.capacity() {
             self.targets
                 .retain(|_, target| Arc::strong_count(&target.0) > 1);
         }
         let target = PutTarget(Arc::new(TargetCell {
-            at: parking_lot::Mutex::new(at),
-            record,
+            leads_to: parking_lot::Mutex::new(leads_to),
             ..TargetCell::default()
         }));
         self.targets.insert(name, target.clone());
         target
     }
+}
+
+fn before(end: char, name: &[u8]) -> &[u8] {
+    let mut parts = name.split(|&byte| char::from(byte) == end);
+    parts.next().unwrap_or_default()
 }
 
 /// The workers' wake-up. A signal reaches every one that listens and is not
@@ -1706,23 +1720,26 @@ impl LinkPutQueue {
     pub(super) fn put_target(
         &self,
         name: &[u8],
-        serves: impl FnOnce(&[u8]) -> Option<Serves>,
+        serves: impl Fn(&[u8]) -> Option<Serves>,
     ) -> PutTarget {
-        self.inner.lock().put_target(name, serves)
+        self.inner.lock().put_target(name, &serves)
     }
 
-    /// A name leads elsewhere, `at` says where: so may the links' targets.
-    pub(super) fn targets_moved(&self, at: impl Fn(&[u8]) -> TargetAt) {
-        let inner = self.inner.lock();
+    /// A name leads elsewhere, `serves` says where: so may the links' targets.
+    pub(super) fn targets_moved(&self, serves: impl Fn(&[u8]) -> Option<Serves>) {
+        let inner = &mut *self.inner.lock();
         if inner.targets.is_empty() {
             return;
         }
-        let moved: Vec<_> = (inner.targets.iter())
-            .map(|(name, target)| (target, at(name)))
+        let targets: Vec<_> = (inner.targets.iter())
+            .map(|(name, target)| (name.clone(), target.clone()))
+            .collect();
+        let moved: Vec<_> = (targets.iter())
+            .map(|(name, _)| inner.leads_to(name.as_bytes(), &serves))
             .collect();
         let _between_asks = self.targets_move();
-        for (target, at) in moved {
-            *target.0.at.lock() = at;
+        for ((_, target), leads_to) in targets.iter().zip(moved) {
+            target.lead_to(leads_to);
         }
     }
 
@@ -3741,14 +3758,13 @@ mod tests {
                 "V" | "W" | "X" => TargetAt::Away,
                 _ => TargetAt::Record(LockRecord::alone()),
             };
-            q.put_target(name.as_bytes(), |name| {
-                Some(Serves {
-                    name: name.into(),
-                    record: None,
-                    at,
-                })
-            })
+            q.put_target(name.as_bytes(), |name| serves(name, at.clone()))
         })
+    }
+
+    fn serves(channel: &[u8], at: TargetAt) -> Option<Serves> {
+        let name = before('.', channel).into();
+        Some(Serves { name, at })
     }
 
     /// Puts of a chain, taken as they are staged: `ca` ones, and `pva` values
@@ -3905,16 +3921,67 @@ mod tests {
         let second = stages.pva("B", false, run);
         let is_away = |away: &'static [u8]| {
             q.targets_moved(|name| {
-                if away.contains(&name[0]) {
-                    TargetAt::Away
-                } else {
-                    TargetAt::Pv
-                }
+                let here = !away.contains(&name[0]);
+                here.then(|| serves(name, TargetAt::Pv)).flatten()
             })
         };
         assert!(!reached(&second));
         is_away(b"HA");
         assert!(reached(&second));
+    }
+
+    /// Boundary: a link to a channel elsewhere comes before one to the PV here
+    /// that has the first part of its name.
+    #[test]
+    fn a_pv_here_is_not_elsewhere_for_a_longer_name_that_is() {
+        let q = next_queue();
+        let [away, here, other] = [&b"PV.1"[..], b"PV", b"OTHER"].map(|name| {
+            q.put_target(name, |name| match name {
+                b"PV.1" => None,
+                name => serves(name, TargetAt::Pv),
+            })
+        });
+        assert!(here.may_see(&other));
+        assert!(!away.may_see(&other));
+    }
+
+    /// Boundary: a name comes to lead to what another one names, with no put to
+    /// it and with one that waits for its chain's alone.
+    #[test]
+    fn puts_to_one_record_by_two_names_leave_in_their_order() {
+        for waits in [false, true] {
+            let q = next_queue();
+            let [of_h, of_a, of_t] = std::array::from_fn(|_| LockRecord::alone());
+            let own = |name: &[u8]| {
+                let of = match name {
+                    b"A" => &of_a,
+                    b"T" => &of_t,
+                    _ => &of_h,
+                };
+                serves(name, TargetAt::Record(of.clone()))
+            };
+            let _targets = [b"H", b"B", b"A", b"T"].map(|name| q.put_target(name, own));
+            let names_t = || q.targets_moved(|name| own(if name == b"A" { b"T" } else { name }));
+            if !waits {
+                names_t();
+            }
+            let stages = Stages(&q, Log::default());
+            let run = &mut ChainPuts::default();
+            let ca = stages.ca("H", run).expect("ready");
+            let mut before = stages.pva("B", false, run);
+            let mut first = stages.pva("A", false, run);
+            if waits {
+                names_t();
+            }
+            let second = stages.pva("T", false, &mut ChainPuts::default());
+            assert!(!reached(&second), "{waits}");
+            drop(ca);
+            before.pass();
+            assert!(!reached(&second), "{waits}");
+            assert!(reached(&first), "{waits}");
+            first.pass();
+            assert!(reached(&second), "{waits}");
+        }
     }
 
     /// Boundary: every pass of a chain, and of others through the same links,
@@ -4285,11 +4352,8 @@ mod tests {
                 }
                 let here = |names: &[u8]| {
                     q.targets_moved(|name| {
-                        if names.contains(&name[0]) {
-                            TargetAt::Pv
-                        } else {
-                            TargetAt::Away
-                        }
+                        let here = names.contains(&name[0]);
+                        here.then(|| serves(name, TargetAt::Pv)).flatten()
                     })
                 };
                 let run = &mut ChainPuts::default();
@@ -4405,12 +4469,8 @@ mod tests {
     fn a_third_value_takes_no_turn_away() {
         let q = next_queue();
         for name in [b"A", b"B", b"C", b"T", b"U"] {
-            q.put_target(name, |_| match name {
-                b"C" | b"U" => Some(Serves {
-                    name: name.as_slice().into(),
-                    record: None,
-                    at: TargetAt::Pv,
-                }),
+            q.put_target(name, |name| match name {
+                b"C" | b"U" => serves(name, TargetAt::Pv),
                 _ => None,
             });
         }
@@ -4488,6 +4548,9 @@ mod tests {
                     pva_key(&format!("{}.{i}", i % RECORDS))
                 }
             });
+            for key in &keys {
+                q.inner.lock().target_of(&key.channel);
+            }
             let mut last_to = [0; RECORDS];
             let (mut given, mut sent): (Counts, Counts) = Default::default();
             let mut runs = [ChainPuts::default(); RECORDS];
@@ -4630,15 +4693,14 @@ mod tests {
                     }
                     7 => {
                         let away: [bool; CA_LINKS] = std::array::from_fn(|_| random(2) == 0);
+                        let records: [_; CA_LINKS] = std::array::from_fn(|_| LockRecord::alone());
                         q.targets_moved(|name| {
-                            let at = name[0] - b'0';
-                            if away[usize::from(at)] {
-                                TargetAt::Away
-                            } else if at % 2 == 0 {
-                                TargetAt::Pv
-                            } else {
-                                TargetAt::Record(LockRecord::alone())
-                            }
+                            let at = usize::from(name[0] - b'0');
+                            let here = match at % 2 {
+                                0 => TargetAt::Pv,
+                                _ => TargetAt::Record(records[at].clone()),
+                            };
+                            (!away[at]).then(|| serves(name, here)).flatten()
                         });
                         for ((link, _), owed) in &mut owed {
                             forget(owed, link % RECORDS);

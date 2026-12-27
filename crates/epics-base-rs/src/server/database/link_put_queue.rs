@@ -341,14 +341,13 @@ pub(crate) struct ChainPuts {
     /// stays behind for its target. 0 with none.
     last_ca: u64,
     /// What tells its puts from other chains': the serial of the link it put
-    /// `last_ca` through first, so the next run of the chain has the same. 0
-    /// with none: what the run has staged waits for nothing.
+    /// through first, so the next run of the chain has the same. 0 before that.
     run: u64,
 }
 
 impl ChainPuts {
     pub(super) fn any(self) -> bool {
-        self.last_ca != 0
+        self.run != 0
     }
 
     /// These and the ones the run goes on with, as one run.
@@ -362,10 +361,9 @@ impl ChainPuts {
     /// What the run puts through `link` leaves behind the `ca` put at `place`,
     /// or is that.
     fn stay_behind(&mut self, place: u64, link: LinkSerial) {
-        if place == StagedPut::HELD_BACK || place == 0 {
-            return;
+        if place != StagedPut::HELD_BACK {
+            self.last_ca = self.last_ca.max(place);
         }
-        self.last_ca = self.last_ca.max(place);
         if self.run == 0 {
             self.run = link.number();
         }
@@ -376,16 +374,27 @@ impl ChainPuts {
 /// holder of its set.
 #[derive(Debug, Default)]
 pub(crate) struct LeftPuts {
-    /// Shifted over the bit that says they are for what goes on with the cycle
-    /// that left them, as a completion or a put's callback does. A new pass
-    /// does not wait for those.
+    /// Shifted over the bit that says they are for a new pass too, not only for
+    /// what goes on with the cycle that left them, as a completion or a put's
+    /// callback does.
     last_ca: AtomicU64,
     run: AtomicU64,
 }
 
 impl LeftPuts {
-    pub(super) fn any(&self) -> bool {
-        self.last_ca.load(Ordering::Relaxed) != 0
+    /// Whether to [`Self::take`] them. A new pass lets those of others lie that
+    /// have no `ca` place: a completion that finds them waits for nothing.
+    #[inline(always)]
+    pub(super) fn any(&self, goes_on: bool) -> bool {
+        let left = if goes_on { &self.run } else { &self.last_ca };
+        left.load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether these are `puts`, left to go on with, and without a `ca` place.
+    #[inline(always)]
+    pub(super) fn are_run_of(&self, puts: ChainPuts) -> bool {
+        puts.last_ca | self.last_ca.load(Ordering::Relaxed) == 0
+            && self.run.load(Ordering::Relaxed) == puts.run
     }
 
     pub(super) fn leave(&self, puts: ChainPuts, to_go_on: bool) {
@@ -394,7 +403,7 @@ impl LeftPuts {
         } else {
             puts
         };
-        let last_ca = left.last_ca << 1 | u64::from(to_go_on);
+        let last_ca = left.last_ca << 1 | u64::from(!to_go_on);
         self.last_ca.store(last_ca, Ordering::Relaxed);
         self.run.store(left.run, Ordering::Relaxed);
     }
@@ -402,7 +411,7 @@ impl LeftPuts {
     pub(super) fn take(&self, goes_on: bool) -> ChainPuts {
         let left = self.last_ca.swap(0, Ordering::Relaxed);
         let run = self.run.swap(0, Ordering::Relaxed);
-        if goes_on || left & 1 == 0 {
+        if goes_on || left & 1 != 0 {
             ChainPuts {
                 last_ca: left >> 1,
                 run,
@@ -416,8 +425,8 @@ impl LeftPuts {
 /// The puts of the chains that have come to a record, for the runs asked for
 /// in their wake: the record's own, or a local CP link's whose event the chain
 /// posted.
-/// The latest `ca` place, and the run of the last that had one. Never cleared:
-/// places only rise, and one served holds nothing up.
+/// The latest `ca` place, and the run of the last. Never cleared: places only
+/// rise, and one served holds nothing up.
 #[derive(Debug, Default)]
 pub(crate) struct CameWith {
     last_ca: AtomicU64,
@@ -425,6 +434,12 @@ pub(crate) struct CameWith {
 }
 
 impl CameWith {
+    #[inline(always)]
+    pub(super) fn has(&self, puts: ChainPuts) -> bool {
+        self.run.load(Ordering::Relaxed) == puts.run
+            && self.last_ca.load(Ordering::Relaxed) >= puts.last_ca
+    }
+
     pub(super) fn came(&self, puts: ChainPuts) {
         let ChainPuts { last_ca, run } = puts;
         if puts.any() {
@@ -445,9 +460,10 @@ impl CameWith {
 /// active, and the puts its process stays behind.
 #[derive(Debug, Default)]
 pub(crate) struct OnceRequest {
-    /// 0 with none waiting, else the latest `ca` place over a set bit.
+    /// 0 with none waiting, else the latest `ca` place over a bit that says
+    /// whether one that asked had put anything, over a set one.
     asked: AtomicU64,
-    /// The last one's that asked behind a `ca` put.
+    /// The last one's that had.
     run: AtomicU64,
 }
 
@@ -459,18 +475,20 @@ impl OnceRequest {
         if puts.any() {
             self.run.store(run, Ordering::Relaxed);
         }
-        self.asked.fetch_max(last_ca << 1 | 1, Ordering::AcqRel) == 0
+        let asked = last_ca << 2 | u64::from(puts.any()) << 1 | 1;
+        self.asked.fetch_max(asked, Ordering::AcqRel) == 0
     }
 
     /// The process begins, and serves every request made before. A
     /// read-modify-write, so it sees what each of them wrote before asking.
     pub(crate) fn take(&self) -> ChainPuts {
-        match self.asked.swap(0, Ordering::AcqRel) >> 1 {
-            0 => ChainPuts::default(),
-            last_ca => ChainPuts {
-                last_ca,
-                run: self.run.load(Ordering::Relaxed),
-            },
+        let asked = self.asked.swap(0, Ordering::AcqRel);
+        if asked & 2 == 0 {
+            return ChainPuts::default();
+        }
+        ChainPuts {
+            last_ca: asked >> 2,
+            run: self.run.load(Ordering::Relaxed),
         }
     }
 }
@@ -1600,6 +1618,7 @@ impl LinkPutQueue {
             ),
         };
         let ca = key.channel.scheme == "ca";
+        let begins_run = !chain.any();
         let mut staged = StagedPut {
             value: value.into(),
             op,
@@ -1651,7 +1670,7 @@ impl LinkPutQueue {
                 Some(p) => {
                     p.place == StagedPut::HELD_BACK
                         || ((p.behind.last_ca == chain.last_ca || p.older.is_some())
-                            && (chain.run == 0
+                            && (begins_run
                                 || inner.in_turn_at(&self.lines.lock(), p.place, chain.run)))
                 }
                 None => false,
@@ -1760,17 +1779,15 @@ impl LinkPutQueue {
         let mut moved = Wakes::default();
         {
             let inner = &mut *self.inner.lock();
+            let begins_run = !chain.any();
             link.target.behind(chain, link.serial);
             let last = link.last.load(Ordering::Relaxed);
             let [first, second] = &link.older;
             let older = [first, second].map(|at| at.load(Ordering::Relaxed));
             let same = link.last_ca.load(Ordering::Relaxed) == chain.last_ca;
             if last > inner.last_pva_put && (same || older != [0, 0]) {
-                if chain.run == 0 {
-                    return;
-                }
                 let lines = &mut *self.lines.lock();
-                if inner.in_turn_at(lines, last, chain.run) {
+                if begins_run || inner.in_turn_at(lines, last, chain.run) {
                     inner.join(lines, last, (*chain).into());
                     return;
                 }
@@ -4027,22 +4044,30 @@ mod tests {
     /// them for a run to come.
     #[test]
     fn a_chain_is_the_same_wherever_its_puts_are_kept() {
-        let mut run = ChainPuts::default();
-        run.stay_behind(5, LinkSerial::new());
-        let left = LeftPuts::default();
-        for goes_on in [false, true] {
-            left.leave(run, goes_on);
-            assert_eq!(left.take(goes_on), run);
+        for last_ca in [0, 5] {
+            let mut run = ChainPuts::default();
+            run.stay_behind(last_ca, LinkSerial::new());
+            let left = LeftPuts::default();
+            for goes_on in [false, true] {
+                left.leave(run, goes_on);
+                assert_eq!(left.are_run_of(run), (goes_on, last_ca) == (true, 0));
+                assert!(left.any(goes_on) || (goes_on, last_ca) == (false, 0));
+                assert_eq!(left.take(goes_on), run);
+            }
+            let came = CameWith::default();
+            assert!(!came.has(run));
+            came.came(run);
+            came.came(ChainPuts::default());
+            assert!(came.has(run));
+            assert_eq!(came.puts(), run);
+            let once = OnceRequest::default();
+            assert!(once.ask(run) && !once.ask(ChainPuts::default()));
+            assert_eq!(once.take(), run);
+            assert!(once.ask(ChainPuts::default()));
+            assert_eq!(once.take(), ChainPuts::default());
+            assert_eq!(run.and(ChainPuts::default()), run);
+            assert_eq!(ChainPuts::default().and(run), run);
         }
-        let came = CameWith::default();
-        came.came(run);
-        came.came(ChainPuts::default());
-        assert_eq!(came.puts(), run);
-        let once = OnceRequest::default();
-        assert!(once.ask(run) && !once.ask(ChainPuts::default()));
-        assert_eq!(once.take(), run);
-        assert_eq!(run.and(ChainPuts::default()), run);
-        assert_eq!(ChainPuts::default().and(run), run);
     }
 
     /// Boundary: what a chain puts through a `pva` link waits for the `ca`
@@ -4525,12 +4550,6 @@ mod tests {
         /// What `ca` and `pva` links were given or sent, by link, and the
         /// place of each record's forward.
         type Counts = [i32; FORWARDS + RECORDS];
-        #[derive(Clone, Copy, Default)]
-        struct Gave {
-            counts: Counts,
-            /// The `pva` links it put through behind a `ca` put.
-            turned: [bool; FORWARDS + RECORDS],
-        }
         struct Due {
             turn: PutTurn,
             link: Option<usize>,
@@ -4557,7 +4576,7 @@ mod tests {
             let mut runs = [ChainPuts::default(); RECORDS];
             // By record, what its run gave its links; by put, what it is to
             // find sent.
-            let mut run_gave: [Gave; RECORDS] = Default::default();
+            let mut run_gave: [Counts; RECORDS] = Default::default();
             let mut owed: HashMap<(usize, i32), Counts> = HashMap::new();
             let mut forwards_owed: Vec<(u64, Counts)> = Vec::new();
             let mut taken: Vec<Due> = Vec::new();
@@ -4583,14 +4602,8 @@ mod tests {
                     }
                 }
             };
-            let owes = |gave: &Gave, record: usize, forward: bool| {
-                let mut counts = gave.counts;
-                for link in CA_LINKS..counts.len() {
-                    let ordered = forward && link < FORWARDS && link % RECORDS == record;
-                    if !gave.turned[link] && !ordered {
-                        counts[link] = 0;
-                    }
-                }
+            let owes = |gave: &Counts, record: usize| {
+                let mut counts = *gave;
                 forget(&mut counts, record);
                 counts
             };
@@ -4609,7 +4622,7 @@ mod tests {
                 match step {
                     0 => {
                         runs[record] = ChainPuts::default();
-                        run_gave[record] = Gave::default();
+                        run_gave[record] = Counts::default();
                     }
                     1..=4 => {
                         let link = if step < 3 { link } else { CA_LINKS + link };
@@ -4630,12 +4643,11 @@ mod tests {
                                 let third = owed.get_mut(&(link, given[link] - 1));
                                 third.unwrap()[CA_LINKS..].fill(0);
                             }
-                            let mut owes = owes(gave, link % RECORDS, false);
+                            let mut owes = owes(gave, link % RECORDS);
                             owes[link] = 0;
                             owed.insert((link, given[link]), owes);
-                            gave.turned[link] = runs[record].any();
                         }
-                        gave.counts[link] = given[link];
+                        gave[link] = given[link];
                     }
                     5 => {
                         let last = |q: &LinkPutQueue| {
@@ -4659,7 +4671,7 @@ mod tests {
                             let to_third = |owed: &&mut Counts| owed[link] == third as i32;
                             let of_values = owed.values_mut();
                             let of_forwards = forwards_owed.iter_mut().map(|(_, owed)| owed);
-                            let of_runs = run_gave.iter_mut().map(|gave| &mut gave.counts);
+                            let of_runs = run_gave.iter_mut();
                             of_values
                                 .chain(of_forwards)
                                 .chain(of_runs)
@@ -4667,11 +4679,10 @@ mod tests {
                                 .for_each(|owed| owed[link] = first.max(second) as i32);
                         }
                         let gave = &mut run_gave[record];
-                        let mut owes = owes(gave, record, true);
+                        let mut owes = owes(gave, record);
                         owes[link] = 0;
                         forwards_owed.push((place, owes));
-                        gave.turned[link] = runs[record].any();
-                        gave.counts[link] = place as i32;
+                        gave[link] = place as i32;
                         given[link] = place as i32;
                     }
                     6 => {

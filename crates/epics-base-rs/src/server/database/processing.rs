@@ -128,7 +128,7 @@ impl ProcStack {
     /// now on stays behind the chain's puts.
     #[inline(always)]
     pub(super) fn comes_to(&self, rec: &Arc<RecordCell>) {
-        if self.puts.any() {
+        if self.puts.any() && !rec.came_with.has(self.puts) {
             self.mark(rec);
         }
     }
@@ -144,7 +144,7 @@ impl ProcStack {
     /// left them or begins its own.
     #[inline(always)]
     pub(super) fn begin_run(&mut self, rec: InFrame<'_>, goes_on: bool) {
-        if rec.unframed().chain_puts.any() {
+        if rec.unframed().chain_puts.any(goes_on) {
             self.take_puts(rec, goes_on);
         }
     }
@@ -162,16 +162,23 @@ impl ProcStack {
     #[inline(always)]
     pub(super) fn end_run(&mut self, rec: InFrame<'_>) {
         if self.puts.any() && !std::mem::take(&mut self.refused) {
-            self.leave_puts(rec, true);
+            if !rec.unframed().chain_puts.are_run_of(self.puts) {
+                self.leave_puts(rec, true);
+            }
+            self.end_chain(rec);
         }
     }
 
-    /// `rec` keeps this run's puts, `to_go_on` or for its next pass too; with
-    /// the outermost frame the run is over.
+    /// `rec` keeps this run's puts, `to_go_on` or for its next pass too.
     #[cold]
     #[inline(never)]
-    fn leave_puts(&mut self, rec: InFrame<'_>, to_go_on: bool) {
+    fn leave_puts(&self, rec: InFrame<'_>, to_go_on: bool) {
         rec.unframed().chain_puts.leave(self.puts, to_go_on);
+    }
+
+    /// With the outermost frame, `rec`'s, the run is over.
+    #[inline(always)]
+    fn end_chain(&mut self, rec: InFrame<'_>) {
         let held = self
             .held
             .is_some_and(|held| held != CellId::of(rec.unframed()));
@@ -1505,6 +1512,7 @@ fn hold_for<R>(
     let r = f(&HeldInstance::entry(db, frame, &mut visited));
     if visited.puts.any() {
         visited.leave_puts(frame, frame.read().holds_pact());
+        visited.end_chain(frame);
     }
     super::field_io::emit_cycle_posts(&mut frame.write());
     r
@@ -12011,6 +12019,7 @@ impl PvDatabase {
         if claimed && visited.rest.is_empty() && visited.puts.any() {
             let frame = gate.frame(rec);
             visited.leave_puts(frame, frame.read().holds_pact());
+            visited.end_chain(frame);
         }
         drop(gate);
         if claimed {

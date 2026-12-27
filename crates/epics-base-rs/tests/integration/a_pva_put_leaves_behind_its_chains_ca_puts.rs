@@ -550,6 +550,52 @@ record(ao, "LAST") {{ field(OUT, {{pva:"LAST"}}) }}
     });
 }
 
+#[test]
+fn the_values_of_two_records() {
+    passes_that_overrun_one_leave_in_order(
+        r#"
+record(ao, "S") { field(OUT, {pva:"A"}) field(FLNK, "PUTB") }
+record(ao, "PUTB") { field(OUT, {pva:"B"}) field(FLNK, "DONE") }"#,
+        &[("S.PROC", 2.0)],
+    );
+}
+
+#[test]
+fn the_forwards_of_a_fanout() {
+    passes_that_overrun_one_leave_in_order(
+        r#"
+record(fanout, "S") { field(LNK1, {pva:"A"}) field(LNK2, {pva:"B"}) field(FLNK, "DONE") }"#,
+        &[("S.PROC", 2.0)],
+    );
+}
+
+/// Each step is made by a callback.
+#[test]
+fn the_steps_of_an_sseq() {
+    passes_that_overrun_one_leave_in_order(
+        r#"
+record(sseq, "S") {
+    field(DO1, "1") field(LNK1, {pva:"A"})
+    field(DO2, "1") field(LNK2, {pva:"B"})
+    field(FLNK, "DONE")
+}"#,
+        &[("S.PROC", 2.0)],
+    );
+}
+
+/// The last pass finds `BUSY` active and leaves it `RPRO`.
+#[test]
+fn a_value_of_a_run_asked_of_a_busy_record() {
+    passes_that_overrun_one_leave_in_order(
+        r#"
+record(ao, "S") { field(OUT, {pva:"A"}) field(FLNK, "BUSY") }
+record(sseq, "BUSY") { field(DLY1, ".2") field(DO1, "1") field(LNK1, "X") field(FLNK, "PUTB") }
+record(ao, "X") { }
+record(ao, "PUTB") { field(OUT, {pva:"B"}) field(FLNK, "DONE") }"#,
+        &[("BUSY.PROC", 1.0), ("S.PROC", 3.0)],
+    );
+}
+
 /// `S` puts to `A` and then, by `asks`, for a run of `BUSY`, which it finds
 /// active at last and whose own pass goes on to its end before that one's.
 fn a_run_asked_of_a_busy_record_whose_own_goes_on(asks: &str) {

@@ -492,7 +492,7 @@ Command lines
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
 - asyn: `PortHandle::check_enabled`, and `submit_blocking_or_refuse`, which returns an error where `submit_blocking` waits for a disabled address to be enabled.
-- asyn: `PortDriver::calls_back_octets` and `PortCalls::calls_back_octets`: whether what a read gives also comes by the octet callback. A driver of your own that calls its reads back itself, without `octet_interrupt_process`, returns true, else a stream record on I/O Intr may take a line twice after a reconnect.
+- asyn: `PortDriver::calls_back_octets` and `PortCalls::calls_back_octets`: whether what a read gives also comes by the octet callback. A driver of your own that calls back octets by itself, without `octet_interrupt_process`, must say so by returning true from `PortDriver::calls_back_octets`; else a stream record on I/O Intr may take a line twice after a reconnect.
 - Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
 - Database: `Snapshot::place`, which tells of two values of one record or PV the newer.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.

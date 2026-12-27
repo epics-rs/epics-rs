@@ -2906,6 +2906,57 @@ impl Scene {
         r.moving_ends().await;
     }
 
+    /// A wavelength typed in Manual, whose put waits until Put has driven the
+    /// motors there. C defect: the program took the soft Theta's echo for a
+    /// request, so the put came back before Put, and Moving stayed up.
+    async fn a_waited_wavelength_in_manual(self, lambda: f64) {
+        let r = local(self.prog, &self.axes, "").await;
+        r.ready(0.0).await;
+        let sin = lambda * (r.f(self.prog.theta) / 57.29577951308232).sin() / r.f(self.prog.lambda);
+        let degrees = sin.asin() * 57.29577951308232;
+        let put = self.callback_of(&r, self.prog.lambda, lambda).await;
+        r.until("its angle shown", |r| {
+            (r.f(self.prog.theta) - degrees).abs() < 1e-3
+        })
+        .await;
+        r.idle().await;
+        r.put(self.prog.put, 1.0).await;
+        let done = task::timeout(fact_budget::FACT_BUDGET, put).await;
+        done.unwrap_or_else(|_| panic!("never complete: {}", r.shown()))
+            .unwrap();
+        assert!((self.at(&r) - degrees).abs() < 1e-3, "{}", r.shown());
+        r.rests().await;
+        assert!(
+            (r.f(self.prog.lambda) - lambda).abs() < 1e-4,
+            "{}",
+            r.shown()
+        );
+    }
+
+    /// C defect: with the readback a step beside the angle, E and wavelength
+    /// computed from it were put again and again, and Moving went up each time.
+    async fn a_wavelength_a_step_beside(mut self, lambda: f64) {
+        self.axes[0].mres = 1e-3;
+        let (r, _) = self.start().await;
+        r.put(self.prog.lambda, lambda).await;
+        r.until("the motors there", |r| {
+            let sin = (self.at(r) / 57.29577951308232).sin();
+            (r.f(self.prog.lambda) - lambda).abs() < 1e-4
+                && (sin / (r.f(self.prog.theta) / 57.29577951308232).sin() - 1.0).abs() < 1e-3
+        })
+        .await;
+        r.rests().await;
+        let mut moving = DbSubscription::subscribe(&r.ioc, self.prog.moving)
+            .await
+            .unwrap();
+        let mut told = 0;
+        for _ in 0..10 {
+            r.idle().await;
+            told += std::iter::from_fn(|| moving.try_recv_event().ok()).count();
+        }
+        assert!(told <= 1, "Moving told {told} times: {}", r.shown());
+    }
+
     async fn a_put_callback_in_a_move(self) {
         let (r, _) = self.on_the_way().await;
         let put = self.put_callback(&r, 10.5).await;
@@ -5394,6 +5445,8 @@ cases! {
     kohzu_soft_a_stop_with_a_lattice_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:A", 0.01);
     kohzu_soft_a_stop_with_a_soft_limit_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
     kohzu_soft_a_put_callback_in_a_move: kohzu_soft().free().a_put_callback_in_a_move();
+    kohzu_soft_a_waited_wavelength_in_manual: kohzu_soft().free().a_waited_wavelength_in_manual(0.8);
+    kohzu_soft_a_wavelength_a_step_beside: kohzu_soft().free().a_wavelength_a_step_beside(0.82);
     kohzu_soft_a_put_callback_over_a_stop: kohzu_soft().free().a_put_callback_over_a_stop();
     kohzu_soft_a_switch_met_with_a_request_waiting: kohzu_soft().a_switch_met_with_a_request_waiting();
     kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_at_the_drive_with_a_request_waiting("M:m:ThetaSet");

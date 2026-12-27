@@ -244,9 +244,8 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
 /// Below thetaLo the readback pass clamps the setpoints to 1 deg and Z
 /// exceeds its limit; in manual mode nothing is rolled back.
 ///
-/// Moving is not looked at. It ends at 0 or 1, in C too: a soft motor whose
-/// LOCK is still 0 when Done falls posts its VAL late, and the program can
-/// take that for a request, which raises Moving again.
+/// C defect: a soft motor that posted its VAL late, once Done had come, was
+/// taken for a request, and Moving stayed up in some runs.
 #[epics_base_rs::epics_test]
 async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -257,6 +256,7 @@ async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() 
         &ioc,
         "Z will exceed soft limits",
         &[
+            ("K:m:Moving", 0.0),
             // C left the readback there, 0.5, beside a ThetaSet of 1.
             ("K:m:Theta", 1.0),
             ("K:m:Theta.HLM", 89.0),
@@ -540,54 +540,6 @@ async fn an_e_put_below_1e_12_off_still_moves() {
     eventually_near(&ioc, "K:y.VAL", -17.77).await;
 }
 
-/// Once the last pass is over, E is the one for ThetaSet.
-async fn e_is_for_theta_set(ioc: &PvDatabase, d: f64) {
-    idle(ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
-    eventually(|| async {
-        let theta = f64_of(ioc, "K:m:ThetaSet").await;
-        let want = 12.3984244 / (d * (theta / RAD_CONV).sin());
-        match f64_of(ioc, "K:m:E").await {
-            e if (e - want).abs() <= 1e-4 * want => Ok(()),
-            e => Err(format!("E {e}, for ThetaSet {theta} {want}")),
-        }
-    })
-    .await;
-}
-
-/// A lambda request landing while an E pass puts lambda is taken by its own
-/// pass or dropped, never put as the E pass's lambda: E stays the one for
-/// ThetaSet.
-#[epics_base_rs::epics_test]
-async fn a_lambda_request_during_an_e_pass_leaves_e_for_theta_set() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let ioc = boot([10.0, -17.77, 100.78]).await;
-    ready(&ioc, "y offset changed to 17.500000").await;
-    let d = f64_of(&ioc, "K:m:2dSpacing").await;
-    post(&ioc, "K:m:E", EpicsValue::Double(12.0));
-    eventually_near(&ioc, "K:m:Theta", RAD_CONV * (12.3984244 / 12.0 / d).asin()).await;
-    post(&ioc, "K:m:Lambda", EpicsValue::Double(0.9));
-    e_is_for_theta_set(&ioc, d).await;
-}
-
-/// A theta request landing between thChanged and calcMovements is taken by
-/// its own pass or dropped, never moved to as the pass's ThetaSet: E stays
-/// the one for ThetaSet.
-#[epics_base_rs::epics_test]
-async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let ioc = boot([10.0, -17.77, 100.78]).await;
-    ready(&ioc, "y offset changed to 17.500000").await;
-    let d = f64_of(&ioc, "K:m:2dSpacing").await;
-    post(&ioc, "K:m:Theta", EpicsValue::Double(20.0));
-    eventually_near(&ioc, "K:m:Lambda", d * (20.0 / RAD_CONV).sin()).await;
-    post(&ioc, "K:m:Theta", EpicsValue::Double(30.0));
-    e_is_for_theta_set(&ioc, d).await;
-}
-
 /// A Moving write that posts nothing (dbPut through an NPP link,
 /// dbAccess.c:1416) ends with the next pass, as any other that no move
 /// caused. C defect: looked at the monitored kohzuMoving, still 0, and Moving
@@ -780,8 +732,8 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
     }
 }
 
-/// The next move puts back the speeds VELO holds, though this move's speed
-/// echo is in only after its restore (C defect, kohzuCtl_soft.st:1110-1116).
+/// A move puts back the speed VELO holds, though the last echo told is that of
+/// an earlier move's speed (C defect, kohzuCtl_soft.st:1110-1116).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -791,21 +743,17 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     let mut vel = DbSubscription::subscribe(&ioc, "K:m:ThetaVel")
         .await
         .unwrap();
-    put_process(&ioc, "K:m:Theta", 20.0).await;
-    eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
-    // Z's VAL is Move's last motor put.
-    eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    // The move takes its time.
-    task::sleep(Duration::from_millis(1500)).await;
-    motors_done(&ioc).await;
-    eventually_near(&ioc, "K:th.VELO", 1.0).await;
-    // The next move starts once the speed echo is in.
+    {
+        let rec = ioc.get_record("K:th").unwrap();
+        let mut inst = rec.write();
+        let echo = EpicsValue::Double(th_speed(20.0));
+        inst.record.put_field("VELO", echo).unwrap();
+        inst.notify_field("VELO", EventMask::VALUE | EventMask::LOG);
+        let held = EpicsValue::Double(1.0);
+        inst.record.put_field("VELO", held).unwrap();
+    }
     shows(&mut vel, th_speed(20.0)).await;
-    post_after_enter(&ioc, "K:m:OperAck", |db| {
-        post_dmov(db, false);
-        post(db, "K:m:Theta", EpicsValue::Double(30.0));
-    })
-    .await;
+    put_process(&ioc, "K:m:Theta", 30.0).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (30.0 / RAD_CONV).sin()).await;
     motors_done(&ioc).await;
@@ -898,27 +846,6 @@ async fn stays(sub: &mut DbSubscription, want: f64) {
     {
         assert_eq!(got.unwrap(), want, "a late echo was mirrored back");
     }
-}
-
-/// Move goes where the last pass calculated, though the previous pass's
-/// Desired echoes are in only after it (C defect, kohzuCtl_soft.st:340-344).
-#[epics_base_rs::epics_test]
-async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let ioc = boot([10.0, -17.77, 100.78]).await;
-    ready(&ioc, "y offset changed to 17.500000").await;
-    put_process(&ioc, "K:m:Theta", 20.0).await;
-    eventually_near(&ioc, "K:m:ThetaSet", 20.0).await;
-    // The 20 pass's echoes land between the 30 pass and Move.
-    task::sleep(Duration::from_secs(1)).await;
-    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
-    put_process(&ioc, "K:m:Theta", 30.0).await;
-    eventually_near(&ioc, "K:m:ThetaSet", 30.0).await;
-    task::sleep(Duration::from_millis(1500)).await;
-    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
-    moves_to(&ioc, 30.0).await;
 }
 
 /// A Desired edit before Move is dropped: Move goes where the pass

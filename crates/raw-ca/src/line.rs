@@ -1,15 +1,18 @@
-//! The line between a program and the IOC its records are in. It can be cut,
-//! also at a put of one PV, and leave the reads of others without a value.
+//! The line between a program and the IOC its records are in. It can be cut
+//! or fall silent, also at a put of one PV, and leave the reads of others
+//! without a value.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_ca_rs::protocol::{
-    CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_WRITE, CaHeader,
+    CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_WRITE,
+    CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
@@ -18,10 +21,18 @@ pub struct Line(Arc<Mutex<State>>);
 struct State {
     /// `None` while the line is cut.
     circuits: Option<Vec<TcpStream>>,
-    /// The PV at whose next put it is cut.
-    cut_at: Option<String>,
+    /// The PV at whose next put it ends, and how.
+    ends_at: Option<(String, End)>,
     /// The PVs whose reads are answered with an error.
     unread: Vec<String>,
+    /// The PV that connects behind the others.
+    late: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum End {
+    Cut,
+    Silent,
 }
 
 /// The PVs of a circuit, by the client's number and by the server's.
@@ -41,8 +52,9 @@ impl Line {
     pub fn lay([line, server]: [u16; 2]) -> Self {
         let state = Arc::new(Mutex::new(State {
             circuits: Some(Vec::new()),
-            cut_at: None,
+            ends_at: None,
             unread: Vec::new(),
+            late: None,
         }));
         let near = UdpSocket::bind((HOST, line)).unwrap();
         let on = state.clone();
@@ -65,7 +77,12 @@ impl Line {
     /// Is cut at the next put of `pv`, which the server does not hear. One of 1
     /// does not count: Moving is put to it again and again.
     pub fn cut_at_a_put_of(&self, pv: &str) {
-        self.0.lock().unwrap().cut_at = Some(pv.to_owned());
+        self.0.lock().unwrap().ends_at = Some((pv.to_owned(), End::Cut));
+    }
+
+    /// The same, but the circuit stays: the server hears nothing more on it.
+    pub fn silent_at_a_put_of(&self, pv: &str) {
+        self.0.lock().unwrap().ends_at = Some((pv.to_owned(), End::Silent));
     }
 
     pub fn is_cut(&self) -> bool {
@@ -77,9 +94,14 @@ impl Line {
         self.0.lock().unwrap().unread = pvs.iter().map(|pv| pv.to_string()).collect();
     }
 
+    /// `pv` connects behind the others from now on.
+    pub fn late(&self, pv: &str) {
+        self.0.lock().unwrap().late = Some(pv.to_owned());
+    }
+
     pub fn mend(&self) {
         let mut state = self.0.lock().unwrap();
-        state.cut_at = None;
+        state.ends_at = None;
         state.circuits.get_or_insert_default();
     }
 }
@@ -188,15 +210,28 @@ fn asks(
             CA_PROTO_CREATE_CHAN => {
                 let pv = String::from_utf8_lossy(&said[CaHeader::SIZE..]);
                 let pv = pv.trim_end_matches('\0').to_owned();
+                let late = on.lock().unwrap().late.as_ref() == Some(&pv);
                 names.lock().unwrap().asked.insert(header.cid, pv);
+                if late {
+                    let mut far = far.try_clone()?;
+                    thread::spawn(move || {
+                        // not-a-wait: how far behind the others it connects.
+                        thread::sleep(Duration::from_millis(50));
+                        far.write_all(&said)
+                    });
+                    continue;
+                }
             }
-            CA_PROTO_WRITE => {
+            CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY => {
                 let mut state = on.lock().unwrap();
-                if pv.is_some()
-                    && state.cut_at == pv
+                if let Some((at, end)) = &state.ends_at
+                    && Some(at) == pv.as_ref()
                     && !said[CaHeader::SIZE..].starts_with(&[0, 1])
                 {
-                    state.cut();
+                    match end {
+                        End::Cut => state.cut(),
+                        End::Silent => state.ends_at = None,
+                    }
                     return Ok(());
                 }
             }

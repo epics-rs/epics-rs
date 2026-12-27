@@ -2,9 +2,7 @@
 //! can be cut.
 
 use super::*;
-use line::Line;
-
-mod line;
+use raw_ca::line::{self, Line};
 
 struct Far {
     r: Rig,
@@ -86,7 +84,7 @@ impl Scene {
         let tid = (self.prog.start)(&_client).expect("the program starts");
         let r = Rig {
             prog: self.prog,
-            motors: if ioc.get_pv(&format!("{}.VAL", self.prog.motors[0])).is_ok() {
+            motors: if ioc.get_pv(format!("{}.VAL", self.prog.motors[0])).is_ok() {
                 ioc.clone()
             } else {
                 _client.clone()

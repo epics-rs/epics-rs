@@ -750,8 +750,8 @@ record(calc, "T1") { field(INPB, "U") }"#,
     });
 }
 
-/// `T` leaves this IOC before the second pass of `V`. `PV` comes to it before
-/// that and leaves it as its put waits.
+/// `T` and a name of `U` leave this IOC before the second pass of `V`. `PV` comes to it before
+/// the third and leaves it as its put waits.
 #[cfg(tokio_backend)]
 #[test]
 fn a_target_that_leaves_the_ioc_waits_for_no_ca_put_to_it() {
@@ -760,22 +760,55 @@ fn a_target_that_leaves_the_ioc_waits_for_no_ca_put_to_it() {
             r#"
 record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
 record(ao, "FIRST") { field(OUT, "U.A CA") field(FLNK, "V") }
-record(fanout, "V") { field(LNK1, {pva:"PV"}) field(LNK2, {pva:"T"}) }
-record(calc, "U") { }
+record(fanout, "V") { field(LNK1, {pva:"PV"}) field(LNK2, {pva:"T"}) field(LNK3, {pva:"OLD"}) }
+record(calc, "U") { alias("OLD") }
 record(calc, "T") { field(INPB, "U") }"#,
         )
         .await;
         ioc.db.process_record("FIRST").await.unwrap();
-        ioc.leaves(&["PV", "T"]).await;
-        ioc.db.add_pv("PV", EpicsValue::Long(0)).await.unwrap();
-        assert!(ioc.db.remove_record("T").await);
+        ioc.leaves(&["PV", "T", "OLD"]).await;
+        for name in ["T", "OLD"] {
+            assert!(ioc.db.remove_record(name).await);
+        }
         ioc.db.process_record("STRANGER").await.unwrap();
         until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
         ioc.db.process_record("FIRST").await.unwrap();
-        ioc.stays(&["PV", "T", "T"], "behind U").await;
+        let mut left = vec!["PV", "T", "OLD", "PV", "T", "OLD"];
+        ioc.leaves(&left).await;
+        ioc.db.add_pv("PV", EpicsValue::Long(0)).await.unwrap();
+        ioc.db.process_record("FIRST").await.unwrap();
+        left.extend(["T", "OLD"]);
+        ioc.stays(&left, "behind U").await;
         ioc.db.remove_simple_pv("PV").await.unwrap();
-        ioc.leaves(&["PV", "T", "T", "PV"]).await;
+        left.push("PV");
+        ioc.leaves(&left).await;
         ioc.go_on.send(()).unwrap();
+    });
+}
+
+/// `PV.X` is a PV of this IOC, and no field of a record. `T` goes by two names.
+#[cfg(tokio_backend)]
+#[test]
+fn a_put_goes_to_what_serves_its_channel() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
+record(ao, "FIRST") { field(OUT, "PV.X CA") field(FLNK, "V") }
+record(fanout, "V") { field(LNK1, {pva:"T"}) field(LNK2, {pva:"AWAY"}) }
+record(ao, "OTHER") { field(OUT, {pva:"T_TOO"}) }
+record(calc, "T") { alias("T_TOO") }"#,
+        )
+        .await;
+        ioc.db.add_pv("PV.X", EpicsValue::Long(0)).await.unwrap();
+        ioc.db.process_record("STRANGER").await.unwrap();
+        until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        ioc.stays(&["AWAY"], "behind PV.X").await;
+        ioc.db.process_record("OTHER").await.unwrap();
+        ioc.stays(&["AWAY"], "behind the put to T").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["AWAY", "PV.X", "T", "T_TOO"]).await;
     });
 }
 

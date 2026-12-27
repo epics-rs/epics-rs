@@ -9,12 +9,14 @@ use crate::server::record::{
 use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::filters::ChannelName;
-use super::link_put_queue::TargetAt;
+use super::link_put_queue::{Serves, TargetAt};
 use super::link_set::LinkDbfType;
 use super::link_set::QueuedValue;
 use super::processing::ProcStack;
 use super::record_lock::InFrame;
-use super::{ChainPuts, PutTarget, PvDatabase, SelmKind, SelmResult, select_link_indices_ex};
+use super::{
+    ChainPuts, PutTarget, PvDatabase, PvEntry, SelmKind, SelmResult, select_link_indices_ex,
+};
 
 /// The `record[.FIELD]` name a link target is addressed by in the local
 /// database — the name with the channel filter already removed.
@@ -6632,20 +6634,31 @@ impl PvDatabase {
     /// The target of the puts of an external link named `name`.
     fn link_put_target(&self, name: &[u8]) -> PutTarget {
         let puts = &self.inner.link_puts;
-        puts.put_target(name, |record| self.link_target_at(record))
+        puts.put_target(name, |channel| self.link_target_at(channel))
     }
 
-    fn link_target_at(&self, record: &[u8]) -> TargetAt {
-        match self.record_or_alias(record) {
-            Some(rec) => TargetAt::Record(rec.lock_record().clone()),
-            None if self.simple_pv_named(record) => TargetAt::Pv,
-            None => TargetAt::Away,
-        }
+    fn link_target_at(&self, channel: &[u8]) -> Option<Serves> {
+        let (entry, channel) = self.channel_entry_no_resolve(channel)?;
+        Some(match entry {
+            PvEntry::Simple(pv) => Serves {
+                name: pv.name.clone(),
+                record: None,
+                at: TargetAt::Pv,
+            },
+            PvEntry::Record(rec) => Serves {
+                name: channel.record,
+                record: Some(rec.name().clone()),
+                at: TargetAt::Record(rec.lock_record().clone()),
+            },
+        })
     }
 
     /// A record, alias or simple PV has come or gone.
     pub(super) fn link_targets_moved(&self) {
-        (self.inner.link_puts).targets_moved(|record| self.link_target_at(record));
+        (self.inner.link_puts).targets_moved(|name| {
+            self.link_target_at(name)
+                .map_or(TargetAt::Away, |serves| serves.at)
+        });
     }
 
     /// The lset's `scanForward` handle stored in an external forward link, so

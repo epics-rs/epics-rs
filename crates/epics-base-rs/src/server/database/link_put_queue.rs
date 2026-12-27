@@ -80,6 +80,7 @@ use super::link_set::{
     DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, QueuedValue, StagedValue,
 };
 use crate::server::record::{ForwardSlot, PVAJSON_IDENTITY_SEP};
+use crate::types::RecordName;
 
 /// The channel an external link addresses: the scheme of the one lset it
 /// belongs to, the name that lset is addressed with, and the link itself.
@@ -422,6 +423,9 @@ struct TargetCell {
     last: AtomicU64,
     /// Used under [`LinkPutQueue::lines`].
     at: parking_lot::Mutex<TargetAt>,
+    /// The target of the record's own name, of one that an alias names: it
+    /// keeps the order of the puts to both.
+    record: Option<PutTarget>,
 }
 
 impl std::fmt::Debug for PutTarget {
@@ -431,7 +435,7 @@ impl std::fmt::Debug for PutTarget {
 }
 
 /// Where a link's name leads.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) enum TargetAt {
     /// Out of this database, or to a group.
     #[default]
@@ -441,14 +445,24 @@ pub(super) enum TargetAt {
     Pv,
 }
 
+/// What serves the channel of a link in this database.
+pub(super) struct Serves {
+    /// The record, alias or PV the channel names.
+    pub name: RecordName,
+    /// The record's own name.
+    pub record: Option<RecordName>,
+    pub at: TargetAt,
+}
+
 impl PutTarget {
     /// The `ca` place the next `pva` put to the target, one of `chain`, stays
     /// behind, and the later ones of the chain with it: puts to a target leave
     /// in the order they were staged in, whichever chain has `ca` puts to wait
     /// for.
     fn behind(&self, chain: &mut ChainPuts) -> u64 {
-        chain.last_ca = chain.last_ca.max(self.0.last.load(Ordering::Relaxed));
-        self.0.last.store(chain.last_ca, Ordering::Relaxed);
+        let last = &self.0.record.as_ref().unwrap_or(self).0.last;
+        chain.last_ca = chain.last_ca.max(last.load(Ordering::Relaxed));
+        last.store(chain.last_ca, Ordering::Relaxed);
         chain.last_ca
     }
 
@@ -983,8 +997,8 @@ struct QueueInner {
     /// Puts whose turn came and that are not finished, by
     /// [`PutTurn::number`].
     in_flight: HashMap<u64, InFlight>,
-    /// By the record or group its puts name.
-    targets: HashMap<Box<[u8]>, PutTarget>,
+    /// By the record, alias, PV or group its puts name.
+    targets: HashMap<RecordName, PutTarget>,
     /// Links whose plain put the lset makes wait: a target that does not take
     /// puts gets one at a time, then the latest.
     held: std::collections::HashSet<LinkKey>,
@@ -1098,16 +1112,39 @@ impl QueueInner {
 
     /// The target of the puts to `channel`.
     fn target_of<'a>(&mut self, channel: &'a Channel) -> &'a PutTarget {
-        (channel.link).put_target(|| self.put_target(&channel.name, |_| TargetAt::Away))
+        (channel.link).put_target(|| self.put_target(&channel.name, |_| None))
     }
 
-    /// The target of the puts of a link named `name`, `at` where that leads.
-    fn put_target(&mut self, name: &[u8], at: impl FnOnce(&[u8]) -> TargetAt) -> PutTarget {
-        let record = name
-            .split(|&byte| byte == b'.' || char::from(byte) == PVAJSON_IDENTITY_SEP)
-            .next()
-            .unwrap_or_default();
-        if let Some(target) = self.targets.get(record) {
+    /// [`LinkPutQueue::put_target`]. A channel that nothing `serves` is that of
+    /// a field elsewhere.
+    fn put_target(
+        &mut self,
+        name: &[u8],
+        serves: impl FnOnce(&[u8]) -> Option<Serves>,
+    ) -> PutTarget {
+        fn before(end: char, name: &[u8]) -> &[u8] {
+            let mut parts = name.split(|&byte| char::from(byte) == end);
+            parts.next().unwrap_or_default()
+        }
+        let channel = before(PVAJSON_IDENTITY_SEP, name);
+        let Serves { name, record, at } = serves(channel).unwrap_or_else(|| Serves {
+            name: before('.', channel).into(),
+            record: None,
+            at: TargetAt::Away,
+        });
+        let record = record
+            .filter(|record| *record != name)
+            .map(|record| self.target_named(record, at.clone(), None));
+        self.target_named(name, at, record)
+    }
+
+    fn target_named(
+        &mut self,
+        name: RecordName,
+        at: TargetAt,
+        record: Option<PutTarget>,
+    ) -> PutTarget {
+        if let Some(target) = self.targets.get(&*name) {
             return target.clone();
         }
         if self.targets.len() == self.targets.capacity() {
@@ -1115,10 +1152,11 @@ impl QueueInner {
                 .retain(|_, target| Arc::strong_count(&target.0) > 1);
         }
         let target = PutTarget(Arc::new(TargetCell {
-            at: parking_lot::Mutex::new(at(record)),
+            at: parking_lot::Mutex::new(at),
+            record,
             ..TargetCell::default()
         }));
-        self.targets.insert(record.into(), target.clone());
+        self.targets.insert(name, target.clone());
         target
     }
 }
@@ -1383,10 +1421,14 @@ impl LinkPutQueue {
         }
     }
 
-    /// The target of the puts of a link named `name`; `at` tells where the name
-    /// of a record or group leads.
-    pub(super) fn put_target(&self, name: &[u8], at: impl FnOnce(&[u8]) -> TargetAt) -> PutTarget {
-        self.inner.lock().put_target(name, at)
+    /// The target of the puts of a link named `name`; `serves` tells what
+    /// serves a channel in this database.
+    pub(super) fn put_target(
+        &self,
+        name: &[u8],
+        serves: impl FnOnce(&[u8]) -> Option<Serves>,
+    ) -> PutTarget {
+        self.inner.lock().put_target(name, serves)
     }
 
     /// A name leads elsewhere, `at` says where: so may the links' targets.
@@ -3331,7 +3373,7 @@ mod tests {
 
     fn forward_slot(q: &LinkPutQueue, name: &'static str, log: &Log) -> ForwardSlot {
         let slot = ForwardSlot::default();
-        slot.bind(q.put_target(name.as_bytes(), |_| TargetAt::Away), || {
+        slot.bind(q.put_target(name.as_bytes(), |_| None), || {
             Box::new(Forwards(name, log.clone()))
         });
         slot
@@ -3698,7 +3740,7 @@ mod tests {
             ] {
                 let q = next_queue();
                 for name in [b"A", b"B", b"P"] {
-                    q.put_target(name, |_| TargetAt::Away);
+                    q.put_target(name, |_| None);
                 }
                 let here = |names: &[u8]| {
                     q.targets_moved(|name| {
@@ -3823,8 +3865,12 @@ mod tests {
         let q = next_queue();
         for name in [b"A", b"B", b"C", b"T", b"U"] {
             q.put_target(name, |_| match name {
-                b"C" | b"U" => TargetAt::Pv,
-                _ => TargetAt::Away,
+                b"C" | b"U" => Some(Serves {
+                    name: name.as_slice().into(),
+                    record: None,
+                    at: TargetAt::Pv,
+                }),
+                _ => None,
             });
         }
         let run = |keys: &[LinkKey]| {

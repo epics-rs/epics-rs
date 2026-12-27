@@ -105,14 +105,19 @@ fn after_boot(rig: &Rig) -> Vec<String> {
     rig.hsc.seen()[BOOT_SEEN.len()..].to_vec()
 }
 
-/// Wait until a command starting with `prefix` has been sent after init,
-/// then give a command that should not follow the time to show.
-async fn sent(rig: &Rig, prefix: &str) {
+/// Wait until a command starting with `prefix` has been sent after init.
+/// hBusy is 1 before the move is sent, and a stop put in between drops it.
+async fn out(rig: &Rig, prefix: &str) {
     assert!(
         eventually(|| after_boot(rig).iter().any(|c| c.starts_with(prefix))).await,
         "no {prefix:?} in {:?}",
         after_boot(rig)
     );
+}
+
+/// [`out`], then give a command that should not follow the time to show.
+async fn sent(rig: &Rig, prefix: &str) {
+    out(rig, prefix).await;
     quiet().await;
 }
 
@@ -2433,8 +2438,7 @@ async fn puts_are_sent_once(site: &str) {
     v_at(&rig, 0.5, 0.0).await;
     rig.hsc.set("H-1", |m| m.busy_polls = 1000);
     put_hsc(&rig, "r", "3").await;
-    settled(&rig, &[("hBusy", 1.0)]).await;
-    quiet().await;
+    sent(&rig, "!H-1 M 1400 2000").await;
     rig.hsc.set("H-1", |m| m.busy_polls = 0);
     put_hsc(&rig, "l", "1").await;
     h_at(&rig, 1.0, 3.0).await;
@@ -2651,7 +2655,7 @@ async fn a_lost_stop_is_sent_again() {
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
     put_hsc(&rig, "l", "1.5").await;
-    settled(&rig, &[("hBusy", 1.0)]).await;
+    out(&rig, "!H-1 M").await;
     rig.hsc.lose("!ALL K");
     put_hsc(&rig, "stop", "1").await;
     h_at(&rig, 1.5, 2.0).await;
@@ -2668,7 +2672,7 @@ async fn a_move_after_a_lost_stop_goes_on() {
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 8)).await;
     put_hsc(&rig, "l", "1.5").await;
-    settled(&rig, &[("hBusy", 1.0)]).await;
+    out(&rig, "!H-1 M").await;
     rig.hsc.lose("!ALL K");
     put_hsc(&rig, "stop", "1").await;
     settled(&rig, &[("stop", 0.0)]).await;

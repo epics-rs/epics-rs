@@ -153,11 +153,11 @@ short pos;
 ** the blades, fPos, E:local, useMono and the bank, in a state set that waits
 ** for nothing, so in the order they come, and says what they ask for:
 ** - The first event of a PV after each connect is where it is: nobody asked for
-**   that. (A PV that goes and comes faster than ss links looks is not seen to
-**   have gone.)
-** - A later one that brings something else than known or knownPos, which are
-**   what the program itself puts, is an operator's. Until the first calculation
-**   the program puts neither, and each is.
+**   that.
+** - A later one that brings what is known asks for nothing: the program put it,
+**   an alarm came or went, or the IOC was gone too shortly for ss links to see
+**   it. One that brings something else is an operator's; after such a gap that
+**   can be wrong.
 ** - The last one counts: a position or the blades, an energy or the mono. Of
 **   two at once it is the blades, and the mono.
 ** What is asked waits for the bank and for the first calculation: until then
@@ -275,7 +275,7 @@ void takeShown(void)
 void judgeLocal(void)
 {
 	int    i, best, n;
-	double bestLeft, last;
+	double bestLeft, last, was;
 
 	n = 0;
 	missed = 0;
@@ -283,9 +283,9 @@ void judgeLocal(void)
 	efClear(localPosted_mon);
 	efClear(displayPosted_mon);
 	takeShown();
-	while (pvGetQ(localPosted)) {
+	for (was = localPosted; pvGetQ(localPosted); was = localPosted) {
 		takeShown();
-		if (!n++ && AWAY(LOCAL)) continue;
+		if ((!n++ && AWAY(LOCAL)) || SAME(localPosted,was)) continue;
 		best = NO_WAY;
 		for (i = 0; i < nShown; i++) {
 			if (cost[i] <= best) {
@@ -329,11 +329,13 @@ void posIs(int at)
 	knownPos = at;
 }
 
-/* Not the first event since the connect: later */
-#define HEAR(_VAR_,_BIT_) { \
+/* later: not the first event since the connect, and something else than _WAS_ */
+#define HEAR(_VAR_,_BIT_,_WAS_) { \
 	efClear(_VAR_##_mon); \
+	was = _WAS_; \
 	while (pvGetQ(_VAR_)) { \
-		if ((linked | event) & (_BIT_)) later |= (_BIT_); \
+		if (((linked | event) & (_BIT_)) && _VAR_ != was) later |= (_BIT_); \
+		was = _VAR_; \
 		event |= (_BIT_); \
 	} \
 }
@@ -342,18 +344,18 @@ void posIs(int at)
 void asked(int last)
 {
 	%{epicsGuard<epicsMutex> look(meeting);}%
-	int up, event, first, later, differ;
+	int up, event, first, later, differ, was;
 
 	up = CONNECTED;
 	judgeLocal();
 	event = heard<<5;
 	later = 0;
-	HEAR(filpos,FPOS)
-	HEAR(b1,1)
-	HEAR(b2,2)
-	HEAR(b3,4)
-	HEAR(b4,8)
-	HEAR(monoPosted,SWITCH)
+	HEAR(filpos,FPOS,knownPos)
+	HEAR(b1,1,known & 1)
+	HEAR(b2,2,known>>1 & 1)
+	HEAR(b3,4,known>>2 & 1)
+	HEAR(b4,8,known>>3 & 1)
+	HEAR(monoPosted,SWITCH,monoPosted)
 	event |= efTestAndClear(bankctl_mon)<<7;
 	first = event & ~linked;
 	if (up & ~linked & SHOWS) efSet(moved);
@@ -368,13 +370,11 @@ void asked(int last)
 		}
 		knownPos = -1;
 	}
-	if (later & FPOS) {
-		if (calculated && filpos == knownPos) {
-			efSet(posted);
-		} else if (LEGAL_POS(filpos)) {
-			efClear(bladesAsked);
-			efSet(posAsked);
-		}
+	if (calculated && (event & FPOS) && filpos == knownPos) {
+		efSet(posted);
+	} else if ((later & FPOS) && LEGAL_POS(filpos)) {
+		efClear(bladesAsked);
+		efSet(posAsked);
 	}
 	if (event & FPOS) knownPos = filpos;
 	differ = event & (BLADES ^ known);

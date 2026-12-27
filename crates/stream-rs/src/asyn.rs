@@ -1430,6 +1430,12 @@ impl Inner {
             _ if poll => 0.0,
             _ => secs(reply_timeout_ms),
         };
+        // An I/O Intr record has its input by callback alone. Where the port
+        // calls back what it reads, a read of the `@init` gives a copy, or
+        // what the read of another left above the driver, and waits on for the
+        // answer until this.
+        let copied = (!poll && client.keeps_old_input() && port.calls_back_octets())
+            .then(|| deadline_from_now(duration_from_secs(timeout)));
         let mut wait_for_reply = true;
         let mut drains = false;
         loop {
@@ -1451,6 +1457,17 @@ impl Inner {
                 Ok(()) => (AsynStatus::Success, String::new()),
                 Err(e) => (e.status(), e.message()),
             };
+            // Nothing where more is only asked for, or no time is left, is a
+            // time-out, also from a driver that calls it a success, as the UDP
+            // server port does.
+            if status == AsynStatus::Success
+                && buffer.is_empty()
+                && taken_back == 0
+                && eom_reason.is_empty()
+                && (poll || timeout == 0.0)
+            {
+                status = AsynStatus::Timeout;
+            }
             let heard = self.heard();
             let (io_action, connected, superseded, between) = {
                 let state = self.state.lock();
@@ -1495,9 +1512,14 @@ impl Inner {
                 status = AsynStatus::Success;
                 silent = timeout;
             }
+            if copied.is_some() && status != AsynStatus::Success {
+                buffer.clear();
+            }
+            let own = io_action == IoAction::Read && !heard && !superseded;
+            let copy = copied.filter(|_| own && status == AsynStatus::Success);
             match status {
                 AsynStatus::Success => {
-                    if io_action != IoAction::Read || heard || superseded {
+                    if !own || copy.is_some() {
                         debug!(
                             format!(
                                 "AsynDriverInterface::readHandler({}): AsyncRead poll: \
@@ -1719,9 +1741,10 @@ impl Inner {
                 self.client_name
             ));
             let left = secs(read_timeout_ms) - silent;
-            timeout = match self.state.lock().stands(wait) {
+            timeout = match (copy, self.state.lock().stands(wait)) {
                 _ if drains => 0.0,
-                Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due) => {
+                (Some(due), _) => secs_until(due),
+                (None, Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due)) => {
                     left.min(secs_until(due))
                 }
                 _ => left,

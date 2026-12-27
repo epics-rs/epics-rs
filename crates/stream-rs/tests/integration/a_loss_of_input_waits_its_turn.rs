@@ -33,6 +33,10 @@ fn with_ioc(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
 
 fn waits_in(ioc: &Ioc, state: &str) {
     wait_until(state, || ioc.report("REC", state));
+    if state == "AsyncMode" {
+        // the end of the first read is an event, which would part the pieces
+        ioc.driver(Ioc::port_idle);
+    }
 }
 
 /// `first`, more zeros than are kept, and `last`, which is lost.

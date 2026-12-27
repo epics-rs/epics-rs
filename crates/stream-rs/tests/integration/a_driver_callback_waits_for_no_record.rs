@@ -52,8 +52,9 @@ pub(super) const PORT: &str = "DEV";
 /// is read, `LATE` before one that is there for a read which has time, `PAUSE`
 /// before those there for a read which has 10 s, `TALK` before a line that comes
 /// at each read from then on, `COUNT1` before the lines 1, 2, … that come at
-/// each, with time or none, in two pieces, `ENDLESS` before an `x` at each; the
-/// next comes behind `HEARD` when `REC` has
+/// each, with time or none, in two pieces, `ENDLESS` before an `x` at each,
+/// `NOTHING` a success without a byte, as a UDP server port's, and the last one
+/// at each read from then on; the next comes behind `HEARD` when `REC` has
 /// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
 /// 96 MiB of `x`, as much as each read takes.
@@ -65,6 +66,7 @@ struct Dev {
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
     long: usize,
+    owes: Option<Vec<u8>>,
     read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
     refuses: bool,
@@ -85,6 +87,9 @@ impl PortDriver for Dev {
     }
     fn base_mut(&mut self) -> &mut PortDriverBase {
         &mut self.base
+    }
+    fn calls_back_octets(&self) -> bool {
+        self.base.octet_interrupt_process || self.owes.is_some()
     }
     fn connect(&mut self, user: &AsynUser) -> AsynResult<()> {
         if std::mem::take(&mut self.refuses) {
@@ -122,9 +127,11 @@ impl PortDriver for Dev {
         if data == b"B\n" {
             self.asked = true;
         }
-        // `Q` as `P`, but only the read itself gives the pieces
-        if let [first @ (b'P' | b'Q'), pieces @ ..] = data {
+        // `Q` as `P`, but only the read itself gives the pieces, and `U` with
+        // the driver to call each back as the next read comes
+        if let [first @ (b'P' | b'Q' | b'U'), pieces @ ..] = data {
             self.base.octet_interrupt_process = *first == b'P';
+            self.owes = (*first == b'U').then(Vec::new);
             self.pieces = pieces.split(|c| *c == b'|').map(<[u8]>::to_vec).collect();
         }
         if data == b"A;" {
@@ -140,6 +147,11 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let time = user.timeout.unwrap_or_default();
         *self.read_time.lock().unwrap() = time;
+        if let Some(owed @ [_, ..]) = self.owes.as_deref() {
+            let owed = octet(std::str::from_utf8(owed).unwrap());
+            self.owes = Some(Vec::new());
+            self.base.interrupts.notify(owed);
+        }
         if self.pieces.front().is_some_and(|piece| piece == b"LONG") {
             if self.long < 96 << 20 {
                 buf.fill(b'x');
@@ -172,6 +184,15 @@ impl PortDriver for Dev {
             let (_counts, pause) = channel::<()>();
             // not-a-wait: the pace of the device
             let _ = pause.recv_timeout(Duration::from_millis(1));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
+            if self.pieces.len() > 1 {
+                self.pieces.pop_front();
+            }
+            let (_empty, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+            return OctetReadResult::ok(0, EomReason::empty());
         }
         if self.pieces.front().is_some_and(|piece| piece == b"ENDLESS") {
             self.pieces.push_front(b"x".to_vec());
@@ -228,6 +249,9 @@ impl PortDriver for Dev {
             buf[..read.len()].copy_from_slice(read);
             if !rest.is_empty() {
                 self.pieces.push_front(rest.to_vec());
+            }
+            if let Some(owed) = &mut self.owes {
+                owed.extend_from_slice(read);
             }
             return OctetReadResult::ok(read.len(), EomReason::empty());
         }
@@ -361,6 +385,7 @@ pub(super) async fn ioc_on(
         called_back: false,
         pieces: VecDeque::new(),
         long: 0,
+        owes: None,
         read_time: read_time.clone(),
         reads: reads.clone(),
         refuses: false,

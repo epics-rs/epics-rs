@@ -356,6 +356,7 @@ fn a_connection_lost_before_the_init() {
     }
     let protocol = "p { in \"%s\"; @init { out \"I\"; } }";
     with_ioc(CYCLE, protocol, async |ioc| {
+        no_auto_connect(ioc);
         listens(ioc);
         keeps_and(ioc, "1\n2\n", |port| {
             port.submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
@@ -3546,6 +3547,7 @@ fn a_line_that_ends_before_the_lock(ends: Ends) {
 fn a_line_that_ends_behind_the_output(ends: Ends) {
     begun_before_the_lock(ends, "event(4) 100000;", async |ioc| {
         release(ioc);
+        sent(ioc, "F H F");
         at_the_init(ioc);
         piece(ioc, "\n");
         go_on(ioc);
@@ -3606,4 +3608,137 @@ both_ends! {
     a_line_that_ends_behind_the_init
     a_line_begun_behind_an_old_one
     a_poll_behind_unread_lines
+}
+
+/// Another protocol reads `pieces` as the new connection comes: the record has
+/// each piece by callback, and its `@init` finds the lines that one left.
+fn another_protocol_leaves(ends: Ends, pieces: &str, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let run = "in \"%s\"; event(4) 100000;";
+    let h = format!("h {{ ExtraInput = Ignore; out \"{pieces}\"; in \"%s\"; }}");
+    let first = format!("{h} p {{ {run} @init {{ out \"QHELLO\"; }} }}");
+    with_lines_and(ends, &[CYCLE, H].concat(), &first, async |ioc| {
+        let protocol = ends.settings(&format!("{h} p {{ {run} {init} }}"));
+        ioc.reload("REC", &protocol, "").output();
+        listens(ioc);
+        ioc.put("H", "PROC", "1");
+        go(ioc).await;
+    });
+}
+
+fn what_another_protocol_leaves(ends: Ends, pieces: &str, init: &str, values: &[&str]) {
+    another_protocol_leaves(ends, pieces, init, async |ioc| {
+        shows_all(ioc, 1, values).await;
+    });
+}
+
+fn lines_that_another_protocol_leaves(ends: Ends) {
+    let pieces = "PAGAIN1\\n|2\\n3\\n4\\n|HELLO\\n5";
+    what_another_protocol_leaves(ends, pieces, GREETED, &["1", "2", "3", "4", "5"]);
+}
+
+fn an_open_line_that_another_protocol_leaves(ends: Ends) {
+    let pieces = "PAGAIN1\\n|2\\n3\\n4|5\\nHELLO\\n6";
+    what_another_protocol_leaves(ends, pieces, GREETED, &["1", "2", "3", "45", "6"]);
+}
+
+/// The emptying before the `@init`'s output ends between two of the lines.
+fn a_line_that_the_emptying_leaves(ends: Ends) {
+    let init = "WriteTimeout = 0; @init { out \"PHELLO\\n5\"; in \"HELLO\"; }";
+    let pieces = "PAGAIN1\\n|2\\n3\\n\\n4";
+    what_another_protocol_leaves(ends, pieces, init, &["1", "2", "3", "", "4", "5"]);
+}
+
+/// They take none of the answer's time.
+fn an_answer_long_after_what_the_emptying_leaves(ends: Ends) {
+    let init = "WriteTimeout = 0; ReplyTimeout = 100000; ReadTimeout = 500;
+        @init { out \"PPAUSE|HELLO\\n5\"; in \"HELLO\"; }";
+    let pieces = "PAGAIN1\\n|2\\n3\\n4";
+    what_another_protocol_leaves(ends, pieces, init, &["1", "2", "3", "4", "5"]);
+}
+
+/// A time-out gives what is left of a line again.
+fn no_answer_behind_what_the_emptying_leaves(ends: Ends) {
+    let init = format!("WriteTimeout = 0; {SLOW} @init {{ out \"S\"; in \"HELLO\"; }}");
+    let pieces = "PAGAIN1\\n|2\\n3\\n45|TIMEOUT|6";
+    another_protocol_leaves(ends, pieces, &init, async |ioc| {
+        ioc.until("REC.STAT", TIMEOUT).await;
+        ioc.until("N", "1").await;
+        shows_all(ioc, 2, &["1", "2", "3", "456"]).await;
+    });
+}
+
+/// A driver that calls its input back itself may do so behind the read.
+fn lines_read_before_their_callback(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    hears(ends, run, GREETED, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UHELLO\n5\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        shows_all(ioc, 1, &["5"]).await;
+        piece(ioc, "6\n");
+        shows_all(ioc, 2, &["6"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// Reads of nothing, each called a success, come before the answer.
+fn a_late_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    hears(ends, run, GREETED, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING|NOTHING|HELLO\n5\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        shows_all(ioc, 1, &["5"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// A poll ends behind its input, too.
+fn a_poll_of_a_driver_that_never_times_out(ends: Ends) {
+    let run = "PollPeriod = 10; in \"%s\"; event(4) 100000;";
+    hears(ends, run, "", async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"P7\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        shows_all(ioc, 1, &["7"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// Nothing at all comes, and the driver never calls that a time-out.
+fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    let init = "ReplyTimeout = 50; @init { in \"HELLO\"; }";
+    hears(ends, run, init, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        ioc.until("REC.STAT", TIMEOUT).await;
+        piece(ioc, "1\n");
+        shows_all(ioc, 2, &["1"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+both_ends! {
+    lines_read_before_their_callback
+    a_late_answer_from_a_driver_that_never_times_out
+    a_poll_of_a_driver_that_never_times_out
+    no_answer_from_a_driver_that_never_times_out
+    lines_that_another_protocol_leaves
+    an_open_line_that_another_protocol_leaves
+    a_line_that_the_emptying_leaves
+    an_answer_long_after_what_the_emptying_leaves
+    no_answer_behind_what_the_emptying_leaves
 }

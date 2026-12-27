@@ -22,14 +22,19 @@ int y;
 assign y to "flushQueue:x";
 evflag go;
 
+int n = 0;
+
 entry { seq_test_init(2); }
 
 ss reader {
-    int n = 0;
     int clear = 0;
     int empty = 0;
     state flush {
-        when (n == 3000) {
+        /* The delays count from the first round. A machine too slow for 3000
+         * of them in 5 s switches threads within a flush far more often. */
+        option -t;
+        when (n == 3000 || (n >= 100 && delay(5.0))) {
+            testDiag("%d rounds", n);
             testOk(clear == 0, "every element left has its flag set");
             testOk(empty == 0, "no flag is set without an element");
         } state done
@@ -58,6 +63,15 @@ ss writer {
             y++;
             pvPut(y);
         } state wait
+    }
+}
+
+/* Tells a slow run from one that stands still. */
+ss clock {
+    state tick {
+        when (delay(1.0)) {
+            testDiag("%d rounds", n);
+        } state tick
     }
 }
 

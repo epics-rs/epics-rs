@@ -580,7 +580,7 @@ impl PvaLinkResolver {
             rec.read().common.scan == epics_base_rs::server::record::ScanType::Passive
         });
         if passive || !passive_only {
-            db_handle.scan_once(record);
+            db_handle.scan_once_behind_no_chain(record);
         }
     }
 

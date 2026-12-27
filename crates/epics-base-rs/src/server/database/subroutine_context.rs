@@ -6,6 +6,7 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 
 use super::{ChainPuts, ProcStack, ProcessCallback, PvDatabase, PvDatabaseInner};
+use crate::server::record::RecordCell;
 use crate::types::RecordName;
 
 /// The database a record lives in, held weakly so the record never keeps it
@@ -43,6 +44,21 @@ impl SubroutineContext<'_> {
     /// The record's database, or `None` once it is gone.
     pub fn db(&self) -> Option<PvDatabase> {
         self.db.upgrade()
+    }
+
+    /// C `scanOnce(precord)` of any record from the routine. Its run stays
+    /// behind the CA puts of the chain that called the routine, which
+    /// [`PvDatabase::scan_once`] knows of the record itself only.
+    pub fn scan_once(&self, name: &[u8]) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        let (Some((_, own)), Some((_, cell))) =
+            (db.lookup_record(self.name), db.lookup_record(name))
+        else {
+            return;
+        };
+        db.scan_once_behind(&cell, own.came_with.puts());
     }
 
     /// C `prec->dpvt` as the type the INAM routine stored, or `None` when it
@@ -92,20 +108,32 @@ impl PvDatabase {
     /// A request once the scan has stopped is never run, as C `scanStop`
     /// ends `onceTask` behind what was queued before it (`dbScan.c:179-181`,
     /// :717).
+    ///
+    /// The record asks for itself: its PVA puts then stay behind the CA puts
+    /// of the chains that have come to it. A routine asks for another record
+    /// through [`SubroutineContext::scan_once`], and who asks for no chain,
+    /// through [`Self::scan_once_behind_no_chain`].
     pub fn scan_once(&self, name: &[u8]) {
-        self.scan_once_behind(name, ChainPuts::default());
+        if let Some((_, cell)) = self.lookup_record(name) {
+            self.scan_once_behind(&cell, cell.came_with.puts());
+        }
     }
 
-    /// [`Self::scan_once`] on behalf of a run with `puts` behind it.
-    pub(super) fn scan_once_behind(&self, name: &[u8], puts: ChainPuts) {
-        let Some((record, cell)) = self.lookup_record(name) else {
-            return;
-        };
+    /// [`Self::scan_once`] for what no processing chain has brought about, as a
+    /// monitor's event: no CA put holds up the run's PVA puts.
+    pub fn scan_once_behind_no_chain(&self, name: &[u8]) {
+        if let Some((_, cell)) = self.lookup_record(name) {
+            self.scan_once_behind(&cell, ChainPuts::default());
+        }
+    }
+
+    /// [`Self::scan_once`] by the chain with `puts` behind it.
+    pub(super) fn scan_once_behind(&self, cell: &Arc<RecordCell>, puts: ChainPuts) {
         self.scan_control().admit_once(|| {
             let Some(ticket) = cell.queue_once(puts) else {
                 return;
             };
-            let db = self.clone();
+            let (db, record) = (self.clone(), cell.name().clone());
             crate::runtime::task::background_scan_once_record(Box::new(move || {
                 let mut visited = ProcStack::behind(ticket.start());
                 let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);

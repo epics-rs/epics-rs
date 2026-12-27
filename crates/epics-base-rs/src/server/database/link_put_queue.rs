@@ -3715,6 +3715,42 @@ mod tests {
         assert!(no_place_is_left(&q));
     }
 
+    /// Boundary: the same, of a place that waited behind no `ca` put before.
+    #[test]
+    fn a_third_value_that_never_waited_leaves_no_later_than_a_forward_behind_it() {
+        let q = LinkPutQueue::default();
+        let slot = forward_slot(&q, "T", &Log::default());
+        let run = |ca, v| {
+            let run = &mut ChainPuts::default();
+            for key in [key(ca), pva_key("T.A")] {
+                q.stage_put(key, EpicsValue::Long(v), PutWaiter::None, None, run);
+            }
+        };
+        run("A", 1);
+        run("B", 2);
+        let [mut a, mut first, mut b] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+        a.pass();
+        b.pass();
+        let (_, mut third) = q.take_ready().expect("ready");
+        let other = &mut ChainPuts::default();
+        q.stage_put(key("C"), EpicsValue::Long(1), PutWaiter::None, None, other);
+        q.stage_forward(&slot, other);
+        let [mut c, forward] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+        let took = |time| q.lines.lock().behind.spent += time;
+        took(BEHIND_CA_LIMIT / 2);
+        run("D", 3);
+        let (_, d) = q.take_ready().expect("ready");
+        took(BEHIND_CA_LIMIT / 2);
+        c.pass();
+        assert!(reached(&first));
+        first.pass();
+        assert!(!reached(&forward) && reached(&third));
+        third.pass();
+        assert!(reached(&forward));
+        drop((d, forward));
+        assert!(no_place_is_left(&q));
+    }
+
     /// Boundary: a third value moves places back out of the line, one of them
     /// at its limit already or by then: that counts on from the first wait.
     #[test]

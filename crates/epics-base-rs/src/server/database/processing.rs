@@ -1908,8 +1908,9 @@ impl AsyncDbHandle {
         }
     }
 
-    /// C `scanOnce(prec)`: process `name` once, after the caller lets go of
-    /// it, with no Passive gate. No-op if the database is gone.
+    /// C `scanOnce(prec)`: process `name`, the caller's own record, once,
+    /// after the caller lets go of it, with no Passive gate
+    /// ([`PvDatabase::scan_once`]). No-op if the database is gone.
     pub fn scan_once(&self, name: &str) {
         if let Some(db) = self.db() {
             db.scan_once(name.as_bytes());
@@ -2083,7 +2084,7 @@ impl AsyncDbHandle {
             );
             return IoIntrRun::Owed;
         }
-        let scan_once = hold_for(&db, &rec, |held| {
+        let asks_behind = hold_for(&db, &rec, |held| {
             let action = f(held);
             {
                 let mut instance = held.rec.write();
@@ -2097,14 +2098,16 @@ impl AsyncDbHandle {
             match action {
                 IoIntrAction::Process => {
                     let _ = held.db_process(rec.name());
-                    false
+                    None
                 }
-                IoIntrAction::ScanOnce => true,
-                IoIntrAction::Skip => false,
+                // An event of its own: behind what `f` put, not behind the
+                // chains that came to the record.
+                IoIntrAction::ScanOnce => Some(held.visited.borrow().puts()),
+                IoIntrAction::Skip => None,
             }
         });
-        if scan_once {
-            db.scan_once(rec.name().as_ref());
+        if let Some(puts) = asks_behind {
+            db.scan_once_behind(&rec, puts);
         }
         IoIntrRun::Ran
     }
@@ -10381,7 +10384,7 @@ impl PvDatabase {
             }
         };
         if needs_rpro {
-            self.scan_once_behind(name, guard.rec.unframed().came_with.puts());
+            self.scan_once(name);
         }
     }
 
@@ -11100,13 +11103,13 @@ impl PvDatabase {
                         // the process lands after the putting thread leaves
                         // `dbPutField` and releases the record gate this call is
                         // still holding.
-                        self.scan_once_behind(record_name, rec.unframed().came_with.puts());
+                        self.scan_once(record_name);
                     }
                 }
                 ProcessAction::ConsumeRpro => {
                     let rpro = std::mem::take(&mut rec.write().common.rpro);
                     if rpro != 0 {
-                        self.scan_once_behind(record_name, rec.unframed().came_with.puts());
+                        self.scan_once(record_name);
                     }
                 }
                 ProcessAction::WriteDbLinkNotify { link_field, value } => {

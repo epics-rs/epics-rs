@@ -581,8 +581,8 @@ impl MotorRecord {
 
     /// The only way a readback becomes a target after init: never that of a
     /// moving axis, nor one that cannot be read. A command whose first status is
-    /// still to come may move the axis yet, so there it stays owed, and it ends
-    /// no stop.
+    /// still to come may move the axis yet, so there it stays owed, as it does in
+    /// a settle delay, which has nothing to retry then, and it ends no stop.
     pub(super) fn settle_place(&mut self) {
         let phase = self.internal.sent.phase;
         if matches!(phase, Phase::Stopping | Phase::Left)
@@ -590,7 +590,7 @@ impl MotorRecord {
             && !self.readback_fails()
         {
             self.sync_positions();
-            if phase == Phase::Stopping || !self.at_rest() {
+            if phase == Phase::Stopping || !self.at_rest() || self.settles() {
                 self.internal.sent.phase = phase;
             }
             self.mark(m::DIFF | m::RDIF);

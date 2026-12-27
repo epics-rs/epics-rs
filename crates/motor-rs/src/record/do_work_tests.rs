@@ -4326,6 +4326,36 @@ fn a_position_to_load_behind_a_stop_waits_for_go() {
     assert_eq!(axis.pass(), [Load(-3.0)]);
 }
 
+/// Under Stop or Pause a target waits with DMOV 1, as one put at rest does.
+#[test]
+fn a_target_put_behind_a_stop_sent_ahead_of_the_first_status_waits_for_go() {
+    for (puts, retries, delay) in [vec![("SPMG", STOP)], vec![("STOP", 1), ("SPMG", PAUSE)]]
+        .into_iter()
+        .flat_map(|puts| [0, 3].map(|retries| (puts.clone(), retries)))
+        .flat_map(|(puts, retries)| [0.0, 1.0].map(|delay| (puts.clone(), retries, delay)))
+    {
+        let case = format!("{puts:?}, RTRY {retries}, DLY {delay}");
+        let mut axis = Axis::new();
+        axis.set("RTRY", retries);
+        axis.write("DLY", delay);
+        axis.write("VAL", 5.0);
+        assert_eq!(axis.pass(), [Move(5.0)], "{case}");
+        for (field, value) in puts {
+            axis.set(field, value);
+            axis.pass();
+        }
+        axis.write("VAL", -3.0);
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(axis.stopped(0.0), [], "{case}");
+        if delay != 0.0 {
+            assert_eq!(delay_over(&mut axis, 0.0), [], "{case}");
+        }
+        assert_eq!((axis.val(), axis.rec.stat.dmov), (-3.0, 1), "{case}");
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [Move(-3.0)], "{case}");
+    }
+}
+
 /// DOL gives what the STOP gave up, so it is no new order.
 #[test]
 fn a_loop_closed_while_a_stop_slows_the_axis_moves_nothing() {

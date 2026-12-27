@@ -123,10 +123,12 @@ impl MotorRecord {
 
     /// The end of every stop: what drives the record now, and not at the STOP,
     /// says what the last target is until the next order, one that waits
-    /// already included.
-    pub(super) fn end_stop(&mut self) {
+    /// already included. Returns whether the motion was over before: what is
+    /// left of it here is a place, a target like any other.
+    pub(super) fn end_stop(&mut self) -> bool {
+        let over = self.internal.sent.is_over();
         if self.internal.sent.phase != Phase::Stopping {
-            return;
+            return over;
         }
         let driven = self.closed_loop_dol_collection();
         if !driven {
@@ -138,6 +140,7 @@ impl MotorRecord {
         if driven {
             self.internal.sent.phase = Phase::Dropped;
         }
+        over
     }
 
     /// C postProcess (815-1033), the one end of a commanded motion whatever
@@ -484,9 +487,10 @@ impl MotorRecord {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
         let newer = self.newer_target_admitted() && !self.end_put_again();
-        self.end_stop();
+        let mut over = self.end_stop();
         if newer {
             self.leave_for_newer_target();
+            over = !self.can_accept_command() && self.internal.sent.is_over();
         } else {
             self.settle_place();
         }
@@ -500,12 +504,11 @@ impl MotorRecord {
         // (`rcnt < rtry` here); C `maybeRetry` has NO `rdbd > 0`
         // condition — RDBD is kept >= |MRES| by `enforceMinRetryDeadband`,
         // and when RDBD is 0 `fabs(diff) >= 0` is trivially true.
-        let sent = &self.internal.sent;
         // A jog request that waits ends no motion: with DMOV 1 none is retried.
         // Nor is a target of DOL's that is given up, whatever has moved the axis.
         let kept = matches!(self.internal.dol, Some(dol) if dol.order != DolOrder::Open);
-        let stood = sent.phase == Phase::Short && (self.stat.dmov != 0 || kept);
-        let over = sent.is_over() || stood && !newer;
+        let stood = self.internal.sent.phase == Phase::Short && (self.stat.dmov != 0 || kept);
+        let over = over || stood && !newer;
         let settled = diff < self.retry.rdbd;
         if !over && !settled && self.retry.rtry != 0 {
             let counted = (1..=self.retry.rtry).contains(&self.retry.rcnt);

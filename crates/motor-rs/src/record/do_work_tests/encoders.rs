@@ -74,6 +74,7 @@ impl Counters {
         let conv = &self.axis.rec.conv;
         let (mres, eres) = (conv.mres, conv.eres);
         for &command in sent {
+            self.orders.push(format!("-> {command:?}"));
             match command {
                 Move(to) if self.axis.rec.use_relative_moves() => {
                     let distance = to - self.axis.rec.pos.drbv;
@@ -151,11 +152,30 @@ impl Counters {
         self.poll();
     }
 
+    /// The delay that runs is over, and the poll it asks for comes in.
+    fn delay(&mut self) {
+        if !self.axis.rec.stat.mip.contains(MipFlags::DELAY_REQ) {
+            return;
+        }
+        self.orders.push("delay".into());
+        let expired = self.axis.rec.next_delay_id.wrapping_sub(1);
+        self.axis.state.lock().unwrap().expired_delay_id = Some(expired);
+        let sent = self.axis.enabled_pass();
+        self.take(&sent);
+        self.poll();
+    }
+
     fn settle(&mut self) {
         for _ in 0..40 {
             self.end();
             if self.to.is_none() {
                 self.end();
+            }
+            // A delay a load held up begins behind its answer.
+            for _ in 0..2 {
+                if self.to.is_none() {
+                    self.delay();
+                }
             }
             if self.to.is_none() {
                 return;
@@ -256,21 +276,25 @@ fn a_target_held_where_one_new_resolution_shows_the_axis_is_gone_to() {
 #[test]
 fn an_axis_with_an_encoder_keeps_its_place_and_target_beside_new_resolutions() {
     let mut draw = random(0x510e_527f_ade6_82d1);
-    let mut loads = 0;
+    let (mut loads, mut stops) = (0, 0);
     for order in 0..8000 {
         let encoded = [One, Ratio][order % 2];
         let rtry = [0, 10][draw(2)];
         let mut axis = Counters::new(encoded, rtry);
+        axis.write("DLY", [0.0, 0.5][draw(2)]);
+        let backlash = [0.0, 0.5][draw(2)];
+        axis.write("BDST", backlash);
         let mut target = 0.0;
         for _ in 0..3 + draw(5) {
             let free = axis.axis.rec.can_accept_command() && axis.axis.common.disa == 0;
-            match draw(9) {
+            match draw(11) {
                 0..=2 => {
                     target = f64::from(draw(161) as i32 - 80) / 10.0;
                     let field = ["VAL", "DVAL"][draw(2)];
                     axis.write(field, target);
-                    // Without retries a Pause ends the move, as in C.
-                    if free && rtry > 0 && draw(2) == 0 {
+                    // Without retries, or ahead of a last leg, a Pause ends the
+                    // move, as in C.
+                    if free && rtry > 0 && backlash == 0.0 && draw(2) == 0 {
                         axis.half();
                         axis.switch("SPMG", 1);
                     }
@@ -293,6 +317,46 @@ fn an_axis_with_an_encoder_keeps_its_place_and_target_beside_new_resolutions() {
                     axis.switch("SYNC", 1);
                     axis.settle();
                     target = axis.place;
+                }
+                6..=7 if free => {
+                    axis.settle();
+                    target = f64::from(draw(161) as i32 - 80) / 10.0;
+                    axis.write("VAL", target);
+                    while axis.to.is_some() {
+                        axis.end();
+                    }
+                    let mres = [0.02, 0.01, 0.005][draw(3)];
+                    let mut puts = [("MRES", mres), ("ERES", mres)];
+                    if draw(2) == 0 {
+                        puts.reverse();
+                    }
+                    let (at, stop) = (draw(3), STOPS[draw(STOPS.len())]);
+                    let mut ordered = false;
+                    for n in 0..3 {
+                        for &(field, value) in stop.iter().filter(|_| n == at) {
+                            axis.switch(field, value);
+                            target = axis.place;
+                        }
+                        // Dropped where no Go or Move is behind the stop, and it
+                        // waits for the end of a delay.
+                        let waits = axis.axis.rec.stat.mip.contains(MipFlags::DELAY_REQ);
+                        if n >= at && stop.len() > 1 && (n == 2 || waits) && draw(3) == 0 {
+                            target = f64::from(draw(161) as i32 - 80) / 10.0;
+                            axis.write("VAL", target);
+                            ordered = true;
+                        }
+                        if let Some(&(field, value)) = puts.get(n) {
+                            axis.write(field, value);
+                        }
+                        match draw(4) {
+                            0 => axis.end(),
+                            1 if !ordered => axis.delay(),
+                            _ => {}
+                        }
+                    }
+                    axis.settle();
+                    axis.switch("SPMG", GO);
+                    stops += 1;
                 }
                 _ => {
                     axis.settle();
@@ -329,7 +393,7 @@ fn an_axis_with_an_encoder_keeps_its_place_and_target_beside_new_resolutions() {
         );
         assert_eq!(rec.stat.dmov, 1, "{orders}");
     }
-    assert!(loads > 8000, "{loads}");
+    assert!(loads > 8000 && stops > 4000, "{loads} {stops}");
 }
 
 /// The encoder tells where the axis is, whatever is loaded, in SET mode or for a
@@ -374,5 +438,134 @@ fn an_encoder_no_load_sets_brings_the_axis_to_the_target() {
         assert!(near(dial, target), "{dial} for {target}: {orders}");
         assert!(near(dial, axis.encoder * rec.conv.eres), "{dial}: {orders}");
         assert_eq!((rec.stat.dmov, rec.retry.miss), (1, 0), "{orders}");
+    }
+}
+
+/// STOP alone, and what may follow it in the same settle delay.
+const STOPS: [&[(&str, i16)]; 6] = [
+    &[("STOP", 1)],
+    &[("SPMG", STOP)],
+    &[("SPMG", STOP), ("SPMG", GO)],
+    &[("SPMG", STOP), ("SPMG", MOVE)],
+    &[("STOP", 1), ("SPMG", MOVE)],
+    &[("STOP", 1), ("SPMG", PAUSE), ("SPMG", GO)],
+];
+
+/// A status comes in after each stop, after each resolution and ahead of the
+/// delay's end, or does not.
+const POLLS: [[bool; 3]; 8] = [
+    [false, false, false],
+    [false, false, true],
+    [false, true, false],
+    [false, true, true],
+    [true, false, false],
+    [true, false, true],
+    [true, true, false],
+    [true, true, true],
+];
+
+/// The stop ahead of `puts`, between or behind them.
+fn stopped_beside_new_resolutions(
+    axis: &mut Counters,
+    stop: &[(&str, i16)],
+    puts: &[(&str, f64)],
+    at: usize,
+    polls: [bool; 3],
+) {
+    for n in 0..=puts.len() {
+        for &(field, value) in stop.iter().filter(|_| n == at) {
+            axis.switch(field, value);
+            if polls[0] {
+                axis.end();
+            }
+        }
+        if let Some(&(field, value)) = puts.get(n) {
+            axis.write(field, value);
+            if polls[1] {
+                axis.end();
+            }
+        }
+    }
+    if polls[2] {
+        axis.end();
+    }
+    // A delay the load held up begins behind its answer.
+    for _ in 0..3 {
+        axis.delay();
+        axis.end();
+    }
+}
+
+#[test]
+fn a_move_stopped_in_its_settle_delay_is_not_retried_beside_new_resolutions() {
+    const PUTS: [&[(&str, f64)]; 4] = [
+        &[("MRES", 0.05), ("ERES", 0.05)],
+        &[("ERES", 0.05), ("MRES", 0.05)],
+        &[("MRES", 0.05)],
+        &[("MRES", 0.02)],
+    ];
+    // What ends the move on the way: nothing, a Pause or a STOP, behind which no
+    // other has to come.
+    const WAYS: [&[(&str, i16)]; 3] = [&[], &[("SPMG", PAUSE)], &[("STOP", 1)]];
+    for (delay, backlash) in [(0.0, 0.0), (0.0, 0.5), (0.5, 0.0), (0.5, 0.5)] {
+        for (way, encoded) in WAYS.iter().flat_map(|way| [(*way, One), (*way, Ratio)]) {
+            let stops = STOPS.iter().chain((way == WAYS[2]).then_some(&WAYS[0]));
+            for (stop, puts) in stops.flat_map(|stop| PUTS.map(|puts| (stop, puts))) {
+                for (at, polls) in (0..=puts.len()).flat_map(|n| POLLS.map(|polls| (n, polls))) {
+                    let mut axis = Counters::new(encoded, 3);
+                    axis.write("DLY", delay);
+                    axis.write("BDST", backlash);
+                    axis.write("VAL", 10.0);
+                    for &(field, value) in way {
+                        axis.half();
+                        axis.switch(field, value);
+                    }
+                    while axis.to.is_some() {
+                        axis.end();
+                    }
+                    axis.end();
+                    let (rests, counted) = (axis.place, axis.axis.rec.retry.rcnt);
+                    let stood = i16::from(delay == 0.0 && way != WAYS[1]);
+                    assert_eq!(axis.axis.rec.stat.dmov, stood);
+                    stopped_beside_new_resolutions(&mut axis, stop, puts, at, polls);
+                    axis.switch("SPMG", GO);
+                    axis.end();
+                    let rec = &axis.axis.rec;
+                    let retried = rec.retry.rcnt > counted;
+                    let shown = (axis.to, axis.place, rec.stat.dmov, retried);
+                    assert_eq!(shown, (None, rests, 1, false), "{:?}", axis.orders);
+                    if puts.len() == 2 && at != 1 {
+                        let ends = (rec.pos.val, rec.pos.rbv);
+                        assert_eq!(ends, (rests, rests), "{:?}", axis.orders);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The place put again behind the stop is a target the axis stands at.
+#[test]
+fn a_put_of_its_place_does_not_move_an_axis_stopped_in_its_settle_delay() {
+    for (encoded, backlash) in [(One, 0.0), (One, 0.5), (Ratio, 0.0), (Ratio, 0.5)] {
+        for (stop, field) in STOPS
+            .iter()
+            .flat_map(|stop| [(stop, "VAL"), (stop, "DVAL")])
+        {
+            for polls in POLLS {
+                let mut axis = Counters::new(encoded, 3);
+                axis.write("DLY", 0.5);
+                axis.write("BDST", backlash);
+                axis.write("VAL", 10.0);
+                while axis.to.is_some() {
+                    axis.end();
+                }
+                axis.end();
+                let puts = [(field, 10.0), ("MRES", 0.02)];
+                stopped_beside_new_resolutions(&mut axis, stop, &puts, 0, polls);
+                let shown = (axis.to, axis.place, axis.axis.rec.retry.rcnt);
+                assert_eq!(shown, (None, 10.0, 0), "{:?}", axis.orders);
+            }
+        }
     }
 }

@@ -304,7 +304,7 @@ impl RequestCell {
     }
 
     /// The part of [`Self::cancel`] that waits for nothing.
-    fn unqueue(&self) -> bool {
+    pub fn unqueue(&self) -> bool {
         let was_queued = {
             let mut slot = self.lock();
             let was_queued = slot.state.is_queued() && self.token.cancel();
@@ -895,7 +895,8 @@ impl QueueTimer {
 /// sets under a lock the writes take too and hands them over after it. C
 /// holds the port lock across both, so the set of the later section is the
 /// one that stays; here a write can come between, and an [`AsOf`] set from
-/// before it is dropped where the port would store it.
+/// before it is dropped where the port would store it. Written on the port's
+/// thread only: of sets still in its queue, each is to reach the clients.
 #[derive(Debug, Default)]
 pub struct ParamWrites {
     writes: Mutex<Writes>,
@@ -919,6 +920,7 @@ impl ParamWrites {
         writes.count += 1;
         AsOf {
             at: writes.count,
+            recorded: false,
             writes: Arc::clone(self),
         }
     }
@@ -929,12 +931,32 @@ impl ParamWrites {
 pub struct AsOf {
     writes: Arc<ParamWrites>,
     at: u64,
+    recorded: bool,
 }
 
 impl AsOf {
     /// Which of its [`ParamWrites`]' sections it is, counted up from 1.
     pub fn section(&self) -> u64 {
         self.at
+    }
+
+    /// The same date for sets that are writes themselves: the port records
+    /// each as it stores it.
+    pub fn recorded(self) -> Self {
+        Self {
+            recorded: true,
+            ..self
+        }
+    }
+
+    /// Whether the port, which asks as it comes to a set of this date, stores
+    /// it.
+    pub fn stores(&self, reason: usize, addr: i32) -> bool {
+        let stands = self.stands(reason, addr);
+        if stands && self.recorded {
+            self.record_write([(reason, addr)]);
+        }
+        stands
     }
 
     /// A write set `params`, `(reason, addr)` each, in this section.

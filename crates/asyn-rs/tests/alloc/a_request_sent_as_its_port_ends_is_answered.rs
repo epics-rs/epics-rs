@@ -1,8 +1,10 @@
 //! Requests sent around the end of their port are all refused, handles to the
 //! port still alive: the ones queued before it, the one whose send is under
-//! way, and the ones that come after it. The one in between is stalled in the
-//! growth of the queue, while the port's thread is inside its driver.
+//! way, and the ones that come after it. The one in between is stalled as it
+//! gets the memory for its message, while the port's thread is inside its
+//! driver.
 
+use std::ops::Range;
 use std::sync::{Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 
@@ -15,11 +17,13 @@ use asyn_rs::user::AsynUser;
 use epics_libcom_rs::runtime::task::block_on_sync;
 use fact_budget::FACT_BUDGET;
 
-/// Some are queued before the stalled one, and some are sent after the end.
 const WRITES: i32 = 64;
 
-/// The queue holds 32 requests, of more than this each, before it grows.
-const LARGER: usize = 33 * 128;
+/// How many are queued before the stalled one; some are sent after the end.
+const BEFORE: usize = 32;
+
+/// The size of its message; the place for its answer is larger.
+const REQUEST: Range<usize> = 256..384;
 
 struct Device {
     base: PortDriverBase,
@@ -71,11 +75,16 @@ fn the_ones_before_in_flight_and_after() {
         let mut writes: Vec<_> = (0..WRITES)
             .map(|v| Box::pin(sender.write_int32(val, 0, v)))
             .collect();
-        gate.arm_this_thread(LARGER);
         let mut cx = Context::from_waker(Waker::noop());
         let sent: Vec<_> = writes
             .iter_mut()
-            .map(|write| write.as_mut().poll(&mut cx))
+            .enumerate()
+            .map(|(n, write)| {
+                if n == BEFORE {
+                    gate.arm_this_thread_within(REQUEST);
+                }
+                write.as_mut().poll(&mut cx)
+            })
             .collect();
         for (sent, write) in sent.into_iter().zip(writes) {
             let _ = answered.send(match sent {
@@ -84,7 +93,7 @@ fn the_ones_before_in_flight_and_after() {
             });
         }
     });
-    gate.wait_stalled("no write grew the port's queue");
+    gate.wait_stalled("no write allocated");
 
     runtime.shutdown();
     drop(go);

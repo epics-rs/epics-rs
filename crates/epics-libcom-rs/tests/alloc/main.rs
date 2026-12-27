@@ -6,7 +6,7 @@
 #[global_allocator]
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
-mod an_answered_message_allocates_nothing;
+mod a_message_allocates_nothing;
 mod callback_cell_request_allocates_nothing;
 mod cfmt_formats_without_allocating;
 mod errlog_flush_waits_on_a_thread_local_event;

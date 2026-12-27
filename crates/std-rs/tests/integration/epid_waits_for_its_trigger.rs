@@ -109,6 +109,15 @@ impl Rig {
             .unwrap()
             .into_handle()
     }
+    /// The same, for a pass that ends in the call. Its answer may come after:
+    /// it is the low callback thread's (`dbNotify.c:470`).
+    async fn process_through(&self, trig: &str) {
+        let answer = self.process().await;
+        assert!(!self.busy(), "{trig}: waited on");
+        if let Some(answer) = answer {
+            given(answer).await;
+        }
+    }
     fn busy(&self) -> bool {
         self.db.get_record("E").unwrap().read().is_processing()
     }
@@ -128,11 +137,15 @@ impl Rig {
     /// The answer of a put callback, once the trigger's is given.
     async fn answered(&self, answered: PutCallback) {
         self.answer.add_permits(8);
-        task::timeout(fact_budget::FACT_BUDGET, answered)
-            .await
-            .expect("answered")
-            .unwrap();
+        given(answered).await;
     }
+}
+
+async fn given(answer: PutCallback) {
+    task::timeout(fact_budget::FACT_BUDGET, answer)
+        .await
+        .expect("answered")
+        .unwrap();
 }
 
 /// A bare name of no local record is a `CA_LINK` after `dbInitLink`
@@ -188,7 +201,7 @@ async fn a_refused_trigger_fails_the_pass_and_none_follows() {
     for trig in ["R:X", "R:X CA", r#"{pva:"R:X"}"#] {
         let r = rig(trig, PutAdmission::Refused, false).await;
         for cycle in [1.0, 2.0] {
-            assert!(r.process().await.is_none(), "{trig}: answered at once");
+            r.process_through(trig).await;
             r.db.sync_external_link_puts().await;
             for _ in 0..100 {
                 task::yield_now().await;
@@ -211,7 +224,7 @@ async fn a_refused_trigger_fails_the_pass_and_none_follows() {
 async fn a_local_trigger_is_done_in_its_pass() {
     for (trig, runs) in [("T.PROC", 1.0), (r#"{state:"red"}"#, 0.0), ("", 0.0)] {
         let r = rig(trig, PutAdmission::Connected, false).await;
-        assert!(r.process().await.is_none(), "{trig}: answered at once");
+        r.process_through(trig).await;
         assert_eq!(
             (r.number("E.CVAL"), r.number("F"), r.number("T")),
             (1.0, 1.0, runs),

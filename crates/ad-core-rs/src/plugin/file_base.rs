@@ -495,13 +495,23 @@ fn after_lines(mut lines: Vec<String>, e: ADError) -> ADError {
 /// [`NDPluginFileBase::set_writer`]; a base never told refuses to stream.
 pub trait FileIo {
     fn base(&mut self) -> &mut NDPluginFileBase;
-    fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R;
+    /// Leave for a step that this section of the port lock claims, asked for
+    /// before it changes anything.
+    fn leave(&mut self) -> ADResult<Leave> {
+        self.base().leave(false)
+    }
+    fn io<R>(&mut self, leave: Leave, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R;
     /// `f` with the port lock released: a frame is handed on so, for the
     /// plugin below may read this port.
     fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         f()
     }
 }
+
+/// That a file step may wait for the steps claimed before it; only
+/// [`FileIo::leave`] gives it.
+#[must_use]
+pub struct Leave(());
 
 /// A base and writer with no port lock between them.
 struct InPlace<'a> {
@@ -521,7 +531,7 @@ impl FileIo for InPlace<'_> {
         self.base
     }
 
-    fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
+    fn io<R>(&mut self, _: Leave, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
         f(self.writer)
     }
 }
@@ -1104,6 +1114,7 @@ impl NDPluginFileBase {
                 if from == (FrameFrom::WriteFile { capturing: false }) {
                     lock.base().refuse_unopened_stream(&array)?;
                 }
+                let leave = lock.leave()?;
                 // C's attrFileNameCheck (NDPluginFile.cpp:335, :530-576): a
                 // frame whose FilePluginFileName or FilePluginFileNumber
                 // renames the file closes the open one for its own. The
@@ -1114,11 +1125,12 @@ impl NDPluginFileBase {
                 // (:571), which a WriteFile leaves, so the next frame opens
                 // the open file again (:541-542); neither is copied, the
                 // count is kept.
-                let base = lock.base();
-                let renamed = base.name_from_attributes(&array);
-                let reclose = (renamed.file_name || renamed.file_number)
-                    .then(|| base.claim_close())
-                    .flatten();
+                let renamed = lock.base().name_from_attributes(&array);
+                let reclose = if renamed.file_name || renamed.file_number {
+                    Self::claim_close(lock)?
+                } else {
+                    None
+                };
                 let opening = match Self::claim_stream(lock, &array) {
                     Ok(opening) => opening,
                     // C has closed the old file before it makes the name
@@ -1131,14 +1143,14 @@ impl NDPluginFileBase {
                 // C checks the frame after the open, then neither writes it
                 // nor hands it on (NDPluginFile.cpp:333-342).
                 let valid = lock.base().frame_valid(&array);
-                let (closed, written) = lock.io(|w| {
+                let (closed, written) = lock.io(leave, |w| {
                     // C ignores closeFileBase's status here and its
                     // openFileBase sets WriteStatus back to OK (:570-572,
                     // :41-42): the renamed file is opened and written all
                     // the same, and the close leaves only its lines.
-                    let closed = reclose.as_ref().map_or(Ok(()), |close| close.run(w));
+                    let closed = reclose.as_ref().map_or(Ok(()), |(_, close)| close.run(w));
                     let written = match &opening {
-                        Some(path) => open_stream_file(w, num_capture, path, &array),
+                        Some((_, path)) => open_stream_file(w, num_capture, path, &array),
                         None => Ok(()),
                     }
                     .map(|()| {
@@ -1202,12 +1214,13 @@ impl NDPluginFileBase {
         array: &Arc<NDArray>,
         handed_on: &mut dyn FnMut(&Arc<NDArray>),
     ) -> ADResult<()> {
+        let leave = lock.leave()?;
         let base = lock.base();
         let num_capture = base.num_capture;
         base.name_from_attributes(array);
         let (write_path, final_path) = base.write_path(array)?;
         let mut ran = false;
-        let written = lock.io(|w| {
+        let written = lock.io(leave, |w| {
             write_one_file(
                 w,
                 num_capture,
@@ -1286,11 +1299,13 @@ impl NDPluginFileBase {
             };
             return (Err(err), true);
         }
-        if let Err(err) = lock.base().refuse_beside_stream("writeFileBase") {
-            return (Err(err), false);
-        }
+        let refused = lock.base().refuse_beside_stream("writeFileBase");
+        let leave = match refused.and_then(|()| lock.leave()) {
+            Ok(leave) => leave,
+            Err(err) => return (Err(err), false),
+        };
         let capture = lock.base().capture_id;
-        let flushed = Self::write_frames(lock, out, posted);
+        let flushed = Self::write_frames(lock, leave, out, posted);
         // NDPluginFile.cpp:328, unless a new capture has registered its own.
         let base = lock.base();
         if base.capture_id == capture {
@@ -1303,6 +1318,7 @@ impl NDPluginFileBase {
     /// C's multi-array open does (NDPluginFile.cpp:280).
     fn write_frames(
         lock: &mut impl FileIo,
+        leave: Leave,
         out: &NDArray,
         posted: &mut dyn FnMut(FlushStep<'_>),
     ) -> (ADResult<()>, bool) {
@@ -1350,7 +1366,7 @@ impl NDPluginFileBase {
             let mut frame_failed = false;
             let flushing = Arc::new(());
             lock.base().flushing = Arc::downgrade(&flushing);
-            let written = lock.io(|w| {
+            let written = lock.io(leave, |w| {
                 write_one_file(
                     w,
                     num_capture,
@@ -1381,12 +1397,14 @@ impl NDPluginFileBase {
         let mut last = Ok(());
         for arr in &frames {
             let start = Instant::now();
-            lock.base().name_from_attributes(arr);
-            let paths = lock.base().write_path(arr);
+            let paths = lock.leave().and_then(|leave| {
+                lock.base().name_from_attributes(arr);
+                Ok((leave, lock.base().write_path(arr)?))
+            });
             lock.base().post_opening(posted);
             let (mut ran, mut closes) = (false, None);
-            let written = paths.and_then(|(write_path, final_path)| {
-                lock.io(|w| {
+            let written = paths.and_then(|(leave, (write_path, final_path))| {
+                lock.io(leave, |w| {
                     write_one_file(
                         w,
                         num_capture,
@@ -1432,11 +1450,11 @@ impl NDPluginFileBase {
     /// so a frame arriving while the open runs queues behind it on the writer
     /// instead of opening a second file.
     pub fn open_stream_io(lock: &mut impl FileIo, array: &NDArray) -> ADResult<()> {
-        let Some(path) = Self::claim_stream(lock, array)? else {
+        let Some((leave, path)) = Self::claim_stream(lock, array)? else {
             return Ok(());
         };
         let (num_capture, capture) = (lock.base().num_capture, lock.base().capture_id);
-        let opened = lock.io(|w| open_stream_file(w, num_capture, &path, array));
+        let opened = lock.io(leave, |w| open_stream_file(w, num_capture, &path, array));
         if opened.is_err() && lock.base().capture_id == capture {
             lock.base().is_open = false;
         }
@@ -1447,7 +1465,7 @@ impl NDPluginFileBase {
     /// the path to open, with `is_open` claimed for it, or `None` when a file
     /// is already open or the writer holds one frame per file, which C never
     /// opens a stream file for (NDPluginFile.cpp:334, :478).
-    fn claim_stream(lock: &mut impl FileIo, array: &NDArray) -> ADResult<Option<PathBuf>> {
+    fn claim_stream(lock: &mut impl FileIo, array: &NDArray) -> ADResult<Option<(Leave, PathBuf)>> {
         if lock.base().is_open {
             return Ok(None);
         }
@@ -1472,10 +1490,11 @@ impl NDPluginFileBase {
         if let Some(why) = cannot_stream {
             return Err(ADError::UnsupportedConversion(why.into()));
         }
+        let leave = lock.leave()?;
         let base = lock.base();
         let (write_path, _) = base.write_path(array)?;
         base.is_open = true;
-        Ok(Some(write_path))
+        Ok(Some((leave, write_path)))
     }
 
     /// Force a file close. Safe to call when no file is open.
@@ -1490,36 +1509,43 @@ impl NDPluginFileBase {
     /// error instead of latching the plugin open against a file it can no
     /// longer write.
     pub fn close_stream_io(lock: &mut impl FileIo) -> ADResult<()> {
-        let close = lock.base().claim_close();
+        let close = Self::claim_close(lock)?;
         Self::run_close_io(lock, close)
     }
 
     /// The I/O half of [`Self::close_stream_io`].
-    pub(crate) fn run_close_io(lock: &mut impl FileIo, close: Option<StreamClose>) -> ADResult<()> {
-        close.map_or(Ok(()), |close| lock.io(|w| close.run(w)))
+    pub(crate) fn run_close_io(
+        lock: &mut impl FileIo,
+        close: Option<(Leave, StreamClose)>,
+    ) -> ADResult<()> {
+        close.map_or(Ok(()), |(leave, close)| lock.io(leave, |w| close.run(w)))
     }
 
     /// The decision half of [`Self::close_stream_io`], under the port lock:
     /// the open stream file's close, with `is_open` cleared for it.
-    pub(crate) fn claim_close(&mut self) -> Option<StreamClose> {
-        if !std::mem::take(&mut self.is_open) {
-            return None;
+    pub(crate) fn claim_close(lock: &mut impl FileIo) -> ADResult<Option<(Leave, StreamClose)>> {
+        if !lock.base().is_open {
+            return Ok(None);
         }
+        let leave = lock.leave()?;
+        let base = lock.base();
+        base.is_open = false;
         // C renames the name the open made, NDFullFileName (:96-117).
-        let final_name = &self.full_file_name;
+        let final_name = &base.full_file_name;
         let final_path = os_path(final_name).into_owned();
-        Some(if self.temp_suffix.is_empty() {
+        let close = if base.temp_suffix.is_empty() {
             StreamClose {
                 path: final_path,
                 final_path: None,
             }
         } else {
-            let temp = [&final_name[..], &self.temp_suffix].concat();
+            let temp = [&final_name[..], &base.temp_suffix].concat();
             StreamClose {
                 path: os_path(&temp).into_owned(),
                 final_path: Some(final_path),
             }
-        })
+        };
+        Ok(Some((leave, close)))
     }
 
     /// The writer closed the stream file itself ([`ADError::Aborted`]): C
@@ -1589,15 +1615,17 @@ impl NDPluginFileBase {
     }
 
     /// A capture flush hands its frames on with its file open, so a plugin
-    /// below that puts on this port must not wait for that file.
-    pub(crate) fn refuse_beside_flush(&self, caller: &str) -> ADResult<()> {
-        if self.flushing.strong_count() == 0 {
-            return Ok(());
+    /// below that puts on this port must not wait for that file. `waited_for`
+    /// is whether another port's work waits for the step
+    /// ([`ParamPost::port_waits`](super::runtime::ParamPost::port_waits)).
+    pub(crate) fn leave(&self, waited_for: bool) -> ADResult<Leave> {
+        if !waited_for || self.flushing.strong_count() == 0 {
+            return Ok(Leave(()));
         }
         Err(ADError::Reported {
-            lines: vec![format!(
-                "NDPluginFile::{caller}: ERROR, a capture file is being written\n"
-            )],
+            lines: vec![
+                "NDPluginFile::writeInt32: ERROR, a capture file is being written\n".into(),
+            ],
             message: "ERROR, a capture file is being written".into(),
             cause: None,
         })
@@ -2419,10 +2447,9 @@ mod tests {
             fn base(&mut self) -> &mut NDPluginFileBase {
                 self.0.base()
             }
-            fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
-                let opened = self.0.io(f);
+            fn io<R>(&mut self, leave: Leave, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
+                let opened = self.0.io(leave, f);
                 let base = self.base();
-                base.claim_close();
                 base.begin_capture();
                 base.is_open = true;
                 opened
@@ -2526,7 +2553,7 @@ mod tests {
             fn base(&mut self) -> &mut NDPluginFileBase {
                 self.base
             }
-            fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
+            fn io<R>(&mut self, _: Leave, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
                 f(self.writer)
             }
         }

@@ -89,7 +89,7 @@ impl AsynMotor for Controller {
 struct Axis {
     db: Arc<PvDatabase>,
     did: Arc<Mutex<Vec<Did>>>,
-    poll_cmd_tx: tokio::sync::mpsc::Sender<PollCommand>,
+    poll_cmd_tx: epics_base_rs::runtime::sync::mpsc::Sender<PollCommand>,
     poll_loop: tokio::task::JoinHandle<()>,
 }
 

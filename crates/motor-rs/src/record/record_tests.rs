@@ -16,7 +16,7 @@ fn sends_get_info(effects: &ProcessEffects) -> bool {
 
 fn capture(
     rec: &mut MotorRecord,
-) -> epics_base_rs::runtime::answered::Receiver<crate::poll_loop::ToAxis> {
+) -> epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<crate::poll_loop::ToAxis> {
     let (port, rx) = crate::device_support::CommandPort::capture();
     rec.set_command_port(port);
     rx
@@ -24,7 +24,7 @@ fn capture(
 
 /// What the port sent since the last read.
 fn sent(
-    rx: &mut epics_base_rs::runtime::answered::Receiver<crate::poll_loop::ToAxis>,
+    rx: &mut epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<crate::poll_loop::ToAxis>,
 ) -> Vec<MotorCommand> {
     let mut commands = Vec::new();
     while let Ok(crate::poll_loop::ToAxis::Batch(batch)) = rx.try_recv() {
@@ -11589,7 +11589,7 @@ fn limit_device_record(
     controller_high: Option<f64>,
 ) -> (
     MotorRecord,
-    epics_base_rs::runtime::answered::Receiver<crate::poll_loop::ToAxis>,
+    epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<crate::poll_loop::ToAxis>,
 ) {
     let mut rec = MotorRecord::new();
     let (port, rx) = crate::device_support::CommandPort::capture();

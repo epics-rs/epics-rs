@@ -140,9 +140,9 @@ impl<T> RetiringSwap<T> {
     }
 
     /// Replace the value. The displaced value goes into a free ring slot, or
-    /// the overflow list when all four are held, and every retired value no
-    /// reader holds is freed here, on this thread, after the writer mutex is
-    /// released. A store never waits for a reader.
+    /// the overflow list when all four are taken, and every retired value no
+    /// reader holds, this one too, is freed here, on this thread, after the
+    /// writer mutex is released. A store never waits for a reader.
     pub fn store(&self, value: Arc<T>) {
         drop(self.store_deferred(value));
     }
@@ -160,6 +160,10 @@ impl<T> RetiringSwap<T> {
         };
         let mut retired = self.retired.lock();
         let displaced = self.cell.swap(value);
+        match retired.ring.iter_mut().find(|s| s.is_none()) {
+            Some(free) => *free = Some(displaced),
+            None => retired.overflow.push(displaced),
+        }
         for (slot, out) in retired.ring.iter_mut().zip(freed.ring.iter_mut()) {
             if slot.as_ref().is_some_and(|a| Arc::strong_count(a) == 1) {
                 *out = slot.take();
@@ -172,10 +176,6 @@ impl<T> RetiringSwap<T> {
             } else {
                 i += 1;
             }
-        }
-        match retired.ring.iter_mut().find(|s| s.is_none()) {
-            Some(free) => *free = Some(displaced),
-            None => retired.overflow.push(displaced),
         }
         freed
     }
@@ -235,7 +235,8 @@ mod tests {
         drop(guard);
         assert!(freed(&drops).is_empty(), "the guard's drop freed");
         swap.store(probe(2, &drops));
-        assert_eq!(*drops.lock().unwrap(), vec![(0, thread::current().id())]);
+        let me = thread::current().id();
+        assert_eq!(*drops.lock().unwrap(), vec![(0, me), (1, me)]);
     }
 
     /// A thread holding guards on all four retired values can still store:
@@ -250,17 +251,17 @@ mod tests {
             guards.push(swap.load());
             swap.store(probe(id, &drops));
         }
-        // The ring is full; these return without any guard dropping. The
-        // second frees the first's overflowed value, which no guard holds.
+        // The ring is full; these return without any guard dropping.
+        guards.push(swap.load());
         swap.store(probe(RING as u32 + 1, &drops));
         swap.store(probe(RING as u32 + 2, &drops));
-        assert_eq!(freed(&drops), vec![RING as u32]);
+        assert_eq!(freed(&drops), vec![RING as u32 + 1]);
         drop(guards);
-        assert_eq!(freed(&drops), vec![RING as u32], "a guard's drop freed");
+        assert_eq!(freed(&drops), vec![RING as u32 + 1], "a guard's drop freed");
         swap.store(probe(RING as u32 + 3, &drops));
         let mut ids = freed(&drops);
         ids.sort_unstable();
-        assert_eq!(ids, (0..=RING as u32 + 1).collect::<Vec<_>>());
+        assert_eq!(ids, (0..=RING as u32 + 2).collect::<Vec<_>>());
         let me = thread::current().id();
         assert!(drops.lock().unwrap().iter().all(|(_, t)| *t == me));
     }
@@ -282,9 +283,8 @@ mod tests {
         };
         let writer_id = writer.join().unwrap();
         let drops = drops.lock().unwrap().clone();
-        // No guard is held, so each store frees the value the one before it
-        // retired: only the last replaced value is still in the ring.
-        assert_eq!(drops.len(), 19);
+        // No guard is held, so each store frees the value it replaces.
+        assert_eq!(drops.len(), 20);
         assert!(drops.iter().all(|(_, t)| *t == writer_id), "{drops:?}");
     }
 
@@ -431,13 +431,14 @@ mod tests {
             guards.push(swap.load());
             swap.store(Arc::new(Checked));
         }
-        // Overflow, then an overflow free of the unguarded displaced value.
+        // One overflow a guard holds, then one free of the value replaced.
+        guards.push(swap.load());
         swap.store(Arc::new(Checked));
         swap.store(Arc::new(Checked));
         drop(guards);
-        // Ring frees of the four, and the overflow's last entry.
+        // The ring's four, the overflow's one, and the value replaced.
         swap.store(Arc::new(Checked));
         let seen = LOCKED_AT_DROP.lock().unwrap().clone();
-        assert_eq!(seen, vec![false; RING + 2]);
+        assert_eq!(seen, vec![false; RING + 3]);
     }
 }

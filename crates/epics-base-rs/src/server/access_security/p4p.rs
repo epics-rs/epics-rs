@@ -148,6 +148,14 @@ impl Rule {
             })
     }
 
+    /// Whether every CALC of the rule holds, its part that `inputs` decide.
+    pub(super) fn calcs_hold(&self, inputs: &Inputs) -> bool {
+        self.conditions.iter().all(|condition| match condition {
+            Condition::Calc(calc) => calc.expr.holds(inputs),
+            _ => true,
+        })
+    }
+
     /// `RULE(…)` in the form `asDumpRulesFP` gives C's.
     pub(super) fn dump(&self, inputs: &Inputs, out: &mut Vec<u8>) {
         let trap = if self.trap {

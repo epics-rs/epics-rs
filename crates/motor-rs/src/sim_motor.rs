@@ -491,7 +491,7 @@ impl SimMotor {
 mod tests {
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use tokio::sync::mpsc;
+    use epics_base_rs::runtime::sync::mpsc;
 
     use super::*;
     use crate::poll_loop::ToAxis;
@@ -687,7 +687,7 @@ mod tests {
         use epics_base_rs::runtime::time::deadline_from_now;
 
         let motor = Arc::new(Mutex::new(SimMotor::new()));
-        let (tx, mut rx) = epics_base_rs::runtime::answered::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let axis = crate::device_support::MotorAxis::new(
             crate::trace::TraceUser::Asyn {
                 port: "SIMTASK".into(),

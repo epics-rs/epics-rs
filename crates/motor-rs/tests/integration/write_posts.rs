@@ -10,12 +10,11 @@ use std::time::Duration;
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PidGainKind, StatusWrite};
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use motor_rs::device_state::{AxisSubscribers, SharedDeviceState, new_shared_state};
 use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{CommandBatch, MotorPollLoop, PollerInbox};
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
 
 use crate::passes;
 
@@ -109,7 +108,7 @@ impl AsynMotor for Axis {
 
 struct Rig {
     poll_loop: MotorPollLoop,
-    commands: answered::UnboundedSender<motor_rs::poll_loop::ToAxis>,
+    commands: mpsc::UnboundedSender<motor_rs::poll_loop::ToAxis>,
     trace: Arc<MotorTrace>,
     /// The record whose commands run.
     record: Bound,
@@ -134,7 +133,7 @@ impl Bound {
 
 fn rig(user: TraceUser, encoder: f64) -> Rig {
     let (_poll_tx, poll) = mpsc::channel(4);
-    let (commands, commands_rx) = answered::channel();
+    let (commands, commands_rx) = mpsc::unbounded_channel();
     let fail = Arc::new(AtomicBool::new(false));
     let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Axis {
         encoder,

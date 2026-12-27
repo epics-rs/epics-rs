@@ -944,7 +944,7 @@ fn main() -> ExitCode {
     });
     let signal = async {
         let name = tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = epics_base_rs::runtime::signal::ctrl_c() => "SIGINT",
             () = shutdown_signal::recv(ShutdownSignal::Terminate) => "SIGTERM",
         };
         tracing::info!("dual-gateway-rs: {name} received");

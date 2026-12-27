@@ -226,7 +226,7 @@ struct Ioc {
     axes: Vec<Arc<Mutex<Axis>>>,
     reporters: Vec<StatusReporter<Axis>>,
     poller: mpsc::Receiver<()>,
-    poll: Vec<tokio::sync::mpsc::Sender<PollCommand>>,
+    poll: Vec<epics_base_rs::runtime::sync::mpsc::Sender<PollCommand>>,
     /// The high limit the controller's poll sets on every axis.
     limit: Arc<AtomicBool>,
 }

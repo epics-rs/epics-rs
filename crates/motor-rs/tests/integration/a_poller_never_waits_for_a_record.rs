@@ -74,7 +74,7 @@ async fn started(
     PortHandle,
     [Turning; 2],
     PollerThread,
-    tokio::sync::mpsc::Sender<PollCommand>,
+    epics_base_rs::runtime::sync::mpsc::Sender<PollCommand>,
 ) {
     let port = register_controller_port(&open_owner(), name, 2, ()).unwrap();
     let axes = <[Turning; 2]>::default();

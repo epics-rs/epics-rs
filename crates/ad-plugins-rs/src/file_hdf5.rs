@@ -5986,8 +5986,7 @@ impl OpenPost {
 /// The file's flush count, which frames and the flush thread both post, and
 /// the 0 of the request served.
 fn flush_sets(w: &Hdf5Writer, counter: Option<usize>, request: Option<usize>) -> Vec<ParamUpdate> {
-    let at = w.as_of();
-    at.record_write(counter.map(|reason| (reason, 0)));
+    let at = w.as_of().recorded();
     let count = w.swmr_cb_counter as i32;
     let sets = [(counter, count), (request, 0)]
         .into_iter()
@@ -6062,28 +6061,29 @@ impl Hdf5FileProcessor {
         (posts, std::mem::take(&mut queued.lines))
     }
 
-    /// The sets of the writer's posts, dated and recorded, but for those of a
-    /// param a put has set since.
+    /// The sets of the writer's posts, for the port to store and record.
     fn file_sets(&self, posts: Vec<(AsOf, OpenPost)>) -> Vec<ParamUpdate> {
         let mut sets = Vec::new();
         for (at, post) in posts {
-            sets.push(ParamUpdate::AsOf(at.clone()));
-            sets.extend(self.updates(post).filter(|set| {
-                let param = set.param();
-                let stands = param.is_some_and(|(reason, addr)| at.stands(reason, addr));
-                if stands {
-                    at.record_write(param);
-                }
-                stands
-            }));
+            sets.push(ParamUpdate::AsOf(at.recorded()));
+            sets.extend(self.updates(post));
         }
         sets
     }
 
-    /// The write's outcome with what the writer posted and printed until now.
+    /// The write's outcome with what the writer posted and printed until now,
+    /// but for a post of a param set since. On the port's thread, which stores
+    /// an outcome's sets as they are.
     fn end_put<T>(&self, put: PutPosts<'_>, out: WriteOutcome<T>) -> WriteOutcome<T> {
         let (posts, lines) = put.end();
-        let mut out = out.set_updates(self.file_sets(posts));
+        let sets = posts.into_iter().flat_map(|(at, post)| {
+            let at = at.recorded();
+            self.updates(post).filter(move |set| {
+                let param = set.param();
+                param.is_some_and(|(reason, addr)| at.stores(reason, addr))
+            })
+        });
+        let mut out = out.set_updates(sets.collect());
         out.trace.splice(0..0, lines);
         out
     }
@@ -6952,8 +6952,11 @@ impl NDPluginProcess for Hdf5FileProcessor {
     ) -> SettledWrite {
         let put = PutPosts::begin(&self.open_posts);
         let mut ctrl = self.ctrl.lock();
-        let out = ctrl.write_int32(reason, value, verdict, &mut port);
-        port.settle(self.end_put(put, out))
+        let mut out = ctrl.write_int32(reason, value, verdict, &mut port);
+        let (posts, lines) = put.end();
+        port.set(&mut self.file_sets(posts));
+        out.trace.splice(0..0, lines);
+        port.settle(out, Some(ctrl.file_base.param_writes().as_of()))
     }
 
     fn validate_float64(
@@ -9168,6 +9171,18 @@ mod tests {
         }
     }
 
+    /// `updates` reach the port.
+    fn reach_port(updates: &[ParamUpdate]) {
+        let mut date: Option<&AsOf> = None;
+        for update in updates {
+            if let ParamUpdate::AsOf(at) = update {
+                date = Some(at);
+            } else if let (Some(at), Some((reason, addr))) = (date, update.param()) {
+                at.stores(reason, addr);
+            }
+        }
+    }
+
     /// An HDF5 port whose files go to a folder of its own, one frame behind it.
     struct FilePort {
         proc: Hdf5FileProcessor,
@@ -9560,15 +9575,18 @@ mod tests {
 
         assert_eq!(int_stored(&frame, counter), Some(0));
         let first = flushed();
-        assert_eq!(int_stored(&frame, counter), None, "the thread counted on");
+        assert_eq!(int_stored(&frame, counter), Some(0), "each is posted");
         assert_eq!(int_stored(&first, counter), Some(1));
+        reach_port(&first);
+        assert_eq!(int_stored(&frame, counter), None, "the thread counted on");
         assert_eq!(int_stored(&first, request), Some(0));
         assert_eq!(port.put("HDF5_SWMRFlushNow", 1), Some(1));
         assert_eq!(int_stored(&first, request), None, "a later request");
 
         let second = flushed();
-        assert_eq!(int_stored(&first, counter), None);
         assert_eq!(int_stored(&second, counter), Some(2));
+        reach_port(&second);
+        assert_eq!(int_stored(&first, counter), None);
         port.put("CAPTURE", 1);
         assert_eq!(int_stored(&second, counter), None, "the next file");
     }

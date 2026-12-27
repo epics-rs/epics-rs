@@ -581,6 +581,75 @@ fn a_lost_write_written_over_ends_when_the_target_has_its_field_again() {
     assert!(told.is_ok(), "{told:?}");
 }
 
+/// One INIT, answered at once with its op.
+#[derive(Clone)]
+struct OneInit {
+    op: Arc<Mutex<Option<&'static mut Op>>>,
+    next: Arc<Mutex<Option<Sending>>>,
+}
+
+impl PutWait for (Values, Vec<OpLife>) {
+    async fn wait(self) -> Result<(), PutEnd> {
+        std::future::pending().await
+    }
+}
+
+impl PutClient for OneInit {
+    type Op = &'static mut Op;
+    type Claim = ();
+
+    async fn begin(
+        &self,
+        _pv: &str,
+        _asked: Asked,
+        _claimed: Option<()>,
+        reads: impl FnOnce() + Send,
+    ) -> Result<&'static mut Op, PutEnd> {
+        reads();
+        Ok(self.op.lock().take().expect("one INIT"))
+    }
+
+    fn spawn_next(&self, _pv: &str, next: Sending) {
+        *self.next.lock() = Some(next);
+    }
+}
+
+/// A write staged behind a put goes out when the put's INIT shows that it has
+/// nothing left to send.
+#[test]
+fn a_write_staged_behind_a_put_that_its_init_ends_goes_out() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let has = Arc::new(structure("", vec![("value", double()), ("c", double())]));
+    let lacks = Arc::new(structure("", vec![("value", double())]));
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut script = Script::new();
+    let next = std::mem::replace(&mut script.life, OpLife::for_test(live.clone()));
+    let (put, _) = script.write(("c", 1), (ProcMode::Npp, true), false, false);
+    let (_, lost) = script.sends(&put.expect("a put"), 1, &has);
+    live.store(false, Ordering::SeqCst);
+    script.life = next;
+    let (newer, _) = script.write(("c", 2), (ProcMode::Npp, false), false, false);
+    let (_, data) = script.sends(&newer.expect("a put"), 2, &has);
+    script.channel.outbox.lock().answered(&data, Ok(()));
+    let (other, _) = script.write(("value", 3), (ProcMode::Npp, false), false, false);
+    let (_, data) = script.sends(&other.expect("a put"), 3, &lacks);
+    script.channel.outbox.lock().answered(&data, Ok(()));
+    let again = script.channel.lost(&lost, "").expect("it may go again");
+    let (none, _) = script.write(("value", 4), (ProcMode::Npp, false), false, true);
+    assert!(none.is_none(), "it waits behind the put");
+    let client = OneInit {
+        op: Arc::new(Mutex::new(Some(Box::leak(Box::new(script.op(4, &has)))))),
+        next: Arc::default(),
+    };
+    let mut put = std::pin::pin!(send_put(&client, "", again, None));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(put.as_mut().poll(&mut cx).is_pending());
+    assert!(put.as_mut().poll(&mut cx).is_ready(), "the put is over");
+    let next = client.next.lock().take().expect("the next put");
+    let (values, _) = script.sends(&next, 5, &has);
+    assert_eq!(values, Values::from([("value", 4)]));
+}
+
 /// Newer writes to every member, however deep, leave none of a structure.
 #[test]
 fn a_structure_is_over_with_its_last_member() {

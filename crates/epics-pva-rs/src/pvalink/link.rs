@@ -1524,9 +1524,6 @@ impl Outbox {
     ) -> Build<P::Sent, P::Claim> {
         let target = self.number_by(put.intro());
         let Some(mut next) = self.next(op) else {
-            if self.holds(op) && !self.owes() {
-                self.end_put();
-            }
             return Build::Ended;
         };
         let waited = next.asks.block;
@@ -2027,8 +2024,9 @@ enum Build<S, C> {
     /// what it now needs, or its readback may be older than a write answered
     /// since ([`Outbox::reads_older`]).
     Asked(C),
-    /// Its put has ended, or has no write to send: the build itself ends one
-    /// none of whose writes converted or whose DATA does not encode.
+    /// Its put has ended, or has no write to send ([`Connection::left`]): the
+    /// build itself ends one none of whose writes converted or whose DATA does
+    /// not encode.
     Ended,
     /// The circuit was lost before the DATA went out: its writes stay.
     Unsent(PvaError),
@@ -2226,7 +2224,13 @@ async fn put_once<C: PutClient>(
         match built {
             Build::Sent(sent, data) => return Attempt::Sent(sent, data),
             Build::Asked(again) => *claimed = Some(again),
-            Build::Ended => {}
+            // [`Outbox::number_by`] may have ended its last write.
+            Build::Ended => {
+                let next = sending.channel.left(&mut sending.channel.outbox.lock());
+                if let Some(next) = next {
+                    client.spawn_next(pv_name, next);
+                }
+            }
             Build::Unsent(e) => return Attempt::Unsent(e),
         }
     }

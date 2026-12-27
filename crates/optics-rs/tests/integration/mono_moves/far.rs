@@ -319,6 +319,26 @@ impl Scene {
         self.there(r, 10.6);
     }
 
+    /// The wavelength that goes with an energy, its put lost with the line, is
+    /// put again.
+    async fn a_setpoint_not_taken(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.ready(0.0).await;
+        let [_, (lambda, to), _] = self.all_for(r, 10.6);
+        far.line.cut_at_a_put_of(lambda.trim_end_matches(".VAL"));
+        self.request(r, 10.6).await;
+        far.back(async |_| ()).await;
+        let taken = |r: &Rig| (r.f(lambda) / to - 1.0).abs() < 1e-5;
+        r.until("the wavelength", taken).await;
+        r.until("waitForCmnd", |r| {
+            seq_idle_state(r.tid) == Some("waitForCmnd")
+        })
+        .await;
+        assert!(taken(r), "{}", r.shown());
+        assert_ne!(r.s(r.prog.msg1), LOST_LINE, "{}", r.shown());
+    }
+
     /// An offset that Set put, lost with the line, is made up when its record
     /// comes back last.
     async fn an_offset_not_taken(self, ports: [u16; 2]) {
@@ -444,6 +464,7 @@ far_cases! {
     a_put_not_taken_back: kohzu_a_put_not_taken_back kohzu_soft_a_put_not_taken_back ml_mono_a_put_not_taken_back hr_a_put_not_taken_back;
     a_moving_not_ended: kohzu_a_moving_not_ended kohzu_soft_a_moving_not_ended ml_mono_a_moving_not_ended hr_a_moving_not_ended;
     a_manual_not_told: kohzu_a_manual_not_told kohzu_soft_a_manual_not_told ml_mono_a_manual_not_told hr_a_manual_not_told;
+    a_setpoint_not_taken: kohzu_a_setpoint_not_taken kohzu_soft_a_setpoint_not_taken ml_mono_a_setpoint_not_taken hr_a_setpoint_not_taken;
     a_wavelength_not_taken: kohzu_a_wavelength_not_taken kohzu_soft_a_wavelength_not_taken ml_mono_a_wavelength_not_taken hr_a_wavelength_not_taken;
     a_readback_not_shown: kohzu_a_readback_not_shown kohzu_soft_a_readback_not_shown ml_mono_a_readback_not_shown hr_a_readback_not_shown;
     an_energy_not_read: kohzu_an_energy_not_read kohzu_soft_an_energy_not_read ml_mono_an_energy_not_read hr_an_energy_not_read;

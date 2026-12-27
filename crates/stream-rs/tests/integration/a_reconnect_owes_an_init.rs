@@ -3015,8 +3015,8 @@ fn a_line_that_fits_in_part(ends: Ends) {
 }
 
 async fn fails(ioc: &Ioc, stat: &str) {
-    ioc.until("REC.STAT", stat).await;
     ioc.until("N", "2").await;
+    assert_eq!(ioc.get("REC.STAT"), stat);
     assert_eq!(ioc.get("REC.SEVR"), "3");
 }
 
@@ -3657,13 +3657,13 @@ fn an_answer_long_after_what_the_emptying_leaves(ends: Ends) {
     what_another_protocol_leaves(ends, pieces, init, &["1", "2", "3", "4", "5"]);
 }
 
-/// A time-out gives what is left of a line again.
+/// A time-out gives what is left of a line again. The line is no answer.
 fn no_answer_behind_what_the_emptying_leaves(ends: Ends) {
     let init = format!("WriteTimeout = 0; {SLOW} @init {{ out \"S\"; in \"HELLO\"; }}");
     let pieces = "PAGAIN1\\n|2\\n3\\n45|TIMEOUT|6";
     another_protocol_leaves(ends, pieces, &init, async |ioc| {
-        ioc.until("REC.STAT", TIMEOUT).await;
         ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), CALC);
         shows_all(ioc, 2, &["1", "2", "3", "456"]).await;
     });
 }
@@ -3725,7 +3725,8 @@ fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
         let data = b"UNOTHING".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         ioc.driver(reconnect);
-        ioc.until("REC.STAT", TIMEOUT).await;
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), TIMEOUT);
         piece(ioc, "1\n");
         shows_all(ioc, 2, &["1"]).await;
         ioc.driver(Ioc::port_idle);

@@ -15,11 +15,13 @@ use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use crate::client::PvaClient;
+use crate::client_native::channel::OwedPut;
 use crate::client_native::context::ConnectHandle;
 use crate::client_native::ops_v2::{
     MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutClaim, PutEnd, PutLeaf, PutOp, PutSent,
     effective_typed_put_path, field_desc_at_path,
 };
+use crate::client_native::turns::next_order;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::BitSet;
 use crate::pv_request::PvRequestExpr;
@@ -323,7 +325,9 @@ impl Connection {
         out.drop_writes(pv_name, |w, taken| {
             !w.goes_again() && taken.is_some_and(|t| t.sent_in(data.at))
         });
-        out.retire(data.at, Fate::Unknown);
+        if let Some(lost) = out.retire(data.at, Fate::Unknown) {
+            lower(&mut out.behind, lost.oldest);
+        }
         out.settle();
         if out.put.is_some() && !out.owes() {
             return self.left(&mut out);
@@ -333,6 +337,7 @@ impl Connection {
 
     fn resend_from(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
         if let Some(slot) = &out.put {
+            out.renumber();
             slot.op.state.send_replace(PutState::Sending);
             return None;
         }
@@ -394,7 +399,9 @@ impl Connection {
     /// successful landing hands them (`linkPutDone` then `put()`,
     /// `pvxs/ioc/pvalink_channel.cpp:205-208`).
     fn left(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
-        if out.put.is_none() || out.owes() {
+        out.put.as_ref()?;
+        if out.owes() {
+            out.renumber();
             return None;
         }
         out.end_put();
@@ -408,11 +415,14 @@ impl Connection {
     /// its op here and the op waits for its own channel (`:266-279`). A
     /// forward link's force is its write, with no value.
     fn start(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
-        if out.staged().next().is_none() && out.going().next().is_none() {
-            return None;
-        }
         out.queue_staged();
-        let op = Arc::new(ChannelPut::default());
+        let op = Arc::new(ChannelPut {
+            state: watch::Sender::default(),
+            owed: OwedPut::new(out.order()?),
+        });
+        if let Some(was) = &out.put {
+            op.owed.replace(&was.op.owed);
+        }
         out.end_put();
         out.put = Some(Slot {
             op: op.clone(),
@@ -527,8 +537,9 @@ pub(crate) struct Outbox {
     /// Each link's writes, pvxs's per-link `put_scratch` and `put_queue`
     /// (`pvxs/ioc/pvalink.h:231-233`).
     writes: HashMap<LinkSerial, LinkWrites>,
-    /// Writes staged so far.
-    written: u64,
+    /// The order of the oldest value a put took that is not out, a newer one
+    /// having superseded it, or was in a DATA lost with its circuit.
+    behind: Option<u64>,
     /// DATAs built so far.
     built: u64,
     /// The DATAs no reply has answered, each until its reply
@@ -641,6 +652,7 @@ trait PutClient: Clone + Send + Sync + 'static {
         &self,
         pv: &str,
         asked: Asked,
+        owed: &OwedPut,
         claimed: Option<Self::Claim>,
         reads: impl FnOnce() + Send,
     ) -> impl Future<Output = Result<Self::Op, PutEnd>> + Send;
@@ -656,11 +668,12 @@ impl PutClient for PvaClient {
         &self,
         pv: &str,
         asked: Asked,
+        owed: &OwedPut,
         claimed: Option<PutClaim>,
         reads: impl FnOnce() + Send,
     ) -> Result<PutOp, PutEnd> {
         let request = build_put_request(asked.proc, asked.block);
-        self.pvput_begin_claimed(pv, &request, claimed, reads).await
+        (self.pvput_begin_claimed(pv, &request, owed, claimed, reads)).await
     }
 
     fn spawn_next(&self, pv: &str, next: Sending) {
@@ -727,9 +740,10 @@ impl Writer<'_> {
 struct Wrote {
     field: String,
     put: StagedPut,
-    /// Its place in write order: of two links' writes to one field, the
-    /// later one's value goes out. pvxs assigns them in `links` order
-    /// instead (`pvxs/ioc/pvalink_channel.cpp:133`).
+    /// Its place among the writes of all channels ([`next_order`]): of two
+    /// links' writes to one field, the later one's value goes out. pvxs
+    /// assigns them in `links` order instead
+    /// (`pvxs/ioc/pvalink_channel.cpp:133`).
     order: u64,
 }
 
@@ -980,6 +994,8 @@ struct Data {
 /// the writes still in it: the server may have stored it, whoever left.
 struct Unanswered {
     data: Data,
+    /// [`Outbox::oldest`] as it went out.
+    oldest: u64,
     /// The values it writes, each bit the newest's.
     carries: Vec<Carried>,
     /// The values of others then unanswered that it sends back, over a
@@ -1301,12 +1317,11 @@ impl Outbox {
         put: StagedPut,
         waiter: Option<oneshot::Sender<PvaResult<()>>>,
     ) {
-        self.written += 1;
         self.writes.entry(link).or_default().staged = Some(Write {
             wrote: Arc::new(Wrote {
                 field: field.to_owned(),
                 put,
-                order: self.written,
+                order: next_order(),
             }),
             waiters: waiter.into_iter().collect(),
         });
@@ -1319,13 +1334,42 @@ impl Outbox {
     /// pvxs `put()` moving each link's `put_scratch` to its `put_queue`
     /// (`pvxs/ioc/pvalink_channel.cpp:231-235`).
     fn queue_staged(&mut self) {
+        if self.going().next().is_none() {
+            self.behind = None;
+        }
         for w in self.writes.values_mut() {
             if let Some(mut staged) = w.staged.take() {
-                if let Some((old, _)) = w.taken.take() {
+                if let Some((old, taken)) = w.taken.take() {
+                    if matches!(taken, Taken::Queued) {
+                        lower(&mut self.behind, old.order);
+                    }
                     staged.waiters.extend(old.waiters);
                 }
                 w.taken = Some((staged, Taken::Queued));
             }
+        }
+    }
+
+    /// The order the next DATA goes out in, among all channels' to its server:
+    /// what it has processed must have every value written before, so its
+    /// newest write's, and what it only stores must be there for what is
+    /// processed after, so the oldest's.
+    fn order(&self) -> Option<u64> {
+        match combine_proc(self.going().map(|g| g.write.put.proc)) {
+            ProcMode::Npp => self.oldest(),
+            _ => self.going().map(|g| g.write.order).max(),
+        }
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        let oldest = self.going().map(|g| g.write.order).min()?;
+        Some(self.behind.map_or(oldest, |behind| behind.min(oldest)))
+    }
+
+    /// The channel's put goes by what it owes now.
+    fn renumber(&self) {
+        if let (Some(slot), Some(order)) = (&self.put, self.order()) {
+            slot.op.owed.renumber(order);
         }
     }
 
@@ -1532,6 +1576,7 @@ impl Outbox {
                 Ok(filled) => break filled,
                 Err(unput) => self.end_unput(unput, pv_name),
             }
+            self.renumber();
             next = match self.next(op) {
                 Some(next) => next,
                 None => {
@@ -1549,8 +1594,10 @@ impl Outbox {
             return Build::Asked(put.again());
         }
         let going: Vec<LinkSerial> = next.links().collect();
+        let mut oldest = self.oldest().unwrap_or(u64::MAX);
         let ending: Vec<Data> = (next.over.iter().copied())
             .chain(next.ended(&target, &filled.writes))
+            .inspect(|u| oldest = oldest.min(u.oldest))
             .map(|u| u.data.clone())
             .collect();
         let left = (ending.iter()).flat_map(|data| self.sent_in(data.at));
@@ -1575,6 +1622,7 @@ impl Outbox {
         match put.send(&filled.marks, &ops) {
             Ok(sent) => {
                 self.built = data.at;
+                self.behind = None;
                 self.end_unput(filled.unput, pv_name);
                 for link in links {
                     if let Some((write, taken)) =
@@ -1588,6 +1636,7 @@ impl Outbox {
                 }
                 self.unanswered.push(Unanswered {
                     data: data.clone(),
+                    oldest,
                     carries: filled.carries,
                     returns: filled.returns,
                     sends: filled.marks,
@@ -1754,6 +1803,7 @@ impl Outbox {
     /// it ends once.
     fn end_put(&mut self) -> Option<Slot> {
         let slot = self.put.take()?;
+        slot.op.owed.end();
         slot.op.state.send_replace(PutState::Ended);
         Some(slot)
     }
@@ -2051,9 +2101,10 @@ enum Landing {
 }
 
 /// One channel put.
-#[derive(Default)]
 struct ChannelPut {
     state: watch::Sender<PutState>,
+    /// Its place at the server among the other channels' puts.
+    owed: OwedPut,
 }
 
 #[derive(Default)]
@@ -2215,7 +2266,8 @@ async fn put_once<C: PutClient>(
             continue;
         };
         let reads = || sending.channel.reads(&sending.op);
-        let put = match (client.begin(pv_name, init.asks, claimed.take(), reads)).await {
+        let began = client.begin(pv_name, init.asks, &sending.op.owed, claimed.take(), reads);
+        let put = match began.await {
             Ok(put) => put,
             Err(PutEnd::Answered(answer)) => return Attempt::Refused(answer, init),
             Err(PutEnd::NoReply(e)) => return Attempt::Unsent(e),
@@ -2234,6 +2286,10 @@ async fn put_once<C: PutClient>(
             Build::Unsent(e) => return Attempt::Unsent(e),
         }
     }
+}
+
+fn lower(oldest: &mut Option<u64>, order: u64) {
+    *oldest = Some(oldest.map_or(order, |oldest| oldest.min(order)));
 }
 
 /// pvxs's errlog line for a failed put (`pvxs/ioc/pvalink_channel.cpp:192-193`).
@@ -2271,7 +2327,7 @@ fn put_task(
     pv_name: &str,
     sending: Sending,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let claimed = client.pvput_claim(pv_name);
+    let claimed = client.pvput_claim(pv_name, &sending.op.owed);
     let (client, pv_name) = (client.clone(), pv_name.to_owned());
     async move { send_put(&client, &pv_name, sending, claimed).await }
 }

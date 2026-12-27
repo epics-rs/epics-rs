@@ -25,6 +25,7 @@ mod login;
 pub(crate) mod monitor_queue;
 pub mod operation;
 pub mod ops_v2;
+mod owed;
 mod pvput_text;
 mod request_type;
 // `search` is the legacy standalone search path. It waits on a reactor, and
@@ -35,7 +36,7 @@ pub mod search;
 pub mod search_engine;
 pub mod server_conn;
 mod transport;
-mod turns;
+pub(crate) mod turns;
 
 pub use context::{AssertedIdentity, CacheAction, PvGetResult, PvaClient, PvaClientBuilder};
 pub use operation::PvaOperation;
@@ -71,6 +72,7 @@ mod seam_guard {
         ("monitor_queue.rs", "impl MonitorBacklog"),
         ("operation.rs", "impl<T: Send + 'static> PvaOperation<T>"),
         ("ops_v2.rs", "impl SubscriptionHandle"),
+        ("owed.rs", "impl Owed"),
         ("request_type.rs", "fn type_of"),
         ("pvput_text.rs", "fn parse_to_pod"),
         ("search.rs", "pub async fn search"),

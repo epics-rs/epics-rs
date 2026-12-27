@@ -29,7 +29,9 @@ use crate::auth::{ClientTls, TlsClientConfig, TlsConfigError};
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
+use super::channel::{
+    Channel, ClientThread, ConnectCb, ConnectionPool, Connector, OwedPut, Resolver,
+};
 use super::login::Login;
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutClaim, PutEnd, PutOp, PutSession, RpcArg,
@@ -1780,11 +1782,16 @@ impl PvaClient {
     /// The op of a link's put starting now, if its channel is connected. Puts
     /// claimed one after another on one circuit reach the server in that
     /// order: each request in the place its op claimed here or got with the
-    /// reply before, though the ops' tasks make them in any other.
-    pub(crate) fn pvput_claim(&self, pv_name: &str) -> Option<PutClaim> {
+    /// reply before, though the ops' tasks make them in any other. The put
+    /// `owed` of a channel that is away gets its place as that comes back.
+    pub(crate) fn pvput_claim(&self, pv_name: &str, owed: &OwedPut) -> Option<PutClaim> {
         let ch = self.cached_channel(pv_name)?;
-        let at = ch.try_get_active()?;
-        Some(PutClaim::new(ch, at, Some(self.inner.config.timeout)))
+        let bound = self.inner.config.timeout;
+        let Some(at) = ch.try_get_active() else {
+            owed.enter(&ch, bound);
+            return None;
+        };
+        Some(owed.claim(ch, at, bound))
     }
 
     /// [`Self::pvput_begin_unbounded`] with the readback, of the op `claimed`
@@ -1795,6 +1802,7 @@ impl PvaClient {
         &self,
         pv_name: &str,
         request: &crate::pv_request::PvRequestExpr,
+        owed: &OwedPut,
         claimed: Option<PutClaim>,
         reads: impl FnOnce(),
     ) -> Result<PutOp, PutEnd> {
@@ -1802,8 +1810,10 @@ impl PvaClient {
             Some(claimed) => claimed,
             None => {
                 let ch = self.channel(pv_name).await?;
+                let bound = self.inner.config.timeout;
+                owed.enter(&ch, bound);
                 let at = ch.ensure_active().await?;
-                PutClaim::new(ch, at, Some(self.inner.config.timeout))
+                owed.claim(ch, at, bound)
             }
         };
         claimed.begin(Some(request), true, None, reads).await

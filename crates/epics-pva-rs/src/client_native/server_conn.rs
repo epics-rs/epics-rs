@@ -57,7 +57,7 @@ use super::decode::{
 use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::CircuitFault;
-use super::turns::Turns;
+use super::turns::{Number, Turns};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
 
@@ -382,6 +382,11 @@ impl ChanStat {
 
     pub(crate) fn count_tx(&self, len: u64) {
         self.tx.fetch_add(len, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn tx(&self) -> u64 {
+        self.tx.load(Ordering::Relaxed)
     }
 
     pub(crate) fn count_rx(&self, len: u64) {
@@ -1274,21 +1279,23 @@ impl ServerConn {
     ) -> PvaResult<Arc<Self>> {
         let dialed = dial_circuit(target, None, conn.tcp_timeout, &liveness_clock).await?;
         let login = Arc::new(Login::own(user, host));
-        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn, Arc::default()).await
     }
 
-    /// Opens the connection `tls` asks for; see [`dial_circuit`].
+    /// Opens the connection `tls` asks for, its order kept on `line`; see
+    /// [`dial_circuit`].
     pub(super) async fn connect_with(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
         tls: Option<Arc<crate::auth::TlsClientConfig>>,
         login: Arc<Login>,
         conn: ConnConfig,
+        line: Arc<Line>,
     ) -> PvaResult<Arc<Self>> {
         let clock = LivenessClock::System;
         let connected = async {
             let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
-            Self::run_handshake_and_spawn(reactor, target, dialed, login.clone(), conn).await
+            Self::run_handshake_and_spawn(reactor, target, dialed, login.clone(), conn, line).await
         };
         connected.await.map_err(|e| login.dial_error(e))
     }
@@ -1330,6 +1337,7 @@ impl ServerConn {
             Dialed::plain(reader, writer, &LivenessClock::System),
             Arc::new(Login::own(user, host)),
             conn,
+            Arc::default(),
         )
         .await
     }
@@ -1351,7 +1359,7 @@ impl ServerConn {
         let clock = LivenessClock::System;
         let dialed = dial_tls(target, server_name, &tls, conn.tcp_timeout, &clock).await?;
         let login = Arc::new(Login::own(user, host));
-        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn, Arc::default()).await
     }
 
     /// Internal: takes already-split read/write halves, runs the handshake,
@@ -1363,6 +1371,7 @@ impl ServerConn {
         dialed: Dialed,
         login: Arc<Login>,
         conn: ConnConfig,
+        line: Arc<Line>,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
             tcp_timeout,
@@ -1487,10 +1496,11 @@ impl ServerConn {
             op_introspection,
             chan_stats,
             retired: Mutex::default(),
-            turns: Mutex::default(),
+            line,
             unreadable: OnceLock::new(),
             fence: DeliveryFence::new(),
         });
+        let _ = shared.line.circuit.set(Arc::downgrade(&shared));
         let circuit = ReaderCircuit(Arc::clone(&shared));
         let last_rx_reader = last_rx_nanos.clone();
         let reader_clock = liveness_clock.clone();
@@ -1837,7 +1847,7 @@ impl ServerConn {
         frame: Vec<u8>,
         due: Instant,
     ) -> PvaResult<bool> {
-        let mut turns = self.circuit.turns.lock();
+        let mut turns = self.circuit.line.turns.lock();
         let Some(frame) = turns.fill(ioid, frame, due) else {
             return Ok(true);
         };
@@ -1860,7 +1870,7 @@ impl ServerConn {
     /// Ends the link put on `ioid` by `end`, or, while its request waits its
     /// turn, right behind that request, which the circuit then sees to.
     pub(crate) fn end_in_turn(&self, ioid: u32, end: fn(&Self, u32)) {
-        let mut turns = self.circuit.turns.lock();
+        let mut turns = self.circuit.line.turns.lock();
         if let Some(sid) = self.circuit.ioid_to_sid.sid_of(ioid)
             && let Some(made) = turns.waiting(ioid)
         {
@@ -1880,6 +1890,34 @@ impl ServerConn {
         turns.remove(ioid);
         end(self, ioid);
         self.circuit.send_made(&mut turns);
+    }
+
+    /// Queues `frame`, the CREATE_CHANNEL whose place is at `number`, as
+    /// [`Self::send_in_turn`] does an op's request.
+    pub(super) fn create_in_turn(
+        &self,
+        number: Number,
+        frame: Vec<u8>,
+        due: Instant,
+    ) -> PvaResult<bool> {
+        let mut turns = self.circuit.line.turns.lock();
+        let Some(frame) = turns.fill_at(number, frame, due) else {
+            return Ok(true);
+        };
+        let sent = self.send_sync(frame);
+        self.circuit.send_made(&mut turns);
+        sent.map(|()| false)
+    }
+
+    /// As [`Self::pass_turns`], for the CREATE_CHANNEL at `number`.
+    pub(super) fn pass_create(&self, number: Number) {
+        let mut turns = self.circuit.line.turns.lock();
+        turns.pass_at(number);
+        self.circuit.send_made(&mut turns);
+    }
+
+    pub(super) fn line(&self) -> &Arc<Line> {
+        &self.circuit.line
     }
 
     /// Adds `frame`'s wire length to channel `sid`'s receive counter. Called
@@ -2027,14 +2065,15 @@ impl ServerConn {
     }
 
     /// [`Self::register_ioid_stream`] for a link's put, the place of its
-    /// first request opened.
+    /// first request opened: at `number` if it has one, else behind all.
     pub(crate) fn register_ioid_in_turn(
         &self,
         sid: u32,
         expected_cmd: u8,
+        number: Option<Number>,
     ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
         let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
-        self.circuit.open_turn(ioid);
+        self.circuit.open_turn(ioid, number);
         (ioid, rx)
     }
 
@@ -2415,6 +2454,50 @@ fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
     }
 }
 
+/// The order a circuit's link puts go out in. It is there before the circuit
+/// is, for the CREATE_CHANNELs that wait for the dial.
+#[derive(Default)]
+pub(super) struct Line {
+    /// The places of the next requests. Taken ahead of every table of the
+    /// circuit, and never held across an encode.
+    turns: Mutex<Turns>,
+    /// Unset until the circuit is up.
+    circuit: OnceLock<std::sync::Weak<Circuit>>,
+}
+
+impl Line {
+    /// Opens a place at `number` for a request that has no op.
+    pub(super) fn open(&self, number: Number) {
+        self.turns.lock().open_at(number);
+    }
+
+    /// Closes the place [`Self::open`] opened, if no request took it.
+    pub(super) fn give_back(&self, number: Number) {
+        self.change(|turns| {
+            turns.give_back(number);
+        });
+    }
+
+    /// See [`Turns::renumber`].
+    pub(super) fn renumber(&self, from: Number, to: Number) {
+        self.change(|turns| turns.renumber(from, to));
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Turns)) {
+        let circuit = self.circuit.get().and_then(std::sync::Weak::upgrade);
+        let mut turns = self.turns.lock();
+        change(&mut turns);
+        if let Some(circuit) = &circuit {
+            circuit.send_made(&mut turns);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn places(&self) -> Vec<Number> {
+        self.turns.lock().numbers()
+    }
+}
+
 /// A circuit's routing state, shared by its [`ServerConn`] and its reader.
 /// [`Self::end`] is its one teardown, run by whichever ends the circuit first:
 /// [`ServerConn::close`] or the reader's end.
@@ -2465,9 +2548,7 @@ struct Circuit {
     /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
     retired: Mutex<RetiredOps>,
-    /// The places of the link puts' next requests. Taken ahead of every other
-    /// table here, and never held across an encode.
-    turns: Mutex<Turns>,
+    line: Arc<Line>,
     /// The op whose reply ended the circuit unread, and why. That reply never
     /// reaches the op, which sees the lost circuit; one that must not take it
     /// for no answer asks [`ServerConn::unreadable_reply`].
@@ -2487,7 +2568,7 @@ impl Circuit {
         let _routing = self.route_gate.lock();
         self.outbox.close();
         // A place opened from here on goes with its channel, below.
-        self.turns.lock().clear();
+        self.line.turns.lock().clear();
         // Each channel ends here as at any other end, so its waiters wake
         // once, as pvxs runs every channel of a lost circuit, created or not,
         // through `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes
@@ -2590,19 +2671,23 @@ impl Circuit {
         self.forget_ioid(ioid);
     }
 
-    /// Opens a place for the next request of the link put on `ioid`, unless
-    /// its channel's end took the op, and with it its places
+    /// Opens a place for the next request of the link put on `ioid`, at
+    /// `number` if it has one and else behind all others, unless its
+    /// channel's end took the op, and with it its places
     /// ([`Self::drop_turns`]).
-    fn open_turn(&self, ioid: u32) {
-        let mut turns = self.turns.lock();
+    fn open_turn(&self, ioid: u32, number: Option<Number>) {
+        let mut turns = self.line.turns.lock();
         if self.ioid_to_sid.sid_of(ioid).is_some() {
-            turns.open(ioid);
+            match number {
+                Some(number) => turns.claim(ioid, number),
+                None => turns.open(ioid),
+            }
         }
     }
 
     /// Gives `to` the open place of `from`, by the same rule.
     fn hand_turn_over(&self, from: u32, to: u32) {
-        let mut turns = self.turns.lock();
+        let mut turns = self.line.turns.lock();
         if self.ioid_to_sid.sid_of(to).is_some() {
             turns.hand_over(from, to);
         }
@@ -2611,6 +2696,10 @@ impl Circuit {
     /// Sends what no open place holds back any longer.
     fn send_made(&self, turns: &mut Turns) {
         while let Some((ioid, made)) = turns.pop_made() {
+            let Some(ioid) = ioid else {
+                let _ = self.send_sync(made.frame);
+                continue;
+            };
             self.send_for_op(ioid, made.frame);
             if let Some(destroy) = made.destroy {
                 self.cancel_op(ioid, |_| destroy);
@@ -2619,7 +2708,7 @@ impl Circuit {
     }
 
     fn pass_turns(&self, ioid: u32) {
-        let mut turns = self.turns.lock();
+        let mut turns = self.line.turns.lock();
         turns.pass(ioid);
         self.send_made(&mut turns);
     }
@@ -2627,7 +2716,7 @@ impl Circuit {
     /// Takes the places of the ops a channel's end unbound, and releases
     /// those whose owners ended them.
     fn drop_turns(&self, ioids: &[u32]) {
-        let mut turns = self.turns.lock();
+        let mut turns = self.line.turns.lock();
         for &ioid in ioids {
             if (turns.remove(ioid)).is_some_and(|made| made.destroy.is_some()) {
                 self.forget_ioid(ioid);
@@ -2876,6 +2965,9 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
                 by_sid_close,
                 chan_stats,
             );
+            if !waiter.reply.is_closed() {
+                binding.created(resp.sid, &circuit.line);
+            }
             CreateReply::Created(CreatedSid {
                 sid: resp.sid,
                 cid,
@@ -3023,7 +3115,7 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
     drop(entry);
     if let Some(to) = recipient {
         if opens {
-            circuit.open_turn(ioid);
+            circuit.open_turn(ioid, None);
         }
         to.send(reply(frame));
     }
@@ -3164,6 +3256,7 @@ impl Drop for CreatedSid {
         let Some(owner) = self.unbound.take() else {
             return;
         };
+        self.binding.unbound();
         if owner
             .by_sid_close
             .remove_if(&self.sid, |_, e| Arc::ptr_eq(e, &self.binding))
@@ -4005,7 +4098,7 @@ pub(crate) mod tests {
             op_introspection: Arc::default(),
             chan_stats: Arc::default(),
             retired: Mutex::default(),
-            turns: Mutex::default(),
+            line: Arc::default(),
             unreadable: OnceLock::new(),
             fence: DeliveryFence::new(),
         };
@@ -5151,6 +5244,7 @@ pub(crate) mod tests {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
+            Arc::default(),
         )
         .await
         .unwrap();
@@ -5292,6 +5386,7 @@ pub(crate) mod tests {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
+            Arc::default(),
         );
         let conn = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connect)
             .await
@@ -5831,6 +5926,7 @@ pub(crate) mod tests {
                 tcp_timeout: TCP_TIMEOUT,
                 max_message_size: None,
             },
+            Arc::default(),
         )
         .await
         .unwrap();
@@ -7978,6 +8074,7 @@ pub(crate) mod tests {
                     dialed,
                     Arc::new(Login::own("op", "box")),
                     conn(),
+                    Arc::default(),
                 )
                 .await
                 .expect("circuit")
@@ -8235,6 +8332,7 @@ pub(crate) mod tests {
                         tcp_timeout: TCP_TIMEOUT,
                         max_message_size: None,
                     },
+                    Arc::default(),
                 )
                 .await
             }

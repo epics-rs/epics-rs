@@ -157,7 +157,10 @@ type View = (
 /// so with no answer ends the waits of all there are to send, and leaves none
 /// but the retry ones, which wait for a connect or another write's put. A put
 /// left owing nothing, not by its own result, hands the staged writes to the
-/// next put.
+/// next put. A put that has something processed goes in the order of the newest
+/// write it is for; one that only stores in that of the oldest write not known
+/// to be with the server: one it is for, one a newer one took the place of
+/// before it was sent, or one in a DATA lost, or in one such a DATA ended.
 #[derive(Default)]
 struct Model {
     links: BTreeMap<usize, MLink>,
@@ -171,6 +174,9 @@ struct Model {
     ended: bool,
     alive: Vec<bool>,
     written: u64,
+    /// The writes replaced unsent, and those lost in a DATA, since the last
+    /// DATA or since there was nothing to send.
+    behind: BTreeSet<u64>,
     built: u64,
     /// The writes to each leaf, with their values, in the DATAs answered since
     /// the holder asked for its readback, and whether refused.
@@ -196,6 +202,8 @@ struct Model {
 #[derive(Clone)]
 struct MData {
     binding: usize,
+    /// The writes that go again, or went by, if it is lost.
+    orders: BTreeSet<u64>,
     /// What it sends.
     leaves: Leaves,
     /// The values it writes, but for those newer ones of it cover, newest
@@ -453,15 +461,35 @@ impl Model {
             return None;
         }
         self.unsent = false;
+        if self.going().is_empty() {
+            self.behind.clear();
+        }
         for l in self.links.values_mut() {
             if let Some(mut w) = l.staged.take() {
-                if let Some((old, _)) = l.taken.take() {
+                if let Some((old, state)) = l.taken.take() {
+                    self.behind
+                        .extend((state == State::Queued).then_some(old.order));
                     w.waiters.extend(old.waiters);
                 }
                 l.taken = Some((w, State::Queued));
             }
         }
         Some(self.new_put())
+    }
+
+    /// The writes that are not with the server.
+    fn not_out(&self) -> BTreeSet<u64> {
+        let going = self.going().into_iter().map(|g| g.w.order);
+        going.chain(self.behind.iter().copied()).collect()
+    }
+
+    /// The write in whose order the put goes.
+    fn order(&self) -> Option<u64> {
+        let going = self.going();
+        match asks(&going) {
+            ProcMode::Npp => self.not_out().first().copied(),
+            _ => going.last().map(|g| g.w.order),
+        }
     }
 
     /// `w` in, its order and its waiter this model's to give.
@@ -751,8 +779,10 @@ impl Model {
         }
         let left = (over.iter().flat_map(|at| self.sent_in(*at))).map(|(link, _)| link);
         let links: Vec<usize> = left.chain(going.iter().map(|g| g.link)).collect();
+        let ended = over.iter().flat_map(|at| self.datas[at].orders.iter());
         let data = MData {
             binding,
+            orders: self.not_out().into_iter().chain(ended.copied()).collect(),
             leaves: has,
             carries,
             returns: on_the_way,
@@ -760,6 +790,7 @@ impl Model {
             proc: asked.proc,
             block: asked.block,
         };
+        self.behind.clear();
         self.datas.insert(at, data);
         for link in &links {
             if let Some((_, state)) = self.links.get_mut(link).and_then(|l| l.taken.as_mut()) {
@@ -958,7 +989,8 @@ impl Model {
             }
         }
         self.tidy();
-        self.retire(at, &Outcome::Disconnected);
+        let data = self.retire(at, &Outcome::Disconnected);
+        self.behind.extend(data.into_iter().flat_map(|d| d.orders));
         self.finish_over();
         if self.holder.is_some() && !self.owes() {
             return self.left();
@@ -1442,6 +1474,7 @@ impl PutClient for Client {
         &self,
         _pv: &str,
         asked: Asked,
+        _owed: &OwedPut,
         _claimed: Option<()>,
         reads: impl FnOnce() + Send,
     ) -> Result<ReadOp, PutEnd> {
@@ -1777,6 +1810,8 @@ struct Driver {
     /// How many contents the writes have.
     contents: Option<u64>,
     ops: Vec<Arc<ChannelPut>>,
+    /// The real order of each write, in the model's.
+    orders: Vec<u64>,
     tasks: Vec<Task>,
     links: Vec<Link>,
     waited: Vec<(Option<oneshot::Receiver<PvaResult<()>>>, Option<Outcome>)>,
@@ -1845,6 +1880,7 @@ impl Driver {
             waits: [0, 2, 5][rng.below(3)],
             contents: [None, Some(2), Some(2), Some(3)][rng.below(4)],
             ops: Vec::new(),
+            orders: Vec::new(),
             tasks: Vec::new(),
             links: Vec::new(),
             waited: Vec::new(),
@@ -2084,7 +2120,8 @@ impl Driver {
                 QueuedPut::Field(_) => Some(EMPTY.into()),
                 QueuedPut::Forms(_) => unreachable!("the model stages chosen values"),
             };
-            (w.order, w.field.clone(), value)
+            let order = self.orders.binary_search(&w.order).expect("a write made") + 1;
+            (order as u64, w.field.clone(), value)
         };
         let sent = |data: &Data| Sent {
             binding: (world.bindings.iter())
@@ -2130,6 +2167,14 @@ impl Driver {
         self.check(holder.is_none() || self.model.owes(), || {
             format!("op {holder:?} holds the slot owing nothing")
         });
+        let order = self.model.order().filter(|_| holder.is_some());
+        if let Some(order) = order {
+            let stands = self.ops[holder.unwrap()].owed.order_for_test();
+            let stands = self.orders.binary_search(&stands).map(|at| at as u64 + 1);
+            self.check(stands == Ok(order), || {
+                format!("op {holder:?} goes at {stands:?}, model {order}")
+            });
+        }
         self.check_done();
         self.check_waited();
         for id in 0..self.waited.len() {
@@ -2332,6 +2377,13 @@ impl Driver {
                 self.check(written.waited.is_some() == waiter.is_some(), || {
                     "a waiter differs".into()
                 });
+                let made = {
+                    let out = self.channel.outbox.lock();
+                    let writes = &out.writes[&self.links[link].serial];
+                    let taken = writes.taken.as_ref().map(|(w, _)| w.order);
+                    writes.staged.as_ref().map(|w| w.order).or(taken)
+                };
+                self.orders.push(made.expect("the write is in"));
                 if waiter.is_some() {
                     self.waited.push((written.waited, None));
                 }

@@ -36,6 +36,9 @@ const NEVER: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Step {
+    /// The client's login, of no channel.
+    Login,
+    Create,
     Init,
     Get,
     Data,
@@ -43,6 +46,7 @@ enum Step {
 }
 
 const STEPS: [Step; 3] = [Step::Init, Step::Get, Step::Data];
+const NO_PV: usize = usize::MAX;
 
 /// A request the server read.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +54,7 @@ struct Request {
     circuit: usize,
     pv: usize,
     step: Step,
+    /// The CID of a CREATE_CHANNEL.
     ioid: u32,
     subcmd: u8,
     /// The fields of a DATA, as bits, and the values of them.
@@ -70,6 +75,25 @@ impl Circuit {
     fn write(&mut self, command: Command, payload: &[u8]) {
         let _ = self.writes.write_all(&app_frame(command, payload));
     }
+
+    /// Accepts a login or a CREATE_CHANNEL.
+    fn open(&mut self, to: &Request) {
+        if to.step == Step::Login {
+            return self.write(Command::ConnectionValidated, &[0xFF]);
+        }
+        let (&sid, _) = (self.channels.iter())
+            .find(|(_, (_, cid))| *cid == to.ioid)
+            .unwrap();
+        self.created(to, sid, Status::ok());
+    }
+
+    fn created(&mut self, to: &Request, sid: u32, status: Status) {
+        let mut created = Vec::new();
+        created.put_u32(to.ioid, ORDER);
+        created.put_u32(sid, ORDER);
+        status.write_into(ORDER, &mut created);
+        self.write(Command::CreateChannel, &created);
+    }
 }
 
 fn app_frame(command: Command, payload: &[u8]) -> Vec<u8> {
@@ -88,6 +112,7 @@ fn serve(
     mut reads: TcpStream,
     at: usize,
     circuits: &Mutex<Vec<Circuit>>,
+    held: bool,
     requests: &mpsc::UnboundedSender<Request>,
 ) -> std::io::Result<()> {
     let mut hello = Vec::new();
@@ -128,10 +153,18 @@ fn serve(
                     .map_or(0, |v| i32::from_le_bytes(v.try_into().unwrap())),
             });
         };
-        match Command::from_code(header[3]) {
-            Some(Command::ConnectionValidation) => {
-                circuit.write(Command::ConnectionValidated, &[0xFF]);
-            }
+        let opening = |pv, step, ioid| Request {
+            circuit: at,
+            pv,
+            step,
+            ioid,
+            subcmd: 0,
+            fields: 0,
+            values: [0.0; 3],
+            index: 0,
+        };
+        let answered = match Command::from_code(header[3]) {
+            Some(Command::ConnectionValidation) => opening(NO_PV, Step::Login, 0),
             Some(Command::CreateChannel) => {
                 let cid = u32_at(&p, 2);
                 let name = std::str::from_utf8(&p[7..]).unwrap();
@@ -139,17 +172,23 @@ fn serve(
                 circuit.created += 1;
                 let sid = 100 + circuit.created;
                 circuit.channels.insert(sid, (pv, cid));
-                let mut created = Vec::new();
-                created.put_u32(cid, ORDER);
-                created.put_u32(sid, ORDER);
-                Status::ok().write_into(ORDER, &mut created);
-                circuit.write(Command::CreateChannel, &created);
+                opening(pv, Step::Create, cid)
             }
-            Some(Command::Put) if p[8] & 0x08 != 0 => request(Step::Init, p[8]),
-            Some(Command::Put) if p[8] & 0x40 != 0 => request(Step::Get, p[8]),
-            Some(Command::Put) => request(Step::Data, p[8]),
-            Some(Command::DestroyRequest) => request(Step::Destroy, 0),
-            _ => {}
+            other => {
+                match other {
+                    Some(Command::Put) if p[8] & 0x08 != 0 => request(Step::Init, p[8]),
+                    Some(Command::Put) if p[8] & 0x40 != 0 => request(Step::Get, p[8]),
+                    Some(Command::Put) => request(Step::Data, p[8]),
+                    Some(Command::DestroyRequest) => request(Step::Destroy, 0),
+                    _ => {}
+                }
+                continue;
+            }
+        };
+        if held {
+            let _ = requests.send(answered);
+        } else {
+            circuit.open(&answered);
         }
     }
 }
@@ -190,7 +229,9 @@ struct Server {
 }
 
 impl Server {
-    fn start() -> Self {
+    /// A `held` one tells of each login and CREATE_CHANNEL and leaves the
+    /// answer to the test.
+    fn start(held: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let circuits = Arc::<Mutex<Vec<Circuit>>>::default();
@@ -205,7 +246,7 @@ impl Server {
                     created: 0,
                 });
                 let (served, tx) = (served.clone(), tx.clone());
-                std::thread::spawn(move || serve(stream, at, &served, &tx));
+                std::thread::spawn(move || serve(stream, at, &served, held, &tx));
             }
         });
         Self {
@@ -242,7 +283,10 @@ impl Server {
 
     /// A readback has 1.0 for the value.
     fn answer(&self, to: &Request) {
-        self.answer_with(to, 1.0);
+        match to.step {
+            Step::Login | Step::Create => self.circuits.lock()[to.circuit].open(to),
+            _ => self.answer_with(to, 1.0),
+        }
     }
 
     fn answer_with(&self, to: &Request, value: f64) {
@@ -255,7 +299,7 @@ impl Server {
                 reply.extend(value.to_le_bytes());
             }
             Step::Data => {}
-            Step::Destroy => panic!("a DESTROY_REQUEST has no reply"),
+            other => panic!("no {other:?} is answered here"),
         }
         self.reply(to, &reply);
     }
@@ -281,6 +325,11 @@ impl Server {
     }
 
     fn refuse(&self, to: &Request) {
+        if to.step == Step::Create {
+            let circuit = &mut self.circuits.lock()[to.circuit];
+            circuit.channels.retain(|_, (_, cid)| *cid != to.ioid);
+            return circuit.created(to, u32::MAX, Status::error("refused"));
+        }
         let mut reply = Vec::new();
         Status::error("refused").write_into(ORDER, &mut reply);
         self.reply(to, &reply);
@@ -360,15 +409,28 @@ struct Bench {
 
 /// `channels` up on one circuit of a client whose timeout is `bound`.
 async fn up(channels: usize, bound: Duration) -> Bench {
-    let server = Server::start();
+    let bench = on(Server::start(false), channels, bound).await;
+    for pv in 0..channels {
+        within("channel", bench.channel(pv).await.ensure_active())
+            .await
+            .unwrap();
+    }
+    bench
+}
+
+/// `channels` of a client that has yet to ask for its server, which is held.
+async fn away(channels: usize, bound: Duration) -> Bench {
+    on(Server::start(true), channels, bound).await
+}
+
+async fn on(server: Server, channels: usize, bound: Duration) -> Bench {
     let client = PvaClient::builder()
         .server_addr(server.addr)
         .timeout(bound)
         .build();
     let mut links = Vec::new();
     for pv in (0..channels).map(pv_name) {
-        let channel = client.channel(&pv).await.unwrap();
-        within("channel", channel.ensure_active()).await.unwrap();
+        client.channel(&pv).await.unwrap();
         let config = PvaLinkConfig::defaults_for(&pv, LinkDirection::Out);
         links.push(PvaLink::for_test_with_client(config, client.clone()));
     }
@@ -377,6 +439,16 @@ async fn up(channels: usize, bound: Duration) -> Bench {
         client,
         links,
     }
+}
+
+/// Waits for `holds`, which the client's own tasks bring about.
+#[track_caller]
+fn until(what: &str, holds: impl Fn() -> bool) -> impl Future<Output = ()> {
+    within(what, async move {
+        while !holds() {
+            epics_base_rs::runtime::task::sleep_background(Duration::from_millis(1)).await;
+        }
+    })
 }
 
 fn staged(value: QueuedPut, proc: ProcMode, block: bool) -> StagedPut {
@@ -397,6 +469,44 @@ fn forward() -> StagedPut {
 }
 
 impl Bench {
+    async fn channel(&self, pv: usize) -> Arc<crate::client_native::channel::Channel> {
+        self.client.channel(&pv_name(pv)).await.unwrap()
+    }
+
+    /// Has `pv` ask for its server, as its monitor does.
+    async fn connect(&self, pv: usize) -> Arc<crate::client_native::channel::Channel> {
+        let channel = self.channel(pv).await;
+        let connects = channel.clone();
+        crate::test_reactor().spawn(async move { connects.ensure_active().await.map(drop) });
+        channel
+    }
+
+    /// Has `pvs` find their server in that order. None makes its
+    /// CREATE_CHANNEL before the login is answered.
+    async fn find(&self, pvs: impl IntoIterator<Item = usize>) {
+        for pv in pvs {
+            let channel = self.connect(pv).await;
+            until("server found", || channel.is_to_create()).await;
+        }
+    }
+
+    async fn log_in(&mut self) {
+        let [login] = self.server.read_of([(NO_PV, Step::Login)]).await;
+        self.server.answer(&login);
+    }
+
+    /// Reads the `step` of each of `pvs`, in that order, and answers it.
+    async fn answer_each(&mut self, step: Step, pvs: &[usize]) {
+        let mut read = Vec::new();
+        while read.len() < pvs.len() {
+            read.push(self.server.read().await);
+        }
+        let got: Vec<_> = read.iter().map(|r| (r.pv, r.step)).collect();
+        let expected: Vec<_> = pvs.iter().map(|&pv| (pv, step)).collect();
+        assert_eq!(got, expected, "the requests in the order read");
+        read.iter().for_each(|request| self.server.answer(request));
+    }
+
     /// Starts a put on channel `pv` that waits for its result.
     fn start(&self, pv: usize) -> Task {
         self.start_with(pv, "", five(ProcMode::Pp, true))
@@ -485,6 +595,7 @@ impl Bench {
                 Step::Get => Some(Step::Data),
                 Step::Data => Some(Step::Destroy),
                 Step::Destroy => None,
+                opening => panic!("{opening:?} is no step of a put"),
             };
             if request.step != Step::Destroy {
                 self.server.answer(&request);
@@ -1314,4 +1425,342 @@ async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward(
     a.let_go();
     let again = [(A, Step::Destroy), (A, Step::Init)];
     bench.server.read_of(again).await;
+}
+
+/// A write of a test: its link, its channel, and what it stages.
+type Written = (usize, usize, fn() -> StagedPut);
+
+const C: usize = 2;
+const VALUE: Written = (0, A, || five(ProcMode::Pp, false));
+/// Its target is processed by the forward alone.
+const NPP: Written = (0, A, || five(ProcMode::Npp, false));
+const FORWARD: Written = (1, B, forward);
+/// Those of another record, to a field of the same target or the same one.
+const VALUE_2: Written = (2, C, || five(ProcMode::Pp, false));
+const SAME_2: Written = (2, A, || five(ProcMode::Pp, false));
+const PASSIVE_2: Written = (2, A, || five(ProcMode::Default, false));
+const FORWARD_2: Written = (3, B, forward);
+
+/// Writes made while the server is away, and their channels in the order the
+/// server is to read each step of their puts.
+const OWED: [(&[Written], &[usize]); 14] = [
+    (&[VALUE, FORWARD], &[A, B]),
+    (&[FORWARD, VALUE], &[B, A]),
+    (&[NPP, FORWARD], &[A, B]),
+    (&[FORWARD, NPP], &[B, A]),
+    (&[VALUE, VALUE, FORWARD], &[A, B]),
+    (&[FORWARD, VALUE, FORWARD], &[A, B]),
+    // The newest value's own write processes the target after the forward ...
+    (&[VALUE, FORWARD, VALUE], &[B, A]),
+    // ... or nothing does, and the forward needs the value.
+    (&[NPP, FORWARD, NPP], &[A, B]),
+    // What a write processes may read all written before it, so one DATA of
+    // both kinds goes in that write's place, not in an older value's.
+    (&[NPP, VALUE_2, SAME_2], &[C, A]),
+    (&[NPP, FORWARD, SAME_2], &[B, A]),
+    // With one that does not process, an unmarked write does not either.
+    (&[NPP, FORWARD, PASSIVE_2], &[A, B]),
+    (&[VALUE, FORWARD, SAME_2, FORWARD_2], &[A, B]),
+    (&[VALUE, FORWARD, VALUE_2, FORWARD_2], &[A, C, B]),
+    (&[VALUE_2, FORWARD_2, VALUE, FORWARD], &[C, A, B]),
+];
+
+/// When the server is back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Back {
+    /// It is found, and no channel created yet.
+    Found,
+    Created,
+}
+
+/// Each step of what is owed is read in the order written, whichever channel
+/// was first to find the server and however many of the writes were made by
+/// then.
+#[epics_macros_rs::epics_test]
+async fn what_is_written_while_the_server_is_away_goes_out_in_the_order_written() {
+    for (writes, order) in OWED {
+        for back in [Back::Found, Back::Created] {
+            for before in 0..=writes.len() {
+                for retry in [true, false] {
+                    owed_goes_out(writes, order, back, before, retry).await;
+                }
+            }
+        }
+    }
+}
+
+async fn owed_goes_out(
+    writes: &[Written],
+    order: &[usize],
+    back: Back,
+    before: usize,
+    retry: bool,
+) {
+    let channels = 1 + order.iter().max().unwrap();
+    let mut bench = away(channels, NEVER).await;
+    let links: [_; 4] = std::array::from_fn(|_| new_link());
+    let write = |bench: &Bench, &(link, pv, staged): &Written| {
+        let staged = StagedPut { retry, ..staged() };
+        (bench.hand_over(pv, Writer::Link(links[link]), "", staged, false)).unwrap()
+    };
+    let mut puts: Vec<_> = (writes[..before].iter())
+        .map(|written| write(&bench, written))
+        .collect();
+    bench.find(order.iter().rev().copied()).await;
+    if back == Back::Created {
+        bench.log_in().await;
+        // All are out before one is answered: a reply opens the place of a
+        // put that no task here fills yet, and a later CREATE_CHANNEL waits
+        // behind that.
+        let mut creates = Vec::new();
+        for _ in order {
+            creates.push(bench.server.read().await);
+        }
+        for create in &creates {
+            assert_eq!(create.step, Step::Create);
+            bench.server.answer(create);
+        }
+        for &pv in order {
+            let channel = bench.channel(pv).await;
+            until("channel", || channel.is_active()).await;
+        }
+    }
+    puts.extend(
+        writes[before..]
+            .iter()
+            .map(|written| write(&bench, written)),
+    );
+    if back == Back::Found {
+        bench.log_in().await;
+        bench.answer_each(Step::Create, order).await;
+    }
+    puts.into_iter().rev().for_each(|put| drop(put.let_go()));
+    for step in STEPS {
+        bench.answer_each(step, order).await;
+    }
+    let circuits = bench.server.circuits.lock().len();
+    assert_eq!(circuits, 1, "held back until its circuit was given up");
+}
+
+/// A value to A and then a forward to B, whose server is away.
+fn value_and_forward(bench: &Bench) -> [Task; 2] {
+    [
+        bench.start(A),
+        bench.start_with(B, "", staged(QueuedPut::Forward, ProcMode::Pp, true)),
+    ]
+}
+
+/// Both put again, whatever their requests on the lost circuit had come to:
+/// the value's last was its DATA where `sent`.
+#[epics_macros_rs::epics_test]
+async fn what_a_lost_circuit_owed_goes_out_on_the_next_in_the_order_written() {
+    let lost_at = |step, sent| async move {
+        let mut bench = away(2, NEVER).await;
+        let puts = value_and_forward(&bench);
+        bench.find([B, A]).await;
+        bench.log_in().await;
+        let results = puts.map(Task::let_go);
+        for before in [Step::Create, Step::Init, Step::Get] {
+            if before == step {
+                break;
+            }
+            bench.answer_each(before, &[A, B]).await;
+        }
+        let [value, _] = bench.server.read_of([(A, step), (B, step)]).await;
+        if sent {
+            bench.server.answer(&value);
+            bench.server.read_of([(A, Step::Data)]).await;
+        }
+        bench.server.lose(0);
+        for pv in [A, B] {
+            let channel = bench.channel(pv).await;
+            until("server found again", || channel.is_to_create()).await;
+        }
+        bench.log_in().await;
+        for step in [Step::Create, Step::Init, Step::Get, Step::Data] {
+            bench.answer_each(step, &[A, B]).await;
+        }
+        for result in results {
+            done(result).await;
+        }
+    };
+    tokio::join!(
+        lost_at(Step::Create, false),
+        lost_at(Step::Init, false),
+        lost_at(Step::Get, false),
+        lost_at(Step::Get, true),
+    );
+}
+
+/// Nobody waits for the reply to another's CREATE_CHANNEL.
+#[epics_macros_rs::epics_test]
+async fn a_channel_that_is_not_created_holds_no_other_back() {
+    for refused in [true, false] {
+        let mut bench = away(2, NEVER).await;
+        let [a, b] = value_and_forward(&bench).map(Task::let_go);
+        bench.find([B, A]).await;
+        bench.log_in().await;
+        let creates = [(A, Step::Create), (B, Step::Create)];
+        let [first, second] = bench.server.read_of(creates).await;
+        if refused {
+            bench.server.refuse(&first);
+        }
+        bench.server.answer(&second);
+        bench.finish(B, Step::Init).await;
+        done(b).await;
+        if !refused {
+            bench.server.answer(&first);
+            bench.finish(A, Step::Init).await;
+            done(a).await;
+        }
+    }
+}
+
+/// The first put is gone before any request of its channel is made, or right
+/// after its CREATE_CHANNEL was.
+#[epics_macros_rs::epics_test]
+async fn a_put_dropped_while_the_server_is_away_holds_no_other_back() {
+    for created in [true, false] {
+        let mut bench = away(2, NEVER).await;
+        let [value, forward] = value_and_forward(&bench);
+        bench.find([B, A]).await;
+        let forward = forward.let_go();
+        if created {
+            bench.log_in().await;
+            bench.answer_each(Step::Create, &[A, B]).await;
+            drop(value);
+        } else {
+            drop(value);
+            bench.log_in().await;
+            for _ in [A, B] {
+                let create = bench.server.read().await;
+                assert_eq!(create.step, Step::Create);
+                bench.server.answer(&create);
+            }
+        }
+        bench.finish(B, Step::Init).await;
+        done(forward).await;
+    }
+}
+
+/// The circuit stays, and the other channel on it.
+#[epics_macros_rs::epics_test]
+async fn a_put_to_a_channel_the_server_ended_holds_no_other_back() {
+    let mut bench = up(2, NEVER).await;
+    let channel = bench.channel(A).await;
+    bench.server.destroy(A);
+    until("end", || !channel.is_active()).await;
+    let [_value, forward] = value_and_forward(&bench);
+    let forward = forward.let_go();
+    let circuits = bench.finish_each([None, Some(Step::Init)]).await;
+    assert_eq!(circuits, [0, 0], "held back until its circuit was given up");
+    done(forward).await;
+}
+
+/// It stays for the reply its channel waits for. The channel's end is that
+/// reply, and with `retry` leaves it a value to send again.
+#[epics_macros_rs::epics_test]
+async fn a_put_with_nothing_to_send_holds_no_other_back_once_its_channel_is_back() {
+    for (ended_first, retry) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut bench = up(2, NEVER).await;
+        let value = StagedPut {
+            retry,
+            ..five(ProcMode::Pp, false)
+        };
+        let mut waited = bench.start_with(A, "", value);
+        for step in [Step::Init, Step::Get] {
+            bench.step(step, [(A, &mut waited)]).await;
+        }
+        waited.run();
+        bench.server.read_of([(A, Step::Data)]).await;
+        let channel = bench.channel(A).await;
+        let end = async || {
+            bench.server.destroy(A);
+            until("end", || !channel.is_active()).await;
+        };
+        if ended_first {
+            end().await;
+        }
+        let link = new_link();
+        let left = bench
+            .hand_over(A, Writer::Link(link), "b", five(ProcMode::Pp, false), false)
+            .unwrap();
+        bench.links[A].detach(link.serial(), &crate::test_reactor());
+        let left = left.let_go();
+        if !ended_first {
+            end().await;
+        }
+        bench.connect(A).await;
+        until("channel", || channel.is_active()).await;
+        let b = bench.start(B).let_go();
+        let waited = waited.let_go();
+        let again = retry.then_some(Step::Init);
+        let circuits = bench.finish_each([again, Some(Step::Init)]).await;
+        assert_eq!(circuits, [0, 0], "held back until its circuit was given up");
+        done(b).await;
+        drop((left, waited));
+    }
+}
+
+/// A value takes the place of an older one still to go before its own task
+/// is there.
+#[epics_macros_rs::epics_test]
+async fn a_replaced_put_leaves_its_place_to_the_next_at_once() {
+    for claimed in [true, false] {
+        let mut bench = match claimed {
+            true => up(2, NEVER).await,
+            false => away(2, NEVER).await,
+        };
+        let link = new_link();
+        let value = || five(ProcMode::Npp, false);
+        let older = bench.hand_over(A, Writer::Link(link), "", value(), false);
+        let mut forward = bench.start_with(B, "", forward());
+        if !claimed {
+            bench.find([B, A]).await;
+            bench.log_in().await;
+            bench.answer_each(Step::Create, &[A, B]).await;
+            for pv in [A, B] {
+                let channel = bench.channel(pv).await;
+                until("channel", || channel.is_active()).await;
+            }
+        }
+        let written = bench.links[A].hand_over(Writer::Link(link), "", value(), false);
+        let sending = written.ok().unwrap().sending.unwrap();
+        drop(older);
+        forward.run();
+        drop(forward.let_go());
+        crate::test_reactor().spawn(put_task(&bench.client, &pv_name(A), sending));
+        for step in STEPS {
+            bench.answer_each(step, &[A, B]).await;
+        }
+    }
+}
+
+/// The value's put is claimed, and its task stands still.
+#[epics_macros_rs::epics_test]
+async fn a_create_waits_for_an_older_put_of_another_channel_for_the_timeout() {
+    for stands_still in [true, false] {
+        let bound = match stands_still {
+            true => Duration::from_millis(50),
+            false => NEVER,
+        };
+        let mut bench = away(2, bound).await;
+        let channel = bench.connect(A).await;
+        bench.log_in().await;
+        bench.answer_each(Step::Create, &[A]).await;
+        until("channel", || channel.is_active()).await;
+        let [mut value, forward] = value_and_forward(&bench);
+        let forward = forward.let_go();
+        let channel = bench.connect(B).await;
+        until("CREATE_CHANNEL", || channel.has_made_create()).await;
+        if stands_still {
+            bench.answer_each(Step::Create, &[B]).await;
+            bench.finish(B, Step::Init).await;
+            done(forward).await;
+        } else {
+            value.run();
+            let expected = [(A, Step::Init), (B, Step::Create)];
+            bench.server.read_of(expected).await;
+        }
+    }
 }

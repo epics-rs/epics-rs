@@ -24,7 +24,7 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
-use epics_base_rs::runtime::task::Reactor;
+use epics_base_rs::runtime::task::{Reactor, deadline_from_now, timeout_at};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -37,11 +37,14 @@ use crate::error::{PvaError, PvaResult};
 use super::beacon_throttle::BeaconTracker;
 use super::login::{CertificateRequired, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
+use super::ops_v2::PutClaim;
+use super::owed::Owed;
 use super::search_engine::{
     Entry, RING_HOLDOFF, SearchEngine, SearchHit, SearchReason, SearchWaiter,
 };
-use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
+use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, Line, ServerConn};
 use super::transport::dial_with;
+use super::turns::Number;
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
 // 3b641bed) so a misused id fails loudly instead of aliasing a live one.
@@ -266,6 +269,9 @@ pub(crate) struct Binding {
 /// Told of a SID's end by its [`Binding`]. A circuit holds the bindings, so
 /// they name no type of the channel: see [`ChannelRef`].
 trait SidEnd: Send + Sync {
+    fn created(&self, binding: &Arc<Binding>, sid: u32, line: &Arc<Line>);
+    /// The channel did not take the SID.
+    fn unbound(&self, binding: &Binding);
     fn ended(&self, binding: &Binding, after: FencePoint);
 }
 
@@ -298,6 +304,128 @@ struct Link {
     /// state transition occurs.
     ended: Notify,
     connectors: parking_lot::Mutex<Connectors>,
+    /// Taken inside the channel's `search`, and ahead of a [`Line`]. The end
+    /// of a circuit takes it, so no [`ServerConn`] is dropped inside it.
+    owed: parking_lot::Mutex<Owed>,
+}
+
+/// A link's put as one its channel owes its server: where it stands among
+/// all, and with which channel's. It does not hold the channel.
+pub(crate) struct OwedPut(parking_lot::Mutex<(Number, With)>);
+
+enum With {
+    None,
+    Link(Arc<Link>),
+    /// The put is over, and enters no more.
+    Over,
+}
+
+impl With {
+    fn is(&self, link: &Arc<Link>) -> bool {
+        matches!(self, With::Link(with) if Arc::ptr_eq(with, link))
+    }
+}
+
+impl OwedPut {
+    /// Of a put to go out as one written at `order`
+    /// ([`super::turns::next_order`]).
+    pub(crate) fn new(order: u64) -> Self {
+        Self(parking_lot::Mutex::new((Number::of(order), With::None)))
+    }
+
+    /// Each of its requests waits its turn for `bound` at most.
+    pub(crate) fn enter(&self, ch: &Channel, bound: std::time::Duration) {
+        let put = &mut *self.0.lock();
+        if !put.1.is(&ch.link) {
+            Self::owed_by(put, ch, |owed, number| owed.enter(number, bound));
+        }
+    }
+
+    /// `enters` it with the puts of `ch`, and no other channel's.
+    fn owed_by(
+        (number, with): &mut (Number, With),
+        ch: &Channel,
+        enters: impl FnOnce(&mut Owed, Number),
+    ) {
+        if matches!(with, With::Over) {
+            return;
+        }
+        enters(&mut ch.link.owed.lock(), *number);
+        if !with.is(&ch.link) {
+            let was = std::mem::replace(with, With::Link(Arc::clone(&ch.link)));
+            Self::left(*number, was);
+        }
+    }
+
+    fn left(number: Number, was: With) {
+        if let With::Link(link) = was {
+            link.owed.lock().leave(number);
+        }
+    }
+
+    /// Its op on `ch`, which is at `at`.
+    pub(crate) fn claim(
+        &self,
+        ch: Arc<Channel>,
+        at: (Arc<ServerConn>, u32),
+        bound: std::time::Duration,
+    ) -> PutClaim {
+        // Held to the claim: a place renumbered in between would stay open.
+        let put = &mut *self.0.lock();
+        Self::owed_by(put, &ch, |owed, number| {
+            owed.claim(number, bound, (at.0.line(), at.1));
+        });
+        PutClaim::new(ch, at, Some((bound, put.0)))
+    }
+
+    /// An op that has claimed its place keeps it.
+    pub(crate) fn renumber(&self, order: u64) {
+        let (number, with) = &mut *self.0.lock();
+        if number.order() == order {
+            return;
+        }
+        let was = std::mem::replace(number, Number::of(order));
+        if let With::Link(link) = with {
+            link.owed.lock().renumber(was, *number);
+        }
+    }
+
+    /// It replaces `was`, which is over.
+    pub(crate) fn replace(&self, was: &Self) {
+        let (from, was) = &mut *was.0.lock();
+        let (to, with) = &mut *self.0.lock();
+        *with = std::mem::replace(was, With::Over);
+        if let With::Link(link) = with {
+            link.owed.lock().replace(*from, *to);
+        }
+    }
+
+    pub(crate) fn end(&self) {
+        let (number, with) = &mut *self.0.lock();
+        Self::left(*number, std::mem::replace(with, With::Over));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn order_for_test(&self) -> u64 {
+        self.0.lock().0.order()
+    }
+}
+
+/// An attempt with the servers found, over when it drops.
+struct Attempting(Arc<Link>);
+
+impl Attempting {
+    /// The circuit to the server found keeps its order on `line`.
+    fn on(link: &Arc<Link>, line: &Arc<Line>) -> Self {
+        link.owed.lock().found(line);
+        Self(Arc::clone(link))
+    }
+}
+
+impl Drop for Attempting {
+    fn drop(&mut self) {
+        self.0.owed.lock().lapse();
+    }
 }
 
 /// The SID a channel holds on a circuit, and its binding.
@@ -347,6 +475,21 @@ impl Binding {
         &self.ended
     }
 
+    /// The reply that gives the channel this SID is read. Called before
+    /// anything waiting for it wakes, so what the channel owes has its places
+    /// in the order the replies came in.
+    pub(super) fn created(self: &Arc<Self>, sid: u32, line: &Arc<Line>) {
+        if let Some(link) = &self.link {
+            link.created(self, sid, line);
+        }
+    }
+
+    pub(crate) fn unbound(&self) {
+        if let Some(link) = &self.link {
+            link.unbound(self);
+        }
+    }
+
     /// Ends the SID: marks it destroyed and runs `teardown`, then, if the
     /// channel is still bound to it, tells each connector, resolves a channel
     /// connectors hold again and wakes the SID's waiters. Whoever took the
@@ -366,10 +509,19 @@ impl Binding {
 }
 
 impl SidEnd for Link {
+    fn created(&self, binding: &Arc<Binding>, sid: u32, line: &Arc<Line>) {
+        self.owed.lock().created(line, sid, binding);
+    }
+
+    fn unbound(&self, binding: &Binding) {
+        self.owed.lock().ended(binding);
+    }
+
     /// `binding` ended: a late end of a SID the channel has since replaced
     /// tells no one, and one the channel had not entered yet only puts it back
     /// in its search.
     fn ended(&self, binding: &Binding, after: FencePoint) {
+        self.unbound(binding);
         {
             let mut c = self.connectors.lock();
             let entered = c.bound.take();
@@ -609,18 +761,25 @@ enum Search {
 
 /// A server answered the channel's search ([`Channel::is_found`]): it goes
 /// with the answer, and is dropped as the attempt the answer led to has ended.
-struct Coming(ChannelRef);
+struct Coming {
+    ch: ChannelRef,
+    _attempting: Attempting,
+}
 
 impl Coming {
-    fn of(ch: &Arc<Channel>) -> Self {
+    /// The circuit to the server keeps its order on `line`.
+    fn of(ch: &Arc<Channel>, line: &Arc<Line>) -> Self {
         ch.coming.fetch_add(1, Ordering::Release);
-        Self(ChannelRef::new(ch))
+        Self {
+            ch: ChannelRef::new(ch),
+            _attempting: Attempting::on(&ch.link, line),
+        }
     }
 }
 
 impl Drop for Coming {
     fn drop(&mut self) {
-        if let Some(ch) = self.0.upgrade() {
+        if let Some(ch) = self.ch.upgrade() {
             ch.coming.fetch_sub(1, Ordering::Release);
             ch.state_changed.notify_waiters();
         }
@@ -763,6 +922,10 @@ pub struct ConnectionPool {
     /// that cancels its tasks, the redundant socket and its
     /// reader/writer/heartbeat tasks leaked until idle timeout.
     connecting: parking_lot::Mutex<std::collections::HashMap<CircuitKey, DialGate>>,
+    /// The line of the next circuit to each server that has none up, while a
+    /// channel or a dial holds it. A dial's entry goes as the dial ends, so
+    /// no line is dialled twice. Taken inside `inner`.
+    next_lines: parking_lot::Mutex<std::collections::HashMap<CircuitKey, std::sync::Weak<Line>>>,
     tls: parking_lot::Mutex<ClientTls>,
     /// Optional opt-in cap on a single inbound message's payload length,
     /// threaded into every `ServerConn` this pool dials. `None` (the
@@ -1016,6 +1179,7 @@ struct RemoveSlotOnDrop<'a> {
 
 impl Drop for RemoveSlotOnDrop<'_> {
     fn drop(&mut self) {
+        self.pool.next_lines.lock().remove(&self.key);
         let mut g = self.pool.connecting.lock();
         if let Some(current) = g.get(&self.key) {
             if Arc::ptr_eq(current, self.gate) {
@@ -1189,6 +1353,33 @@ impl ConnectionPool {
         conn.is_alive().then_some(conn)
     }
 
+    /// The line of the circuit to `candidate`: the one that is up, or the
+    /// next.
+    fn line_to(&self, candidate: &Candidate) -> Arc<Line> {
+        self.line(CircuitKey {
+            addr: candidate.addr,
+            tls: dial_with(&self.tls.lock(), candidate.answered_tls).is_some(),
+        })
+    }
+
+    fn line(&self, key: CircuitKey) -> Arc<Line> {
+        // Dropped after the guard: the last holder of a circuit ends it.
+        let conn;
+        let inner = self.inner.lock();
+        conn = inner.get(&key).and_then(std::sync::Weak::upgrade);
+        if let Some(conn) = conn.as_ref().filter(|conn| conn.is_alive()) {
+            return Arc::clone(conn.line());
+        }
+        let mut next = self.next_lines.lock();
+        if let Some(line) = next.get(&key).and_then(std::sync::Weak::upgrade) {
+            return line;
+        }
+        let line = Arc::default();
+        next.retain(|_, line| line.strong_count() > 0);
+        next.insert(key, Arc::downgrade(&line));
+        line
+    }
+
     /// The circuit to a server at `addr` that nobody searched for: over TLS
     /// only where every connection is.
     pub async fn get_or_connect(
@@ -1331,6 +1522,7 @@ impl ConnectionPool {
                 tls,
                 login,
                 conn_config,
+                self.line(key),
             ))
             .await;
             let fresh = match connect_result {
@@ -1964,6 +2156,7 @@ impl Channel {
         let mut last_err: Option<PvaError> = None;
         let mut last_failure: Option<FailureClass> = None;
         let mut saw_connect_failure = false;
+        let link = Arc::clone(&held()?.link);
         for (idx, cand) in candidates.iter().enumerate() {
             let (pool, reactor, login, tcp_timeout) = {
                 let this = held()?;
@@ -1975,6 +2168,7 @@ impl Channel {
                     this.tcp_timeout,
                 )
             };
+            let _attempting = Attempting::on(&link, &pool.line_to(cand));
             let server = match pool.candidate(&reactor, cand, login, tcp_timeout).await {
                 Ok(server) => server,
                 Err(e) => {
@@ -2155,6 +2349,7 @@ impl Channel {
     /// channel to connecting on the reply (`client.cpp:926-936`).
     fn found(self: &Arc<Self>, ticket: &SearchTicket, hit: SearchHit) {
         self.searched_before.store(true, Ordering::Relaxed);
+        let line = self.pool.line_to(&Candidate::from(&hit));
         let op_waits = {
             let mut slot = self.search.lock();
             let op_waits = match &*slot {
@@ -2165,7 +2360,7 @@ impl Channel {
                 // A close since took it.
                 _ => return,
             };
-            *slot = Search::Found(hit, Coming::of(self));
+            *slot = Search::Found(hit, Coming::of(self, &line));
             op_waits
         };
         self.search_changed.notify_waiters();
@@ -2338,7 +2533,7 @@ impl Channel {
     ) -> PvaResult<(Arc<Self>, CreatedSid, Arc<Binding>)> {
         use crate::codec::PvaCodec;
 
-        let (binding, waiter) = {
+        let (binding, mut waiter, waits) = {
             let this = ch.upgrade().ok_or_else(channel_closed)?;
             let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
             let codec = PvaCodec { big_endian };
@@ -2350,15 +2545,35 @@ impl Channel {
             // pvxs counts the request and its reply against the channel before
             // it has a SID (clientconn.cpp:113, :366).
             let req_len = req.len() as u64;
-            server.send_sync(req)?;
+            let place = this.link.owed.lock().create(server.line());
+            let waits = match place {
+                None => {
+                    server.send_sync(req)?;
+                    None
+                }
+                Some((number, bound)) => {
+                    let due = deadline_from_now(bound);
+                    (server.create_in_turn(number, req, due)?).then_some((number, due))
+                }
+            };
             this.stats.count_tx(req_len);
-            (binding, waiter)
+            (binding, waiter, waits)
         };
 
         // The channel creates until the reply comes, as in pvxs
         // (`clientconn.cpp:341-400`); only the channel's close ends the wait
         // early. A dropped waiter means the circuit went down mid-create.
-        let reply = waiter.await.map_err(|_| PvaError::Disconnected)?;
+        let reply = match waits {
+            None => waiter.await,
+            Some((number, due)) => match timeout_at(due, &mut waiter).await {
+                Ok(reply) => reply,
+                Err(_) => {
+                    server.pass_create(number);
+                    waiter.await
+                }
+            },
+        };
+        let reply = reply.map_err(|_| PvaError::Disconnected)?;
         let this = ch.upgrade().ok_or_else(channel_closed)?;
         match reply {
             CreateReply::Created(created) => Ok((this, created, binding)),
@@ -2473,6 +2688,16 @@ impl Channel {
 impl Channel {
     pub(crate) fn holdoff_armed(&self) -> bool {
         self.hold.lock().is_some()
+    }
+
+    /// Whether its server is found and its CREATE_CHANNEL still to be made.
+    pub(crate) fn is_to_create(&self) -> bool {
+        self.link.owed.lock().is_to_create()
+    }
+
+    /// Whether it ever made a CREATE_CHANNEL, which may wait its turn.
+    pub(crate) fn has_made_create(&self) -> bool {
+        self.stats.tx() > 0
     }
 }
 
@@ -4073,6 +4298,59 @@ mod tests {
             .await
             .expect("the op never took its answer")
             .expect("the op connected nowhere");
+    }
+
+    /// The puts a channel owes have their place among those of the server's
+    /// other channels from the answer on, whenever the channel's task runs,
+    /// and none once the channel gives the answer up.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_opens_the_place_of_the_puts_owed() {
+        const NAME: &str = "OWING:ANSWER:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let owed = OwedPut::new(crate::client_native::turns::next_order());
+        owed.enter(&ch, std::time::Duration::from_secs(5));
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        let line = ch.pool.line_to(&Candidate::from(&hit));
+        assert_eq!(line.places().len(), 0);
+        pending_ticket(&ch).found(hit);
+        assert_eq!(line.places().len(), 1);
+        ch.close();
+        assert_eq!(line.places().len(), 0);
+    }
+
+    /// The last holder of a circuit ends it, and that end waits for the
+    /// circuit's reader, which takes what the channel owes.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_attempt_looks_its_circuit_up_outside_what_the_channel_owes() {
+        const NAME: &str = "LOOKUP:OWING:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        let mut op = Box::pin(ch.ensure_active());
+        assert!(futures_poll_once(op.as_mut()).await.is_none());
+        pending_ticket(&ch).found(hit);
+        let reactor = tokio::runtime::Handle::current();
+        std::thread::scope(|threads| {
+            let lookups = ch.pool.inner.lock();
+            threads.spawn(|| reactor.block_on(futures_poll_once(op.as_mut())));
+            let begun = std::time::Instant::now();
+            while !matches!(*ch.state.read(), ChannelState::Connecting) {
+                assert!(begun.elapsed() < fact_budget::FACT_BUDGET, "no attempt");
+                std::thread::yield_now();
+            }
+            // absence-window: the attempt locking it before the lookup.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let free = ch.link.owed.try_lock().is_some();
+            drop(lookups);
+            assert!(free, "locked while the attempt waits for the lookup");
+        });
     }
 
     /// An op dropped after its answer arrived leaves the answer to the

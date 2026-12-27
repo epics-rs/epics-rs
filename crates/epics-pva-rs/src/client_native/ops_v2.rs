@@ -51,6 +51,7 @@ use super::pvput_text::{
     bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
 };
 use super::server_conn::{CircuitId, Reply, ServerConn};
+use super::turns::Number;
 
 /// Decode a one-shot GET/PUT/RPC op-response frame, closing the virtual
 /// circuit on a wire-decode fault.
@@ -2146,18 +2147,19 @@ pub(crate) struct PutClaim {
 }
 
 impl PutClaim {
-    /// `turn` is [`Turn::Next`]'s, of a link's put.
+    /// `turn` is of a link's put: [`Turn::Next`]'s, and the place of its
+    /// first request.
     pub(crate) fn new(
         channel: Arc<Channel>,
         (server, sid): (Arc<ServerConn>, u32),
-        turn: Option<Duration>,
+        turn: Option<(Duration, Number)>,
     ) -> Self {
         let (ioid, stream) = match turn {
-            Some(_) => server.register_ioid_in_turn(sid, Command::Put.code()),
+            Some((_, at)) => server.register_ioid_in_turn(sid, Command::Put.code(), Some(at)),
             None => server.register_ioid_stream(sid, Command::Put.code()),
         };
         let mut op = IoidGuard::new(server.clone(), ioid);
-        op.turn = turn.map_or(Turn::None, Turn::Next);
+        op.turn = turn.map_or(Turn::None, |(bound, _)| Turn::Next(bound));
         Self {
             channel,
             server,
@@ -2266,7 +2268,7 @@ impl PutOp {
             Turn::Next(bound) | Turn::Data(bound) => {
                 let late = Some(deadline_from_now(bound / 10));
                 if self.binding.readback_owed.swap(true, Ordering::Relaxed) {
-                    let op = server.register_ioid_in_turn(sid, cmd);
+                    let op = server.register_ioid_in_turn(sid, cmd, None);
                     (Turn::Next(bound), late, op)
                 } else {
                     let op = server.register_ioid_in_place_of(self.ioid, sid, cmd);

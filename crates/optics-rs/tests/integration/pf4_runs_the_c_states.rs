@@ -1674,9 +1674,10 @@ async fn a_blade_put_right_behind_its_reconnect_stays() {
     }
     settle().await;
     drop(stall);
-    let mono = server.monitored("m").await;
-    mono.segment([mono.event("m", 12.0)]);
-    drop(mono);
+    {
+        let mono = server.monitored("m").await;
+        mono.segment([mono.event("m", 12.0)]);
+    }
     let pos = async || f64_of(&ioc, "PF:pf:fPosA").await;
     assert_eq!(once(pos, 1.0).await, 1.0);
     let state = async || seq_current_state(tid);

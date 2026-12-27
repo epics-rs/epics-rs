@@ -251,6 +251,7 @@ Command lines
 - asyn Prologix: the port goes down with its TCP link and is connected again; every transfer failed until a restart. A reply cut off by the close is an error; a part of it was taken for the whole.
 - asyn on Windows: a serial read ends with the bytes that have come; each took its whole timeout.
 - asyn IP server port in UDP mode on Windows: a datagram that came as a read ended by its 200 ms timeout could be lost.
+- stream: an I/O Intr record on an IP server port in UDP mode no longer holds the port for good after a datagram; every other request to the port hung, as in C.
 - asyn: `asynShowOption` and `asynSetOption` with the key `delay` reach the layer of `asynInterposeDelay`, also on a Prologix or USBTMC port.
 - asyn: at the end of an IOC a driver's shutdown is waited for until it is done, with a message every 8 s; it was left after 5 s. A file plugin's close and autosave's last save are waited for in the same way. Ports end one after the other as before, and one that does not end in its part of the 8 s goes on ending while the next is asked. A driver, file plugin or save that calls `exit` itself is not waited for.
 - modbus: a TCP device that puts a wrong length into the header of its replies works, as with C; each reply was refused.
@@ -491,6 +492,7 @@ Command lines
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
 - asyn: `PortHandle::check_enabled`, and `submit_blocking_or_refuse`, which returns an error where `submit_blocking` waits for a disabled address to be enabled.
+- asyn: `PortDriver::calls_back_octets` and `PortCalls::calls_back_octets`: whether what a read gives also comes by the octet callback. A driver of your own that calls its reads back itself, without `octet_interrupt_process`, returns true, else a stream record on I/O Intr may take a line twice after a reconnect.
 - Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
 - Database: `Snapshot::place`, which tells of two values of one record or PV the newer.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.

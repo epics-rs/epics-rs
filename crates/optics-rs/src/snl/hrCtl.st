@@ -698,6 +698,22 @@ double	phi1OffUsed, phi2OffUsed, phi1OffOwn, phi2OffOwn;
 #define USE_PHI_OFF \
 	USE(phi1Off_mon, phi1Off, phi1OffUsed); phi1OffOwn = phi1OffUsed; \
 	USE(phi2Off_mon, phi2Off, phi2OffUsed); phi2OffOwn = phi2OffUsed
+double	phi1RdbkUsed, phi2RdbkUsed;
+#define RDBK_TOLD \
+	(CHANGED(phi1MotRdbk_mon, phi1MotRdbk, phi1RdbkUsed) \
+	|| CHANGED(phi2MotRdbk_mon, phi2MotRdbk, phi2RdbkUsed))
+#define USE_RDBK \
+	USE(phi1MotRdbk_mon, phi1MotRdbk, phi1RdbkUsed); \
+	USE(phi2MotRdbk_mon, phi2MotRdbk, phi2RdbkUsed)
+#define PUT_READBACKS \
+	pvPut(phi1Rdbk); \
+	pvPut(theta1Rdbk); \
+	if (opMode != 0) { \
+		pvPut(phi2Rdbk); \
+		pvPut(theta2Rdbk); \
+	} \
+	pvPut(lambdaRdbk); \
+	pvPut(ERdbk)
 /* Set puts them itself, and the event of the old one would stand for typed. */
 #define OFFSET_BACK(VAR, USED, OWN) \
 	if (pvGet(VAR) == pvStatOK && SAME(VAR, USED) && !SAME(OWN, USED)) { \
@@ -1045,15 +1061,20 @@ ss hr_Ctl
 			USE_PHI_OFF;
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        
-			pvPut(phi1Rdbk);
-			pvPut(theta1Rdbk);
-			if (opMode != 0) {
-				pvPut(phi2Rdbk);
-				pvPut(theta2Rdbk);
-			}
-			pvPut(lambdaRdbk);
-			pvPut(ERdbk);
+			PUT_READBACKS;
 		} state phiLimits
+
+		/* C defect: a motor moved while the program did not see its DMOV stayed
+		 * shown where it was. No updateRdbk, which is Manual for a jitter. */
+		when (RDBK_TOLD) {
+			USE_RDBK;
+			phi1MotRdbkEcho = phi1MotRdbk;
+			pvPut(phi1MotRdbkEcho);
+			phi2MotRdbkEcho = phi2MotRdbk;
+			pvPut(phi2MotRdbkEcho);
+			%%hrCtl_calcReadback(pVar);
+			PUT_READBACKS;
+		} state waitForCmnd
 
 		when (UNSEEN) {
 			LOOK;
@@ -1648,6 +1669,7 @@ ss hr_Ctl
 
 		when (atRest && MOTORS_DONE) {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: motors stopped\n");
+			USE_RDBK;
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        
 			pvPut(phi1Rdbk);

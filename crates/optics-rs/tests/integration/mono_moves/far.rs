@@ -179,6 +179,24 @@ impl Scene {
             .await;
     }
 
+    /// A motor moved from start to end while the line is cut is read where it stands.
+    async fn a_motor_moved_in_the_cut(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let e = self.energy(r, 10.8);
+        far.cut(async |r| {
+            self.drive(r, 10.8).await;
+            r.until("there", |r| (self.at(r) - 10.8).abs() < 1e-3).await;
+            r.until("at rest", |r| r.of_motors("DMOV").iter().all(|d| *d == 1.0))
+                .await;
+        })
+        .await;
+        r.until("shown where it stands", |r| {
+            (r.f(r.prog.e_rdbk) / e - 1.0).abs() < 1e-3
+        })
+        .await;
+    }
+
     /// Set, of a motor that got it while the line was cut, stays.
     async fn a_set_in_the_cut(self, ports: [u16; 2]) {
         let ours = match self.prog.e {
@@ -405,6 +423,7 @@ far_cases! {
     an_energy_in_the_cut: kohzu_an_energy_in_the_cut kohzu_soft_an_energy_in_the_cut ml_mono_an_energy_in_the_cut hr_an_energy_in_the_cut;
     a_lattice_in_the_cut: kohzu_a_lattice_in_the_cut kohzu_soft_a_lattice_in_the_cut ml_mono_a_lattice_in_the_cut hr_a_lattice_in_the_cut;
     a_motor_in_the_cut: kohzu_a_motor_in_the_cut kohzu_soft_a_motor_in_the_cut ml_mono_a_motor_in_the_cut hr_a_motor_in_the_cut;
+    a_motor_moved_in_the_cut: kohzu_a_motor_moved_in_the_cut kohzu_soft_a_motor_moved_in_the_cut ml_mono_a_motor_moved_in_the_cut hr_a_motor_moved_in_the_cut;
     a_put_not_taken_back: kohzu_a_put_not_taken_back kohzu_soft_a_put_not_taken_back ml_mono_a_put_not_taken_back hr_a_put_not_taken_back;
     a_moving_not_ended: kohzu_a_moving_not_ended kohzu_soft_a_moving_not_ended ml_mono_a_moving_not_ended hr_a_moving_not_ended;
     a_manual_not_told: kohzu_a_manual_not_told kohzu_soft_a_manual_not_told ml_mono_a_manual_not_told hr_a_manual_not_told;

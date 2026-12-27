@@ -31,6 +31,9 @@ const DOWN_AND_POSTING: u32 = 2;
 struct Line {
     state: AtomicU32,
     polls: AtomicU32,
+    /// The changes of the status, which each carries as its encoder
+    /// position: REP tells which status the record has read.
+    changes: AtomicU32,
     sent: Mutex<Vec<String>>,
 }
 
@@ -47,7 +50,7 @@ impl Line {
 struct Axis {
     line: Arc<Line>,
     position: f64,
-    encoder: f64,
+    last: Option<(u32, f64)>,
 }
 
 impl AsynMotor for Axis {
@@ -82,8 +85,10 @@ impl AsynMotor for Axis {
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         self.line.polls.fetch_add(1, Ordering::SeqCst);
         let state = self.line.state.load(Ordering::SeqCst);
-        if state == DOWN_AND_POSTING {
-            self.encoder += 1.0;
+        let now = Some((state, self.position));
+        if state == DOWN_AND_POSTING || now != self.last {
+            self.last = now;
+            self.line.changes.fetch_add(1, Ordering::SeqCst);
         }
         *status = MotorStatus {
             done: true,
@@ -92,7 +97,7 @@ impl AsynMotor for Axis {
             ..MotorStatus::default()
         }
         .with_position(self.position)
-        .with_encoder_position(self.encoder);
+        .with_encoder_position(self.line.changes.load(Ordering::SeqCst).into());
         Ok(())
     }
 }
@@ -111,7 +116,7 @@ impl Rig {
             Arc::new(Mutex::new(Axis {
                 line: line.clone(),
                 position: 40.0,
-                encoder: 0.0,
+                last: None,
             })),
             TraceUser::Asyn {
                 port: port.into(),
@@ -140,8 +145,7 @@ impl Rig {
         rig
     }
 
-    /// Set the line's state and wait until the record's alarm shows it: the
-    /// second poll from now starts after the first one's status was posted,
+    /// Set the line's state and wait until the record's alarm shows it,
     /// whatever a pass of the record's own did to the alarm meanwhile.
     async fn line(&self, state: u32) {
         self.polled_in(state).await;
@@ -152,11 +156,17 @@ impl Rig {
         );
     }
 
+    /// Set the line's state and wait until the record has read its status:
+    /// the second poll from now starts after the first one's was posted.
     async fn polled_in(&self, state: u32) {
         self.line.state.store(state, Ordering::SeqCst);
         let polls = || self.line.polls.load(Ordering::SeqCst);
         let from = polls();
         assert!(wait_until(|| polls() - from > 2).await, "no poll");
+        let last = self.line.changes.load(Ordering::SeqCst) as i32;
+        let rep = || self.db.get_pv("CE:m.REP").unwrap();
+        let read = || matches!(rep(), EpicsValue::Long(v) if v >= last);
+        assert!(wait_until(read).await, "status {last} never read");
     }
 
     async fn put(&self, field: &str, value: EpicsValue) {

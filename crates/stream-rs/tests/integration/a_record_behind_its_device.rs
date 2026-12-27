@@ -639,3 +639,36 @@ record(calc, "CYCLES") { field(CALC, "VAL+1") }
         assert!((2..100).contains(&cycles), "{cycles} cycles");
     });
 }
+
+/// What comes while the `@init` of a new connection runs is not old, though
+/// the record was behind before.
+#[test]
+fn loses_nothing_during_the_init_of_a_record_that_was_behind() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { out 'F\\n'; event(4) 100000; }";
+    let protocol = format!("p {{ in 'E%d'; event(4); {init} }}");
+    with_ioc(&protocol, "", async |ioc| {
+        caught_up(ioc);
+        for text in ["E11\n", "E12\n", "E13\n"] {
+            piece(ioc, text);
+        }
+        waits(ioc);
+        a_second();
+        ioc.driver(event);
+        ioc.until("SEEN", "11").await;
+        waits(ioc);
+        ioc.driver(reconnect);
+        ioc.driver(event);
+        ioc.until("SEEN", "1113").await;
+        wait_until("the @init", || {
+            ioc.report("REC", "InitRun") && ioc.report("REC", "AcceptEvent")
+        });
+        piece(ioc, "E14\n");
+        piece(ioc, "E15\n");
+        ioc.driver(event);
+        caught_up(ioc);
+        ioc.until("SEEN", "11131415").await;
+    });
+}

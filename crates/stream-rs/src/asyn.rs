@@ -175,6 +175,8 @@ struct State {
     lock_timeout_ms: u64,
     /// `writeTimeout`, in msec.
     write_timeout_ms: u64,
+    /// What comes was sent before the device could have the output.
+    unsent: bool,
     /// `outputBuffer`/`outputSize`: what is still to be written.
     output: Vec<u8>,
     /// `replyTimeout`, `readTimeout`, in msec.
@@ -418,6 +420,7 @@ impl Inner {
                 previous_asyn_status: AsynStatus::Success,
                 lock_timeout_ms: 0,
                 write_timeout_ms: 0,
+                unsent: false,
                 output: Vec::new(),
                 reply_timeout_ms: 0,
                 read_timeout_ms: 0,
@@ -899,6 +902,7 @@ impl Inner {
             let mut state = self.state.lock();
             state.io_action = IoAction::None;
             state.wait = Wait::Closed;
+            state.unsent = false;
             state.run += 1;
             state.run
         };
@@ -949,6 +953,7 @@ impl Inner {
             state.output.clear();
             state.output.extend_from_slice(output);
             state.write_timeout_ms = write_timeout_ms;
+            state.unsent = true;
         });
         self.report_asyn_status(&status, "writeRequest");
         status.is_ok()
@@ -973,13 +978,26 @@ impl Inner {
             // records thus do not use pasynOctet->flush()
             // unfortunately we cannot do this with GPIB because addressing a
             // device as talker when it has nothing to say is an error.
+            let kept = self.client().filter(|client| client.keeps_old_input());
+            let kept = kept.map(|client| {
+                let own = client.get_in_terminator();
+                // a larger read may end in the midst of a line
+                let size = if own.is_some() { 1 } else { 256 };
+                let end = own.unwrap_or_else(|| self.state.lock().port_eos.to_vec());
+                (Instant::now(), size, end)
+            });
+            let mut tail = Vec::new();
             loop {
                 debug!(format!(
                     "AsynDriverInterface::writeHandler({}): reading old input\n",
                     self.client_name
                 ));
+                let last = kept
+                    .as_ref()
+                    .filter(|(began, ..)| began.elapsed() >= write_timeout);
+                let buf_size = last.map_or(256, |(_, size, _)| *size);
                 let read = port.octet_read(
-                    OctetReadOp::Read { buf_size: 256 },
+                    OctetReadOp::Read { buf_size },
                     self.user_timed(Duration::ZERO),
                 );
                 // an empty line, not an empty port
@@ -1002,6 +1020,12 @@ impl Inner {
                 if status != AsynStatus::Success {
                     break;
                 }
+                tail.extend_from_slice(received);
+                if last.is_some_and(|(.., end)| ended || tail.ends_with(end)) {
+                    break;
+                }
+                let end = kept.as_ref().map_or(0, |(.., end)| end.len());
+                tail.drain(..tail.len().saturating_sub(end));
             }
         } else {
             debug!(format!(
@@ -1014,6 +1038,7 @@ impl Inner {
         // discard any early events, and with them a mask whose wait timed out:
         // it would take the event this output brings
         self.waiting(wait, |state| {
+            state.unsent = false;
             state.received_event = 0;
             state.event_mask = 0;
         })?;
@@ -1827,9 +1852,9 @@ impl Inner {
         if !client.interrupt_accept() {
             return; // too early to process records
         }
-        let (io_action, landing) = {
+        let (io_action, landing, unsent) = {
             let state = self.state.lock();
-            (state.io_action, state.landing.clone())
+            (state.io_action, state.landing.clone(), state.unsent)
         };
         debug!(
             format!(
@@ -1890,7 +1915,7 @@ impl Inner {
         let input = DriverCallback::input(
             self.unless_released(move |me, client| me.asyn_read_handler(client, &mut input)),
         );
-        client.driver_callback(input.holding(data.len()));
+        client.driver_callback(input.holding(data.len()).unsent(unsent));
     }
 
     /// `call` with the interface and its client, nothing once either is gone

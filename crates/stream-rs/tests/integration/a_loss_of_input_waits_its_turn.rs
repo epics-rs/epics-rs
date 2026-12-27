@@ -400,16 +400,17 @@ fn inside_a_frame_without_a_terminator() {
     inside_a_frame("''", a_frame_and_a_good_one());
 }
 
-/// It ends an `@init` that waits for input. That of a reconnect shows it.
+/// It does not end the `@init` of a reconnect that waits for input.
 #[test]
 fn in_an_init() {
     if crate::common::ran_in_own_process() {
         return;
     }
     let protocol = "ReplyTimeout = 100000; ReadTimeout = 100000;
-        p { @init { out \"B\"; in \"HELLO\"; } in \"%d\"; }";
+        p { @init { out \"QHELLO\\n|TIMEOUT|HELLO\"; in \"HELLO\"; } in \"%d\"; }";
     with_ioc(protocol, async |ioc| {
         waits_in(ioc, "AsyncMode");
+        ioc.driver(Ioc::port_idle);
         let (go, wait) = channel();
         *ioc.go.lock().unwrap() = Some(wait);
         // the port connects again by itself
@@ -418,7 +419,8 @@ fn in_an_init() {
                 .unwrap();
         });
         wait_until("the read", || ioc.go.lock().unwrap().is_none());
-        held(ioc, |port| too_much(port, "HELL", "O\n1\n0"));
+        held(ioc, |port| too_much(port, "HELL", "O\n1\n"));
+        // the read under way is behind the loss, the next one has the answer
         go.send(()).unwrap();
         shows(ioc, "03 10");
         give(ioc, "5\n9\n");

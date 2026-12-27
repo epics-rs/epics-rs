@@ -136,6 +136,8 @@ pub struct DriverCallback {
     pub(crate) size: usize,
     /// When the driver called back, if it has waited since.
     pub(crate) called: Option<Instant>,
+    /// The output asked for was still to be written then.
+    pub(crate) unsent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +162,11 @@ impl DriverCallback {
     /// waits by its size.
     pub fn holding(mut self, bytes: usize) -> Self {
         self.size += bytes;
+        self
+    }
+
+    pub(crate) fn unsent(mut self, unsent: bool) -> Self {
+        self.unsent = unsent;
         self
     }
 
@@ -193,6 +200,7 @@ impl DriverCallback {
             size: size_of::<Self>() + size_of_val(&step),
             step: Box::new(step),
             called: None,
+            unsent: false,
         }
     }
 
@@ -238,6 +246,11 @@ pub trait Client: Send + Sync {
     /// The connection is a new one: input that came by the last gets no rest.
     /// True when the read asked for has some, which a timeout is then to end.
     fn input_ends(&self) -> bool {
+        false
+    }
+    /// What comes before an output is written is kept as input: the output does
+    /// not wait for a device that sends without pause.
+    fn keeps_old_input(&self) -> bool {
         false
     }
     fn connect_callback(&self, _status: StreamIoStatus) {}

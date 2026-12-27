@@ -48,7 +48,11 @@ pub(super) const PORT: &str = "DEV";
 /// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
 /// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
 /// finding the connection closed, `AGAIN` before one a new connection made as it
-/// is read, `LATE` before one that is there for a read which has time. After an asynInt32 write of 7 or 8 the next
+/// is read, `LATE` before one that is there for a read which has time, `PAUSE`
+/// before those there for a read which has 10 s, `TALK` before a line that comes
+/// at each read from then on, `COUNT1` before the lines 1, 2, … that come at
+/// each, with time or none, in two pieces; the next comes behind `HEARD` when `REC` has
+/// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
 /// 96 MiB of `x`, as much as each read takes.
 struct Dev {
@@ -141,6 +145,42 @@ impl PortDriver for Dev {
                 return OctetReadResult::ok(buf.len(), EomReason::empty());
             }
             self.pieces.pop_front();
+        }
+        if let Some(line) = self
+            .pieces
+            .front()
+            .and_then(|piece| piece.strip_prefix(b"TALK"))
+        {
+            let next = [b"LATE", line, b"\n"].concat();
+            let (_talks, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+            self.pieces.push_front(next);
+        }
+        if let Some(line) = self
+            .pieces
+            .front()
+            .and_then(|piece| piece.strip_prefix(b"COUNT"))
+        {
+            let line = line.to_vec();
+            let next = std::str::from_utf8(&line).unwrap().parse::<u32>().unwrap() + 1;
+            self.pieces[0] = format!("COUNT{next}").into_bytes();
+            self.pieces.push_front(b"\n".to_vec());
+            self.pieces.push_front(line);
+            let (_counts, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"HEARD") {
+            self.pieces.pop_front();
+            drop(self.db.lock_for_put("REC", "PROC", &EpicsValue::Char(1)));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"PAUSE") {
+            self.pieces.pop_front();
+            if time < Duration::from_secs(10) {
+                self.pieces.push_front(b"PAUSE".to_vec());
+                self.pieces.push_front(b"TIMEOUT".to_vec());
+            }
         }
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();

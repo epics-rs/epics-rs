@@ -122,12 +122,6 @@ async fn string_of(ioc: &PvDatabase, pv: &str) -> String {
     }
 }
 
-/// Wait until SeqMsg1 reads `msg1`, then let the rest of the pass land.
-async fn settled(ioc: &PvDatabase, msg1: &str) {
-    shown(ioc, msg1).await;
-    task::sleep(Duration::from_millis(500)).await;
-}
-
 /// Wait until SeqMsg1 reads `msg1`, then until the sequencer waits for a
 /// command past its efClears, where a command put is taken.
 async fn ready(ioc: &PvDatabase, msg1: &str) {
@@ -170,6 +164,25 @@ async fn eventually<F: Future<Output = Result<(), String>>>(mut check: impl FnMu
     panic!("{last}");
 }
 
+/// The connect-time passes end with the yOffset pass, which alone sets manual
+/// mode here and leaves SeqMsg1 at `msg1`. It is over once an ack is taken.
+async fn assert_last_pass(ioc: &PvDatabase, msg1: &str, values: &[(&str, f64)]) {
+    eventually(|| async {
+        match string_of(ioc, "K:m:SeqMsg2").await.as_str() {
+            "Set to Manual Mode" => Ok(()),
+            got => Err(format!("SeqMsg2 {got:?}")),
+        }
+    })
+    .await;
+    shown(ioc, msg1).await;
+    eventually_near(ioc, "K:m:Alert", 1.0).await;
+    idle(ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
+    assert_near(ioc, "K:m:Mode", 0.0).await;
+    for &(pv, want) in values {
+        assert_near(ioc, pv, want).await;
+    }
+}
+
 async fn assert_state(ioc: &PvDatabase, msg2: &str, moving: f64, values: &[(&str, f64)]) {
     eventually(|| state_mismatch(ioc, msg2, moving, values)).await;
 }
@@ -208,12 +221,11 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
         return;
     }
     let ioc = boot([10.0, -17.77, 100.78]).await;
-    settled(&ioc, "y offset changed to 17.500000").await;
-    assert_state(
+    assert_last_pass(
         &ioc,
-        "Set to Manual Mode",
-        0.0,
+        "y offset changed to 17.500000",
         &[
+            ("K:m:Moving", 0.0),
             ("K:m:Theta", 10.0),
             ("K:m:Theta.HLM", 89.0),
             ("K:m:Theta.LLM", 1.0),
@@ -231,19 +243,19 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
 
 /// Below thetaLo the readback pass clamps the setpoints to 1 deg and Z
 /// exceeds its limit; in manual mode nothing is rolled back.
+///
+/// Moving is not looked at. It ends at 0 or 1, in C too: a soft motor whose
+/// LOCK is still 0 when Done falls posts its VAL late, and the program can
+/// take that for a request, which raises Moving again.
 #[epics_base_rs::epics_test]
 async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let ioc = boot([0.5, -17.501, 200.0]).await;
-    settled(&ioc, "Z will exceed soft limits").await;
-    // The readback pass also reports Z; wait out the yOffset pass.
-    task::sleep(Duration::from_millis(500)).await;
-    assert_state(
+    assert_last_pass(
         &ioc,
-        "Set to Manual Mode",
-        0.0,
+        "Z will exceed soft limits",
         &[
             ("K:m:Theta", 0.5),
             ("K:m:Theta.HLM", 89.0),
@@ -274,7 +286,7 @@ async fn a_zero_readback_holds_init_in_chk_motor_limits() {
         return;
     }
     let ioc = boot([0.0, 0.0, 0.0]).await;
-    settled(&ioc, "Theta Readback of 0 not reasonable").await;
+    shown(&ioc, "Theta Readback of 0 not reasonable").await;
     // Past two of chkMotorLimits' 2 s rounds and initSeq=3's 1 s delay.
     task::sleep(Duration::from_secs(5)).await;
     assert_eq!(

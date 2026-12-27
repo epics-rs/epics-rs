@@ -1123,6 +1123,8 @@ const SAVED_5: &str = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "5") }"#;
 #[cfg(tokio_backend)]
 const SAVED_1: &str = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "1") }"#;
 #[cfg(tokio_backend)]
+const SAVED_3: &str = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "3") }"#;
+#[cfg(tokio_backend)]
 const SAVED_OFF: &str = r#"record(mbbo, "PF:pf:bankA") { field(VAL, "0") }"#;
 const SAVED_LOCAL: &str = r#"record(ao, "PF:pf:E:local") { field(VAL, "8") }"#;
 
@@ -1812,9 +1814,9 @@ async fn a_position_asked_for_before_a_restart_nobody_waits_for_is_taken() {
 #[cfg(tokio_backend)]
 async fn the_banks_ioc_restarts(
     mono: &str,
-    before: Option<(&str, EpicsValue)>,
+    before: &[(&str, EpicsValue)],
     saved: &str,
-    then: Option<(&str, EpicsValue)>,
+    then: &[(&str, EpicsValue)],
     want: Bank,
 ) {
     let Some(port) = guarded_motor::rerun() else {
@@ -1832,11 +1834,23 @@ async fn the_banks_ioc_restarts(
     let state = async || seq_current_state(tid);
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
     settle().await;
-    put_all(&ioc, before.as_slice()).await;
-    settle().await;
+    let put = async |(pv, v): &(&str, EpicsValue), bank: &PvDatabase| {
+        let db = if pv.starts_with("PF:pf:") {
+            bank
+        } else {
+            &*ioc
+        };
+        put_all(db, &[(*pv, v.clone())]).await;
+    };
+    for one in before {
+        put(one, &bank.db).await;
+        settle().await;
+    }
     let (restarted, _scan) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{saved}")).await;
     bank.restart(restarted).await;
-    put_all(&ioc, then.as_slice()).await;
+    for one in then {
+        put(one, &bank.db).await;
+    }
     let now = async || {
         let pos = f64_of(&bank.db, "PF:pf:fPosA").await;
         let mut shown = 0;
@@ -1860,7 +1874,7 @@ async fn the_banks_ioc_restarts(
 #[epics_base_rs::epics_test]
 async fn a_blade_moved_before_the_banks_ioc_restarts_stays() {
     let want = ((1.0, 12.0), 1.0, 0b0001);
-    the_banks_ioc_restarts("0", Some(BLADE_1), SAVED_5, Some(MONO_12), want).await;
+    the_banks_ioc_restarts("0", &[BLADE_1], SAVED_5, &[MONO_12], want).await;
 }
 
 /// It has not saved what its buttons showed.
@@ -1868,7 +1882,7 @@ async fn a_blade_moved_before_the_banks_ioc_restarts_stays() {
 #[epics_base_rs::epics_test]
 async fn a_blade_is_shown_again_as_the_banks_ioc_restarts() {
     let want = ((1.0, 10.0), 1.0, 0b0001);
-    the_banks_ioc_restarts("10", Some(BLADE_1), SAVED_1, None, want).await;
+    the_banks_ioc_restarts("10", &[BLADE_1], SAVED_1, &[], want).await;
 }
 
 #[cfg(tokio_backend)]
@@ -1876,7 +1890,28 @@ async fn a_blade_is_shown_again_as_the_banks_ioc_restarts() {
 async fn a_blade_is_shown_again_as_the_banks_ioc_restarts_with_the_bank_off() {
     let saved = format!("{SAVED_1}{SAVED_OFF}{SAVED_LOCAL}{SAVED_MONO_OFF}");
     let want = ((0.0, 8.0), 1.0, 0b0001);
-    the_banks_ioc_restarts("10", Some(BLADE_1), &saved, None, want).await;
+    the_banks_ioc_restarts("10", &[BLADE_1], &saved, &[], want).await;
+}
+
+/// The position asked for with the bank off is lost with the IOC, and nobody
+/// asked for the one it has saved.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_that_waits_for_the_bank_is_dropped_as_its_ioc_restarts() {
+    let before = [BLADE_1, BANK_OFF, POSITION_5];
+    let saved = format!("{SAVED_3}{SAVED_OFF}");
+    let want = ((1.0, 10.0), 1.0, 0b0001);
+    the_banks_ioc_restarts("10", &before, &saved, &[BANK_ON], want).await;
+}
+
+/// What waits is still what its IOC shows, so it was never taken back.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_that_waits_for_the_bank_and_comes_back_is_taken() {
+    let before = [BLADE_1, BANK_OFF, POSITION_5];
+    let saved = format!("{SAVED_5}{SAVED_OFF}");
+    let want = ((1.0, 10.0), 5.0, 0b0101);
+    the_banks_ioc_restarts("10", &before, &saved, &[BANK_ON], want).await;
 }
 
 /// The energy a restarted IOC has saved is no operator's.
@@ -1884,7 +1919,7 @@ async fn a_blade_is_shown_again_as_the_banks_ioc_restarts_with_the_bank_off() {
 #[epics_base_rs::epics_test]
 async fn use_mono_stays_on_as_the_banks_ioc_restarts() {
     let want = ((1.0, 10.0), 0.0, 0);
-    the_banks_ioc_restarts("10", None, SAVED_LOCAL, None, want).await;
+    the_banks_ioc_restarts("10", &[], SAVED_LOCAL, &[], want).await;
 }
 
 /// `position` asked for behind a blade, as the first calculation begins: in

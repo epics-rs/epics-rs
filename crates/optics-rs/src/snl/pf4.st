@@ -356,9 +356,13 @@ void asked(int last)
 	linked = ((linked & up) | event) & CONNECTED;
 
 	if (first & FPOS) {
-		/* A restarted IOC shows what it has saved, or nothing. */
+		/* A restarted IOC shows what it has saved, or nothing; one asked for
+		** and shown again still is. */
 		efSet(moved);
-		if (calculated) efSet(bladesAsked);
+		if (calculated) {
+			if (filpos != knownPos) efClear(posAsked);
+			if (!efTest(posAsked)) efSet(bladesAsked);
+		}
 		knownPos = -1;
 	}
 	if (later & FPOS) {
@@ -396,6 +400,18 @@ void asked(int last)
 	/* init starts with the bank as it is then. */
 	if ((event & BANK) && efTest(gathered)) efSet(bankAsked);
 	if (last) calculated = 1;
+}
+
+/* pos for filterPos: what is asked for, or again what fPos has. No connect of
+** fPos comes between the flag and the copy. */
+int posTaken(int again)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+
+	if (again ? efTest(bladesAsked) || !efTestAndClear(posted) :
+		!efTestAndClear(posAsked)) return 0;
+	pos = filpos;
+	return 1;
 }
 
 %{
@@ -723,9 +739,8 @@ ss pf4
         } state idle
 
         /* Filter position change */
-        when( calculated && bankctl && (linked & FPOS) && efTestAndClear(posAsked) )
+        when( calculated && bankctl && (linked & FPOS) && posTaken(0) )
         {
-            pos = filpos;
             sprintf(msg,"filter position changed to %d, going to state filterPos",pos);
             DEBUG_PRINT(2,msg);
         } state filterPos
@@ -747,10 +762,7 @@ ss pf4
 
         /* A write of its label posts the position, and as in C the blades go
         ** where it is by the new calculation. */
-        when( calculated && bankctl && efTestAndClear(posted) )
-        {
-            pos = filpos;
-        } state filterPos
+        when( calculated && bankctl && posTaken(1) ) {} state filterPos
 
         when( delay(IDLE_WAIT) )
         {

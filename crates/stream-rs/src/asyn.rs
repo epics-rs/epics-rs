@@ -1469,13 +1469,13 @@ impl Inner {
             };
             let own = io_action == IoAction::Read && !heard && !superseded;
             // Some drivers, as the UDP server port's, never time out: a read
-            // of nothing is a success there. It ends a poll, and once its time
-            // is over a read that no `in` waits for and the `@init`'s behind a
-            // copy. Any other `in` waits on, as in C.
+            // of nothing is a success there. It ends a read that no `in` waits
+            // for, and the `@init`'s behind a copy once its time is over. Any
+            // other `in` waits on, as in C.
             if status == AsynStatus::Success
                 && buffer.is_empty()
                 && eom_reason.is_empty()
-                && (poll || timeout == 0.0 && (!own || copied.is_some()))
+                && (!own || copied.is_some() && timeout == 0.0)
             {
                 status = AsynStatus::Timeout;
             }

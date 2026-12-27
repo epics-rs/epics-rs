@@ -370,55 +370,77 @@ impl ChainPuts {
     }
 }
 
-/// The [`ChainPuts`] a record keeps for its next pass, touched only by the
+/// The [`ChainPuts`] a record keeps for what it does next, touched only by the
 /// holder of its set.
 #[derive(Debug, Default)]
 pub(crate) struct LeftPuts {
-    /// Shifted over the bit that says they are for a new pass too, not only for
-    /// what goes on with the cycle that left them, as a completion or a put's
-    /// callback does.
+    /// For what goes on with the cycle that left them, as a completion or a
+    /// put's callback does.
+    cycle: Kept,
+    /// For the next hold of its device or the next pass, too.
+    next: Kept,
+}
+
+/// What is left here adds up until it is taken.
+#[derive(Debug, Default)]
+struct Kept {
     last_ca: AtomicU64,
     run: AtomicU64,
 }
 
+impl Kept {
+    fn add(&self, puts: ChainPuts) {
+        self.set(puts.and(self.take()));
+    }
+
+    fn take(&self) -> ChainPuts {
+        let puts = ChainPuts {
+            last_ca: self.last_ca.load(Ordering::Relaxed),
+            run: self.run.load(Ordering::Relaxed),
+        };
+        if puts.any() {
+            self.set(ChainPuts::default());
+        }
+        puts
+    }
+
+    fn set(&self, puts: ChainPuts) {
+        self.last_ca.store(puts.last_ca, Ordering::Relaxed);
+        self.run.store(puts.run, Ordering::Relaxed);
+    }
+}
+
 impl LeftPuts {
-    /// Whether to [`Self::take`] them. A new pass lets those of others lie that
-    /// have no `ca` place: a completion that finds them waits for nothing.
+    /// Whether to [`Self::take`] them. A new pass lets a cycle's lie that have
+    /// no `ca` place: a completion that finds them waits for nothing.
     #[inline(always)]
     pub(super) fn any(&self, goes_on: bool) -> bool {
-        let left = if goes_on { &self.run } else { &self.last_ca };
-        left.load(Ordering::Relaxed) != 0
+        let Self { cycle, next } = self;
+        let cycle = if goes_on { &cycle.run } else { &cycle.last_ca };
+        cycle.load(Ordering::Relaxed) | next.run.load(Ordering::Relaxed) != 0
     }
 
     /// Whether these are `puts`, left to go on with, and without a `ca` place.
     #[inline(always)]
     pub(super) fn are_run_of(&self, puts: ChainPuts) -> bool {
-        puts.last_ca | self.last_ca.load(Ordering::Relaxed) == 0
-            && self.run.load(Ordering::Relaxed) == puts.run
+        puts.last_ca | self.cycle.last_ca.load(Ordering::Relaxed) == 0
+            && self.cycle.run.load(Ordering::Relaxed) == puts.run
     }
 
     pub(super) fn leave(&self, puts: ChainPuts, to_go_on: bool) {
-        let left = if to_go_on {
-            puts.and(self.take(true))
-        } else {
-            puts
-        };
-        let last_ca = left.last_ca << 1 | u64::from(!to_go_on);
-        self.last_ca.store(last_ca, Ordering::Relaxed);
-        self.run.store(left.run, Ordering::Relaxed);
+        let kept = if to_go_on { &self.cycle } else { &self.next };
+        kept.add(puts);
     }
 
     pub(super) fn take(&self, goes_on: bool) -> ChainPuts {
-        let left = self.last_ca.swap(0, Ordering::Relaxed);
-        let run = self.run.swap(0, Ordering::Relaxed);
-        if goes_on || left & 1 != 0 {
-            ChainPuts {
-                last_ca: left >> 1,
-                run,
-            }
-        } else {
-            ChainPuts::default()
-        }
+        let cycle = self.cycle.take();
+        let next = self.take_next();
+        if goes_on { cycle.and(next) } else { next }
+    }
+
+    /// Those not left for a cycle alone, which may still go on.
+    pub(super) fn take_next(&self) -> ChainPuts {
+        self.next.take()
     }
 }
 
@@ -4051,9 +4073,19 @@ mod tests {
             for goes_on in [false, true] {
                 left.leave(run, goes_on);
                 assert_eq!(left.are_run_of(run), (goes_on, last_ca) == (true, 0));
-                assert!(left.any(goes_on) || (goes_on, last_ca) == (false, 0));
+                assert!(left.any(goes_on));
                 assert_eq!(left.take(goes_on), run);
+                let later = ChainPuts { last_ca: 0, ..run };
+                for puts in [run, later] {
+                    left.leave(puts, goes_on);
+                }
+                left.leave(later, !goes_on);
+                assert_eq!(left.take(goes_on), run);
+                assert!(!left.any(true));
             }
+            left.leave(run, true);
+            assert_eq!(left.take_next(), ChainPuts::default());
+            assert_eq!(left.take(true), run);
             let came = CameWith::default();
             assert!(!came.has(run));
             came.came(run);

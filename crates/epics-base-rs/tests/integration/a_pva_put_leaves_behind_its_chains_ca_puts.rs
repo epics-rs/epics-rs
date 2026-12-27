@@ -15,8 +15,8 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::task::{sleep, timeout};
 use epics_base_rs::runtime::time::{deadline_from_now, duration_from_secs};
 use epics_base_rs::server::database::{
-    AsyncDbHandle, LinkDbfType, LinkForward, LinkMetadata, LinkPutDone, LinkPutOp, LinkRef,
-    LinkSet, LinkShape, PutAdmission, PvDatabase, StagedValue, Unsent,
+    AsyncDbHandle, FieldPut, HeldInstance, LinkDbfType, LinkForward, LinkMetadata, LinkPutDone,
+    LinkPutOp, LinkRef, LinkSet, LinkShape, PutAdmission, PvDatabase, StagedValue, Unsent,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{
@@ -507,11 +507,41 @@ record(sseq, "Q#") {
     );
 }
 
+/// For the field a pass is put to: the holds of `R`'s device put to `S` and
+/// `PUTB`.
+const HOLDS: &str = "R";
+
+async fn pass_by(db: &PvDatabase, field: &str) {
+    if field != HOLDS {
+        return dbpf(db, field, EpicsValue::Double(1.0)).await;
+    }
+    for name in ["S", "PUTB"] {
+        put_in_a_hold_of_r(&db.async_handle(), name);
+    }
+}
+
+/// `R`'s device puts to `name`, in a hold of its own.
+fn put_in_a_hold_of_r(device: &AsyncDbHandle, name: &str) {
+    let put = device.with_held("R", |held| device_puts(held, device, name));
+    assert!(put.is_some());
+}
+
+fn device_puts(held: &HeldInstance<'_>, device: &AsyncDbHandle, name: &str) {
+    let to = device.name_to_dbaddr(name, None).unwrap();
+    let put = held.db_put_field(&to, EpicsValue::Double(1.0));
+    assert!(matches!(put, FieldPut::Done(Ok(()))));
+}
+
 /// The puts of `passes` to `A`, then to `B`, through PVA links, while the first
 /// of all is on its way: the last to `A` leaves before the last to `B`, as the
 /// record's thread makes them in C. Each pass is put to, then waited for until
 /// `DONE` has counted so many to their end.
 fn passes_that_overrun_one_leave_in_order(records: &str, passes: &[(&str, f64)]) {
+    let first = if passes[0].0 == HOLDS {
+        HOLDS
+    } else {
+        "S.PROC"
+    };
     on_the_runtime_of_an_ioc(async {
         let (begins, begun) = std::sync::mpsc::channel();
         let (go_on, told) = std::sync::mpsc::channel();
@@ -531,11 +561,11 @@ record(ao, "LAST") {{ field(OUT, {{pva:"LAST"}}) }}
             let db = &db;
             async move { until("a run ends", || number(db, "DONE") >= runs).await }
         };
-        dbpf(&db, "S.PROC", EpicsValue::Double(1.0)).await;
+        pass_by(&db, first).await;
         until("the first put begins", || begun.try_recv().is_ok()).await;
         has_run(1.0).await;
         for &(pass, runs) in passes {
-            dbpf(&db, pass, EpicsValue::Double(1.0)).await;
+            pass_by(&db, pass).await;
             has_run(runs).await;
         }
         db.process_record("LAST").await.unwrap();
@@ -566,6 +596,18 @@ fn the_forwards_of_a_fanout() {
         r#"
 record(fanout, "S") { field(LNK1, {pva:"A"}) field(LNK2, {pva:"B"}) field(FLNK, "DONE") }"#,
         &[("S.PROC", 2.0)],
+    );
+}
+
+/// A device puts to the two, each in a hold of its own.
+#[test]
+fn the_values_of_two_holds() {
+    passes_that_overrun_one_leave_in_order(
+        r#"
+record(ao, "R") { }
+record(ao, "S") { field(OUT, {pva:"A"}) }
+record(ao, "PUTB") { field(OUT, {pva:"B"}) field(FLNK, "DONE") }"#,
+        &[(HOLDS, 2.0)],
     );
 }
 
@@ -1182,8 +1224,6 @@ record(calc, "T1") { field(INPB, "HELD") }"#,
 #[cfg(tokio_backend)]
 #[test]
 fn a_device_put_in_a_run_given_up_holds_up_no_later_one() {
-    use epics_base_rs::server::database::FieldPut;
-
     on_the_runtime_of_an_ioc(async {
         let ioc = Held::beside(
             r#"
@@ -1373,8 +1413,6 @@ fn a_put_of_a_record_whose_device_was_refused_a_run_before() {
 fn a_put_after_the_device_put_to_another(
     between: fn(&epics_base_rs::server::database::AsyncDbHandle),
 ) {
-    use epics_base_rs::server::database::FieldPut;
-
     on_the_runtime_of_an_ioc(async {
         let ioc = Held::beside(
             r#"
@@ -1411,7 +1449,42 @@ record(calc, "T1") { field(INPB, "HELD") }"#,
     });
 }
 
-/// swait's callbacks process it in its hold: that run is over with the hold.
+/// Each hold of the device, its init's too, goes on with what those before it
+/// put, and the pass with all of it.
+#[cfg(tokio_backend)]
+#[test]
+fn a_put_after_several_holds_of_the_device() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "R") { field(OUT, {pva:"T0"}) field(FLNK, "COUNT") }
+record(ao, "X") { field(OUT, "HELD.PROC CA") }
+record(ao, "Y") { field(OUT, {pva:"AWAY"}) }
+record(ao, "Z") { field(OUT, {pva:"T1"}) }
+record(calc, "COUNT") { field(CALC, "VAL+1") }
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }"#,
+        )
+        .await;
+        let device = ioc.db.async_handle();
+        let put = device.with_init_hold("R", |init| {
+            init.held(|held| device_puts(held, &device, "X"));
+        });
+        assert!(put.is_some());
+        for name in ["Y", "Z"] {
+            put_in_a_hold_of_r(&device, name);
+        }
+        until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.db.process_record("R").await.unwrap();
+        until("R ran", || number(&ioc.db, "COUNT") == 1.0).await;
+        ioc.stays(&["AWAY"], "R's puts wait for the CA put").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["AWAY", "T1", "T0"]).await;
+    });
+}
+
+/// swait's callbacks process it in its hold: that run is over with the hold,
+/// for the next hold too.
 #[cfg(tokio_backend)]
 #[test]
 fn a_run_in_the_hold_of_its_device_holds_up_no_later_one() {
@@ -1428,6 +1501,7 @@ record(calc, "T0") { field(INPB, "HELD") }"#,
         assert!(run.is_some());
         until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
         until("the PVA put before it leaves", || ioc.targets() == ["T0"]).await;
+        assert!(device.with_held("R", |_| ()).is_some());
         ioc.db.process_record("R").await.unwrap();
         until("the next run's leaves", || ioc.targets() == ["T0", "T0"]).await;
         ioc.go_on.send(()).unwrap();
@@ -1439,8 +1513,6 @@ record(calc, "T0") { field(INPB, "HELD") }"#,
 #[cfg(tokio_backend)]
 #[test]
 fn a_device_put_of_a_record_with_a_ca_put_before() {
-    use epics_base_rs::server::database::FieldPut;
-
     on_the_runtime_of_an_ioc(async {
         let ioc = Held::beside(
             r#"

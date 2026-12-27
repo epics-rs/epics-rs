@@ -2956,8 +2956,8 @@ pub struct RecordCell {
     /// This record's slot in the database's record table, given at
     /// registration; `None` for a cell no database registered.
     index: Option<crate::server::database::RecordIdx>,
-    /// The `ca` puts of the run that left this record active or of its
-    /// `special()`, for the pass that follows
+    /// The puts of the run that left this record active, of its device's holds
+    /// or of its `special()`, for what follows
     /// ([`crate::server::database::ProcStack::begin_run`]).
     pub(crate) chain_puts: crate::server::database::LeftPuts,
     pub(crate) came_with: crate::server::database::CameWith,

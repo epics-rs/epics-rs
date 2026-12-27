@@ -57,8 +57,8 @@ impl ProcStack {
         }
     }
 
-    /// The chain of a hold on `rec`, which goes on when another record it
-    /// processes is done.
+    /// The chain of a hold on `rec`, which goes on with what the holds before
+    /// it put, and when another record it processes is done.
     fn of_hold(rec: InFrame<'_>) -> Self {
         let mut visited = Self {
             held: Some(CellId::of(rec.unframed())),
@@ -66,8 +66,17 @@ impl ProcStack {
         };
         if rec.read().holds_pact() {
             visited.begin_run(rec, true);
+        } else {
+            visited.puts = rec.unframed().chain_puts.take_next();
         }
         visited
+    }
+
+    /// `rec`'s cycle, or what it does next, goes on with the hold's puts.
+    fn end_hold(self, rec: InFrame<'_>) {
+        if self.puts.any() {
+            self.leave_puts(rec, rec.read().holds_pact());
+        }
     }
 
     /// [`Self::behind`] for the next record of a list, each its own run.
@@ -1486,8 +1495,9 @@ impl<'a> InitHold<'a> {
     pub fn held<R>(&mut self, f: impl FnOnce(&HeldInstance<'_>) -> R) -> R {
         let gate = FrameGate::of_instance(self.db, self.rec);
         let frame = gate.frame(self.rec);
-        let mut visited = ProcStack::new();
+        let mut visited = ProcStack::of_hold(frame);
         let r = f(&HeldInstance::new(self.db, frame, &mut visited));
+        visited.end_hold(frame);
         super::field_io::emit_cycle_posts(&mut frame.write());
         r
     }
@@ -1510,10 +1520,7 @@ fn hold_for<R>(
     let frame = gate.frame(rec);
     let mut visited = ProcStack::of_hold(frame);
     let r = f(&HeldInstance::entry(db, frame, &mut visited));
-    if visited.puts.any() {
-        visited.leave_puts(frame, frame.read().holds_pact());
-        visited.end_chain(frame);
-    }
+    visited.end_hold(frame);
     super::field_io::emit_cycle_posts(&mut frame.write());
     r
 }

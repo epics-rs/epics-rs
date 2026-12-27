@@ -356,6 +356,7 @@ fn a_connection_lost_before_the_init() {
     }
     let protocol = "p { in \"%s\"; @init { out \"I\"; } }";
     with_ioc(CYCLE, protocol, async |ioc| {
+        no_auto_connect(ioc);
         listens(ioc);
         keeps_and(ioc, "1\n2\n", |port| {
             port.submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
@@ -3546,6 +3547,7 @@ fn a_line_that_ends_before_the_lock(ends: Ends) {
 fn a_line_that_ends_behind_the_output(ends: Ends) {
     begun_before_the_lock(ends, "event(4) 100000;", async |ioc| {
         release(ioc);
+        sent(ioc, "F H F");
         at_the_init(ioc);
         piece(ioc, "\n");
         go_on(ioc);

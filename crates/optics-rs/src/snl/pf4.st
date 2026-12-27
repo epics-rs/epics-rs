@@ -169,6 +169,7 @@ short pos;
 #define SHOWS  256              /* all display bits: only their connects count */
 #define GET_WAIT 10.0           /* that of a pvGet */
 #define AWAY(_BIT_) (!(linked & (_BIT_)))
+#define BANK_ON (bankctl && !AWAY(BANK))
 #define EVENT (efTest(b1_mon) || efTest(b2_mon) || efTest(b3_mon) || \
 	efTest(b4_mon) || efTest(filpos_mon) || efTest(localPosted_mon) || \
 	efTest(displayPosted_mon) || efTest(monoPosted_mon) || \
@@ -201,6 +202,11 @@ evflag bankAsked;
 	PVPUT(displayBit3, b3); \
 	PVPUT(displayBit4, b4); \
 }
+/* C defect fixed: C put the bank wherever it had to, so also on over the off
+** that a restarted IOC has saved. idle alone puts it, once it has been heard. */
+short bankTo;                   /* what it is to be, if it is on */
+#define PUT_BANK(_TO_) { if (bankTo < _TO_) bankTo = _TO_; }
+
 /* fPos for the blades as they are */
 #define SHOW_BLADES { \
 	pos = numInArray(16,bits,BLADES); \
@@ -503,8 +509,7 @@ ss pf4
             efClear(moved);
             SHOW_BITS
 
-            bankctl = (bankctl) ? 2 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(2)
         } state idle
 
     }
@@ -550,8 +555,7 @@ ss pf4
         {
             DEBUG_PRINT(2,"recalcBank");
 
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
     }
 
@@ -583,10 +587,8 @@ ss pf4
                     PVPUT(bitflg,(1 << pos));
                 }
 
-                bankctl = (bankctl) ? 1 : 0;
-                pvPut(bankctl,SYNC);
-
-                sprintf(msg,"filter bank changed value to %d",bankctl);
+                PUT_BANK(1)
+                sprintf(msg,"filter bank changed value to %d",bankTo);
             }
             else if( bankctl == 3 )
             {
@@ -627,8 +629,8 @@ ss pf4
                     sprintf(a15,"%.3e",xmit[15]); pvPut(a15,SYNC);
                 }
 
-                PVPUT(bankctl,2);
-                sprintf(msg,"filter bank changed value to %d",bankctl);
+                PUT_BANK(2)
+                sprintf(msg,"filter bank changed value to %d",bankTo);
             }
             else
                 sprintf(msg,"invalid filter bank value of %d",bankctl);
@@ -659,6 +661,12 @@ ss pf4
 
         /* A bank just put to 3 is calculated before a position moves blades. */
         entry { asked(0); }
+
+        when( bankTo && !AWAY(BANK) )
+        {
+            bankctl = (bankctl) ? bankTo : 0;
+            if( pvPut(bankctl,SYNC) != pvStatDISCONN ) bankTo = 0;
+        } state idle
 
         /* Debug level change */
         when( efTestAndClear(debug_flag_mon) )
@@ -696,8 +704,7 @@ ss pf4
             {
                 SHOW_MONO
 
-                bankctl = (bankctl) ? 3 : 0;
-                pvPut(bankctl,SYNC);
+                PUT_BANK(3)
             }
 
             sprintf(msg,"using energy local/monochromator changed to %d",selectenergy);
@@ -728,8 +735,7 @@ ss pf4
             sprintf(msg,"filters thickness changed to f1=%g, f2=%g, f3=%g, f3=%g",f1,f2,f3,f4);
             DEBUG_PRINT(2,msg);
 
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
 
         /* Filter bank material index change */
@@ -739,8 +745,7 @@ ss pf4
             sprintf(msg,"filters material index changed to z1=%d, z2=%d, z3=%d, z4=%d",z1,z2,z3,z4);
             DEBUG_PRINT(2,msg);
 
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
 
         /* Filter bank "other" material index change */
@@ -754,12 +759,11 @@ ss pf4
 			PVPUT(otherLegal2, isLegalOther(other2));
 			PVPUT(otherLegal3, isLegalOther(other3));
 			PVPUT(otherLegal4, isLegalOther(other4));
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
 
         /* Filter position change */
-        when( calculated && bankctl && (linked & FPOS) && posTaken(0) )
+        when( calculated && BANK_ON && (linked & FPOS) && posTaken(0) )
         {
             sprintf(msg,"filter position changed to %d, going to state filterPos",pos);
             DEBUG_PRINT(2,msg);
@@ -773,24 +777,21 @@ ss pf4
             DEBUG_PRINT(2,msg);
         } state filterBits
 
-        /* A restarted IOC's bank comes first: the put would go over it. */
-        when( (linked & BANK) && efTestAndClear(moved) )
+        when( efTestAndClear(moved) )
         {
             SHOW_BITS
-            bankctl = (bankctl) ? 2 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(2)
         } state idle
 
         /* A write of its label posts the position, and as in C the blades go
         ** where it is by the new calculation. */
-        when( calculated && bankctl && posTaken(1) ) {} state filterPos
+        when( calculated && BANK_ON && posTaken(1) ) {} state filterPos
 
         when( delay(IDLE_WAIT) )
         {
             if( energytimeout > 0.0 && (energytimeout = energytimeout - IDLE_WAIT) <= 0.0 )
             {
-                bankctl = (bankctl) ? 3 : 0;
-                pvPut(bankctl,SYNC);
+                PUT_BANK(3)
 
                 DEBUG_PRINT(2,"energy timeout expired, force recalculation");
             }

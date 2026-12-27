@@ -14,17 +14,23 @@ use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 #[cfg(tokio_backend)]
-use epics_ca_rs::{protocol::ECA_NORMAL, server::CaServer};
+use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_SEARCH, CaHeader, ECA_NORMAL};
+#[cfg(tokio_backend)]
+use epics_ca_rs::server::CaServer;
 use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
 use raw_ca::scripted::Server;
 use std::cell::Cell;
 use std::collections::HashMap;
+#[cfg(tokio_backend)]
+use std::io::{Read, Write};
+#[cfg(tokio_backend)]
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(tokio_backend)]
-use std::sync::atomic::Ordering;
+use std::sync::{Condvar, Mutex, atomic::Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -2166,6 +2172,268 @@ async fn a_bank_saved_off_stays_off_as_its_ioc_restarts() {
     assert!(on.is_none_or(|on| on == 0.0));
 }
 
+/// What stands between a client and the IOC of `bankA`.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Relay {
+    line: Mutex<Line>,
+    changed: Condvar,
+}
+
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Line {
+    circuits: Vec<TcpStream>,
+    cut: bool,
+    holds: Option<u16>,
+    held: bool,
+}
+
+#[cfg(tokio_backend)]
+impl Relay {
+    fn start(port: u16, server: u16) -> Arc<Self> {
+        let relay = Arc::new(Self::default());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let accepting = relay.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let mut line = accepting.line.lock().unwrap();
+                if line.cut {
+                    continue;
+                }
+                let server = TcpStream::connect((Ipv4Addr::LOCALHOST, server)).unwrap();
+                let mut from = client.try_clone().unwrap();
+                let mut to = server.try_clone().unwrap();
+                line.circuits
+                    .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
+                std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+                let relay = accepting.clone();
+                std::thread::spawn(move || relay.replies(server, client, port));
+            }
+        });
+        relay
+    }
+
+    fn replies(&self, mut server: TcpStream, mut client: TcpStream, port: u16) {
+        let mut head = [0; CaHeader::SIZE];
+        while server.read_exact(&mut head).is_ok() {
+            let mut reply = CaHeader::from_bytes(&head).unwrap();
+            let mut body = vec![0; reply.postsize.into()];
+            if server.read_exact(&mut body).is_err() {
+                return;
+            }
+            match reply.cmmd {
+                CA_PROTO_SEARCH => reply.data_type = port,
+                CA_PROTO_EVENT_ADD => {
+                    let mut line = self.line.lock().unwrap();
+                    if line.holds == Some(u16::from_be_bytes([body[14], body[15]])) {
+                        line.held = true;
+                        drop(self.changed.wait_while(line, |line| line.held).unwrap());
+                    }
+                }
+                _ => {}
+            }
+            let frame = [&reply.to_bytes()[..], &body].concat();
+            if client.write_all(&frame).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The next event of `value`, and all behind it, waits for `pass`.
+    fn hold(&self, value: u16) {
+        self.line.lock().unwrap().holds = Some(value);
+    }
+
+    async fn holds(&self) {
+        let held = async || self.line.lock().unwrap().held;
+        assert!(once(held, true).await);
+    }
+
+    fn pass(&self) {
+        let mut line = self.line.lock().unwrap();
+        (line.holds, line.held) = (None, false);
+        self.changed.notify_all();
+    }
+
+    fn cut(&self) {
+        {
+            let mut line = self.line.lock().unwrap();
+            line.cut = true;
+            for circuit in line.circuits.drain(..) {
+                let _ = circuit.shutdown(Shutdown::Both);
+            }
+        }
+        self.pass();
+    }
+
+    fn mend(&self) {
+        self.line.lock().unwrap().cut = false;
+    }
+}
+
+/// `bankA` on an IOC of its own behind `relay`, the rest beside the program.
+#[cfg(tokio_backend)]
+struct BankApart {
+    relay: Arc<Relay>,
+    bank: Arc<PvDatabase>,
+    ioc: Arc<PvDatabase>,
+    _scan: ScanOwner,
+    tid: SeqThreadId,
+}
+
+#[cfg(tokio_backend)]
+impl BankApart {
+    /// On at 8 keV with `useMono` off, so that no mono asks for a calculation
+    /// later on, and with blade 1 in.
+    async fn start() -> Option<Self> {
+        let [port, server] = named_port::rerun_holding_ports(
+            [named_port::HeldPort::tcp, named_port::HeldPort::tcp_and_udp],
+            |[port, _]| own_process::ca_name_servers([port]),
+        )?;
+        let record = r#"record(mbbo, "PF:pf:bankA") { field(VAL, "1") }"#;
+        let builder = IocBuilder::new().db_string(record, &macros(&[])).unwrap();
+        let bank = builder.build_served().await.unwrap().0;
+        let serving = CaServer::from_parts(bank.clone(), server, None, None, None)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = serving.run().await;
+        });
+        let relay = Relay::start(port, server);
+
+        let elsewhere = |db: &str| db.replace("bank$(B)", "notTheBank$(B)");
+        let of_a = macros(&[("P", "PF:"), ("H", "pf:"), ("A", "A"), ("B", "A")]);
+        let off = r#"record(bo, "PF:pf:useMono") { field(VAL, "0") }"#;
+        let file = |name| std::fs::read_to_string(format!("{DB}{name}")).unwrap();
+        let ioc = guarded_motor::client()
+            .register_record_type("transform", || Box::new(TransformRecord::default()))
+            .register_record_type("busy", || Box::new(BusyRecord::default()))
+            .db_string(&(HW.to_owned() + &file("pf4common.db")), &of_a)
+            .unwrap()
+            .db_string(&elsewhere(&file("pf4bank.db")), &of_a)
+            .unwrap()
+            .db_string(&elsewhere(&SAVED_ON.replace("bankA", "bank$(B)")), &of_a)
+            .unwrap()
+            .db_string(&format!("{SAVED_LOCAL}{off}"), &macros(&[]))
+            .unwrap()
+            .build_served()
+            .await
+            .unwrap()
+            .0;
+        let _scan = ScanOwner::start(ioc.clone());
+        let tid = start(&ioc, "A");
+        ends_with(&ioc, ((0.0, 8.0), 0.0, 0)).await;
+        put_all(&ioc, &[BLADE_1]).await;
+        ends_with(&ioc, ((0.0, 8.0), 1.0, 0b0001)).await;
+        Some(Self {
+            relay,
+            bank,
+            ioc,
+            _scan,
+            tid,
+        })
+    }
+
+    /// Its IOC restarts with `saved`, and is connected but not heard yet.
+    async fn restarts(&self, saved: u16) {
+        self.relay.cut();
+        self.put(saved).await;
+        self.relay.hold(saved);
+        self.relay.mend();
+        self.relay.holds().await;
+    }
+
+    async fn put(&self, bank: u16) {
+        put_all(&self.bank, &[("PF:pf:bankA", EpicsValue::Enum(bank))]).await;
+    }
+
+    /// Blade 1 is the thickest from here on: position 1 is blade 2, 3 is 2 and 3.
+    async fn blade_1_gets_thicker(&self) {
+        put_all(&self.ioc, &[("PF:pf:f1A", EpicsValue::Double(1.0))]).await;
+    }
+
+    async fn on(&self) -> f64 {
+        f64_of(&self.bank, "PF:pf:bankA").await
+    }
+}
+
+/// The blade is shown, and the bank is not put on for that.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_moved_before_the_restarted_bank_is_heard_leaves_it_off() {
+    let Some(pf) = BankApart::start().await else {
+        return;
+    };
+    pf.restarts(0).await;
+    put_all(&pf.ioc, &[BLADE_2]).await;
+    ends_with(&pf.ioc, ((0.0, 8.0), 3.0, 0b0011)).await;
+    assert_eq!(pf.on().await, 0.0);
+    pf.relay.pass();
+    let state = async || seq_current_state(pf.tid);
+    assert_eq!(once(state, Some("bankOff")).await, Some("bankOff"));
+    settle().await;
+    assert_eq!(pf.on().await, 0.0);
+    seq_stop(pf.tid);
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_asked_for_before_the_restarted_bank_is_heard_waits_for_it() {
+    let Some(pf) = BankApart::start().await else {
+        return;
+    };
+    pf.restarts(0).await;
+    put_all(&pf.ioc, &[POSITION_5]).await;
+    ends_with(&pf.ioc, ((0.0, 8.0), 5.0, 0b0001)).await;
+    pf.relay.pass();
+    ends_with(&pf.ioc, ((0.0, 8.0), 5.0, 0b0001)).await;
+    assert_eq!(pf.on().await, 0.0);
+    pf.put(1).await;
+    ends_with(&pf.ioc, ((0.0, 8.0), 5.0, 0b0101)).await;
+    seq_stop(pf.tid);
+}
+
+/// The calculation's labels post the position, and the bank's IOC restarts
+/// before the program can go on.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_calculated_position_waits_for_the_restarted_bank() {
+    let Some(pf) = BankApart::start().await else {
+        return;
+    };
+    pf.relay.hold(2);
+    pf.blade_1_gets_thicker().await;
+    pf.relay.holds().await;
+    pf.restarts(0).await;
+    ends_with(&pf.ioc, ((0.0, 8.0), 1.0, 0b0001)).await;
+    pf.relay.pass();
+    ends_with(&pf.ioc, ((0.0, 8.0), 1.0, 0b0001)).await;
+    assert_eq!(pf.on().await, 0.0);
+    pf.put(1).await;
+    ends_with(&pf.ioc, ((0.0, 8.0), 1.0, 0b0010)).await;
+    seq_stop(pf.tid);
+}
+
+/// The blade moved behind it asks for less than a new calculation.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_thickness_changed_while_the_banks_ioc_is_away_counts_as_it_returns() {
+    let Some(pf) = BankApart::start().await else {
+        return;
+    };
+    pf.relay.cut();
+    settle().await;
+    pf.blade_1_gets_thicker().await;
+    settle().await;
+    put_all(&pf.ioc, &[BLADE_2]).await;
+    ends_with(&pf.ioc, ((0.0, 8.0), 3.0, 0b0011)).await;
+    pf.relay.mend();
+    ends_with(&pf.ioc, ((0.0, 8.0), 3.0, 0b0110)).await;
+    seq_stop(pf.tid);
+}
+
 /// The display bits are on an IOC of their own, so that they connect without
 /// `fPosA`. It restarts with the bank on, and with it off.
 #[cfg(tokio_backend)]
@@ -2212,11 +2480,18 @@ async fn use_mono_stays_on_as_the_banks_ioc_restarts() {
     the_banks_ioc_restarts("10", &[], SAVED_LOCAL, &[], want).await;
 }
 
-/// `position` asked for behind a blade, as the first calculation begins: in
-/// the program's put to `rec`.
 async fn a_position_in_the_first_calculation(rec: &str, position: u16, want: Bank) {
+    let position = ("PF:pf:fPosA", EpicsValue::Enum(position));
+    if let Some(on) = in_the_first_calculation(rec, position, want).await {
+        assert_eq!(on, 1.0);
+    }
+}
+
+/// `asked` for behind a blade, as the first calculation begins: in the
+/// program's put to `rec`. What the bank is in the end.
+async fn in_the_first_calculation(rec: &str, asked: (&str, EpicsValue), want: Bank) -> Option<f64> {
     if own_process::rerun_with_env::<&str>(&[]) {
-        return;
+        return None;
     }
     let (ioc, _scan, tid) = without_an_energy(rec).await;
     for put in [RELEASE, BLADE_1, HOLD] {
@@ -2227,12 +2502,13 @@ async fn a_position_in_the_first_calculation(rec: &str, position: u16, want: Ban
     let held = puts().await + 1.0;
     put_all(&ioc, &[MONO_12]).await;
     assert_eq!(once(puts, held).await, held);
-    for put in [("PF:pf:fPosA", EpicsValue::Enum(position)), RELEASE] {
+    for put in [asked, RELEASE] {
         put_all(&ioc, &[put]).await;
         settle().await;
     }
     ends_with(&ioc, want).await;
     seq_stop(tid);
+    Some(f64_of(&ioc, "PF:pf:bankA").await)
 }
 
 const BANK: &str = r#"mbbo, "PF:pf:bankA""#;
@@ -2252,6 +2528,15 @@ async fn a_position_past_15_just_before_the_first_calculation_is_passed_over() {
 async fn a_position_during_the_first_calculation_is_taken() {
     let rec = r#"mbbo, "PF:pf:fPosA""#;
     a_position_in_the_first_calculation(rec, 5, ((1.0, 12.0), 5.0, 0b0101)).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_bank_put_off_during_the_first_calculation_stays_off() {
+    let rec = r#"mbbo, "PF:pf:fPosA""#;
+    let want = ((1.0, 12.0), 1.0, 0b0001);
+    if let Some(on) = in_the_first_calculation(rec, BANK_OFF, want).await {
+        assert_eq!(on, 0.0);
+    }
 }
 
 /// `fPosA` has shown the blade by then: a put of what it is already posts

@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     Instant, Period, Reactor, TaskHandle, deadline_after, sleep_until,
 };
@@ -704,15 +704,15 @@ fn thread_dump() -> Result<String, String> {
 /// they run.
 pub(crate) struct GatewayStatus {
     pvs: StatusPvs,
-    poke_tx: answered::Sender<Poke>,
-    poke_rx: answered::BoundedReceiver<Poke>,
+    poke_tx: mpsc::Sender<Poke>,
+    poke_rx: mpsc::Receiver<Poke>,
     #[cfg(feature = "pva-gateway-statsdb")]
     statsdb: Option<super::statsdb::StatsDb>,
 }
 
 impl GatewayStatus {
     pub(crate) fn new() -> Self {
-        let (poke_tx, poke_rx) = answered::bounded(8);
+        let (poke_tx, poke_rx) = mpsc::channel(8);
         Self {
             pvs: StatusPvs::new(),
             poke_tx,
@@ -987,11 +987,11 @@ pub(crate) struct PokeSource {
     name: String,
     pv: SharedSource,
     policy: ServerPolicy,
-    poke: answered::Sender<Poke>,
+    poke: mpsc::Sender<Poke>,
 }
 
 impl PokeSource {
-    fn new(prefix: &str, policy: ServerPolicy, poke: answered::Sender<Poke>) -> Self {
+    fn new(prefix: &str, policy: ServerPolicy, poke: mpsc::Sender<Poke>) -> Self {
         let name = format!("{prefix}{POKE_PV}");
         let pv = SharedSource::new();
         pv.add(

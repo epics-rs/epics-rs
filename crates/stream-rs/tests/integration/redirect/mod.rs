@@ -166,10 +166,10 @@ fn dev(
     }))
 }
 
-/// `file` as a db field's quoted text: `dbTranslateEscape` takes a Windows
-/// path's `\` as an escape.
+/// `file` as text of a db, a protocol or an iocsh line. Each takes a Windows
+/// path's `\` as an escape, and an `exec`'s line goes through two of them.
 pub fn db_path(file: &std::path::Path) -> String {
-    file.display().to_string().replace('\\', "\\\\")
+    file.display().to_string().replace('\\', "/")
 }
 
 /// `common::ran_in_own_process` for a test of [`ioc`]: the child starts with

@@ -5,7 +5,8 @@
 //! work to a task takes a unit here for each piece, and once the turn's units
 //! are gone it wakes the task and is [`Poll::Pending`]: the poll ends and the
 //! task goes to the end of its worker's queue. This is tokio's `coop` budget,
-//! which tokio sets only for its own runtime's tasks.
+//! which tokio sets only for its own runtime's tasks; there [`poll`] takes its
+//! unit from that one, whatever waker it is polled with.
 //!
 //! The units are for ops polled with the task's own waker, or with one that
 //! stands for it ([`poll_under`]). One polled with any other waker is neither
@@ -71,12 +72,31 @@ pub fn poll<T>(cx: &mut Context<'_>, op: impl FnOnce(&mut Context<'_>) -> Poll<T
     if refuses(cx) {
         return refuse(cx);
     }
+    #[cfg(tokio_backend)]
+    let unit = std::task::ready!(tokio::task::coop::poll_proceed(cx));
     let waker = cx.waker().data();
-    let polled = op(cx);
-    if polled.is_ready() && TURN.try_with(|turn| turn.task.get() == waker) == Ok(true) {
-        take();
+    let polled = uncharged(cx, op);
+    if polled.is_ready() {
+        #[cfg(tokio_backend)]
+        unit.made_progress();
+        if TURN.try_with(|turn| turn.task.get() == waker) == Ok(true) {
+            take();
+        }
     }
     polled
+}
+
+/// Poll `op` once with nothing in it refused or charged by tokio.
+#[inline]
+fn uncharged<T>(cx: &mut Context<'_>, op: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> Poll<T> {
+    #[cfg(tokio_backend)]
+    {
+        let mut op = Some(op);
+        let op = std::future::poll_fn(|cx| op.take().expect("polled once")(cx));
+        std::pin::pin!(tokio::task::coop::unconstrained(op)).poll(cx)
+    }
+    #[cfg(not(tokio_backend))]
+    op(cx)
 }
 
 /// Whether `cx` is a turn with no unit left.
@@ -113,10 +133,7 @@ pub(crate) fn poll_due(cx: &mut Context<'_>, put_off: &mut bool) -> Poll<()> {
 pub fn outside<T>(cx: &mut Context<'_>, op: impl FnMut(&mut Context<'_>) -> Poll<T>) -> Poll<T> {
     TURN.with(|turn| {
         let _back = Back(turn, turn.task.replace(NO_TASK));
-        let op = std::pin::pin!(std::future::poll_fn(op));
-        #[cfg(tokio_backend)]
-        let op = std::pin::pin!(tokio::task::coop::unconstrained(op));
-        op.poll(cx)
+        uncharged(cx, op)
     })
 }
 
@@ -189,11 +206,55 @@ pub(super) mod tests {
         park_on_interruptible(future, || false).expect("never cancelled")
     }
 
+    /// What polls the tasks of [`done_when_the_next_task_runs`].
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::runtime) enum Worker {
+        Callback,
+        #[cfg(tokio_backend)]
+        Tokio,
+    }
+
+    pub(in crate::runtime) const WORKERS: &[Worker] = &[
+        Worker::Callback,
+        #[cfg(tokio_backend)]
+        Worker::Tokio,
+    ];
+
     /// The pieces of `work` its task has done when the task queued behind it
     /// on the same worker first runs. `work` counts each piece it did.
     pub(in crate::runtime) fn done_when_the_next_task_runs<F>(
+        worker: Worker,
         work: impl FnOnce(Arc<AtomicUsize>) -> F,
     ) -> usize
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match worker {
+            Worker::Callback => on_a_callback_worker(work),
+            #[cfg(tokio_backend)]
+            Worker::Tokio => on_a_tokio_worker(work),
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    fn on_a_tokio_worker<F>(work: impl FnOnce(Arc<AtomicUsize>) -> F) -> usize
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let done = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            let busy = tokio::spawn(work(Arc::clone(&done)));
+            let next = tokio::spawn(async move { done.load(Ordering::Relaxed) });
+            let seen = next.await.expect("next");
+            busy.await.expect("busy");
+            seen
+        })
+    }
+
+    fn on_a_callback_worker<F>(work: impl FnOnce(Arc<AtomicUsize>) -> F) -> usize
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -222,19 +283,21 @@ pub(super) mod tests {
     #[test]
     fn a_task_gives_way_after_its_units() {
         let units = UNITS as usize;
-        for (work, before_next) in [
-            (units - 1, units - 1),
-            (units, units),
-            (units + 1, units),
-            (10 * units, units),
-        ] {
-            let seen = done_when_the_next_task_runs(|done| async move {
-                for _ in 0..work {
-                    ready_op().await;
-                    done.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-            assert_eq!(seen, before_next, "{work} pieces of work");
+        for &worker in WORKERS {
+            for (work, before_next) in [
+                (units - 1, units - 1),
+                (units, units),
+                (units + 1, units),
+                (10 * units, units),
+            ] {
+                let seen = done_when_the_next_task_runs(worker, |done| async move {
+                    for _ in 0..work {
+                        ready_op().await;
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                assert_eq!(seen, before_next, "{work} pieces of work, {worker:?}");
+            }
         }
     }
 
@@ -352,7 +415,7 @@ pub(super) mod tests {
     #[test]
     fn a_drive_nested_in_a_turn_goes_on() {
         let work = 10 * UNITS as usize;
-        let seen = done_when_the_next_task_runs(|done| async move {
+        let seen = done_when_the_next_task_runs(Worker::Callback, |done| async move {
             block_on(async {
                 for _ in 0..work {
                     ready_op().await;
@@ -361,6 +424,41 @@ pub(super) mod tests {
             });
         });
         assert_eq!(seen, work);
+    }
+
+    /// The same inside a tokio task whose budget is spent.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_drive_nested_in_a_tokio_task_goes_on() {
+        tokio::spawn(poll_fn(|cx| {
+            use_up(cx);
+            let driven = crate::runtime::task::block_on_sync(async {
+                for _ in 0..10 * usize::from(UNITS) {
+                    ready_op().await;
+                }
+            });
+            driven.expect("a worker may block");
+            Poll::Ready(())
+        }))
+        .await
+        .expect("driven");
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_unconstrained_poll_is_not_refused() {
+        let work = async {
+            for _ in 0..10 * usize::from(UNITS) {
+                ready_op().await;
+            }
+        };
+        let mut work = std::pin::pin!(tokio::task::coop::unconstrained(work));
+        poll_fn(|cx| {
+            use_up(cx);
+            assert!(work.as_mut().poll(cx).is_ready());
+            Poll::Ready(())
+        })
+        .await;
     }
 
     /// `timeout(ZERO, ..)` asks whether the work is done, in whatever turn.
@@ -462,41 +560,25 @@ pub(super) mod tests {
     /// says: a loop of them has no other end of its turn.
     #[test]
     fn an_expired_wait_takes_a_unit() {
-        fn seen_of<F: Future<Output = ()> + Send + 'static>(op: fn() -> F) -> usize {
-            done_when_the_next_task_runs(move |done| async move {
+        fn seen_of<F>(worker: Worker, op: fn() -> F) -> usize
+        where
+            F: Future<Output = ()> + Send + 'static,
+        {
+            done_when_the_next_task_runs(worker, move |done| async move {
                 for _ in 0..10 * UNITS as usize {
                     let _ = timeout(Duration::ZERO, op()).await;
                     done.fetch_add(1, Ordering::Relaxed);
                 }
             })
         }
-        assert_eq!(seen_of(ready_op), UNITS as usize);
-        assert_eq!(seen_of(std::future::pending::<()>), UNITS as usize);
-    }
-
-    #[cfg(tokio_backend)]
-    #[test]
-    fn an_expired_wait_takes_a_unit_of_a_runtimes_budget() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("runtime");
-        let seen_of = |op: fn() -> std::future::Ready<()>| {
-            let done = Arc::new(AtomicUsize::new(0));
-            let count = Arc::clone(&done);
-            runtime.block_on(async {
-                let busy = tokio::spawn(async move {
-                    for _ in 0..10 * UNITS as usize {
-                        let _ = timeout(Duration::ZERO, op()).await;
-                        count.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-                let next = tokio::spawn(async move { done.load(Ordering::Relaxed) });
-                let seen = next.await.expect("next");
-                busy.await.expect("busy");
-                seen
-            })
-        };
-        assert_eq!(seen_of(|| std::future::ready(())), UNITS as usize);
+        for &worker in WORKERS {
+            for seen in [
+                seen_of(worker, ready_op),
+                seen_of(worker, std::future::pending::<()>),
+            ] {
+                assert_eq!(seen, UNITS as usize, "{worker:?}");
+            }
+        }
     }
 
     #[test]

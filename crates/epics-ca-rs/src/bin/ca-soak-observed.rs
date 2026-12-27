@@ -110,7 +110,7 @@ mod inner {
         if let Some(deadline) = stop_at {
             tokio::time::sleep_until(deadline.into()).await;
         } else {
-            let _ = tokio::signal::ctrl_c().await;
+            let _ = epics_base_rs::runtime::signal::ctrl_c().await;
         }
         for t in &tasks {
             t.abort();

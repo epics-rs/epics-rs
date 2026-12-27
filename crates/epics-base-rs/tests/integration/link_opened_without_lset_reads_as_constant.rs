@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use epics_base_rs::server::database::{
-    LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutOp, LinkRef, LinkSet, PvDatabase,
+    LinkForward, LinkHolder, LinkOpen, LinkPutOp, LinkRef, LinkSet, PutAdmission, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
@@ -64,9 +64,11 @@ impl LinkSet for LocalOnly {
 struct Refused;
 
 impl LinkForward for Refused {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        Err(LinkForwardRefused)
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Refused
     }
+
+    fn forward(&self) {}
 }
 
 const DB: &str = r#"

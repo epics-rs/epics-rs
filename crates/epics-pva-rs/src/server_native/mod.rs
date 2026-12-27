@@ -74,6 +74,8 @@ mod closed_errors;
 #[cfg(test)]
 mod crossed_exec;
 #[cfg(test)]
+mod generated_orders;
+#[cfg(test)]
 mod monitor_ends;
 #[cfg(test)]
 mod put_answers;
@@ -81,6 +83,8 @@ mod put_answers;
 pub mod reactor;
 #[cfg(test)]
 mod read_race;
+#[cfg(test)]
+mod reply_order;
 pub mod search;
 #[cfg(test)]
 mod stopped_client;

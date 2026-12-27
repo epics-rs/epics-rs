@@ -294,6 +294,9 @@ impl<V: ProgramVars> Program<V> {
             self.signal_if_ready(d);
             chan.db_count
                 .store(chan.def.count.min(db_count), Ordering::Relaxed);
+            for req in dbch.requests() {
+                self.ss[req.ss].circuit.signal();
+            }
         }
         // Holding `dynamic`, which the pv layer allows here: it runs no
         // callback inside the call, and a monitor-off waits only for this
@@ -656,6 +659,7 @@ mod tests {
             time_entered: Mutex::new(0.0),
             wakeup_time: Mutex::new(0.0),
             sync_sem: SyncSem::default(),
+            circuit: SeqEvent::default(),
             dead: SeqEvent::default(),
             get_req: Box::new([Mutex::default()]),
             put_req: Box::new([Mutex::default()]),

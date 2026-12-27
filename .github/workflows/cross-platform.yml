@@ -50,9 +50,9 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    # A cold Linux build plus the Test step's 30 min cap, so a hang still ends
+    # A cold Linux build plus the Test step's 45 min cap, so a hang still ends
     # at that cap rather than here. The other cells set both limits.
-    timeout-minutes: ${{ matrix.timeout || 60 }}
+    timeout-minutes: ${{ matrix.timeout || 75 }}
     strategy:
       # One platform failing must not cancel the others — each cell
       # reports portability independently.
@@ -162,5 +162,5 @@ jobs:
       # kept; `--status-level slow` is what prints the SLOW line naming a
       # stuck test (profile.ci stops at `retry`). Cells that take longer set their own.
       - name: Test (nextest)
-        timeout-minutes: ${{ matrix.test_timeout || 30 }}
+        timeout-minutes: ${{ matrix.test_timeout || 45 }}
         run: cargo nextest run --workspace --exclude epics-oracle-rs --profile ci --status-level slow

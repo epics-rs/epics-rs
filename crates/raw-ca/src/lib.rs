@@ -62,6 +62,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use epics_base_rs::runtime::task::{Instant, callbacks_drained, deadline_from_now};
 use epics_base_rs::runtime::taskwd::{
     TaskInfo, TaskwdMonitor, TaskwdMonitorEntry, taskwd_monitor_add,
 };
@@ -73,12 +74,13 @@ use epics_ca_rs::protocol::{
     pad_string,
 };
 use epics_ca_rs::server::blocking::BlockingCaServer;
+use fact_budget::FACT_BUDGET;
 
 /// DBR_DOUBLE — the scalar type every frame below uses.
 pub const DBR_DOUBLE: u16 = 6;
 
 /// How long a read waits before the test is declared hung.
-const READ_TIMEOUT: Duration = fact_budget::FACT_BUDGET;
+const READ_TIMEOUT: Duration = FACT_BUDGET;
 
 /// Frames one expectation will look at before giving up. Bounds a hang in
 /// company with the socket read timeout.
@@ -96,6 +98,16 @@ pub fn start_server(
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
     (server, addr, accept)
+}
+
+/// Wait until no callback is held. Until then the answer of a put whose record
+/// is done waits for the low band.
+pub fn wait_for_callbacks() {
+    let deadline = deadline_from_now(FACT_BUDGET);
+    while !callbacks_drained() {
+        assert!(Instant::now() < deadline, "a callback never ended");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Keeps the thread that sends a circuit's queued replies and monitor updates

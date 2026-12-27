@@ -3,19 +3,14 @@ use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PidGainKind, PollFailur
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
 use epics_base_rs::runtime::time::deadline_after;
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
-use crate::poll_loop::{PollCommand, thread_create_refused};
+use crate::device_support::StatusReporter;
+use crate::poll_loop::thread_create_refused;
 
 mod route;
 
 use route::{Demand, Reroute, Route};
-
-fn lock(motor: &Mutex<SimMotor>) -> MutexGuard<'_, SimMotor> {
-    motor.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// C `motorSimTask`'s period: it sleeps DELTA (0.1 s) after each step's
 /// work and passes the measured interval to `process`
@@ -143,33 +138,23 @@ impl SimMotor {
         self.last_step = deadline_after(self.last_step, PERIOD * steps);
     }
 
-    /// Start C `motorSimTask` (motorSimDriver.cpp:245-271) on this axis: a
-    /// thread that runs each step when it falls due and posts what the step
-    /// set to `poller`, as `process` ends in `callParamCallbacks` (:478). It
-    /// ends once the axis or its poller is gone.
-    pub fn start_task(motor: &Arc<Mutex<SimMotor>>, poller: &mpsc::Sender<PollCommand>) {
-        let motor = Arc::downgrade(motor);
-        let poller = poller.downgrade();
+    /// Start C `motorSimTask` (motorSimDriver.cpp:245-271) on the axis of
+    /// `reporter`: a thread that runs each step when it falls due and posts
+    /// what the step set, as `process` ends in `callParamCallbacks` (:478).
+    /// It ends once the axis or its poller is gone.
+    pub fn start_task(reporter: StatusReporter<SimMotor>) {
         let spawned = spawn_dedicated_thread(
             "motorSimThread".into(),
             ThreadPriority::Low,
             StackSizeClass::Medium,
             move || {
-                loop {
-                    let (Some(axis), Some(tx)) = (motor.upgrade(), poller.upgrade()) else {
-                        return;
-                    };
-                    if tx.is_closed() {
-                        return;
-                    }
-                    let due = lock(&axis).next_step();
+                let mut due = Instant::now();
+                while reporter.report(|sim| {
+                    let stepped = sim.step_now();
+                    due = sim.next_step();
+                    stepped
+                }) {
                     std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                    let stepped = lock(&axis).step_now();
-                    if let Some(status) = stepped
-                        && tx.blocking_send(PollCommand::Post(status)).is_err()
-                    {
-                        return;
-                    }
                 }
             },
         );
@@ -504,7 +489,16 @@ impl SimMotor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use epics_base_rs::runtime::sync::mpsc;
+
     use super::*;
+    use crate::poll_loop::ToAxis;
+
+    fn lock(motor: &Mutex<SimMotor>) -> MutexGuard<'_, SimMotor> {
+        motor.lock().unwrap()
+    }
 
     fn user() -> AsynUser {
         AsynUser::new(0)
@@ -693,8 +687,19 @@ mod tests {
         use epics_base_rs::runtime::time::deadline_from_now;
 
         let motor = Arc::new(Mutex::new(SimMotor::new()));
-        let (tx, mut rx) = mpsc::channel(64);
-        SimMotor::start_task(&motor, &tx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let axis = crate::device_support::MotorAxis::new(
+            crate::trace::TraceUser::Asyn {
+                port: "SIMTASK".into(),
+                addr: 0,
+            },
+            motor.clone(),
+            Duration::from_secs(1),
+            mpsc::channel(1).0,
+            tx,
+            Default::default(),
+        );
+        SimMotor::start_task(axis.status_reporter(&motor).unwrap());
         lock(&motor)
             .move_absolute(&user(), 1.0, 0.0, 10.0, 100.0)
             .unwrap();
@@ -703,7 +708,7 @@ mod tests {
         while posts.last().is_none_or(|status| !status.done) {
             assert!(Instant::now() < give_up, "{posts:?}");
             match rx.try_recv() {
-                Ok(PollCommand::Post(status)) => posts.push(status),
+                Ok(ToAxis::Report(status)) => posts.push(status),
                 Ok(_) => panic!("the task sends only posts"),
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
@@ -730,7 +735,7 @@ mod tests {
                 let until = deadline_from_now(remaining);
                 loop {
                     match rx.try_recv() {
-                        Ok(PollCommand::Post(status)) => return Some(status),
+                        Ok(ToAxis::Report(status)) => return Some(status),
                         Ok(_) => panic!("the task sends only posts"),
                         Err(_) if Instant::now() >= until => return None,
                         Err(_) => std::thread::sleep(Duration::from_millis(5)),

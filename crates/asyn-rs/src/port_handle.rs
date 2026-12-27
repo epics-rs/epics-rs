@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
-use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -485,13 +485,22 @@ impl std::future::Future for AsyncCompletionHandle {
     }
 }
 
+/// How [`PortHandle::submit_message`]'s request waits in the port's queue.
+type NewMessage = fn(
+    RequestOp,
+    AsynUser,
+    CancelToken,
+    oneshot::Sender<AsynResult<RequestResult>>,
+    SectionScope,
+) -> ActorMessage;
+
 /// Cloneable async handle to a port actor.
 ///
 /// All methods construct the appropriate [`RequestOp`], send it to the actor,
 /// and return a completion handle.
 #[derive(Clone)]
 pub struct PortHandle {
-    tx: answered::UnboundedSender<ActorMessage>,
+    tx: mpsc::UnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     /// Identity of the actor on the receiving end of `tx`. Every blocking entry
     /// point compares it against the calling thread — see [`guard_reentrant`].
@@ -537,7 +546,7 @@ pub struct PortHandle {
 /// helper thread, which C holds as `this` and so never keeps the port up.
 #[derive(Clone)]
 pub struct WeakPortHandle {
-    tx: answered::WeakUnboundedSender<ActorMessage>,
+    tx: mpsc::WeakUnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     actor: ActorId,
     cells: Arc<crate::request::CellQueue>,
@@ -611,7 +620,7 @@ impl PortHandle {
     /// re-entrant call from that actor's own thread and a queueing caller reads
     /// that port's gate.
     pub(crate) fn new(
-        tx: answered::UnboundedSender<ActorMessage>,
+        tx: mpsc::UnboundedSender<ActorMessage>,
         port_name: String,
         interrupts: Arc<InterruptManager>,
         actor: ActorLink,
@@ -1071,6 +1080,45 @@ impl PortHandle {
         })
     }
 
+    /// Whether a request at `addr` would run now rather than be refused or
+    /// wait for an enable: the port enabled and connected, the device enabled
+    /// (asynManager.c:1543-1554, :877). Read here, with no request queued.
+    pub fn check_enabled(&self, addr: i32) -> AsynResult<()> {
+        self.gate
+            .check(crate::user::ConnectCheck::Required)
+            .map_err(AsynError::from)?;
+        self.devices
+            .check_device_enabled(addr)
+            .map_err(AsynError::into_queue_refusal)
+    }
+
+    /// [`Self::submit_blocking`] for a thread that serves more than the
+    /// device at `addr`: where that would wait until the port or device is
+    /// enabled again (asynManager.c:808-810, :877), this returns
+    /// [`AsynError::QueueRefused`] and the request never runs. A device that
+    /// is only disconnected does not stop it, as in C for a user with no
+    /// `timeoutUser` (:886).
+    pub fn submit_blocking_or_refuse(
+        &self,
+        reason: usize,
+        addr: i32,
+        op: RequestOp,
+    ) -> AsynResult<RequestResult> {
+        let user = AsynUser::new(reason).with_addr(addr);
+        if self.lends(&op, &user) {
+            return self.submit_blocking(op, user);
+        }
+        self.blocking("submit_blocking_or_refuse", |scope| {
+            self.submit_message(
+                scope,
+                op,
+                user,
+                CancelToken::new(),
+                ActorMessage::never_parked,
+            )
+        })
+    }
+
     /// [`Self::submit_blocking`] with `held` run on the outcome before the
     /// port is released, where C SyncIO prints its TRACEIO_DEVICE line
     /// (asynOctetSyncIO.c:194-200).
@@ -1127,12 +1175,24 @@ impl PortHandle {
         user: AsynUser,
         cancel: CancelToken,
     ) -> AsynResult<RequestResult> {
+        self.submit_message(scope, op, user, cancel, ActorMessage::new)
+            .await
+    }
+
+    async fn submit_message(
+        &self,
+        scope: SectionScope,
+        op: RequestOp,
+        user: AsynUser,
+        cancel: CancelToken,
+        message: NewMessage,
+    ) -> AsynResult<RequestResult> {
         let lock_port = user.lock_port == Some(crate::user::LockPort::Queued);
         let result = async {
             crate::port_actor::queue_request_gate(&self.gate, &op, &user, self.multi_device)?;
             let queue_timeout = user.queue_timeout;
             let (reply_tx, reply_rx) = oneshot::channel();
-            self.send(ActorMessage::new(op, user, cancel.clone(), reply_tx, scope))?;
+            self.send(message(op, user, cancel.clone(), reply_tx, scope))?;
             self.await_reply(reply_rx, cancel, queue_timeout).await
         }
         .await;
@@ -2592,7 +2652,7 @@ mod tests {
 
     fn make_handle(driver: impl PortDriver) -> PortHandle {
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -2610,7 +2670,7 @@ mod tests {
 
     /// A handle on `driver`'s actor parked idle, with no thread to run it.
     fn make_parked_handle(driver: impl PortDriver) -> PortHandle {
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         actor.parked();
@@ -3605,7 +3665,7 @@ mod tests {
 
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3647,7 +3707,7 @@ mod tests {
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
         driver.base.trace = trace.clone();
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3714,7 +3774,7 @@ mod tests {
                 hits2.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3874,8 +3934,8 @@ mod tests {
         base.seconds_between_port_connect = Duration::from_millis(20);
         // The handle queues into `queued`; the test hands each request on to
         // the actor, so it knows when one is queued.
-        let (tx, mut queued) = answered::channel();
-        let (relay, rx) = answered::channel();
+        let (tx, mut queued) = mpsc::unbounded_channel();
+        let (relay, rx) = mpsc::unbounded_channel();
         let mut hand_on = || relay.send(queued.blocking_recv().unwrap()).unwrap();
         let mut actor = PortActor::new(
             Box::new(Drops {
@@ -3892,7 +3952,7 @@ mod tests {
         line_up.store(false, Ordering::SeqCst);
         let link = actor.link();
         // The production loop: the test loop runs no connect-retry timer.
-        let (_shutdown, shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = epics_libcom_rs::runtime::sync::mpsc::channel(1);
         std::thread::spawn(move || actor.run_with_shutdown(shutdown_rx));
         let mut handle = PortHandle::new(
             tx,
@@ -4447,6 +4507,99 @@ mod tests {
         handle.write_int32_blocking(0, 0, 3).unwrap();
     }
 
+    /// A two-device port whose requests queue for its thread, and that
+    /// thread's hold until the sender drops.
+    fn queueing_handle() -> PortHandle {
+        let mut driver = TestDriver::new();
+        driver.base = PortDriverBase::new(
+            "handle_test",
+            2,
+            PortFlags {
+                multi_device: true,
+                can_block: true,
+                ..PortFlags::default()
+            },
+            InterfaceMask::INT32,
+            InterfaceMask::NONE,
+        );
+        driver.base.create_param("VAL", ParamType::Int32).unwrap();
+        let mut handle = make_handle(driver);
+        handle.set_can_block(true);
+        handle
+    }
+
+    fn write_or_refuse(handle: &PortHandle, addr: i32) -> AsynResult<()> {
+        let write = RequestOp::Int32Write { value: 1 };
+        handle.submit_blocking_or_refuse(0, addr, write).map(|_| ())
+    }
+
+    /// The device's own address and the port's (-1) stop it; another
+    /// device's, or an address the port never saw, does not.
+    #[test]
+    fn a_write_to_a_disabled_device_is_refused_at_once() {
+        for (disabled, addr, message) in [
+            (1, 1, Some("port handle_test  or device 1 not enabled")),
+            (-1, 1, Some("port handle_test disabled")),
+            (0, 1, None),
+        ] {
+            let handle = queueing_handle();
+            handle.set_enable(disabled, false).unwrap();
+            for result in [handle.check_enabled(addr), write_or_refuse(&handle, addr)] {
+                let refused =
+                    result.map_err(|e| (e.is_queue_refused(), e.message_display().to_string()));
+                match message {
+                    Some(message) => assert_eq!(refused, Err((true, message.to_owned()))),
+                    None => assert_eq!(refused, Ok(())),
+                }
+            }
+            handle.set_enable(disabled, true).unwrap();
+            handle.check_enabled(addr).unwrap();
+            write_or_refuse(&handle, addr).unwrap();
+        }
+    }
+
+    /// Disabled between the caller's question and the port thread's turn; the
+    /// request behind it keeps its place, as C's does.
+    #[test]
+    fn a_queued_write_is_refused_when_its_device_is_disabled_first() {
+        for disabled in [1, -1] {
+            let handle = queueing_handle();
+            let (free, held) = std::sync::mpsc::channel::<()>();
+            let (entered, in_call) = std::sync::mpsc::channel();
+            let hold = DriverCall::new(move |_| {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+            });
+            handle
+                .submit_unanswered(RequestOp::WithDriver(hold), AsynUser::default())
+                .unwrap();
+            in_call.recv().unwrap();
+            let mut context = Context::from_waker(Waker::noop());
+            let mut queue = |value, message: NewMessage| {
+                let write = RequestOp::Int32Write { value };
+                let user = AsynUser::new(0).with_addr(1);
+                let mut written = Box::pin(handle.submit_message(
+                    caller_scope(),
+                    write,
+                    user,
+                    CancelToken::new(),
+                    message,
+                ));
+                assert!(written.as_mut().poll(&mut context).is_pending());
+                written
+            };
+            let refused = queue(1, ActorMessage::never_parked);
+            let mut parked = queue(5, ActorMessage::new);
+            handle.set_enable(disabled, false).unwrap();
+            drop(free);
+            let error = block_on_prebounded_reply(refused).unwrap_err();
+            assert!(error.is_queue_refused(), "{disabled}: {error}");
+            assert!(parked.as_mut().poll(&mut context).is_pending());
+            handle.set_enable(disabled, true).unwrap();
+            block_on_prebounded_reply(parked).unwrap();
+        }
+    }
+
     /// Boundary: a call with no closure — the second clone of a request — is
     /// refused rather than reported done.
     #[test]
@@ -4878,7 +5031,7 @@ mod tests {
                 seen2.lock().unwrap().push((event.addr, event.exception));
             }
         });
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -6174,7 +6327,7 @@ mod tests {
     /// ends after it.
     #[test]
     fn what_a_section_keeps_goes_with_the_port() {
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
         actor.register();
         let handle = PortHandle::new(
@@ -6184,7 +6337,7 @@ mod tests {
             actor.link(),
             Arc::new(TraceManager::new()),
         );
-        let (stop, stopped) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = epics_libcom_rs::runtime::sync::mpsc::channel(1);
         let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
         let gone = Posts::default();
         let mut gates = [(); 2].map(|()| handle.callbacks_gate_keeping::<Goes>());
@@ -6293,10 +6446,11 @@ mod tests {
         assert_eq!(*posts.lock(), [(1, 81), (0, 80), (0, 82)]);
     }
 
-    /// What a port does for a request from a held section's scope gets into
-    /// the port that section holds, as C's one thread does with its recursive
-    /// lock: the callbacks fired at a section's end or with its sets, and the
-    /// driver call of a write. What it does for any other request waits.
+    /// What a port does for a request is in that request's scope, as C does it
+    /// on one thread: the callbacks fired at a section's end or with its sets,
+    /// and the driver call of a write. Whatever the scope, that work gets into
+    /// another port a section holds; a thread that does no port's work waits
+    /// ([`PortActor::section_admits`]).
     #[test]
     fn a_ports_work_runs_in_its_requests_scope() {
         let upstream = make_handle(TestDriver::new());
@@ -6312,7 +6466,10 @@ mod tests {
         let (read_tx, read) = std::sync::mpsc::channel();
         let reads = {
             let upstream = upstream.clone();
-            move || read_tx.send(upstream.read_int32_blocking(0, 0)).unwrap()
+            move || {
+                let read = upstream.read_int32_blocking(0, 0).unwrap();
+                read_tx.send((SectionScope::current(), read)).unwrap();
+            }
         };
         let _sub = base
             .interrupts
@@ -6325,7 +6482,6 @@ mod tests {
         let next = |what: &str| {
             read.recv_timeout(fact_budget::FACT_BUDGET)
                 .unwrap_or_else(|e| panic!("{what}: {e}"))
-                .unwrap()
         };
 
         let mut upstream_gate = upstream.callbacks_gate();
@@ -6340,7 +6496,7 @@ mod tests {
             .unwrap();
         read_in(&downstream, &section, 0).unwrap();
         section.end().unwrap();
-        assert_eq!(next("fired at the end"), 1);
+        assert_eq!(next("fired at the end"), (held.scope(), 1));
 
         let (go, hold) = hold_actor(&downstream);
         gate.open(0, None, vec![set_val(0, 2)], held.scope())
@@ -6349,7 +6505,7 @@ mod tests {
             .unwrap();
         go.send(()).unwrap();
         hold.join().unwrap().unwrap();
-        assert_eq!(next("fired with the sets"), 1);
+        assert_eq!(next("fired with the sets"), (held.scope(), 1));
 
         {
             let _in = held.scope().enter();
@@ -6360,18 +6516,31 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(next("a driver call"), 1);
+        assert_eq!(next("a driver call"), (held.scope(), 1));
 
         gate.open(0, None, vec![set_val(0, 3)], SectionScope::default())
             .unwrap()
             .end()
             .unwrap();
+        let (scope, read) = next("fired for another section");
+        assert_ne!(scope, held.scope());
+        assert_eq!(read, 1);
+
+        let mut outside = upstream
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
         {
             let _in = held.scope().enter();
             upstream.write_int32_blocking(0, 0, 2).unwrap();
         }
+        assert!(
+            std::pin::Pin::new(&mut outside)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         held.end().unwrap();
-        assert_eq!(next("from outside"), 2);
+        let read = outside.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!(read.int_val, Some(2));
     }
 
     /// A section dropped without its end still ends it.
@@ -7089,10 +7258,10 @@ mod tests {
         }
         let mut inner = TestDriver::new();
         inner.base.flags.can_block = true;
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(KeepsWork(inner, None)), rx);
         let link = actor.link();
-        let (stop, stopped) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = epics_libcom_rs::runtime::sync::mpsc::channel(1);
         let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
         let mut handle = PortHandle::new(
             tx,

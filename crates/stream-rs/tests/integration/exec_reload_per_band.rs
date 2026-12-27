@@ -351,7 +351,7 @@ fn rounds(prio: &str, exec: &str) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("p.proto");
     let load = dir.path().join("load.cmd");
-    let exec = &exec.replace("LOAD", &load.display().to_string());
+    let exec = &exec.replace("LOAD", &db_path(&load));
     bands_protocol(&file, exec, "old");
     std::fs::write(&load, "streamReload\nbusy\n").unwrap();
     set_parallel_threads(1, None);

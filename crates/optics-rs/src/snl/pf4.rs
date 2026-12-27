@@ -28,6 +28,12 @@ macro_rules! seqg_escaped {
     ($env:ident, r#"epicsGuard<epicsMutex> puts(energyPuts);"#) => {
         let _puts = ENERGY_PUTS.lock().unwrap_or_else(PoisonError::into_inner);
     };
+    (r#"static epicsMutex meeting;"#) => {
+        static MEETING: Mutex<()> = Mutex::new(());
+    };
+    ($env:ident, r#"epicsGuard<epicsMutex> look(meeting);"#) => {
+        let _look = MEETING.lock().unwrap_or_else(PoisonError::into_inner);
+    };
     // The prototypes (`:239-251`).
     (r#"static double TiAbsorptionLength(double); static double GlassAbsorptionLength(double); static double AlAbsorptionLength(double); static int isLegalOther(char *s); static double OtherAbsorptionLength(double keV, char *species); static int fillShowArrays(char *species, int N, float *E, float *T); static int numInArray(int,short*,short); static void sortDecreasing(int,double*,short*,int); static double thickZ(int,int,int,int,int,int,int,int,int,int,double,double,double,double); static void RecalcFilters(double,short*,double*,int,int,int,int,int,int,double,double,double,double, char *, char *, char *, char *);"#) => {};
     // The functions (`:628-984`), below in Rust.

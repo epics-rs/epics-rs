@@ -48,7 +48,7 @@ pub use device_menu_registry::{
 pub(crate) use device_menu_registry::{
     contributed_device_rows, dev_sup_of, device_menu_choices, finish_dev_sup,
     has_contributed_device_menu, has_device_object, has_no_device_support, init_dev_sup,
-    load_dbd_device, merged_device_menu, served_choice,
+    load_dbd_device, merged_device_menu, register_device_object_menu, served_choice,
 };
 pub use epics_macros_rs::{RecordFields, record_impl};
 pub use link::{

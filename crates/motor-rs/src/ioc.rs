@@ -15,7 +15,8 @@ use crate::sim_motor::SimMotor;
 /// of its port, reached by DTYP `asynMotor` and OUT `@asyn(port,0)`
 /// ([`crate::devices`]).
 pub struct SimMotorHolder {
-    poll_senders: Mutex<Vec<tokio::sync::mpsc::Sender<crate::poll_loop::PollCommand>>>,
+    poll_senders:
+        Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<crate::poll_loop::PollCommand>>>,
 }
 
 impl SimMotorHolder {
@@ -117,6 +118,10 @@ impl SimMotorHolder {
                     .poll_interval(Duration::from_millis(poll_ms))
                     .build_axis();
 
+                let reporter = axis
+                    .status_reporter(&sim)
+                    .expect("the axis was built on sim");
+
                 crate::devices::register_controller_port(
                     ctx.db().scan_control().interrupt_gate(),
                     &port,
@@ -127,7 +132,7 @@ impl SimMotorHolder {
 
                 // The motorPoller thread, as C startPoller creates it.
                 poll_loop.start();
-                SimMotor::start_task(&sim, &poll_cmd_tx);
+                SimMotor::start_task(reporter);
 
                 holder
                     .poll_senders

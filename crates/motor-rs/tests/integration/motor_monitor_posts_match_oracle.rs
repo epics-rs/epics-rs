@@ -377,6 +377,37 @@ async fn a_cnen_derived_on_an_alarm_move_carries_the_alarm_as_the_oracle_does() 
     assert_eq!(got[2], CNEN_ALARM_VALUE, "DBE_LOG");
 }
 
+/// The same IOC, `caput M1.HLSV 2; M1.DHLM -5; M1:COMMERR 1; M1.HLSV 0;
+/// M1.PROC 1`: the limit alarm returns before the COMM_ERR check, so the bit
+/// goes out, and the pass that clears it marks MSTA (3396). The second COMMERR
+/// step is the answer to that pass's GET_INFO.
+const COMM_ERR_CLEARED_VALUE: &str = "\
+M1.MSTA 4098 HIGH MAJOR
+M1.MSTA 2 COMM INVALID
+M1.MSTA 2 COMM INVALID
+";
+const COMM_ERR_CLEARED_ALARM: &str = "\
+M1.MSTA 2 HIGH MAJOR
+M1.MSTA 2 COMM INVALID
+M1.MSTA 2
+";
+
+#[tokio::test]
+async fn the_pass_that_clears_comm_err_posts_msta_as_the_oracle_does() {
+    let got = cnen_streams(&[
+        "HLSV 2",
+        "DHLM -5",
+        "COMMERR 1",
+        "HLSV 0",
+        "COMMERR 1",
+        "PROC 1",
+    ])
+    .await;
+    assert_eq!(got[0], COMM_ERR_CLEARED_VALUE, "DBE_VALUE");
+    assert_eq!(got[1], COMM_ERR_CLEARED_ALARM, "DBE_ALARM");
+    assert_eq!(got[2], COMM_ERR_CLEARED_VALUE, "DBE_LOG");
+}
+
 /// Runs the steps (a driver status bit, or a put) on a fresh `M1` and returns
 /// what `camonitor -m v|a|l M1.CNEN M1.MSTA` would print.
 async fn cnen_streams(steps: &[&str]) -> Vec<String> {
@@ -401,7 +432,7 @@ async fn cnen_streams(steps: &[&str]) -> Vec<String> {
             "GAIN" => fx.poll_pass(|m| m.gain_support = on).await,
             "POWERED" => fx.poll_pass(|m| m.powered = on).await,
             "COMMERR" => fx.poll_pass(|m| m.comms_error = on).await,
-            field => put(&fx, field, if on { 1.0 } else { 0.0 }).await,
+            field => put(&fx, field, v.parse().unwrap()).await,
         }
         // Within a step MSTA posts before CNEN, as the MSTA block does.
         for (class, rx) in readers.iter_mut().enumerate() {
@@ -426,6 +457,35 @@ async fn cnen_streams(steps: &[&str]) -> Vec<String> {
         }
     }
     got
+}
+
+/// special() STUP and NTMF (3084-3100) store the value they force, post it and
+/// return ERROR: `caput M1.NTMF 1` fails and `camonitor` prints 2 again.
+#[tokio::test]
+async fn a_put_that_special_forces_back_fails_and_posts_what_it_stored() {
+    let fx = MotorFixture::new(|_| {}).await;
+    let mut readers = [("STUP", DbFieldType::Enum), ("NTMF", DbFieldType::UShort)]
+        .map(|(field, ty)| (field, fx.subscribe(field, 1, ty, EventMask::VALUE)));
+    for (field, value, taken, posts) in [
+        ("STUP", 2.0, false, &[0.0][..]),
+        ("STUP", 0.0, false, &[0.0]),
+        ("NTMF", 5.0, true, &[5.0]),
+        ("NTMF", 2.0, true, &[2.0]),
+        ("NTMF", 1.0, false, &[2.0]),
+        ("NTMF", 0.0, false, &[2.0]),
+    ] {
+        let put = fx
+            .db
+            .put_record_field_from_ca_no_notify("M1", field, EpicsValue::Double(value))
+            .await;
+        assert_eq!(put.is_ok(), taken, "{field} {value}: {put:?}");
+        let (_, rx) = readers.iter_mut().find(|(f, _)| *f == field).unwrap();
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            got.push(e.value().as_value().unwrap().to_f64().unwrap());
+        }
+        assert_eq!(got, posts, "{field} {value}");
+    }
 }
 
 /// `caput M1.JVEL 1; M1.JOGF 1; M1.JOGF 0`, the jog's stop, then

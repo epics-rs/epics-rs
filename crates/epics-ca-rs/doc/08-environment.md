@@ -64,14 +64,17 @@ this are rejected at parse time.
 Upper bound on the per-channel search retry period in seconds.
 Default: 300. Minimum: 60.
 
-A search is first retried on libca's RTT ladder, at `(1 << i)` times
-the search round-trip estimate, on the rungs below the ring's tick, up
-to 8.192 s at the 32 ms floor. Left unanswered there, it moves to
-a 30-bucket ring whose tick is this value / 30 (`normal_tick_for`;
-10 s at the default, 2 s at the minimum), and moves one more bucket
-ahead per attempt, so its retry interval grows to at most this
-value. Sites with very long-lived disconnect periods may want this
-lower to shorten reconnect time after the IOC returns.
+A search is first retried on libca's RTT ladder, whose steps double
+from the search round-trip estimate to 128 times it, 4.096 s at the
+32 ms floor, and then every 4.1 s until 16.4 s have passed (many names
+lost at once take turns), as far as
+those steps are below the ring's tick; a longer round trip makes no step
+longer than the last, or than one round trip where that is longer.
+Left unanswered there, it moves to a 30-bucket ring whose tick is this
+value / 30 (`normal_tick_for`; 10 s at the default, 2 s at the minimum),
+and moves one more bucket ahead per attempt, so its retry interval grows
+to at most this value. Sites with very long-lived disconnect periods may
+want this lower to shorten reconnect time after the IOC returns.
 
 ### `EPICS_CA_NAME_SERVERS` (libca)
 

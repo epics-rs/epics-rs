@@ -160,6 +160,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "tests/integration/a_band_blocks_on_the_seams_own_runtime.rs",
     ),
     ("epics-base-rs", "tests/integration/client_server.rs"),
+    ("epics-base-rs", "tests/integration/ioc_signal_exit.rs"),
     (
         "epics-bridge-rs",
         "tests/alloc/connected_pva_link_lset_calls_allocate_nothing.rs",
@@ -245,6 +246,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-bridge-rs",
         "tests/integration/pva_link_empty_name_processes_invalid.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/pva_link_forward_to_a_group_of_its_ioc.rs",
     ),
     (
         "epics-bridge-rs",
@@ -636,6 +641,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
     ),
+    ("epics-libcom-rs", "src/runtime/signal.rs"),
     (
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",

@@ -347,10 +347,12 @@ void asked(int last)
 
 	if (event & FPOS) {
 		at = filpos;
-		if (calculated && at == knownPos) {
-			if (!(first & FPOS)) efSet(posted);
-		} else if (first & FPOS) {
+		if (first & FPOS) {
+			/* A restarted IOC shows what it has saved, or nothing. */
+			efSet(moved);
 			if (calculated) efSet(bladesAsked);
+		} else if (calculated && at == knownPos) {
+			efSet(posted);
 		} else if (LEGAL_POS(at)) {
 			efClear(bladesAsked);
 			efSet(posAsked);

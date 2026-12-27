@@ -1120,6 +1120,10 @@ enum Mono {
 }
 
 const SAVED_5: &str = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "5") }"#;
+#[cfg(tokio_backend)]
+const SAVED_1: &str = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "1") }"#;
+#[cfg(tokio_backend)]
+const SAVED_OFF: &str = r#"record(mbbo, "PF:pf:bankA") { field(VAL, "0") }"#;
 const SAVED_LOCAL: &str = r#"record(ao, "PF:pf:E:local") { field(VAL, "8") }"#;
 
 /// Its `useMono` and `E:local`, `fPosA`, and its [`blades`].
@@ -1800,8 +1804,15 @@ async fn the_banks_ioc_restarts(
     put_all(&ioc, then.as_slice()).await;
     let now = async || {
         let pos = f64_of(&bank.db, "PF:pf:fPosA").await;
-        (energy(&bank.db).await, pos, blades(&ioc).await)
+        let mut shown = 0;
+        for i in 0..4 {
+            let bit = format!("PF:pf:displayBit{}A", i + 1);
+            shown |= (f64_of(&bank.db, &bit).await as i16) << i;
+        }
+        let bank = (energy(&bank.db).await, pos, blades(&ioc).await);
+        (bank, shown)
     };
+    let want = (want, want.2);
     assert_eq!(once(now, want).await, want);
     settle().await;
     assert_eq!(now().await, want);
@@ -1815,6 +1826,22 @@ async fn the_banks_ioc_restarts(
 async fn a_blade_moved_before_the_banks_ioc_restarts_stays() {
     let want = ((1.0, 12.0), 1.0, 0b0001);
     the_banks_ioc_restarts("0", Some(BLADE_1), SAVED_5, Some(MONO_12), want).await;
+}
+
+/// It has not saved what its buttons showed.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_is_shown_again_as_the_banks_ioc_restarts() {
+    let want = ((1.0, 10.0), 1.0, 0b0001);
+    the_banks_ioc_restarts("10", Some(BLADE_1), SAVED_1, None, want).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_is_shown_again_as_the_banks_ioc_restarts_with_the_bank_off() {
+    let saved = format!("{SAVED_1}{SAVED_OFF}{SAVED_LOCAL}{SAVED_MONO_OFF}");
+    let want = ((0.0, 8.0), 1.0, 0b0001);
+    the_banks_ioc_restarts("10", Some(BLADE_1), &saved, None, want).await;
 }
 
 /// The energy a restarted IOC has saved is no operator's.

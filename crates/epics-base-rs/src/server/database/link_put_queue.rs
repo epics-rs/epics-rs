@@ -68,12 +68,11 @@
 //! `?`, panic, or the whole database dropping — can drop a pending put
 //! silently.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use super::DbNameParts;
 use super::filters::parse_channel_name;
@@ -258,7 +257,7 @@ struct StagedPut {
     renewed: bool,
     /// Its place in [`QueueInner::ready`], [`Self::HELD_BACK`] with none.
     place: u64,
-    /// The `ca` place a `pva` value stays behind ([`PvaTarget::behind`]).
+    /// The `ca` place a `pva` value stays behind ([`PutTarget::behind`]).
     after: u64,
     /// The one it was admitted on ([`LinkSet::admit_put`](super::LinkSet::admit_put)).
     connection: Option<NonZeroU64>,
@@ -411,20 +410,63 @@ impl OnceRequest {
     }
 }
 
-/// The `ca` place the last `pva` put to one target stays behind, for every
-/// link to it. Used under [`LinkPutQueue::inner`].
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PvaTarget(Arc<AtomicU64>);
+/// What the puts of the links to one record or group go to, one for every
+/// link that names it.
+#[derive(Clone, Default)]
+pub(crate) struct PutTarget(Arc<TargetCell>);
 
-impl PvaTarget {
-    /// The `ca` place the next put to the target, one of `chain`, stays
+#[derive(Default)]
+struct TargetCell {
+    /// The `ca` place the last `pva` put to it stays behind. Used under
+    /// [`LinkPutQueue::inner`].
+    last: AtomicU64,
+    /// Used under [`LinkPutQueue::lines`].
+    at: parking_lot::Mutex<TargetAt>,
+}
+
+impl std::fmt::Debug for PutTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutTarget").finish_non_exhaustive()
+    }
+}
+
+/// Where a link's name leads.
+#[derive(Default)]
+pub(super) enum TargetAt {
+    /// Out of this database, or to a group.
+    #[default]
+    Away,
+    Record(Arc<super::record_lock::LockRecord>),
+    /// To a PV that is no record, which no lock set shows the readers of.
+    Pv,
+}
+
+impl PutTarget {
+    /// The `ca` place the next `pva` put to the target, one of `chain`, stays
     /// behind, and the later ones of the chain with it: puts to a target leave
     /// in the order they were staged in, whichever chain has `ca` puts to wait
     /// for.
     fn behind(&self, chain: &mut ChainPuts) -> u64 {
-        chain.last_ca = chain.last_ca.max(self.0.load(Ordering::Relaxed));
-        self.0.store(chain.last_ca, Ordering::Relaxed);
+        chain.last_ca = chain.last_ca.max(self.0.last.load(Ordering::Relaxed));
+        self.0.last.store(chain.last_ca, Ordering::Relaxed);
         chain.last_ca
+    }
+
+    /// Whether the one, as it processes, may read the other: through DB links
+    /// only within its lock set, and of two that are both away nobody here
+    /// knows.
+    fn may_see(&self, other: &Self) -> bool {
+        if self.is(other) {
+            return true;
+        }
+        match (&*self.0.at.lock(), &*other.0.at.lock()) {
+            (TargetAt::Record(one), TargetAt::Record(other)) => one.shares_set_with(other),
+            (one, other) => matches!(one, TargetAt::Away) == matches!(other, TargetAt::Away),
+        }
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -437,134 +479,44 @@ impl PvaTarget {
 struct IssueLines {
     ca: IssueLine,
     pva: IssueLine,
-    behind: BehindCa,
+    /// The `pva` puts that are in no line yet: a `ca` put they stay behind,
+    /// whose target theirs may see, is not issued. Each is asked again once
+    /// the one it was found behind passes, in whatever way.
+    parked: IssueLine,
+    /// By that `ca` put, those of `parked` found behind it.
+    held_up: BTreeMap<u64, Vec<u64>>,
+    /// Those of `parked` that no `ca` put taken so far holds up, but one still
+    /// to be taken may.
+    later: Vec<u64>,
     /// The last number taken off the ready deque.
     taken: u64,
-    further: Further,
+    further: Vec<Further>,
 }
 
-/// A `pva` put that stays behind the `ca` place `than`, or a later one, stays
-/// behind `to` too.
-#[derive(Default)]
+/// The `pva` puts from the place `from` on that stay behind the `ca` place
+/// `than`, or a later one, stay behind `to` too.
 struct Further {
+    from: u64,
     than: u64,
     to: u64,
 }
 
-impl Further {
-    fn of(&self, after: u64) -> u64 {
-        if after < self.than {
-            after
-        } else {
-            after.max(self.to)
-        }
-    }
-}
-
+/// By [`Place::number`].
 #[derive(Default)]
-struct IssueLine {
-    /// Each with its put's number, which rises.
-    places: VecDeque<(u64, Place)>,
-}
+struct IssueLine(VecDeque<Place>);
 
-enum Place {
-    /// Its put is not issued.
-    Waiting {
-        after: u64,
-        /// [`Parked::limit`], of one that stayed behind a `ca` put.
-        limit: Duration,
-        waker: Option<std::task::Waker>,
-    },
-    /// At the front, and told so.
-    Issuing,
-}
-
-impl Place {
-    /// One that stayed behind no `ca` put.
-    fn waiting(after: u64) -> Self {
-        Self::Waiting {
-            after,
-            limit: Duration::MAX,
-            waker: None,
-        }
-    }
-}
-
-/// The `pva` puts that are in no line yet: a `ca` put they stay behind is not
-/// issued.
-#[derive(Default)]
-struct BehindCa {
-    /// By [`StagedPut::after`] and number.
-    puts: VecDeque<Parked>,
-    /// None of their limits is before it.
-    first_limit: Duration,
-    /// How long the `ca` puts took while one of `puts` waited: only rises, so
-    /// that a limit counts across every wait of its put.
-    spent: Duration,
-    /// When the one now issued began.
-    began: Option<Instant>,
-}
-
-struct Parked {
-    after: u64,
+/// A put that is taken and not issued.
+struct Place {
     number: u64,
-    /// The [`BehindCa::spent`] at which it goes past the `ca` puts left.
-    limit: Duration,
+    /// [`StagedPut::after`].
+    after: u64,
+    target: PutTarget,
     waker: Option<std::task::Waker>,
-}
-
-/// How long the `ca` puts ahead may take to issue before a `pva` put goes
-/// past those left, counted as each is issued: it waits this long and for one
-/// put. They are other records' too, whose targets are to hold up no `pva`
-/// link; only a put that processes a target of this database takes long.
-const BEHIND_CA_LIMIT: Duration = Duration::from_millis(20);
-
-impl BehindCa {
-    fn at(&self, after: u64, number: u64) -> Result<usize, usize> {
-        if self.puts.is_empty() {
-            return Err(0);
-        }
-        self.puts
-            .binary_search_by_key(&(after, number), |put| (put.after, put.number))
-    }
-
-    /// [`Self::spent`] with the first `ca` put's, if that is being issued.
-    fn spent_now(&mut self, issuing: bool) -> Duration {
-        if self.puts.is_empty() {
-            self.began = None;
-        }
-        if issuing {
-            self.began.get_or_insert_with(Instant::now);
-        }
-        self.spent + self.began.map_or(Duration::ZERO, |began| began.elapsed())
-    }
-
-    fn push(&mut self, after: u64, number: u64, limit: Duration) -> &mut Parked {
-        self.first_limit = match self.puts.is_empty() {
-            true => limit,
-            false => self.first_limit.min(limit),
-        };
-        let at = self.at(after, number).unwrap_or_else(|at| at);
-        self.puts.insert(
-            at,
-            Parked {
-                after,
-                number,
-                limit,
-                waker: None,
-            },
-        );
-        &mut self.puts[at]
-    }
-
-    fn remove(&mut self, after: u64, number: u64) -> Option<Parked> {
-        self.puts.remove(self.at(after, number).ok()?)
-    }
 }
 
 impl IssueLine {
     fn front(&self) -> Option<u64> {
-        self.places.front().map(|(number, _)| *number)
+        self.0.front().map(|put| put.number)
     }
 
     #[inline]
@@ -577,40 +529,36 @@ impl IssueLine {
 
     #[cold]
     fn find(&self, number: u64) -> Result<usize, usize> {
-        self.places
-            .binary_search_by_key(&number, |(number, _)| *number)
+        self.0.binary_search_by_key(&number, |put| put.number)
     }
 
-    fn insert(&mut self, put: &mut Parked) {
-        if let Err(at) = self.at(put.number) {
-            let place = Place::Waiting {
-                after: put.after,
-                limit: put.limit,
-                waker: put.waker.take(),
-            };
-            self.places.insert(at, (put.number, place));
+    #[inline]
+    fn insert(&mut self, put: Place) {
+        if self.0.back().is_none_or(|last| last.number < put.number) {
+            self.0.push_back(put);
+        } else {
+            self.insert_ahead(put);
         }
     }
 
-    /// The waker of the task that had the place, if it waits.
+    #[cold]
+    fn insert_ahead(&mut self, put: Place) {
+        if let Err(at) = self.find(put.number) {
+            self.0.insert(at, put);
+        }
+    }
+
     #[inline]
-    fn remove(&mut self, number: u64) -> Option<std::task::Waker> {
-        let (_, place) = match self.at(number).ok()? {
-            0 => self.places.pop_front(),
-            at => self.places.remove(at),
-        }?;
-        match place {
-            Place::Waiting { waker, .. } => waker,
-            Place::Issuing => None,
+    fn remove(&mut self, number: u64) -> Option<Place> {
+        match self.at(number).ok()? {
+            0 => self.0.pop_front(),
+            at => self.0.remove(at),
         }
     }
 
     /// The waker of the task at the front, if it waits.
     fn wake_front(&mut self) -> Option<std::task::Waker> {
-        match self.places.front_mut() {
-            Some((_, Place::Waiting { waker, .. })) => waker.take(),
-            _ => None,
-        }
+        self.0.front_mut()?.waker.take()
     }
 }
 
@@ -627,12 +575,23 @@ fn wake([own, next]: Wakes) {
     }
 }
 
+/// What a `pva` put is parked behind.
+enum HeldUpBy {
+    Ca(u64),
+    /// [`IssueLines::later`].
+    Later,
+}
+
 impl IssueLines {
     /// The `ca` put `number` is issued or given up.
     fn ca_passes(&mut self, number: u64) -> Wakes {
-        let holds_up = !self.behind.puts.is_empty() && self.ca.front() == Some(number);
         self.ca.remove(number);
-        let pva = if holds_up { self.release() } else { None };
+        let pva = if self.held_up.is_empty() {
+            None
+        } else {
+            let held_up = self.held_up.remove(&number);
+            held_up.and_then(|numbers| self.ask_again(numbers))
+        };
         [self.ca.wake_front(), pva]
     }
 
@@ -641,121 +600,119 @@ impl IssueLines {
         self.ca.front().unwrap_or(self.taken + 1)
     }
 
-    /// What stays behind the `ca` put `than` stays behind the one at `to` too,
-    /// of the `pva` puts in their line those from the place `from` on, unless
-    /// one of them is at its limit. None of these is at the front: the link at
-    /// `from` has a value ahead.
+    /// The last `ca` put the `pva` one waits for, of those it stays behind. A
+    /// later put to its target finds the same one or one behind it.
+    #[inline]
+    fn held_up_by(&self, put: &Place) -> Option<HeldUpBy> {
+        let further = (self.further.iter())
+            .filter(|further| further.from <= put.number && further.than <= put.after)
+            .map(|further| further.to);
+        let last = further.fold(put.after, u64::max);
+        if last < self.first_ca() {
+            return None;
+        }
+        self.held_up_by_one_to(last, put)
+    }
+
+    #[cold]
+    fn held_up_by_one_to(&self, last: u64, put: &Place) -> Option<HeldUpBy> {
+        let ahead = self.ca.0.partition_point(|put| put.number <= last);
+        (self.ca.0.range(..ahead))
+            .rfind(|ca| ca.target.may_see(&put.target))
+            .map(|ca| HeldUpBy::Ca(ca.number))
+            .or((last > self.taken).then_some(HeldUpBy::Later))
+    }
+
+    /// The `pva` put takes its place in the line, or is parked.
+    #[inline]
+    fn settle(&mut self, put: Place) {
+        match self.held_up_by(&put) {
+            None => self.pva.insert(put),
+            Some(by) => self.park(put, by),
+        }
+    }
+
+    #[cold]
+    fn park(&mut self, put: Place, by: HeldUpBy) {
+        match by {
+            HeldUpBy::Ca(ca) => self.held_up.entry(ca).or_default().push(put.number),
+            HeldUpBy::Later => self.later.push(put.number),
+        }
+        self.parked.insert(put);
+    }
+
+    /// What holds up the parked puts `numbers` may do so no more.
+    #[cold]
+    fn ask_again(&mut self, numbers: Vec<u64>) -> Option<std::task::Waker> {
+        let front = self.pva.front();
+        for number in numbers {
+            if let Some(put) = self.parked.remove(number) {
+                self.settle(put);
+            }
+        }
+        if self.pva.front() == front {
+            None
+        } else {
+            self.pva.wake_front()
+        }
+    }
+
+    /// Which targets may see which has changed.
+    fn ask_all_again(&mut self) -> Option<std::task::Waker> {
+        if self.parked.0.is_empty() {
+            return None;
+        }
+        self.held_up.clear();
+        self.later.clear();
+        self.ask_again(self.parked.0.iter().map(|put| put.number).collect())
+    }
+
+    /// A value that stays behind the `ca` put at `to` takes the place `from` of
+    /// one that stays behind `than`. So does what is staged after that one,
+    /// but for the put at the front, whose turn it is. The link has a value
+    /// ahead of `from`, so the earliest `pva` put is put back no more, however
+    /// fast `ca` puts come.
     #[cold]
     fn stay_further_behind(&mut self, from: u64, than: u64, to: u64) {
         let first_ca = self.first_ca();
+        self.further.retain(|other| {
+            other.to >= first_ca && (other.from < from || other.than < than || other.to > to)
+        });
         if to < first_ca {
             return;
         }
-        let Self {
-            ca,
-            pva,
-            behind,
-            further,
-            ..
-        } = self;
-        *further = if further.to < first_ca {
-            Further { than, to }
-        } else {
-            Further {
-                than: than.min(further.than),
-                to: to.max(further.to),
+        self.further.push(Further { from, than, to });
+        let moved = (self.pva.0.partition_point(|put| put.number < from)).max(1);
+        if moved < self.pva.0.len() {
+            for put in self.pva.0.split_off(moved) {
+                self.settle(put);
             }
-        };
-        let issuing = matches!(ca.places.front(), Some((_, Place::Issuing)));
-        let spent = behind.spent_now(issuing);
-        // One already in the line may leave no later than the next.
-        let parked = (behind.puts.iter()).filter(|put| put.after >= than);
-        let in_line = (pva.places.iter()).filter_map(|(number, place)| match place {
-            Place::Waiting { after, limit, .. } if *number >= from && *after >= than => {
-                Some(*limit)
-            }
-            _ => None,
-        });
-        let limit = (parked.map(|put| put.limit).chain(in_line))
-            .fold(spent + BEHIND_CA_LIMIT, Duration::min);
-        if limit <= spent {
-            return;
-        }
-        pva.places.retain_mut(|(number, place)| match place {
-            Place::Waiting { after, waker, .. } if *number >= from && *after >= than => {
-                behind.push(*after, *number, limit).waker = waker.take();
-                false
-            }
-            _ => true,
-        });
-    }
-
-    /// The `pva` puts the first `ca` put held up take their places, and those
-    /// it brought to their limit.
-    fn release(&mut self) -> Option<std::task::Waker> {
-        let first_ca = self.first_ca();
-        let Self {
-            pva,
-            behind,
-            further,
-            ..
-        } = self;
-        let pva_front = pva.front();
-        let began = behind.began.take();
-        while let Some(put) = behind.puts.front_mut()
-            && further.of(put.after) < first_ca
-        {
-            pva.insert(put);
-            behind.puts.pop_front();
-        }
-        if !behind.puts.is_empty() {
-            behind.spent += began.map_or(Duration::ZERO, |began| began.elapsed());
-            let spent = behind.spent;
-            if behind.first_limit <= spent {
-                let mut first_limit = Duration::MAX;
-                behind.puts.retain_mut(|put| {
-                    if put.limit <= spent {
-                        pva.insert(put);
-                        return false;
-                    }
-                    first_limit = first_limit.min(put.limit);
-                    true
-                });
-                behind.first_limit = first_limit;
-            }
-        }
-        if pva.front() == pva_front {
-            None
-        } else {
-            pva.wake_front()
         }
     }
 
     /// The `pva` put `number` is issued or given up, by its task or not.
-    fn pva_passes(&mut self, after: u64, number: u64) -> Wakes {
-        let own = match self.behind.remove(after, number) {
-            Some(put) => put.waker,
-            None => self.pva.remove(number),
-        };
-        [own, self.pva.wake_front()]
+    fn pva_passes(&mut self, number: u64) -> Wakes {
+        let put = (self.pva.remove(number)).or_else(|| self.parked.remove(number));
+        [put.and_then(|put| put.waker), self.pva.wake_front()]
     }
+}
 
-    /// The first `ca` put, `number`, is being issued: how long it takes matters
-    /// to a put that stays behind a later one too.
-    fn ca_begins(&mut self, number: u64) {
-        if let Some(last) = self.behind.puts.back()
-            && self.further.of(last.after) > number
-        {
-            self.behind.began.get_or_insert_with(Instant::now);
-        }
+/// The hold a record changes its lock set under, and a name the target it
+/// leads to: between two asks of [`IssueLines`], and every parked put is asked
+/// again after it.
+pub(super) struct TargetsMove<'a>(Option<parking_lot::MutexGuard<'a, IssueLines>>);
+
+impl Drop for TargetsMove<'_> {
+    fn drop(&mut self) {
+        let woken = self.0.take().and_then(|mut lines| lines.ask_all_again());
+        wake([woken, None]);
     }
 }
 
 #[derive(Clone, Copy)]
 enum Line {
     Ca,
-    /// With [`StagedPut::after`].
-    Pva(u64),
+    Pva,
     /// The turn passed.
     Over,
 }
@@ -770,29 +727,42 @@ struct PutTurn {
 
 impl PutTurn {
     /// The place behind every other of its line, for a put later than theirs;
-    /// a `pva` one's once the `ca` put it stays behind is issued.
-    fn last(lines: &Arc<parking_lot::Mutex<IssueLines>>, line: Line, number: u64) -> Self {
-        {
+    /// a `pva` one's once the `ca` puts it stays behind are issued. With it
+    /// whom to wake.
+    fn last(
+        lines: &Arc<parking_lot::Mutex<IssueLines>>,
+        line: Line,
+        number: u64,
+        after: u64,
+        target: PutTarget,
+    ) -> (Self, Option<std::task::Waker>) {
+        let put = Place {
+            number,
+            after,
+            target,
+            waker: None,
+        };
+        let woken = {
             let lines = &mut *lines.lock();
             lines.taken = number;
             match line {
                 Line::Over => {}
-                Line::Ca => (lines.ca.places).push_back((number, Place::waiting(0))),
-                Line::Pva(after) if lines.further.of(after) < lines.first_ca() => {
-                    (lines.pva.places).push_back((number, Place::waiting(after)));
-                }
-                Line::Pva(after) => {
-                    let issuing = matches!(lines.ca.places.front(), Some((_, Place::Issuing)));
-                    let limit = lines.behind.spent_now(issuing) + BEHIND_CA_LIMIT;
-                    lines.behind.push(after, number, limit);
-                }
+                Line::Ca => lines.ca.insert(put),
+                Line::Pva => lines.settle(put),
             }
-        }
-        Self {
+            if lines.later.is_empty() {
+                None
+            } else {
+                let later = std::mem::take(&mut lines.later);
+                lines.ask_again(later)
+            }
+        };
+        let turn = Self {
             lines: lines.clone(),
             line,
             number,
-        }
+        };
+        (turn, woken)
     }
 
     /// Every put this one stays behind is issued.
@@ -801,31 +771,19 @@ impl PutTurn {
             let lines = &mut *self.lines.lock();
             let line = match self.line {
                 Line::Ca => &mut lines.ca,
-                Line::Pva(after) => {
-                    if let Ok(at) = lines.behind.at(after, self.number) {
-                        lines.behind.puts[at].waker = Some(cx.waker().clone());
-                        return std::task::Poll::Pending;
-                    }
-                    &mut lines.pva
-                }
+                Line::Pva => &mut lines.pva,
                 Line::Over => return std::task::Poll::Ready(()),
             };
-            match line.at(self.number) {
-                Ok(0) => {
-                    line.places[0].1 = Place::Issuing;
-                    if matches!(self.line, Line::Ca) {
-                        lines.ca_begins(self.number);
-                    }
-                    std::task::Poll::Ready(())
-                }
-                Ok(at) => {
-                    if let Place::Waiting { waker, .. } = &mut line.places[at].1 {
-                        *waker = Some(cx.waker().clone());
-                    }
-                    std::task::Poll::Pending
-                }
-                Err(_) => std::task::Poll::Ready(()),
-            }
+            let put = match line.at(self.number) {
+                Ok(0) => return std::task::Poll::Ready(()),
+                Ok(at) => &mut line.0[at],
+                Err(_) => match lines.parked.at(self.number) {
+                    Ok(at) => &mut lines.parked.0[at],
+                    Err(_) => return std::task::Poll::Ready(()),
+                },
+            };
+            put.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
         })
         .await
     }
@@ -834,7 +792,7 @@ impl PutTurn {
     fn pass(&mut self) {
         let wakes = match std::mem::replace(&mut self.line, Line::Over) {
             Line::Ca => self.lines.lock().ca_passes(self.number),
-            Line::Pva(after) => self.lines.lock().pva_passes(after, self.number),
+            Line::Pva => self.lines.lock().pva_passes(self.number),
             Line::Over => return,
         };
         wake(wakes);
@@ -977,7 +935,7 @@ enum Ready {
 /// ([`StagedPut::older`]), 0 for none. Used under [`LinkPutQueue::inner`].
 #[derive(Default)]
 pub(crate) struct LinkForwards {
-    target: PvaTarget,
+    target: PutTarget,
     last: AtomicU64,
     /// What [`StagedPut::after`] is to a value.
     after: AtomicU64,
@@ -985,7 +943,7 @@ pub(crate) struct LinkForwards {
 }
 
 impl LinkForwards {
-    pub(crate) fn to(target: PvaTarget) -> Self {
+    pub(crate) fn to(target: PutTarget) -> Self {
         Self {
             target,
             ..Self::default()
@@ -1026,7 +984,7 @@ struct QueueInner {
     /// [`PutTurn::number`].
     in_flight: HashMap<u64, InFlight>,
     /// By the record or group its puts name.
-    targets: HashMap<Box<[u8]>, PvaTarget>,
+    targets: HashMap<Box<[u8]>, PutTarget>,
     /// Links whose plain put the lset makes wait: a target that does not take
     /// puts gets one at a time, then the latest.
     held: std::collections::HashSet<LinkKey>,
@@ -1126,20 +1084,25 @@ impl QueueInner {
     }
 
     /// The forward at `place` is not to be issued: whom to wake, its task too.
-    fn give_up(&mut self, lines: &parking_lot::Mutex<IssueLines>, place: u64, after: u64) -> Wakes {
+    fn give_up(&mut self, lines: &parking_lot::Mutex<IssueLines>, place: u64) -> Wakes {
         let Ok(at) = self
             .ready
             .binary_search_by_key(&place, |(place, ..)| *place)
         else {
-            return lines.lock().pva_passes(after, place);
+            return lines.lock().pva_passes(place);
         };
         self.ready.remove(at);
         self.forwarding -= 1;
         Wakes::default()
     }
 
-    /// The target of the puts a `pva` link named `name` makes.
-    fn pva_target(&mut self, name: &[u8]) -> PvaTarget {
+    /// The target of the puts to `channel`.
+    fn target_of<'a>(&mut self, channel: &'a Channel) -> &'a PutTarget {
+        (channel.link).put_target(|| self.put_target(&channel.name, |_| TargetAt::Away))
+    }
+
+    /// The target of the puts of a link named `name`, `at` where that leads.
+    fn put_target(&mut self, name: &[u8], at: impl FnOnce(&[u8]) -> TargetAt) -> PutTarget {
         let record = name
             .split(|&byte| byte == b'.' || char::from(byte) == PVAJSON_IDENTITY_SEP)
             .next()
@@ -1151,7 +1114,12 @@ impl QueueInner {
             self.targets
                 .retain(|_, target| Arc::strong_count(&target.0) > 1);
         }
-        self.targets.entry(record.into()).or_default().clone()
+        let target = PutTarget(Arc::new(TargetCell {
+            at: parking_lot::Mutex::new(at(record)),
+            ..TargetCell::default()
+        }));
+        self.targets.insert(record.into(), target.clone());
+        target
     }
 }
 
@@ -1285,7 +1253,7 @@ impl LinkPutQueue {
     /// has failed.
     ///
     /// A `pva` value stays behind the `ca` puts of `chain`
-    /// ([`PvaTarget::behind`]); where the one staged before it does not, both
+    /// ([`PutTarget::behind`]); where the one staged before it does not, both
     /// are put. A third takes the place of the second, and what was staged
     /// behind that one, to find it there, stays behind this one.
     pub(crate) fn stage_put(
@@ -1326,9 +1294,7 @@ impl LinkPutQueue {
         let wake_work = {
             let mut inner = self.inner.lock();
             if !ca {
-                let link = &key.channel.link;
-                let target = link.pva_target(|| inner.pva_target(&key.channel.name));
-                staged.after = target.behind(chain);
+                staged.after = inner.target_of(&key.channel).behind(chain);
             }
             let mut prev = inner.links.remove(&key);
             let queued = prev.is_some();
@@ -1417,9 +1383,30 @@ impl LinkPutQueue {
         }
     }
 
-    /// The target of the puts a `pva` link named `name` makes.
-    pub(crate) fn pva_target(&self, name: &[u8]) -> PvaTarget {
-        self.inner.lock().pva_target(name)
+    /// The target of the puts of a link named `name`; `at` tells where the name
+    /// of a record or group leads.
+    pub(super) fn put_target(&self, name: &[u8], at: impl FnOnce(&[u8]) -> TargetAt) -> PutTarget {
+        self.inner.lock().put_target(name, at)
+    }
+
+    /// A name leads elsewhere, `at` says where: so may the links' targets.
+    pub(super) fn targets_moved(&self, at: impl Fn(&[u8]) -> TargetAt) {
+        let inner = self.inner.lock();
+        if inner.targets.is_empty() {
+            return;
+        }
+        let moved: Vec<_> = (inner.targets.iter())
+            .map(|(name, target)| (target, at(name)))
+            .collect();
+        let _between_asks = self.targets_move();
+        for (target, at) in moved {
+            *target.0.at.lock() = at;
+        }
+    }
+
+    /// [`TargetsMove`]. The lines are locked under any other lock.
+    pub(super) fn targets_move(&self) -> TargetsMove<'_> {
+        TargetsMove(Some(self.lines.lock()))
     }
 
     /// Stage a `pva` link's forward behind every `pva` value staged before it
@@ -1443,7 +1430,7 @@ impl LinkPutQueue {
             if link.older.load(Ordering::Relaxed) == 0 {
                 link.older.store(last, Ordering::Relaxed);
             } else {
-                given_up = inner.give_up(&self.lines, last, last_after);
+                given_up = inner.give_up(&self.lines, last);
             }
             inner.places += 1;
             link.last.store(inner.places, Ordering::Relaxed);
@@ -1481,13 +1468,23 @@ impl LinkPutQueue {
     /// where a later put on the link finds it, as `pputNative` does until
     /// `dbCaTask` pops the link (`dbCa.c:1115-1132`).
     fn take_ready(&self) -> Option<(Ready, PutTurn)> {
-        let mut inner = self.inner.lock();
-        let (place, after, next) = inner.ready.pop_front()?;
-        let line = match &next {
-            Ready::Put(key) if key.channel.scheme == "ca" => Line::Ca,
-            _ => Line::Pva(after),
+        let (next, (turn, woken)) = {
+            let mut inner = self.inner.lock();
+            let (place, after, next) = inner.ready.pop_front()?;
+            let (line, target) = match &next {
+                Ready::Put(key) if key.channel.scheme == "ca" => {
+                    (Line::Ca, inner.target_of(&key.channel).clone())
+                }
+                Ready::Put(key) => (Line::Pva, inner.target_of(&key.channel).clone()),
+                Ready::Forward(slot) => {
+                    let target = slot.forwards().map(|link| link.target.clone());
+                    (Line::Pva, target.unwrap_or_default())
+                }
+            };
+            (next, PutTurn::last(&self.lines, line, place, after, target))
         };
-        Some((next, PutTurn::last(&self.lines, line, place)))
+        wake([woken, None]);
+        Some((next, turn))
     }
 
     /// The link's put reached `turn`: what it is, its value still on the link.
@@ -3334,7 +3331,7 @@ mod tests {
 
     fn forward_slot(q: &LinkPutQueue, name: &'static str, log: &Log) -> ForwardSlot {
         let slot = ForwardSlot::default();
-        slot.bind(q.pva_target(name.as_bytes()), || {
+        slot.bind(q.put_target(name.as_bytes(), |_| TargetAt::Away), || {
             Box::new(Forwards(name, log.clone()))
         });
         slot
@@ -3360,7 +3357,11 @@ mod tests {
 
     fn no_place_is_left(q: &LinkPutQueue) -> bool {
         let lines = q.lines.lock();
-        lines.ca.places.is_empty() && lines.pva.places.is_empty() && lines.behind.puts.is_empty()
+        lines.ca.0.is_empty()
+            && lines.pva.0.is_empty()
+            && lines.parked.0.is_empty()
+            && lines.held_up.is_empty()
+            && lines.later.is_empty()
     }
 
     /// Boundary: what a chain puts through a `pva` link waits for the `ca`
@@ -3499,43 +3500,6 @@ mod tests {
         }
     }
 
-    /// Boundary: a `pva` put goes past the `ca` puts ahead of it once those
-    /// issued meanwhile took [`BEHIND_CA_LIMIT`], each by its own count.
-    #[test]
-    fn a_pva_put_goes_past_ca_puts_that_take_long() {
-        let q = LinkPutQueue::default();
-        for name in ["A", "B", "C"] {
-            put(&q, name, 1);
-        }
-        let mut run = ChainPuts::default();
-        let slots = ["F", "G"].map(|name| forward_slot(&q, name, &Log::default()));
-        q.stage_put(
-            key("D"),
-            EpicsValue::Long(1),
-            PutWaiter::None,
-            None,
-            &mut run,
-        );
-        q.stage_forward(&slots[0], &mut run);
-        let [mut a, mut b, mut c, d, mut f] =
-            std::array::from_fn(|_| q.take_ready().expect("ready").1);
-        let took = |time| q.lines.lock().behind.spent += time;
-        took(BEHIND_CA_LIMIT / 2);
-        a.pass();
-        assert!(!reached(&f), "half its time");
-        q.stage_forward(&slots[1], &mut run);
-        let (_, g) = q.take_ready().expect("ready");
-        took(BEHIND_CA_LIMIT / 2);
-        b.pass();
-        assert!(reached(&f) && !reached(&g));
-        f.pass();
-        took(BEHIND_CA_LIMIT / 2);
-        c.pass();
-        assert!(reached(&g));
-        drop((d, g));
-        assert!(no_place_is_left(&q));
-    }
-
     /// Boundary: a third value or forward of a `pva` link whose first is not
     /// issued takes the place of the second, however many runs there are.
     #[test]
@@ -3567,7 +3531,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(q.lines.lock().pva.places.len(), 1 + 4);
+        let places = {
+            let lines = q.lines.lock();
+            lines.pva.0.len() + lines.parked.0.len()
+        };
+        assert_eq!(places, 1 + 4);
         q.start(&first, &stands).expect("its turn");
         q.take(stands.number, true).expect("its value");
         q.finish(&stands, written(false));
@@ -3679,126 +3647,10 @@ mod tests {
         }
     }
 
-    /// Boundary: a place a third value takes back out of the line leaves by the
-    /// limit of a forward behind it.
-    #[test]
-    fn a_third_value_leaves_no_later_than_a_forward_behind_it() {
-        let q = LinkPutQueue::default();
-        let slot = forward_slot(&q, "T", &Log::default());
-        let run = |ca, v| {
-            let run = &mut ChainPuts::default();
-            for key in [key(ca), pva_key("T.A")] {
-                q.stage_put(key, EpicsValue::Long(v), PutWaiter::None, None, run);
-            }
-        };
-        run("A", 1);
-        run("B", 2);
-        let other = &mut ChainPuts::default();
-        q.stage_put(key("C"), EpicsValue::Long(1), PutWaiter::None, None, other);
-        q.stage_forward(&slot, other);
-        let [mut a, mut first, mut b, mut third, mut c, forward] =
-            std::array::from_fn(|_| q.take_ready().expect("ready").1);
-        let took = |time| q.lines.lock().behind.spent += time;
-        a.pass();
-        b.pass();
-        took(BEHIND_CA_LIMIT / 2);
-        run("D", 3);
-        let (_, d) = q.take_ready().expect("ready");
-        took(BEHIND_CA_LIMIT / 2);
-        c.pass();
-        assert!(reached(&first));
-        first.pass();
-        assert!(!reached(&forward) && reached(&third));
-        third.pass();
-        assert!(reached(&forward));
-        drop((d, forward));
-        assert!(no_place_is_left(&q));
-    }
-
-    /// Boundary: the same, of a place that waited behind no `ca` put before.
-    #[test]
-    fn a_third_value_that_never_waited_leaves_no_later_than_a_forward_behind_it() {
-        let q = LinkPutQueue::default();
-        let slot = forward_slot(&q, "T", &Log::default());
-        let run = |ca, v| {
-            let run = &mut ChainPuts::default();
-            for key in [key(ca), pva_key("T.A")] {
-                q.stage_put(key, EpicsValue::Long(v), PutWaiter::None, None, run);
-            }
-        };
-        run("A", 1);
-        run("B", 2);
-        let [mut a, mut first, mut b] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
-        a.pass();
-        b.pass();
-        let (_, mut third) = q.take_ready().expect("ready");
-        let other = &mut ChainPuts::default();
-        q.stage_put(key("C"), EpicsValue::Long(1), PutWaiter::None, None, other);
-        q.stage_forward(&slot, other);
-        let [mut c, forward] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
-        let took = |time| q.lines.lock().behind.spent += time;
-        took(BEHIND_CA_LIMIT / 2);
-        run("D", 3);
-        let (_, d) = q.take_ready().expect("ready");
-        took(BEHIND_CA_LIMIT / 2);
-        c.pass();
-        assert!(reached(&first));
-        first.pass();
-        assert!(!reached(&forward) && reached(&third));
-        third.pass();
-        assert!(reached(&forward));
-        drop((d, forward));
-        assert!(no_place_is_left(&q));
-    }
-
-    /// Boundary: a third value moves places back out of the line, one of them
-    /// at its limit already or by then: that counts on from the first wait.
-    #[test]
-    fn a_put_moved_back_keeps_its_limit() {
-        for (before, meanwhile) in [
-            (BEHIND_CA_LIMIT, Duration::ZERO),
-            (BEHIND_CA_LIMIT / 2, BEHIND_CA_LIMIT / 2),
-        ] {
-            let q = next_queue();
-            let slot = forward_slot(&q, "T", &Log::default());
-            let run = |ca, v| {
-                let run = &mut ChainPuts::default();
-                for key in [key(ca), pva_key("T.A")] {
-                    q.stage_put(key, EpicsValue::Long(v), PutWaiter::None, None, run);
-                }
-            };
-            let took = |time| q.lines.lock().behind.spent += time;
-            q.stage(pva_key("Q"), EpicsValue::Long(1), PutWaiter::None);
-            run("A", 1);
-            run("B", 2);
-            q.stage_forward(&slot, &mut ChainPuts::default());
-            let [mut ahead, mut a, mut first, mut b, mut third, forward] =
-                std::array::from_fn(|_| q.take_ready().expect("ready").1);
-            took(before);
-            a.pass();
-            b.pass();
-            put(&q, "C", 1);
-            run("D", 3);
-            let [mut c, d] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
-            if !meanwhile.is_zero() {
-                took(meanwhile);
-                c.pass();
-            }
-            ahead.pass();
-            assert!(reached(&first));
-            first.pass();
-            assert!(reached(&third), "{before:?}");
-            third.pass();
-            assert!(reached(&forward), "{before:?}");
-            drop((c, d, forward));
-            assert!(no_place_is_left(&q));
-        }
-    }
-
     /// Boundary: a third value makes the second's place wait for a `ca` put
-    /// that is on the list still. The one issued before it counts.
+    /// that is on the list still.
     #[test]
-    fn a_ca_put_counts_ahead_of_one_not_taken_yet() {
+    fn a_put_waits_for_a_ca_put_not_taken_yet() {
         let q = next_queue();
         let run = |ca, v| {
             let run = &mut ChainPuts::default();
@@ -3812,44 +3664,182 @@ mod tests {
             std::array::from_fn(|_| q.take_ready().expect("ready").1);
         a.pass();
         run("C", 3);
-        assert!(reached(&b));
-        if let Some(began) = &mut q.lines.lock().behind.began {
-            *began -= BEHIND_CA_LIMIT;
-        }
         b.pass();
         first.pass();
-        assert!(reached(&third));
-        drop((q.take_ready().expect("ready"), third));
-        assert!(no_place_is_left(&q));
-    }
-
-    /// Boundary: a third value with another chain's put ahead of its link's
-    /// first, which stays behind as late a `ca` put as the second.
-    #[test]
-    fn a_third_value_holds_up_no_put_ahead_of_its_first() {
-        let q = next_queue();
-        let stage = |key, v, run: &mut ChainPuts| {
-            q.stage_put(key, EpicsValue::Long(v), PutWaiter::None, None, run);
-        };
-        let run = &mut ChainPuts::default();
-        stage(key("A"), 1, run);
-        stage(pva_key("X"), 1, run);
-        stage(pva_key("T.A"), 1, &mut ChainPuts::default());
-        stage(pva_key("T.A"), 2, run);
-        let [mut a, mut other, mut first, third] =
-            std::array::from_fn(|_| q.take_ready().expect("ready").1);
-        a.pass();
-        stage(key("B"), 1, run);
-        stage(pva_key("T.A"), 3, run);
-        assert!(reached(&other) && !reached(&first));
-        other.pass();
-        assert!(reached(&first));
-        first.pass();
         assert!(!reached(&third));
-        drop(q.take_ready().expect("ready"));
+        let (_, c) = q.take_ready().expect("ready");
+        assert!(!reached(&third));
+        drop(c);
         assert!(reached(&third));
         drop(third);
         assert!(no_place_is_left(&q));
+    }
+
+    /// Boundary: a `pva` put behind one `ca` put its target may see and one it
+    /// may not, by where the three names lead, as staged and as one of them
+    /// leads elsewhere while the put waits.
+    #[test]
+    fn a_pva_put_waits_for_what_its_target_may_see() {
+        for (names, a_holds, b_holds) in [
+            (&b""[..], true, true),
+            (b"A", false, true),
+            (b"B", true, false),
+            (b"P", false, false),
+            (b"AP", true, false),
+            (b"BP", false, true),
+            (b"AB", false, false),
+            (b"ABP", true, true),
+        ] {
+            for (before, held) in [
+                (names, a_holds || b_holds),
+                (b"", true),
+                (b"P", false),
+                (b"ABP", true),
+            ] {
+                let q = next_queue();
+                for name in [b"A", b"B", b"P"] {
+                    q.put_target(name, |_| TargetAt::Away);
+                }
+                let here = |names: &[u8]| {
+                    q.targets_moved(|name| {
+                        if names.contains(&name[0]) {
+                            TargetAt::Pv
+                        } else {
+                            TargetAt::Away
+                        }
+                    })
+                };
+                let run = &mut ChainPuts::default();
+                for key in [key("A"), key("B"), pva_key("P")] {
+                    q.stage_put(key, EpicsValue::Long(1), PutWaiter::None, None, run);
+                }
+                here(before);
+                let [mut a, b, p] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+                here(names);
+                let held_by = |holds| held && holds;
+                assert_eq!(
+                    !reached(&p),
+                    held_by(a_holds || b_holds),
+                    "{before:?} {names:?}"
+                );
+                a.pass();
+                assert_eq!(!reached(&p), held_by(b_holds), "{before:?} {names:?}");
+                drop(b);
+                assert!(reached(&p), "{before:?} {names:?}");
+                drop(p);
+                assert!(no_place_is_left(&q));
+            }
+        }
+    }
+
+    /// Boundary: a chain runs again before the first of its two `ca` puts is
+    /// issued, always: what its `pva` links put goes out in every second round.
+    #[test]
+    fn a_chain_that_overruns_its_ca_puts_holds_no_pva_put_back_for_good() {
+        let q = next_queue();
+        let slot = forward_slot(&q, "T", &Log::default());
+        let (mut ca, mut pva) = (VecDeque::new(), Vec::new());
+        let mut left = [0; 3];
+        for round in 1..=100 {
+            for _ in 0..3 {
+                let run = &mut ChainPuts::default();
+                for key in [key("A"), key("B"), pva_key("T.A"), pva_key("U")] {
+                    let value = EpicsValue::Long(round);
+                    q.stage_put(key, value, PutWaiter::None, None, run);
+                }
+                q.stage_forward(&slot, run);
+                while let Some((next, turn)) = q.take_ready() {
+                    match next {
+                        Ready::Put(key) if key.channel.scheme == "ca" => ca.push_back((key, turn)),
+                        next => pva.push((next, turn)),
+                    }
+                }
+                let (key, turn) = ca.pop_front().expect("a ca put");
+                assert!(reached(&turn));
+                q.start(&key, &turn).expect("its turn");
+                q.take(turn.number, true).expect("its value");
+                q.finish(&turn, written(false));
+                drop(turn);
+                while let Some(at) = pva.iter().position(|(_, turn)| reached(turn)) {
+                    let (next, turn) = pva.remove(at);
+                    match next {
+                        Ready::Put(key) => {
+                            q.start(&key, &turn).expect("its turn");
+                            q.take(turn.number, true).expect("its value");
+                            q.finish(&turn, written(false));
+                            left[usize::from(key.channel.name.as_ref() == b"U")] += 1;
+                        }
+                        Ready::Forward(slot) => {
+                            left[2] += i32::from(q.start_forward(&slot, &turn));
+                            q.finish_forward(&slot, &turn);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(left.iter().all(|&left| left >= 50), "{left:?}");
+    }
+
+    /// Boundary: a third value with another chain's put ahead of its link's
+    /// first, which stays behind as late a `ca` put as the second and waits
+    /// for it, or no more.
+    #[test]
+    fn a_third_value_holds_up_no_put_ahead_of_its_first() {
+        for waits in [false, true] {
+            let q = next_queue();
+            let stage = |key, v, run: &mut ChainPuts| {
+                q.stage_put(key, EpicsValue::Long(v), PutWaiter::None, None, run);
+            };
+            let run = &mut ChainPuts::default();
+            stage(key("A"), 1, run);
+            stage(pva_key("X"), 1, run);
+            stage(pva_key("T.A"), 1, &mut ChainPuts::default());
+            stage(pva_key("T.A"), 2, run);
+            let [mut a, mut other, mut first, third] =
+                std::array::from_fn(|_| q.take_ready().expect("ready").1);
+            if !waits {
+                a.pass();
+            }
+            stage(key("B"), 1, run);
+            stage(pva_key("T.A"), 3, run);
+            a.pass();
+            assert!(reached(&other), "{waits}");
+            other.pass();
+            assert!(reached(&first));
+            first.pass();
+            assert!(!reached(&third));
+            drop(q.take_ready().expect("ready"));
+            assert!(reached(&third));
+            drop(third);
+            assert!(no_place_is_left(&q));
+        }
+    }
+
+    /// Boundary: a third value comes as the turn of a put has, which stays
+    /// behind as late a `ca` put as the second and is ahead of the link's
+    /// first: its target may see none of those that one waits for.
+    #[test]
+    fn a_third_value_takes_no_turn_away() {
+        let q = next_queue();
+        for name in [b"A", b"B", b"C", b"T", b"U"] {
+            q.put_target(name, |_| match name {
+                b"C" | b"U" => TargetAt::Pv,
+                _ => TargetAt::Away,
+            });
+        }
+        let run = |keys: &[LinkKey]| {
+            let run = &mut ChainPuts::default();
+            for key in keys {
+                q.stage_put(key.clone(), EpicsValue::Long(1), PutWaiter::None, None, run);
+            }
+        };
+        let value = pva_key("T.A");
+        run(&[key("A"), value.clone()]);
+        run(&[key("B"), value.clone(), pva_key("U")]);
+        let [_a, _, _b, _, its] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+        assert!(reached(&its));
+        run(&[key("C"), value]);
+        assert!(reached(&its));
     }
 
     /// Boundary: the turn of a `pva` link's second value comes while the link
@@ -3912,9 +3902,19 @@ mod tests {
             let mut forwards_owed: Vec<(u64, Counts)> = Vec::new();
             let mut taken: Vec<Due> = Vec::new();
             let mut steps = 0;
+            // What a put may not see any more, or for a time, it need not find.
+            let forget = |owed: &mut Counts, record: usize| {
+                let inner = &mut *q.inner.lock();
+                let target = inner.target_of(&keys[CA_LINKS + record].channel);
+                for (link, owed) in owed.iter_mut().enumerate() {
+                    if !inner.target_of(&keys[link].channel).may_see(target) {
+                        *owed = 0;
+                    }
+                }
+            };
             loop {
                 steps += 1;
-                let step = if steps < 60 { random(8) } else { 6 + random(2) };
+                let step = if steps < 60 { random(9) } else { 6 + random(3) };
                 let record = random(RECORDS);
                 let link = record * LINKS + random(LINKS);
                 match step {
@@ -3933,7 +3933,11 @@ mod tests {
                             None,
                             &mut runs[record],
                         );
-                        owed.insert((link, given[link]), run_gave[record]);
+                        let mut gave = run_gave[record];
+                        if link >= CA_LINKS {
+                            forget(&mut gave, link % RECORDS);
+                        }
+                        owed.insert((link, given[link]), gave);
                         run_gave[record][link] = given[link];
                     }
                     5 => {
@@ -3953,7 +3957,9 @@ mod tests {
                                 *owing = place;
                             }
                         }
-                        forwards_owed.push((place, run_gave[record]));
+                        let mut gave = run_gave[record];
+                        forget(&mut gave, record);
+                        forwards_owed.push((place, gave));
                     }
                     6 => {
                         if let Some((next, turn)) = q.take_ready() {
@@ -3973,18 +3979,45 @@ mod tests {
                             break;
                         }
                     }
+                    7 => {
+                        let away: [bool; CA_LINKS] = std::array::from_fn(|_| random(2) == 0);
+                        q.targets_moved(|name| {
+                            let at = name[0] - b'0';
+                            if away[usize::from(at)] {
+                                TargetAt::Away
+                            } else {
+                                TargetAt::Pv
+                            }
+                        });
+                        for ((link, _), owed) in &mut owed {
+                            forget(owed, link % RECORDS);
+                        }
+                        for (place, owed) in &mut forwards_owed {
+                            let of = |slot: &ForwardSlot| {
+                                let link = slot.forwards().unwrap();
+                                [&link.last, &link.older]
+                                    .iter()
+                                    .any(|at| at.load(Ordering::Relaxed) == *place)
+                            };
+                            forget(owed, slots.iter().position(of).unwrap());
+                        }
+                    }
                     _ => {
+                        {
+                            let lines = q.lines.lock();
+                            let held_up = |put: &Place| lines.held_up_by(put).is_some();
+                            assert!(lines.parked.0.iter().all(held_up), "{seed}: for nothing");
+                        }
                         let mut due: Vec<_> = (0..taken.len())
                             .filter(|&i| {
                                 let turn = &taken[i].turn;
                                 let lines = turn.lines.lock();
-                                let (line, waits) = match turn.line {
-                                    Line::Pva(after) => {
-                                        (&lines.pva, lines.behind.at(after, turn.number).is_ok())
-                                    }
-                                    _ => (&lines.ca, false),
+                                let line = match turn.line {
+                                    Line::Pva => &lines.pva,
+                                    _ => &lines.ca,
                                 };
-                                !waits && !matches!(line.at(turn.number), Ok(1..))
+                                lines.parked.at(turn.number).is_err()
+                                    && !matches!(line.at(turn.number), Ok(1..))
                             })
                             .collect();
                         if due.is_empty() {

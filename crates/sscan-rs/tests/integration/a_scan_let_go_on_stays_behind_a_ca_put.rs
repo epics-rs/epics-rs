@@ -29,6 +29,8 @@ record(ao, "GOON") { field(OUT, "S.WAIT NPP") }
 record(fanout, "PUTS") { field(LNK1, {pva:"T0"}) field(LNK2, "COUNT") }
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }
 "#;
 
 #[derive(Clone, Default)]

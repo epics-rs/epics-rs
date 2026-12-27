@@ -47,7 +47,7 @@ pub(crate) use field_io::{
 };
 pub use link_put_queue::CpWorker;
 pub(crate) use link_put_queue::{
-    CameWith, ChainPuts, LeftPuts, LinkForwards, LinkId, OnceRequest, PvaTarget,
+    CameWith, ChainPuts, LeftPuts, LinkForwards, LinkId, OnceRequest, PutTarget,
 };
 #[cfg(test)]
 pub(crate) use link_set::HearsBuilds;
@@ -1896,6 +1896,7 @@ impl PvDatabase {
                 let ca_links = Arc::new(ca_link::CaLinks::new(weak.clone(), ca_run.clone()));
                 let mut link_sets = link_set::LinkSetRegistry::new();
                 link_sets.register("ca", ca_links.clone());
+                let link_puts: Arc<link_put_queue::LinkPutQueue> = Arc::default();
                 PvDatabaseInner {
                     simple_pvs: crate::runtime::sync::PriorityInheritanceMutex::new(
                         HashMap::new(),
@@ -1912,7 +1913,7 @@ impl PvDatabase {
                     acf: crate::server::access_security::new_acf_cell(None),
                     link_sets: SnapshotCell::new(link_sets),
                     ca_links,
-                    link_puts: Arc::new(link_put_queue::LinkPutQueue::default()),
+                    link_puts: link_puts.clone(),
                     rec_dyn_links: std::sync::OnceLock::new(),
                     records: RecursiveReadLock::new(HashMap::new()),
                     record_table: record_table::RecordTable::default(),
@@ -1937,7 +1938,7 @@ impl PvDatabase {
                     scan_ctl: Arc::new(crate::server::scan::ScanControl::new()),
                     pini_done: std::sync::atomic::AtomicBool::new(false),
                     pini_notify: tokio::sync::Notify::new(),
-                    record_locks: record_lock::RecordLockRegistry::default(),
+                    record_locks: record_lock::RecordLockRegistry::beside(link_puts),
                     record_attributes: ArcSwap::from_pointee(RecordAttributes::new()),
                     record_attributes_write:
                         crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
@@ -2830,6 +2831,7 @@ impl PvDatabase {
     fn insert_simple_pv(&self, name: RecordName, pv: Arc<ProcessVariable>) {
         self.inner.simple_pvs.lock().insert(name, pv);
         self.inner.simple_pvs_revision.moved();
+        self.link_targets_moved();
     }
 
     /// List a PV under a name that was free. Where that is the name of a
@@ -2996,6 +2998,7 @@ impl PvDatabase {
                 pvs.remove(name);
             }
             self.inner.simple_pvs_revision.moved();
+            self.link_targets_moved();
         });
         Some(pv)
     }

@@ -948,8 +948,8 @@ struct LinkCell {
     /// The `pvlOptInpNative` `dbInitLink`/`dbAddLink` set (`dbLink.c:125-126`,
     /// `:180-181`): a `DBF_INLINK`.
     input: bool,
-    /// Of a `pva` link that made a put.
-    pva_target: std::sync::OnceLock<crate::server::database::PvaTarget>,
+    /// Of a link that made a put.
+    put_target: std::sync::OnceLock<crate::server::database::PutTarget>,
 }
 
 impl LinkCell {
@@ -986,12 +986,12 @@ impl OpenLatch {
         self.0.input
     }
 
-    /// The target of a `pva` link's puts, found with `find` once.
-    pub(crate) fn pva_target(
+    /// The target of the link's puts, found with `find` once.
+    pub(crate) fn put_target(
         &self,
-        find: impl FnOnce() -> crate::server::database::PvaTarget,
-    ) -> &crate::server::database::PvaTarget {
-        self.0.pva_target.get_or_init(find)
+        find: impl FnOnce() -> crate::server::database::PutTarget,
+    ) -> &crate::server::database::PutTarget {
+        self.0.put_target.get_or_init(find)
     }
 
     pub(crate) fn is_set(&self) -> bool {
@@ -2127,7 +2127,7 @@ impl ForwardSlot {
     /// Open the link to `target` with `open` unless it is open already.
     pub(crate) fn bind(
         &self,
-        target: crate::server::database::PvaTarget,
+        target: crate::server::database::PutTarget,
         open: impl FnOnce() -> Handle,
     ) {
         self.0.get_or_init(|| Bound {

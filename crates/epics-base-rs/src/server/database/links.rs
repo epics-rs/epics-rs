@@ -9,11 +9,12 @@ use crate::server::record::{
 use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::filters::ChannelName;
+use super::link_put_queue::TargetAt;
 use super::link_set::LinkDbfType;
 use super::link_set::QueuedValue;
 use super::processing::ProcStack;
 use super::record_lock::InFrame;
-use super::{ChainPuts, PvDatabase, SelmKind, SelmResult, select_link_indices_ex};
+use super::{ChainPuts, PutTarget, PvDatabase, SelmKind, SelmResult, select_link_indices_ex};
 
 /// The `record[.FIELD]` name a link target is addressed by in the local
 /// database — the name with the channel filter already removed.
@@ -5024,6 +5025,7 @@ impl PvDatabase {
             value => value,
         };
 
+        (external.open).put_target(|| self.link_put_target(lref.name));
         let key = LinkKey {
             link,
             channel: Channel::new(scheme, lref.name, external.open),
@@ -6627,6 +6629,25 @@ impl PvDatabase {
             .map(crate::server::database::filters::ChannelCreateError::Filter)
     }
 
+    /// The target of the puts of an external link named `name`.
+    fn link_put_target(&self, name: &[u8]) -> PutTarget {
+        let puts = &self.inner.link_puts;
+        puts.put_target(name, |record| self.link_target_at(record))
+    }
+
+    fn link_target_at(&self, record: &[u8]) -> TargetAt {
+        match self.record_or_alias(record) {
+            Some(rec) => TargetAt::Record(rec.lock_record().clone()),
+            None if self.simple_pv_named(record) => TargetAt::Pv,
+            None => TargetAt::Away,
+        }
+    }
+
+    /// A record, alias or simple PV has come or gone.
+    pub(super) fn link_targets_moved(&self) {
+        (self.inner.link_puts).targets_moved(|record| self.link_target_at(record));
+    }
+
     /// The lset's `scanForward` handle stored in an external forward link, so
     /// a dispatch only runs it. The one writer of a
     /// [`ForwardSlot`](crate::server::record::ForwardSlot), called only for a
@@ -6646,7 +6667,7 @@ impl PvDatabase {
         let open = external.open;
         if let Some(lset) = self.inner.link_sets.load().get(scheme) {
             let key = key.as_bytes();
-            slot.bind(self.inner.link_puts.pva_target(key), || {
+            slot.bind(self.link_put_target(key), || {
                 lset.forward_handle(super::LinkRef::new(key, open))
             });
         }

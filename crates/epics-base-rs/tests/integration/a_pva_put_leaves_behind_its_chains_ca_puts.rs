@@ -1,10 +1,12 @@
 //! C hands a CA put to `dbCaTask` and makes a PVA one on the record's own
 //! thread (`dbCa.c:593-595`, `pvalink_lset.cpp:568-672`), so nothing orders
 //! the two. Here a PVA put or forward leaves once the CA puts its record or
-//! its processing chain made before it are handed over, and does not process
-//! a target that has not got them.
+//! its processing chain made before it are handed over, of those whose target
+//! may see its own: one of the same lock set, or both in other IOCs.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -12,8 +14,8 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::task::{sleep, timeout};
 use epics_base_rs::runtime::time::{deadline_from_now, duration_from_secs};
 use epics_base_rs::server::database::{
-    AsyncDbHandle, LinkDbfType, LinkForward, LinkMetadata, LinkPutOp, LinkRef, LinkSet,
-    PutAdmission, PvDatabase,
+    AsyncDbHandle, LinkDbfType, LinkForward, LinkMetadata, LinkPutDone, LinkPutOp, LinkRef,
+    LinkSet, LinkShape, PutAdmission, PvDatabase, StagedValue, Unsent,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{
@@ -24,31 +26,37 @@ use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue, RecordName};
 use fact_budget::FACT_BUDGET;
 
-/// How long the CA puts before it may run before a PVA put leaves without
-/// its own.
-const PATIENCE: Duration = Duration::from_millis(20);
+/// How long a slow target is watched to hold up what waits for it.
+#[cfg(tokio_backend)]
+const LONG: Duration = Duration::from_millis(100);
 
 const SOURCES: usize = 30;
 const ROUNDS: usize = 40;
 
-/// What a target's `A` was as its PVA put reached it, and when.
-type Reached = Arc<Mutex<Vec<(String, f64, Instant)>>>;
+/// What a target's `A` was as a put of the link set reached it; NaN of one
+/// not read.
+type Reached = Arc<Mutex<Vec<(String, f64)>>>;
 
-/// A `pva` link set over records of this database.
+/// A `pva` link set over records of this database and of another IOC, and the
+/// network half of the `ca` one, whose `GONE` loses its connection each time
+/// a put is staged on it. It reads the targets of `db`, each as soon as the
+/// lock set is free; beside a slow target nobody may wait for that.
 #[derive(Clone, Default)]
 struct Pva {
-    db: Arc<OnceLock<Weak<PvDatabase>>>,
+    db: Option<Arc<OnceLock<Weak<PvDatabase>>>>,
     reached: Reached,
+    connection: Arc<AtomicU64>,
 }
 
 impl Pva {
     fn reach(&self, target: &[u8]) {
         let target = String::from_utf8_lossy(target).into_owned();
-        let db = self.db.get().and_then(Weak::upgrade).expect("the database");
-        let record = target.split('.').next().unwrap();
-        let a = number(&db, &format!("{record}.A"));
-        let mut reached = self.reached.lock().unwrap();
-        reached.push((target, a, Instant::now()));
+        let a = self.db.as_ref().map_or(f64::NAN, |db| {
+            let db = db.get().and_then(Weak::upgrade).expect("the database");
+            let record = target.split('.').next().unwrap();
+            number(&db, &format!("{record}.A"))
+        });
+        self.reached.lock().unwrap().push((target, a));
     }
 }
 
@@ -68,6 +76,27 @@ impl LinkSet for Pva {
     ) -> Result<(), String> {
         self.reach(link.name);
         Ok(())
+    }
+    fn admit_put(&self, link: LinkRef<'_>) -> (PutAdmission, Option<NonZeroU64>) {
+        let staged_on = || 1 + self.connection.fetch_add(2, Ordering::Relaxed);
+        let connection = (link.name == b"GONE").then(staged_on);
+        (
+            PutAdmission::Connected,
+            connection.and_then(NonZeroU64::new),
+        )
+    }
+    async fn put_staged(
+        &self,
+        link: LinkRef<'_>,
+        _: Option<&[u8]>,
+        value: StagedValue,
+    ) -> (LinkPutDone, Result<(), String>) {
+        let now = NonZeroU64::new(1 + self.connection.load(Ordering::Relaxed));
+        match value.take(LinkShape::default(), now) {
+            Ok((value, op)) => (LinkPutDone::Callback, self.put_value(link, value, op).await),
+            Err(Unsent::ConnectionLost) => (LinkPutDone::NotIssued, Err("lost".into())),
+            Err(Unsent::Answer(done, answer)) => (done, answer),
+        }
     }
     fn link_metadata(&self, _: LinkRef<'_>) -> Option<LinkMetadata> {
         Some(LinkMetadata {
@@ -94,6 +123,12 @@ impl LinkForward for Forward {
 
 fn number(db: &PvDatabase, name: &str) -> f64 {
     db.get_pv(name).unwrap().to_f64().unwrap()
+}
+
+async fn dbpf(db: &PvDatabase, name: &str, value: EpicsValue) {
+    let (record, field) = name.split_once('.').unwrap();
+    let put = db.put_record_field_from_ca_no_notify(record, field, value);
+    put.await.unwrap();
 }
 
 /// A put to its `VAL` puts it through `COUTP`, as the scaler's `special()`
@@ -219,15 +254,19 @@ impl Record for PutsBesideItsPass {
 }
 
 async fn ioc_of(records: &str) -> (Arc<PvDatabase>, Reached) {
-    ioc_with(records, |ioc| ioc).await
+    let pva = Pva {
+        db: Some(Arc::default()),
+        ..Pva::default()
+    };
+    ioc_with(pva, records, |ioc| ioc).await
 }
 
 async fn ioc_with(
+    pva: Pva,
     records: &str,
     more: impl FnOnce(IocBuilder) -> IocBuilder,
 ) -> (Arc<PvDatabase>, Reached) {
     own_process::assert_alone("an IOC");
-    let pva = Pva::default();
     let lset = Arc::new(pva.clone());
     let ioc = more(IocBuilder::new())
         .register_record_type("sseq", || Box::new(SseqRecord::default()))
@@ -236,6 +275,7 @@ async fn ioc_with(
         })
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .register_link_type("pva", move |db| async move {
+            db.register_link_set("ca", lset.clone()).await;
             db.register_link_set("pva", lset).await;
             Vec::new()
         })
@@ -245,7 +285,9 @@ async fn ioc_with(
         .await
         .unwrap();
     let db = Arc::clone(ioc.database());
-    pva.db.set(Arc::downgrade(&db)).unwrap();
+    if let Some(reads) = &pva.db {
+        reads.set(Arc::downgrade(&db)).unwrap();
+    }
     assert!(ioc.run().await);
     (db, pva.reached)
 }
@@ -305,7 +347,6 @@ record(calc, "T#") {{ field(CALC, "A") }}
             for n in 0..SOURCES {
                 db.process_record(&format!("P{n}")).await.unwrap();
             }
-            let begun = Instant::now();
             let mut owed = Vec::new();
             let passes = if matches!(by, By::ScanThrice) { 3 } else { 1 };
             for n in 0..SOURCES {
@@ -338,14 +379,11 @@ record(calc, "T#") {{ field(CALC, "A") }}
             .await;
             db.sync_external_link_puts().await;
             let mut last = HashMap::new();
-            for (target, a, at) in std::mem::take(&mut *reached.lock().unwrap()) {
-                last.insert(target, (a, at));
+            for (target, a) in std::mem::take(&mut *reached.lock().unwrap()) {
+                last.insert(target, a);
             }
             let value = (round * passes) as f64;
-            let without: Vec<_> = last
-                .into_iter()
-                .filter(|(_, (a, at))| *a != value && *at - begun < PATIENCE)
-                .collect();
+            let without: Vec<_> = last.into_iter().filter(|(_, a)| *a != value).collect();
             assert!(
                 without.is_empty(),
                 "round {round}: put without it: {without:?}"
@@ -474,7 +512,7 @@ record(ao, "V#") { field(OUT, {pva:"T#.C"}) }
 record(ao, "VALUE#") { field(OUT, {pva:"T#"}) }
 record(ao, "FORWARD#") { field(FLNK, {pva:"T#"}) }
 record(calc, "U#") { field(CALC, "A") }
-record(calc, "T#") { }"#,
+record(calc, "T#") { field(INPB, "U#") }"#,
         ))
         .await;
         for round in 0..ROUNDS {
@@ -499,9 +537,9 @@ record(calc, "T#") { }"#,
     });
 }
 
-/// `records` beside `HELD`, which processes until told to go on, or the test
-/// has failed: `begun` once it does. A CA put to it takes as long. On the exec
-/// backend one thread runs every link's puts, and `HELD` keeps it.
+/// `records` beside `HELD` and `LATER`, which process until told to go on, or
+/// the test has failed: `begun` once one does. A CA put to it takes as long. On the exec
+/// backend one thread runs every link's puts, and they keep it.
 #[cfg(tokio_backend)]
 struct Held {
     db: Arc<PvDatabase>,
@@ -518,8 +556,13 @@ impl Held {
         let (go_on, told) = channel::<()>();
         let told = Mutex::new(told);
         let (begins, begun) = channel();
-        let records = format!(r#"record(sub, "HELD") {{ field(SNAM, "held") }} {records}"#);
-        let (db, reached) = ioc_with(&records, |ioc| {
+        let records = format!(
+            r#"
+record(sub, "HELD") {{ field(SNAM, "held") }}
+record(sub, "LATER") {{ field(SNAM, "held") }}
+{records}"#
+        );
+        let (db, reached) = ioc_with(Pva::default(), &records, |ioc| {
             ioc.register_subroutine("held", move |_| {
                 begins.send(()).unwrap();
                 let _ = told.lock().unwrap().recv();
@@ -549,7 +592,24 @@ impl Held {
 
     fn targets(&self) -> Vec<String> {
         let reached = self.reached.lock().unwrap();
-        reached.iter().map(|(target, ..)| target.clone()).collect()
+        reached.iter().map(|(target, _)| target.clone()).collect()
+    }
+
+    /// Puts to these and no other target leave, in this order.
+    async fn leaves(&self, targets: &[&str]) {
+        until(&format!("{targets:?} leave"), || {
+            self.targets().len() >= targets.len()
+        })
+        .await;
+        assert_eq!(self.targets(), targets);
+    }
+
+    /// The same, and those that are `behind` a CA put do not follow.
+    async fn stays(&self, targets: &[&str], behind: &str) {
+        self.leaves(targets).await;
+        let waiting = Instant::now();
+        until(behind, || waiting.elapsed() > LONG).await;
+        assert_eq!(self.targets(), targets, "{behind}");
     }
 }
 
@@ -567,11 +627,11 @@ fn a_chains_ca_put_holds_up_no_other_chain_nor_its_records_next_run() {
 record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }
 record(dfanout, "V") { field(SELM, "Specified") field(OUTA, {pva:"T0"}) field(OUTB, {pva:"T1"}) field(OUTC, {pva:"T3"}) field(OUTD, {pva:"T4"}) }
 record(ao, "OTHER") { field(OUT, {pva:"T2"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }
-record(calc, "T2") { }
-record(calc, "T3") { }
-record(calc, "T4") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }
+record(calc, "T2") { field(INPB, "HELD") }
+record(calc, "T3") { field(INPB, "HELD") }
+record(calc, "T4") { field(INPB, "HELD") }"#,
         )
         .await;
         ioc.put("V.SELN", 1.0).await;
@@ -595,12 +655,157 @@ record(calc, "T4") { }"#,
     });
 }
 
-/// `S` puts to `T.C` behind a CA put that two of other chains to `HELD` are
-/// before, and `NEXT`, which made none, puts to `T`: neither waits for the
-/// second of them.
+/// `FIRST#`, of a chain whose CA put is to `HELD`, and of one whose CA put is
+/// to another IOC and stands behind a stranger's to `HELD`: a PVA put waits for
+/// it, as long as it takes, if its own target may see that one, and leaves at
+/// once if not.
 #[cfg(tokio_backend)]
 #[test]
-fn puts_to_one_target_wait_for_no_more_than_one_slow_ca_put() {
+fn a_pva_put_waits_for_the_ca_puts_its_target_may_see() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "FIRST1") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }
+record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
+record(ao, "FIRST2") { field(OUT, "ELSE CA") field(FLNK, "V2") }
+record(fanout, "V") {
+    field(LNK1, {pva:"READS_HELD"}) field(LNK2, {pva:"HELD"}) field(LNK3, {pva:"ALONE"})
+    field(LNK4, {pva:"AWAY"})
+}
+record(fanout, "V2") { field(LNK1, {pva:"ALONE"}) field(LNK2, {pva:"AWAY"}) }
+record(calc, "READS_HELD") { field(INPB, "HELD") }
+record(calc, "ALONE") { }"#,
+        )
+        .await;
+        ioc.db.process_record("FIRST1").await.unwrap();
+        until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.stays(&["ALONE", "AWAY"], "behind HELD").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["ALONE", "AWAY", "READS_HELD", "HELD"]).await;
+        ioc.reached.lock().unwrap().clear();
+
+        ioc.db.process_record("STRANGER").await.unwrap();
+        until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.db.process_record("FIRST2").await.unwrap();
+        ioc.stays(&["ALONE"], "behind ELSE").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["ALONE", "ELSE", "AWAY"]).await;
+    });
+}
+
+/// The CA put it waits for stands behind a stranger's to `HELD`, and has lost
+/// its connection by its turn.
+#[cfg(tokio_backend)]
+#[test]
+fn a_ca_put_that_lost_its_connection_lets_go_of_the_pva_put_behind_it() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
+record(ao, "FIRST") { field(OUT, "GONE CA") field(FLNK, "V") }
+record(ao, "V") { field(OUT, {pva:"AWAY"}) field(FLNK, "OTHER") }
+record(ao, "OTHER") { field(OUT, {pva:"ALONE"}) }
+record(calc, "ALONE") { }"#,
+        )
+        .await;
+        ioc.db.process_record("STRANGER").await.unwrap();
+        until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        ioc.leaves(&["ALONE"]).await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["ALONE", "AWAY"]).await;
+    });
+}
+
+/// `T0` and `T1` see `U` alone, both behind the CA puts to `U` and to `LATER`,
+/// which stand behind a stranger's to `HELD`. New links have `T1` see none of
+/// them and `T0` see both.
+#[cfg(tokio_backend)]
+#[test]
+fn a_link_put_moves_the_ca_puts_a_pva_put_waits_for() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
+record(ao, "FIRST") { field(OUT, "U.A CA") field(FLNK, "MORE") }
+record(ao, "MORE") { field(OUT, "LATER.PROC CA") field(FLNK, "V") }
+record(fanout, "V") { field(LNK1, {pva:"T0"}) field(LNK2, {pva:"T1"}) }
+record(calc, "U") { }
+record(calc, "T0") { field(INPB, "U") }
+record(calc, "T1") { field(INPB, "U") }"#,
+        )
+        .await;
+        let relink = |field, to: &str| dbpf(&ioc.db, field, EpicsValue::String(to.into()));
+        ioc.db.process_record("STRANGER").await.unwrap();
+        until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        relink("T1.INPB", "").await;
+        ioc.stays(&["T1"], "behind U").await;
+        relink("T0.INPC", "LATER").await;
+        ioc.go_on.send(()).unwrap();
+        until("the one to LATER begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.stays(&["T1"], "behind LATER").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["T1", "T0"]).await;
+    });
+}
+
+/// `T` leaves this IOC before the second pass of `V`. `PV` comes to it before
+/// that and leaves it as its put waits.
+#[cfg(tokio_backend)]
+#[test]
+fn a_target_that_leaves_the_ioc_waits_for_no_ca_put_to_it() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
+record(ao, "FIRST") { field(OUT, "U.A CA") field(FLNK, "V") }
+record(fanout, "V") { field(LNK1, {pva:"PV"}) field(LNK2, {pva:"T"}) }
+record(calc, "U") { }
+record(calc, "T") { field(INPB, "U") }"#,
+        )
+        .await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        ioc.leaves(&["PV", "T"]).await;
+        ioc.db.add_pv("PV", EpicsValue::Long(0)).await.unwrap();
+        assert!(ioc.db.remove_record("T").await);
+        ioc.db.process_record("STRANGER").await.unwrap();
+        until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        ioc.stays(&["PV", "T", "T"], "behind U").await;
+        ioc.db.remove_simple_pv("PV").await.unwrap();
+        ioc.leaves(&["PV", "T", "T", "PV"]).await;
+        ioc.go_on.send(()).unwrap();
+    });
+}
+
+/// The target is in a run of its own when its CA put comes, and still is when
+/// its PVA put does.
+#[test]
+fn a_put_to_a_busy_target_finds_the_value() {
+    on_the_runtime_of_an_ioc(async {
+        let (db, reached) = ioc_of(
+            r#"
+record(ao, "S") { field(OUT, "T.A CA") field(FLNK, {pva:"T"}) }
+record(calc, "T") { }"#,
+        )
+        .await;
+        db.get_record("T").unwrap().write().enter_pact();
+        dbpf(&db, "S.VAL", EpicsValue::Double(1.0)).await;
+        until("its PVA put arrives", || {
+            !reached.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(*reached.lock().unwrap(), [("T".to_string(), 1.0)]);
+    });
+}
+
+/// `S` puts to `T.C` behind a CA put to `U`, which `T` reads, and that one
+/// stands behind two of other chains to `HELD`. `NEXT`, which made none, puts
+/// to `T`: it stays behind `S`'s.
+#[cfg(tokio_backend)]
+#[test]
+fn puts_to_one_target_wait_as_long_as_the_ca_put_of_the_first() {
     on_the_runtime_of_an_ioc(async {
         let ioc = Held::beside(
             r#"
@@ -611,7 +816,7 @@ record(ao, "V") { field(OUT, {pva:"T.C"}) }
 record(ao, "NEXT") { field(OUT, {pva:"T"}) }
 record(ao, "OTHER") { field(OUT, {pva:"T2"}) }
 record(calc, "U") { field(CALC, "A") }
-record(calc, "T") { }
+record(calc, "T") { field(INPB, "U") }
 record(calc, "T2") { }"#,
         )
         .await;
@@ -620,15 +825,12 @@ record(calc, "T2") { }"#,
         for name in ["SLOW2", "S", "NEXT", "OTHER"] {
             ioc.db.process_record(name).await.unwrap();
         }
-        until("another target's leaves", || !ioc.targets().is_empty()).await;
-        let waiting = Instant::now();
-        until("it takes long", || waiting.elapsed() > PATIENCE).await;
-        assert_eq!(ioc.targets(), ["T2"]);
+        ioc.stays(&["T2"], "behind the first").await;
         ioc.go_on.send(()).unwrap();
         until("the second CA put begins", || ioc.begun.try_recv().is_ok()).await;
-        until("both leave", || ioc.targets().len() == 3).await;
-        assert_eq!(ioc.targets(), ["T2", "T.C", "T"]);
+        ioc.stays(&["T2"], "behind the second").await;
         ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["T2", "T.C", "T"]).await;
     });
 }
 
@@ -642,8 +844,8 @@ fn a_put_after_the_pass_stays_behind(records: &str, counts: &str) {
             r#"
 record(ao, "FIRST") {{ field(OUT, "HELD.PROC CA") field(FLNK, "NEXT") }}
 record(ao, "OTHER") {{ field(DOL, "NEXT.VAL") field(OUT, {{pva:"T1"}}) }}
-record(calc, "T0") {{ }}
-record(calc, "T1") {{ }}
+record(calc, "T0") {{ field(INPB, "HELD") }}
+record(calc, "T1") {{ field(INPB, "HELD") }}
 {records}"#
         ))
         .await;
@@ -695,7 +897,7 @@ record(seq, "Q") {
     field(LNK3, {pva:"T1"})
 }
 record(calc, "T0") { }
-record(calc, "T1") { }"#,
+record(calc, "T1") { field(INPB, "HELD") }"#,
         )
         .await;
         ioc.db.process_record("Q").await.unwrap();
@@ -721,7 +923,7 @@ fn a_device_put_in_a_run_given_up_holds_up_no_later_one() {
             r#"
 record(ao, "R") { field(OUT, {pva:"T0"}) }
 record(ao, "X") { field(OUT, "HELD.PROC CA") }
-record(calc, "T0") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }"#,
         )
         .await;
         let record = ioc.db.get_record("R").unwrap();
@@ -751,7 +953,7 @@ record(sseq, "Q") {
     field(DO2, "1") field(LNK2, {pva:"T0"})
 }
 record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "Q") }
-record(calc, "T0") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }"#,
         )
         .await;
         ioc.db.process_record("Q").await.unwrap();
@@ -777,8 +979,8 @@ fn a_run_a_chain_asks_for_stays_behind_its_ca_put(records: &str) {
 record(fanout, "PUTS") {{ field(LNK1, {{pva:"T0"}}) field(LNK2, "COUNT") }}
 record(calc, "COUNT") {{ field(CALC, "VAL+1") }}
 record(ao, "OTHER") {{ field(OUT, {{pva:"T1"}}) }}
-record(calc, "T0") {{ }}
-record(calc, "T1") {{ }}"#
+record(calc, "T0") {{ field(INPB, "HELD") }}
+record(calc, "T1") {{ field(INPB, "HELD") }}"#
         ))
         .await;
         if let Some(busy) = ioc.db.get_record("BUSY") {
@@ -819,9 +1021,9 @@ record(fanout, "PUTS") {
 record(calc, "RUN") { field(CALC, "VAL+1") }
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }
-record(calc, "T2") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }
+record(calc, "T2") { field(INPB, "HELD") }"#,
         )
         .await;
         ioc.db.get_record("S").unwrap().write().enter_pact();
@@ -851,8 +1053,8 @@ record(calc, "R") { field(INPA, "FIRST CP") field(FLNK, "PUTS") }
 record(fanout, "PUTS") { field(LNK1, {pva:"T0"}) field(LNK2, "COUNT") }
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }"#,
         )
         .await;
         until("the run of the start", || ioc.targets() == ["T0"]).await;
@@ -915,11 +1117,11 @@ record(calc, "C") { field(INPA, "R CP") field(FLNK, "PUTS2") }
 record(ao, "X") { field(OUT, "HELD.PROC CA") }
 record(fanout, "PUTS") { field(LNK1, {pva:"T0"}) field(LNK2, "COUNT") }
 record(fanout, "PUTS2") { field(LNK1, {pva:"T2"}) field(LNK2, "COUNT") }
-record(calc, "T2") { }
+record(calc, "T2") { field(INPB, "HELD") }
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }"#,
         )
         .await;
         until("the run of the start", || ioc.targets() == ["T2"]).await;
@@ -952,7 +1154,7 @@ fn a_run_in_the_hold_of_its_device_holds_up_no_later_one() {
             r#"
 record(fanout, "R") { field(LNK1, {pva:"T0"}) field(LNK2, "MAKES") }
 record(ao, "MAKES") { field(OUT, "HELD.PROC CA") }
-record(calc, "T0") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }"#,
         )
         .await;
         let device = ioc.db.async_handle();
@@ -982,8 +1184,8 @@ record(ao, "Y") { }
 record(fanout, "PUTS") { field(LNK1, {pva:"T0"}) field(LNK2, "COUNT") }
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }"#,
         )
         .await;
         ioc.db.process_record("R").await.unwrap();
@@ -1084,9 +1286,9 @@ record(dfanout, "R") { field(SELM, "Specified") field(SELN, "1") field(OUTA, {pv
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "X") { field(OUT, "HELD.PROC CA") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }
-record(calc, "T2") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }
+record(calc, "T2") { field(INPB, "HELD") }"#,
         )
         .await;
         let (let_go, held_up) = std::sync::mpsc::channel::<()>();
@@ -1128,8 +1330,8 @@ record(ao, "X") { }
 record(fanout, "PUTS") { field(LNK1, {pva:"T0"}) field(LNK2, "COUNT") }
 record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T1"}) }
-record(calc, "T0") { }
-record(calc, "T1") { }"#,
+record(calc, "T0") { field(INPB, "HELD") }
+record(calc, "T1") { field(INPB, "HELD") }"#,
         )
         .await;
         until("the run of the start", || ioc.targets() == ["T0"]).await;

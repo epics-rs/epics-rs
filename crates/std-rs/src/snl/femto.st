@@ -35,7 +35,13 @@ option -w;
     if( pvPut(_VAR_,SYNC) != pvStatOK && pvAssigned(_VAR_) )	\
       unput |= pvStatus(_VAR_) == pvStatDISCONN ||	\
                pvStatus(_VAR_) == pvStatTIMEOUT ? NO_ANSWER : REFUSED;	\
+    else took |= BIT_##_VAR_;	\
   }
+#define BIT_t0        1
+#define BIT_t1        2
+#define BIT_t2        4
+#define BIT_tx        8
+#define BIT_gain      0
 #define NO_ANSWER     1
 #define REFUSED       2
 
@@ -275,7 +281,8 @@ ss femto
             if( (met & BITS) != BITS || !readBits() ) state idle;
             curgain = -1;
             /* A put without an answer may have been served all the same. */
-            if( ((tx << 3) | (t2 << 2) | (t1 << 1) | t0) == owed ) owed = -1;
+            newidx = (tx << 3) | (t2 << 2) | (t1 << 1) | t0;
+            if( newidx == owed || ((newidx ^ owed) & took) ) owed = -1;
             if( owed >= 0 )
             {
                 req = owed;
@@ -374,6 +381,7 @@ ss femto
             sprintf(msg,"gain %d selected",req);
             DEBUG_PRINT(2,msg);
             unput = 0;
+            took = 0;
 
             /* 1e5 V/A gain, high speed */
             if( req == 0 )
@@ -502,7 +510,6 @@ ss femto
             }
 
             /* C defect fixed: bits that were not taken were shown as if. */
-            took = met & BITS;
             if( unput ) met &= ~BITS;
             if( unput != NO_ANSWER ) owed = -1;
             if( unput & REFUSED )

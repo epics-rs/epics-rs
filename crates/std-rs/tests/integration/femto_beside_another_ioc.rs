@@ -802,6 +802,40 @@ fn a_request_replaces_one_no_bit_answers() {
     });
 }
 
+/// A bit that took its part of such a request and is changed by somebody else
+/// stays.
+#[test]
+fn a_bit_changed_behind_a_put_no_bit_answers_stays() {
+    let Some(port) = rerun() else {
+        return;
+    };
+    on_threads(async {
+        let there = load("record(longout, \"T:b1\") {}\n").await;
+        let _serving = serve(port, &there).await;
+        let others = bits(1).replace("T:b1", "T:unused");
+        let (here, task) = start(&(index(3) + &others + GAIN)).await;
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("femto at index 1", || {
+            shown() == (1.0, 1e6) && seq_current_state(task) == Some("idle")
+        })
+        .await;
+        let bit = Held::of(&there, "T:b1");
+        ask(&here, 2).await;
+        eventually("the first bit", || number(&here, "T:b0") == 0.0).await;
+        let on = EpicsValue::Long(1);
+        here.put_record_field_from_ca_no_notify("T:b0", "VAL", on)
+            .await
+            .unwrap();
+        let puts = || seq_current_state(task) == Some("changeGain");
+        eventually("the put given up", || !puts()).await;
+        bit.release();
+        eventually("index 3", || shown() == (3.0, 1e8)).await;
+        // absence-window: a put of the request given up
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(number(&here, "T:b0"), 1.0);
+    });
+}
+
 /// So is one the program has heard, whether its record did not answer or the
 /// program had yet to look.
 #[test]

@@ -76,6 +76,8 @@ struct Counters {
     newest: parking_lot::Mutex<[f64; 2]>,
     /// The value each PUT and RPC posted.
     posted: parking_lot::Mutex<HashMap<u32, f64>>,
+    /// The newest value of each as a request was sent.
+    before: parking_lot::Mutex<HashMap<u32, [f64; 2]>>,
     /// How many messages the client has read. The updates keep to its pace:
     /// a round is not to wait for a socket buffer full of them.
     read: AtomicU64,
@@ -88,6 +90,7 @@ impl Counters {
             fill: TypedScalarArray::Double(vec![0.0; width].into()),
             newest: Default::default(),
             posted: Default::default(),
+            before: Default::default(),
             read: Default::default(),
         });
         let fields = vec![
@@ -150,6 +153,11 @@ impl Counters {
         newest[pv] += 1.0;
         self.pvs[pv].try_post(self.value(newest[pv]));
         newest[pv]
+    }
+
+    fn sent(&self, requests: std::ops::Range<u32>) {
+        let newest = *self.newest.lock();
+        self.before.lock().extend(requests.map(|at| (at, newest)));
     }
 
     fn run(&self, pv: usize, told: f64) -> Result<(), String> {
@@ -238,6 +246,8 @@ struct Op {
 struct Shown {
     pv: usize,
     value: f64,
+    /// The newest value posted before the GET or readback seen last was sent.
+    passed: f64,
     events: u32,
     /// What a pipelined one may send at most.
     credit: Option<u32>,
@@ -418,6 +428,7 @@ impl Session {
                     pv,
                     value: 0.0,
                     events: 0,
+                    passed: -1.0,
                     credit: window,
                     runs: None,
                     ended: None,
@@ -439,6 +450,10 @@ impl Session {
         assert!(
             value >= monitor.value,
             "{value} behind an event: {monitor:?}"
+        );
+        assert!(
+            value > monitor.passed,
+            "{value} behind a newer reply: {monitor:?}"
         );
         assert!(
             monitor.ended.is_none_or(|ended| ended > self.answered),
@@ -513,6 +528,19 @@ impl Session {
                 let seen = &mut self.seen[asked.pv];
                 assert!(value >= *seen, "{asked:?} is {value}, behind {seen}");
                 *seen = value;
+                // One given up waits for no monitor.
+                let newest = match asked.dropped {
+                    None => counters.before.lock()[&asked.at][asked.pv],
+                    Some(_) => return,
+                };
+                for monitor in self.monitors.values_mut() {
+                    let started = monitor.runs.is_some_and(|at| at < asked.at);
+                    // One whose INIT the client has not seen may start later.
+                    let runs = started && monitor.events > 0;
+                    if runs && monitor.credit.is_none() && monitor.pv == asked.pv {
+                        monitor.passed = newest;
+                    }
+                }
             }
         }
     }
@@ -597,6 +625,7 @@ fn a_generated_order(mut client: Client, counters: &Arc<Counters>, dice: &mut Di
     });
     for _ in 0..ROUNDS {
         let steps = 40 + dice.below(200);
+        let first = session.at + 1;
         let mut frames: Vec<_> = (0..steps).map(|_| session.step(dice, sids)).collect();
         session.at += 1;
         session.ask(FENCE, 0, What::Read);
@@ -606,9 +635,14 @@ fn a_generated_order(mut client: Client, counters: &Arc<Counters>, dice: &mut Di
             sid: client.sid,
         };
         let at_once = dice.one_in(2);
+        let asked = counters.clone();
         let sending = std::thread::spawn(move || match at_once {
-            true => sender.send(&frames.concat()),
-            false => frames.iter().for_each(|frame| {
+            true => {
+                asked.sent(first..first + frames.len() as u32);
+                sender.send(&frames.concat());
+            }
+            false => (first..).zip(&frames).for_each(|(at, frame)| {
+                asked.sent(at..at + 1);
                 sender.send(frame);
                 std::thread::yield_now();
             }),

@@ -107,6 +107,10 @@ impl<T> OpStream<T> {
         self.with(|stream| stream.queued())
     }
 
+    pub(super) fn front_behind(&mut self) -> Option<u64> {
+        self.with(|stream| stream.front_behind())
+    }
+
     pub(super) fn poll_holds(&mut self, cx: &Context<'_>) -> bool {
         self.with(|stream| stream.poll_holds(cx))
     }

@@ -19,7 +19,7 @@ use super::generated_orders::cancel;
 use super::read_race::{Client, driven_by, driven_with, nt_scalar, op_reply};
 use crate::codec::PvaCodec;
 use crate::proto::Command;
-use crate::pv_request::build_pv_request_value_only;
+use crate::pv_request::{build_pv_request_pipeline, build_pv_request_value_only};
 use crate::pvdata::encode::{encode_pv_field, encode_type_desc};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray,
@@ -321,6 +321,72 @@ fn no_event_passes_a_read_older_than_it<S>(
     }
 }
 
+/// One monitor is never started, one is stopped and one has used up its window.
+/// Each holds updates from before the GET, which it sends once it may.
+fn a_read_waits_for_no_monitor_that_may_not_send<S>(
+    serve: impl FnOnce(DynSource) -> (S, SocketAddr),
+) {
+    const MONITORS: std::ops::RangeInclusive<u32> = 1..=3;
+    let (pv, source) = (SharedPV::new(), SharedSource::new());
+    let desc = nt_scalar_desc().expect("a type");
+    pv.open(desc, nt_scalar(0.0)).expect("open");
+    source.add("dut", pv.clone());
+    let (_server, addr) = serve(Arc::new(source));
+    let mut client = Client::connect(addr);
+    let (sid, codec) = (client.sid, PvaCodec::new());
+    let req = build_pv_request_value_only(false);
+    let window = build_pv_request_pipeline(&["value"], 4, false);
+    let inits = [
+        codec.build_monitor_init(sid, 1, &req, None),
+        codec.build_monitor_init(sid, 2, &req, None),
+        codec.build_monitor_init(sid, 3, &window, Some(4)),
+        codec.build_get_init(sid, 4, &req),
+    ];
+    for (ioid, init) in (1..).zip(inits) {
+        client.send(&init);
+        let (opened, _, ok) = op_reply(&client.next().1);
+        assert_eq!((opened, ok), (ioid, true));
+    }
+    let next = |client: &mut Client| {
+        let body = client.next().1;
+        let ioid = op_reply(&body).0;
+        // Behind the ioid, the subcommand, a reply's status and one byte of
+        // changed fields with its length.
+        let at = 7 + usize::from(ioid == 4);
+        let value = f64::from_le_bytes(body[at..at + 8].try_into().expect("a value"));
+        (ioid, value)
+    };
+    client.send(&codec.build_monitor_start(sid, 2));
+    assert_eq!(next(&mut client), (2, 0.0));
+    client.send(&codec.build_monitor_pause(sid, 2));
+    client.send(&codec.build_monitor_start(sid, 3));
+    assert_eq!(next(&mut client), (3, 0.0));
+    let mut newest = 0.0;
+    for _ in 1..4 {
+        newest += 1.0;
+        pv.try_post(nt_scalar(newest));
+        assert_eq!(next(&mut client), (3, newest));
+    }
+    for _ in 0..50 {
+        for _ in 0..6 {
+            newest += 1.0;
+            pv.try_post(nt_scalar(newest));
+        }
+        client.send(&codec.build_get(sid, 4));
+        assert_eq!(next(&mut client), (4, newest));
+    }
+    client.send(&codec.build_monitor_start(sid, 1));
+    client.send(&codec.build_monitor_start(sid, 2));
+    client.send(&codec.build_monitor_ack(sid, 3, 1000));
+    let mut behind: HashSet<u32> = MONITORS.collect();
+    while !behind.is_empty() {
+        let (ioid, value) = next(&mut client);
+        if value == newest {
+            behind.remove(&ioid);
+        }
+    }
+}
+
 /// The answers of an op's EXECs, told apart.
 #[derive(Clone, Copy, Debug)]
 enum Exec {
@@ -520,6 +586,23 @@ fn the_tokio_driver_sends_no_event_ahead_of_an_older_read() {
 #[test]
 fn the_tokio_driver_sends_no_event_ahead_of_an_older_relayed_read() {
     no_event_passes_a_read_older_than_it(true, super::read_race::driven_by_tokio);
+}
+
+#[test]
+fn the_blocking_driver_lets_a_read_pass_monitors_that_may_not_send() {
+    a_read_waits_for_no_monitor_that_may_not_send(driven_by(DriverKind::Blocking));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reactor_driver_lets_a_read_pass_monitors_that_may_not_send() {
+    a_read_waits_for_no_monitor_that_may_not_send(driven_by(DriverKind::Reactor));
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_tokio_driver_lets_a_read_pass_monitors_that_may_not_send() {
+    a_read_waits_for_no_monitor_that_may_not_send(super::read_race::driven_by_tokio);
 }
 
 #[test]

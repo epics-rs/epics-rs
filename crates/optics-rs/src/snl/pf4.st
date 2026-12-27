@@ -210,9 +210,10 @@ double energytimeout;
 ** the programs' E:locals come in the order displayEnergy has shown them:
 ** judgeLocal() pairs off as many as it can, and the rest are an operator's.
 ** An energy of 0 is none: the mono has not been heard yet, or nobody has given
-** an E:local, and the mono's counts for it. C put the first to E:local and
-** calculated with it, and at its start put the mono's over an operator's
-** E:local with useMono off. */
+** an E:local. The bank then stays at the energy it has, and takes the mono's
+** only for its first one, so with useMono off it does not follow the mono. C
+** put a 0 to E:local and calculated with it, and at its start put the mono's
+** energy over an operator's E:local with useMono off. */
 #define SHOW_MONO { \
 	%{epicsGuard<epicsMutex> puts(energyPuts);}% \
 	PVPUT(displayEnergy,monoenergy); \
@@ -480,7 +481,8 @@ ss pf4
             else if( bankctl == 3 )
             {
                 pvGet(localenergy,SYNC);
-                keV = (localenergy != 0.0) ? localenergy : monoenergy;
+                if( localenergy != 0.0 ) keV = localenergy;
+                else if( keV == 0.0 ) keV = monoenergy;
                 if( keV != 0.0 )
                 {
                     energytimeout = 0.0;    /* this is the newest energy */
@@ -607,7 +609,7 @@ ss pf4
         /* Monochromator energy change */
         when (efTestAndClear(monoenergy_mon)) {
             SHOW_MONO
-            if (selectenergy || localenergy == 0.0) {
+            if (selectenergy || keV == 0.0) {
 	            energytimeout = ENERGY_WAIT;
 	            sprintf(msg,"monochromator energy changed to %f",monoenergy);
 	            DEBUG_PRINT(2,msg);

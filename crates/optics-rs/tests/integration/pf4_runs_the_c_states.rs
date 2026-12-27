@@ -1297,6 +1297,116 @@ async fn a_start_with_use_mono_off_keeps_the_saved_energy() {
     seq_stop(tid);
 }
 
+/// A step of [`with_use_mono_off`]: a put, or a look once the bank is still.
+enum Off {
+    Put((&'static str, EpicsValue)),
+    Look,
+}
+
+/// Bank A, `useMono` off and no `E:local`, at position 1 with the mono at
+/// 4.9 keV: that is blade 1 (Ti), and at 10 keV it would be blade 2 (Al). The
+/// blades and `E:local` at each look.
+async fn with_use_mono_off(steps: &[Off]) -> Vec<(i16, f64)> {
+    let hw = HW.replace("10", "4.9");
+    let saved = r#"
+record(ao, "PF:pf:f1A") { field(VAL, "0.05") }
+record(ao, "PF:pf:f2A") { field(VAL, "0.1") }
+record(ao, "PF:pf:f3A") { field(VAL, "0.5") }
+record(ao, "PF:pf:f4A") { field(VAL, "0.5") }
+record(mbbo, "PF:pf:Z1A") { field(VAL, "1") }
+record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
+record(mbbo, "PF:pf:fPosA") { field(VAL, "1") }
+record(bo, "PF:pf:useMono") { field(VAL, "0") }
+"#;
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), &hw, saved).await;
+    let tid = start(&ioc, "A");
+    assert_eq!(once(async || blades(&ioc).await, 0b0001).await, 0b0001);
+    let mut looks = Vec::new();
+    for step in steps {
+        match step {
+            Off::Put((pv, v)) => put(&ioc, pv, v.clone()).await,
+            // absence-window: twice the time the program lets an energy settle.
+            Off::Look => {
+                task::sleep(Duration::from_secs(3)).await;
+                looks.push((blades(&ioc).await, energy(&ioc).await.1));
+            }
+        }
+    }
+    seq_stop(tid);
+    looks
+}
+
+const fn mono(kev: f64) -> Off {
+    Off::Put(("PF:mono", EpicsValue::Double(kev)))
+}
+
+const fn bank_put(v: u16) -> Off {
+    Off::Put(("PF:pf:bankA", EpicsValue::Enum(v)))
+}
+
+#[epics_base_rs::epics_test]
+async fn a_bank_with_use_mono_off_does_not_follow_the_mono() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let steps = [mono(10.0), Off::Look, mono(4.9), Off::Look];
+    assert_eq!(with_use_mono_off(&steps).await, [(0b0001, 0.0); 2]);
+}
+
+#[epics_base_rs::epics_test]
+async fn an_energy_stands_as_the_bank_goes_off_and_on() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let steps = [
+        bank_put(0),
+        Off::Look,
+        mono(10.0),
+        bank_put(1),
+        Off::Look,
+        bank_put(3),
+        Off::Look,
+    ];
+    assert_eq!(with_use_mono_off(&steps).await, [(0b0001, 0.0); 3]);
+}
+
+/// As in C, whose `E:local` keeps the mono's last energy too.
+#[epics_base_rs::epics_test]
+async fn the_monos_energy_stands_as_use_mono_goes_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let steps = [
+        mono(10.0),
+        Off::Look,
+        Off::Put(MONO_ON),
+        Off::Look,
+        Off::Put(MONO_OFF),
+        Off::Look,
+        mono(4.9),
+        Off::Look,
+    ];
+    let (first, then) = ((0b0001, 0.0), (0b0010, 10.0));
+    assert_eq!(with_use_mono_off(&steps).await, [first, then, then, then]);
+}
+
+#[epics_base_rs::epics_test]
+async fn an_energy_typed_later_is_taken_with_use_mono_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let steps = [
+        Off::Put(("PF:pf:E:local", EpicsValue::Double(10.0))),
+        Off::Look,
+        mono(5.0),
+        Off::Look,
+        Off::Put(("PF:pf:E:local", EpicsValue::Double(0.0))),
+        Off::Look,
+    ];
+    let want = [(0b0010, 10.0), (0b0010, 10.0), (0b0010, 0.0)];
+    assert_eq!(with_use_mono_off(&steps).await, want);
+}
+
 /// The bank's program, no energy given, on records [`holding`] `rec`.
 async fn without_an_energy(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
     let hw = HW.replace("10", "0");

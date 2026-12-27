@@ -11703,7 +11703,7 @@ impl PvDatabase {
             .source
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .map(|rec| rec.came_with.puts())
+            .map(|rec| rec.came_with())
             .unwrap_or_default();
         self.process_one_cp_target(&target, &mut ProcStack::behind(puts));
     }
@@ -14102,7 +14102,21 @@ pub struct ExternalCpProcess {
     /// sees the miss or precedes a look that finds the edge.
     missed: parking_lot::Mutex<bool>,
     /// The local record the channel is to.
-    source: Option<std::sync::Weak<RecordCell>>,
+    source: Option<std::sync::Weak<dyn EventSource>>,
+}
+
+/// What a link asks of the local record its channel is to. A trait: with the
+/// record's own type here, rustc's proof that a server's future is `Send`
+/// passes the recursion limit of the crate that spawns it
+/// (`epics-bridge-rs/tests/gateway_send_depth.rs`).
+trait EventSource: Send + Sync {
+    fn came_with(&self) -> ChainPuts;
+}
+
+impl EventSource for RecordCell {
+    fn came_with(&self) -> ChainPuts {
+        self.came_with.puts()
+    }
 }
 
 /// C `link_action`, and whether the link is on `workList`.
@@ -14192,7 +14206,7 @@ impl ExternalCpProcess {
 
     /// The link's channel is to a field of `rec`.
     pub(super) fn with_source(mut self, rec: Option<&Arc<RecordCell>>) -> Self {
-        self.source = rec.map(Arc::downgrade);
+        self.source = rec.map(|rec| Arc::downgrade(rec) as _);
         self
     }
 

@@ -2946,6 +2946,9 @@ pub struct RecordCell {
     in_process: AtomicBool,
     /// A `scanOnce` of this record waits on the ring ([`Self::queue_once`]).
     once: crate::server::database::OnceRequest,
+    /// The puts of the chains that found this record active and left it a run to
+    /// make: its own pass goes on after them and is `came_with` last.
+    pub(crate) asked_by: crate::server::database::OnceRequest,
     /// How many dset calls hold this record lent, its device out
     /// ([`Self::lend_to_dset`]). Touched only by the set's holder, as
     /// `borrow` is.
@@ -3820,6 +3823,12 @@ impl RecordCell {
         self.once.ask(puts).then(|| OnceTicket(Some(self.clone())))
     }
 
+    /// The puts the run that `asked_by` waits for stays behind, those of the
+    /// record's own last chain where none asked.
+    pub(crate) fn puts_of_asker(&self) -> crate::server::database::ChainPuts {
+        self.asked_by.take().and(self.came_with.puts())
+    }
+
     /// Whether this thread is inside the record: it holds the record's set
     /// and has the record [`Self::in_use`]. A driver callback for it cannot
     /// run until it is let go.
@@ -3948,6 +3957,7 @@ impl RecordCell {
             chain_pact: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
             once: Default::default(),
+            asked_by: Default::default(),
             lent: std::sync::atomic::AtomicU32::new(0),
             chain_puts: Default::default(),
             came_with: Default::default(),
@@ -13800,6 +13810,7 @@ mod record_cell_layout_tests {
             chain_pact,
             in_process,
             once,
+            asked_by,
             lent,
             index,
             chain_puts,

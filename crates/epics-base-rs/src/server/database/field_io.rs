@@ -4499,7 +4499,7 @@ impl PvDatabase {
     ) -> CaResult<()> {
         crate::runtime::task::run_blocking(|| {
             let gate = super::FrameGate::of_held(rec.lock_record());
-            if !db_process_claim(rec, gate.set(), driver) {
+            if !db_process_claim(rec, gate.set(), driver, ChainPuts::default()) {
                 return Ok(());
             }
             let mut visited = crate::server::database::ProcStack::new();
@@ -4542,7 +4542,7 @@ impl PvDatabase {
             };
             // The read of an async soft input, which its chain asked for.
             let puts = match queued {
-                DeferredNotify::ProcessGet { .. } => rec.came_with.puts(),
+                DeferredNotify::ProcessGet { .. } => rec.puts_of_asker(),
                 _ => ChainPuts::default(),
             };
             match queued {
@@ -7813,7 +7813,8 @@ pub(crate) enum ProcessDriver {
 /// record takes RPRO and is not processed; an idle one takes PUTF, but for a
 /// restarted put-notify ([`NotifyArrival::raise_putf`]). Returns whether the
 /// caller goes on to process it. `held` is the record's lock set, which C
-/// holds from the claim to the end of the process.
+/// holds from the claim to the end of the process; the run RPRO asks for stays
+/// behind `puts`.
 ///
 /// A put-notify has no RPRO line: `processNotifyCommon` waits out PACT before
 /// it processes (`dbNotify.c:225-232`).
@@ -7821,6 +7822,7 @@ pub(crate) fn db_process_claim(
     rec: &crate::server::record::RecordCell,
     held: &super::SetGuard,
     driver: ProcessDriver,
+    puts: ChainPuts,
 ) -> bool {
     let mut instance = rec.write_in(held);
     if rec.is_processing(&instance) {
@@ -7831,6 +7833,7 @@ pub(crate) fn db_process_claim(
             split.trace_rpro(&instance.name);
         }
         instance.common.rpro = 1;
+        rec.asked_by.ask(puts);
         return false;
     }
     match driver {

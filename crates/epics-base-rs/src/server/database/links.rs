@@ -4404,6 +4404,7 @@ impl PvDatabase {
                     ));
                 }
                 tg.common.rpro = 1;
+                target_rec.asked_by.ask(visited.puts());
                 tg.common.putf = false;
             } else if let Some(src) = traced {
                 super::processing::trace_dbprocess(format_args!(
@@ -4750,6 +4751,7 @@ impl PvDatabase {
                 &rec,
                 frame.set(),
                 super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
+                visited.puts(),
             )
         {
             return self

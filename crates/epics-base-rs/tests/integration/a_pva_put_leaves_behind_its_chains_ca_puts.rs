@@ -47,6 +47,14 @@ struct Pva {
     db: Option<Arc<OnceLock<Weak<PvDatabase>>>>,
     reached: Reached,
     connection: Arc<AtomicU64>,
+    first: Option<Arc<First>>,
+}
+
+/// The first put to reach the link set says so and is on its way until told to
+/// go on, or the test has failed.
+struct First {
+    begins: std::sync::mpsc::Sender<()>,
+    told: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Pva {
@@ -58,6 +66,10 @@ impl Pva {
             number(&db, &format!("{record}.A"))
         });
         self.reached.lock().unwrap().push((target, a));
+        if let Some(First { begins, told }) = self.first.as_deref() {
+            let _ = begins.send(());
+            let _ = told.lock().unwrap().recv();
+        }
     }
 }
 
@@ -492,6 +504,81 @@ record(sseq, "Q#") {
     field(DO3, "1") field(LNK3, "T#.B CA") field(WAIT3, "Wait")
 }"#,
         By::PutCallback,
+    );
+}
+
+/// The puts of `passes` to `A`, then to `B`, through PVA links, while the first
+/// of all is on its way: the last to `A` leaves before the last to `B`, as the
+/// record's thread makes them in C. Each pass is put to, then waited for until
+/// `DONE` has counted so many to their end.
+fn passes_that_overrun_one_leave_in_order(records: &str, passes: &[(&str, f64)]) {
+    on_the_runtime_of_an_ioc(async {
+        let (begins, begun) = std::sync::mpsc::channel();
+        let (go_on, told) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let pva = Pva {
+            first: Some(Arc::new(First { begins, told })),
+            ..Pva::default()
+        };
+        let records = format!(
+            r#"
+record(calc, "DONE") {{ field(CALC, "VAL+1") }}
+record(ao, "LAST") {{ field(OUT, {{pva:"LAST"}}) }}
+{records}"#
+        );
+        let (db, reached) = ioc_with(pva, &records, |ioc| ioc).await;
+        let has_run = |runs: f64| {
+            let db = &db;
+            async move { until("a run ends", || number(db, "DONE") >= runs).await }
+        };
+        dbpf(&db, "S.PROC", EpicsValue::Double(1.0)).await;
+        until("the first put begins", || begun.try_recv().is_ok()).await;
+        has_run(1.0).await;
+        for &(pass, runs) in passes {
+            dbpf(&db, pass, EpicsValue::Double(1.0)).await;
+            has_run(runs).await;
+        }
+        db.process_record("LAST").await.unwrap();
+        drop(go_on);
+        let left = || {
+            let reached = reached.lock().unwrap();
+            (reached.iter().map(|(target, _)| target.clone())).collect::<Vec<_>>()
+        };
+        until("the last put leaves", || left().ends_with(&["LAST".into()])).await;
+        let in_order = ["B", "A", "B", "LAST"].map(String::from);
+        assert!(left().ends_with(&in_order), "{:?}", left());
+    });
+}
+
+/// `S` puts to `A` and then, by `asks`, for a run of `BUSY`, which it finds
+/// active at last and whose own pass goes on to its end before that one's.
+fn a_run_asked_of_a_busy_record_whose_own_goes_on(asks: &str) {
+    passes_that_overrun_one_leave_in_order(
+        &format!(
+            r#"
+record(ao, "S") {{ field(OUT, "X CA") field(FLNK, "PUTA") }}
+record(ao, "PUTA") {{ field(OUT, {{pva:"A"}}) field(FLNK, "ASKS") }}
+{asks}
+record(sseq, "BUSY") {{ field(DLY1, ".2") field(DO1, "1") field(LNK1, "Y CA") field(FLNK, "PUTB") }}
+record(ao, "X") {{ }}
+record(ao, "Y") {{ }}
+record(ao, "PUTB") {{ field(OUT, {{pva:"B"}}) field(FLNK, "DONE") }}"#
+        ),
+        &[("BUSY.PROC", 2.0), ("BUSY.PROC", 2.0), ("S.PROC", 4.0)],
+    );
+}
+
+#[test]
+fn a_run_by_rpro_whose_own_goes_on() {
+    a_run_asked_of_a_busy_record_whose_own_goes_on(
+        r#"record(fanout, "ASKS") { field(LNK1, "BUSY") }"#,
+    );
+}
+
+#[test]
+fn a_run_an_async_soft_input_asks_for_whose_own_goes_on() {
+    a_run_asked_of_a_busy_record_whose_own_goes_on(
+        r#"record(ai, "ASKS") { field(DTYP, "Async Soft Channel") field(INP, "BUSY.DO1") }"#,
     );
 }
 

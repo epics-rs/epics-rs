@@ -5737,6 +5737,7 @@ impl PvDatabase {
             let mut tg = at.rec.write();
             if tg.notify_put_is_owned() || visited.holds(&at.rec) {
                 visited.comes_to(&at.rec);
+                at.rec.asked_by.ask(visited.puts());
                 tg.queue_notify_put(crate::server::record::DeferredNotify::ProcessGet {
                     notify,
                     requester,
@@ -10384,7 +10385,14 @@ impl PvDatabase {
             }
         };
         if needs_rpro {
-            self.scan_once(name);
+            self.scan_once_for_rpro(name, guard.rec);
+        }
+    }
+
+    fn scan_once_for_rpro(&self, name: &[u8], rec: InFrame<'_>) {
+        let puts = rec.unframed().puts_of_asker();
+        if let Some((_, cell)) = self.lookup_record(name) {
+            self.scan_once_behind(&cell, puts);
         }
     }
 
@@ -11109,7 +11117,7 @@ impl PvDatabase {
                 ProcessAction::ConsumeRpro => {
                     let rpro = std::mem::take(&mut rec.write().common.rpro);
                     if rpro != 0 {
-                        self.scan_once(record_name);
+                        self.scan_once_for_rpro(record_name, rec);
                     }
                 }
                 ProcessAction::WriteDbLinkNotify { link_field, value } => {
@@ -11661,6 +11669,7 @@ impl PvDatabase {
             rec,
             gate.set(),
             super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
+            visited.puts(),
         ) {
             let _ = self.process_record_with_links_recursive_at(name, rec, visited);
         } else {

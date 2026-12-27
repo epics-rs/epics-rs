@@ -352,7 +352,7 @@ impl ChainPuts {
     }
 
     /// These and the ones the run goes on with, as one run.
-    pub(super) fn and(self, others: Self) -> Self {
+    pub(crate) fn and(self, others: Self) -> Self {
         Self {
             last_ca: self.last_ca.max(others.last_ca),
             run: if self.run == 0 { others.run } else { self.run },
@@ -414,7 +414,8 @@ impl LeftPuts {
 }
 
 /// The puts of the chains that have come to a record, for the runs asked for
-/// in their wake: an RPRO's, or a local CP link's whose event the chain posted.
+/// in their wake: the record's own, or a local CP link's whose event the chain
+/// posted.
 /// The latest `ca` place, and the run of the last that had one. Never cleared:
 /// places only rise, and one served holds nothing up.
 #[derive(Debug, Default)]
@@ -432,7 +433,7 @@ impl CameWith {
         }
     }
 
-    pub(super) fn puts(&self) -> ChainPuts {
+    pub(crate) fn puts(&self) -> ChainPuts {
         ChainPuts {
             last_ca: self.last_ca.load(Ordering::Relaxed),
             run: self.run.load(Ordering::Relaxed),
@@ -440,8 +441,8 @@ impl CameWith {
     }
 }
 
-/// Whether a `scanOnce` of a record waits, and the puts its process stays
-/// behind.
+/// Whether a `scanOnce` of a record waits, or a run asked of it while it was
+/// active, and the puts its process stays behind.
 #[derive(Debug, Default)]
 pub(crate) struct OnceRequest {
     /// 0 with none waiting, else the latest `ca` place over a set bit.

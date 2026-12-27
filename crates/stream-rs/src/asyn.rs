@@ -1457,6 +1457,17 @@ impl Inner {
                 Ok(()) => (AsynStatus::Success, String::new()),
                 Err(e) => (e.status(), e.message()),
             };
+            // Nothing where more is only asked for, or no time is left, is a
+            // time-out, also from a driver that calls it a success, as the UDP
+            // server port does.
+            if status == AsynStatus::Success
+                && buffer.is_empty()
+                && taken_back == 0
+                && eom_reason.is_empty()
+                && (poll || timeout == 0.0)
+            {
+                status = AsynStatus::Timeout;
+            }
             let heard = self.heard();
             let (io_action, connected, superseded, between) = {
                 let state = self.state.lock();

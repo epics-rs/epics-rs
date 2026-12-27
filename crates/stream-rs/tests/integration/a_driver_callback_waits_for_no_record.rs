@@ -51,8 +51,9 @@ pub(super) const PORT: &str = "DEV";
 /// is read, `LATE` before one that is there for a read which has time, `PAUSE`
 /// before those there for a read which has 10 s, `TALK` before a line that comes
 /// at each read from then on, `COUNT1` before the lines 1, 2, … that come at
-/// each, with time or none, in two pieces, `ENDLESS` before an `x` at each; the
-/// next comes behind `HEARD` when `REC` has
+/// each, with time or none, in two pieces, `ENDLESS` before an `x` at each,
+/// `NOTHING` a success without a byte, as a UDP server port's, and the last one
+/// at each read from then on; the next comes behind `HEARD` when `REC` has
 /// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
 /// 96 MiB of `x`, as much as each read takes.
@@ -182,6 +183,15 @@ impl PortDriver for Dev {
             let (_counts, pause) = channel::<()>();
             // not-a-wait: the pace of the device
             let _ = pause.recv_timeout(Duration::from_millis(1));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
+            if self.pieces.len() > 1 {
+                self.pieces.pop_front();
+            }
+            let (_empty, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+            return OctetReadResult::ok(0, EomReason::empty());
         }
         if self.pieces.front().is_some_and(|piece| piece == b"ENDLESS") {
             self.pieces.push_front(b"x".to_vec());

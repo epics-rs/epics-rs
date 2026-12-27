@@ -3674,17 +3674,68 @@ fn lines_read_before_their_callback(ends: Ends) {
         reload.output();
         listens(ioc);
         ioc.driver(Ioc::port_idle);
-        let data = b"UHELLO\n5\n".to_vec();
+        let data = b"UHELLO\n5\n|NOTHING".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         ioc.driver(reconnect);
         shows_all(ioc, 1, &["5"]).await;
         piece(ioc, "6\n");
         shows_all(ioc, 2, &["6"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// Reads of nothing, each called a success, come before the answer.
+fn a_late_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    hears(ends, run, GREETED, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING|NOTHING|HELLO\n5\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        shows_all(ioc, 1, &["5"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// A poll ends behind its input, too.
+fn a_poll_of_a_driver_that_never_times_out(ends: Ends) {
+    let run = "PollPeriod = 10; in \"%s\"; event(4) 100000;";
+    hears(ends, run, "", async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"P7\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        shows_all(ioc, 1, &["7"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// Nothing at all comes, and the driver never calls that a time-out.
+fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    let init = "ReplyTimeout = 50; @init { in \"HELLO\"; }";
+    hears(ends, run, init, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        ioc.until("REC.STAT", TIMEOUT).await;
+        piece(ioc, "1\n");
+        shows_all(ioc, 2, &["1"]).await;
+        ioc.driver(Ioc::port_idle);
     });
 }
 
 both_ends! {
     lines_read_before_their_callback
+    a_late_answer_from_a_driver_that_never_times_out
+    a_poll_of_a_driver_that_never_times_out
+    no_answer_from_a_driver_that_never_times_out
     lines_that_another_protocol_leaves
     an_open_line_that_another_protocol_leaves
     a_line_that_the_emptying_leaves

@@ -1529,7 +1529,8 @@ impl GatewayServer {
         reactor: &epics_base_rs::runtime::task::Reactor,
     ) -> Option<epics_base_rs::runtime::task::TaskHandle<()>> {
         use super::command::GatewayCommand;
-        use tokio::signal::unix::{SignalKind, signal};
+        use epics_base_rs::runtime::signal::signal;
+        use tokio::signal::unix::SignalKind;
 
         let cmd_path = self.config.command_path.clone();
         let handler = self.commands.clone();

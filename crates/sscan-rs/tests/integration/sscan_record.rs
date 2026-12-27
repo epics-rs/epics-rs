@@ -64,13 +64,11 @@ fn arr(db: &PvDatabase, pv: &str, n: usize) -> Vec<f64> {
 }
 
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..1000 {
-        if f() {
-            return;
-        }
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !f() {
+        assert!(std::time::Instant::now() < deadline, "{what} never held");
         sleep(Duration::from_millis(10)).await;
     }
-    panic!("{what} never held");
 }
 
 async fn put(db: &PvDatabase, pv: &str, v: EpicsValue) {
@@ -792,9 +790,12 @@ record(sscan, "S2") {}"#)
             })
         })
     };
-    let a = rename("S1.D01PV", "S2.CPT");
-    let b = rename("S2.D01PV", "S1.CPT");
-    wait_until("renames", || a.is_finished() && b.is_finished()).await;
+    let renames = [rename("S1.D01PV", "S2.CPT"), rename("S2.D01PV", "S1.CPT")];
+    // No limit here: a loaded host only takes long, a deadlock is for the
+    // runner's own limit to end.
+    for thread in renames {
+        thread.join().unwrap();
+    }
 }
 
 /// Every event `sub` has queued, array or scalar.

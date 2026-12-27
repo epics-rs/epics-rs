@@ -218,7 +218,7 @@ struct MonitorQueueShared<T> {
     inner: Mutex<MonitorQueueInner<T>>,
     /// The reader's waker, left by its last look at the ring and woken by
     /// the next post: a look that found nothing hears of every post after it.
-    reader: futures_util::task::AtomicWaker,
+    reader: epics_base_rs::runtime::sync::AtomicWaker,
     /// Set in MonitorInbox::drop; post() checks this to decide whether to remove
     /// the outbox from the subscriber list.
     receiver_dropped: AtomicBool,
@@ -447,7 +447,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             admission: None,
             seat: Seat::Free,
         }),
-        reader: futures_util::task::AtomicWaker::new(),
+        reader: epics_base_rs::runtime::sync::AtomicWaker::new(),
         receiver_dropped: AtomicBool::new(false),
         // Exactly one producer endpoint exists at creation.
         producer_count: AtomicUsize::new(1),

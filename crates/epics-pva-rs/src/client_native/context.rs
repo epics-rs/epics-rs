@@ -2563,7 +2563,7 @@ impl PvaClient {
         }
 
         // Phase 3: await every reply, cold GET and fallback together.
-        futures_util::future::join_all(gets.into_iter().map(|get| async move {
+        epics_base_rs::runtime::task::join_all(gets.into_iter().map(|get| async move {
             let end = timeout_at(deadline, async move {
                 let WarmReq {
                     channel,

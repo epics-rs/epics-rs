@@ -115,7 +115,7 @@ pub struct Detailed(pub bool);
 /// callers can `await` the first of them.
 ///
 /// Unlike pvxs's, dropping it does not restore the previous disposition:
-/// tokio's handler stays, so that neither a later SIGTERM nor a later SIGINT
+/// the handlers stay, so that neither a later SIGTERM nor a later SIGINT
 /// does anything unless the program answers it. The run of a CA server or a
 /// gateway that the program still holds ends the process by either signal, so
 /// drop it before work that takes longer than a few seconds.
@@ -142,15 +142,13 @@ impl SigInt {
         let triggered = tokio_util::sync::CancellationToken::new();
         let trigger = triggered.clone();
         let alone = RunAlone::begin(ShutdownSignal::BOTH, &[]);
+        let trap = trap_signals(move || {
+            shutdown_signal::taken_by_the_program();
+            trigger.cancel();
+        });
         // Before the trap: one the process started with ignored is known by it.
         alone.catch();
-        let mut trap = Box::pin(
-            trap_signals(move || {
-                shutdown_signal::taken_by_the_program();
-                trigger.cancel();
-            })
-            .fuse(),
-        );
+        let mut trap = Box::pin(trap.fuse());
         // The first poll sets the handlers.
         let _ = trap.as_mut().now_or_never();
         let task = tokio::spawn(trap);
@@ -177,28 +175,33 @@ impl Drop for SigInt {
 
 /// Calls `told` for each SIGINT and SIGTERM, one the process inherited ignored
 /// too: pvxs traps both whatever their disposition was, so a tool that a script
-/// put in the background still ends on SIGINT.
+/// put in the background still ends on SIGINT. The call begins it, whoever
+/// catches them before the first poll sets the handlers.
 #[cfg(all(unix, tokio_backend))]
-async fn trap_signals(told: impl Fn()) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let interrupt = signal(SignalKind::interrupt());
-    let terminate = signal(SignalKind::terminate());
-    let (Ok(mut interrupt), Ok(mut terminate)) = (interrupt, terminate) else {
-        return;
-    };
-    loop {
-        tokio::select! {
-            Some(()) = interrupt.recv() => {}
-            Some(()) = terminate.recv() => {}
-            else => return,
+fn trap_signals(told: impl Fn()) -> impl Future<Output = ()> {
+    use epics_base_rs::runtime::signal::{arrivals, signal_after};
+    use tokio::signal::unix::SignalKind;
+    let from =
+        [SignalKind::interrupt(), SignalKind::terminate()].map(|kind| (kind, arrivals(kind)));
+    async move {
+        let [interrupt, terminate] = from.map(|(kind, before)| signal_after(kind, before));
+        let (Ok(mut interrupt), Ok(mut terminate)) = (interrupt, terminate) else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                Some(()) = interrupt.recv() => {}
+                Some(()) = terminate.recv() => {}
+                else => return,
+            }
+            told();
         }
-        told();
     }
 }
 
 #[cfg(all(not(unix), tokio_backend))]
 async fn trap_signals(told: impl Fn()) {
-    while tokio::signal::ctrl_c().await.is_ok() {
+    while epics_base_rs::runtime::signal::ctrl_c().await.is_ok() {
         told();
     }
 }
@@ -330,6 +333,32 @@ mod tests {
             assert_eq!(unsafe { libc::raise(signal) }, 0);
             let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, trap.wait()).await;
             ended.expect("still waiting");
+        }
+    }
+
+    /// Between [`RunAlone::catch`] and the first poll, as in [`SigInt::new`].
+    #[cfg(all(unix, tokio_backend))]
+    #[tokio::test]
+    async fn a_signal_before_the_first_poll_of_the_trap_is_told() {
+        use futures_util::FutureExt as _;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let alone = RunAlone::begin(ShutdownSignal::BOTH, &[]);
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: this process runs this test alone.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+        let told = std::cell::Cell::new(0);
+        let traps =
+            [libc::SIGINT, libc::SIGTERM].map(|_| trap_signals(|| told.set(told.get() + 1)));
+        alone.catch();
+        for (signal, trap) in [libc::SIGINT, libc::SIGTERM].into_iter().zip(traps) {
+            told.set(0);
+            // SAFETY: `raise` has no preconditions.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert!(trap.now_or_never().is_none());
+            assert!(told.get() > 0, "{signal}");
         }
     }
 

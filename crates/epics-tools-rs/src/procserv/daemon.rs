@@ -228,7 +228,9 @@ fn launching_process(parent: &DaemonParent<'_>, daemon: Pid, mut pid_file_told: 
 pub async fn install_signal_handlers(in_fg_mode: bool) -> ShutdownSignal {
     set_dispositions(in_fg_mode);
 
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+    let mut term = match epics_base_rs::runtime::signal::signal(
+        tokio::signal::unix::SignalKind::terminate(),
+    ) {
         Ok(s) => Some(s),
         Err(e) => {
             tracing::error!(error = %e, "procserv-rs: unable to register SIGTERM handler; graceful SIGTERM shutdown disabled");
@@ -241,7 +243,7 @@ pub async fn install_signal_handlers(in_fg_mode: bool) -> ShutdownSignal {
     let mut intr = if in_fg_mode {
         None
     } else {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+        match epics_base_rs::runtime::signal::signal(tokio::signal::unix::SignalKind::interrupt()) {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::error!(error = %e, "procserv-rs: unable to register SIGINT handler; graceful SIGINT shutdown disabled");
@@ -269,7 +271,7 @@ pub async fn install_signal_handlers(in_fg_mode: bool) -> ShutdownSignal {
 /// registration failure must not abort the daemon — instead the matching
 /// `select!` arm never fires and that handler is silently dropped, exactly
 /// as C would run without a working handler.
-pub(crate) async fn recv_optional_signal(s: &mut Option<tokio::signal::unix::Signal>) {
+pub(crate) async fn recv_optional_signal(s: &mut Option<epics_base_rs::runtime::signal::Signal>) {
     match s {
         Some(sig) => {
             sig.recv().await;
@@ -415,7 +417,7 @@ mod tests {
     /// spurious shutdown). The daemon must simply run without that handler.
     #[tokio::test]
     async fn recv_optional_signal_none_never_fires() {
-        let mut absent: Option<tokio::signal::unix::Signal> = None;
+        let mut absent = None;
         let parked = tokio::time::timeout(
             std::time::Duration::from_millis(50),
             recv_optional_signal(&mut absent),

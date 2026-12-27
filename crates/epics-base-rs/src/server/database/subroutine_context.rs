@@ -5,7 +5,8 @@
 use std::any::Any;
 use std::sync::{Arc, Weak};
 
-use super::{ProcStack, PvDatabase, PvDatabaseInner};
+use super::{ChainPuts, ProcStack, ProcessCallback, PvDatabase, PvDatabaseInner};
+use crate::server::record::RecordCell;
 use crate::types::RecordName;
 
 /// The database a record lives in, held weakly so the record never keeps it
@@ -29,6 +30,9 @@ pub struct SubroutineContext<'a> {
     pub(crate) name: &'a RecordName,
     pub(crate) db: &'a RecordDb,
     pub(crate) pvt: &'a mut Option<Box<dyn Any + Send + Sync>>,
+    /// Set by [`Self::pend`]; `None` where the cycle cannot wait: at INAM's
+    /// call, and in the pass that ends it.
+    pub(crate) pending: Option<&'a mut bool>,
 }
 
 impl SubroutineContext<'_> {
@@ -42,6 +46,21 @@ impl SubroutineContext<'_> {
         self.db.upgrade()
     }
 
+    /// C `scanOnce(precord)` of any record from the routine. Its run stays
+    /// behind the CA puts of the chain that called the routine, which
+    /// [`PvDatabase::scan_once`] knows of the record itself only.
+    pub fn scan_once(&self, name: &[u8]) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        let (Some((_, own)), Some((_, cell))) =
+            (db.lookup_record(self.name), db.lookup_record(name))
+        else {
+            return;
+        };
+        db.scan_once_behind(&cell, own.came_with.puts());
+    }
+
     /// C `prec->dpvt` as the type the INAM routine stored, or `None` when it
     /// holds nothing or something else.
     pub fn dpvt<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
@@ -51,6 +70,19 @@ impl SubroutineContext<'_> {
     /// C `prec->dpvt = ...`.
     pub fn set_dpvt<T: Any + Send + Sync>(&mut self, value: T) {
         *self.pvt = Some(Box::new(value));
+    }
+
+    /// C's asynchronous subroutine, `prec->pact = TRUE; return 0`: the record
+    /// stays active, with no stamp, alarm, post, output or forward link,
+    /// until the callback handed back runs. That calls the routine again.
+    /// `None` where the cycle ends with the call: in that second call (C
+    /// finds `prec->pact` set), for an INAM routine, and once the database
+    /// is gone.
+    pub fn pend(&mut self) -> Option<ProcessCallback> {
+        let db = self.db.upgrade()?;
+        let pending = self.pending.as_deref_mut()?;
+        *pending = true;
+        Some(db.async_handle().process_callback(self.name.as_bytes()))
     }
 }
 
@@ -76,18 +108,34 @@ impl PvDatabase {
     /// A request once the scan has stopped is never run, as C `scanStop`
     /// ends `onceTask` behind what was queued before it (`dbScan.c:179-181`,
     /// :717).
+    ///
+    /// The record asks for itself: its PVA puts then stay behind the CA puts
+    /// of the chains that have come to it. A routine asks for another record
+    /// through [`SubroutineContext::scan_once`], and who asks for no chain,
+    /// through [`Self::scan_once_behind_no_chain`].
     pub fn scan_once(&self, name: &[u8]) {
-        let Some((record, cell)) = self.lookup_record(name) else {
-            return;
-        };
+        if let Some((_, cell)) = self.lookup_record(name) {
+            self.scan_once_behind(&cell, cell.came_with.puts());
+        }
+    }
+
+    /// [`Self::scan_once`] for what no processing chain has brought about, as a
+    /// monitor's event: no CA put holds up the run's PVA puts.
+    pub fn scan_once_behind_no_chain(&self, name: &[u8]) {
+        if let Some((_, cell)) = self.lookup_record(name) {
+            self.scan_once_behind(&cell, ChainPuts::default());
+        }
+    }
+
+    /// [`Self::scan_once`] by the chain with `puts` behind it.
+    pub(super) fn scan_once_behind(&self, cell: &Arc<RecordCell>, puts: ChainPuts) {
         self.scan_control().admit_once(|| {
-            let Some(ticket) = cell.queue_once() else {
+            let Some(ticket) = cell.queue_once(puts) else {
                 return;
             };
-            let db = self.clone();
+            let (db, record) = (self.clone(), cell.name().clone());
             crate::runtime::task::background_scan_once_record(Box::new(move || {
-                drop(ticket);
-                let mut visited = ProcStack::new();
+                let mut visited = ProcStack::behind(ticket.start());
                 let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);
             }));
         });

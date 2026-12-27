@@ -11,7 +11,7 @@ use std::thread::Thread;
 use std::time::Duration;
 
 use asyn_rs::request::{AnswerHold, SectionScope};
-use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ndarray::NDArray;
@@ -403,7 +403,7 @@ impl OverflowEpisode {
 /// the plugin's own `ProcessPlugin` re-injection all come through here, so a
 /// queue-full drop is counted the same however the array got to the queue.
 fn try_send_arm(
-    tx: &parking_lot::RwLock<answered::Sender<ArrayMessage>>,
+    tx: &parking_lot::RwLock<mpsc::Sender<ArrayMessage>>,
     dropped_arrays: &AtomicI32,
     array: PublishedArray,
     ignore_queue_full: bool,
@@ -425,7 +425,7 @@ fn try_send_arm(
 }
 
 fn enqueue(
-    slot: answered::Permit<'_, ArrayMessage>,
+    slot: mpsc::Permit<'_, ArrayMessage>,
     array: PublishedArray,
     admission: &ArrayAdmission,
 ) -> PublishOutcome {
@@ -486,7 +486,7 @@ pub struct NDArraySender {
     /// gives one replacement the same reach. A plain `Sender` field would
     /// leave every existing clone addressing the old queue, which is a
     /// QueueSize write that moves the readback and nothing else.
-    tx: Arc<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
+    tx: Arc<parking_lot::RwLock<mpsc::Sender<ArrayMessage>>>,
     port_name: String,
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
@@ -700,7 +700,7 @@ impl NDArraySender {
 
 /// Receiver held by downstream plugin.
 pub struct NDArrayReceiver {
-    rx: answered::BoundedReceiver<ArrayMessage>,
+    rx: mpsc::Receiver<ArrayMessage>,
     /// The same gate the producers consult, so the consumer end can publish
     /// the parameters that feed it (MinCallbackTime) and observe the drops it
     /// counts. One gate per plugin, shared by every producer — C keeps
@@ -765,7 +765,7 @@ impl NDArrayReceiver {
 /// the queue open past the last real producer, so the loop holds this and
 /// upgrades it at the moment of wiring.
 pub(crate) struct WeakNDArraySender {
-    tx: std::sync::Weak<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
+    tx: std::sync::Weak<parking_lot::RwLock<mpsc::Sender<ArrayMessage>>>,
     port_name: String,
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
@@ -817,7 +817,7 @@ impl NDArraySender {
 /// the new depth on a QueueSize write (`NDPluginDriver.cpp:730-733` -> `:985`)
 /// moves every producer at once.
 pub(crate) struct SelfQueueHandle {
-    tx: std::sync::Weak<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
+    tx: std::sync::Weak<parking_lot::RwLock<mpsc::Sender<ArrayMessage>>>,
     dropped_arrays: Arc<AtomicI32>,
     /// This producer's own `pasynUserSelf->auxStatus`.
     overflow: OverflowEpisode,
@@ -843,7 +843,7 @@ impl SelfQueueHandle {
         if current.is_closed() {
             return None;
         }
-        let (tx, rx) = answered::bounded(capacity.max(1));
+        let (tx, rx) = mpsc::channel(capacity.max(1));
         *current = tx;
         // The gate is a property of the plugin, not of the queue in front of
         // it: a QueueSize write must not reset MinCallbackTime's clock.
@@ -897,7 +897,7 @@ impl SelfQueueHandle {
 
 /// Create a matched sender/receiver pair.
 pub fn ndarray_channel(port_name: &str, queue_size: usize) -> (NDArraySender, NDArrayReceiver) {
-    let (tx, rx) = answered::bounded(queue_size.max(1));
+    let (tx, rx) = mpsc::channel(queue_size.max(1));
     let admission = Arc::new(ArrayAdmission::default());
     (
         NDArraySender {

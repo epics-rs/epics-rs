@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -658,6 +659,9 @@ pub(crate) struct ChannelSnapshotPublic {
     pub server_addr: SocketAddr,
     pub access_rights: AccessRights,
     pub state: ChannelState,
+    /// Which of the channel's connects it is of, given by
+    /// `ChannelInner::announce_connected` alone.
+    pub connection: Option<NonZeroU64>,
     /// The circuit the channel was created on, which carries every request
     /// framed from this snapshot: a later circuit under the same key never
     /// sees this connection's sid.
@@ -3658,9 +3662,9 @@ pub(crate) enum SearchRequest {
     },
     /// Cancel searching for a PV (channel dropped or connected).
     Cancel { cid: u32 },
-    /// The server of the set these channels belong to answers: those not
-    /// under way are asked at once.
-    Seek { cids: Vec<u32> },
+    /// The server of these channels answers: those not under way are asked
+    /// from the first rung on.
+    Seek(super::link_sets::Ask),
     /// A beacon anomaly, C `udpiiu::beaconAnomalyNotify`: one event for the
     /// whole engine (`SearchEngineState::beacon_anomaly`).
     #[cfg(ca_beacon_monitor)]
@@ -3734,8 +3738,8 @@ pub(crate) enum SearchResponse {
         server_addr: SocketAddr,
         set_up: ReplySetUp,
     },
-    /// Nobody answered for a sought channel on the first rungs. Its search
-    /// goes on.
+    /// Nobody answered for an awaited channel ([`super::link_sets::Ask`]) on
+    /// the first rungs. Its search goes on.
     Unanswered { cid: u32 },
     /// dispatched when a second SEARCH reply for the same cid
     /// names a different server (the libca

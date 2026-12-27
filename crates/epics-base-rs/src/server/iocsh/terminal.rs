@@ -6,7 +6,7 @@
 use std::io::IsTerminal;
 use std::sync::{Mutex, MutexGuard};
 
-use crate::server::key_signals::Editing;
+use crate::runtime::key_signals::Editing;
 
 /// Two hooks, because a death by a signal runs only the exit callbacks and a
 /// `main` that returns only libc's list.

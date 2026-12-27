@@ -10,7 +10,7 @@ use std::time::Duration;
 use asyn_rs::error::AsynResult;
 use asyn_rs::interfaces::motor::{Model1Motor, MotorStatus, PollFailure, PostMessage};
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::DevSup;
@@ -23,7 +23,6 @@ use motor_rs::devices::{
 use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{ToAxis, execute_model1_commands};
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
 
 static MODEL1: DevSup = model1_device("devTestStrings", "TestStrings");
 
@@ -37,19 +36,19 @@ fn user(card: i32) -> TraceUser {
 
 /// A done model-1 axis at `card`, signal 0, whose commands land on the
 /// returned channel; no poller runs.
-fn axis(card: i32) -> answered::Receiver<ToAxis> {
+fn axis(card: i32) -> mpsc::UnboundedReceiver<ToAxis> {
     axis_with(card).0
 }
 
 /// [`axis`], with the subscribers its status posts go through.
-fn axis_with(card: i32) -> (answered::Receiver<ToAxis>, AxisSubscribers) {
+fn axis_with(card: i32) -> (mpsc::UnboundedReceiver<ToAxis>, AxisSubscribers) {
     let subscribers = AxisSubscribers::new();
     subscribers.store(MotorStatus {
         done: true,
         ..MotorStatus::default()
     });
     let (poll_tx, _) = mpsc::channel(16);
-    let (cmd_tx, cmd_rx) = answered::channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     register_axis(MotorAxis::new(
         user(card),
         std::sync::Arc::new(std::sync::Mutex::new(motor_rs::sim_motor::SimMotor::new())),
@@ -77,7 +76,7 @@ async fn boot(db: &str) -> Arc<PvDatabase> {
 }
 
 /// Every command queued so far, in order.
-fn sent(rx: &mut answered::Receiver<ToAxis>) -> Vec<MotorCommand> {
+fn sent(rx: &mut mpsc::UnboundedReceiver<ToAxis>) -> Vec<MotorCommand> {
     let mut out = Vec::new();
     while let Ok(ToAxis::Batch(batch)) = rx.try_recv() {
         out.extend(batch.commands);
@@ -161,7 +160,7 @@ record(motor, "S:bare") { field(DTYP, "TestStrings") field(OUT, "#C46 S0 @") }
 /// any queued behind it. A put's pass queues its batch, so a later pass is
 /// the only source of more.
 async fn sent_until(
-    rx: &mut answered::Receiver<ToAxis>,
+    rx: &mut mpsc::UnboundedReceiver<ToAxis>,
     pick: fn(&MotorCommand) -> bool,
 ) -> Vec<MotorCommand> {
     let mut out = Vec::new();

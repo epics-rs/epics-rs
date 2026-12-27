@@ -683,7 +683,7 @@ pub fn spawn_ca_monitor(
     let ctx = context.clone();
     context.spawn(async move {
         use asyn_rs::trace::TraceMask;
-        use epics_base_rs::runtime::answered;
+        use epics_base_rs::runtime::sync::mpsc;
         use epics_base_rs::server::database::{Connect, Connection};
         use epics_base_rs::server::snapshot::Snapshot;
         use epics_ca_rs::protocol::{DBE_VALUE, ECA_DISCONN};
@@ -700,7 +700,7 @@ pub fn spawn_ca_monitor(
         };
         // `%p` of the channel; an address, so the future stays `Send`.
         let chan_id = std::sync::Arc::as_ptr(&channel).cast::<()>() as usize;
-        let (requests, mut requested) = answered::channel();
+        let (requests, mut requested) = mpsc::unbounded_channel();
         let connect_callback = {
             let (trace, pv_name, cell) = (trace.clone(), pv_name.clone(), cell.clone());
             let connected_once = std::sync::atomic::AtomicBool::new(false);

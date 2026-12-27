@@ -3075,6 +3075,7 @@ mod tests {
                     write: true,
                 },
                 conn_tx,
+                connections: 0,
                 last_connected_at: None,
             },
         )]);

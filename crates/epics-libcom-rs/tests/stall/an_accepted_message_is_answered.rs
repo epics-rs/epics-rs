@@ -1,25 +1,24 @@
-//! A message an [`answered`] channel accepted is dropped at the latest with its
-//! receiver, with other senders alive too, and one whose send was under way
-//! when the receiver ended goes back to its sender. The send here is stalled in
-//! the allocation of a larger buffer; until it is done it is not begun, and
-//! holds up nobody.
+//! A message a channel accepted is dropped at the latest with its receiver,
+//! with other senders alive too, and one whose send was under way when the
+//! receiver ended goes back to its sender. The send here is stalled as it gets
+//! the memory for its message; until then it is not begun, and holds up nobody.
 
 use std::future::pending;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{RecvError, RecvTimeoutError};
 use std::thread::JoinHandle;
 
 use alloc_count::stall::{Gate, wait_for};
-use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::sync::mpsc;
 use epics_libcom_rs::runtime::task::{BlockingBridge, block_on_sync};
 use fact_budget::FACT_BUDGET;
-use tokio::sync::mpsc::error::TryRecvError;
+use mpsc::error::TryRecvError;
 
 /// Some of these sends come before the stalled one, and some after the end.
 const SENDS: usize = 64;
 
 /// Its answer is the drop of the sender.
 struct Question {
-    _answer: mpsc::Sender<()>,
+    _answer: std::sync::mpsc::Sender<()>,
     _weight: [u8; 64],
 }
 
@@ -29,7 +28,7 @@ trait Asks: Clone + Send + 'static {
     fn ended(&self) -> bool;
 }
 
-impl Asks for answered::UnboundedSender<Question> {
+impl Asks for mpsc::UnboundedSender<Question> {
     fn takes(&self, question: Question) -> bool {
         self.send(question).is_ok()
     }
@@ -38,7 +37,7 @@ impl Asks for answered::UnboundedSender<Question> {
     }
 }
 
-impl Asks for answered::Sender<Question> {
+impl Asks for mpsc::Sender<Question> {
     fn takes(&self, question: Question) -> bool {
         let sent = block_on_sync(self.send(question));
         sent.expect("the asking thread may wait").is_ok()
@@ -48,13 +47,12 @@ impl Asks for answered::Sender<Question> {
     }
 }
 
-/// How many messages a channel takes before its buffer grows.
-const ROOM: usize = 32;
-const LARGER: usize = (ROOM + 1) * size_of::<Question>();
+/// How many sends come before the stalled one.
+const BEFORE: usize = 17;
 
 struct Asked {
     gate: &'static Gate,
-    answers: Vec<mpsc::Receiver<()>>,
+    answers: Vec<std::sync::mpsc::Receiver<()>>,
     /// How many sends the channel took.
     sender: JoinHandle<usize>,
 }
@@ -64,7 +62,7 @@ fn ask(tx: &impl Asks) -> Asked {
     let gate = Gate::leaked();
     let (questions, answers): (Vec<_>, Vec<_>) = (0..SENDS)
         .map(|_| {
-            let (answer, waiter) = mpsc::channel();
+            let (answer, waiter) = std::sync::mpsc::channel();
             let question = Question {
                 _answer: answer,
                 _weight: [0; 64],
@@ -74,11 +72,15 @@ fn ask(tx: &impl Asks) -> Asked {
         .unzip();
     let tx = tx.clone();
     let sender = std::thread::spawn(move || {
-        gate.arm_this_thread(LARGER);
-        let send = |question| usize::from(tx.takes(question));
-        questions.into_iter().map(send).sum()
+        let send = |(n, question)| {
+            if n == BEFORE {
+                gate.arm_this_thread(size_of::<Question>());
+            }
+            usize::from(tx.takes(question))
+        };
+        questions.into_iter().enumerate().map(send).sum()
     });
-    gate.wait_stalled("no send grew the channel");
+    gate.wait_stalled("no send allocated");
     Asked {
         gate,
         answers,
@@ -105,7 +107,7 @@ impl Asked {
 
 #[test]
 fn when_the_receiver_is_dropped() {
-    let (tx, rx) = answered::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let asked = ask(&tx);
     let end = std::thread::spawn(move || drop(rx));
     asked.all_answered(&tx);
@@ -114,7 +116,7 @@ fn when_the_receiver_is_dropped() {
 
 #[test]
 fn when_a_bounded_receiver_is_dropped() {
-    let (tx, rx) = answered::bounded(SENDS);
+    let (tx, rx) = mpsc::channel(SENDS);
     let asked = ask(&tx);
     let end = std::thread::spawn(move || drop(rx));
     let accepted = asked.all_answered(&tx);
@@ -124,7 +126,7 @@ fn when_a_bounded_receiver_is_dropped() {
 
 #[test]
 fn when_the_receivers_thread_panics() {
-    let (tx, rx) = answered::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let asked = ask(&tx);
     let end = std::thread::spawn(move || {
         let _rx = rx;
@@ -136,7 +138,7 @@ fn when_the_receivers_thread_panics() {
 
 #[test]
 fn when_the_receiver_takes_what_is_left() {
-    let (tx, mut rx) = answered::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let asked = ask(&tx);
     let end = std::thread::spawn(move || {
         rx.close();
@@ -151,7 +153,7 @@ fn when_the_receiver_takes_what_is_left() {
 /// questions are still in the queue.
 #[epics_macros_rs::epics_test]
 async fn when_the_receivers_task_is_aborted() {
-    let (tx, rx) = answered::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let asked = ask(&tx);
     let task = BlockingBridge::capture().spawn(async move {
         let _rx = rx;
@@ -165,19 +167,19 @@ async fn when_the_receivers_task_is_aborted() {
 
 #[test]
 fn a_stalled_send_holds_up_neither_the_receiver_nor_another_sender() {
-    let (tx, mut rx) = answered::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let asked = ask(&tx);
-    let (done, received) = mpsc::channel();
+    let (done, received) = std::sync::mpsc::channel();
     let other = tx.clone();
     let end = std::thread::spawn(move || {
         let before = std::iter::from_fn(|| rx.try_recv().ok()).count();
-        let (answer, waiter) = mpsc::channel();
+        let (answer, waiter) = std::sync::mpsc::channel();
         assert!(other.takes(Question {
             _answer: answer,
             _weight: [0; 64],
         }));
         drop(rx.blocking_recv());
-        assert_eq!(waiter.recv(), Err(mpsc::RecvError));
+        assert_eq!(waiter.recv(), Err(RecvError));
         assert_eq!(rx.try_recv().err(), Some(TryRecvError::Empty));
         drop(rx);
         done.send(before).unwrap();
@@ -185,5 +187,5 @@ fn a_stalled_send_holds_up_neither_the_receiver_nor_another_sender() {
     let before = received.recv_timeout(FACT_BUDGET);
     let accepted = asked.all_answered(&tx);
     end.join().unwrap();
-    assert_eq!((before, accepted), (Ok(ROOM), ROOM));
+    assert_eq!((before, accepted), (Ok(BEFORE), BEFORE));
 }

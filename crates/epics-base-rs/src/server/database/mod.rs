@@ -46,14 +46,16 @@ pub(crate) use field_io::{
     PutSrc, db_access_debug_putf, render_for_string_target, set_db_access_debug_putf,
 };
 pub use link_put_queue::CpWorker;
-pub(crate) use link_put_queue::LinkId;
+pub(crate) use link_put_queue::{
+    ChainPuts, KeptPuts, LeftPuts, LinkForwards, LinkId, OnceRequest, OwnRun, PutTarget, Putting,
+};
 #[cfg(test)]
 pub(crate) use link_set::HearsBuilds;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
     LinkRef, LinkSerial, LinkSet, LinkSetRegistry, LinkShape, LinkWant, OpenPass, PutAdmission,
-    PutForms, RemoteAlarm, StagedValue, link_put_convert, report_put_not_issued,
+    PutForms, RemoteAlarm, StagedValue, Unsent, link_put_convert, report_put_not_issued,
 };
 #[cfg(test)]
 pub(crate) use links::ExternalDone;
@@ -1205,6 +1207,8 @@ struct PvDatabaseInner {
     /// record's advisory write gate, exactly as `dbCaTask` does
     /// (`dbCa.c:1093-1260`). See [`link_put_queue`].
     link_puts: Arc<link_put_queue::LinkPutQueue>,
+    /// [`PvDatabase::set_served_groups`].
+    served_groups: parking_lot::Mutex<std::collections::HashSet<RecordName>>,
     /// `recDynInp` and `recDynOut`, made by the first `recDynLink` add.
     /// Opaque so `PvDatabase: Send` is not proved through its link channels,
     /// which overflows the recursion limit downstream.
@@ -1311,10 +1315,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether this thread is inside a [`RegistrationGate`] window — the L46
+/// Whether this thread is inside a `RegistrationGate` window — the L46
 /// half of the check a fresh lock-set acquisition makes in debug builds
-/// (`record_lock.rs`, `LockSet::acquire`).
-pub(super) fn registration_gate_held() -> bool {
+/// (`record_lock.rs`, `LockSet::acquire`), and of the CA server's before it
+/// asks for a client's send lock, whose holder may wait for a record.
+pub fn registration_gate_held() -> bool {
     REGISTRATION_GATE_HELD.with(|h| h.get().is_some())
 }
 
@@ -1893,6 +1898,7 @@ impl PvDatabase {
                 let ca_links = Arc::new(ca_link::CaLinks::new(weak.clone(), ca_run.clone()));
                 let mut link_sets = link_set::LinkSetRegistry::new();
                 link_sets.register("ca", ca_links.clone());
+                let link_puts: Arc<link_put_queue::LinkPutQueue> = Arc::default();
                 PvDatabaseInner {
                     simple_pvs: crate::runtime::sync::PriorityInheritanceMutex::new(
                         HashMap::new(),
@@ -1909,7 +1915,8 @@ impl PvDatabase {
                     acf: crate::server::access_security::new_acf_cell(None),
                     link_sets: SnapshotCell::new(link_sets),
                     ca_links,
-                    link_puts: Arc::new(link_put_queue::LinkPutQueue::default()),
+                    link_puts: link_puts.clone(),
+                    served_groups: Default::default(),
                     rec_dyn_links: std::sync::OnceLock::new(),
                     records: RecursiveReadLock::new(HashMap::new()),
                     record_table: record_table::RecordTable::default(),
@@ -1934,7 +1941,7 @@ impl PvDatabase {
                     scan_ctl: Arc::new(crate::server::scan::ScanControl::new()),
                     pini_done: std::sync::atomic::AtomicBool::new(false),
                     pini_notify: tokio::sync::Notify::new(),
-                    record_locks: record_lock::RecordLockRegistry::default(),
+                    record_locks: record_lock::RecordLockRegistry::beside(link_puts),
                     record_attributes: ArcSwap::from_pointee(RecordAttributes::new()),
                     record_attributes_write:
                         crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
@@ -2827,6 +2834,7 @@ impl PvDatabase {
     fn insert_simple_pv(&self, name: RecordName, pv: Arc<ProcessVariable>) {
         self.inner.simple_pvs.lock().insert(name, pv);
         self.inner.simple_pvs_revision.moved();
+        self.link_targets_moved();
     }
 
     /// List a PV under a name that was free. Where that is the name of a
@@ -2993,6 +3001,7 @@ impl PvDatabase {
                 pvs.remove(name);
             }
             self.inner.simple_pvs_revision.moved();
+            self.link_targets_moved();
         });
         Some(pv)
     }

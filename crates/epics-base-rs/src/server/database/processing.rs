@@ -21,9 +21,27 @@ pub struct ProcStack {
     /// Depth one.
     head: Option<CellId>,
     /// Depth two and beyond.
-    rest: Vec<CellId>,
+    rest: ManuallyDrop<Vec<CellId>>,
     /// The cycles of this chain parked at a hop.
-    conts: Conts,
+    conts: ManuallyDrop<Conts>,
+    /// What the run of this chain put through `ca` links so far.
+    puts: ManuallyDrop<ChainPuts>,
+    /// The innermost frame's record was active, in the run of another chain.
+    refused: bool,
+    /// The record whose device's hold lives beneath the outermost frame.
+    held: Option<CellId>,
+}
+
+impl Drop for ProcStack {
+    /// Whether anything is left to free is seen in place.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let buffers = self.rest.capacity() | self.conts.0.capacity();
+        if buffers != 0 || self.puts.any() {
+            // SAFETY: called here alone, once.
+            unsafe { self.free() }
+        }
+    }
 }
 
 /// A record cell's address, compared and never dereferenced. It stays unique
@@ -43,6 +61,50 @@ impl ProcStack {
         Self::default()
     }
 
+    /// # Safety
+    /// As [`ManuallyDrop::drop`].
+    #[inline(never)]
+    unsafe fn free(&mut self) {
+        // SAFETY: the caller's.
+        unsafe {
+            ManuallyDrop::drop(&mut self.rest);
+            ManuallyDrop::drop(&mut self.conts);
+            ManuallyDrop::drop(&mut self.puts);
+        }
+    }
+
+    /// The chain of a run asked for by one with `puts` behind it.
+    pub(super) fn behind(puts: ChainPuts) -> Self {
+        let mut visited = Self::default();
+        visited.stay_behind(&puts);
+        visited
+    }
+
+    /// The chain of a hold on `rec`, which goes on with what the holds before
+    /// it put, and when another record it processes is done.
+    fn of_hold(rec: InFrame<'_>) -> Self {
+        let mut visited = Self::default();
+        visited.held = Some(CellId::of(rec.unframed()));
+        if rec.read().holds_pact() {
+            visited.begin_run(rec, true);
+        } else {
+            visited.stay_behind(&rec.unframed().chain_puts.take_next());
+        }
+        visited
+    }
+
+    /// `rec`'s cycle, or what it does next, goes on with the hold's puts.
+    fn end_hold(self, rec: InFrame<'_>) {
+        if self.puts.any() {
+            self.leave_puts(rec);
+        }
+    }
+
+    /// [`Self::behind`] for the next record of a list, each its own run.
+    pub(super) fn stay_behind(&mut self, puts: &ChainPuts) {
+        self.puts.join(puts);
+    }
+
     /// Claim `name` for the calling frame. `false` when it is already on the
     /// chain — C's cycle — and then the caller has claimed nothing and must
     /// not release anything.
@@ -55,6 +117,7 @@ impl ProcStack {
             None => self.head = Some(id),
             Some(_) => self.rest.push(id),
         }
+        self.comes_to(rec);
         true
     }
 
@@ -69,6 +132,93 @@ impl ProcStack {
             self.rest.remove(i);
         } else if self.head == Some(id) {
             self.head = None;
+        }
+    }
+
+    pub(super) fn puts(&self) -> &ChainPuts {
+        &self.puts
+    }
+
+    /// A put `rec` makes, or one made with no record, by its place in line.
+    #[inline(always)]
+    pub(super) fn stage<T>(
+        &mut self,
+        rec: Option<&Arc<RecordCell>>,
+        put: impl FnOnce(&mut Putting<'_>) -> T,
+    ) -> T {
+        let own = rec.map(|rec| &rec.own_run);
+        let staged = put(&mut Putting::new(&mut self.puts, own));
+        if let Some(rec) = rec {
+            self.comes_to(rec);
+        }
+        staged
+    }
+
+    /// The chain has come to `rec`, to run it, ask for a run or change a
+    /// field, or back to it from one it processed: a run `rec` asks for from
+    /// now on stays behind the chain's puts.
+    #[inline(always)]
+    pub(super) fn comes_to(&self, rec: &Arc<RecordCell>) {
+        if self.puts.any() {
+            rec.came_with.add(&self.puts);
+        }
+    }
+
+    /// `rec`'s frame begins under its set: its run goes on with the puts
+    /// left on `rec`, of which those of a cycle are for what `goes_on` with it.
+    #[inline(always)]
+    pub(super) fn begin_run(&mut self, rec: InFrame<'_>, goes_on: bool) {
+        let left = &rec.unframed().chain_puts;
+        if !left.any() || !goes_on && rec.read().holds_pact() {
+            return;
+        }
+        if !goes_on {
+            left.begin_cycle(|| !rec.read().record.should_fire_forward_link());
+        }
+        if goes_on || left.any_next() {
+            self.take_puts(rec, goes_on);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_puts(&mut self, rec: InFrame<'_>, goes_on: bool) {
+        let left = &rec.unframed().chain_puts;
+        self.puts.go_on_with(match goes_on {
+            true => left.take(),
+            false => left.take_next(),
+        });
+    }
+
+    /// `rec`'s frame ends: what goes on with its cycle, a completion or a put's
+    /// callback, goes on with the run's puts.
+    #[inline(always)]
+    pub(super) fn end_run(&mut self, rec: InFrame<'_>) {
+        if self.puts.any() && !std::mem::take(&mut self.refused) {
+            let active = rec.read().holds_pact();
+            (rec.unframed().chain_puts).leave(&self.puts, active);
+            self.end_chain(rec);
+        }
+    }
+
+    /// `rec` keeps this run's puts, for its cycle or what it does next.
+    fn leave_puts(&self, rec: InFrame<'_>) {
+        let left = &rec.unframed().chain_puts;
+        if rec.read().holds_pact() {
+            left.leave(&self.puts, true);
+        } else {
+            left.leave_next(&self.puts);
+        }
+    }
+
+    /// With the outermost frame, `rec`'s, the run is over.
+    #[inline(always)]
+    fn end_chain(&mut self, rec: InFrame<'_>) {
+        let held = self
+            .held
+            .is_some_and(|held| held != CellId::of(rec.unframed()));
+        if self.rest.is_empty() && !held {
+            *self.puts = ChainPuts::default();
         }
     }
 
@@ -140,7 +290,7 @@ use crate::server::record::{
 use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::links::ReadDest;
-use super::{FrameGate, InFrame, PvDatabase, debug_armed};
+use super::{ChainPuts, FrameGate, InFrame, Putting, PvDatabase, debug_armed};
 
 /// C `sCalcoutRecord.c` `STRING_SIZE` (:198) — the 40-byte buffer behind every
 /// string field a string-input link writes into: a DBR_STRING read carries at
@@ -1288,14 +1438,8 @@ impl<'a> HeldInstance<'a> {
     /// C `dbPut(&addr, ...)`: this record's field or another's, the record
     /// not processed.
     pub fn db_put(&self, addr: &DbAddr, value: EpicsValue) -> DbResult {
-        let visited = &mut **self.visited.borrow_mut();
-        self.db.put_from_held(
-            addr.record.as_bytes(),
-            &addr.field_part(),
-            value,
-            false,
-            visited,
-        )
+        let (record, field) = (addr.record.as_bytes(), addr.field_part());
+        self.on_the_chain(|visited| self.db.put_from_held(record, &field, value, false, visited))
     }
 
     /// C `dbPutField(&addr, ...)`: [`Self::db_put`] past `dbPutField`'s
@@ -1314,14 +1458,23 @@ impl<'a> HeldInstance<'a> {
                 Err(e) => FieldPut::Done(Err(DbStatus::of_error(&e))),
             };
         }
-        let visited = &mut **self.visited.borrow_mut();
-        FieldPut::Done(self.db.put_from_held(record, &field, value, true, visited))
+        FieldPut::Done(
+            self.on_the_chain(|visited| {
+                self.db.put_from_held(record, &field, value, true, visited)
+            }),
+        )
     }
 
     /// C `dbProcess(precord)`.
     pub fn db_process(&self, record: impl AsRef<[u8]>) -> DbResult {
+        self.on_the_chain(|visited| self.db.process_from_held(record.as_ref(), visited))
+    }
+
+    fn on_the_chain<R>(&self, f: impl FnOnce(&mut ProcStack) -> R) -> R {
         let visited = &mut **self.visited.borrow_mut();
-        self.db.process_from_held(record.as_ref(), visited)
+        let r = f(visited);
+        visited.comes_to(self.rec.unframed());
+        r
     }
 
     /// C `recGblFwdLink(precord)` on the held record outside a process, as
@@ -1331,7 +1484,14 @@ impl<'a> HeldInstance<'a> {
     pub fn fwd_link(&self) {
         let name = self.rec.unframed().name().as_bytes();
         let visited = &mut **self.visited.borrow_mut();
+        let goes_on = visited.is_empty();
+        if goes_on {
+            visited.begin_run(self.rec, true);
+        }
         self.db.rec_gbl_fwd_link_in(name, self.rec, visited);
+        if goes_on {
+            visited.end_run(self.rec);
+        }
     }
 }
 
@@ -1361,8 +1521,9 @@ impl<'a> InitHold<'a> {
     pub fn held<R>(&mut self, f: impl FnOnce(&HeldInstance<'_>) -> R) -> R {
         let gate = FrameGate::of_instance(self.db, self.rec);
         let frame = gate.frame(self.rec);
-        let mut visited = ProcStack::new();
+        let mut visited = ProcStack::of_hold(frame);
         let r = f(&HeldInstance::new(self.db, frame, &mut visited));
+        visited.end_hold(frame);
         super::field_io::emit_cycle_posts(&mut frame.write());
         r
     }
@@ -1383,8 +1544,9 @@ fn hold_for<R>(
 ) -> R {
     let gate = FrameGate::of_instance(db, rec);
     let frame = gate.frame(rec);
-    let mut visited = ProcStack::new();
+    let mut visited = ProcStack::of_hold(frame);
     let r = f(&HeldInstance::entry(db, frame, &mut visited));
+    visited.end_hold(frame);
     super::field_io::emit_cycle_posts(&mut frame.write());
     r
 }
@@ -1451,6 +1613,22 @@ impl AsyncDbHandle {
     ) -> bool {
         admits_cell_request(&self.inner)
             && crate::runtime::task::request_cell(priority, cell).is_ok()
+    }
+
+    /// C `iocshCmd(line)` called by device support, on the calling thread:
+    /// whether it returned 0. The thread holds no record and no runtime
+    /// runs on it. `false`, with nothing run, once the database is gone or
+    /// where it was made outside a runtime.
+    pub fn iocsh_cmd(&self, line: impl AsRef<[u8]>) -> bool {
+        use crate::server::iocsh::{IocShell, registry::CommandOutcome};
+        let Some(db) = self.db() else {
+            return false;
+        };
+        let Some(bridge) = db.inner.link_puts.network().cloned() else {
+            return false;
+        };
+        let outcome = IocShell::new(Arc::new(db), bridge).iocsh_cmd(line);
+        !matches!(outcome, Ok(CommandOutcome::Failed) | Err(_))
     }
 
     /// Whether a `callbackRequest` made now would run.
@@ -1771,8 +1949,9 @@ impl AsyncDbHandle {
         }
     }
 
-    /// C `scanOnce(prec)`: process `name` once, after the caller lets go of
-    /// it, with no Passive gate. No-op if the database is gone.
+    /// C `scanOnce(prec)`: process `name`, the caller's own record, once,
+    /// after the caller lets go of it, with no Passive gate
+    /// ([`PvDatabase::scan_once`]). No-op if the database is gone.
     pub fn scan_once(&self, name: &str) {
         if let Some(db) = self.db() {
             db.scan_once(name.as_bytes());
@@ -1946,7 +2125,7 @@ impl AsyncDbHandle {
             );
             return IoIntrRun::Owed;
         }
-        let scan_once = hold_for(&db, &rec, |held| {
+        let asks_behind = hold_for(&db, &rec, |held| {
             let action = f(held);
             {
                 let mut instance = held.rec.write();
@@ -1960,14 +2139,16 @@ impl AsyncDbHandle {
             match action {
                 IoIntrAction::Process => {
                     let _ = held.db_process(rec.name());
-                    false
+                    None
                 }
-                IoIntrAction::ScanOnce => true,
-                IoIntrAction::Skip => false,
+                // An event of its own: behind what `f` put, not behind the
+                // chains that came to the record.
+                IoIntrAction::ScanOnce => Some(held.visited.borrow().puts().clone()),
+                IoIntrAction::Skip => None,
             }
         });
-        if scan_once {
-            db.scan_once(rec.name().as_ref());
+        if let Some(puts) = asks_behind {
+            db.scan_once_behind(&rec, puts);
         }
         IoIntrRun::Ran
     }
@@ -4619,6 +4800,8 @@ impl PvDatabase {
             Self::arm_readback_callback(record_gate.frame(rec));
         }
 
+        visited.begin_run(record_gate.frame(rec), is_continuation);
+
         // NO `.await` may appear below this line while `_record_gate` is
         // live — see the module note on `process_record_with_links_body`.
         let parked = visited.parked();
@@ -4659,6 +4842,7 @@ impl PvDatabase {
         // The unwind. C `dbDbLink.c:521-526`, `if (claim_dst)
         // dbRec2Pvt(pdst)->procThread = NULL;` — after `dbProcess`, whatever
         // it returned.
+        visited.end_run(record_gate.frame(rec));
         visited.release(rec);
         result
     }
@@ -4676,9 +4860,13 @@ impl PvDatabase {
         name: &[u8],
         device_callback: bool,
     ) -> CaResult<()> {
+        let puts = self
+            .lookup_record(name)
+            .map(|(_, rec)| rec.came_with.puts())
+            .unwrap_or_default();
         self.run_process_frame(
             ProcessTarget::Name(name),
-            &mut ProcStack::new(),
+            &mut ProcStack::behind(puts),
             true,
             false,
             device_callback,
@@ -4817,6 +5005,7 @@ impl PvDatabase {
         if let Some(was) = pact_was {
             rec.restore_chain_pact(was);
         }
+        visited.comes_to(&rec);
         let gate = FrameGate::of_held(rec.lock_record());
         let frame = gate.frame(&rec);
         let name: &[u8] = rec.name();
@@ -4842,6 +5031,7 @@ impl PvDatabase {
             }
             frame.trace_exit();
         }
+        visited.end_run(frame);
         visited.release(&rec);
     }
 
@@ -5170,6 +5360,7 @@ impl PvDatabase {
     /// line and no `monitor()`; the record's own marks carry its posts, stamp
     /// and alarm reset.
     fn value_put_in(&self, name: &[u8], rec: InFrame<'_>, visited: &mut ProcStack) {
+        visited.begin_run(rec, true);
         let actions = rec.write().record.delayed_value_put();
         self.execute_process_actions_in(name, rec, actions, visited);
         super::field_io::emit_cycle_posts(&mut rec.write());
@@ -5184,6 +5375,7 @@ impl PvDatabase {
             instance.evaluate_alarms();
         }
         self.post_value_put_tail(rec, visited);
+        visited.end_run(rec);
     }
 
     /// [`Record::take_value_put_tail`](crate::server::record::Record::take_value_put_tail)
@@ -5585,6 +5777,7 @@ impl PvDatabase {
         {
             let mut tg = at.rec.write();
             if tg.notify_put_is_owned() || visited.holds(&at.rec) {
+                visited.comes_to(&at.rec);
                 tg.queue_notify_put(crate::server::record::DeferredNotify::ProcessGet {
                     notify,
                     requester,
@@ -5701,6 +5894,7 @@ impl PvDatabase {
         // `processCallback` holds `dbScanLock`: a link another client clears
         // in between would name a record outside that set.
         self.with_frame(&rec, |frame| {
+            visited.begin_run(frame, true);
             let (src_putf, parsed) = {
                 let inst = frame.read();
                 let parsed = inst
@@ -5725,6 +5919,7 @@ impl PvDatabase {
                     &mut visited,
                 );
             }
+            visited.end_run(frame);
         });
         // Release the initiator's own count (C `dbProcessNotify` holds one
         // count for the requester and drops it after issuing the put). The
@@ -7302,6 +7497,7 @@ impl PvDatabase {
         };
         if active {
             guard.release();
+            visited.refused = visited.puts.any();
             self.count_refused_active_entry(rec);
             return Ok(());
         }
@@ -8490,8 +8686,10 @@ impl PvDatabase {
                 // process() is a no-op for sub/aSub), so without this the main
                 // engine path — SCAN, event, CA-put-to-PP, FLNK — never ran the
                 // subroutine and VAL/VALA..VALU/OUTA..OUTU never updated.
+                let mut subroutine_pends = false;
                 if plan.runs_subroutine {
-                    cycle_status.record(instance.run_registered_subroutine()?);
+                    let pending = (!resumed).then_some(&mut subroutine_pends);
+                    cycle_status.record(instance.run_registered_subroutine(pending)?);
                 }
 
                 // Process, after pushing framework-owned common state
@@ -8505,7 +8703,12 @@ impl PvDatabase {
                 if let Some(deferred) = deferred_device_actions {
                     outcome.actions.extend(deferred);
                 }
-                let process_result = outcome.result;
+                let process_result = if subroutine_pends {
+                    // C `if (!pact && prec->pact) return 0;` (subRecord.c:150)
+                    crate::server::record::RecordProcessResult::AsyncPending
+                } else {
+                    outcome.result
+                };
                 let process_actions = crate::server::record::ProcessActions::from(outcome.actions);
                 // Captured before the `AsyncPendingNotify` `if let` below moves
                 // `process_result`; consulted after the monitor epilogue to defer
@@ -9130,22 +9333,6 @@ impl PvDatabase {
                         }
                     }
 
-                    // OEVT: queue the output event when the output fires — the
-                    // event-subsystem twin of the OUT write, gated by the SAME IVOA
-                    // Don't_drive veto (`skip_out`). C
-                    // `calcout`/`sCalcout`/`aCalcout` `execOutput` posts
-                    // `postEvent(epvt)` / `post_event(oevt)` right after `writeValue`
-                    // in every OUT-driving branch and never on Don't_drive;
-                    // `output_event()` folds in the record's own OOPT/calc-fail/ODLY
-                    // output-fire decision. Spawned (not inline) like
-                    // `dispatch_event_record` so the woken `SCAN="Event"` records run
-                    // on the callback path, not recursively inside this cycle.
-                    if !skip_out && plan.posts_output_event {
-                        if let Some(event_name) = instance.record.output_event() {
-                            self.request_event_post(event_name);
-                        }
-                    }
-
                     // OUT stage: soft channel -> link put, non-soft -> device.write()
                     // Must run BEFORE monitor() so MLST is not prematurely
                     // updated for async writes that return early.
@@ -9200,8 +9387,13 @@ impl PvDatabase {
                                     // where the dset writes nothing, is
                                     // `Completion::Put`'s and never this one.
                                     use super::links::AsyncPutStatus;
-                                    match self.put_out_async(rec, instance) {
+                                    match visited.stage(Some(rec.unframed()), |chain| {
+                                        self.put_out_async(rec, instance, chain)
+                                    }) {
                                         AsyncPutStatus::Taken => {
+                                            if plan.posts_output_event {
+                                                self.post_output_event(instance, visited);
+                                            }
                                             // `pact = TRUE`, and `process()`
                                             // returns before `monitor()`; the
                                             // put's callback completes the
@@ -9295,6 +9487,9 @@ impl PvDatabase {
                                         // The device's `DeviceDone` re-enters the record
                                         // on a callback band when the write lands, and
                                         // `complete_async_write` ends the cycle there.
+                                        if plan.posts_output_event {
+                                            self.post_output_event(instance, visited);
+                                        }
                                         instance.enter_pact_for_output();
                                         instance.device.give_back(dev);
                                         if rec.callbacks_owed() {
@@ -9535,6 +9730,9 @@ impl PvDatabase {
             && plan.dispatches_generic_multi_output
             && self.dispatch_multi_output_values(rec, src, skip_out, plan, visited)
         {
+            if plan.posts_output_event {
+                self.post_output_event(&rec.read(), visited);
+            }
             // C `process()` returns on the PACT `writeValue` left set.
             return ControlFlow::Continue(super::links::MultiOutDispatch {
                 went_async: true,
@@ -9569,7 +9767,25 @@ impl PvDatabase {
                 }
             }
         }
+        if plan.posts_output_event && !skip_out {
+            self.post_output_event(&rec.read(), visited);
+        }
         ControlFlow::Continue(dispatched)
+    }
+
+    /// OEVT, for a cycle that puts its output, once it has: C
+    /// `calcout`/`sCalcout`/`aCalcout` `execOutput` posts it right after
+    /// `writeValue`, whether or not that went PACT. `output_event()` folds in
+    /// the record's own OOPT/calc-fail/ODLY output-fire decision.
+    #[inline(never)]
+    fn post_output_event(
+        &self,
+        instance: &crate::server::record::RecordInstance,
+        visited: &ProcStack,
+    ) {
+        if let Some(event) = instance.output_event() {
+            self.request_event_post(event, visited.puts());
+        }
     }
 
     /// C `process()` past its outputs: `monitor()` with the FLNK resolve.
@@ -9724,7 +9940,7 @@ impl PvDatabase {
         };
         if plan.posts_software_event {
             guard.release();
-            self.dispatch_event_record(rec);
+            self.dispatch_event_record(rec, visited.puts());
         }
         let Some(FwdLink { flnk, rest }) = call else {
             return self.after_flnk(name, after, None, cycle_end, guard, visited);
@@ -10150,7 +10366,7 @@ impl PvDatabase {
         // 4.55. event record: post the named software event.
         if src.plan.posts_software_event {
             guard.release();
-            self.dispatch_event_record(rec);
+            self.dispatch_event_record(rec, visited.puts());
         }
 
         // The generic multi-output OUT writes (scalcout / acalcout OUT->OVAL)
@@ -10209,7 +10425,14 @@ impl PvDatabase {
             }
         };
         if needs_rpro {
-            self.scan_once(name);
+            self.scan_once_for_rpro(name, guard.rec);
+        }
+    }
+
+    fn scan_once_for_rpro(&self, name: &[u8], rec: InFrame<'_>) {
+        let puts = rec.unframed().came_with.puts();
+        if let Some((_, cell)) = self.lookup_record(name) {
+            self.scan_once_behind(&cell, puts);
         }
     }
 
@@ -10228,7 +10451,9 @@ impl PvDatabase {
                 notify,
             } => self.scan_forward_db(rec, target, putf, notify, visited),
             crate::server::record::record_instance::ForwardTarget::External => {
-                self.scan_forward_external(rec, ForwardLink::Flnk);
+                visited.stage(Some(rec.unframed()), |chain| {
+                    self.scan_forward_external(rec, ForwardLink::Flnk, chain)
+                });
             }
             crate::server::record::record_instance::ForwardTarget::None => {}
         }
@@ -10293,7 +10518,12 @@ impl PvDatabase {
     /// The link is read here, under the frame's shared borrow, and the lset
     /// is called under it: neither lset touches a record, and no parse is
     /// cloned for the dispatch.
-    pub(super) fn scan_forward_external(&self, rec: InFrame<'_>, link: ForwardLink) {
+    pub(super) fn scan_forward_external(
+        &self,
+        rec: InFrame<'_>,
+        link: ForwardLink,
+        chain: &mut Putting<'_>,
+    ) {
         let failed = {
             let instance = rec.read();
             let (field, link) = match link {
@@ -10305,7 +10535,7 @@ impl PvDatabase {
                 field,
             };
             link.external_forward()
-                .is_some_and(|fwd| self.scan_forward_external_pv(id, fwd).is_err())
+                .is_some_and(|fwd| self.scan_forward_external_pv(id, fwd, chain).is_err())
         };
         if failed {
             let mut instance = rec.write();
@@ -10927,7 +11157,7 @@ impl PvDatabase {
                 ProcessAction::ConsumeRpro => {
                     let rpro = std::mem::take(&mut rec.write().common.rpro);
                     if rpro != 0 {
-                        self.scan_once(record_name);
+                        self.scan_once_for_rpro(record_name, rec);
                     }
                 }
                 ProcessAction::WriteDbLinkNotify { link_field, value } => {
@@ -11129,6 +11359,7 @@ impl PvDatabase {
         if !visited.claim(rec.unframed()) {
             return Ok(()); // Already on this stack, skip
         }
+        visited.begin_run(rec, true);
         // To the end of the function: C clears `pact` after `recGblFwdLink`,
         // `leave_pact` below runs before it.
         let _in_process = rec.unframed().hold_in_process();
@@ -11250,11 +11481,6 @@ impl PvDatabase {
                 // so nothing here puts through OUT again, and C `execOutput`
                 // posted OEVT with it (calcoutRecord.c:613-650).
                 let output_made = instance.pact_wait() == Some(PactWait::Output);
-                if !skip_out && !output_made {
-                    if let Some(event_name) = instance.output_event() {
-                        self.request_event_post(event_name);
-                    }
-                }
 
                 let can_dev_write = rec.process_plan().can_device_write;
                 // Same single owner of the DTYP -> soft dset mapping as the
@@ -11337,6 +11563,9 @@ impl PvDatabase {
             }
             let waits =
                 self.dispatch_multi_output_values(rec, src, skip_out || output_made, plan, visited);
+            if plan.posts_output_event && !skip_out && !output_made {
+                self.post_output_event(&rec.read(), visited);
+            }
             if waits {
                 return Ok(());
             }
@@ -11402,7 +11631,7 @@ impl PvDatabase {
         let plan = rec.process_plan();
         // event record: post the named software event.
         if plan.posts_software_event {
-            self.dispatch_event_record(rec);
+            self.dispatch_event_record(rec, visited.puts());
         }
 
         // FLNK — the async-completion tail's copy of the same C path, through
@@ -11440,6 +11669,7 @@ impl PvDatabase {
 
         // The unwind for the seed above: this frame is leaving the stack, so
         // its marker goes with it (C `dbDbLink.c:521-526`).
+        visited.end_run(rec);
         visited.release(rec.unframed());
         Ok(())
     }
@@ -11481,6 +11711,8 @@ impl PvDatabase {
             super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
         ) {
             let _ = self.process_record_with_links_recursive_at(name, rec, visited);
+        } else {
+            visited.comes_to(rec);
         }
     }
 
@@ -11496,7 +11728,9 @@ impl PvDatabase {
     ///
     /// A fresh `visited` set starts a new process chain —
     /// the monitor event is an independent external trigger, like a scan,
-    /// not a continuation of an in-flight local chain.
+    /// not a continuation of an in-flight local chain. It stays behind the
+    /// `ca` puts of the chain that posted a local source's event: `dbCaTask`
+    /// has served what was queued before this `CA_DBPROCESS`.
     ///
     /// Private: [`ExternalCpProcess::run_worker`] is the only caller, so a
     /// link callback can request a process but never run one inline; it
@@ -11513,7 +11747,13 @@ impl PvDatabase {
         let Some(target) = target().or_else(|| process.look_joined(target)) else {
             return;
         };
-        self.process_one_cp_target(&target, &mut ProcStack::new());
+        let puts = process
+            .source
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|rec| rec.came_with())
+            .unwrap_or_default();
+        self.process_one_cp_target(&target, &mut ProcStack::behind(puts));
     }
 
     /// Apply the SIMM-mode OUTPUT redirect (the `writeValue` half of
@@ -11796,7 +12036,7 @@ impl PvDatabase {
     /// With no frame of its own on the chain, the record is claimed for the
     /// actions as C `processTarget` claims its source (`psrc->pact = TRUE`,
     /// `dbDbLink.c:457`), so a link they process that leads back to it finds
-    /// it active.
+    /// it active. The pass the put then starts goes on with their puts.
     pub(super) fn execute_process_actions(
         &self,
         record_name: &[u8],
@@ -11807,6 +12047,11 @@ impl PvDatabase {
         let claimed = visited.claim(rec);
         let gate = FrameGate::Taken(self.lock_instance(rec));
         self.execute_process_actions_in(record_name, gate.frame(rec), actions, visited);
+        if claimed && visited.rest.is_empty() && visited.puts.any() {
+            let frame = gate.frame(rec);
+            visited.leave_puts(frame);
+            visited.end_chain(frame);
+        }
         drop(gate);
         if claimed {
             visited.release(rec);
@@ -13905,6 +14150,22 @@ pub struct ExternalCpProcess {
     /// request. The pass looks again under this lock, so a join either
     /// sees the miss or precedes a look that finds the edge.
     missed: parking_lot::Mutex<bool>,
+    /// The local record the channel is to.
+    source: Option<std::sync::Weak<dyn EventSource>>,
+}
+
+/// What a link asks of the local record its channel is to. A trait: with the
+/// record's own type here, rustc's proof that a server's future is `Send`
+/// passes the recursion limit of the crate that spawns it
+/// (`epics-bridge-rs/tests/gateway_send_depth.rs`).
+trait EventSource: Send + Sync {
+    fn came_with(&self) -> ChainPuts;
+}
+
+impl EventSource for RecordCell {
+    fn came_with(&self) -> ChainPuts {
+        self.came_with.puts()
+    }
 }
 
 /// C `link_action`, and whether the link is on `workList`.
@@ -13988,7 +14249,14 @@ impl ExternalCpProcess {
             link: link.serial(),
             processes_holder: link.processes_holder(),
             missed: parking_lot::Mutex::new(false),
+            source: None,
         }
+    }
+
+    /// The link's channel is to a field of `rec`.
+    pub(super) fn with_source(mut self, rec: Option<&Arc<RecordCell>>) -> Self {
+        self.source = rec.map(|rec| Arc::downgrade(rec) as _);
+        self
     }
 
     /// Whether the link is a CP/CPP link, whose events process its holder.

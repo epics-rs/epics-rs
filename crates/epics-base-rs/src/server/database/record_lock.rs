@@ -380,11 +380,12 @@ use crate::server::record::RecordCell;
 use crate::server::record::record_instance::{HeldMut, RecordRef};
 
 use crate::runtime::sync::{
-    CMutex, MutexInfo, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
+    CMutex, HandOverMutex, MutexInfo, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
     UnlistedPriorityInheritanceMutex, mutex_report,
 };
 
 use super::PvDatabase;
+use super::link_put_queue::{LinkPutQueue, TargetsMove};
 use crate::types::RecordName;
 
 /// C's `lockSet` (`dbLockPvt.h:29-44`): the one mutex every member record
@@ -401,7 +402,7 @@ use crate::types::RecordName;
 #[repr(C)]
 pub(super) struct LockSet {
     /// C's `lockSet::lock` (`dbLockPvt.h:32`) — the mutex `dbScanLock` takes.
-    lock: PriorityInheritanceMutex<()>,
+    lock: HandOverMutex<PriorityInheritanceMutex<()>>,
     /// C's `lockSet::id` (`:33`). Assigned once by
     /// [`Registry::make_set`] and kept for the cell's whole life, free-list
     /// round trips included, exactly as C's is.
@@ -545,6 +546,12 @@ impl LockRecord {
         })
     }
 
+    /// Of a record with a lock set of its own.
+    #[cfg(test)]
+    pub(super) fn alone() -> Arc<Self> {
+        Self::new(new_set(0))
+    }
+
     /// Hint the lock set this record names and what its next cycle reads.
     #[inline(always)]
     pub(crate) fn prefetch_targets(&self) {
@@ -669,8 +676,14 @@ impl LockRecord {
         unsafe { &*p }
     }
 
-    fn store(&self, set: Set) {
+    fn store(&self, set: Set, _: &TargetsMove<'_>) {
         self.plock_set.store(Self::as_ptr(set), Ordering::Release);
+    }
+
+    /// Whether the two are in one set. Stable for one that holds off
+    /// [`TargetsMove`].
+    pub(super) fn shares_set_with(&self, other: &Self) -> bool {
+        std::ptr::eq(self.set(), other.set())
     }
 }
 
@@ -1009,7 +1022,7 @@ fn new_set(id: u64) -> Set {
     let mutex_addr = lock.registered_addr();
     Box::leak(Box::new(LockSet {
         id,
-        lock,
+        lock: HandOverMutex::new(lock),
         mutex_addr,
         owner: AtomicU64::new(0),
         depth: AtomicUsize::new(0),
@@ -1709,6 +1722,7 @@ struct Registry {
     /// move records out of, and re-reads it under the registry lock: equal
     /// means the sets it holds are the sets those records are still behind.
     revision: u64,
+    link_puts: Arc<LinkPutQueue>,
 }
 
 /// How a database's records are spread over sets. Before
@@ -1751,6 +1765,7 @@ impl Default for Registry {
             link_added: HashMap::new(),
             links_added: 0,
             revision: 0,
+            link_puts: Arc::default(),
         }
     }
 }
@@ -1866,7 +1881,7 @@ impl Registry {
         if Arc::ptr_eq(&existing, lr) {
             return;
         }
-        lr.store(existing.set());
+        lr.store(existing.set(), &self.link_puts.targets_move());
         self.of_record.insert(RecordName::from(name), lr.clone());
         self.revision += 1;
     }
@@ -1889,11 +1904,12 @@ impl Registry {
     /// [`PvDatabase::gather_lock_sets`] holds the one record's it moves.
     fn place(&mut self, names: impl IntoIterator<Item = RecordName>, set: Set) {
         self.revision += 1;
+        let moving = self.link_puts.targets_move();
         for name in names {
             match self.of_record.get(&name) {
                 Some(lr) => {
                     let old = lr.set();
-                    lr.store(set);
+                    lr.store(set, &moving);
                     if !std::ptr::eq(old, set) {
                         old.forward_owed(lr, set);
                     }
@@ -2334,6 +2350,17 @@ pub(crate) struct RecordLockRegistry {
 }
 
 impl RecordLockRegistry {
+    /// For the database whose external puts are `link_puts`.
+    pub(super) fn beside(link_puts: Arc<LinkPutQueue>) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(Registry {
+                link_puts,
+                ..Registry::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.inner
             .lock()
@@ -2395,6 +2422,7 @@ impl PvDatabase {
         }
         let mut next = Registry {
             partition: Partition::Built,
+            link_puts: self.inner.link_puts.clone(),
             ..Registry::default()
         };
         // C's `forEachRecord` order, which is both the order sets are minted
@@ -2428,15 +2456,17 @@ impl PvDatabase {
                 next.merge(&record, &partner);
             }
         }
+        let moving = self.inner.link_puts.targets_move();
         for (name, lr) in registry.of_record.drain() {
             // A name that is no record keeps no cell; its locker re-checks.
             if let Some(cell) = next.of_record.get_mut(&name) {
                 let set = cell.set();
-                lr.store(set);
+                lr.store(set, &moving);
                 unbuilt.forward_owed(&lr, set);
                 *cell = lr;
             }
         }
+        drop(moving);
         *registry = next;
     }
 
@@ -3159,6 +3189,7 @@ impl MembershipHold<'_> {
         // must not reach its cell, which stays behind that set. A handle made
         // later would need the map to still answer the name.
         let left = self.left.take();
+        let moved = self.seed.is_some();
         if self.rebind && (self.built || left.is_some()) {
             // The sweep takes sets one at a time, so out of id order unless
             // all of them are held.
@@ -3184,6 +3215,9 @@ impl MembershipHold<'_> {
                 .record_locks
                 .lock()
                 .repartition(&seed, &adjacency, &self.region);
+        }
+        if moved {
+            self.db.link_targets_moved();
         }
     }
 }
@@ -6318,5 +6352,40 @@ mod tests {
             "the frame released the set"
         );
         drop(hold);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_get_of_a_held_record_go_on() {
+        use crate::server::records::ai::AiRecord;
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let db = PvDatabase::new();
+        for (name, value) in [("HO:HELD", 1.0), ("HO:FREE", 2.0)] {
+            ready(db.add_record(name, Box::new(AiRecord::new(value)))).expect("add_record");
+        }
+        db.build_lock_sets();
+        let get = |name: &'static str| {
+            let db = db.clone();
+            move || db.get_pv(name).unwrap().to_f64()
+        };
+        let (free, held) = (get("HO:FREE"), get("HO:HELD"));
+
+        let holding = db.lock_record("HO:HELD");
+        let (answers, answered) = std::sync::mpsc::channel();
+        let waiting = one.spawn(async move {
+            tokio::spawn(async move { answers.send(free()).unwrap() });
+            held()
+        });
+        assert_eq!(
+            answered.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(Some(2.0)),
+            "the task behind the waiting get ran while the record was held"
+        );
+        assert!(!waiting.is_finished());
+        drop(holding);
+        assert_eq!(one.block_on(waiting).unwrap(), Some(1.0));
     }
 }

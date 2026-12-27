@@ -31,14 +31,15 @@ fn only_an_entry_from_a_thread_without_the_core_passes_the_gate() {
         }),
     );
     capture_stderr();
-    core.timer_callback();
+    common::timer_callback(&core);
     {
         let _held = core.lock();
-        core.timer_callback();
+        common::timer_callback(&core);
         core.write_callback(StreamIoStatus::StreamIoSuccess);
     }
+    let run = core.lock().run_id();
     std::thread::scope(|s| {
-        s.spawn(|| core.exec_callback(StreamIoStatus::StreamIoSuccess));
+        s.spawn(|| core.exec_callback(run, StreamIoStatus::StreamIoSuccess));
     });
     let out = String::from_utf8_lossy(&take_captured()).into_owned();
     assert_eq!(gated.load(Ordering::SeqCst), 2);
@@ -131,7 +132,7 @@ type EntryCase = (&'static str, fn(&Core), &'static str);
 const ENTRIES: [EntryCase; 2] = [
     (
         "timer",
-        |core| core.timer_callback(),
+        |core| common::timer_callback(core),
         "StreamCore::timerCallback(rec)",
     ),
     (
@@ -215,4 +216,30 @@ fn an_asynchronous_connect_passes_a_run_start_at_the_gate() {
             "restart {restart}: {out}"
         );
     }
+}
+
+/// The end of a command is its own run's: the next run waits for its own.
+#[test]
+fn a_command_ending_after_its_run_answers_no_other() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x.proto"), "p { exec \"c\"; }\n").unwrap();
+    protocol::set_path(Some(dir.path().to_str().unwrap()));
+    let core = StreamCoreLock::new("rec", |_| TestHooks::default());
+    assert!(core.attach_bus("P", 0, "").0);
+    assert!(common::parse(&core, "x.proto", b"p"));
+    let start = || {
+        assert!(core.start_protocol(StartMode::StartNormal));
+        core.lock().run_id()
+    };
+    let first = start();
+    core.lock().finish_protocol(ProtocolResult::Abort);
+    let second = start();
+    core.exec_callback(first, StreamIoStatus::StreamIoSuccess);
+    assert!(core.lock().running());
+    core.exec_callback(second, StreamIoStatus::StreamIoSuccess);
+    assert!(!core.lock().running());
 }

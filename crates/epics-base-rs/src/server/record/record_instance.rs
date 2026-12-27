@@ -2945,7 +2945,7 @@ pub struct RecordCell {
     /// put the record's own processing makes.
     in_process: AtomicBool,
     /// A `scanOnce` of this record waits on the ring ([`Self::queue_once`]).
-    once_queued: AtomicBool,
+    once: crate::server::database::OnceRequest,
     /// How many dset calls hold this record lent, its device out
     /// ([`Self::lend_to_dset`]). Touched only by the set's holder, as
     /// `borrow` is.
@@ -2953,6 +2953,15 @@ pub struct RecordCell {
     /// This record's slot in the database's record table, given at
     /// registration; `None` for a cell no database registered.
     index: Option<crate::server::database::RecordIdx>,
+    /// The puts of the run that left this record active, of its device's holds
+    /// or of its `special()`, for what follows
+    /// ([`crate::server::database::ProcStack::begin_run`]).
+    pub(crate) chain_puts: crate::server::database::LeftPuts,
+    /// The puts of the chains that have come to this record, for the runs asked
+    /// for in their wake: its own, or a local CP link's whose event the chain
+    /// posted.
+    pub(crate) came_with: crate::server::database::KeptPuts,
+    pub(crate) own_run: crate::server::database::OwnRun,
     /// C `dbCommon::rdes` — the record type's description, reachable without
     /// a borrow of the record because a cell's type never changes. What a
     /// link target's field address ([`FieldAddr`]) is resolved against.
@@ -3742,13 +3751,22 @@ impl Drop for PactHold<'_> {
 /// A record's place on the `scanOnce` ring, from [`RecordCell::queue_once`]:
 /// given up when the process it was queued for starts, or when the ring
 /// refuses or discards it.
-pub(crate) struct OnceTicket(Arc<RecordCell>);
+pub(crate) struct OnceTicket(Option<Arc<RecordCell>>);
+
+impl OnceTicket {
+    /// The process starts, behind the puts of the runs that asked for it.
+    pub(crate) fn start(mut self) -> crate::server::database::ChainPuts {
+        self.give_up()
+    }
+
+    fn give_up(&mut self) -> crate::server::database::ChainPuts {
+        self.0.take().map(|rec| rec.once.take()).unwrap_or_default()
+    }
+}
 
 impl Drop for OnceTicket {
     fn drop(&mut self) {
-        // A read-modify-write, so the process that starts after this sees
-        // what each request merged into it wrote before asking.
-        self.0.once_queued.swap(false, Ordering::AcqRel);
+        self.give_up();
     }
 }
 
@@ -3799,8 +3817,11 @@ impl RecordCell {
     /// Claim this record's place on the `scanOnce` ring, or `None` while a
     /// process queued for it has yet to start: that one starts after this
     /// request and serves it.
-    pub(crate) fn queue_once(self: &Arc<Self>) -> Option<OnceTicket> {
-        (!self.once_queued.swap(true, Ordering::AcqRel)).then(|| OnceTicket(self.clone()))
+    pub(crate) fn queue_once(
+        self: &Arc<Self>,
+        puts: crate::server::database::ChainPuts,
+    ) -> Option<OnceTicket> {
+        self.once.ask(puts).then(|| OnceTicket(Some(self.clone())))
     }
 
     /// Whether this thread is inside the record: it holds the record's set
@@ -3930,8 +3951,11 @@ impl RecordCell {
             takes_forwards: AtomicBool::new(true),
             chain_pact: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
-            once_queued: AtomicBool::new(false),
+            once: Default::default(),
             lent: std::sync::atomic::AtomicU32::new(0),
+            chain_puts: Default::default(),
+            came_with: Default::default(),
+            own_run: Default::default(),
             string_typed: std::sync::atomic::AtomicU64::new(string_typed_mask(&instance)),
             cvt_pending_more: (0..dbaddr_counts.len().saturating_sub(1) / 64)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -9141,7 +9165,12 @@ impl RecordInstance {
     }
 
     /// C `(*psubroutine)(prec)`, for INAM at init and SNAM in `do_sub`.
-    pub(crate) fn call_subroutine(&mut self, sub: &Subroutine) -> CaResult<i64> {
+    /// `pending` is the context's.
+    pub(crate) fn call_subroutine(
+        &mut self,
+        sub: &Subroutine,
+        pending: Option<&mut bool>,
+    ) -> CaResult<i64> {
         match sub {
             Subroutine::Plain(f) => f(&mut *self.record),
             Subroutine::Context(f) => {
@@ -9149,6 +9178,7 @@ impl RecordInstance {
                     name: &self.name,
                     db: &self.cold.db,
                     pvt: &mut self.cold.subroutine_pvt,
+                    pending,
                 };
                 f(&mut *self.record, &mut ctx)
             }
@@ -12305,8 +12335,15 @@ impl RecordInstance {
         self.suppress_subroutine_run |= self.monitor_plan.subroutine_kind.is_some();
     }
 
-    pub(crate) fn run_registered_subroutine(&mut self) -> CaResult<crate::error::DbResult> {
-        let outcome = self.run_subroutine_body();
+    /// `pending` is set when the routine left the record active
+    /// ([`SubroutineContext::pend`]); `None` in the pass that ends the cycle.
+    ///
+    /// [`SubroutineContext::pend`]: crate::server::database::SubroutineContext::pend
+    pub(crate) fn run_registered_subroutine(
+        &mut self,
+        pending: Option<&mut bool>,
+    ) -> CaResult<crate::error::DbResult> {
+        let outcome = self.run_subroutine_body(pending);
         // A subroutine that errored out has no C counterpart (a C subroutine
         // returns a `long`); it is a failed cycle, so it takes the non-zero
         // arm — no outputs.
@@ -12333,7 +12370,7 @@ impl RecordInstance {
     /// every `do_sub` exit — empty SNAM, unregistered SNAM, the subroutine's
     /// own return — publishes its status as aSub's VAL from this one site, and
     /// only the pre-`do_sub` skip (a failed `fetch_values`) leaves VAL alone.
-    fn run_subroutine_body(&mut self) -> CaResult<i64> {
+    fn run_subroutine_body(&mut self, pending: Option<&mut bool>) -> CaResult<i64> {
         // aSub `LFLG=READ`: a `SUBL` re-resolution that found a bad/unregistered
         // name (C `fetch_values` -> `S_db_BadSub`) or failed to read the link
         // signals "skip do_sub this cycle" — C `process` runs `do_sub` only on
@@ -12352,7 +12389,7 @@ impl RecordInstance {
             return Ok(SUBROUTINE_STATUS_SKIPPED);
         };
 
-        let status = self.do_sub(kind)?;
+        let status = self.do_sub(kind, pending)?;
 
         // aSub publishes the status as VAL (C `aSubRecord.c:224`
         // `prec->val = status`). The subroutine's computed outputs live in
@@ -12385,7 +12422,7 @@ impl RecordInstance {
     /// The raise is per-cycle, not a one-shot init diagnostic: C `iocInit`
     /// discards `init_record`'s status (iocInit.c:569-570), so the record loads
     /// and scans and every process cycle re-raises BAD_SUB/INVALID.
-    fn do_sub(&mut self, kind: SubroutineKind) -> CaResult<i64> {
+    fn do_sub(&mut self, kind: SubroutineKind, pending: Option<&mut bool>) -> CaResult<i64> {
         use crate::server::recgbl::{self, alarm_status};
 
         // Clone the Arc so the borrow on `self.subroutine` is released
@@ -12409,7 +12446,7 @@ impl RecordInstance {
             });
         };
         // C `do_sub` returns the subroutine's `long` status.
-        let status = self.call_subroutine(&sub_fn)?;
+        let status = self.call_subroutine(&sub_fn, pending)?;
 
         // A negative status raises SOFT_ALARM at the record's BRSV severity
         // (C `do_sub`: `if (status < 0) recGblSetSevr(SOFT_ALARM,
@@ -13767,9 +13804,12 @@ mod record_cell_layout_tests {
             takes_forwards,
             chain_pact,
             in_process,
-            once_queued,
+            once,
             lent,
             index,
+            chain_puts,
+            came_with,
+            own_run,
             rdes,
             slots,
             put_facts,

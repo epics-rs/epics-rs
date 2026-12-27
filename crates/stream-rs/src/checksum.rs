@@ -440,9 +440,9 @@ impl StreamFormatConverter for ChecksumConverter {
             2 * c.bytes as usize
         } else {
             c.bytes as usize
-        } as isize;
+        };
 
-        if (input.length().wrapping_sub(cursor) as isize) < expected_length {
+        if input.length().saturating_sub(cursor) < expected_length {
             debug!(
                 b"ChecksumConverter ",
                 c.name,
@@ -518,7 +518,7 @@ impl StreamFormatConverter for ChecksumConverter {
             // decimal
             let mut sumin: u32 = 0;
             let mut i = 0;
-            while (i as isize) < expected_length {
+            while i < expected_length {
                 let inchar = byte(i);
                 if !inchar.is_ascii_digit() {
                     break;
@@ -530,7 +530,7 @@ impl StreamFormatConverter for ChecksumConverter {
                 debug!(format!(
                     "ChecksumConverter {}: Input {sumin:0i$} does not match checksum {sum:0e$}\n",
                     c.name,
-                    e = expected_length as usize
+                    e = expected_length
                 ));
                 return -1;
             }
@@ -559,7 +559,7 @@ impl StreamFormatConverter for ChecksumConverter {
                 }
             }
         }
-        expected_length
+        expected_length as isize
     }
 }
 

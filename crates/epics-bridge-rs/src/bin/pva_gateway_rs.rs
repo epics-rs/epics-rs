@@ -1147,7 +1147,7 @@ async fn run_from_config(
         gw.upstream_count(),
         gw.downstream_count()
     );
-    if let Err(e) = tokio::signal::ctrl_c().await {
+    if let Err(e) = epics_base_rs::runtime::signal::ctrl_c().await {
         epics_base_rs::stderr_println!("pva-gateway-rs: signal wait failed: {e}");
     }
     gw.stop_all();

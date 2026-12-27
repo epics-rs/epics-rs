@@ -21,9 +21,11 @@ use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
 use raw_ca::scripted::Server;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(tokio_backend)]
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
 
 const DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/");
@@ -90,32 +92,32 @@ fn start_on(ioc: &Arc<PvDatabase>, b: &str, mono: &str) -> SeqThreadId {
 
 /// The records of both banks on `builder`, no program running.
 async fn pf4_ioc(builder: IocBuilder, hw: &str, extra: &str) -> (Arc<PvDatabase>, ScanOwner) {
-    let p = macros(&[("P", "PF:"), ("H", "pf:"), ("A", "A"), ("B", "B")]);
-    let ioc = builder
-        .register_record_type("transform", || Box::new(TransformRecord::default()))
-        .register_record_type("busy", || Box::new(BusyRecord::default()))
-        .db_string(hw, &macros(&[]))
-        .unwrap()
-        .db_file(&format!("{DB}pf4common.db"), &p)
-        .unwrap()
-        .db_file(
-            &format!("{DB}pf4bank.db"),
-            &macros(&[("P", "PF:"), ("H", "pf:"), ("B", "A")]),
-        )
-        .unwrap()
-        .db_file(
-            &format!("{DB}pf4bank.db"),
-            &macros(&[("P", "PF:"), ("H", "pf:"), ("B", "B")]),
-        )
-        .unwrap()
-        .db_string(extra, &macros(&[]))
-        .unwrap()
+    let ioc = with_banks(builder, "PF:", hw, extra)
         .build_served()
         .await
         .unwrap()
         .0;
     let scan = ScanOwner::start(ioc.clone());
     (ioc, scan)
+}
+
+/// `builder` with `hw`, both banks and `extra`, all under `p`.
+fn with_banks(builder: IocBuilder, p: &str, hw: &str, extra: &str) -> IocBuilder {
+    let of = |more: &[(&str, &str)]| macros(&[&[("P", p), ("H", "pf:")], more].concat());
+    let at_p = |records: &str| records.replace("PF:", p);
+    builder
+        .register_record_type("transform", || Box::new(TransformRecord::default()))
+        .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .db_string(&at_p(hw), &macros(&[]))
+        .unwrap()
+        .db_file(&format!("{DB}pf4common.db"), &of(&[("A", "A"), ("B", "B")]))
+        .unwrap()
+        .db_file(&format!("{DB}pf4bank.db"), &of(&[("B", "A")]))
+        .unwrap()
+        .db_file(&format!("{DB}pf4bank.db"), &of(&[("B", "B")]))
+        .unwrap()
+        .db_string(&at_p(extra), &macros(&[]))
+        .unwrap()
 }
 
 async fn settle() {
@@ -387,39 +389,20 @@ async fn a_display_bit_put_leaves_the_hardware_bit() {
 }
 
 /// `PVPUT` is `pvPut(var, SYNC)` (`seqPVmacros.h:167-171`): `filterPos` puts
-/// `b1` and waits for it before `displayBit1` (`pf4.st:350`). With `b1` a
-/// `busy` left set, `displayBit1` stays 0 while the put is pending, and
-/// the busy reset completes it. `A2`-`A4` are processed at init, so taking
-/// them out posts nothing: a first process posts its alarm change, which
-/// can land after `efClear(b2_mon)`..`efClear(b4_mon)`, in C as here, and
-/// send `idle` on to `filterBits`.
+/// `b1` and waits for it before `displayBit1` (`pf4.st:350`): with the put
+/// held, `displayBit1` stays 0.
 #[epics_base_rs::epics_test]
 async fn filter_pos_waits_for_a_bit_put_before_its_display_bit() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let hw = r#"
-record(busy, "PF:A1") {}
-record(bo, "PF:A2") { field(VAL, "0") field(PINI, "YES") }
-record(bo, "PF:A3") { field(VAL, "0") field(PINI, "YES") }
-record(bo, "PF:A4") { field(VAL, "0") field(PINI, "YES") }
-record(ao, "PF:mono") { field(VAL, "10") }
-"#;
-    let f = boot_on(hw, "").await;
-    let (_, bits) = bank();
-    let pos = numInArray(16, &bits, 1);
-    put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(pos as u16)).await;
+    let f = boot_on(HELD, BANKCTL).await;
+    hold(&f.ioc).await;
     settle().await;
-    assert_eq!(f64_of(&f.ioc, "PF:A1").await, 1.0);
     assert_eq!(f64_of(&f.ioc, "PF:pf:displayBit1A").await, 0.0);
-    // A notify put here would join PF:A1's restart list behind the pending
-    // SYNC put and never land (dbNotify.c:213-220); an operator put does.
-    f.ioc
-        .put_record_field_from_ca_no_notify("PF:A1", "VAL", EpicsValue::Enum(0))
-        .await
-        .unwrap();
-    settle().await;
-    assert_eq!(f64_of(&f.ioc, "PF:pf:displayBit1A").await, 1.0);
+    put_all(&f.ioc, &[RELEASE]).await;
+    let shown = async || f64_of(&f.ioc, "PF:pf:displayBit1A").await;
+    assert_eq!(once(shown, 1.0).await, 1.0);
     seq_stop(f.tid);
 }
 
@@ -688,13 +671,14 @@ async fn a_nan_from_the_mono_keeps_it_followed() {
     seq_stop(f.tid);
 }
 
-/// Blade 1 of bank A is a `busy`: a position with it in holds the program in
-/// its put until [`let_go`].
+/// A position with blade 1 of bank A in holds the program in its put until
+/// [`let_go`].
 const HELD: &str = r#"
-record(busy, "PF:A1") {}
-record(bo, "PF:A2") { field(VAL, "0") field(PINI, "YES") }
-record(bo, "PF:A3") { field(VAL, "0") field(PINI, "YES") }
-record(bo, "PF:A4") { field(VAL, "0") field(PINI, "YES") }
+record(bo, "PF:A1") { field(OUT, "PF:hold PP") }
+record(busy, "PF:hold") {}
+record(bo, "PF:A2") {}
+record(bo, "PF:A3") {}
+record(bo, "PF:A4") {}
 record(ao, "PF:mono") { field(VAL, "10") }
 "#;
 
@@ -717,9 +701,7 @@ async fn hold(ioc: &Arc<PvDatabase>) -> DbSubscription {
 
 /// Bank A's program goes on, and has looked at all that was put before.
 async fn let_go(ioc: &PvDatabase, bankctl: &mut DbSubscription) {
-    ioc.put_record_field_from_ca_no_notify("PF:A1", "VAL", EpicsValue::Enum(0))
-        .await
-        .unwrap();
+    put_all(ioc, &[RELEASE]).await;
     calculated(bankctl).await;
 }
 
@@ -830,22 +812,22 @@ an_operators_energy_among! {
         [(MONO, 10.001), (MONO, 10.002), (TYPED, 10.001), (MONO, 10.003)] => 10.001,
 }
 
-/// An `E:local` whose `displayEnergy` the full queue may have lost follows
-/// the mono; the next one is judged as ever.
+/// More of them at once than the program's queue holds: an `E:local` whose
+/// `displayEnergy` it may have lost follows the mono, and the next one is
+/// judged as ever.
 #[epics_base_rs::epics_test]
-async fn a_full_queue_of_energies_follows_the_mono() {
+async fn many_steps_of_the_mono_at_once_are_followed() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_on(HELD, BANKCTL).await;
-    let mut bankctl = hold(&f.ioc).await;
+    let f = boot().await;
     let kev = |n: i32| 10.0 + f64::from(n) * 0.001;
     for n in 1..=150 {
         show(&f.ioc, kev(n)).await;
+        local(&f.ioc, kev(n)).await;
     }
-    local(&f.ioc, kev(120)).await;
-    let_go(&f.ioc, &mut bankctl).await;
-    assert_eq!(energy(&f.ioc).await, (1.0, kev(120)));
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (1.0, kev(150)));
     local(&f.ioc, 20.0).await;
     let read = async || energy(&f.ioc).await;
     assert_eq!(once(read, (0.0, 20.0)).await, (0.0, 20.0));
@@ -1148,6 +1130,16 @@ async fn bank_a(ioc: &PvDatabase) -> Bank {
     (energy(ioc).await, pos, blades(ioc).await)
 }
 
+/// The bank goes off. A step of the program that has read the bank as on just
+/// before puts it on again, as in C: then once more.
+async fn bank_off(ioc: &PvDatabase, tid: SeqThreadId) {
+    let is_off = async || {
+        put_all(ioc, &[BANK_OFF]).await;
+        seq_current_state(tid) == Some("bankOff")
+    };
+    assert!(once(is_off, true).await);
+}
+
 /// An operator makes `puts` one by one before the mono's first value: from
 /// the start on, or once the bank `goes_on`. The bank ends with `want`.
 ///
@@ -1170,9 +1162,8 @@ async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)],
     let tid = start_on(&ioc, "A", "m");
     let state = async || seq_current_state(tid);
     if goes_on {
-        put(&ioc, "PF:pf:bankA", EpicsValue::Enum(0)).await;
-        assert_eq!(once(state, Some("bankOff")).await, Some("bankOff"));
-        put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
+        bank_off(&ioc, tid).await;
+        put_all(&ioc, &[BANK_ON]).await;
     }
     if mono == Mono::Mute {
         drop(server.monitored("m").await);
@@ -1202,6 +1193,8 @@ const POSITION_5: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(5));
 const ENERGY_20: (&str, EpicsValue) = ("PF:pf:E:local", EpicsValue::Double(20.0));
 const MONO_ON: (&str, EpicsValue) = ("PF:pf:useMono", EpicsValue::Enum(1));
 const MONO_OFF: (&str, EpicsValue) = ("PF:pf:useMono", EpicsValue::Enum(0));
+const BANK_ON: (&str, EpicsValue) = ("PF:pf:bankA", EpicsValue::Enum(1));
+const BANK_OFF: (&str, EpicsValue) = ("PF:pf:bankA", EpicsValue::Enum(0));
 
 macro_rules! before_the_mono {
     ($goes_on:literal: $($name:ident: $mono:ident, $puts:expr => $want:expr,)*) => {$(
@@ -1470,8 +1463,7 @@ async fn puts_with_the_bank_off(saved: &str, puts: &[(&str, EpicsValue)], want: 
     let tid = start(&ioc, "A");
     let state = async || seq_current_state(tid);
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
-    let bank = |on| ("PF:pf:bankA", EpicsValue::Enum(on));
-    for put in [&[bank(0)], puts, &[MONO_12, bank(1)]].concat() {
+    for put in [&[BANK_OFF], puts, &[MONO_12, BANK_ON]].concat() {
         put_all(&ioc, &[put]).await;
         settle().await;
     }
@@ -1587,8 +1579,8 @@ impl Blade {
 
 /// `puts` made while the program waits for the IOC of blade 4.
 #[cfg(tokio_backend)]
-async fn puts_with_blade_4_away(puts: &[(&str, EpicsValue)], want: Bank) {
-    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", "").await else {
+async fn puts_with_blade_4_away(saved: &str, puts: &[(&str, EpicsValue)], want: Bank) {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", saved).await else {
         return;
     };
     for (pv, v) in puts {
@@ -1606,13 +1598,30 @@ async fn puts_with_blade_4_away(puts: &[(&str, EpicsValue)], want: Bank) {
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_blade_while_another_ones_ioc_is_away_stays() {
-    puts_with_blade_4_away(&[BLADE_1], ((1.0, 10.0), 1.0, 0b0001)).await;
+    puts_with_blade_4_away("", &[BLADE_1], ((1.0, 10.0), 1.0, 0b0001)).await;
 }
 
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_position_behind_a_blade_while_another_ones_ioc_is_away_is_taken() {
-    puts_with_blade_4_away(&[BLADE_1, POSITION_5], ((1.0, 10.0), 5.0, 0b0101)).await;
+    puts_with_blade_4_away("", &[BLADE_1, POSITION_5], ((1.0, 10.0), 5.0, 0b0101)).await;
+}
+
+#[cfg(tokio_backend)]
+const SAVED_MONO_OFF: &str = r#"record(bo, "PF:pf:useMono") { field(VAL, "0") }"#;
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn use_mono_on_behind_an_energy_while_a_blades_ioc_is_away_follows_the_mono() {
+    let puts = [ENERGY_20, MONO_ON];
+    puts_with_blade_4_away(SAVED_MONO_OFF, &puts, ((1.0, 10.0), 0.0, 0)).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn an_energy_behind_use_mono_on_while_a_blades_ioc_is_away_stays() {
+    let puts = [MONO_ON, ENERGY_20];
+    puts_with_blade_4_away(SAVED_MONO_OFF, &puts, ((0.0, 20.0), 0.0, 0)).await;
 }
 
 /// Nobody moved it: the saved position counts.
@@ -1655,8 +1664,10 @@ async fn around_a_restart(steps: &[Step], want: Bank, in_: bool) {
     let mut blade = Blade::start(port, 4, 1).await;
     let state = async || seq_current_state(tid);
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
-    let on = ("PF:pf:bankA", EpicsValue::Enum(1));
-    for step in steps.iter().chain(&[Step::Put(MONO_12), Step::Put(on)]) {
+    for step in steps
+        .iter()
+        .chain(&[Step::Put(MONO_12), Step::Put(BANK_ON)])
+    {
         match step {
             Step::Put(put) => put_all(&ioc, std::slice::from_ref(put)).await,
             Step::Hand(val) => {
@@ -1854,4 +1865,356 @@ async fn a_position_past_15_just_before_the_first_calculation_is_passed_over() {
 async fn a_position_during_the_first_calculation_is_taken() {
     let rec = r#"mbbo, "PF:pf:fPosA""#;
     a_position_in_the_first_calculation(rec, 5, ((1.0, 12.0), 5.0, 0b0101)).await;
+}
+
+/// `fPosA` has shown the blade by then: a put of what it is already posts
+/// nothing.
+#[epics_base_rs::epics_test]
+async fn the_saved_position_during_the_first_calculation_is_taken() {
+    let rec = r#"mbbo, "PF:pf:fPosA""#;
+    a_position_in_the_first_calculation(rec, 0, ((1.0, 12.0), 0.0, 0)).await;
+}
+
+/// A bank as its records and its blades are to be, its mono at 10 keV. The
+/// newest counts of a position and a move of the blades, and of an energy and
+/// the mono; a PV that connects asks for nothing.
+struct Asked {
+    seed: u64,
+    use_mono: bool,
+    /// An energy, by an operator: `useMono` goes off for it.
+    typed: bool,
+    local: f64,
+    bank: bool,
+    pos: u8,
+    blades: u8,
+    by_hand: bool,
+    log: String,
+}
+
+/// What comes next, `Restart` that of blade 4's IOC.
+enum Input {
+    Put(&'static str, EpicsValue),
+    Blade4,
+    Restart,
+}
+
+impl Asked {
+    fn new(seed: u64) -> Self {
+        let mut new = Self {
+            seed,
+            use_mono: true,
+            typed: false,
+            local: 0.0,
+            bank: true,
+            pos: 0,
+            blades: 0,
+            by_hand: false,
+            log: format!("seed {seed}:"),
+        };
+        new.use_mono = new.pick(2) == 1;
+        new.pos = new.pick(16);
+        new
+    }
+
+    fn saved(&self) -> String {
+        let (on, pos) = (u8::from(self.use_mono), self.pos);
+        format!(
+            r#"{SAVED_ON}
+record(bo, "PF:pf:useMono") {{ field(VAL, "{on}") }}
+record(mbbo, "PF:pf:fPosA") {{ field(VAL, "{pos}") }}
+"#
+        )
+    }
+
+    fn pick(&mut self, of: u8) -> u8 {
+        self.seed = self
+            .seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.seed >> 33) % u64::from(of)) as u8
+    }
+
+    /// An input, blade 4 and its IOC only while that is `up`.
+    fn next(&mut self, up: bool) -> Input {
+        let input = match self.pick(if up { 6 } else { 5 }) {
+            0 => {
+                let n = self.pick(if up { 4 } else { 3 });
+                self.blades ^= 1 << n;
+                self.by_hand = true;
+                let val = EpicsValue::Enum(u16::from(self.blades >> n & 1));
+                match n {
+                    0 => Input::Put("PF:A1", val),
+                    1 => Input::Put("PF:A2", val),
+                    2 => Input::Put("PF:A3", val),
+                    _ => Input::Blade4,
+                }
+            }
+            1 => {
+                self.pos = (self.pos + 1 + self.pick(15)) % 16;
+                self.by_hand = false;
+                Input::Put("PF:pf:fPosA", EpicsValue::Enum(self.pos.into()))
+            }
+            2 => {
+                self.local = self.local.max(10.0) + 1.0;
+                self.typed |= self.use_mono && self.bank;
+                Input::Put("PF:pf:E:local", EpicsValue::Double(self.local))
+            }
+            3 => {
+                self.use_mono = !self.use_mono;
+                self.typed &= !self.use_mono;
+                Input::Put("PF:pf:useMono", EpicsValue::Enum(self.use_mono.into()))
+            }
+            4 => {
+                self.bank = !self.bank;
+                Input::Put("PF:pf:bankA", EpicsValue::Enum(self.bank.into()))
+            }
+            _ => Input::Restart,
+        };
+        let name = match &input {
+            Input::Put(pv, v) => format!(" {pv}={}", v.to_f64().unwrap()),
+            Input::Blade4 => format!(" blade 4={}", self.blades >> 3),
+            Input::Restart => " restart".into(),
+        };
+        self.log.push_str(&name);
+        input
+    }
+
+    /// The energy, once the program has done what is asked. It does so at its
+    /// start with the bank off too.
+    fn energy_done(&mut self) {
+        if self.typed {
+            self.use_mono = false;
+            self.typed = false;
+        } else if self.use_mono {
+            self.local = 10.0;
+        }
+    }
+
+    /// The bank, once its program has done what is asked.
+    fn done(&mut self) -> Bank {
+        self.energy_done();
+        if self.by_hand {
+            self.pos = self.blades;
+        } else {
+            self.blades = self.pos;
+        }
+        self.by_hand = false;
+        let energy = (self.use_mono.into(), self.local);
+        (energy, self.pos.into(), self.blades.into())
+    }
+}
+
+/// Some inputs while the program waits in its start, the rest after it goes
+/// on: `fourth` lets it, puts blade 4 in or out, and restarts its IOC.
+async fn inputs_in_any_order(
+    mut asked: Asked,
+    ioc: &PvDatabase,
+    p: &str,
+    tid: SeqThreadId,
+    mut fourth: impl AsyncFnMut(Fourth) -> bool,
+) {
+    let at_p = |pv: &str| pv.replace("PF:", p);
+    let early = 2 + asked.pick(5);
+    for n in 0..early + 6 {
+        if n == early {
+            assert_eq!(seq_current_state(tid), Some("init"), "{}", asked.log);
+            if fourth(Fourth::GoesOn).await {
+                asked.blades |= 1 << 3;
+            }
+            asked
+                .log
+                .push_str(&format!(" goes on={}", asked.blades >> 3));
+            asked.energy_done();
+        } else {
+            match asked.next(n > early) {
+                Input::Put(pv, v) => {
+                    let bank_goes_off = n > early && pv == BANK_OFF.0 && !asked.bank;
+                    let is_put = async || {
+                        put_all(ioc, &[(&at_p(pv), v.clone())]).await;
+                        !bank_goes_off || seq_current_state(tid) == Some("bankOff")
+                    };
+                    assert!(once(is_put, true).await, "{}", asked.log);
+                }
+                Input::Blade4 => {
+                    fourth(Fourth::Hand(asked.blades >> 3)).await;
+                }
+                Input::Restart => {
+                    fourth(Fourth::Restart).await;
+                }
+            }
+        }
+        settle().await;
+        if n >= early && asked.bank {
+            let want = asked.done();
+            let read = async || {
+                let is = async |pv: &str| f64_of(ioc, &at_p(pv)).await;
+                let mut blades = i16::from(fourth(Fourth::Look).await) << 3;
+                for (n, pv) in ["PF:A1", "PF:A2", "PF:A3"].into_iter().enumerate() {
+                    blades |= (is(pv).await as i16) << n;
+                }
+                let energy = (is("PF:pf:useMono").await, is("PF:pf:E:local").await);
+                (energy, is("PF:pf:fPosA").await, blades)
+            };
+            assert_eq!(once(read, want).await, want, "{}", asked.log);
+        }
+    }
+    seq_stop(tid);
+}
+
+enum Fourth {
+    GoesOn,
+    Hand(u8),
+    Restart,
+    Look,
+}
+
+/// All of `runs`, side by side.
+async fn all(mut runs: Vec<Pin<Box<dyn Future<Output = ()> + '_>>>) {
+    std::future::poll_fn(|cx| {
+        runs.retain_mut(|run| run.as_mut().poll(cx).is_pending());
+        if runs.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+const ORDERS: usize = 48;
+
+fn prefix(n: usize) -> String {
+    format!("PF{n}:")
+}
+
+/// The records of all [`ORDERS`] on `builder`, and what each has saved.
+async fn orders(builder: IocBuilder, extra: &str) -> (Arc<PvDatabase>, ScanOwner, Vec<Asked>) {
+    let asked: Vec<_> = (0..ORDERS).map(|n| Asked::new(n as u64)).collect();
+    let records = asked
+        .iter()
+        .enumerate()
+        .fold(builder, |builder, (n, asked)| {
+            with_banks(builder, &prefix(n), HW, &(asked.saved() + extra))
+        });
+    let ioc = records.build_served().await.unwrap().0;
+    let scan = ScanOwner::start(ioc.clone());
+    (ioc, scan, asked)
+}
+
+fn start_order(ioc: &Arc<PvDatabase>, n: usize, blade_4: &str) -> SeqThreadId {
+    let p = prefix(n);
+    let args = format!("P={p},H=pf:,B=A,BP=,M={p}mono,B1={p}A1,B2={p}A2,B3={p}A3,B4={blade_4}");
+    seq(&pf4, &args, 0, ioc).expect("pf4 starts")
+}
+
+/// The program waits in a put of `init`.
+#[epics_base_rs::epics_test]
+async fn the_newest_input_counts_in_any_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, asked) = orders(IocBuilder::new(), &holding(DISPLAY_BIT)).await;
+    let ioc = &ioc;
+    let run = async |(n, asked)| {
+        let p = &prefix(n);
+        let blade_4 = &format!("{p}A4");
+        let tid = start_order(ioc, n, blade_4);
+        settle().await;
+        let fourth = async |what| {
+            match what {
+                Fourth::GoesOn => {
+                    let hold = format!("{p}hold");
+                    put_all(ioc, &[(&hold, RELEASE.1)]).await;
+                }
+                Fourth::Hand(v) => put_all(ioc, &[(blade_4, EpicsValue::Enum(v.into()))]).await,
+                Fourth::Restart | Fourth::Look => {}
+            }
+            f64_of(ioc, blade_4).await == 1.0
+        };
+        inputs_in_any_order(asked, ioc, p, tid, fourth).await;
+    };
+    all(asked
+        .into_iter()
+        .enumerate()
+        .map(|of| Box::pin(run(of)) as _)
+        .collect())
+    .await;
+}
+
+/// The energy is put about when the program's channels come: `useMono`'s first
+/// event tells where it is, and the put behind it has one of its own.
+#[epics_base_rs::epics_test]
+async fn use_mono_on_right_behind_an_energy_at_the_start_follows_the_mono() {
+    let saved = |n| {
+        format!(
+            r#"{SAVED_ON}
+record(bo, "PF:pf:useMono") {{ field(VAL, "0") }}
+record(ai, "PF:n") {{ field(VAL, "{n}") }}
+"#
+        )
+    };
+    let records = (0..ORDERS).fold(IocBuilder::new(), |builder, n| {
+        with_banks(builder, &prefix(n), HW, &saved(n))
+    });
+    let ioc = &records.build_served().await.unwrap().0;
+    let _scan = ScanOwner::start(ioc.clone());
+    let tids: Vec<_> = (0..ORDERS)
+        .map(|n| start_order(ioc, n, &format!("{}A4", prefix(n))))
+        .collect();
+    let pvs = |n| ["pf:useMono", "pf:E:local"].map(|pv| prefix(n) + pv);
+    for n in 0..ORDERS {
+        let [use_mono, local] = pvs(n);
+        let typed = (&*local, EpicsValue::Double(20.0));
+        put_all(ioc, &[typed, (&use_mono, EpicsValue::Enum(1))]).await;
+    }
+    settle().await;
+    for (n, tid) in tids.into_iter().enumerate() {
+        let [use_mono, local] = pvs(n);
+        let read = async || (f64_of(ioc, &use_mono).await, f64_of(ioc, &local).await);
+        assert_eq!(once(read, (1.0, 10.0)).await, (1.0, 10.0), "{n}");
+        seq_stop(tid);
+    }
+}
+
+/// The program waits for blade 4's IOC, which restarts later.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn the_newest_input_counts_in_any_order_with_a_blades_ioc_away() {
+    let hold: fn() -> named_port::HeldPort = named_port::HeldPort::udp;
+    let ports = named_port::rerun_holding_ports([hold; ORDERS], own_process::ca_search);
+    let Some(ports) = ports else {
+        return;
+    };
+    let (ioc, _scan, asked) = orders(guarded_motor::client(), "").await;
+    let ioc = &ioc;
+    let run = async |(n, mut asked): (usize, Asked)| {
+        let blade_4 = &format!("PF:away{n}");
+        let tid = start_order(ioc, n, blade_4);
+        settle().await;
+        let comes_in = asked.pick(2);
+        let mut blade = None;
+        let fourth = async |what| {
+            match (what, &mut blade) {
+                (Fourth::GoesOn, _) => {
+                    blade = Some(Blade::start(ports[n], n as u8, comes_in).await);
+                }
+                (Fourth::Hand(v), Some(blade)) => {
+                    put(&blade.0.db, blade_4, EpicsValue::Enum(v.into())).await;
+                }
+                (Fourth::Restart, Some(blade)) => {
+                    blade.restart(u8::from(blade.is_in().await)).await;
+                }
+                _ => {}
+            }
+            blade.as_ref().expect("up").is_in().await
+        };
+        inputs_in_any_order(asked, ioc, &prefix(n), tid, fourth).await;
+        blade.expect("up").stop().await;
+    };
+    all(asked
+        .into_iter()
+        .enumerate()
+        .map(|of| Box::pin(run(of)) as _)
+        .collect())
+    .await;
 }

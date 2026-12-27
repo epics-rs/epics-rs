@@ -309,6 +309,11 @@ impl Reply {
         self.after.reached().await;
         self.frame
     }
+
+    /// The frame, and what [`Self::settle`] waits for.
+    pub(super) fn unsettled(self) -> (Frame, FencePoint) {
+        (self.frame, self.after)
+    }
 }
 
 /// A virtual circuit to a server, as [`MonitorConnEvent::Connected`] names
@@ -1704,15 +1709,14 @@ impl ServerConn {
         self.circuit.outbox.is_open()
     }
 
-    /// What [`Self::is_alive`] reads, for a holder that must not keep the
-    /// circuit open: the last owner's drop closes it.
-    /// Why the circuit's reader could not read the reply the op on `ioid`
-    /// waited for, if it ended the circuit over it.
-    pub(super) fn unreadable_reply(&self, ioid: u32) -> Option<CircuitFault> {
-        let (of, why) = self.circuit.unreadable.get()?;
-        (*of == ioid).then(|| CircuitFault(why.clone()))
+    /// What its ops ask of its replies, for one that must neither keep the
+    /// circuit open nor, dropping it, end it.
+    pub(super) fn circuit(&self) -> &Arc<Circuit> {
+        &self.circuit
     }
 
+    /// What [`Self::is_alive`] reads, for a holder that must not keep the
+    /// circuit open: the last owner's drop closes it.
     pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
         self.circuit.outbox.open.clone()
     }
@@ -1929,9 +1933,7 @@ impl ServerConn {
     /// clientmon.cpp:608, clientintrospect.cpp:151), so one that faults the
     /// circuit never counts.
     pub(crate) fn count_chan_rx(&self, sid: u32, frame: &Frame) {
-        if let Some(s) = self.circuit.chan_stats.get(&sid) {
-            s.count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
-        }
+        self.circuit.count_chan_rx(sid, frame);
     }
 
     /// Async wrapper around [`Self::send_for_channel_sync`].
@@ -2524,7 +2526,7 @@ impl Line {
 /// A circuit's routing state, shared by its [`ServerConn`] and its reader.
 /// [`Self::end`] is its one teardown, run by whichever ends the circuit first:
 /// [`ServerConn::close`] or the reader's end.
-struct Circuit {
+pub(super) struct Circuit {
     /// Every frame of the circuit goes out through it, and it owns whether
     /// the circuit is up.
     outbox: Arc<Outbox>,
@@ -2574,7 +2576,7 @@ struct Circuit {
     line: Arc<Line>,
     /// The op whose reply ended the circuit unread, and why. That reply never
     /// reaches the op, which sees the lost circuit; one that must not take it
-    /// for no answer asks [`ServerConn::unreadable_reply`].
+    /// for no answer asks [`Self::unreadable_reply`].
     unreadable: OnceLock<(u32, String)>,
     /// Hands the monitor updates the reader routes to their subscriptions,
     /// and holds each reply until the updates routed before it are handed on.
@@ -2582,6 +2584,20 @@ struct Circuit {
 }
 
 impl Circuit {
+    /// Why the circuit's reader could not read the reply the op on `ioid`
+    /// waited for, if it ended the circuit over it.
+    pub(super) fn unreadable_reply(&self, ioid: u32) -> Option<CircuitFault> {
+        let (of, why) = self.unreadable.get()?;
+        (*of == ioid).then(|| CircuitFault(why.clone()))
+    }
+
+    /// [`ServerConn::count_chan_rx`].
+    pub(super) fn count_chan_rx(&self, sid: u32, frame: &Frame) {
+        if let Some(s) = self.chan_stats.get(&sid) {
+            s.count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
+        }
+    }
+
     /// Fails every op in flight at once, each queue closed behind what it
     /// holds, and ends the writer, unsent frames discarded and the socket
     /// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).

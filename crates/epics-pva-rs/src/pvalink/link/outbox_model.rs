@@ -17,6 +17,7 @@
 //! channel all the same.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::iter::Peekable;
@@ -854,33 +855,35 @@ impl Model {
         self.tidy();
     }
 
-    fn land(&mut self, op: usize, outcome: Outcome, data: Option<u64>) -> Option<usize> {
-        if let Some(at) = data {
-            // Replaced with its reply on the way, its writes are the later
-            // one's.
-            let data = self.retire(at, &outcome);
-            if let Some(done) = &data
-                && outcome == Outcome::Ok
-                && self.alive[done.binding]
-            {
-                self.stored_in(done);
-            }
-            for (leaf, (order, value)) in data.iter().flat_map(MData::unsure) {
-                let told = self.answered.entry(leaf).or_default();
-                told.push((order, value, outcome != Outcome::Ok));
-            }
-            for (link, w) in self.sent_in(at) {
-                let landed = (w.value.as_ref()).is_some_and(|v| v != EMPTY && !v.starts_with(BAD));
-                if outcome == Outcome::Ok && landed && !w.waiters.is_empty() {
-                    for leaf in leaves(w.field) {
-                        let done = self.done.entry(leaf).or_default();
-                        *done = w.order.max(*done);
-                    }
-                }
-                self.drop_taken(link, &outcome);
-            }
-            self.finish_over();
+    /// The client reads the reply to DATA `at`: whatever is built from now on
+    /// knows it, whenever its op is told.
+    fn take_in(&mut self, at: u64, outcome: &Outcome) {
+        let data = self.retire(at, outcome);
+        if let Some(done) = &data
+            && *outcome == Outcome::Ok
+            && self.alive[done.binding]
+        {
+            self.stored_in(done);
         }
+        for (leaf, (order, value)) in data.iter().flat_map(MData::unsure) {
+            let told = self.answered.entry(leaf).or_default();
+            told.push((order, value, *outcome != Outcome::Ok));
+        }
+        for (link, w) in self.sent_in(at) {
+            let landed = (w.value.as_ref()).is_some_and(|v| v != EMPTY && !v.starts_with(BAD));
+            if *outcome == Outcome::Ok && landed && !w.waiters.is_empty() {
+                for leaf in leaves(w.field) {
+                    let done = self.done.entry(leaf).or_default();
+                    *done = w.order.max(*done);
+                }
+            }
+            self.drop_taken(link, outcome);
+        }
+        self.finish_over();
+    }
+
+    /// `op`'s put ends: with the reply to its DATA, or before one was out.
+    fn land(&mut self, op: usize, outcome: Outcome, sent: bool) -> Option<usize> {
         if self.holder != Some(op) {
             return match self.holder {
                 Some(_) => self.left(),
@@ -891,7 +894,7 @@ impl Model {
             self.unsent(&outcome);
             return None;
         }
-        if data.is_none() {
+        if !sent {
             let asked_for = std::mem::take(&mut self.asked_for);
             self.fail(asked_for, &outcome, |_| true);
         }
@@ -1161,6 +1164,15 @@ fn target(nt: bool) -> Arc<FieldDesc> {
     })
 }
 
+/// The reply to a DATA that no server reads.
+pub(super) struct NoReply;
+
+impl DataReply for NoReply {
+    fn poll(&mut self, _: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>> {
+        Poll::Pending
+    }
+}
+
 impl PutWire for &mut FakeOp {
     type Sent = ();
     type Claim = ();
@@ -1208,7 +1220,7 @@ impl PutWire for &mut FakeOp {
         FakeOp::holds(self, path, leaf)
     }
 
-    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<()> {
+    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<(Box<dyn DataReply>, ())> {
         let sent: Values = (LEAVES.into_iter())
             .filter(|leaf| {
                 let bit = self.intro.bit_for_path(leaf);
@@ -1225,7 +1237,7 @@ impl PutWire for &mut FakeOp {
         let mut ended: Vec<u64> = superseded.iter().map(|op| op.ioid().into()).collect();
         ended.sort_unstable();
         self.sent = Some((sent, ended));
-        Ok(())
+        Ok((Box::new(NoReply), ()))
     }
 
     fn again(self) {}
@@ -1306,8 +1318,9 @@ enum Event {
         values: Values,
         superseded: Vec<u64>,
     },
-    /// The reply to its DATA, `None` once its binding ended.
-    Done(u64, Option<Outcome>),
+    /// The op of this DATA is done with: answered, replaced, or its binding
+    /// ended.
+    Over(u64),
     Spawned(Sending),
 }
 
@@ -1343,21 +1356,34 @@ struct World {
     store: Values,
 }
 
-impl World {
-    /// What an op on `binding` ends with, which one unreadable costs.
-    fn failed(&mut self, binding: usize, why: &Outcome) -> PutEnd {
-        match why {
-            Outcome::Refused(message) => {
-                let status = crate::proto::Status::error(message);
-                PutAnswer::Refused(PvaError::RemoteError(status)).into()
-            }
-            Outcome::Unreadable(why) => {
-                self.bindings[binding].shut = self.live() == Some(binding);
-                PutAnswer::Unreadable(CircuitFault(why.clone())).into()
-            }
-            Outcome::Unsent => PvaError::ConnectionRefused.into(),
-            _ => unreachable!("{why:?} is no op's end"),
+/// What the server's reply says.
+fn answer_of(outcome: Outcome) -> Result<(), PutAnswer> {
+    match outcome {
+        Outcome::Ok => Ok(()),
+        Outcome::Refused(message) => {
+            let status = crate::proto::Status::error(message);
+            Err(PutAnswer::Refused(PvaError::RemoteError(status)))
         }
+        Outcome::Unreadable(why) => Err(PutAnswer::Unreadable(CircuitFault(why))),
+        _ => unreachable!("{outcome:?} is no reply"),
+    }
+}
+
+impl World {
+    /// What an op on `binding` ends with before its DATA.
+    fn failed(&mut self, binding: usize, why: &Outcome) -> PutEnd {
+        if *why == Outcome::Unsent {
+            return PvaError::ConnectionRefused.into();
+        }
+        let answer = answer_of(why.clone()).expect_err("a failure");
+        if matches!(answer, PutAnswer::Unreadable(_)) {
+            self.fault(binding);
+        }
+        answer.into()
+    }
+
+    fn fault(&mut self, binding: usize) {
+        self.bindings[binding].shut = self.live() == Some(binding);
     }
 
     fn live(&self) -> Option<usize> {
@@ -1465,6 +1491,34 @@ struct ReadOp {
 }
 
 struct SentOp(Hold);
+
+/// The reply to an op's DATA.
+struct SentReply {
+    world: Shared,
+    op: u32,
+}
+
+impl DataReply for SentReply {
+    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>> {
+        let mut world = self.world.lock();
+        let Some(op) = world.ops.get_mut(&self.op) else {
+            return Poll::Ready(None);
+        };
+        match op.got.take() {
+            Some(Reply::Done(outcome)) => {
+                Poll::Ready(Some((answer_of(outcome), FencePoint::default())))
+            }
+            Some(Reply::Read(_)) => unreachable!("a DATA is out"),
+            None if op.over => Poll::Ready(None),
+            None => {
+                if let Some(cx) = cx {
+                    op.waker = Some(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
 
 impl PutClient for Client {
     type Op = ReadOp;
@@ -1584,8 +1638,12 @@ impl PutWire for ReadOp {
     }
 
     /// The older ops end before the DATA fails to go out, or goes.
-    fn send(mut self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<SentOp> {
-        let sent = (&mut self.target).send(changed, superseded);
+    fn send(
+        mut self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<(Box<dyn DataReply>, SentOp)> {
+        let sent = (&mut self.target).send(changed, superseded).map(|_| ());
         if matches!(sent, Err(PvaError::InvalidValue(_))) {
             return Err(sent.unwrap_err());
         }
@@ -1621,29 +1679,33 @@ impl PutWire for ReadOp {
         });
         (world.bindings[binding].to_server).push_back(Msg::Data(at));
         drop(world);
-        Ok(SentOp(self.hold))
+        let reply = SentReply {
+            world: self.hold.world.clone(),
+            op: self.hold.op,
+        };
+        Ok((Box::new(reply), SentOp(self.hold)))
     }
 
     fn again(self) {}
 }
 
 impl PutWait for SentOp {
-    async fn wait(self) -> Result<(), PutEnd> {
-        let reply = self.0.reply().await;
+    async fn waits(&mut self) -> Infallible {
+        std::future::pending().await
+    }
+
+    fn fault(&self, _: &CircuitFault) {
+        let mut world = self.0.world.lock();
+        let binding = world.ops[&self.0.op].binding;
+        world.fault(binding);
+    }
+}
+
+impl Drop for SentOp {
+    fn drop(&mut self) {
         let mut world = self.0.world.lock();
         let at = world.ops[&self.0.op].at.expect("its DATA");
-        let outcome = match reply {
-            Some(Reply::Done(outcome)) => Some(outcome),
-            None => None,
-            Some(Reply::Read(_)) => unreachable!("a DATA is out"),
-        };
-        world.events.push(Event::Done(at, outcome.clone()));
-        let binding = world.data(at).binding;
-        match outcome {
-            Some(Outcome::Ok) => Ok(()),
-            Some(why) => Err(world.failed(binding, &why)),
-            None => Err(PvaError::Disconnected.into()),
-        }
+        world.events.push(Event::Over(at));
     }
 }
 
@@ -1814,19 +1876,17 @@ struct Driver {
     orders: Vec<u64>,
     tasks: Vec<Task>,
     links: Vec<Link>,
-    waited: Vec<(Option<oneshot::Receiver<PvaResult<()>>>, Option<Outcome>)>,
+    waited: Vec<(Option<oneshot::Receiver<Told>>, Option<Outcome>)>,
     /// What each leaf of the store has been.
     past: BTreeMap<&'static str, Past>,
     /// Another client's puts.
     theirs: u64,
-    /// The values a reply said the server has.
-    told: BTreeSet<(&'static str, u64)>,
-    /// The leaves each DATA sends such a value to though it read another.
-    unread: BTreeMap<u64, Leaves>,
+    /// The reply to each DATA the client has read one to.
+    answers: BTreeMap<u64, Outcome>,
+    /// The values such a reply said its binding's server has.
+    told: BTreeSet<(usize, &'static str, u64)>,
     /// Every DATA sent.
     sent: BTreeMap<u64, MData>,
-    /// The orders of the `retry` writes.
-    retried: BTreeSet<u64>,
     trace: Vec<String>,
 }
 
@@ -1886,10 +1946,9 @@ impl Driver {
             waited: Vec::new(),
             past: BTreeMap::new(),
             theirs: 0,
+            answers: BTreeMap::new(),
             told: BTreeSet::new(),
-            unread: BTreeMap::new(),
             sent: BTreeMap::new(),
-            retried: BTreeSet::new(),
             trace: Vec::new(),
         }
     }
@@ -1989,7 +2048,7 @@ impl Driver {
                 }
                 Event::Refused(why) => {
                     self.trace.push(format!("  {why:?}"));
-                    let model = self.model.land(op, why, None);
+                    let model = self.model.land(op, why, false);
                     self.spawned(next(&mut events), model, "INIT refused");
                     phase = Phase::Idle;
                 }
@@ -2026,27 +2085,24 @@ impl Driver {
                         )),
                         _ => self.fail(&format!("op {op}: no real DATA")),
                     }
-                    let told = |(leaf, value): (&&'static str, &String)| {
+                    for (leaf, value) in &sent {
                         let value = order(value);
-                        value != order(&present[leaf]) && self.told.contains(&(leaf, value))
-                    };
-                    let unread = sent.iter().filter(|&sent| told(sent));
-                    let unread = unread.map(|(leaf, _)| *leaf).collect();
-                    self.unread.insert(at, unread);
+                        let read = value == order(&present[leaf]);
+                        self.check(read || !self.told.contains(&(binding, leaf, value)), || {
+                            format!("DATA {at} sends {value} to {leaf} again, known stored")
+                        });
+                    }
                     self.check_ends(at, &superseded);
                     phase = Phase::Sent(at);
                 }
-                Event::Done(at, outcome) => {
-                    self.trace.push(format!("  DATA {at}: {outcome:?}"));
-                    // One replaced is not asked: what it sent goes again.
-                    if outcome == Some(Outcome::Ok) && self.model.owed(at) {
-                        let world = self.world.lock();
-                        let values = world.data(at).values.iter();
-                        (self.told).extend(values.map(|(leaf, value)| (*leaf, order(value))));
-                    }
-                    let model = match outcome {
-                        Some(outcome) => self.model.land(op, outcome, Some(at)),
-                        None => self.model.lost(at),
+                Event::Over(at) => {
+                    let answer = self.answers.get(&at).cloned();
+                    self.trace.push(format!("  DATA {at}: {answer:?}"));
+                    let model = match answer {
+                        Some(outcome) => self.model.land(op, outcome, true),
+                        None if self.model.owed(at) => self.model.lost(at),
+                        // What it sent went again with the DATA that ended it.
+                        None => None,
                     };
                     self.spawned(next(&mut events), model, "reply");
                     phase = Phase::Idle;
@@ -2060,11 +2116,6 @@ impl Driver {
         self.tasks[i].phase = phase;
         if ended {
             self.trace.push(format!("  op {op} ends"));
-            if let Phase::Sent(at) = phase {
-                self.check(!self.model.owed(at), || {
-                    format!("op {op} leaves DATA {at} though its reply is owed")
-                });
-            }
             self.check(self.model.holder != Some(op), || {
                 format!("op {op}'s task ended while it held the slot")
             });
@@ -2164,7 +2215,10 @@ impl Driver {
         self.check(holder == self.model.holder, || {
             format!("holder: real {holder:?}, model {:?}", self.model.holder)
         });
-        self.check(holder.is_none() || self.model.owes(), || {
+        // An op whose reply is read, and whose task has still to run, ends it.
+        let lands =
+            (self.tasks.iter()).any(|t| matches!(t.phase, Phase::Sent(at) if !self.model.owed(at)));
+        self.check(holder.is_none() || self.model.owes() || lands, || {
             format!("op {holder:?} holds the slot owing nothing")
         });
         let order = self.model.order().filter(|_| holder.is_some());
@@ -2182,7 +2236,7 @@ impl Driver {
                 && let Some(rx) = self.waited[id].0.as_mut()
             {
                 match rx.try_recv() {
-                    Ok(r) => self.waited[id].1 = Some(outcome_of(&r)),
+                    Ok((r, _)) => self.waited[id].1 = Some(outcome_of(&r)),
                     Err(oneshot::error::TryRecvError::Closed) => {
                         self.waited[id].1 = Some(Outcome::Dropped)
                     }
@@ -2351,9 +2405,6 @@ impl Driver {
             w.retry,
             w.proc
         ));
-        if w.retry {
-            self.retried.insert(self.model.written + 1);
-        }
         let staged = StagedPut {
             value: match &w.value {
                 None => QueuedPut::Forward,
@@ -2446,9 +2497,7 @@ impl Driver {
     }
 
     /// The server finishes DATA `at`. No leaf goes back to an older value, but
-    /// from another client's: to what the DATA read before that came, to one no
-    /// reply had said was stored when the DATA was built, or to that of a
-    /// `retry` write sent again after the binding it went out on was lost.
+    /// from another client's.
     fn store(&mut self, at: u64) {
         self.trace.push(format!("  DATA {at} stored"));
         let world = self.world.lock();
@@ -2473,14 +2522,8 @@ impl Driver {
                 let counts = repeats && new < newest;
                 stored.insert(leaf, if counts { as_newest } else { made });
             }
-            let sent = (world.datas.iter())
-                .find(|d| d.values.get(leaf).map(|v| order(v)) == Some(new))
-                .expect("this one, if no other");
-            let again = self.retried.contains(&new) && sent.binding != data.binding;
             let first = |value| past.first.get(value).copied().unwrap_or(usize::MAX);
-            let back_to = new < newest && !repeats
-                || first(&new) < first(&old)
-                    && (old < THEIRS || self.unread[&at].contains(leaf) && !again);
+            let back_to = new < newest && !repeats || first(&new) < first(&old) && old < THEIRS;
             if back_to && other {
                 back = Some(format!("{leaf} goes back from {old} to {new}"));
             }
@@ -2598,22 +2641,52 @@ impl Driver {
         held.is_some()
     }
 
-    /// The client reads one more reply. One to an op it cancelled goes
-    /// nowhere.
+    /// The client reads one more reply, which counts from now on. One to an op
+    /// it cancelled goes nowhere.
     fn deliver(&mut self) -> bool {
         let mut world = self.world.lock();
         let reply = (world.live()).and_then(|b| world.bindings[b].to_client.pop_front());
         let Some((op, reply)) = reply else {
             return false;
         };
-        if let Some(op) = world.ops.get_mut(&op).filter(|op| !op.over) {
-            op.got = Some(reply);
-            if let Some(waker) = op.waker.take() {
-                waker.wake();
+        self.trace.push(format!("client reads {op}'s reply"));
+        let Some(op) = world.ops.get_mut(&op).filter(|op| !op.over) else {
+            return true;
+        };
+        op.got = Some(reply.clone());
+        if let Some(waker) = op.waker.take() {
+            waker.wake();
+        }
+        if let Reply::Done(outcome) = reply {
+            let at = op.at.expect("its DATA");
+            if outcome == Outcome::Ok {
+                let data = world.data(at);
+                let has =
+                    |(leaf, value): (&&'static str, &String)| (data.binding, *leaf, order(value));
+                self.told.extend(data.values.iter().map(has));
+            }
+            self.model.take_in(at, &outcome);
+            self.answers.insert(at, outcome);
+        }
+        true
+    }
+
+    /// The client reads some replies, and what is done next is the first to
+    /// look at them.
+    fn deliver_some(&mut self, rng: &mut Rng) -> bool {
+        let read = (0..1 + rng.below(3)).take_while(|_| self.deliver()).count();
+        if read > 0 {
+            match rng.below(8) {
+                0..4 => {}
+                4 => {
+                    self.lose(rng);
+                }
+                _ => {
+                    self.run_one(rng);
+                }
             }
         }
-        self.trace.push(format!("client reads {op}'s reply"));
-        true
+        read > 0
     }
 
     /// The circuit no longer sends, and no one has noticed.
@@ -2786,7 +2859,7 @@ impl Driver {
                 Step::Read => self.read(rng),
                 Step::Readback => self.readback(rng),
                 Step::Serve => self.serve(rng),
-                Step::Deliver => self.deliver(),
+                Step::Deliver => self.deliver_some(rng),
                 Step::Settle => {
                     self.settle(rng);
                     true
@@ -3365,10 +3438,11 @@ fn a_lost_write_is_processed_and_told_behind_a_newer_one() {
     }
 }
 
-/// The newer write whose DATA is still to be told of may have been refused:
-/// the lost one waits for that, and goes again whole.
+/// The refusal of a newer write, read before the loss, is known when the older
+/// one is told lost, though the newer one's op is not told yet: the lost one
+/// goes again whole.
 #[test]
-fn a_lost_write_waits_for_the_end_of_a_newer_one() {
+fn a_lost_write_goes_again_where_a_newer_one_was_refused() {
     let mut driver = Driver::scripted();
     let value = |v: &str, proc| a_write("value", Some(v.into()), proc, true);
     driver.writes_so(value("1", ProcMode::Pp), false, false);
@@ -3380,11 +3454,30 @@ fn a_lost_write_waits_for_the_end_of_a_newer_one() {
     driver.lose(&mut Rng(0));
     driver.bind();
     driver.tells(1);
-    assert!(!driver.goes_again());
+    assert!(driver.goes_again());
     driver.tells(2);
     let again = driver.goes_out();
     assert_eq!(driver.world.lock().data(again).values["value"], "1");
-    driver.compare();
+}
+
+/// Such a reply that cannot be read tells nothing of what the target has.
+#[test]
+fn a_lost_write_is_not_told_done_by_a_reply_no_one_can_read() {
+    let mut driver = Driver::scripted();
+    let npp = |v: &str, retry| a_write("value", Some(v.into()), ProcMode::Npp, retry);
+    driver.writes_so(npp("1", true), true, false);
+    driver.goes_out();
+    driver.writes_so(npp("2", false), false, false);
+    let newer = driver.goes_out();
+    driver.writes_so(a_write("", None, ProcMode::Pp, false), false, false);
+    let back = driver.goes_out();
+    driver.answer(back, Outcome::Unreadable("DATA garbled".into()));
+    driver.deliver();
+    driver.lose(&mut Rng(0));
+    driver.bind();
+    driver.tells(back);
+    driver.tells(newer);
+    assert_eq!(driver.waited[0].1, Some(Outcome::Disconnected));
 }
 
 /// A newer write whose own DATA was refused, but which a later one took back

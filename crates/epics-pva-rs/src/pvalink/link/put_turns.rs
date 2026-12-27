@@ -374,7 +374,7 @@ struct Task {
     task: Pin<Box<dyn Future<Output = ()> + Send>>,
     woken: Arc<Woken>,
     /// The write's result, if it asked for it.
-    result: oneshot::Receiver<PvaResult<()>>,
+    result: oneshot::Receiver<Told>,
 }
 
 impl Task {
@@ -395,7 +395,7 @@ impl Task {
     }
 
     /// Leaves the task to the reactor: the write's result.
-    fn let_go(self) -> oneshot::Receiver<PvaResult<()>> {
+    fn let_go(self) -> oneshot::Receiver<Told> {
         crate::test_reactor().spawn(self.task);
         self.result
     }
@@ -542,10 +542,19 @@ impl Bench {
     /// Starts one put of two `fields` of channel `pv`, each written by its
     /// link.
     fn start_of(&self, pv: usize, fields: [(LinkRef<'static>, &str); 2]) -> Task {
+        self.start_of_so(pv, fields, || five(ProcMode::Pp, false))
+    }
+
+    /// [`Self::start_of`] of what `staged` gives. The second alone waits.
+    fn start_of_so(
+        &self,
+        pv: usize,
+        fields: [(LinkRef<'static>, &str); 2],
+        staged: impl Fn() -> StagedPut,
+    ) -> Task {
         let [_, put] = [(0, true), (1, false)].map(|(at, defer)| {
             let (link, field) = fields[at];
-            let staged = five(ProcMode::Pp, false);
-            self.hand_over(pv, Writer::Link(link), field, staged, defer)
+            self.hand_over(pv, Writer::Link(link), field, staged(), defer)
         });
         put.unwrap()
     }
@@ -627,8 +636,8 @@ impl Bench {
     }
 }
 
-async fn done(result: oneshot::Receiver<PvaResult<()>>) {
-    within("result", result).await.unwrap().unwrap();
+async fn done(result: oneshot::Receiver<Told>) {
+    within("result", result).await.unwrap().0.unwrap();
 }
 
 #[epics_macros_rs::epics_test]
@@ -858,7 +867,7 @@ async fn a_put_the_server_refuses_holds_no_other_back() {
         done(b).await;
         let a = a.let_go();
         bench.server.read_of([(A, Step::Destroy)]).await;
-        let failed = within("result", a).await.unwrap();
+        let (failed, _) = within("result", a).await.unwrap();
         assert!(
             matches!(failed, Err(PvaError::RemoteError(_))),
             "{failed:?}"
@@ -1447,6 +1456,182 @@ async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward(
     a.let_go();
     let again = [(A, Step::Destroy), (A, Step::Init)];
     bench.server.read_of(again).await;
+}
+
+/// Answers `data`: its put, whose task stands still from then on.
+async fn come(bench: &mut Bench, (mut put, data): (Task, Request), refused: bool) -> Task {
+    // It was woken when another put replaced its own.
+    put.run();
+    match refused {
+        true => bench.server.refuse(&data),
+        false => bench.server.answer(&data),
+    }
+    put.woken().await;
+    put
+}
+
+/// Whether `result` is here already, and what the reply said.
+fn told(result: &mut oneshot::Receiver<Told>, refused: bool) -> bool {
+    match result.try_recv() {
+        Ok((Ok(()), _)) => !refused,
+        Ok((Err(PvaError::RemoteError(_)), _)) => refused,
+        _ => false,
+    }
+}
+
+const BOTH: [bool; 2] = [false, true];
+
+/// Of a DATA of two values one is written over. The other is done where the
+/// reply came before the next DATA's readback, or even before its build only,
+/// though the older put's task has not run since: it does not go again.
+#[epics_macros_rs::epics_test]
+async fn a_put_takes_nothing_along_from_a_data_whose_reply_has_come() {
+    let runs = |proc, retry| async move {
+        for block in BOTH {
+            for refused in BOTH {
+                for at in [Step::Init, Step::Get, Step::Data] {
+                    let mut bench = up(1, NEVER).await;
+                    let staged = |value: &str| StagedPut {
+                        retry,
+                        ..staged(QueuedPut::Str(value.into()), proc, block)
+                    };
+                    let link = new_link();
+                    let first = [(link, ""), (new_link(), "b")];
+                    let first = bench.start_of_so(A, first, || staged("5"));
+                    let mut first = Some(run_to_data(&mut bench, first).await);
+                    let mut held = None;
+                    let mut put = bench
+                        .hand_over(A, Writer::Link(link), "", staged("7"), false)
+                        .unwrap();
+                    for step in [Step::Init, Step::Get] {
+                        if step == at {
+                            held = Some(come(&mut bench, first.take().unwrap(), refused).await);
+                        }
+                        bench.step(step, [(A, &mut put)]).await;
+                    }
+                    if let Some(first) = first {
+                        held = Some(come(&mut bench, first, refused).await);
+                    }
+                    put.run();
+                    let [data] = bench.server.read_of([(A, Step::Data)]).await;
+                    let case = format!("{proc:?} {retry} {block} {refused} {at:?}");
+                    assert_eq!((data.fields, data.values[0]), (0b10, 7.0), "{case}");
+                    let mut held = held.unwrap();
+                    assert!(!block || told(&mut held.result, refused), "{case}");
+                }
+            }
+        }
+    };
+    tokio::join!(
+        runs(ProcMode::Pp, false),
+        runs(ProcMode::Pp, true),
+        runs(ProcMode::Npp, false),
+        runs(ProcMode::Npp, true),
+    );
+}
+
+/// The target made a 4 of the 5 it accepted, or refused it: the 4 of the
+/// readback asked for since goes back, though the 5's task has not run.
+#[epics_macros_rs::epics_test]
+async fn a_forward_sends_back_no_value_whose_reply_has_come() {
+    for proc in [ProcMode::Pp, ProcMode::Npp] {
+        for (block, refused) in BOTH.map(|b| BOTH.map(|r| (b, r))).concat() {
+            let mut bench = up(1, NEVER).await;
+            let value = sent(&mut bench, five(proc, block)).await;
+            let mut held = come(&mut bench, value, refused).await;
+            let mut put = bench.start_with(A, "", forward());
+            bench.step(Step::Init, [(A, &mut put)]).await;
+            put.run();
+            let [get] = bench.server.read_of([(A, Step::Get)]).await;
+            bench.server.answer_with(&get, 4.0);
+            put.woken().await;
+            put.run();
+            let [data] = bench.server.read_of([(A, Step::Data)]).await;
+            let case = format!("{proc:?} {block} {refused}");
+            assert_eq!((data.fields, data.values[0]), (0b10, 4.0), "{case}");
+            assert!(!block || told(&mut held.result, refused), "{case}");
+        }
+    }
+}
+
+/// The monitor tells of the circuit's end before the put's task runs.
+#[epics_macros_rs::epics_test]
+async fn a_reply_that_came_before_its_circuit_ended_counts() {
+    let ends = |proc, retry, refused, block| async move {
+        let mut bench = up(1, NEVER).await;
+        let channel = bench.links[A].channel.clone();
+        channel.up();
+        let value = StagedPut {
+            retry,
+            ..five(proc, block)
+        };
+        let value = sent(&mut bench, value).await;
+        let mut held = come(&mut bench, value, refused).await;
+        bench.server.lose(0);
+        let up = bench.channel(A).await;
+        until("the circuit's end", || !up.is_active()).await;
+        let case = format!("{proc:?} {retry} {refused} {block}");
+        let left = channel.down(&pv_name(A)).expect("it was up");
+        assert!(left.is_none(), "{case}");
+        assert!(!block || told(&mut held.result, refused), "{case}");
+        assert!(channel.connect().is_none(), "{case}");
+        held.run();
+        // All the next circuit gets is what is written on it.
+        let next = bench.start_with(A, "b", five(ProcMode::Npp, true));
+        let next = next.let_go();
+        for step in STEPS {
+            let [request] = bench.server.read_of([(A, step)]).await;
+            assert_eq!(request.circuit, 1, "{case}");
+            assert!(request.fields & 0b10 == 0, "{case}");
+            bench.server.answer(&request);
+        }
+        done(next).await;
+    };
+    // Each waits for its next circuit: all at once.
+    let runs = |proc, retry| async move {
+        tokio::join!(
+            ends(proc, retry, false, false),
+            ends(proc, retry, false, true),
+            ends(proc, retry, true, false),
+            ends(proc, retry, true, true),
+        )
+    };
+    tokio::join!(
+        runs(ProcMode::Pp, false),
+        runs(ProcMode::Pp, true),
+        runs(ProcMode::Npp, false),
+        runs(ProcMode::Npp, true),
+    );
+}
+
+/// A 7 went out behind a 5 whose reply never came, and the 7's did: refused, the
+/// 5 goes again on the next circuit; accepted, only its processing does. The
+/// 5's task is the first to run.
+#[epics_macros_rs::epics_test]
+async fn a_lost_write_goes_by_the_reply_that_came_to_a_newer_one() {
+    let goes = |refused, value| async move {
+        let mut bench = up(1, NEVER).await;
+        let (mut lost, _) = sent(&mut bench, five(ProcMode::Pp, false)).await;
+        let seven = staged(QueuedPut::Str("7".into()), ProcMode::Npp, false);
+        let seven = sent(&mut bench, seven).await;
+        lost.run();
+        let held = come(&mut bench, seven, refused).await;
+        bench.server.lose(0);
+        lost.woken().await;
+        lost.run();
+        lost.let_go();
+        held.let_go();
+        for step in STEPS {
+            let [request] = bench.server.read_of([(A, step)]).await;
+            assert_eq!(request.circuit, 1);
+            bench.server.answer(&request);
+            if step == Step::Data {
+                assert_eq!((request.fields, request.values[0]), (0b10, value));
+            }
+        }
+        bench.server.read_of([(A, Step::Destroy)]).await;
+    };
+    tokio::join!(goes(true, 5.0), goes(false, 1.0));
 }
 
 /// A write of a test: its link, its channel, and what it stages.

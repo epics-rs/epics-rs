@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::outbox_model::Rng;
+use super::outbox_model::{NoReply, Rng};
 use super::*;
 use crate::pvdata::{PvStructure, ScalarType, ScalarValue};
 
@@ -146,14 +146,18 @@ impl PutWire for &mut Op {
         at.is_some_and(|(_, name)| self.values.get(name) == Some(&number(leaf)))
     }
 
-    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<Self::Sent> {
+    fn send(
+        self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<(Box<dyn DataReply>, Self::Sent)> {
         let mut data = Values::new();
         for bit in changed.iter().filter(|&bit| !self.members.get(bit)) {
             let field = written_bits(&self.intro).into_iter().find(|f| f.0 == bit);
             let (_, name) = field.expect("no other field is written or in the readback");
             data.insert(name, self.values[name]);
         }
-        Ok((data, superseded.to_vec()))
+        Ok((Box::new(NoReply), (data, superseded.to_vec())))
     }
 
     fn again(self) {}
@@ -218,7 +222,10 @@ impl Server {
         }
         if !self.owed.is_empty() && rng.one_in(2) {
             let out = self.owed.swap_remove(rng.below(self.owed.len()));
-            channel.outbox.lock().answered(&out.data, Ok(()));
+            channel
+                .outbox
+                .lock()
+                .answered(out.data.at, (Ok(()), FencePoint::default()));
         }
     }
 
@@ -404,7 +411,7 @@ struct Script {
     life: OpLife,
 }
 
-type Waited = Option<oneshot::Receiver<PvaResult<()>>>;
+type Waited = Option<oneshot::Receiver<Told>>;
 
 impl Script {
     fn new() -> Self {
@@ -479,7 +486,11 @@ fn a_lost_write_knows_what_is_newer_whatever_type_came_after() {
         };
         let (_older_op, older) = sends(1, "c", ProcMode::Pp, true, &first);
         let (_newer_op, data) = sends(2, newer, ProcMode::Npp, false, &first);
-        script.channel.outbox.lock().answered(&data, Ok(()));
+        script
+            .channel
+            .outbox
+            .lock()
+            .answered(data.at, (Ok(()), FencePoint::default()));
         let _other = sends(3, "value", ProcMode::Npp, false, &second);
         script.channel.lost(&older, "");
         let out = script.channel.outbox.lock();
@@ -507,7 +518,7 @@ fn a_value_taken_along_that_no_longer_converts_is_told() {
     assert!(waited.try_recv().is_err(), "still out");
     let (values, _) = script.sends(newer.as_ref().expect("a put"), 2, &Arc::new(second));
     assert_eq!(values, Values::from([("b", 3)]));
-    let told = waited.try_recv().expect("told once the DATA is out");
+    let (told, _) = waited.try_recv().expect("told once the DATA is out");
     assert!(matches!(told, Err(PvaError::InvalidValue(_))), "{told:?}");
 }
 
@@ -540,14 +551,18 @@ fn a_lost_write_whose_rest_the_target_lost_is_told_so() {
     script.life = Script::new().life;
     let (newer, _) = script.write(("c.x", 2), (ProcMode::Npp, false), false, false);
     let (_, data) = script.sends(&newer.expect("a put"), 2, &first);
-    script.channel.outbox.lock().answered(&data, Ok(()));
+    script
+        .channel
+        .outbox
+        .lock()
+        .answered(data.at, (Ok(()), FencePoint::default()));
     let again = script.channel.lost(&lost, "").expect("the rest goes again");
     let mut op = script.op(3, &second);
     let mut out = script.channel.outbox.lock();
     let asked = out.next(&again.op).expect("a write to send").asks;
     let built = out.build(&again.op, asked, &mut op, "");
     assert!(matches!(built, Build::Ended));
-    let told = waited.try_recv().expect("told");
+    let (told, _) = waited.try_recv().expect("told");
     assert!(matches!(told, Err(PvaError::InvalidValue(_))), "{told:?}");
 }
 
@@ -567,17 +582,25 @@ fn a_lost_write_written_over_ends_when_the_target_has_its_field_again() {
     script.life = next;
     let (newer, _) = script.write(("c", 2), (ProcMode::Npp, false), false, false);
     let (_, data) = script.sends(&newer.expect("a put"), 2, &has);
-    script.channel.outbox.lock().answered(&data, Ok(()));
+    script
+        .channel
+        .outbox
+        .lock()
+        .answered(data.at, (Ok(()), FencePoint::default()));
     let (other, _) = script.write(("value", 3), (ProcMode::Npp, false), false, false);
     let (_, data) = script.sends(&other.expect("a put"), 3, &lacks);
-    script.channel.outbox.lock().answered(&data, Ok(()));
+    script
+        .channel
+        .outbox
+        .lock()
+        .answered(data.at, (Ok(()), FencePoint::default()));
     let again = script.channel.lost(&lost, "").expect("it may go again");
     let mut op = script.op(4, &has);
     let mut out = script.channel.outbox.lock();
     let asked = out.next(&again.op).expect("a write to send").asks;
     let built = out.build(&again.op, asked, &mut op, "");
     assert!(matches!(built, Build::Ended));
-    let told = waited.expect("a waiting writer").try_recv().expect("told");
+    let (told, _) = waited.expect("a waiting writer").try_recv().expect("told");
     assert!(told.is_ok(), "{told:?}");
 }
 
@@ -589,9 +612,11 @@ struct OneInit {
 }
 
 impl PutWait for (Values, Vec<OpLife>) {
-    async fn wait(self) -> Result<(), PutEnd> {
+    async fn waits(&mut self) -> Infallible {
         std::future::pending().await
     }
+
+    fn fault(&self, _: &CircuitFault) {}
 }
 
 impl PutClient for OneInit {
@@ -631,10 +656,18 @@ fn a_write_staged_behind_a_put_that_its_init_ends_goes_out() {
     script.life = next;
     let (newer, _) = script.write(("c", 2), (ProcMode::Npp, false), false, false);
     let (_, data) = script.sends(&newer.expect("a put"), 2, &has);
-    script.channel.outbox.lock().answered(&data, Ok(()));
+    script
+        .channel
+        .outbox
+        .lock()
+        .answered(data.at, (Ok(()), FencePoint::default()));
     let (other, _) = script.write(("value", 3), (ProcMode::Npp, false), false, false);
     let (_, data) = script.sends(&other.expect("a put"), 3, &lacks);
-    script.channel.outbox.lock().answered(&data, Ok(()));
+    script
+        .channel
+        .outbox
+        .lock()
+        .answered(data.at, (Ok(()), FencePoint::default()));
     let again = script.channel.lost(&lost, "").expect("it may go again");
     let (none, _) = script.write(("value", 4), (ProcMode::Npp, false), false, true);
     assert!(none.is_none(), "it waits behind the put");

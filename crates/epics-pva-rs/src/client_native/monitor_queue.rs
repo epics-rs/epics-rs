@@ -779,6 +779,16 @@ async fn deliver_ready(fence: Weak<DeliveryFence>, work: Arc<ThreadWork>) {
 pub(crate) struct FencePoint(Option<(Arc<dyn Fence>, u64)>);
 
 impl FencePoint {
+    /// The later of two places, `next` told of after this one: on another
+    /// fence it is the newer circuit's.
+    pub(crate) fn later(self, next: Self) -> Self {
+        match (&self.0, &next.0) {
+            (_, None) => self,
+            (Some((fence, at)), Some((other, to))) if Arc::ptr_eq(fence, other) && at > to => self,
+            _ => next,
+        }
+    }
+
     pub(crate) fn is_reached(&self) -> bool {
         self.0
             .as_ref()

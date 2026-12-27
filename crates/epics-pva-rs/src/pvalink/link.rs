@@ -5,10 +5,13 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -17,9 +20,10 @@ use tokio::sync::{oneshot, watch};
 use crate::client::PvaClient;
 use crate::client_native::channel::OwedPut;
 use crate::client_native::context::ConnectHandle;
+use crate::client_native::monitor_queue::FencePoint;
 use crate::client_native::ops_v2::{
-    MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutClaim, PutEnd, PutLeaf, PutOp, PutSent,
-    effective_typed_put_path, field_desc_at_path,
+    CircuitFault, MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutAnswered, PutClaim, PutEnd,
+    PutHold, PutLeaf, PutOp, PutReply, effective_typed_put_path, field_desc_at_path,
 };
 use crate::client_native::turns::next_order;
 use crate::error::{PvaError, PvaResult};
@@ -212,12 +216,34 @@ struct OutboxCell {
 }
 
 impl OutboxCell {
+    /// Every reply that has come is taken in first ([`Outbox::take_in`]): what
+    /// is done with the outbox knows it, whether or not its op's task ran. That
+    /// task, which the reply woke, wakes the ops waiting ([`Connection::land`]).
     fn lock(&self) -> OutboxGuard<'_> {
+        let mut out = self.outbox.lock();
+        out.take_in();
         OutboxGuard {
-            out: self.outbox.lock(),
+            out,
             changed: &self.changed,
             touched: false,
         }
+    }
+
+    /// The end of `op`'s DATA `data`, for its task alone, which is woken by it.
+    fn poll_reply(&self, op: &ChannelPut, data: &Data, cx: &mut Context<'_>) -> Poll<Replied> {
+        let mut out = self.lock();
+        let owed = (out.out.unanswered.iter_mut()).find(|u| u.data.at == data.at);
+        let Some(owed) = owed else {
+            return Poll::Ready(match op.answer.get() {
+                Some(_) => Replied::Answered,
+                None => Replied::Replaced,
+            });
+        };
+        let Some(answered) = std::task::ready!(owed.reply.poll(Some(cx))) else {
+            return Poll::Ready(Replied::Lost);
+        };
+        out.answered(data.at, answered);
+        Poll::Ready(Replied::Answered)
     }
 
     fn changes(&self) -> watch::Receiver<()> {
@@ -260,6 +286,10 @@ impl Connection {
     /// pvxs's `run()` re-creates its cache
     /// (`pvxs/ioc/pvalink_channel.cpp:342-353`).
     pub(crate) fn up(&self) -> bool {
+        // Most values: the outbox and its replies are left to who uses them.
+        if self.is_up() {
+            return false;
+        }
         let _out = self.outbox.lock();
         let connects = !self.see(Seen::Up);
         if connects {
@@ -418,6 +448,7 @@ impl Connection {
         out.queue_staged();
         let op = Arc::new(ChannelPut {
             state: watch::Sender::default(),
+            answer: OnceLock::new(),
             owed: OwedPut::new(out.order()?),
         });
         if let Some(was) = &out.put {
@@ -437,8 +468,9 @@ impl Connection {
     /// `op` asks for its readback, which has what every reply before it told
     /// of. Nothing that waits for the outbox to change waits for this.
     fn reads(&self, op: &Arc<ChannelPut>) {
-        let mut out = self.outbox.outbox.lock();
-        if let Some(slot) = out.put.as_mut().filter(|slot| Arc::ptr_eq(&slot.op, op)) {
+        let mut out = self.outbox.lock();
+        let put = &mut out.out.put;
+        if let Some(slot) = put.as_mut().filter(|slot| Arc::ptr_eq(&slot.op, op)) {
             slot.answered.clear();
         }
     }
@@ -450,11 +482,12 @@ impl Connection {
     /// that were not in it. A put no longer the channel's, which pvxs cancels
     /// (`:267`), still answers its DATA with its reply and prints its own
     /// failure, and its result is not the channel's put's: that one goes by
-    /// what the reply left it ([`Self::left`]).
+    /// what the reply left it ([`Self::left`]). What a reply says of the writes
+    /// is told already ([`Outbox::take_in`]).
     fn land(
         self: &Arc<Self>,
         op: &Arc<ChannelPut>,
-        landing: Landing,
+        landing: Landing<'_>,
         pv_name: &str,
     ) -> Option<Sending> {
         let mut out = self.outbox.lock();
@@ -471,13 +504,13 @@ impl Connection {
                 answer.print(pv_name, &e, ended);
                 out.going().next().is_some()
             }
-            Landing::Answered(data, Ok(())) => {
-                out.answered(&data, Ok(()));
-                true
-            }
-            Landing::Answered(data, Err(answer)) => {
-                let ended = out.answered(&data, Err(&answer));
-                answer.print(pv_name, &answer.error(), ended);
+            Landing::Answered(Answer { reply: Ok(()), .. }) => true,
+            Landing::Answered(Answer {
+                reply: Err(answer),
+                ended,
+                ..
+            }) => {
+                answer.print(pv_name, &answer.error(), *ended);
                 out.going().next().is_some()
             }
         };
@@ -543,9 +576,12 @@ pub(crate) struct Outbox {
     /// DATAs built so far.
     built: u64,
     /// The DATAs no reply has answered, each until its reply
-    /// ([`Self::answered`]), a DATA replacing it ([`Self::build`]) or the end
+    /// ([`Self::take_in`]), a DATA replacing it ([`Self::build`]) or the end
     /// of its op ([`Connection::lost`]).
     unanswered: Vec<Unanswered>,
+    /// The last reply's: no writer is told how its write ended ahead of the
+    /// monitor frames that came before.
+    after: FencePoint,
     /// By bit, the newest write in a DATA no longer out that no server
     /// refused ([`Self::retire`]): a lost older one goes out over none.
     went: BTreeMap<usize, Newest>,
@@ -586,8 +622,12 @@ struct Written {
     /// The put it started.
     sending: Option<Sending>,
     /// A `block` write's wait.
-    waited: Option<oneshot::Receiver<PvaResult<()>>>,
+    waited: Option<oneshot::Receiver<Told>>,
 }
+
+/// How a `block` write ended, and what its writer waits for first
+/// ([`Outbox::after`]).
+type Told = (PvaResult<()>, FencePoint);
 
 /// The op a build sends its DATA on: [`PutOp`], or a test's.
 trait PutWire {
@@ -603,13 +643,17 @@ trait PutWire {
     /// [`PutOp::holds`].
     fn holds(&self, path: &str, leaf: &PutLeaf) -> bool;
     /// [`PutOp::send_present_now`].
-    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<Self::Sent>;
+    fn send(
+        self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<(Box<dyn DataReply>, Self::Sent)>;
     /// [`PutOp::again`].
     fn again(self) -> Self::Claim;
 }
 
 impl PutWire for PutOp {
-    type Sent = PutSent;
+    type Sent = PutHold;
     type Claim = PutClaim;
 
     fn intro(&self) -> &Arc<FieldDesc> {
@@ -632,8 +676,13 @@ impl PutWire for PutOp {
         PutOp::holds(self, path, leaf)
     }
 
-    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<PutSent> {
-        self.send_present_now(changed, superseded)
+    fn send(
+        self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<(Box<dyn DataReply>, PutHold)> {
+        let (reply, hold) = self.send_present_now(changed, superseded)?.split();
+        Ok((Box::new(reply), hold))
     }
 
     fn again(self) -> PutClaim {
@@ -683,14 +732,33 @@ impl PutClient for PvaClient {
     }
 }
 
-/// A sent DATA's reply: [`PutSent`]'s, or a test's.
+/// The op of a sent DATA: [`PutHold`], or a test's.
 trait PutWait: Send {
-    fn wait(self) -> impl Future<Output = Result<(), PutEnd>> + Send;
+    /// [`PutHold::waits`].
+    fn waits(&mut self) -> impl Future<Output = Infallible> + Send;
+    /// [`PutHold::fault`].
+    fn fault(&self, why: &CircuitFault);
 }
 
-impl PutWait for PutSent {
-    fn wait(self) -> impl Future<Output = Result<(), PutEnd>> + Send {
-        self.answer()
+impl PutWait for PutHold {
+    fn waits(&mut self) -> impl Future<Output = Infallible> + Send {
+        PutHold::waits(self)
+    }
+
+    fn fault(&self, why: &CircuitFault) {
+        PutHold::fault(self, why)
+    }
+}
+
+/// A sent DATA's reply: [`PutReply`], or a test's.
+trait DataReply: Send {
+    /// [`PutReply::poll`].
+    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>>;
+}
+
+impl DataReply for PutReply {
+    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>> {
+        PutReply::poll(self, cx)
     }
 }
 
@@ -755,7 +823,7 @@ struct Write {
     /// them: the reply answering it ends their waits, and so do a put
     /// failing before it sends it and a value of it that the target cannot
     /// take. Dropping it ends them disconnected.
-    waiters: Vec<oneshot::Sender<PvaResult<()>>>,
+    waiters: Vec<oneshot::Sender<Told>>,
 }
 
 impl std::ops::Deref for Write {
@@ -921,9 +989,9 @@ impl Write {
         self.put.retry && !self.is_forward()
     }
 
-    fn end(&mut self, result: &PvaResult<()>) {
+    fn end(&mut self, result: &PvaResult<()>, after: &FencePoint) {
         for waiter in self.waiters.drain(..) {
-            let _ = waiter.send(result.as_ref().copied().map_err(retell));
+            let _ = waiter.send((result.as_ref().copied().map_err(retell), after.clone()));
         }
     }
 }
@@ -994,6 +1062,8 @@ struct Data {
 /// the writes still in it: the server may have stored it, whoever left.
 struct Unanswered {
     data: Data,
+    op: Arc<ChannelPut>,
+    reply: Box<dyn DataReply>,
     /// [`Outbox::oldest`] as it went out.
     oldest: u64,
     /// The values it writes, each bit the newest's.
@@ -1315,7 +1385,7 @@ impl Outbox {
         link: LinkSerial,
         field: &str,
         put: StagedPut,
-        waiter: Option<oneshot::Sender<PvaResult<()>>>,
+        waiter: Option<oneshot::Sender<Told>>,
     ) {
         self.writes.entry(link).or_default().staged = Some(Write {
             wrote: Arc::new(Wrote {
@@ -1532,7 +1602,7 @@ impl Outbox {
                 continue;
             };
             if let Some((mut write, _)) = w.taken.take_if(|(w, _)| over(w)) {
-                write.end(&Err(retell(why)));
+                write.end(&Err(retell(why)), &self.after);
                 left = true;
             } else if let Some((write, _)) = &mut w.taken {
                 write.waiters.clear();
@@ -1620,7 +1690,7 @@ impl Outbox {
         };
         let ops: Vec<OpLife> = ending.iter().map(|data| data.on.clone()).collect();
         match put.send(&filled.marks, &ops) {
-            Ok(sent) => {
+            Ok((reply, sent)) => {
                 self.built = data.at;
                 self.behind = None;
                 self.end_unput(filled.unput, pv_name);
@@ -1630,12 +1700,14 @@ impl Outbox {
                     {
                         *taken = Taken::Sent(data.clone());
                         if untold.contains(&link) {
-                            write.end(&Err(PvaError::Disconnected));
+                            write.end(&Err(PvaError::Disconnected), &self.after);
                         }
                     }
                 }
                 self.unanswered.push(Unanswered {
                     data: data.clone(),
+                    op: op.clone(),
+                    reply,
                     oldest,
                     carries: filled.carries,
                     returns: filled.returns,
@@ -1752,41 +1824,64 @@ impl Outbox {
     fn end_taken(&mut self, links: &[LinkSerial], result: PvaResult<()>) {
         for link in links {
             if let Some((mut write, _)) = self.writes.get_mut(link).and_then(|w| w.taken.take()) {
-                write.end(&result);
+                write.end(&result, &self.after);
             }
         }
         self.writes.retain(|_, w| !w.is_empty());
     }
 
-    /// The reply to `answered` completes every write in it: whether it had one.
-    fn answered(&mut self, answered: &Data, reply: Result<(), &PutAnswer>) -> bool {
+    /// The one way a reply is told: every one that has come. A circuit's reader
+    /// delivers them in the order they came, and the last look finds none, so
+    /// whoever acts on one, an INIT's or a readback's too, does so after every
+    /// reply before it was told here.
+    fn take_in(&mut self) {
+        while let Some((at, answered)) = self.come() {
+            self.answered(at, answered);
+        }
+    }
+
+    fn come(&mut self) -> Option<(u64, PutAnswered)> {
+        (self.unanswered.iter_mut()).find_map(|u| match u.reply.poll(None) {
+            Poll::Ready(answered) => Some((u.data.at, answered?)),
+            Poll::Pending => None,
+        })
+    }
+
+    /// The reply to the DATA `at` completes every write in it.
+    fn answered(&mut self, at: u64, (reply, after): PutAnswered) {
         let fate = match reply {
             Ok(()) => Fate::Stored,
             Err(PutAnswer::Refused(_)) => Fate::Refused,
             Err(PutAnswer::Unreadable(_)) => Fate::Unknown,
         };
-        let result = reply.map_err(PutAnswer::error);
-        if let Some(done) = self.retire(answered.at, fate) {
-            // The next binding may be to another server, or a restarted one.
-            if result.is_ok() && done.data.on.is_alive() {
-                (self.unanswered.iter_mut()).for_each(|u| u.stored_in(&done));
-            }
-            if let Some(slot) = &mut self.put {
-                let refused = result.is_err();
-                let carried = done.carries.into_iter().chain(done.returns);
-                (slot.answered).extend(carried.map(|carried| Answered { carried, refused }));
-            }
+        let Some(done) = self.retire(at, fate) else {
+            return;
+        };
+        self.after = std::mem::take(&mut self.after).later(after.clone());
+        let result = reply.as_ref().copied().map_err(PutAnswer::error);
+        // The next binding may be to another server, or a restarted one.
+        if result.is_ok() && done.data.on.is_alive() {
+            (self.unanswered.iter_mut()).for_each(|u| u.stored_in(&done));
+        }
+        if let Some(slot) = &mut self.put {
+            let refused = result.is_err();
+            let carried = done.carries.into_iter().chain(done.returns);
+            (slot.answered).extend(carried.map(|carried| Answered { carried, refused }));
         }
         let mut ended = false;
         for w in self.writes.values_mut() {
-            if let Some((mut write, _)) = w.taken.take_if(|(_, t)| t.sent_in(answered.at)) {
-                write.end(&result);
+            if let Some((mut write, _)) = w.taken.take_if(|(_, t)| t.sent_in(at)) {
+                write.end(&result, &self.after);
                 ended = true;
             }
         }
         self.writes.retain(|_, w| !w.is_empty());
+        let _ = done.op.answer.set(Answer {
+            reply,
+            ended,
+            after,
+        });
         self.settle();
-        ended
     }
 
     /// Whether the put has anything left to send or to hear back.
@@ -2091,18 +2186,38 @@ enum Attempt<S> {
 
 /// A put's end by its own result, never a lost circuit, after which
 /// [`send_put`] sends it again.
-enum Landing {
+enum Landing<'a> {
     /// It failed before it sent a DATA, and no server answered it.
     Unsent(PvaError),
     /// Its INIT was answered so.
     Refused(PutAnswer, Init),
     /// The server's reply to its DATA.
-    Answered(Data, Result<(), PutAnswer>),
+    Answered(&'a Answer),
+}
+
+/// How a sent DATA ended.
+enum Replied {
+    /// By its reply, which [`ChannelPut::answer`] has.
+    Answered,
+    /// Its op ended without one.
+    Lost,
+    /// Its put is no longer the channel's, and another DATA replaced it or
+    /// the channel closed.
+    Replaced,
+}
+
+struct Answer {
+    reply: Result<(), PutAnswer>,
+    /// It ended a write.
+    ended: bool,
+    after: FencePoint,
 }
 
 /// One channel put.
 struct ChannelPut {
     state: watch::Sender<PutState>,
+    /// The reply to its DATA, once told ([`Outbox::take_in`]).
+    answer: OnceLock<Answer>,
     /// Its place at the server among the other channels' puts.
     owed: OwedPut,
 }
@@ -2193,20 +2308,19 @@ async fn send_put<C: PutClient>(
             Attempt::Refused(answer, init) => break Landing::Refused(answer, init),
             // Its reply answers writes whatever ended the put since, and
             // tells whether the server is done with its values, so the op
-            // lives until it or until another DATA replaces its own
-            // ([`Outbox::owed`]). pvxs's replacing put cancels the op at
-            // once (`:267`).
+            // lives until it or until another DATA replaces its own. pvxs's
+            // replacing put cancels the op at once (`:267`).
             Attempt::Sent(sent, data) => match reply(&sending, sent, &data).await {
-                Some(Err(PutEnd::NoReply(_))) => {
+                Replied::Answered => {
+                    let answer = sending.op.answer.get();
+                    break Landing::Answered(answer.expect("its DATA was answered"));
+                }
+                Replied::Lost => {
                     if let Some(next) = sending.channel.lost(&data, pv_name) {
                         client.spawn_next(pv_name, next);
                     }
                 }
-                Some(Err(PutEnd::Answered(answer))) => {
-                    break Landing::Answered(data, Err(answer));
-                }
-                Some(Ok(())) => break Landing::Answered(data, Ok(())),
-                None => return,
+                Replied::Replaced => return,
             },
         }
         task::yield_now().await;
@@ -2216,25 +2330,30 @@ async fn send_put<C: PutClient>(
     }
 }
 
-/// The reply to `data`, or `None` once its put is no longer the channel's
-/// and another DATA replaced it ([`Outbox::owed`]).
-async fn reply<S: PutWait>(sending: &Sending, sent: S, data: &Data) -> Option<Result<(), PutEnd>> {
-    let mut changes = sending.channel.outbox.changes();
-    let mut reply = std::pin::pin!(sent.wait());
-    loop {
-        changes.borrow_and_update();
-        {
-            let out = sending.channel.outbox.lock();
-            if !out.holds(&sending.op) && !out.owed(data) {
-                return None;
+/// Waits for the end of `data`, whose op lasts as long as this. Its put's own
+/// result comes behind the monitor frames read before the reply.
+async fn reply<S: PutWait>(sending: &Sending, mut sent: S, data: &Data) -> Replied {
+    let outbox = &sending.channel.outbox;
+    let mut changes = outbox.changes();
+    let replied = {
+        let mut waits = std::pin::pin!(sent.waits());
+        loop {
+            changes.borrow_and_update();
+            tokio::select! {
+                biased;
+                replied = poll_fn(|cx| outbox.poll_reply(&sending.op, data, cx)) => break replied,
+                _ = changes.changed() => {}
+                never = &mut waits => match never {},
             }
         }
-        tokio::select! {
-            biased;
-            result = &mut reply => return Some(result),
-            _ = changes.changed() => {}
+    };
+    if let Some(Answer { reply, after, .. }) = sending.op.answer.get() {
+        if let Err(PutAnswer::Unreadable(why)) = reply {
+            sent.fault(why);
         }
+        after.clone().reached().await;
     }
+    replied
 }
 
 /// One attempt of [`send_put`]: pvxs's op, its INIT asking what its put
@@ -3125,14 +3244,16 @@ impl PvaLink {
         let Some(waited) = written.waited else {
             return Ok(1);
         };
-        match waited.await {
-            Ok(Ok(())) => Ok(1),
-            Ok(Err(e)) => Err(PvaLinkError::Pva(e)),
+        let Ok((result, after)) = waited.await else {
             // Dropped with no result: a retry write is kept for the next
             // circuit ([`Outbox::fail`]), or its link left.
-            Err(_) if retry => Ok(0),
-            Err(_) => Err(PvaLinkError::Pva(PvaError::Disconnected)),
-        }
+            return match retry {
+                true => Ok(0),
+                false => Err(PvaLinkError::Pva(PvaError::Disconnected)),
+            };
+        };
+        after.reached().await;
+        result.map(|()| 1).map_err(PvaLinkError::Pva)
     }
 
     /// [`Connection::write`] on this link's channel.
@@ -6061,7 +6182,7 @@ mod tests {
             if retry {
                 assert!(matches!(told, Err(oneshot::error::TryRecvError::Closed)));
             } else {
-                assert!(matches!(told, Ok(Err(PvaError::Disconnected))));
+                assert!(matches!(told, Ok((Err(PvaError::Disconnected), _))));
             }
             let left = channel.outbox.lock().going().count();
             assert_eq!(left, usize::from(retry), "retry {retry}");
@@ -6141,7 +6262,9 @@ mod tests {
         assert!(channel.detach(gone).is_none());
         let refused = PvaError::RemoteError(crate::proto::Status::error("INIT refused"));
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        let answered = Landing::Answered(data, Ok(()));
+        let reply = (Ok(()), FencePoint::default());
+        channel.outbox.lock().answered(data.at, reply);
+        let answered = Landing::Answered(first.op.answer.get().expect("its reply"));
         assert!(channel.land(&first.op, answered, "LAND:OTHER").is_none());
         assert!(!channel.outbox.lock().holds(&second.op));
         assert!(
@@ -6206,10 +6329,85 @@ mod tests {
                 )
                 .is_none()
         );
-        let answered = Landing::Answered(data, Ok(()));
+        let reply = (Ok(()), FencePoint::default());
+        channel.outbox.lock().answered(data.at, reply);
+        let answered = Landing::Answered(newer.op.answer.get().expect("its reply"));
         assert!(channel.land(&newer.op, answered, "LATE:REPLY").is_none());
         assert!(channel.down("DOWN").is_some_and(|put| put.is_none()));
         assert!(channel.connect().is_none(), "a done write goes out again");
+    }
+
+    /// A lost write ended by the reply to a newer one: its writer goes on after
+    /// the updates before that reply, though one that came earlier is told last.
+    #[test]
+    fn a_lost_write_is_told_after_the_updates_before_the_newer_ones_reply() {
+        use crate::client_native::monitor_queue::{Deliver, DeliveryFence, MonitorSink};
+        use crate::proto::{ByteOrder, Command, PvaHeader};
+        struct Updates;
+        impl Deliver for Updates {
+            fn deliver(&mut self, _: &crate::decode::Frame) -> bool {
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let fence = DeliveryFence::new();
+        let (sink, monitor) = MonitorSink::new(4, false, &fence);
+        monitor.attach_unrun(Box::new(Updates));
+        let behind_an_update = || {
+            let payload = vec![1, 0, 0, 0, 0];
+            let order = ByteOrder::Little;
+            let header = PvaHeader::application(true, order, Command::Monitor.code(), 5);
+            sink.push(crate::decode::Frame {
+                header,
+                payload: payload.into(),
+            });
+            fence.point()
+        };
+        let channel = Arc::new(Connection::default());
+        channel.up();
+        let send = |circuit: &Arc<std::sync::atomic::AtomicBool>, field, value: &str, waits| {
+            let staged = StagedPut {
+                value: QueuedPut::Str(value.into()),
+                proc: ProcMode::Npp,
+                block: waits,
+                retry: waits,
+            };
+            let link = Writer::Own(new_link().serial());
+            let written = channel.write(link, field, staged, false, || false);
+            let Ok(Written { sending, waited }) = written else {
+                panic!("the write is taken");
+            };
+            let put = sending.expect("the write starts a put");
+            let mut out = channel.outbox.lock();
+            let asked = (out.next(&put.op).map(|n| n.asks)).expect("the put has a write to send");
+            let mut op = outbox_model::FakeOp::on(OpLife::for_test(circuit.clone()));
+            let Build::Sent((), data) = out.build(&put.op, asked, &mut op, "TOLD:AFTER") else {
+                panic!("the put sends its DATA");
+            };
+            (put, data, waited)
+        };
+        let circuit = || Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (first, second) = (circuit(), circuit());
+        let (_older, lost, waited) = send(&first, "value", "1", true);
+        first.store(false, Ordering::SeqCst);
+        let (_newer, newer, _) = send(&second, "value", "2", false);
+        let (_other, other, _) = send(&second, "control", "3", false);
+        let earlier = behind_an_update();
+        fence.hand_on_ready();
+        let later = behind_an_update();
+        {
+            let mut out = channel.outbox.lock();
+            out.answered(newer.at, (Ok(()), later));
+            out.answered(other.at, (Ok(()), earlier));
+        }
+        assert!(channel.lost(&lost, "TOLD:AFTER").is_none());
+        let told = waited.expect("its writer waits").try_recv();
+        let (result, after) = told.expect("the newer one's reply ends it");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!after.is_reached(), "told ahead of an update before it");
+        fence.hand_on_ready();
+        assert!(after.is_reached());
     }
 
     /// Its INIT gave another type, and it comes to its build once the put that

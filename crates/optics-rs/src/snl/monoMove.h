@@ -436,7 +436,9 @@ int	stopped;	/* what such a press holds */
 	LOOK; \
 	PASS_ENDS; \
 	if (!PUT_PRESSED) putPass = NO_PUT
-#define MOVING_ENDS	(movingNow && DONE && !asked && !PUT_PRESSED)
+/* Not in a cut: the answer to a Put raises Moving in the database, and when that
+ * ends on its own the soft E falls back to its readback. */
+#define MOVING_ENDS	(movingNow && DONE && !asked && !PUT_PRESSED && !cut)
 #define TAKE(VAR)	PASS_ENDS; serving = asked; VAR = typed[serving]; FIND_NEXT
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN

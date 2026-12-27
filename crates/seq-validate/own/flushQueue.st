@@ -1,6 +1,18 @@
 program flushQueueTest
 
 %%#include "../testSupport.h"
+%%#include <sched.h>
+%%#include <time.h>
+%{
+static int yield_us(void)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    sched_yield();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000;
+}
+}%
 
 /* An event that comes in while a state set flushes the queue is flushed, or
  * its event flag stays set. */
@@ -22,14 +34,20 @@ int y;
 assign y to "flushQueue:x";
 evflag go;
 
+int n = 0;
+
 entry { seq_test_init(2); }
 
 ss reader {
-    int n = 0;
     int clear = 0;
     int empty = 0;
     state flush {
-        when (n == 3000) {
+        /* The delays count from the first round. A machine too slow for 3000
+         * of them in 5 s switches threads within a flush far more often: 15
+         * rounds show there what a fast one shows in 3000. */
+        option -t;
+        when (n == 3000 || (n >= 15 && delay(5.0))) {
+            testDiag("%d rounds, a yield takes %d us", n, yield_us());
             testOk(clear == 0, "every element left has its flag set");
             testOk(empty == 0, "no flag is set without an element");
         } state done
@@ -58,6 +76,16 @@ ss writer {
             y++;
             pvPut(y);
         } state wait
+    }
+}
+
+/* Tells a slow run from one that stands still. A round is four to seven
+ * yields; one far slower than that waits for something else. */
+ss clock {
+    state tick {
+        when (delay(1.0)) {
+            testDiag("%d rounds, a yield takes %d us", n, yield_us());
+        } state tick
     }
 }
 

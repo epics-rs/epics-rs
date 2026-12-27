@@ -5174,7 +5174,7 @@ mod tests {
         let mut record = crate::record::MotorRecord::new();
         support.init(&mut record).unwrap();
         support.bind_dev_sup_gate(&asyn_rs::registry::open_owner());
-        let reads = crate::device_state::passes::bind_support(&mut *support, None);
+        let reads = crate::device_state::passes::bind_support(&mut *support, record.mailbox());
         (record, support, reads)
     }
 
@@ -5413,7 +5413,7 @@ mod tests {
         let mut support = slot.attach(user, Duration::ZERO, None);
         support.bind_dev_sup_gate(&asyn_rs::registry::open_owner());
         let state = support.device_state().clone();
-        let reads = crate::device_state::passes::bind_support(&mut support, Some(state));
+        let reads = crate::device_state::passes::bind_support(&mut support, state);
         (support, reads)
     }
 

@@ -1,9 +1,10 @@
 //! The asyn trace lines a motor prints, in C's words, on the axis's port.
 
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
-use asyn_rs::interfaces::motor::{AsynMotor, Model1Motor, MotorStatus};
+use asyn_rs::interfaces::motor::{AsynMotor, Model1Motor, MotorStatus, PollFailure};
 use asyn_rs::manager::PortManager;
 use asyn_rs::trace::TraceFile;
 use asyn_rs::user::AsynUser;
@@ -521,6 +522,56 @@ fn a_model2_axis_prints_neither_drv_motor_asyn_nor_controller_lines() {
     assert_eq!(lines, [refused, refused]);
 }
 
+/// A motorSim axis whose move stands at its start until the flag lands it,
+/// so it posts twice: as it starts and as it ends.
+#[derive(Default)]
+struct Standing {
+    position: f64,
+    target: Option<f64>,
+    land: Arc<AtomicBool>,
+}
+
+impl AsynMotor for Standing {
+    fn move_absolute(&mut self, _: &AsynUser, to: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
+        self.target = Some(to);
+        Ok(())
+    }
+    fn move_relative(&mut self, _: &AsynUser, by: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
+        self.target = Some(self.position + by);
+        Ok(())
+    }
+    fn home(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: bool) -> AsynResult<()> {
+        Ok(())
+    }
+    fn stop(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
+        self.target = None;
+        Ok(())
+    }
+    fn set_position(&mut self, _: &AsynUser, to: f64) -> AsynResult<()> {
+        self.position = to;
+        Ok(())
+    }
+    fn poll_failure(&self) -> PollFailure {
+        PollFailure::NONE
+    }
+    fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
+        if self.land.load(SeqCst)
+            && let Some(target) = self.target.take()
+        {
+            self.position = target;
+        }
+        *status = MotorStatus {
+            done: self.target.is_none(),
+            moving: self.target.is_some(),
+            encoder_home: self.position == 0.0,
+            ..MotorStatus::default()
+        }
+        .with_position(self.position)
+        .with_encoder_position(self.position);
+        Ok(())
+    }
+}
+
 /// The device-support half of a move under ASYN_TRACEIO_DEVICE, as C
 /// motorSim prints it: init's `update_values`, the put pass that reads no
 /// status, the posts while the move is pending (`P`), and a callback pass
@@ -557,11 +608,11 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         0,
         TraceFile::File(Arc::new(Mutex::new(std::fs::File::create(&path).unwrap()))),
     );
-    let motor: Arc<Mutex<dyn AsynMotor>> =
-        Arc::new(Mutex::new(motor_rs::sim_motor::SimMotor::new()));
+    let motor = Standing::default();
+    let land = motor.land.clone();
     let AxisSetup {
         axis, poll_loop, ..
-    } = MotorBuilder::new(motor)
+    } = MotorBuilder::new(Arc::new(Mutex::new(motor)))
         .trace_user(TraceUser::Asyn {
             port: port.into(),
             addr: 0,
@@ -603,6 +654,12 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
     db.put_record_field_from_ca_no_notify("TL:m", "VAL", EpicsValue::Double(0.1))
         .await
         .unwrap();
+    let started = || std::fs::read_to_string(&path).unwrap()[booted..].contains("needUpdate=1");
+    assert!(
+        crate::common::wait_until(started).await,
+        "no pass read the start of the move"
+    );
+    land.store(true, SeqCst);
     assert!(
         crate::common::wait_until(|| db.get_pv("TL:m.DMOV").unwrap() == EpicsValue::Short(1)).await,
         "the move never completed"

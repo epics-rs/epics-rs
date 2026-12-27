@@ -1236,13 +1236,11 @@ pub(crate) mod passes {
 
     /// One record's processes, each with its mailbox's new status, if it
     /// read one. Holds the record's database and that mailbox.
-    pub(crate) struct Reads(Read, Arc<PvDatabase>, Option<SharedDeviceState>);
+    pub(crate) struct Reads(Read, Arc<PvDatabase>, SharedDeviceState);
 
     impl Reads {
         pub(crate) fn take(&self) -> Vec<Option<MotorStatus>> {
-            if let Some(state) = &self.2 {
-                deliver_all(state, NAME);
-            }
+            deliver_all(&self.2, NAME);
             std::mem::take(&mut self.0.lock().unwrap())
         }
 
@@ -1275,17 +1273,14 @@ pub(crate) mod passes {
     }
 
     /// Takes the mailbox as the motor record's callback pass does.
-    struct ReadsMailbox(Option<SharedDeviceState>, Read);
+    struct ReadsMailbox(SharedDeviceState, Read);
 
     impl DeviceSupport for ReadsMailbox {
         fn dtyp(&self) -> &str {
             "readsMailbox"
         }
         fn read(&mut self, _: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-            let read = self
-                .0
-                .as_ref()
-                .and_then(|state| state.lock().unwrap().update_values());
+            let read = self.0.lock().unwrap().update_values();
             self.1.lock().unwrap().push(read);
             Ok(DeviceReadOutcome::computed(DeviceUdf::Defined))
         }
@@ -1297,7 +1292,7 @@ pub(crate) mod passes {
     const NAME: &str = "R";
 
     /// Record [`NAME`] reading `mailbox`, past the gate if `finished`.
-    fn record(mailbox: Option<SharedDeviceState>, finished: bool) -> Reads {
+    fn record(mailbox: SharedDeviceState, finished: bool) -> Reads {
         let db = Arc::new(PvDatabase::new());
         // A thread of its own, which may block whatever runtime the test runs.
         std::thread::scope(|s| {
@@ -1335,7 +1330,7 @@ pub(crate) mod passes {
 
     /// [`bind`], before `finishDevSup`.
     pub(crate) fn bind_before_init(state: &SharedDeviceState, trace: &MotorTrace) -> Reads {
-        let reads = record(Some(state.clone()), false);
+        let reads = record(state.clone(), false);
         trace.set_record(NAME);
         assert_eq!(trace.record(), NAME, "one record per trace");
         state.lock().unwrap().bind_database(reads.1.async_handle());
@@ -1345,7 +1340,7 @@ pub(crate) mod passes {
     /// `support`'s callbacks processing a record that reads `mailbox`.
     pub(crate) fn bind_support(
         support: &mut dyn DeviceSupport,
-        mailbox: Option<SharedDeviceState>,
+        mailbox: SharedDeviceState,
     ) -> Reads {
         let reads = record(mailbox, true);
         support.set_record_info(NAME, ScanType::Passive);

@@ -13,6 +13,10 @@ jobs:
   checks:
     runs-on: ubuntu-latest
 
+    env:
+      # Most tests wait, see cross-platform.yml.
+      NEXTEST_TEST_THREADS: 8
+
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@master
@@ -95,6 +99,10 @@ jobs:
   # before 70b4a74b until 0909e7cb.
   all-features:
     runs-on: ubuntu-latest
+
+    env:
+      # Most tests wait, see cross-platform.yml.
+      NEXTEST_TEST_THREADS: 8
 
     steps:
     - uses: actions/checkout@v4
@@ -180,6 +188,8 @@ jobs:
 
     env:
       EPICS_RS_BUILD_EXEC_BACKEND: thread
+      # Most tests wait, see cross-platform.yml.
+      NEXTEST_TEST_THREADS: 8
 
     steps:
     - uses: actions/checkout@v4

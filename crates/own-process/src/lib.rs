@@ -746,6 +746,9 @@ fn run_child(name: &str, vars: &[(&OsStr, Option<&OsStr>)]) -> Result<(), String
     }
     let (out, ran) = child.spawn().finish();
     if out.status.success() && ran {
+        // Seen where the runner shows what a passing test prints, as nextest
+        // does under `success-output`.
+        print!("{}", String::from_utf8_lossy(&out.stdout));
         return Ok(());
     }
     Err(report(name, &out, ran))

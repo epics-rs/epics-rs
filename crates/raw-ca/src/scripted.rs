@@ -58,8 +58,8 @@ pub struct Circuit {
 pub struct Server {
     circuits: [Mutex<Circuit>; 2],
     changed: Notify,
-    /// A [`Stall`] ended.
-    resumed: Condvar,
+    /// A [`Stall`] of the IOC ended.
+    resumed: [Condvar; 2],
     /// The event sent behind a channel's reconnect, in one segment.
     behind_reconnect: Option<(&'static str, f64)>,
 }
@@ -133,7 +133,7 @@ impl Server {
         let server = Arc::new(Self {
             circuits: Default::default(),
             changed: Notify::new(),
-            resumed: Condvar::new(),
+            resumed: Default::default(),
             behind_reconnect,
         });
         for ioc in 0..ports.len() {
@@ -159,7 +159,8 @@ impl Server {
             let mut body = vec![0u8; req.postsize.into()];
             socket.read_exact(&mut body).expect("the request's body");
             let circuit = self.circuits[ioc].lock().unwrap();
-            let mut circuit = self.resumed.wait_while(circuit, |c| c.stalled).unwrap();
+            let resumed = self.resumed[ioc].wait_while(circuit, |c| c.stalled);
+            let mut circuit = resumed.unwrap();
             if nth.is_some_and(|nth| nth != circuit.ended) {
                 continue;
             }
@@ -322,7 +323,7 @@ pub struct Stall<'a> {
 impl Drop for Stall<'_> {
     fn drop(&mut self) {
         self.server.circuits[self.ioc].lock().unwrap().stalled = false;
-        self.server.resumed.notify_all();
+        self.server.resumed[self.ioc].notify_all();
     }
 }
 

@@ -1,3 +1,4 @@
 1..2
+# 3000 rounds, a yield takes 1 us
 ok  1 - every element left has its flag set
 ok  2 - no flag is set without an element

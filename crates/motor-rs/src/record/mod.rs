@@ -365,6 +365,11 @@ impl MotorRecord {
         self.settling_told = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn mailbox(&self) -> SharedDeviceState {
+        self.device_state.clone().unwrap()
+    }
+
     /// Bind the axis's asyn user; its record name is the one console lines
     /// carry.
     pub fn set_trace(&mut self, trace: std::sync::Arc<crate::trace::MotorTrace>) {

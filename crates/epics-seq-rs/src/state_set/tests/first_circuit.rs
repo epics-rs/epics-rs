@@ -180,6 +180,8 @@ fn a_get_does_not_wait_for_a_circuit_after_the_first() {
         let lost = err(PvStat::Disconn, Some("disconnected"));
         let lost = (PvStat::Disconn, lost, 0.0);
         assert_eq!(waiting.recv_timeout(FACT_BUDGET).as_ref(), Ok(&lost));
+        // The get may end before the program hears of the disconnect.
+        until("the disconnect", || !s.pv_connected(W));
         let (tx, rx) = channel();
         spawn(move || tx.send(told(s.pv_get_tmo(W, CompType::Sync, LONG), &s)));
         assert_eq!(rx.recv_timeout(FACT_BUDGET), Ok(lost));

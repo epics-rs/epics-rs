@@ -18,20 +18,30 @@ const HELD: &str = "NO_END_WAITS_HELD";
 const ENDS: [&str; 4] = ["exit", "signal", "main", "goes on"];
 const PAGE: i32 = 4096;
 
-/// The lines on each stream, more than the page of one who reads slowly or late
-/// and else more than errlog keeps for its worker.
-fn lines(held: &str) -> usize {
+/// The lines on each stream and their width on stdout and stderr: more than the
+/// page of one who reads slowly or late, and else more than errlog keeps for its
+/// worker. Few and long, since each is a turn for that worker, and a busy
+/// machine has to get through them in the time of the way out.
+fn lines(held: &str) -> (usize, usize) {
     match held {
-        "slow" | "late" | "flood" => 18,
-        _ => 12_000,
+        "slow" | "late" | "flood" => (18, 99),
+        _ => (600, 999),
     }
 }
 
+fn line(held: &str, n: usize, stream: &str) -> String {
+    let width = match stream {
+        "to errlog" => 99,
+        _ => lines(held).1,
+    };
+    format!("{n} {stream:0>width$}")
+}
+
 fn print_lines(held: &str) {
-    for n in 0..lines(held) {
-        stdout_println!("{n} {:0>99}", "to stdout");
-        stderr_println!("{n} {:0>99}", "to stderr");
-        errlog_printf(&format!("{n} {:0>99}\n", "to errlog"));
+    for n in 0..lines(held).0 {
+        stdout_println!("{}", line(held, n, "to stdout"));
+        stderr_println!("{}", line(held, n, "to stderr"));
+        errlog_printf(&(line(held, n, "to errlog") + "\n"));
     }
 }
 
@@ -65,8 +75,13 @@ fn end_as_told() -> ! {
         while hangs && began.elapsed() < exit::CALL_LIMIT {
             EndWait::new("a call that hangs").wait(|_| false);
         }
-        // not-a-wait: how long the driver takes, over the second it is named after.
-        EndWait::new("a slow driver").wait(|_| began.elapsed() > Duration::from_millis(1200));
+        // not-a-wait: how long the driver takes, over the second it is named
+        // after. It is named between two looks, so one more for a late first.
+        let mut looks = 0;
+        EndWait::new("a slow driver").wait(|_| {
+            looks += u32::from(began.elapsed() > Duration::from_millis(1200));
+            looks > 1
+        });
     });
     if !late {
         let held = held.clone();
@@ -91,6 +106,9 @@ fn end_as_told() -> ! {
             // not-a-wait: a callback that works, and waits for nothing.
             exit::at_exit("works", || std::thread::sleep(Duration::from_secs(2)));
         }
+        "busy stdout" => hold(|| std::io::stdout().lock(), be_busy),
+        #[expect(clippy::disallowed_methods, reason = "a library that prints with std")]
+        "busy stderr" => hold(|| std::io::stderr().lock(), be_busy),
         "stdout" => stand_in(|| std::io::stdout().lock()),
         "stderr" =>
         {
@@ -122,7 +140,10 @@ fn end_as_told() -> ! {
             if held == "late" {
                 print_lines("late");
             }
-            if matches!(&*held, "" | "slow" | "record") {
+            if matches!(
+                &*held,
+                "" | "slow" | "record" | "busy stdout" | "busy stderr"
+            ) {
                 write_past_them("goes on\n");
                 stdout_println!("and prints");
                 write_past_them("and ends\n");
@@ -153,13 +174,26 @@ fn fill_the_pipe() {
 /// end: the pipe behind both streams is full.
 fn stand_in<W: Write + 'static>(stream: fn() -> W) {
     fill_the_pipe();
-    let (held, holds) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut stream = stream();
-        held.send(()).unwrap();
+    hold(stream, |mut stream| {
         let _ = stream.write_all(b"never taken\n");
     });
+}
+
+/// Returns once a thread holds the lock of `stream`, as long as `with` runs.
+fn hold<W: 'static>(stream: fn() -> W, with: fn(W)) {
+    let (held, holds) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let stream = stream();
+        held.send(()).unwrap();
+        with(stream);
+    });
     holds.recv().unwrap();
+}
+
+/// As one write to a file on a busy disk.
+fn be_busy<W>(_stream: W) {
+    // not-a-wait: how long the write takes.
+    std::thread::sleep(Duration::from_secs(2));
 }
 
 /// The calling test again in a process of its own, both streams on `console`.
@@ -179,6 +213,20 @@ fn small_pipe() -> (std::io::PipeReader, OwnedFd) {
     let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, PAGE) };
     assert_eq!(size, PAGE);
     (reader, writer.into())
+}
+
+/// A file, and a console that appends to it.
+fn file() -> (std::fs::File, OwnedFd) {
+    let file = tempfile::tempfile().unwrap();
+    // SAFETY: a plain call on our own descriptor.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) };
+    let console = file.try_clone().unwrap().into();
+    (file, console)
+}
+
+fn text_of(mut file: std::fs::File) -> String {
+    std::io::Seek::rewind(&mut file).unwrap();
+    std::io::read_to_string(file).unwrap()
 }
 
 fn assert_ended_as(end: &str, status: std::process::ExitStatus) {
@@ -249,8 +297,8 @@ fn assert_lines(end: &str, held: &str, text: &str) {
         let mut got = (text.lines())
             .filter(|l| l.ends_with(stream))
             .map(after_the_partial_line);
-        for n in 0..lines(held) {
-            assert_eq!(got.next(), Some(&*format!("{n} {stream:0>99}")), "{end}");
+        for n in 0..lines(held).0 {
+            assert_eq!(got.next(), Some(&*line(held, n, stream)), "{end}");
         }
         assert_eq!(got.next(), None, "{end}");
     }
@@ -259,7 +307,7 @@ fn assert_lines(end: &str, held: &str, text: &str) {
 /// `text` holds every line of [`end_as_told`] whole and in order.
 fn assert_whole(end: &str, held: &str, text: &str) {
     assert_lines(end, held, text);
-    let last = format!("\n{} ", lines(held) - 1);
+    let last = format!("\n{} ", lines(held).0 - 1);
     let mut marks = vec!["no newline", "0 0", &last, "a slow driver", "\nlast after "];
     if end == "goes on" {
         marks.extend(["\ngoes on\n", "\nand prints\n", "\nand ends\n"]);
@@ -286,24 +334,18 @@ fn a_read_console_has_every_line_before_the_end() {
             ]
         })
         .map(|(end, held, pipe)| {
-            let mut file = tempfile::tempfile().unwrap();
-            let (reader, console): (Box<dyn Read + Send>, OwnedFd) = if pipe {
+            let (reader, (file, console)) = if pipe {
                 let (reader, console) = small_pipe();
-                (Box::new(reader), console)
+                (Some(reader), (None, console))
             } else {
-                // SAFETY: a plain call on our own descriptor.
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) };
-                (Box::new(std::io::empty()), file.try_clone().unwrap().into())
+                let (file, console) = file();
+                (None, (Some(file), console))
             };
             let child = started(end, held, console);
             std::thread::spawn(move || {
-                let mut text = String::new();
-                { reader }.read_to_string(&mut text).unwrap();
+                let read = reader.map(|reader| std::io::read_to_string(reader).unwrap());
                 let status = child.wait_with_output().status;
-                if !pipe {
-                    std::io::Seek::rewind(&mut file).unwrap();
-                    file.read_to_string(&mut text).unwrap();
-                }
+                let text = read.unwrap_or_else(|| text_of(file.unwrap()));
                 assert_ended_as(end, status);
                 assert_whole(end, held, &text);
                 let (before, after) = text.split_once("\nlast after ").unwrap();
@@ -377,6 +419,24 @@ fn a_slow_reader_loses_no_line() {
     }
 }
 
+/// Nobody has to read a file: a write to it that lasts is slow, and no more.
+#[test]
+fn a_busy_file_loses_no_line() {
+    if own_process::is_child() {
+        end_as_told();
+    }
+    let ends = ["busy stdout", "busy stderr"].map(|held| {
+        ENDS.map(|end| {
+            let (file, console) = file();
+            (end, held, file, started(end, held, console))
+        })
+    });
+    for (end, held, file, child) in ends.into_iter().flatten() {
+        assert_ended_as(end, child.wait_with_output().status);
+        assert_whole(end, held, &text_of(file));
+    }
+}
+
 /// errlog's worker, which calls its listeners, writes for nobody then.
 #[test]
 fn a_listener_that_ends_the_process_leaves_its_lines() {
@@ -390,7 +450,7 @@ fn a_listener_that_ends_the_process_leaves_its_lines() {
     assert_ended_as("exit", child.wait_with_output().status);
     for stream in ["to stdout", "to stderr"] {
         let got = text.lines().filter(|l| l.ends_with(stream)).count();
-        assert_eq!(got, lines("slow"), "{stream}");
+        assert_eq!(got, lines("slow").0, "{stream}");
     }
 }
 

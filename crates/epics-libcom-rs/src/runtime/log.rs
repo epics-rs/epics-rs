@@ -1487,8 +1487,39 @@ fn unread(_: i32) -> Option<i32> {
     None
 }
 
+/// Whether stdout and stderr are regular files, which nobody has to read: the
+/// worker asks as part of its first write to each, since on a mount that is
+/// slow or gone the question stands as the write does. Only there does it
+/// take time, so one that is not answered yet is a file's.
+static FILES: [std::sync::OnceLock<bool>; 2] = [const { std::sync::OnceLock::new() }; 2];
+
+fn is_file(fd: i32) -> bool {
+    FILES[fd as usize - 1].get() != Some(&false)
+}
+
+#[cfg(unix)]
+fn find_file(fd: i32) -> bool {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the process's own descriptor, which stays open.
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    file.metadata().is_ok_and(|is| is.is_file())
+}
+
+#[cfg(windows)]
+fn find_file(fd: i32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+    let handle = if fd == 1 {
+        std::io::stdout().as_raw_handle()
+    } else {
+        raw_stderr().as_raw_handle()
+    };
+    // SAFETY: takes any value for a handle.
+    unsafe { GetFileType(handle) == FILE_TYPE_DISK }
+}
+
 /// How long a write may go on with nothing read before its console counts as
-/// stalled.
+/// stalled. One to a regular file is slow, and may take [`LAST_LINES`].
 const STALLED_AFTER: Duration = Duration::from_millis(500);
 
 /// The longest the end of the process waits for the worker's last lines.
@@ -1639,7 +1670,7 @@ impl Errlog {
     /// poster writes its own line, here once the worker has written its last.
     /// Not after a worker that is stuck: the end of the process would be too.
     fn write_after_exit(&self, to: LogStream, line: Message<'_>) -> bool {
-        let written = self.has_stopped();
+        let written = self.has_stopped(false);
         if written {
             write_line(to, line);
         }
@@ -1659,21 +1690,34 @@ impl Errlog {
             unread: None,
             since: Instant::now(),
         });
-        Written(self)
+        let written = Written(self);
+        if let Some(fd) = fd {
+            FILES[fd as usize - 1].get_or_init(|| find_file(fd));
+        }
+        written
     }
 
     /// Until when to wait for the worker before asking again; `None` when its
-    /// console has stalled, or at `give_up`.
-    fn patience(&self, give_up: Option<Instant>) -> Option<Instant> {
+    /// console has stalled, or at `give_up`. The `last` wait of all leaves a
+    /// file until then: nothing else needs the time.
+    fn patience(&self, give_up: Option<Instant>, last: bool) -> Option<Instant> {
         let now = Instant::now();
-        let since = self.write.lock().as_mut().map_or(now, |write| {
+        let next_look = deadline_after(now, STALLED_AFTER);
+        let stalls = self.write.lock().as_mut().map_or(next_look, |write| {
+            if write.fd.is_some_and(is_file) {
+                return if last {
+                    next_look
+                } else {
+                    deadline_after(write.since, LAST_LINES)
+                };
+            }
             let unread = write.fd.and_then(unread);
             if std::mem::replace(&mut write.unread, unread) != unread {
                 write.since = now;
             }
-            write.since
+            deadline_after(write.since, STALLED_AFTER)
         });
-        let until = deadline_after(since, STALLED_AFTER);
+        let until = next_look.min(stalls);
         let until = give_up.map_or(until, |give_up| until.min(give_up));
         (until > now).then_some(until)
     }
@@ -1685,14 +1729,14 @@ impl Errlog {
     /// or torn down (`thread::current`, `park`, a `thread_local!` with a
     /// destructor): see [`Errlog::stopped`]. The queue lock's holder count is
     /// neither.
-    fn has_stopped(&self) -> bool {
+    fn has_stopped(&self, last: bool) -> bool {
         if on_worker() {
             return false;
         }
         exit::waits_for_the_console(Duration::ZERO, true, |give_up| {
             let mut stopped = self.stopped.lock();
             while !*stopped {
-                let Some(until) = self.patience(Some(give_up)) else {
+                let Some(until) = self.patience(Some(give_up), last) else {
                     return false;
                 };
                 self.exited.wait_until(&mut stopped, until);
@@ -1719,7 +1763,7 @@ fn errlog_exit_handler() {
     };
     errlog.queue.lock().at_exit = true;
     errlog.work.signal();
-    errlog.has_stopped();
+    errlog.has_stopped(true);
 }
 
 /// C `errlogThread` (`errlog.c:624-720`): swap the buffers, drain the snapshot
@@ -2120,6 +2164,7 @@ impl Errlog {
         mine: &std::sync::Arc<Event>,
         waiter: &EventWaiter,
         give_up: Option<Instant>,
+        last: bool,
     ) -> bool {
         let start = {
             let mut q = self.queue.lock();
@@ -2136,7 +2181,7 @@ impl Errlog {
         // C `errlog.c:209` — force the worker to wake and increment the sequence.
         self.work.signal();
         let mut passed = false;
-        while !passed && let Some(until) = self.patience(give_up) {
+        while !passed && let Some(until) = self.patience(give_up, last) {
             passed = waiter.wait_until_deadline(until, || {
                 let q = self.queue.lock();
                 q.flush_seq != start || q.at_exit
@@ -2164,8 +2209,10 @@ impl Errlog {
             .try_with(std::sync::Arc::clone)
             .unwrap_or_else(|_| std::sync::Arc::new(Event::new()));
         let waiter = mine.waiter();
+        let last = give_up.is_some();
         let both = |give_up| {
-            self.sequence(&mine, &waiter, give_up) && self.sequence(&mine, &waiter, give_up)
+            self.sequence(&mine, &waiter, give_up, last)
+                && self.sequence(&mine, &waiter, give_up, last)
         };
         if give_up.is_none() && exit::begun() {
             exit::waits_for_the_console(Duration::ZERO, exit::waits_for_this_thread(), |give_up| {
@@ -3747,6 +3794,50 @@ mod tests {
         assert!(took < Duration::from_secs(2), "{took:?}");
         drop(stalled);
         assert_eq!(console.text_to("one\n"), "one\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_no_file() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let (_reader, pipe) = std::io::pipe().unwrap();
+        assert!(find_file(file.as_raw_fd()) && !find_file(pipe.as_raw_fd()));
+    }
+
+    #[test]
+    fn a_file_has_longer_than_a_console_with_a_reader() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        FILES[0].set(true).unwrap();
+        let errlog = errlog_pvt();
+        let waits = |fd, seconds, give_up, last| {
+            let since = Instant::now().checked_sub(Duration::from_secs(seconds));
+            *errlog.write.lock() = Some(Write {
+                fd: Some(fd),
+                unread: unread(fd),
+                since: since.unwrap(),
+            });
+            errlog.patience(give_up, last).is_some()
+        };
+        assert!(waits(2, 1, None, false), "the file system still answers");
+        FILES[1].set(false).unwrap();
+        let soon = Some(deadline_from_now(LAST_LINES));
+        for give_up in [None, soon] {
+            assert!(waits(1, 1, give_up, false) && !waits(2, 1, give_up, false));
+            assert!(!waits(1, 6, give_up, false));
+        }
+        assert!(waits(1, 6, soon, true) && !waits(2, 6, soon, true));
+        assert!(!waits(1, 1, Some(Instant::now()), true));
+
+        assert!(!waits(1, 6, None, false));
+        let asked = Instant::now();
+        assert!(!errlog.write_after_exit(LogStream::Stdout, Message::Bytes(&[b"late\n"])));
+        assert!(asked.elapsed() < STALLED_AFTER, "{:?}", asked.elapsed());
+
+        errlog_exit_handler();
+        assert!(*errlog.stopped.lock(), "the last wait outlasts the write");
     }
 
     /// Boundary: errlog's worker has ended, and writes nothing more for `std`.

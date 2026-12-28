@@ -27,26 +27,12 @@ option -w;
 #define MAX_GAIN      15
 #define UNUSED_GAIN   7
 
-/* As in seqPVmacros.h, and keeps in unput how a put failed. */
-#undef PVPUT
-#define PVPUT(_VAR_,_EXPR_)	\
-  {				\
-    _VAR_ = ( _EXPR_ );		\
-    if( pvPut(_VAR_,SYNC) != pvStatOK && pvAssigned(_VAR_) )	\
-      unput |= pvStatus(_VAR_) == pvStatDISCONN ||	\
-               pvStatus(_VAR_) == pvStatTIMEOUT ? NO_ANSWER : REFUSED;	\
-    else took |= BIT_##_VAR_;	\
-  }
+/* Channels, as links() gives them; one without a name, as "{NO}" may be,
+   counts as here. */
 #define BIT_t0        1
 #define BIT_t1        2
 #define BIT_t2        4
 #define BIT_tx        8
-#define BIT_gain      0
-#define NO_ANSWER     1
-#define REFUSED       2
-
-/* Channels, as links() gives them; one without a name, as "{NO}" may be,
-   counts as here. */
 #define BITS          15
 #define IDX           16
 #define HERE(v)       (!pvAssigned(v) || pvConnected(v))
@@ -93,15 +79,31 @@ char *idxName;
 /* The amplifier's bits or gainidx may be in an IOC that comes later, or goes
    and comes back.  What gainidx then holds beside the bits is no request: it
    follows them.  A request the program has heard is owed to the bits until
-   they have it, or one refuses it, or one that took it is changed by somebody
-   else. */
+   each has taken its part, or one refuses it, or one that took it is changed
+   by somebody else.
+   A put stays sent for as long as its circuit stands, answered or not, so a
+   bit is put again only when the circuit was lost before the bit had shown
+   the value or answered. */
 int met;           /* the channels whose coming has been taken account of */
 int lost;          /* those that were away since they were read last */
 int came;
 int heard;         /* gainidx has an event the program could not look at */
-int owed;          /* the index the bits have yet to take, -1: none */
-int took;          /* the bits that took their part of it */
-int unput;
+int owed;          /* the index some bit has yet to take its part of, -1: none */
+int due;           /* the bits it has yet to be put to, none of them took it */
+int sent;          /* those it has been put to, some of them due again */
+int put;           /* what each bit was put last, as an index */
+double t0_put;     /* the time stamp its variable had as it was written */
+double t1_put;
+double t2_put;
+double tx_put;
+int stamped;       /* the bits that have had a time stamp */
+int took;          /* the bits known to have taken what they were put */
+int busy;          /* those that have yet to answer it */
+int freed;         /* one of them has, and has another part due */
+int refused;       /* a bit has refused its part of req */
+int turn;          /* the bit whose answer the next one waits for */
+int news;          /* a bit has an event */
+int off;
 int unsure;        /* the bits may not hold what their variables do */
 
 %{
@@ -118,11 +120,140 @@ int links()
         (pvConnected(idxNow) << 4) | (pvConnected(gain) << 5);
 }
 
+/* The bits whose variables are at their part of an index. */
+int hold(int idx)
+{
+    return (t0 == (idx & 1)) | ((t1 == ((idx >> 1) & 1)) << 1) |
+        ((t2 == ((idx >> 2) & 1)) << 2) | ((tx == ((idx >> 3) & 1)) << 3);
+}
+
+void ended(int bit, int status)
+{
+    busy &= ~bit;
+    if( due & bit ) freed = 1;
+    if( status >= 0 ) took |= bit & ~due;
+    else if( status == pvStatDISCONN ) met &= ~bit;
+    else if( !((due | took) & bit) )
+    {
+        refused = 1;
+        owed = -1;
+        curgain = -1;   /* until the bits can be read */
+        met &= ~BITS;
+    }
+}
+
+/* A bit that has shown its variable, anew if since its put.  At what it was put
+   it has then taken that, though it was due again.  One the request was never
+   put to is still put. */
+void shows(int bit, int anew)
+{
+    stamped |= bit;
+    if( !anew ) return;
+    bit &= sent & hold(put);
+    due &= ~bit;
+    took |= bit;
+}
+
+/* The end of a put sets the flag of its bit as an event does, and the variable
+   holds what was written to it: only another time stamp, looked at before the
+   variable, tells that the bit has shown it.  It is 0 until the record is
+   processed: a bit that had one and has none now is of an IOC started again,
+   which has yet to take anything. */
+#define STAMP(v) (pvAssigned(v) ? secs(pvTimeStamp(v)) : 0)
+#define SHOWN(v) if( STAMP(v) != 0 ) shows(BIT_##v,STAMP(v) != v##_put);
+
+/* Behind a failed get pvStatus() would not be the put's, nor is it that of a
+   lost one behind an event: pvPutComplete() tells it anew. */
+#define TOLD(v)						\
+  if( efTestAndClear(v##_mon) )				\
+  {							\
+    news = 1;						\
+    SHOWN(v)						\
+  }							\
+  if( (busy & BIT_##v) && ((due & BIT_##v) || pvStatus(v) >= 0) )	\
+    for( ;; )						\
+    {							\
+      stamp = STAMP(v);					\
+      if( !pvPutComplete(v) ) break;			\
+      end = pvStatus(v);				\
+      if( STAMP(v) != stamp ) continue;			\
+      SHOWN(v)						\
+      ended(BIT_##v,end);				\
+      break;						\
+    }
+
+/* The one place that takes the events of a bit and the end of its put, in this
+   order: a bit that showed the value has it, however its put ends. */
+void told()
+{
+    double stamp;
+    int end;
+
+    TOLD(t0);
+    TOLD(t1);
+    TOLD(t2);
+    TOLD(tx);
+    if( took == BITS ) owed = -1;
+}
+
+/* Always true: it wakes a state at each event of a bit, to be told before the
+   next one writes over it.  A clause of its own would begin a delay anew. */
+#define ANY_EVENT ( efTest(t0_mon) || efTest(t1_mon) || efTest(t2_mon) || \
+                    efTest(tx_mon) || 1 )
+
+int waits()
+{
+    told();
+    return busy & turn;
+}
+
+/* A bit that is away, or has yet to answer an older put, stays due.
+   An event may write the variable at any time, and pvPut() sends what it
+   holds: it is written again behind one that came between. */
+#define PUT(v)						\
+  if( (due & ~busy & BIT_##v) && HERE(v) )		\
+  {							\
+    for( ;; )						\
+    {							\
+      v##_put = STAMP(v);				\
+      v = (req & BIT_##v) != 0;				\
+      if( STAMP(v) == v##_put ) break;			\
+    }							\
+    due &= ~BIT_##v;					\
+    sent |= BIT_##v;					\
+    put = (put & ~BIT_##v) | (req & BIT_##v);		\
+    if( !pvAssigned(v) ) took |= BIT_##v;		\
+    else						\
+    {							\
+      end = pvPut(v,ASYNC);				\
+      if( end == pvStatOK ) busy |= BIT_##v;		\
+      else ended(BIT_##v,end);				\
+    }							\
+    return BIT_##v;					\
+  }
+
+int putNext()
+{
+    int end;
+
+    PUT(t0);
+    PUT(t1);
+    PUT(t2);
+    PUT(tx);
+    return 0;
+}
+
+int isFreed()
+{
+    told();
+    return owed >= 0 && freed;
+}
+
 int unmet()
 {
     int here = links();
+    told();
     met &= here;
-    took &= here;
     lost |= ~here;
     if( !(here & IDX) && efTest(gainidx_mon) ) heard = 1;
     return here & ~met;
@@ -143,25 +274,45 @@ int readIdx()
 }
 
 /* A get sets the flag of its bit as an event does. An event that comes behind
-   one that failed is news. */
+   one that failed is news.
+   One that has taken its part and is not there has been changed, and the
+   request is over, or its time stamp is gone and its IOC has been started
+   again.  Only a get tells that: an event may be older than the put. */
 #define READBIT(v)			\
-  if( !READ(v,BITS) )			\
+  told();				\
+  if( (which & BIT_##v) && !READ(v,BITS) )	\
   {					\
+    unsure = 1;				\
     efClear(v##_mon);			\
+    SHOWN(v)				\
     if( pvStatus(v) >= 0 ) efSet(v##_mon);	\
     return 0;				\
   }					\
-  efClear(v##_mon);
+  if( which & BIT_##v )			\
+  {					\
+    efClear(v##_mon);			\
+    SHOWN(v)				\
+    if( !(BIT_##v & took & ~hold(put)) ) {}	\
+    else if( STAMP(v) != 0 || !(BIT_##v & stamped) ) owed = -1;	\
+    else				\
+    {					\
+      took &= ~BIT_##v;			\
+      due |= BIT_##v;			\
+      freed = 1;			\
+    }					\
+  }
 
-int readBits()
+int readBits(int which)
 {
-    unsure = 1;
     READBIT(t0);
     READBIT(t1);
     READBIT(t2);
     READBIT(tx);
-    unsure = 0;
-    lost &= ~BITS;
+    if( which == BITS )
+    {
+        unsure = 0;
+        lost &= ~BITS;
+    }
     return 1;
 }
 
@@ -199,7 +350,8 @@ ss femto
             idxSeen = idxPut = -1;
             heard = 0;
             owed = -1;
-            took = 0;
+            due = sent = put = took = busy = 0;
+            freed = refused = news = 0;
             unsure = 0;
             lost = IDX | BITS;
             met = links();
@@ -207,7 +359,7 @@ ss femto
             if( (met & IDX) && readIdx() ) sawIdx();
 
             /* C defect fixed: a bit that could not be read was one that is off. */
-            if( (met & BITS) != BITS || !readBits() ) state idle;
+            if( (met & BITS) != BITS || !readBits(BITS) ) state idle;
 
             b0 = t0; b1 = t1; b2 = t2; bx = tx;
 
@@ -240,6 +392,7 @@ ss femto
             }
 
             req = newidx;
+            due = BITS;
             showIdx(newidx);
             PVPUT(gain,pow(10,powers[newidx]));
             sprintf(msg,"gainidx = %d",newidx);
@@ -278,13 +431,12 @@ ss femto
                 else
                     sawIdx();
             }
-            if( (met & BITS) != BITS || !readBits() ) state idle;
+            if( (met & BITS) != BITS || !readBits(BITS) ) state idle;
+            told();
             curgain = -1;
-            /* A put without an answer may have been served all the same. */
-            newidx = (tx << 3) | (t2 << 2) | (t1 << 1) | t0;
-            if( newidx == owed || ((newidx ^ owed) & took) ) owed = -1;
-            if( owed >= 0 )
+            if( owed >= 0 && (~took & ~busy & BITS) )
             {
+                due |= BITS & ~(took | busy);
                 req = owed;
                 showIdx(req);
                 state changeGain;
@@ -298,6 +450,9 @@ ss femto
 
         when()
         {
+            off = took & ~hold(owed) & links();
+            if( owed >= 0 && off ) readBits(off);
+
             /* C shifted the bit PVs unchecked, see init */
             b0 = t0; b1 = t1; b2 = t2; bx = tx;
             if( b0 < 0 || b1 < 0 || b2 < 0 || bx < 0 || b0 > 15 || b1 > 7 || b2 > 3 || bx > 1 )
@@ -307,10 +462,13 @@ ss femto
             else
             {
                 newidx = (bx << 3) | (b2 << 2) | (b1 << 1) | b0;
+                /* An event from before a put that was lost has written over
+                   what was put: the request stands for a bit that is away. */
+                off = ~took & ~links() & BITS;
+                if( owed >= 0 ) newidx = (newidx & ~off) | (owed & off);
             }
             sprintf(msg,"gainidx = %d",newidx);
             DEBUG_PRINT(2,msg);
-            if( (newidx ^ owed) & took ) owed = -1;
 
             if( newidx >= MAX_GAIN || newidx == UNUSED_GAIN )
             {
@@ -380,145 +538,28 @@ ss femto
         {
             sprintf(msg,"gain %d selected",req);
             DEBUG_PRINT(2,msg);
-            unput = 0;
-            took = 0;
+            refused = 0;
+            turn = 0;
+        } state putBits
 
-            /* 1e5 V/A gain, high speed */
-            if( req == 0 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 0);
-                PVPUT(t2, 0);
-                PVPUT(tx, 0);
-            }
+    }
 
-            /* 1e6 V/A gain, high speed */
-            if( req == 1 )
-            {
-                PVPUT(t0, 1);
-                PVPUT(t1, 0);
-                PVPUT(t2, 0);
-                PVPUT(tx, 0);
-            }
+    /* The index is tx t2 t1 t0: 0 to 6 at high speed, 8 to 14 at low noise,
+       with the gain of powers[].  One bit is put after the other has answered,
+       or has not within 10 s. */
+    state putBits
+    {
+        when( ANY_EVENT && !waits() )
+        {
+            turn = putNext();
+            if( turn ) state putBits;
 
-            /* 1e7 V/A gain, high speed */
-            if( req == 2 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 1);
-                PVPUT(t2, 0);
-                PVPUT(tx, 0);
-            }
-
-            /* 1e8 V/A gain, high speed */
-            if( req == 3 )
-            {
-                PVPUT(t0, 1);
-                PVPUT(t1, 1);
-                PVPUT(t2, 0);
-                PVPUT(tx, 0);
-            }
-
-            /* 1e9 V/A gain, high speed */
-            if( req == 4 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 0);
-                PVPUT(t2, 1);
-                PVPUT(tx, 0);
-            }
-
-            /* 1e10 V/A gain, high speed */
-            if( req == 5 )
-            {
-                PVPUT(t0, 1);
-                PVPUT(t1, 0);
-                PVPUT(t2, 1);
-                PVPUT(tx, 0);
-            }
-
-            /* 1e11 V/A gain, high speed */
-            if( req == 6 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 1);
-                PVPUT(t2, 1);
-                PVPUT(tx, 0);
-            }
-
-            /* 1e3 V/A gain, low noise */
-            if( req == 8 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 0);
-                PVPUT(t2, 0);
-                PVPUT(tx, 1);
-            }
-
-            /* 1e4 V/A gain, low noise */
-            if( req == 9 )
-            {
-                PVPUT(t0, 1);
-                PVPUT(t1, 0);
-                PVPUT(t2, 0);
-                PVPUT(tx, 1);
-            }
-
-            /* 1e5 V/A gain, low noise */
-            if( req == 10 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 1);
-                PVPUT(t2, 0);
-                PVPUT(tx, 1);
-            }
-
-            /* 1e6 V/A gain, low noise */
-            if( req == 11 )
-            {
-                PVPUT(t0, 1);
-                PVPUT(t1, 1);
-                PVPUT(t2, 0);
-                PVPUT(tx, 1);
-            }
-
-            /* 1e7 V/A gain, low noise */
-            if( req == 12 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 0);
-                PVPUT(t2, 1);
-                PVPUT(tx, 1);
-            }
-
-            /* 1e8 V/A gain, low noise */
-            if( req == 13 )
-            {
-                PVPUT(t0, 1);
-                PVPUT(t1, 0);
-                PVPUT(t2, 1);
-                PVPUT(tx, 1);
-            }
-
-            /* 1e9 V/A gain, low noise */
-            if( req == 14 )
-            {
-                PVPUT(t0, 0);
-                PVPUT(t1, 1);
-                PVPUT(t2, 1);
-                PVPUT(tx, 1);
-            }
-
+            freed = 0;
             /* C defect fixed: bits that were not taken were shown as if. */
-            if( unput ) met &= ~BITS;
-            if( unput != NO_ANSWER ) owed = -1;
-            if( unput & REFUSED )
-            {
-                curgain = -1;   /* until the bits can be read */
-                state idle;
-            }
+            if( took != BITS ) met &= ~BITS;
+            else unsure = 0;
+            if( refused ) state idle;
 
-            if( !unput ) unsure = 0;
             curgain = req;
             PVPUT(gain,pow(10,powers[req]));
 
@@ -527,6 +568,11 @@ ss femto
                clears each one as it takes it. */
 
         } state idle
+
+        when( delay(10.) )
+        {
+            turn = 0;
+        } state putBits
 
     }
 
@@ -557,21 +603,36 @@ ss femto
             }
             sawIdx();
             req = idxNow;
+            told();
             if( req >= MIN_GAIN && req < MAX_GAIN && req != UNUSED_GAIN &&
                 ( owed >= 0 || req != curgain ) )
             {
+                /* A put still out that asks the same, and what a bit took of
+                   the same request, count for this one if the bit shows it. */
+                sent = (busy | (req == owed ? sent : 0)) & ~(put ^ req);
+                due = BITS & ~(sent & (took | busy) & hold(req));
+                took &= ~due;
                 owed = req;
-                took = 0;
+                curgain = -1;
+                freed = 0;
             }
             DEBUG_PRINT(2,"gain change");
         } state changeGain
 
+        when( isFreed() )
+        {
+            req = owed;
+            curgain = -1;
+            showIdx(req);
+        } state changeGain
+
         when( unmet() ) {} state meet
 
-        when( efTestAndClear(tx_mon) || efTestAndClear(t2_mon) ||
-              efTestAndClear(t1_mon) || efTestAndClear(t0_mon)
-            )
+        /* told() has taken the flags; named here, they wake the program. */
+        when( news || efTest(t0_mon) || efTest(t1_mon) || efTest(t2_mon) ||
+              efTest(tx_mon) )
         {
+            news = 0;
             DEBUG_PRINT(2,"bits changed, updating");
         } state updateGain
 

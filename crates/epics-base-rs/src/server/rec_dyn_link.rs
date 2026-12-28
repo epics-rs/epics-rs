@@ -2259,13 +2259,25 @@ mod tests {
     async fn a_connect_with_no_answer_keeps_the_links_metadata() {
         let (db, chan, handler, _monitor, called) = scripted_link().await;
         let link = || with_t(&db, |t| (t.links[0].is_announced(), t.links[0].units(8)));
-        let connects = with_t(&db, |t| {
-            let route = t.links[0].pvt.as_ref().unwrap().chan.route.get();
-            let Some(Route::Network(served)) = route else {
-                panic!("not a network link");
-            };
-            served.get().unwrap().connects.clone()
-        });
+        let served = || {
+            with_t(&db, |t| {
+                let route = t.links[0].pvt.as_ref().unwrap().chan.route.get();
+                let Some(Route::Network(served)) = route else {
+                    panic!("not a network link");
+                };
+                served.get().map(|served| served.connects.clone())
+            })
+        };
+        // The search stores it behind the handler, which may have run by then.
+        let stored = async {
+            loop {
+                match served() {
+                    Some(connects) => break connects,
+                    None => crate::runtime::task::yield_now().await,
+                }
+            }
+        };
+        let connects = within(stored, "the search does not end").await;
         let give_up = |connect| connects.unanswered(connect, Duration::ZERO);
         let units = |units: &str| Some(units.to_string());
         for (connect, before, now) in [(2, "", "mm"), (3, "mm", "deg")] {

@@ -1684,11 +1684,15 @@ async fn a_request_whose_table_misses_a_blade_is_served_after_the_outage() {
     seq_stop(f.tid);
 }
 
-/// With the first blade out and the second in, a mask of the first alone is
-/// taken, and the pass that makes its table is lost; before and in that outage
-/// `Enable` of the second is put. A mask is for the blades enabled as it is
-/// taken.
-async fn a_mask_waiting_for_a_table_leaves_the_second_in(before: Option<&str>, in_outage: f64) {
+/// With the first blade out and the second in, `mask`, which has the first in,
+/// is taken, and the pass that makes its table is lost; before and in that
+/// outage `Enable` of the second is put. A mask is for the blades enabled as it
+/// is taken.
+async fn a_mask_waiting_for_a_table_leaves_the_second_in(
+    before: Option<&str>,
+    mask: f64,
+    in_outage: f64,
+) {
     let Some(ports) = cut_line::rerun() else {
         return;
     };
@@ -1701,7 +1705,7 @@ async fn a_mask_waiting_for_a_table_leaves_the_second_in(before: Option<&str>, i
         fixes_the_second_blade(&f, before).await;
     }
     let up = Hold::of(&there, "F:f:TransmissionStepUp");
-    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(mask)).await;
     goes_on_in(&f, "request").await;
     put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
     assert!(once(async || f64_of(&f.ioc, "F:f:Energy").await == 12.0).await);
@@ -1718,12 +1722,17 @@ async fn a_mask_waiting_for_a_table_leaves_the_second_in(before: Option<&str>, i
 
 #[epics_base_rs::epics_test]
 async fn a_blade_enabled_while_a_mask_waits_for_its_table_stays() {
-    a_mask_waiting_for_a_table_leaves_the_second_in(DISABLED, 1.0).await;
+    a_mask_waiting_for_a_table_leaves_the_second_in(DISABLED, 1.0, 1.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_blade_disabled_while_a_mask_waits_for_its_table_stays() {
-    a_mask_waiting_for_a_table_leaves_the_second_in(None, 0.0).await;
+    a_mask_waiting_for_a_table_leaves_the_second_in(None, 1.0, 0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_mask_moves_the_others_when_a_blade_is_disabled_before_its_table() {
+    a_mask_waiting_for_a_table_leaves_the_second_in(None, 3.0, 0.0).await;
 }
 
 /// The same with a setpoint whose IOC starts anew: its record shows another

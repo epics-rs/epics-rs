@@ -27012,30 +27012,32 @@ mod put_answer_line_tests {
         assert_eq!(next(line), None);
     }
 
+    /// The result of an RPC, which lets its hold of `values` go as it is encoded.
+    pub(super) fn rpc_body(values: &Arc<[f64]>, ioid: u32) -> AnswerBody {
+        use crate::pvdata::{ScalarType, TypedScalarArray};
+        let array = TypedScalarArray::Double(values.clone().into());
+        let desc = FieldDesc::ScalarArray(ScalarType::Double);
+        let value = RpcReply::Value(desc, PvField::ScalarArrayTyped(array));
+        AnswerBody::Rpc(Box::new(RpcAnswer {
+            result: Ok(value),
+            log: Default::default(),
+            ioid,
+            subcmd: 0,
+            order: ByteOrder::Little,
+            stat: crate::server_native::peers::ChannelStat::new(String::new()),
+            held: 32,
+        }))
+    }
+
     /// A slow source or a put that waits for its updates keeps the line past
     /// the connection.
     #[test]
     fn a_line_whose_writer_is_gone_keeps_no_answer() {
-        use crate::pvdata::{ScalarType, TypedScalarArray};
         let host = Arc::new(HostQueue::new(1, 1));
         let values: Arc<[f64]> = Arc::new([0.0; 4]);
-        let rpc = |ioid| {
-            let array = TypedScalarArray::Double(values.clone().into());
-            let desc = FieldDesc::ScalarArray(ScalarType::Double);
-            let value = RpcReply::Value(desc, PvField::ScalarArrayTyped(array));
-            let body = AnswerBody::Rpc(Box::new(RpcAnswer {
-                result: Ok(value),
-                log: Default::default(),
-                ioid,
-                subcmd: 0,
-                order: ByteOrder::Little,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
-                held: 32,
-            }));
-            Answer {
-                body,
-                ..answer(1, ioid)
-            }
+        let rpc = |ioid| Answer {
+            body: rpc_body(&values, ioid),
+            ..answer(1, ioid)
         };
         let writer = AnswerIntake { host: host.clone() };
         host.join(rpc(1), true);
@@ -28031,6 +28033,46 @@ mod reply_order_tests {
             drop((line, queue));
             assert_eq!(wire.written_now().await, [1]);
         }
+    }
+
+    /// The result of an RPC waits as it is while the writer's queue is full.
+    #[epics_macros_rs::epics_test]
+    async fn an_rpc_is_encoded_once_the_writer_has_room() {
+        for full in [false, true] {
+            let mut wire = Wire::new(8);
+            let values: Arc<[f64]> = Arc::new([0.0; 4]);
+            let queue = full.then(|| wire.tx.tx.budget.acquire_now(usize::MAX).unwrap());
+            let body = super::put_answer_line_tests::rpc_body(&values, 1);
+            wire.answer(1).here(body);
+            assert_eq!(Arc::strong_count(&values) > 1, full);
+            drop(queue);
+            assert_eq!(wire.written_now().await, [1]);
+            assert_eq!(Arc::strong_count(&values), 1);
+        }
+    }
+
+    /// No op waits for it any longer, so the line has no place for it.
+    #[epics_macros_rs::epics_test]
+    async fn an_owed_reply_is_encoded_once_the_writer_has_room() {
+        let mut wire = Wire::new(8);
+        let queue = wire.tx.tx.budget.acquire_now(usize::MAX);
+        assert!(queue.is_some());
+        let encoded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (encodes, tx) = (encoded.clone(), wire.tx.clone());
+        let encode = move |_: &SrvTx| {
+            encodes.store(true, Ordering::Relaxed);
+            ExecReply::done(frame(1))
+        };
+        let reply = UnsentReply::Waiting(encode, wire.read());
+        let mut owed = Box::pin(tx.reserve_reply(reply, None));
+        assert!(polled(owed.as_mut()).is_pending());
+        assert!(!encoded.load(Ordering::Relaxed));
+        drop(queue);
+        let std::task::Poll::Ready((true, Some(permit))) = polled(owed.as_mut()) else {
+            panic!("the writer has room");
+        };
+        permit.send();
+        assert_eq!(wire.written_now().await, [1]);
     }
 
     /// Whoever waits for room may take the line where it is woken: a reply's task

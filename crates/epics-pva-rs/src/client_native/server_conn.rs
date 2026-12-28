@@ -38,8 +38,9 @@ use tokio::io::AsyncWriteExt;
 // and rustc then suppresses every downstream error in code naming its items.
 // Both uses sit inside `cfg` blocks that the target does not compile, so they
 // name the type by full path.
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Instant, sleep_until, timeout};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -7310,6 +7311,73 @@ pub(crate) mod tests {
         fence.hand_on_ready();
         assert_eq!(handed.load(Ordering::SeqCst), 1);
         assert!(poll());
+    }
+
+    /// Whoever uses a link's outbox takes the replies in, and with one goes the
+    /// receiver its put's task waits on.
+    #[test]
+    fn a_reply_that_is_sent_wakes_its_waiter_whoever_takes_it() {
+        const ROUNDS: usize = 100_000;
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let order = ByteOrder::Little;
+        let reply = || Reply {
+            frame: Frame {
+                header: PvaHeader::application(true, order, Command::Put.code(), 0),
+                payload: Vec::new().into(),
+            },
+            after: FencePoint::default(),
+        };
+        let next = Mutex::new(None::<mpsc::UnboundedSender<Reply>>);
+        let begun = AtomicU64::new(0);
+        let ended = Mutex::new(None);
+        let (mut sent, mut asleep) = (0, 0);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for round in 0..ROUNDS {
+                    let tx = loop {
+                        if let Some(tx) = next.lock().take() {
+                            break tx;
+                        }
+                        std::thread::yield_now();
+                    };
+                    let reply = reply();
+                    begun.fetch_add(1, Ordering::SeqCst);
+                    // Moves the send across the receiver's end.
+                    for step in 0..round % 100 {
+                        std::hint::black_box(step);
+                    }
+                    let sent = tx.send(reply).is_ok();
+                    *ended.lock() = Some(sent);
+                }
+            });
+            for round in 1..=ROUNDS as u64 {
+                let woken = Arc::new(Woken(AtomicBool::new(false)));
+                let task = std::task::Waker::from(Arc::clone(&woken));
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let asked = rx.poll_recv(&mut std::task::Context::from_waker(&task));
+                assert!(asked.is_pending());
+                *next.lock() = Some(tx);
+                while begun.load(Ordering::SeqCst) != round {
+                    std::thread::yield_now();
+                }
+                drop(rx);
+                let is_sent = loop {
+                    if let Some(is_sent) = ended.lock().take() {
+                        break is_sent;
+                    }
+                    std::thread::yield_now();
+                };
+                sent += usize::from(is_sent);
+                asleep += usize::from(is_sent && !woken.0.load(Ordering::SeqCst));
+            }
+        });
+        assert!(sent > 0);
+        assert_eq!(asleep, 0, "of {sent} sent");
     }
 
     /// pvxs runs `handle_CONNECTION_VALIDATION` whenever the frame arrives

@@ -25,9 +25,9 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout, timeout_at};
 use epics_base_rs::types::PvString;
-use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::codec::PvaCodec;
@@ -2464,7 +2464,9 @@ pub(crate) type PutAnswered = (Result<(), PutAnswer>, FencePoint);
 
 impl PutReply {
     /// The answer once it has come, `None` where the op ended without one.
-    /// With `cx`, that one is woken when either happens: only one may ask so.
+    /// With `cx`, that one is woken when either happens, whoever then takes the
+    /// answer: only one may ask so. `tokio`'s channel does not hold to that; one
+    /// that takes a message and goes, before its sender woke, leaves it asleep.
     pub(crate) fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>> {
         let reply = match cx {
             Some(cx) => std::task::ready!(self.stream.poll_recv(cx)),

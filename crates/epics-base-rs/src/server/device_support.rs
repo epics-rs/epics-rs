@@ -971,14 +971,18 @@ pub trait DeviceSupport: Send + Sync + 'static {
     }
 
     /// The record's link `field` is another one now: a device that listens to
-    /// the link ([`AsyncDbHandle::listen_link`]) or monitors its PV itself
-    /// begins again. Called under the record's hold, once the link is open; for
-    /// a device out for a call of its own, when that ends.
+    /// the link
+    /// ([`AsyncDbHandle::listen_link`](crate::server::database::AsyncDbHandle::listen_link))
+    /// or monitors its PV itself begins again. Called under the record's hold,
+    /// once the link is open; for a device out for a call of its own, when that
+    /// ends.
     fn link_changed(&mut self, _field: &str) {}
 
     /// The type the events of a link field come in when the device listens to
-    /// it ([`AsyncDbHandle::listen_link`]), and with them the record's reads of
-    /// the link; the PV's own for a field not named.
+    /// it
+    /// ([`AsyncDbHandle::listen_link`](crate::server::database::AsyncDbHandle::listen_link)),
+    /// and with them the record's reads of the link; the PV's own for a field
+    /// not named.
     fn link_event_types(&self) -> &'static [(&'static str, CaType)] {
         &[]
     }

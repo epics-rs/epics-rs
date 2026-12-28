@@ -578,14 +578,18 @@ record(sscan, "S") {
 }"#)
     .await;
     connected(&db, "S", &["P1NV", "D01NV"]).await;
-    let (first_read, first_failed) = ([0.0, 1.0, 2.0, 3.0, 4.0], [5.0, 1.0, 2.0, 3.0, 4.0]);
+    let first_read = [0.0, 1.0, 2.0, 3.0, 4.0];
+    let first_failed = [5.0, 1.0, 2.0, 3.0, 4.0];
+    let last_failed = [0.0, 1.0, 2.0, 3.0, 5.0];
     for (mode, steps, sums) in [
         (ACQM_ADD, first_read, [3.0, 3.0, 5.0, 5.0, 7.0]),
         (ACQM_ADD, first_read, [6.0, 6.0, 10.0, 10.0, 14.0]),
-        (ACQM_ADD, first_failed, [13.0, 13.0, 15.0, 15.0, 21.0]),
+        (ACQM_ADD, last_failed, [9.0, 9.0, 15.0, 15.0, 19.0]),
+        (ACQM_ADD, first_failed, [14.0, 14.0, 20.0, 20.0, 26.0]),
         (ACQM_NORMAL, first_failed, [7.0, 7.0, 5.0, 5.0, 7.0]),
         (ACQM_ACC, first_failed, [7.0, 7.0, 5.0, 5.0, 7.0]),
         (ACQM_ACC, first_failed, [14.0, 14.0, 10.0, 10.0, 14.0]),
+        (ACQM_ACC, last_failed, [17.0, 17.0, 15.0, 15.0, 19.0]),
     ] {
         if f64_of(&db, "S.ACQM") != f64::from(mode) {
             put(&db, "S.ACQM", EpicsValue::Enum(mode)).await;

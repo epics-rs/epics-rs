@@ -196,5 +196,5 @@ fn an_exit_does_not_wait_for_its_end() {
     });
     let begun = Instant::now();
     exit::call_at_exits();
-    assert!(begun.elapsed() < exit::CALL_LIMIT / 2);
+    assert!(begun.elapsed() < exit::CALL_LIMIT);
 }

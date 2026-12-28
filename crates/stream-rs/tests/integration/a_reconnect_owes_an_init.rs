@@ -75,9 +75,8 @@ fn with_settings(protocol: &str) -> String {
     format!("Terminator = LF; {TIMES} {protocol}")
 }
 
-/// None of them runs out unless the scene says its own.
-const TIMES: &str = "PollPeriod = 100000; LockTimeout = 100000; WriteTimeout = 100000; \
-    ReplyTimeout = 100000; ReadTimeout = 100000;";
+/// Neither runs out unless the scene says its own.
+const TIMES: &str = "PollPeriod = 100000; ReadTimeout = 100000;";
 
 /// What the device has got.
 fn wire(ioc: &Ioc) -> String {

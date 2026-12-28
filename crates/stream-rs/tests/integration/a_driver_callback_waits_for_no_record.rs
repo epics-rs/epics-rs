@@ -342,6 +342,13 @@ pub(super) struct Ioc {
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
+/// The time of a request is also how long it may wait for the port: none runs
+/// out unless `protocol` says its own.
+fn patient(protocol: &str) -> String {
+    let times = "LockTimeout = 100000; WriteTimeout = 100000; ReplyTimeout = 100000;";
+    format!("{times} {protocol}")
+}
+
 /// Records on [`PORT`], `beside` called with the port before their
 /// iocInit.
 pub(super) async fn ioc(
@@ -364,7 +371,7 @@ pub(super) async fn ioc_on(
     beside: impl FnOnce(&PortHandle),
 ) -> Ioc {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("p.proto"), protocol).unwrap();
+    std::fs::write(dir.path().join("p.proto"), patient(protocol)).unwrap();
     // SAFETY: this process runs this test alone, no other thread of it yet.
     unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
     stream_rs::asyn::register();
@@ -486,7 +493,7 @@ impl Ioc {
     /// own, and its output once it is done; back when the record's report
     /// shows `flag`.
     pub(super) fn reload(&self, record: &'static str, protocol: &str, flag: &str) -> Reload {
-        std::fs::write(self.dir.path().join("p.proto"), protocol).unwrap();
+        std::fs::write(self.dir.path().join("p.proto"), patient(protocol)).unwrap();
         let (done, output) = channel();
         std::thread::spawn(move || {
             let mut out = Vec::new();

@@ -4873,7 +4873,7 @@ struct DoneItem {
 /// Gives a frame back to the data loop when dropped, `None` for one lost to a
 /// panic, so that every frame dispatched comes back once.
 struct GiveBack<'a> {
-    done: &'a tokio::sync::mpsc::UnboundedSender<Option<DoneItem>>,
+    done: &'a epics_libcom_rs::runtime::sync::mpsc::UnboundedSender<Option<DoneItem>>,
     item: Option<DoneItem>,
 }
 
@@ -4884,7 +4884,7 @@ impl Drop for GiveBack<'_> {
 }
 
 /// The port of C's `pToThreadMsgQ_` (NDPluginDriver.cpp:985): one queue, N
-/// blocking receivers. `tokio::sync::mpsc` is single-consumer and
+/// blocking receivers. `epics_libcom_rs::runtime::sync::mpsc` is single-consumer and
 /// `crossbeam-channel` is not a dependency of this crate, so this is a plain
 /// mutex plus condvar. It is unbounded because the real bound is the plugin's
 /// input channel: the data loop dispatches at most `numThreads` frames before
@@ -4950,7 +4950,7 @@ struct WorkerPool {
     /// Frames dispatched and not [`Self::back`] yet.
     out: usize,
     /// What each [`GiveBack`] sent.
-    reports: tokio::sync::mpsc::UnboundedReceiver<Option<DoneItem>>,
+    reports: epics_libcom_rs::runtime::sync::mpsc::UnboundedReceiver<Option<DoneItem>>,
 }
 
 impl WorkerPool {
@@ -5009,7 +5009,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
     num_threads: usize,
 ) -> WorkerPool {
     let queue = Arc::new(WorkQueue::new());
-    let (done_tx, reports) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, reports) = epics_libcom_rs::runtime::sync::mpsc::unbounded_channel();
     let size = num_threads.max(1);
     let (plugin_threads, port) = {
         let shared = shared.lock();

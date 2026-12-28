@@ -196,16 +196,22 @@ impl Rig {
         self.hold_record("T:asyn".to_string())
     }
 
-    fn hold_record(&self, pv: String) -> mpsc::Sender<()> {
+    /// Keep the program in the action that writes the next command with the
+    /// start `cmd`, from there on, until the [`Held`] is dropped.
+    pub fn hold_at(&self, cmd: &str) -> Held {
         let db = self.db.clone();
         let (release, released) = mpsc::channel();
-        let (lock, locked) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _held = db.lock_record(pv);
-            lock.send(()).unwrap();
-            released.recv().unwrap_err();
+        let (arrive, arrived) = mpsc::channel();
+        self.hsc.once_written(cmd, move || {
+            hold_until(released, db, "T:asyn".to_string());
+            let _ = arrive.send(());
         });
-        locked.recv().unwrap();
+        Held { arrived, release }
+    }
+
+    fn hold_record(&self, pv: String) -> mpsc::Sender<()> {
+        let (release, released) = mpsc::channel();
+        hold_until(released, self.db.clone(), pv);
         release
     }
 
@@ -226,6 +232,31 @@ impl Rig {
     /// The program's state.
     pub fn state(&self) -> Option<&'static str> {
         seq_current_state(self.task)
+    }
+}
+
+/// Return with the lock of `pv` held until the sender of `released` is dropped.
+fn hold_until(released: mpsc::Receiver<()>, db: Arc<PvDatabase>, pv: String) {
+    let (lock, locked) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _held = db.lock_record(pv);
+        lock.send(()).unwrap();
+        released.recv().unwrap_err();
+    });
+    locked.recv().unwrap();
+}
+
+/// A program that [`Rig::hold_at`] holds.
+#[must_use = "the program goes on when this is dropped"]
+pub struct Held {
+    arrived: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+impl Held {
+    /// Wait until the command is written, and answered.
+    pub async fn arrived(&self) {
+        assert!(eventually(|| self.arrived.try_recv().is_ok()).await);
     }
 }
 
@@ -301,7 +332,11 @@ impl OctetInterpose for Slowed {
             });
         }
         let hsc = &self.0;
-        hsc.write_behind(data, || hsc.answered(data, || next.write(user, data)))
+        let done = hsc.write_behind(data, || hsc.answered(data, || next.write(user, data)));
+        if done.is_ok() {
+            hsc.written(data);
+        }
+        done
     }
 
     fn flush(&mut self, user: &mut AsynUser, next: &mut dyn OctetNext) -> AsynResult<()> {

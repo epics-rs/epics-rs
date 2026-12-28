@@ -1214,6 +1214,9 @@ impl SscanRecord {
         }
 
         if stage == faze::MOVE_MOTORS {
+            if self.ends_at_its_puts() {
+                return;
+            }
             self.num_pos_cb = 1;
             for i in 0..self.val_pos {
                 let not_fly = !self.fly_mode(i);
@@ -1303,6 +1306,9 @@ impl SscanRecord {
     /// `doPuts`' `sscanFAZE_TRIG_DETCTRS` case.
     fn trig_detectors(&mut self) {
         self.set_faze(faze::READ_DETCTRS);
+        if self.ends_at_its_puts() {
+            return;
+        }
         if self.awct != 0 {
             self.wcnt = self.awct;
             self.post(WCNT);

@@ -743,10 +743,10 @@ fn a_flying_scan_lost(name: &str) {
             );
         }
         assert_eq!(ioc.get("S.ALRT"), 1.0);
-        let what = if name == "T" {
-            "the scan ends at point 2 of 4"
-        } else {
-            "point 2 of 4 goes on without it"
+        let what = match name {
+            "T" => "the scan ends at point 2 of 4",
+            "A" => "point 2 of 4 goes on",
+            _ => "point 2 of 4 goes on without it",
         };
         assert_eq!(logged.take(), [format!("S: {field} lost: {what}")]);
         drop(stall);
@@ -769,96 +769,164 @@ lost_in_flight! {
     a_flying_scan_ends_with_its_trigger: "T",
 }
 
-/// A flying scan loses output `name` between two of its puts, `at` point
-/// `point` of three: it ends if it still has to put it.
-fn a_flying_scan_lost_between(name: &str, acqt: &str, point: usize, at: At) {
-    let (nv, field) = match name {
-        "B" => ("S.P2NV", "P2PV"),
-        _ => ("S.T1NV", "T1PV"),
+/// A flying scan loses output `name`, which no put is out to, `at` point
+/// `point` of three. If the next put to it is due before it is `back`, the
+/// scan ends there.
+fn a_flying_scan_lost_between(name: &str, acqt: &str, point: usize, at: At, back: bool) {
+    let (nv, field, put_at) = match name {
+        "A" => ("S.P1NV", "P1PV", At::Trigger),
+        "B" => ("S.P2NV", "P2PV", At::Move),
+        _ => ("S.T1NV", "T1PV", At::Trigger),
     };
     let lost = &*name.to_lowercase();
-    let [b, t] = ["B", "T"].map(|n| if n == name { lost } else { n });
+    let [a, b, t] = ["A", "B", "T"].map(|n| if n == name { lost } else { n });
+    let points = if acqt == "SCALAR" { 3 } else { 1 };
+    let steps = (1..=points).flat_map(|n| [At::Move, At::Trigger, At::Read].map(|at| (n, at)));
+    let due = steps
+        .clone()
+        .skip_while(|step| *step != (point, at))
+        .skip(1)
+        .find(|step| step.1 == put_at && (name != "A" || step.0 == 1));
+    let ends = due.filter(|_| !back);
+    with_ioc(&flying(acqt, name), async |ioc| {
+        let logged = Logged::new();
+        ioc.answers(a, 0.0).await;
+        ioc.answers(b, 0.0).await;
+        ioc.are_there().await;
+        let runs = ioc.starts().await;
+        let mut stall = None;
+        for step in steps {
+            if ends == Some(step) {
+                break;
+            }
+            if step == (1, At::Move) {
+                ioc.moves(a).await;
+            }
+            match step.1 {
+                At::Move => drop(ioc.server.written(b).await),
+                At::Trigger => drop(ioc.server.written(t).await),
+                At::Read => drop(ioc.server.read("RD").await),
+            }
+            if step == (point, at) {
+                stall = Some(ioc.loses(lost, nv).await);
+                if back {
+                    stall = None;
+                    ioc.finds(lost, nv).await;
+                }
+            }
+            match step.1 {
+                At::Move => ioc.moves(b).await,
+                At::Trigger => ioc.moves(t).await,
+                At::Read => ioc.answers("RD", 7.0).await,
+            }
+        }
+        ioc.until("RUNS", |n| n == runs).await;
+        let mut lines = vec![format!("S: {field} lost: point {point} of 3 goes on")];
+        let (message, taken) = match ends {
+            Some((n, _)) => {
+                let end = format!("S: {field} away at its put: the scan ends at point {n} of 3");
+                lines.push(end);
+                (format!("Scan ended at point {n}: {field} lost"), n - 1)
+            }
+            None => ("SCAN Complete".into(), 3),
+        };
+        // An array scan that is cut short shows all its points, as in C.
+        let taken = if acqt == "SCALAR" { taken } else { 3 };
+        assert_eq!(
+            (ioc.message("S"), ioc.get("S.CPT")),
+            (message, taken as f64)
+        );
+        assert_eq!((ioc.get("S.ALRT"), logged.take()), (1.0, lines));
+        if ends.is_some() {
+            drop(stall);
+            ioc.until(nv, |nv| nv == PV_OK).await;
+            // absence-window: a put too many shows nothing else to wait for.
+            let put = timeout(Duration::from_millis(300), ioc.server.written(lost));
+            assert!(put.await.is_err());
+        }
+    });
+}
+
+/// [`SCAN`] with `A` flying, a positioner `B` that steps, and `name` on a
+/// circuit of its own.
+fn flying(acqt: &str, name: &str) -> String {
     let flies = format!(
         r#"field(ACQT, "{acqt}") field(P1SM, "FLY") field(P2PV, "B") field(P2SP, "1")
            field(P2EP, "3") field(P1PV"#
     );
-    let records = SCAN
-        .replace("field(P1PV", &flies)
-        .replace(&format!("{name:?}"), &format!("{lost:?}"));
-    with_ioc(&records, async |ioc| {
-        let logged = Logged::new();
-        ioc.answers("A", 0.0).await;
-        ioc.answers(b, 0.0).await;
-        ioc.are_there().await;
-        let runs = ioc.starts().await;
-        for now in 1..=point {
-            let first = now == 1;
-            if at == At::Move && now == point {
-                drop(ioc.server.written(b).await);
-                break;
-            }
-            if first {
-                ioc.moves("A").await;
-            }
-            if first || acqt == "SCALAR" {
-                ioc.moves(b).await;
-            }
-            ioc.moves(t).await;
-            drop(ioc.server.read("RD").await);
-            if now != point {
-                ioc.answers("RD", 7.0).await;
-            }
-        }
-        let stall = ioc.loses(lost, nv).await;
-        if at == At::Move {
-            if point == 1 {
-                ioc.moves("A").await;
-            }
-            ioc.moves(b).await;
-        } else {
-            ioc.answers("RD", 7.0).await;
-        }
-        ioc.until("RUNS", |n| n == runs).await;
-        let last = if acqt == "SCALAR" { 3 } else { 1 };
-        let ends = at == At::Move || point < last;
-        let (message, what) = if ends {
-            let message = format!("Scan ended at point {point}: {field} lost");
-            (message, "the scan ends at ")
-        } else {
-            ("SCAN Complete".into(), "")
-        };
-        // An array scan that is cut short shows all its points, as in C.
-        let points = if ends && acqt == "SCALAR" {
-            point - 1
-        } else {
-            3
-        } as f64;
-        assert_eq!((ioc.message("S"), ioc.get("S.CPT")), (message, points));
-        assert_eq!(ioc.get("S.ALRT"), 1.0);
-        let on = if ends { "" } else { " goes on without it" };
-        let line = format!("S: {field} lost: {what}point {point} of 3{on}");
-        assert_eq!(logged.take(), [line]);
-        drop(stall);
-    });
+    SCAN.replace("field(P1PV", &flies)
+        .replace(&format!("{name:?}"), &format!("{:?}", name.to_lowercase()))
 }
 
 macro_rules! lost_between {
-    ($($test:ident: $name:literal, $acqt:literal, $point:literal, $at:ident;)*) => {$(
+    ($($test:ident: $name:literal, $acqt:literal, $point:literal, $at:ident, $back:literal;)*) => {$(
         #[test]
         fn $test() {
-            a_flying_scan_lost_between($name, $acqt, $point, At::$at);
+            a_flying_scan_lost_between($name, $acqt, $point, At::$at, $back);
         }
     )*};
 }
 
 lost_between! {
-    a_flying_scan_ends_with_a_trigger_it_still_puts: "T", "SCALAR", 2, Read;
-    a_flying_scan_goes_on_behind_its_last_trigger: "T", "SCALAR", 3, Read;
-    a_flying_scan_ends_with_a_trigger_before_the_last_put: "T", "SCALAR", 3, Move;
-    a_flying_scan_ends_with_a_step_positioner_it_still_puts: "B", "SCALAR", 2, Read;
-    a_flying_scan_goes_on_behind_its_last_step: "B", "SCALAR", 3, Read;
-    an_array_scan_ends_with_a_trigger_it_still_puts: "T", "1D ARRAY", 1, Move;
-    an_array_scan_goes_on_behind_its_trigger: "T", "1D ARRAY", 1, Read;
+    a_flying_scan_ends_at_the_put_of_its_trigger: "T", "SCALAR", 2, Read, false;
+    a_flying_scan_ends_at_the_put_of_a_trigger_lost_in_the_move: "T", "SCALAR", 3, Move, false;
+    a_flying_scan_triggers_once_its_trigger_is_back: "T", "SCALAR", 2, Read, true;
+    a_flying_scan_triggers_a_trigger_back_in_the_move: "T", "SCALAR", 3, Move, true;
+    a_flying_scan_goes_on_behind_its_last_trigger: "T", "SCALAR", 3, Read, false;
+    a_flying_scan_ends_at_the_put_of_its_step_positioner: "B", "SCALAR", 2, Read, false;
+    a_flying_scan_steps_once_its_positioner_is_back: "B", "SCALAR", 2, Read, true;
+    a_flying_scan_goes_on_behind_its_last_step: "B", "SCALAR", 3, Read, false;
+    a_flying_scan_ends_at_the_take_off_of_its_positioner: "A", "SCALAR", 1, Move, false;
+    a_flying_scan_takes_off_once_its_positioner_is_back: "A", "SCALAR", 1, Move, true;
+    an_array_scan_ends_at_the_put_of_its_trigger: "T", "1D ARRAY", 1, Move, false;
+    an_array_scan_triggers_once_its_trigger_is_back: "T", "1D ARRAY", 1, Move, true;
+    an_array_scan_goes_on_behind_its_trigger: "T", "1D ARRAY", 1, Read, false;
+}
+
+/// A trigger lost while the scan waits behind its put for what it started:
+/// the detectors may stand on the IOC that went.
+fn a_flying_scan_lost_its_trigger_behind_the_put(acqt: &str, waits: &str) {
+    let waits = format!("{waits} field(P1PV");
+    let records = flying(acqt, "T").replace("field(P1PV", &waits);
+    with_ioc(&records, async |ioc| {
+        let logged = Logged::new();
+        ioc.answers("A", 0.0).await;
+        ioc.answers("B", 0.0).await;
+        ioc.are_there().await;
+        let runs = ioc.starts().await;
+        ioc.moves("A").await;
+        ioc.moves("B").await;
+        ioc.moves("t").await;
+        let stall = ioc.loses("t", "S.T1NV").await;
+        ioc.until("RUNS", |n| n == runs).await;
+        assert_eq!(ioc.message("S"), "Scan ended at point 1: T1PV lost");
+        assert_eq!(ioc.get("S.ALRT"), 1.0);
+        assert_eq!(
+            logged.take(),
+            ["S: T1PV lost: the scan ends at point 1 of 3"]
+        );
+        drop(stall);
+    });
+}
+
+macro_rules! lost_in_the_exposure {
+    ($($test:ident: $acqt:literal, $waits:literal;)*) => {$(
+        #[test]
+        fn $test() {
+            a_flying_scan_lost_its_trigger_behind_the_put($acqt, $waits);
+        }
+    )*};
+}
+
+lost_in_the_exposure! {
+    a_flying_scan_ends_with_its_trigger_in_the_detector_delay:
+        "SCALAR", r#"field(DDLY, "1000")"#;
+    a_flying_scan_ends_with_its_trigger_at_a_clients_work:
+        "SCALAR", r#"field(AWCT, "1")"#;
+    an_array_scan_ends_with_its_trigger_in_the_detector_delay:
+        "1D ARRAY", r#"field(DDLY, "1000")"#;
+    an_array_scan_ends_with_its_trigger_at_a_clients_work:
+        "1D ARRAY", r#"field(AWCT, "1")"#;
 }
 
 /// An after-scan link that went with the link that ended the scan is not

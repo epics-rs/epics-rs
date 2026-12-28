@@ -356,6 +356,54 @@ fn a_put_before_the_disconnect_is_announced_ends_the_scan() {
     });
 }
 
+/// The put that sends a flying motor off tells of no failure: a scan ends
+/// there though it has yet to hear of the disconnect.
+#[test]
+fn a_flying_scan_ends_at_the_take_off_its_motor_is_gone_from() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "3") field(P1PV, "a") field(P1SM, "FLY") field(P1EP, "2")
+          field(P2PV, "b") field(P2SP, "1") field(P2EP, "3") field(PDLY, "1") field(PRIO, "HIGH")
+        }
+    "#;
+    let last = LAST.replace(r#""L""#, r#""l""#);
+    const PV_OK: f64 = 0.0;
+    const LOW: EpicsValue = EpicsValue::Enum(0);
+    const HIGH: EpicsValue = EpicsValue::Enum(2);
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, &[RECORDS, &last].concat()).await;
+        for field in ["S.P1NV", "S.P2NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        drop(ioc.server.monitored("l").await);
+        ioc.put("S", "EXSC").await;
+        ioc.moves("a").await;
+        {
+            let mut circuit = ioc.server.written("b").await;
+            let put = circuit.written("b", ECA_NORMAL);
+            circuit.segment([put, circuit.event("l", 0.5)]);
+        }
+        ioc.until("LAST", |last| last == 0.5).await;
+        // The positioners' delay ends in the band of its start, the
+        // disconnect waits in the one held.
+        let held = hold_low_band();
+        ioc.write("S", "PRIO", LOW).await;
+        let stall = ioc.server.stall('a');
+        {
+            let circuit = ioc.server.made('a', 1).await;
+            circuit.segment([circuit.disconnect("a"), circuit.event("l", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        ioc.write("S", "PRIO", HIGH).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        drop(held);
+        assert_eq!(ioc.message("S"), "Scan ended at point 1: P1PV lost");
+        assert_eq!((ioc.get("S.ALRT"), ioc.get("S.CPT")), (1.0, 0.0));
+        drop(stall);
+    });
+}
+
 /// A scan started in an outage runs once each of its links has said that it
 /// is back, not at the first that says so, and has the value of each.
 #[test]

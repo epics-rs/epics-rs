@@ -76,23 +76,43 @@ impl SscanRecord {
             None => {}
         }
         if used && self.point_runs_on() && self.point_uses(pv) {
-            self.lost_on_the_run(pv, self.still_puts(pv));
-            if self.ended.is_some() {
+            // The detectors it triggered are still at work.
+            if link_type(pv) == LinkType::Trigger && self.faze == faze::READ_DETCTRS {
+                self.end_on_the_run(pv, "lost");
                 self.clear_waits();
                 self.scan_once();
+                return;
             }
+            self.set_alrt(1);
+            let what = if ends_scan(pv) {
+                format!("{} goes on", self.step_name())
+            } else {
+                self.goes_on_without()
+            };
+            self.log_loss(&[pv], "lost", &what);
         }
     }
 
-    /// A point that runs on has lost `pv`, which it still `puts` or not.
-    fn lost_on_the_run(&mut self, pv: usize, puts: bool) {
-        self.set_alrt(1);
-        if puts && ends_scan(pv) {
-            self.log_loss(&[pv], "lost", &self.ends_there());
-            self.end_without(pv);
-        } else {
-            self.log_loss(&[pv], "lost", &self.goes_on_without());
+    /// Whether the scan ends at the puts it is about to make: a point that
+    /// runs on waits for none of their links.
+    pub(crate) fn ends_at_its_puts(&mut self) -> bool {
+        if !self.point_runs_on() {
+            return false;
         }
+        let away = (0..self.val_pos)
+            .chain(T1_OUT..T1_OUT + self.val_trig)
+            .find(|&pv| self.puts_now(pv) && self.is_away(pv));
+        if let Some(pv) = away {
+            self.end_on_the_run(pv, "away at its put");
+            self.scan_once();
+        }
+        away.is_some()
+    }
+
+    fn end_on_the_run(&mut self, pv: usize, why: &str) {
+        self.set_alrt(1);
+        self.log_loss(&[pv], why, &self.ends_there());
+        self.end_without(pv);
     }
 
     /// A put the scan waited for on link `li` failed with its connection.
@@ -104,7 +124,7 @@ impl SscanRecord {
             return false;
         };
         if runs_on {
-            self.lost_on_the_run(pv, true);
+            self.end_on_the_run(pv, "lost");
             return true;
         }
         match losses.iter_mut().find(|l| l.pv == pv) {
@@ -162,15 +182,25 @@ impl SscanRecord {
         self.step() == Some(Step::Point) && (self.have_fly || self.acqt == ACQT_1D_ARRAY)
     }
 
-    /// Whether a point that runs on, or one behind it, has output `pv` still
-    /// to put.
-    fn still_puts(&self, pv: usize) -> bool {
-        let more = self.acqt != ACQT_1D_ARRAY && self.cpt + 1 < self.npts;
+    /// Whether `doPuts` puts `pv`, of a point's outputs, in the stage at
+    /// hand. A flying motor goes to its start first, then off with the
+    /// triggers.
+    fn puts_now(&self, pv: usize) -> bool {
+        let moves = self.faze == faze::MOVE_MOTORS;
         match link_type(pv) {
-            LinkType::PositionerIn if self.fly_mode(pv) => !self.flying,
-            LinkType::PositionerIn => more || self.faze == faze::MOVE_MOTORS,
-            LinkType::Trigger => more || self.faze <= faze::TRIG_DETCTRS,
-            _ => false,
+            LinkType::PositionerIn if self.fly_mode(pv) => self.cpt == 0,
+            LinkType::PositionerIn => moves,
+            _ => !moves,
+        }
+    }
+
+    /// Whether the link that puts `pv` is gone, told or not.
+    fn is_away(&self, pv: usize) -> bool {
+        let li = if pv < NUM_POS { P1_OUT + pv } else { pv };
+        if self.in_use(pv) {
+            self.links[li].connection_status() != 0
+        } else {
+            self.is_lost(pv) && self.nv[pv] != NO_PV
         }
     }
 

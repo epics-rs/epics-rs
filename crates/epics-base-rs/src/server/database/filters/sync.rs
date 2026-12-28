@@ -186,9 +186,8 @@ impl SyncFilter {
     /// the marks of now, where C has those of the post it kept.
     fn keep(&self, event: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
         let mut kept = self.cached_event.lock().replace(event.clone())?;
-        if kept.event.log.value.is_ref() {
+        if kept.is_read_at_delivery() {
             event.event.log.over(&mut kept.event.log);
-            kept.carried = event.carried;
         }
         Some(kept)
     }
@@ -427,35 +426,45 @@ mod tests {
     }
 
     /// A kept log with no value of its own is read at its delivery, so it
-    /// goes out with the marks of the post that lets it go; a copied scalar
-    /// keeps its own. Both keep the classes they were posted with.
+    /// goes out with the marks of the post that lets it go; one with a copy,
+    /// a scalar's or its poster's, keeps its own. All keep the classes they
+    /// were posted with.
     #[test]
     fn a_kept_log_read_at_delivery_has_the_marks_of_the_post_that_lets_it_go() {
         let at = |n: u16| crate::types::WallTime::from_unix(n.into(), 0);
         let post = |value: EpicsValue, n: u16, mask| {
             let post = Snapshot::new(value, 10 + n, n, at(n));
-            FilteredMonitorEvent::carrying(MonitorEvent::post_log(&post, 0, mask), Arc::new(n))
+            MonitorEvent::post_log(&post, 0, mask)
         };
+        let carried = |event, n: u16| FilteredMonitorEvent::carrying(event, Arc::new(n));
+        let read = |event, _| FilteredMonitorEvent::new(event);
+        type Event<'a> = &'a dyn Fn(MonitorEvent, u16) -> FilteredMonitorEvent;
         let text = |_| EpicsValue::String("read at delivery".into());
         let double = |n: u16| EpicsValue::Double(n.into());
         type Value<'a> = &'a dyn Fn(u16) -> EpicsValue;
         for (mode, set) in [(SyncMode::Before, true), (SyncMode::Last, false)] {
-            for (value, marked) in [(&text as Value, 2), (&double as Value, 1)] {
+            for (value, event, marked) in [
+                (&text as Value, &read as Event, 2),
+                (&text, &carried, 1),
+                (&double, &read, 1),
+                (&double, &carried, 1),
+            ] {
                 let state = Arc::new(DbState::default());
                 state.set(!set);
                 let filter = SyncFilter::new(mode, state.clone());
                 let kept = post(value(1), 1, EventMask::VALUE | EventMask::ALARM);
-                assert!(filter.apply(kept).is_none(), "{mode:?}");
+                assert!(filter.apply(event(kept, 1)).is_none(), "{mode:?}");
                 state.set(set);
                 let out = filter
-                    .apply(post(value(2), 2, EventMask::VALUE))
+                    .apply(event(post(value(2), 2, EventMask::VALUE), 2))
                     .expect("the change of the state lets the kept log go");
                 let log = &out.event;
                 assert_eq!((log.stat(), log.sevr()), (10 + marked, marked), "{mode:?}");
                 assert_eq!(log.time(), at(marked), "{mode:?}");
                 assert_eq!(log.mask(), EventMask::VALUE | EventMask::ALARM, "{mode:?}");
-                let carried = out.carried.unwrap().downcast::<u16>().unwrap();
-                assert_eq!(*carried, marked, "{mode:?}");
+                if let Some(carried) = out.carried {
+                    assert_eq!(*carried.downcast::<u16>().unwrap(), 1, "{mode:?}");
+                }
             }
         }
     }

@@ -91,6 +91,12 @@ impl FilteredMonitorEvent {
         }
     }
 
+    /// Whether the value is read where the event is delivered. The copy its
+    /// poster carries is the event's own, whatever its log refers to.
+    pub(crate) fn is_read_at_delivery(&self) -> bool {
+        self.carried.is_none() && self.event.log.value.is_ref()
+    }
+
     /// Construct a single-read-context event — `decimate` / `sync`
     /// pass these through unchanged (C `dbfl_context_read`).
     pub fn new_read(event: MonitorEvent) -> Self {

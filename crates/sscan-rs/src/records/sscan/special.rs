@@ -156,6 +156,8 @@ impl SscanRecord {
                 if self.paus != self.lpau {
                     if self.paus == 0 {
                         self.set_smsg("Scan pause rescinded");
+                        self.ask_refused(INPUTS);
+                        self.say_refused();
                         if !self.any_callbacks() {
                             // C waits for AWAIT in every state, but its put of
                             // 0 goes on only with the packing.

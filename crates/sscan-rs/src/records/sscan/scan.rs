@@ -109,11 +109,17 @@ impl SscanRecord {
         self.num_pos_cb = 0;
         self.num_trig_cb = 0;
         self.num_aread_cb = 0;
-        for l in &mut self.lpvt[INPUTS] {
-            l.get = match l.get {
-                UserGet::None | UserGet::Denied(_) | UserGet::Answered(_) => UserGet::None,
-                UserGet::Out(_) | UserGet::Again(_) | UserGet::Abandoned => UserGet::Abandoned,
+        for li in INPUTS {
+            let get = match self.lpvt[li].get {
+                UserGet::None | UserGet::Refused { asked: false, .. } | UserGet::Answered(_) => {
+                    UserGet::None
+                }
+                UserGet::Out(_)
+                | UserGet::Again(_)
+                | UserGet::Refused { asked: true, .. }
+                | UserGet::Abandoned => UserGet::Abandoned,
             };
+            self.set_get(li, get);
         }
     }
 
@@ -307,6 +313,7 @@ impl SscanRecord {
             self.init_scan();
         } else if self.pxsc == 1 && self.xsc == 0 {
             // Operator abort.
+            self.drop_refused();
             if self.any_callbacks() {
                 if self.dstate < dstate::PACKED {
                     self.pack_data(own);
@@ -575,23 +582,24 @@ impl SscanRecord {
     /// link keeps one answer, of the size last asked for.
     fn ask(&mut self, li: usize, n: usize) {
         match self.lpvt[li].get {
-            UserGet::None | UserGet::Denied(_) | UserGet::Answered(_) => self.send_get(li, n),
-            UserGet::Out(_) | UserGet::Again(_) | UserGet::Abandoned => {
-                self.lpvt[li].get = UserGet::Again(n);
+            UserGet::None | UserGet::Refused { asked: false, .. } | UserGet::Answered(_) => {
+                self.send_get(li, n, UserGet::Out(n));
+            }
+            UserGet::Out(_)
+            | UserGet::Again(_)
+            | UserGet::Refused { asked: true, .. }
+            | UserGet::Abandoned => {
+                self.set_get(li, UserGet::Again(n));
             }
         }
     }
 
     /// `recDynLinkGetCallback(.., userGetCallback)`. C ignores the status, so
     /// a get that was never queued is waited for and never answered.
-    pub(crate) fn send_get(&mut self, li: usize, n: usize) {
+    pub(crate) fn send_get(&mut self, li: usize, n: usize, sent: UserGet) {
         let mut count = n;
         let queued = self.links[li].get_callback(&mut count, Cb::UserGet) == 0;
-        self.lpvt[li].get = if queued {
-            UserGet::Out(n)
-        } else {
-            UserGet::None
-        };
+        self.set_get(li, if queued { sent } else { UserGet::None });
     }
 
     /// `contScan`'s `sscanFAZE_RECORD_SCALAR_DATA` case.

@@ -1425,20 +1425,30 @@ const HELD: &str = r#"
     record(sscan, "S") { field(NPTS, "3") field(D01PV, "A") field(T1PV, "P") }
 "#;
 
-/// Start `S` and take the right to read `A` away before its first point is
-/// read: the scan is held there and does not ask until something changes.
-async fn hold_at_the_first_point(ioc: &Ioc) {
-    const PV_OK: f64 = 0.0;
-    const PV_NO_READ: f64 = 2.0;
+/// How many refused gets the log has a line for.
+fn logged_refusals() -> Arc<AtomicU32> {
     let refusals = Arc::new(AtomicU32::new(0));
     let count = refusals.clone();
     errlog_add_listener(move |line| {
         count.fetch_add(line.matches("userGetCallback").count() as u32, SeqCst);
     });
-    for field in ["S.D01NV", "S.T1NV"] {
+    refusals
+}
+
+/// Start `S`, whose links' states are `links`.
+async fn scan(ioc: &Ioc, links: &[&str]) {
+    for field in links {
         ioc.until(field, |v| v == PV_OK).await;
     }
     ioc.put("S", "EXSC").await;
+}
+
+/// Start `S` and take the right to read `A` away before its first point is
+/// read: the scan is held there and does not ask until something changes.
+async fn hold_at_the_first_point(ioc: &Ioc) {
+    const PV_NO_READ: f64 = 2.0;
+    let refusals = logged_refusals();
+    scan(ioc, &["S.D01NV", "S.T1NV"]).await;
     {
         let mut circuit = ioc.server.written("P").await;
         let put = circuit.written("P", ECA_NORMAL);
@@ -1473,6 +1483,7 @@ const ENDED: [&str; 4] = ["S.ALRT", "S.CPT", "S.D01NV", "S.D01CV"];
 fn a_right_to_read_taken_away_holds_the_scan_until_it_is_back() {
     with_ioc(&[HELD, LAST].concat(), async |ioc| {
         hold_at_the_first_point(ioc).await;
+        asks_no_more(ioc).await;
         change_rights(ioc, &[("A", 3)]).await;
         for _ in ["the scan's", "the link's"] {
             ioc.answers("A", 5.0).await;
@@ -1484,18 +1495,16 @@ fn a_right_to_read_taken_away_holds_the_scan_until_it_is_back() {
     });
 }
 
-/// A killed scan leaves no get behind that the next one waits for.
+/// An aborted scan leaves no get behind that the next one waits for.
 #[test]
-fn a_scan_held_for_a_right_to_read_can_be_killed() {
+fn a_scan_held_for_a_right_to_read_ends_at_one_abort() {
     with_ioc(&[HELD, LAST].concat(), async |ioc| {
         hold_at_the_first_point(ioc).await;
-        while ioc.get("S.BUSY") != 0.0 {
-            ioc.write("S", "EXSC", EpicsValue::Short(0)).await;
-        }
+        abort(ioc).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
         change_rights(ioc, &[("A", 3)]).await;
         ioc.answers("A", 5.0).await;
-        ioc.until("S.D01NV", |nv| nv == 0.0).await;
-        ioc.put("S", "EXSC").await;
+        scan(ioc, &["S.D01NV"]).await;
         for _ in 0..3 {
             point(ioc).await;
         }
@@ -1520,6 +1529,196 @@ fn a_scan_held_for_a_right_to_read_goes_on_when_the_channel_is_lost() {
         }
         ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
         assert_eq!(["S.ALRT", "S.CPT"].map(|field| ioc.get(field)), [0.0, 1.0]);
+    });
+}
+
+async fn abort(ioc: &Ioc) {
+    ioc.write("S", "EXSC", EpicsValue::Short(0)).await;
+}
+
+/// What rsrv answers a get of a text that is no number with.
+const ECA_GETFAIL: u32 = 152;
+
+/// Refuses the get of `A`.
+async fn refuse(ioc: &Ioc) {
+    let mut circuit = ioc.server.read("A").await;
+    let refusal = circuit.refused("A", ECA_GETFAIL);
+    circuit.segment([refusal]);
+}
+
+/// No get of `A` comes for longer than the pause between two tries.
+async fn asks_no_more(ioc: &Ioc) {
+    // absence-window: a get too many shows nothing else to wait for.
+    let asked = timeout(Duration::from_millis(1500), ioc.server.read("A")).await;
+    assert!(asked.is_err(), "a get too many");
+}
+
+/// The scan holds at a get the server refuses, here of its last point, and
+/// sends it again after a pause.
+#[test]
+fn a_get_the_server_refuses_is_sent_again_after_a_pause() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(D01PV, "A") field(D02PV, "B") field(T1PV, "P")
+        }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        let refusals = logged_refusals();
+        scan(ioc, &["S.D01NV", "S.D02NV", "S.T1NV"]).await;
+        ioc.moves("P").await;
+        ioc.answers("AB", 4.0).await;
+        ioc.moves("P").await;
+        ioc.answers("B", 6.0).await;
+        for _ in 0..2 {
+            drop(ioc.server.read("A").await);
+            let refused = Instant::now();
+            refuse(ioc).await;
+            ioc.says("S", "Waiting for D01's value").await;
+            drop(ioc.server.read("A").await);
+            assert!(refused.elapsed() >= Duration::from_secs(1));
+        }
+        for name in ["B", ""] {
+            let name = EpicsValue::String(name.into());
+            let put = ioc
+                .db
+                .put_record_field_from_ca_no_notify("S", "D01PV", name);
+            assert!(put.await.is_err(), "a PV name changes in a scan");
+        }
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        errlog_flush();
+        assert_eq!(refusals.load(SeqCst), 1);
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 2.0, 0.0, 5.0]);
+        assert_eq!(ioc.get("S.D02CV"), 6.0);
+    });
+}
+
+/// A change of its link sends a refused get at once, and the end of the pause
+/// no second one: not while the first is out, nor once it is answered and the
+/// scan waits for its after-scan link.
+#[test]
+fn a_refused_get_is_sent_once_at_a_change_of_its_link() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(D01PV, "A") field(T1PV, "P") field(ASPV, "Q") field(ASWAIT, "Wait")
+        }
+    "#;
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        let refusals = logged_refusals();
+        scan(ioc, &["S.D01NV", "S.T1NV", "S.ASNV"]).await;
+        ioc.moves("P").await;
+        refuse(ioc).await;
+        change_rights(ioc, &[("A", 1)]).await;
+        let answer = ioc.server.read("A").await.read("A", 5.0);
+        change_rights(ioc, &[("A", 3)]).await;
+        asks_no_more(ioc).await;
+        ioc.server.monitored("A").await.segment([answer]);
+
+        drop(ioc.server.written("P").await);
+        assert_eq!(ioc.message("S"), "Scanning ...");
+        ioc.moves("P").await;
+        refuse(ioc).await;
+        change_rights(ioc, &[("A", 1)]).await;
+        ioc.answers("A", 6.0).await;
+        drop(ioc.server.written("Q").await);
+        asks_no_more(ioc).await;
+        ioc.moves("Q").await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        errlog_flush();
+        assert_eq!(refusals.load(SeqCst), 2);
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 2.0, 0.0, 6.0]);
+    });
+}
+
+/// A paused scan sends no get; the end of the pause does.
+#[test]
+fn a_refused_get_waits_for_the_end_of_a_pause() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(R1PV, "A") field(D01PV, "B") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        scan(ioc, &["S.R1NV", "S.D01NV"]).await;
+        ioc.answers("B", 4.0).await;
+        drop(ioc.server.read("A").await);
+        ioc.put("S", "PAUS").await;
+        refuse(ioc).await;
+        asks_no_more(ioc).await;
+        assert_eq!(ioc.message("S"), "Scan pause asserted");
+        ioc.write("S", "PAUS", EpicsValue::Short(0)).await;
+        ioc.says("S", "Waiting for R1's value").await;
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(
+            ["S.ALRT", "S.CPT", "S.R1CV", "S.D01CV"].map(|field| ioc.get(field)),
+            [0.0, 1.0, 5.0, 4.0]
+        );
+    });
+}
+
+/// An abort waits for the get that is out, but asks no more.
+#[test]
+fn an_abort_ends_at_a_refused_get() {
+    with_ioc(HELD, async |ioc| {
+        scan(ioc, &["S.D01NV", "S.T1NV"]).await;
+        ioc.moves("P").await;
+        drop(ioc.server.read("A").await);
+        abort(ioc).await;
+        ioc.says("S", "Abort: waiting for callback(s)").await;
+        refuse(ioc).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        assert_eq!(ioc.get("S.CPT"), 0.0);
+    });
+}
+
+/// What answers a killed scan's refused get is no value of the next scan.
+#[test]
+fn a_late_answer_to_a_refused_get_counts_for_no_later_point() {
+    const RECORD_SCALAR_DATA: f64 = 15.0;
+    with_ioc(&[HELD, LAST].concat(), async |ioc| {
+        scan(ioc, &["S.D01NV", "S.T1NV"]).await;
+        ioc.moves("P").await;
+        refuse(ioc).await;
+        change_rights(ioc, &[("A", 1)]).await;
+        let late = ioc.server.read("A").await.read("A", 9.0);
+        while ioc.get("S.BUSY") != 0.0 {
+            abort(ioc).await;
+        }
+        ioc.put("S", "EXSC").await;
+        ioc.moves("P").await;
+        ioc.until("S.FAZE", |faze| faze == RECORD_SCALAR_DATA).await;
+        ioc.server.monitored("A").await.segment([late]);
+        ioc.answers("A", 5.0).await;
+        drop(ioc.server.written("P").await);
+        assert_eq!(["S.CPT", "S.D01CV"].map(|field| ioc.get(field)), [1.0, 5.0]);
+        for _ in 0..2 {
+            point(ioc).await;
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 3.0, 0.0, 5.0]);
+    });
+}
+
+/// The gets of whole arrays behind the last point are held for as well.
+#[test]
+fn a_refused_array_is_waited_for() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(D01PV, "A") field(ACQT, "1D ARRAY") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        let refusals = logged_refusals();
+        scan(ioc, &["S.D01NV"]).await;
+        refuse(ioc).await;
+        ioc.says("S", "Waiting for D01's value").await;
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        errlog_flush();
+        assert_eq!(refusals.load(SeqCst), 1);
+        assert_eq!(ioc.get("S.ALRT"), 0.0);
+        let read = ioc.db.get_pv("S.D01DA").expect("a field");
+        assert!(
+            matches!(&read, EpicsValue::FloatArray(read) if read[0] == 5.0),
+            "{read:?}"
+        );
     });
 }
 

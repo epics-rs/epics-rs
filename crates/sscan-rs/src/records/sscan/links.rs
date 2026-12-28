@@ -491,8 +491,7 @@ impl SscanRecord {
         if st != old {
             self.post(NV0 + pv);
         }
-        if let UserGet::Denied(n) = self.lpvt[li].get {
-            self.send_get(li, n);
+        if self.ask_refused(li..li + 1) {
             self.get_settled();
         }
         // C asks only at a link that is PV_OK, which an output that may not be
@@ -690,34 +689,95 @@ impl SscanRecord {
     /// C `userGetCallback`: a get the scan queued completed.
     fn user_get_callback(&mut self, li: usize) {
         let status = self.links[li].status;
-        match self.lpvt[li].get {
-            UserGet::Out(n) if status != 0 => {
-                self.errlog(&format!(
-                    "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
-                    self.name,
-                    link_name(li)
-                ));
-                // C asks again at once, for as long as the right is missing.
-                let link = &self.links[li];
-                if link.is_found() && link.check_access() & ACCESS_READ == 0 {
-                    self.lpvt[li].get = UserGet::Denied(n);
+        let get = self.lpvt[li].get;
+        match get {
+            UserGet::Out(n) | UserGet::Refused { n, asked: true } if status != 0 => {
+                if !get.is_refused() {
+                    self.errlog(&format!(
+                        "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
+                        self.name,
+                        link_name(li)
+                    ));
+                }
+                // C asks again at once, for as long as it is refused.
+                if !self.links[li].is_found() {
+                    self.send_get(li, n, get);
+                } else if self.xsc == 0 {
+                    self.set_get(li, UserGet::None);
                 } else {
-                    self.send_get(li, n);
+                    self.set_get(li, UserGet::Refused { n, asked: false });
+                    if let Some(cell) = &self.retry {
+                        self.start_cell(cell, ASK_AGAIN);
+                    }
                 }
             }
-            UserGet::Out(n) => self.lpvt[li].get = UserGet::Answered(n),
-            UserGet::Again(n) => self.send_get(li, n),
+            UserGet::Out(n) | UserGet::Refused { n, asked: true } => {
+                self.set_get(li, UserGet::Answered(n));
+            }
+            UserGet::Again(n) => self.send_get(li, n, UserGet::Out(n)),
             UserGet::Abandoned => {
-                self.lpvt[li].get = UserGet::None;
+                self.set_get(li, UserGet::None);
                 return;
             }
-            UserGet::None | UserGet::Denied(_) | UserGet::Answered(_) => return,
+            UserGet::None | UserGet::Refused { asked: false, .. } | UserGet::Answered(_) => return,
         }
         self.get_settled();
     }
 
+    /// Every step of the scan's get on input `li`. `SMSG` names the link a
+    /// scan holds for.
+    pub(crate) fn set_get(&mut self, li: usize, get: UserGet) {
+        let was = std::mem::replace(&mut self.lpvt[li].get, get);
+        if was.is_refused() != get.is_refused()
+            && self.xsc != 0
+            && !self.held()
+            && !self.say_refused()
+        {
+            self.set_smsg("Scanning ...");
+        }
+    }
+
+    /// Whether the scan holds for a refused get.
+    pub(crate) fn say_refused(&mut self) -> bool {
+        let first = INPUTS
+            .into_iter()
+            .find(|&li| self.lpvt[li].get.is_refused());
+        if let Some(li) = first {
+            self.set_smsg(&format!("Waiting for {}'s value", link_name(li)));
+        }
+        first.is_some()
+    }
+
+    /// Sends the refused gets of `links` once more: at the link's change,
+    /// [`ASK_AGAIN`] after the last refusal and at the end of a pause. The
+    /// client itself refuses that of a link that may not be read. `true` when
+    /// one is given up, its link being lost.
+    pub(crate) fn ask_refused(&mut self, links: std::ops::Range<usize>) -> bool {
+        let mut given_up = false;
+        if self.held() {
+            return given_up;
+        }
+        for li in links {
+            let UserGet::Refused { n, asked: false } = self.lpvt[li].get else {
+                continue;
+            };
+            self.send_get(li, n, UserGet::Refused { n, asked: true });
+            given_up |= !self.lpvt[li].get.is_refused();
+        }
+        given_up
+    }
+
+    /// An abort waits for no get that is not out.
+    pub(crate) fn drop_refused(&mut self) {
+        for li in INPUTS {
+            if let UserGet::Refused { asked: false, .. } = self.lpvt[li].get {
+                self.set_get(li, UserGet::None);
+            }
+        }
+    }
+
     /// The scan goes on once none of its gets is waited for.
-    fn get_settled(&mut self) {
+    pub(crate) fn get_settled(&mut self) {
         if self.gets_waiting() != 0 {
             return;
         }

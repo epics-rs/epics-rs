@@ -462,7 +462,8 @@ impl SscanRecord {
             } else {
                 q.sp
             };
-            q.dv = q.driven_to(first).unwrap_or(q.dv);
+            q.at = q.driven_to(first).unwrap_or(q.dv);
+            q.dv = q.at;
             if let Some(start) = q.start {
                 nudge(&mut q.dv, start);
             }
@@ -708,11 +709,12 @@ impl SscanRecord {
                 }
                 let q = &mut self.pos[i];
                 let old = q.dv;
-                q.dv = if q.sm == SM_LINEAR {
-                    old + q.si
+                q.at = if q.sm == SM_LINEAR {
+                    q.at + q.si
                 } else {
-                    q.driven_to(self.pa[i][cpt]).unwrap_or(old)
+                    q.driven_to(self.pa[i][cpt]).unwrap_or(q.at)
                 };
+                q.dv = q.at;
                 nudge(&mut q.dv, old);
             }
             self.set_faze(faze::MOVE_MOTORS);

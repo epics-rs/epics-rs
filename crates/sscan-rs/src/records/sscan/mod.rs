@@ -454,6 +454,8 @@ pub(crate) struct Pos {
     /// Where the positioner stood when the scan started, if its link had
     /// brought that on the connection it then had.
     pub start: Option<f64>,
+    /// The place of the point at hand: `dv` without its last digit.
+    pub at: f64,
     pub cv: f64,
     pub dv: f64,
     pub lv: f64,

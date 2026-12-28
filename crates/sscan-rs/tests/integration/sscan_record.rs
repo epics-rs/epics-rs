@@ -202,6 +202,73 @@ async fn only_an_acquisition_clears_udf() {
     assert_eq!(udf(&db), 0, "the next scan acquired");
 }
 
+/// A positioner that refuses a target past its limits, 120 and `AT.C`.
+const LIMITED: &str = r#"
+record(ao, "X") {
+}
+record(calc, "AT") {
+  field(INPA, "X NPP")
+  field(INPB, "AT NPP")
+  field(CALC, "A>120||A<C?B:A")
+}
+record(sscan, "S") {
+  field(MPTS, "10")
+  field(NPTS, "8")
+  field(P1PV, "X")
+  field(D01PV, "AT")
+  field(T1PV, "AT.PROC")
+}"#;
+
+async fn scan_from(db: &PvDatabase, from: f64) -> [Vec<f64>; 2] {
+    put_field(db, "X", "VAL", EpicsValue::Double(from)).await;
+    put_field(db, "AT", "PROC", EpicsValue::Short(1)).await;
+    wait_until("S.P1CV", || f64_of(db, "S.P1CV") == from).await;
+    assert_eq!(f64_of(db, "AT"), from);
+    start(db, "S").await;
+    finished(db, "S").await;
+    ["S.P1RA", "S.D01DA"].map(|a| arr(db, a, 8))
+}
+
+/// Some positioners act on a change alone, so a scan starts a last digit
+/// beside the place its positioner stands at. Carried on, the digit would
+/// take the last point past a limit the scan ends at.
+#[epics_base_rs::epics_test]
+async fn the_digit_of_the_start_is_in_no_later_point() {
+    let db = ioc(LIMITED).await;
+    connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
+    for (sp, ep, low, elsewhere) in [
+        (113.0, 120.0, -120.0, 110.0),
+        (-113.0, -120.0, -120.0, -110.0),
+        (7.0, 0.0, 0.0, 10.0),
+        (0.1, 0.8, 0.0, 10.0),
+    ] {
+        put(&db, "AT.C", EpicsValue::Double(low)).await;
+        put(&db, "S.P1SP", EpicsValue::Double(sp)).await;
+        put(&db, "S.P1EP", EpicsValue::Double(ep)).await;
+        let [places, read] = scan_from(&db, elsewhere).await;
+        assert_eq!(places[0], sp);
+        let [near, read_near] = scan_from(&db, sp).await;
+        assert_ne!(near[0], sp);
+        assert_eq!(near[1..], places[1..], "{sp} to {ep}");
+        assert_eq!(read_near, read, "{sp} to {ep}");
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_scan_without_a_step_changes_its_drive_by_no_more_than_a_digit() {
+    let db = ioc(LIMITED).await;
+    connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
+    put(&db, "S.P1SP", EpicsValue::Double(5.0)).await;
+    put(&db, "S.P1EP", EpicsValue::Double(5.0)).await;
+    let [places, _] = scan_from(&db, 5.0).await;
+    assert!(places.windows(2).all(|w| w[0] != w[1]), "{places:?}");
+    let digit = 5.0 * f64::EPSILON;
+    assert!(
+        places.iter().all(|at| (at - 5.0).abs() <= digit),
+        "{places:?}"
+    );
+}
+
 #[epics_base_rs::epics_test]
 async fn a_table_scan_visits_the_table() {
     let db = ioc(ONE_D).await;

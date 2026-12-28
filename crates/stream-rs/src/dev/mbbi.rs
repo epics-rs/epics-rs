@@ -34,6 +34,20 @@ fn raw_values_defined(mbbi: &MbbiRecord) -> bool {
     mbbi.sdef() && mbbi.raw_values().iter().any(|&v| v != 0)
 }
 
+/// The state whose name the input is.
+fn scan_state(io: &StreamIo<'_>, mbbi: &MbbiRecord, format: &Format<'_>) -> Option<u16> {
+    // sizeof(mbbi->zrst)
+    let mut buffer = [0u8; 26];
+    if io.scanf_string(format, &mut buffer) == ERROR as isize {
+        return None;
+    }
+    let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+    mbbi.state_strings()
+        .iter()
+        .position(|s| s.as_bytes() == &buffer[..end])
+        .map(|state| state as u16)
+}
+
 fn read_data(
     io: &StreamIo<'_>,
     record: &mut dyn Record,
@@ -68,25 +82,13 @@ fn read_data(
             mbbi.val = v as u16;
             DO_NOT_CONVERT
         }
-        Dbf::String => {
-            // sizeof(mbbi->zrst)
-            let mut buffer = [0u8; 26];
-            if io.scanf_string(format, &mut buffer) == ERROR as isize {
-                return ERROR;
+        Dbf::String => match scan_state(io, mbbi, format) {
+            Some(state) => {
+                mbbi.val = state;
+                DO_NOT_CONVERT
             }
-            let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-            match mbbi
-                .state_strings()
-                .iter()
-                .position(|s| s.as_bytes() == &buffer[..end])
-            {
-                Some(i) => {
-                    mbbi.val = i as u16;
-                    DO_NOT_CONVERT
-                }
-                None => ERROR,
-            }
-        }
+            None => ERROR,
+        },
         _ => ERROR,
     }
 }
@@ -139,6 +141,13 @@ impl StreamRecordType for Mbbi {
             write_data: Some(write_data),
             map_error: true,
         }
+    }
+
+    fn takes_input(&self, io: &StreamIo<'_>, record: &mut dyn Record, format: &Format<'_>) -> bool {
+        if format.type_ == Dbf::String {
+            return scan_state(io, mbbi(record), format).is_some();
+        }
+        io.skip_values(format, 1, 26)
     }
 
     fn is_output(&self) -> bool {

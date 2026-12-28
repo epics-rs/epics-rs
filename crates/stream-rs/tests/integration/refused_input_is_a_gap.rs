@@ -6,6 +6,8 @@ use std::sync::mpsc::channel;
 
 use asyn_rs::port::PortFlags;
 use asyn_rs::port_handle::PortHandle;
+use asyn_rs::request::RequestOp;
+use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::ioc_app::{self, InitHookState};
 use stream_rs::bus::StreamIoStatus::{StreamIoEnd, StreamIoSuccess, StreamIoTimeout};
@@ -22,6 +24,9 @@ record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
     field(SCAN, "I/O Intr") }
 "#;
 
+/// The lines end as the port's own terminator says, the protocol names none.
+const OF_PORT: &str = "the port's";
+
 const WAITS: &str = "active command=event ";
 const READS: &str = "active command=in ";
 
@@ -35,14 +40,15 @@ fn takes(ioc: &Ioc, text: &'static str) {
 
 /// `REC` keeps the piece `1` behind its line `7`. The `pieces` come while it
 /// waits for its next event, `8` with that event.
-async fn kept_then(pieces: (usize, &'static str), go: impl AsyncFnOnce(&Ioc)) {
+async fn kept_then(terminator: &str, pieces: (usize, &'static str), go: impl AsyncFnOnce(&Ioc)) {
     let (times, text) = pieces;
     let refused = move |port: &PortHandle| {
         for _ in 0..times {
             port.interrupts().notify(octet(text));
         }
     };
-    ended_by("LF", ["7\n1", "8\n"], |ioc| ioc.driver(refused), go).await;
+    let around = ["7\n1", "8\n"];
+    ended_by(terminator, around, |ioc| ioc.driver(refused), go).await;
 }
 
 async fn ended_by(
@@ -51,13 +57,38 @@ async fn ended_by(
     refuse: impl FnOnce(&Ioc),
     go: impl AsyncFnOnce(&Ioc),
 ) {
-    let protocol =
-        format!("Terminator = {terminator}; ReadTimeout = 100000; p {{ event(4); in \"%d\"; }}");
-    let ioc = ioc(&protocol, RECORD, false, |_| {}).await;
-    let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
+    let of_port = terminator == OF_PORT;
+    let (ends, waits_on) = match of_port {
+        true => ("OutTerminator = LF".into(), "event(4);"),
+        false => (format!("Terminator = {terminator}"), ""),
+    };
+    let protocol = format!("{ends}; ReadTimeout = 100000; p {{ event(4); in \"%d\"; {waits_on} }}");
+    let ioc = ioc(&protocol, RECORD, false, |port| {
+        if of_port {
+            let eos = b"\n".into();
+            let set = RequestOp::SetInputEos { eos };
+            port.submit_blocking(set, AsynUser::new(0)).unwrap();
+        }
+    })
+    .await;
+    let waits = || {
+        wait_until("the event's wait", || {
+            ioc.report("REC", WAITS) && !ioc.report("REC", "AcceptInput")
+        })
+    };
     waits();
-    takes(&ioc, before);
-    ioc.until("REC", "7").await;
+    if of_port {
+        // a line begun is kept from behind an `in` that has its line
+        let (line, begun) = before.split_at(before.find('\n').unwrap() + 1);
+        takes(&ioc, line);
+        ioc.until("REC", "7").await;
+        wait_until("the event behind the `in`", || ioc.report("REC", WAITS));
+        piece(begun)(&ioc);
+        ioc.driver(|port| port.interrupts().notify(event(4)));
+    } else {
+        takes(&ioc, before);
+        ioc.until("REC", "7").await;
+    }
     waits();
     refuse(&ioc);
     ioc.driver(|port| port.interrupts().notify(event(4)));
@@ -69,8 +100,8 @@ async fn ended_by(
 }
 
 /// The `8` ends a line whose start is lost: no value.
-async fn ends_no_line(pieces: (usize, &'static str)) {
-    kept_then(pieces, async |ioc| {
+async fn ends_no_line(terminator: &str, pieces: (usize, &'static str)) {
+    kept_then(terminator, pieces, async |ioc| {
         let ended = || ioc.get("REC") != "7" || ioc.get("REC.SEVR") != "0";
         wait_until("what the 8 does", || ended() || ioc.report("REC", READS));
         assert_eq!(ioc.get("REC"), "7", "the end of a cut line is read");
@@ -93,16 +124,28 @@ fn nothing_refused_joins_the_pieces() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    test_block_on(kept_then((0, ""), async |ioc| {
+    test_block_on(kept_then("LF", (0, ""), async |ioc| {
         ioc.until("REC", "18").await;
         ioc.until("REC.SEVR", "0").await;
     }));
 }
 
 #[test]
+fn nothing_refused_joins_the_pieces_where_the_port_ends_lines() {
+    reads(OF_PORT, ["7\n1", "8\n"], |_| {}, "18");
+}
+
+#[test]
 fn a_few_bytes_refused() {
     if !crate::common::ran_in_own_process() {
-        test_block_on(ends_no_line((2, "1")));
+        test_block_on(ends_no_line("LF", (2, "1")));
+    }
+}
+
+#[test]
+fn a_few_bytes_refused_where_the_port_ends_lines() {
+    if !crate::common::ran_in_own_process() {
+        test_block_on(ends_no_line(OF_PORT, (2, "1")));
     }
 }
 
@@ -113,7 +156,7 @@ fn more_refused_than_is_kept_for_a_hold() {
             Ok(piece) => piece,
             Err(_) => unreachable!(),
         };
-        test_block_on(ends_no_line((17, PIECE)));
+        test_block_on(ends_no_line("LF", (17, PIECE)));
     }
 }
 
@@ -123,7 +166,7 @@ fn a_line_behind_a_refused_terminator_is_whole() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    test_block_on(kept_then((1, "1\n"), async |ioc| {
+    test_block_on(kept_then("LF", (1, "1\n"), async |ioc| {
         wait_until("a value", || ioc.get("REC") != "7");
         assert_eq!(ioc.get("REC"), "8");
         ioc.until("REC.SEVR", "0").await;
@@ -152,6 +195,11 @@ fn reads(
 }
 
 #[test]
+fn a_line_behind_a_refused_terminator_of_the_port() {
+    reads(OF_PORT, ["7\n1", "8\n"], piece("1\n"), "8");
+}
+
+#[test]
 fn a_terminator_refused_in_part() {
     reads("CR LF", ["7\r\n1\r", "8\r\n"], piece("\n"), "8");
 }
@@ -160,6 +208,17 @@ fn a_terminator_refused_in_part() {
 #[test]
 fn a_line_begun_behind_a_refused_terminator() {
     reads("LF", ["7\n1", "8\n"], piece("1\n5\n2"), "28");
+}
+
+#[test]
+fn a_line_begun_behind_a_refused_terminator_of_the_port() {
+    reads(OF_PORT, ["7\n1", "8\n"], piece("0\n2"), "28");
+}
+
+/// The whole line before it is an input of its own.
+#[test]
+fn a_line_kept_before_a_cut_one() {
+    reads(OF_PORT, ["7\n3\n1", "8\n"], piece("0\n2"), "3");
 }
 
 /// A device that ends its lines with CR LF where the protocol names CR.
@@ -179,6 +238,12 @@ fn nothing_kept_before_the_refused_input() {
 fn lost_and_refused() {
     let lost = |ioc: &Ioc| held(ioc, |port| too_much(port, "1", "1\n"));
     reads("LF", ["7\n1", "8\n"], lost, "8");
+}
+
+#[test]
+fn lost_and_refused_where_the_port_ends_lines() {
+    let lost = |ioc: &Ioc| held(ioc, |port| too_much(port, "1", "1\n"));
+    reads(OF_PORT, ["7\n1", "8\n"], lost, "8");
 }
 
 #[test]
@@ -309,8 +374,14 @@ fn two_runs(
     protocol::set_path(Some(dir.path().to_str().unwrap()));
     MOCK.lock().events = true;
     MOCK.lock().async_read = true;
-    let protocol =
-        format!("Terminator = {terminator}; p {{ event(4); in '%*{{7|{reads}}}'; event(4); }}");
+    let (settings, mode) = if terminator == OF_PORT {
+        MOCK.lock().input_terminator = "\n";
+        (String::new(), StartMode::StartAsync)
+    } else {
+        let settings = format!("Terminator = {terminator};");
+        (settings, StartMode::StartNormal)
+    };
+    let protocol = format!("{settings} p {{ event(4); in '%*{{7|{reads}}}'; event(4); }}");
     std::fs::write(dir.path().join("p.proto"), protocol).unwrap();
     let (core, _) = common::load("p.proto", "p", "rec", &[]);
     assert!(core.attach_bus("P", 0, "").0);
@@ -322,7 +393,7 @@ fn two_runs(
     };
     core.start_protocol(StartMode::StartAsync);
     events(left);
-    core.start_protocol(StartMode::StartNormal);
+    core.start_protocol(mode);
     refuse(&core);
     events(then);
     assert_eq!(*core.lock().hooks.ends.borrow(), ends);
@@ -358,6 +429,34 @@ fn a_whole_line_refused_behind_the_cut_one() {
 fn a_whole_line_kept_before_the_refused_input() {
     let left = &[("7\n1", StreamIoEnd)];
     between_two_runs("LF", left, &[("2", StreamIoSuccess)], &[], "1");
+}
+
+/// A pause has ended the `1`.
+#[test]
+fn a_line_ended_by_time_before_the_refused_input() {
+    let left = &[("7\n1", StreamIoTimeout)];
+    between_two_runs(OF_PORT, left, &[("5", StreamIoEnd)], &[], "1");
+}
+
+/// As ever, where only its terminator ends a line.
+#[test]
+fn a_line_cut_by_time_before_the_refused_input() {
+    let left = &[("7\n1", StreamIoTimeout)];
+    let refused = &[("5\n", StreamIoSuccess)];
+    between_two_runs("LF", left, refused, &[("8\n", StreamIoSuccess)], "8");
+}
+
+/// The device has ended each itself, and sends no terminator.
+#[test]
+fn messages_with_an_end() {
+    let left = &[("7", StreamIoEnd), ("1", StreamIoEnd), ("2", StreamIoEnd)];
+    between_two_runs("LF", left, &[], &[], "1");
+}
+
+#[test]
+fn a_message_with_an_end_before_the_refused_one() {
+    let left = &[("7", StreamIoEnd), ("1", StreamIoEnd)];
+    between_two_runs("LF", left, &[("2", StreamIoEnd)], &[], "1");
 }
 
 #[test]

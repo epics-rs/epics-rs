@@ -413,7 +413,7 @@ fn a_reconnect_during_a_run_that_leaves_a_line() {
     }
     let protocol = "p { in \"%s\"; event(4) 100000; @init { out \"I\"; } }";
     with_ioc(CYCLE, protocol, async |ioc| {
-        let waits = || wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        let waits = || wait_until("the event", || ioc.report("REC", "active command=event "));
         listens(ioc);
         piece(ioc, "1\n2\n");
         waits();
@@ -438,7 +438,7 @@ fn a_reconnect_before_a_run_reads_the_line_left() {
     }
     let protocol = "p { event(4) 100000; in \"%s\"; @init { out \"I\"; } }";
     with_ioc(CYCLE, protocol, async |ioc| {
-        let waits = || wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        let waits = || wait_until("the event", || ioc.report("REC", "active command=event "));
         ioc.db_put("REC", "SCAN", "I/O Intr");
         waits();
         go_on(ioc);
@@ -487,10 +487,10 @@ fn a_second_reconnect_during_the_init() {
     with_ioc(CYCLE, protocol, async |ioc| {
         listens(ioc);
         keeps(ioc, "1\n2\n");
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         ioc.driver(reconnect);
         sent(ioc, "QOK X F B QOK X F QOK X F");
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         go_on(ioc);
         shows(ioc, "F", "6").await;
         polls(ioc);
@@ -745,7 +745,7 @@ fn waits_for_the_event(ioc: &Ioc) {
 }
 
 fn at_the_event(ioc: &Ioc) {
-    wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+    wait_until("the event", || ioc.report("REC", "active command=event "));
 }
 
 /// The run at its event has read `value`, and ends as cycle `n`.
@@ -1404,7 +1404,7 @@ fn lines_before_a_silent_init_of_a_record_that_leaves_io_intr() {
     }
     let protocol = format!("p {{ in \"%s\"; {WAITS} }}");
     with_ioc(CYCLE, &protocol, async |ioc| {
-        let waits = || wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        let waits = || wait_until("the event", || ioc.report("REC", "active command=event "));
         let protocol = "p { in \"%s\"; @init { event(4) 100000; } }";
         let reload = ioc.reload("REC", &with_settings(protocol), "");
         waits();
@@ -1485,11 +1485,11 @@ fn a_poll_behind_an_init_with_input_left() {
         let protocol = with_settings(&format!(
             "InTerminator = \";;;\"; OutTerminator = \"\"; p {{ in \"%s\"; {init} }}"
         ));
-        let reload = ioc.reload("REC", &protocol, "AcceptEvent");
+        let reload = ioc.reload("REC", &protocol, "active command=event ");
         go_on(ioc);
         reload.output();
         ioc.driver(reconnect);
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         ioc.db_put("REC", "SCAN", "I/O Intr");
         assert!(!ioc.report("REC", "AsyncMode"));
         go_on(ioc);
@@ -2503,7 +2503,7 @@ fn a_second_output_that_reconnects(owed: bool) {
         }
         go_on(ioc);
         sent(ioc, "I QEOF| H");
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         go_on(ioc);
         ioc.until("N", "1").await;
         let (init, sevr) = if owed { (" I", "3") } else { ("", "0") };
@@ -2707,10 +2707,12 @@ fn a_new_connection_before_the_first_event_behind_an_exec() {
     with_ioc(PASSIVE, protocol, async |ioc| {
         sent(ioc, "I");
         ioc.put("REC", "PROC", "1");
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         ioc.driver(reconnect);
         sent(ioc, "I I");
-        wait_until("the event again", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event again", || {
+            ioc.report("REC", "active command=event ")
+        });
         release(ioc);
         ioc.until("N", "1").await;
         assert_eq!(ioc.get("REC.SEVR"), "0");
@@ -2800,7 +2802,7 @@ fn a_new_connection_between_an_event_and_the_first_output() {
         ioc.put("H", "PROC", "1");
         sent(ioc, "I H");
         ioc.put("REC", "VAL", "4");
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         go_on(ioc);
         wait_until("the output", || ioc.report("REC", "LockPending"));
         ioc.driver(reconnect);
@@ -2831,7 +2833,7 @@ fn a_run_that_connects_after_a_loss_before_the_init() {
         ioc.until("REC.PACT", "0").await;
         ioc.put("REC", "VAL", "5");
         sent(ioc, "I S4 I S5");
-        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        wait_until("the event", || ioc.report("REC", "active command=event "));
         go_on(ioc);
         ioc.until("N", "2").await;
         assert_eq!(ioc.get("REC.SEVR"), "0");
@@ -3038,7 +3040,7 @@ fn lines_ahead_of_an_answer_that_never_comes(ends: Ends) {
         asks(ioc, [RequestOp::Connect]);
         go_on(ioc);
         wait_until("the init", || {
-            ioc.report("REC", "AcceptEvent") && ioc.report("REC", "InitRun")
+            ioc.report("REC", "active command=event ") && ioc.report("REC", "InitRun")
         });
         let cycles: usize = ioc.get("N").parse().unwrap();
         let data = b"PHELLO\n3\n".to_vec();

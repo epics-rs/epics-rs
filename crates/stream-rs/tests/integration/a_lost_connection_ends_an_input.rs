@@ -64,7 +64,9 @@ fn read(ioc: &Ioc, pieces: &'static str) {
 /// The event that every record waits for.
 fn go_on(ioc: &Ioc) {
     for record in ["R1", "R2", "R3"] {
-        wait_until("the event's wait", || ioc.report(record, "AcceptEvent"));
+        wait_until("the event's wait", || {
+            ioc.report(record, "active command=event ")
+        });
     }
     ioc.driver(|port| port.interrupts().notify(event(4)));
 }

@@ -1317,7 +1317,7 @@ fn a_process_in_the_init_of_a_reload() {
     }
     test_block_on(async {
         let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
-        let reload = ioc.reload("REC", WAITS, "AcceptEvent");
+        let reload = ioc.reload("REC", WAITS, "active command=event ");
         ioc.put("REC", "VAL", "7");
         assert_eq!(reload.output(), "REC: Protocol reloaded\n");
         wait_until("REC's write", || *ioc.writes.lock().unwrap() == [b"7"]);
@@ -1412,7 +1412,7 @@ fn scan_io_intr_in_the_init_of_a_reload() {
         let records = RECORDS.replace("field(SCAN, \"I/O Intr\")", "");
         let ioc = ioc("p { in \"%5c\"; }", &records, false, |_| {}).await;
         let protocol = "p { @init { event(4); } in \"%5c\"; }";
-        let reload = ioc.reload("REC", protocol, "AcceptEvent");
+        let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "SCAN", "I/O Intr");
         assert_eq!(reload.output(), "REC: Protocol reloaded\n");
         ioc.driver(|port| port.interrupts().notify(octet("HELLO")));
@@ -1430,7 +1430,7 @@ fn scan_passive_in_the_init_of_a_reload() {
     test_block_on(async {
         let ioc = ioc("p { in \"%5c\"; }", RECORDS, false, |_| {}).await;
         let protocol = "p { @init { event(4); } in \"%5c\"; }";
-        let reload = ioc.reload("REC", protocol, "AcceptEvent");
+        let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "SCAN", "Passive");
         assert_eq!(reload.output(), "");
         assert_eq!(ioc.get("REC.STAT"), UDF_ALARM);
@@ -1447,7 +1447,7 @@ fn proc_2_of_a_disabled_record_in_the_init_of_a_reload() {
     test_block_on(async {
         let ioc = ioc("p { out \"%d\"; }", PASSIVE, false, |_| {}).await;
         ioc.put("REC", "DISV", "0");
-        let reload = ioc.reload("REC", WAITS, "AcceptEvent");
+        let reload = ioc.reload("REC", WAITS, "active command=event ");
         ioc.put("REC", "PROC", "2");
         assert_eq!(ioc.get("REC.PROC"), "2");
         ioc.driver(|port| port.interrupts().notify(event(4)));

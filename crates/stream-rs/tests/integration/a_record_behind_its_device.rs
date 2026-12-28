@@ -677,7 +677,7 @@ fn loses_nothing_during_the_init_of_a_record_that_was_behind() {
         ioc.driver(event);
         ioc.until("SEEN", "1113").await;
         wait_until("the @init", || {
-            ioc.report("REC", "InitRun") && ioc.report("REC", "AcceptEvent")
+            ioc.report("REC", "InitRun") && ioc.report("REC", "active command=event ")
         });
         piece(ioc, "E14\n");
         piece(ioc, "E15\n");

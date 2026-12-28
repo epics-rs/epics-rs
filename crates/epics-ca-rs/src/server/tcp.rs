@@ -18382,8 +18382,8 @@ mod destroyed_channel_teardown_tests {
         destroyed.destroy(CID);
 
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        struct Frames(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        struct Frames(mpsc::UnboundedSender<Vec<u8>>);
         impl EventSink for Frames {
             fn stage(&mut self, bytes: PooledFrame) {
                 let _ = self.0.send(bytes.to_vec());
@@ -18430,7 +18430,7 @@ mod destroyed_channel_teardown_tests {
         Send,
     }
 
-    struct Record(tokio::sync::mpsc::UnboundedSender<Op>);
+    struct Record(mpsc::UnboundedSender<Op>);
 
     impl EventSink for Record {
         fn stage(&mut self, bytes: PooledFrame) {
@@ -18484,7 +18484,7 @@ mod destroyed_channel_teardown_tests {
                 destroyed.destroy(cid);
             }
 
-            let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (op_tx, mut op_rx) = mpsc::unbounded_channel();
             let task = tokio::spawn(run_event_task(
                 user.clone(),
                 ctl_rx,
@@ -18529,7 +18529,7 @@ mod destroyed_channel_teardown_tests {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<EventTaskControl>();
         drop(ctl_tx);
 
-        let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (op_tx, mut op_rx) = mpsc::unbounded_channel();
         run_event_task(
             events,
             ctl_rx,

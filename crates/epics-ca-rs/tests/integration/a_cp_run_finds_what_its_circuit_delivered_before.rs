@@ -145,6 +145,9 @@ fn a_cp_run_finds_what_its_circuit_delivered_before() {
             ("rights again", 1001.0, 0.0),
             ("a disconnect", 1002.0, INVALID),
         ] {
+            // Until its run is seen: the event behind B's reconnect would
+            // take the place of the disconnect's.
+            let _reconnect = server.stall('B');
             {
                 let circuit = server.monitored(INPUTS).await;
                 let change = match what {

@@ -1948,8 +1948,12 @@ impl PvTask {
             Ok(read) => read,
             Err(e) => return done.answer(Err(e)),
         };
-        if own && (self.predates_loss(arrival) || self.is_current()) {
-            return;
+        if own {
+            self.follow_loss(Some(arrival));
+            // Behind another loss the next return asks again.
+            if self.lost > self.regained || self.is_current() {
+                return;
+            }
         }
         let metadata = (read.display.take(), read.control.take(), read.enums.take());
         let mut entry = self.entry.write().await;
@@ -15606,6 +15610,8 @@ ASG(NewGroup) {
                     assert_eq!(client.told().await, Told::Rights(1));
                     rig.lose([&mut client]).await;
                     if while_away {
+                        // As a server of pcas, which asks at the request.
+                        rig.granted.lock().read = true;
                         stale.take().expect("held").answer(read_now(7.0));
                     }
                     let done = rig.own_read().await;

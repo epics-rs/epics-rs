@@ -659,11 +659,14 @@ fn a_readback_from_before_an_outage_ends_no_scan() {
     with_ioc(RECORDS, async |ioc| {
         ioc.until("S.R1NV", |nv| nv == PV_OK).await;
         ioc.answers("A", 0.0).await;
+        drop(ioc.server.monitored("b").await);
+        let stall = ioc.server.stall('b');
         {
             let circuit = ioc.server.monitored("b").await;
             circuit.segment([circuit.event("b", 500.0), circuit.disconnect("b")]);
         }
         ioc.until("S.R1NV", |nv| nv != PV_OK).await;
+        drop(stall);
         drop(ioc.server.reconnected("b").await);
         ioc.until("S.R1NV", |nv| nv == PV_OK).await;
         ioc.put("S", "EXSC").await;

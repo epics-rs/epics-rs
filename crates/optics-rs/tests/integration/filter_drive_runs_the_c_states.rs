@@ -2003,6 +2003,12 @@ async fn a_blade_enabled_after_an_outage_during_the_table_of_a_mask_stays() {
 /// table, or, when its pass is `lost_in` that reading, for those free as it was
 /// put. A change that fixed the blade is taken back in the outage.
 async fn a_mask_and_a_change(change: (&str, f64), put_ahead: bool, lost_in: Option<&str>) {
+    let stamp = put_ahead.then_some("F:f:Fi1:Enable.TIME");
+    a_mask_and_a_change_at(change, stamp, lost_in).await;
+}
+
+/// The change has the time `stamp`, that of its put when `None`.
+async fn a_mask_and_a_change_at(change: (&str, f64), stamp: Option<&str>, lost_in: Option<&str>) {
     let Some(ports) = cut_line::rerun() else {
         return;
     };
@@ -2016,9 +2022,9 @@ async fn a_mask_and_a_change(change: (&str, f64), put_ahead: bool, lost_in: Opti
         up,
     } = MaskTaken::of(ports, frees.then_some(by), 1.0).await;
     let record = format!("F:f:{by}");
-    if put_ahead {
-        let older = EpicsValue::String("F:f:Fi1:Enable.TIME".into());
-        put(&f.ioc, &format!("{record}.TSEL"), older).await;
+    if let Some(stamp) = stamp {
+        let stamp = EpicsValue::String(stamp.into());
+        put(&f.ioc, &format!("{record}.TSEL"), stamp).await;
     }
     let blade = Hold::of(&there, "F:f:Fi1:OutGet");
     let table = Hold::of(&f.ioc, "F:f:Fi1:Transmission");
@@ -2047,7 +2053,7 @@ async fn a_mask_and_a_change(change: (&str, f64), put_ahead: bool, lost_in: Opti
         }
         line.mend();
     }
-    let counts = put_ahead || lost_in != Some("update_filters");
+    let counts = stamp.is_some() || lost_in != Some("update_filters");
     is_made_with(&f, &there, [1.0, if frees == counts { 0.0 } else { 1.0 }]).await;
     server.shutdown_background();
     seq_stop(f.tid);
@@ -2091,6 +2097,30 @@ async fn a_blade_disabled_ahead_of_a_mask_whose_blades_are_lost_stays() {
 #[epics_base_rs::epics_test]
 async fn a_blade_locked_ahead_of_a_mask_whose_blades_are_lost_stays() {
     a_mask_and_a_change(("Fi2:Lock", 1.0), true, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_at_the_time_of_a_mask_whose_blades_are_lost_moves() {
+    let mask = Some("F:f:FilterMaskSetpoint.TIME");
+    a_mask_and_a_change_at(("Fi2:Enable", 1.0), mask, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_at_the_time_of_a_mask_whose_blades_are_lost_moves() {
+    let mask = Some("F:f:FilterMaskSetpoint.TIME");
+    a_mask_and_a_change_at(("Fi2:Lock", 0.0), mask, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_at_the_time_of_a_mask_whose_blades_are_lost_stays() {
+    let mask = Some("F:f:FilterMaskSetpoint.TIME");
+    a_mask_and_a_change_at(("Fi2:Enable", 0.0), mask, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_locked_at_the_time_of_a_mask_whose_blades_are_lost_stays() {
+    let mask = Some("F:f:FilterMaskSetpoint.TIME");
+    a_mask_and_a_change_at(("Fi2:Lock", 1.0), mask, Some("update_filters")).await;
 }
 
 #[epics_base_rs::epics_test]

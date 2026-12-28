@@ -3,21 +3,23 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use std::io::{Read, Write};
 
+use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 
 use super::blocking::tests::isolated_config;
+use super::crossed_exec::op;
 use super::read_race::{Client, nt_scalar, op_reply};
-use super::source::DynSource;
+use super::source::{ChannelSource, DynSource, MonitorStream, OpError};
 use super::{PvaServerConfig, SharedPV, SharedSource};
 use crate::codec::PvaCodec;
 use crate::proto::{ByteOrder, Command, PvaHeader};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, TypedScalarArray};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, ScalarType, TypedScalarArray};
 use crate::test_alloc::large;
 
 /// Far more than the sockets of one connection hold.
@@ -26,6 +28,9 @@ const CHUNKS: usize = 200;
 
 const GET: u32 = 7;
 const PUT: u32 = 8;
+/// More GETs of the image, on ops from `ASKED` on.
+const ASKED: u32 = 20;
+const MORE: u32 = 6;
 
 fn image() -> (FieldDesc, PvField) {
     let desc = FieldDesc::Structure {
@@ -48,6 +53,14 @@ fn echo(payload: &[u8]) -> Vec<u8> {
     )
     .write_into(&mut frame);
     frame.extend_from_slice(payload);
+    frame
+}
+
+fn cancel(sid: u32, ioid: u32) -> Vec<u8> {
+    let mut frame = Vec::new();
+    PvaHeader::application(false, ByteOrder::Little, Command::CancelRequest.code(), 8)
+        .write_into(&mut frame);
+    frame.extend([sid.to_le_bytes(), ioid.to_le_bytes()].concat());
     frame
 }
 
@@ -102,6 +115,12 @@ impl<S> Served<S> {
 
     /// A client whose next read is of the large reply the server is sending.
     fn reader(&self) -> Reader {
+        self.reader_with(|_, _| ())
+    }
+
+    /// [`Self::reader`] that had `open` its ops before it asked for that reply,
+    /// with the sid of `knob`.
+    fn reader_with(&self, open: impl FnOnce(&mut Client, u32)) -> Reader {
         let mut client = Client::connect_small(self.addr);
         let codec = PvaCodec::new();
         let (dut, knob) = (client.sid, client.create(2, "knob"));
@@ -111,6 +130,7 @@ impl<S> Served<S> {
         let request = build_pv_request_fields(&["value"], false);
         client.send(&codec.build_get_init(dut, GET, &request));
         assert_eq!(op_reply(&client.reply(Command::Get)), (GET, 0x08, true));
+        open(&mut client, knob);
         client.send(&codec.build_get(dut, GET));
         let mut head = [0; PvaHeader::SIZE];
         client.stream.read_exact(&mut head).expect("the header");
@@ -121,6 +141,14 @@ impl<S> Served<S> {
             knob,
             left: head.payload_length as usize,
         }
+    }
+}
+
+fn open_gets(client: &mut Client, sid: u32, ops: std::ops::Range<u32>) {
+    let request = build_pv_request_value_only(false);
+    for ioid in ops {
+        client.send(&PvaCodec::new().build_get_init(sid, ioid, &request));
+        assert_eq!(op_reply(&client.reply(Command::Get)), (ioid, 0x08, true));
     }
 }
 
@@ -144,6 +172,14 @@ impl Reader {
             }
         });
         held
+    }
+
+    /// GETs of the image on `ops` ([`open_gets`]).
+    fn ask(&mut self, ops: std::ops::Range<u32>) {
+        for ioid in ops {
+            let get = PvaCodec::new().build_get(self.client.sid, ioid);
+            self.client.send(&get);
+        }
     }
 
     fn put(&mut self) {
@@ -212,16 +248,23 @@ fn a_slow_reader_keeps_its_line<S>(
 const STANDSTILL: Duration = Duration::from_secs(16);
 
 fn a_put_runs_while_nothing_is_read<S>(
-    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
-    let served = Served::start(serve, |_| ());
-    let mut reader = served.reader();
-    // not-a-wait: the client's own standstill.
-    std::thread::sleep(STANDSTILL);
-    reader.put();
-    assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
-    assert!(reader.finish(&[Command::Put]).is_empty());
-    assert_eq!(served.puts.try_iter().count(), 0, "the PUT ran once");
+    for more in [0, MORE] {
+        let served = Served::start(&serve, |_| ());
+        let asked = ASKED..ASKED + more;
+        let mut reader =
+            served.reader_with(|client, _| open_gets(client, client.sid, asked.clone()));
+        reader.ask(asked);
+        // not-a-wait: the client's own standstill.
+        std::thread::sleep(STANDSTILL);
+        reader.put();
+        assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
+        let mut owed = vec![Command::Get; more as usize];
+        owed.push(Command::Put);
+        assert!(reader.finish(&owed).is_empty());
+        assert_eq!(served.puts.try_iter().count(), 0, "the PUT ran once");
+    }
 }
 
 fn a_silent_client_is_dropped<S>(
@@ -236,12 +279,18 @@ fn a_silent_client_is_dropped<S>(
 }
 
 fn a_client_that_never_reads_is_dropped<S>(
-    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
-    let served = Served::start(serve, |config| config.send_timeout = Duration::from_secs(1));
-    let reader = served.reader();
-    let _alive = reader.keep_alive(ALIVE);
-    assert_eq!(served.gone.recv_timeout(FACT_BUDGET), Ok(()));
+    for more in [0, MORE] {
+        let limit = |config: &mut PvaServerConfig| config.send_timeout = Duration::from_secs(1);
+        let served = Served::start(&serve, limit);
+        let asked = ASKED..ASKED + more;
+        let mut reader =
+            served.reader_with(|client, _| open_gets(client, client.sid, asked.clone()));
+        reader.ask(asked);
+        let _alive = reader.keep_alive(ALIVE);
+        assert_eq!(served.gone.recv_timeout(FACT_BUDGET), Ok(()));
+    }
 }
 
 fn a_flood_of_echoes_holds_one_answer<S>(
@@ -310,6 +359,203 @@ fn a_client_outlives_a_source_that_blocks<S>(
     reader.finish(&[]);
 }
 
+/// `dut`, an image that is made anew for each GET. Tells of each and of the PUTs.
+struct Anew {
+    ran: parking_lot::Mutex<Sender<Command>>,
+    /// How long a GET waits for its value.
+    after: Duration,
+}
+
+impl ChannelSource for Anew {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        Vec::new()
+    }
+    async fn has_pv(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(image().0)
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        if !self.after.is_zero() {
+            // not-a-wait: the value's own time.
+            epics_base_rs::runtime::task::sleep(self.after).await;
+        }
+        let _ = self.ran.lock().send(Command::Get);
+        Some(image().1)
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        let _ = self.ran.lock().send(Command::Put);
+        Ok(())
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+        None
+    }
+    async fn rpc(&self, _: &[u8], _: FieldDesc, _: PvField) -> Result<RpcReply, OpError> {
+        let (desc, value) = image();
+        Ok(RpcReply::Value(desc, value))
+    }
+}
+
+/// The values taken while the client reads nothing: of the answer being written,
+/// of one that waits for its place behind it, of the one that fills the line, and
+/// of the PUT, which reads what it changes.
+const AHEAD: usize = 4;
+
+/// Once the PUT behind them has run, each GET had its turn: it is one of the
+/// `AHEAD`, or it waits. One of those that wait is cancelled, one is cancelled
+/// and asked again, and one is destroyed.
+fn a_get_takes_its_value_when_there_is_room<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const GET_OPS: std::ops::Range<u32> = 10..26;
+    const CANCELLED: u32 = 19;
+    const AGAIN: u32 = 20;
+    const DESTROYED: u32 = 21;
+    for after in [Duration::ZERO, Duration::from_millis(20)] {
+        let (ran, runs) = channel();
+        let ran = parking_lot::Mutex::new(ran);
+        let source = Arc::new(Anew { ran, after });
+        let (_server, addr) = serve(source, isolated_config(), Some(4096));
+        let mut client = Client::connect_small(addr);
+        let (codec, dut) = (PvaCodec::new(), client.sid);
+        let request = build_pv_request_value_only(false);
+        client.send(&codec.build_put_init(dut, PUT, &request));
+        assert!(op_reply(&client.reply(Command::Put)).2);
+        open_gets(&mut client, dut, GET_OPS);
+        for ioid in GET_OPS {
+            client.send(&codec.build_get(dut, ioid));
+        }
+        for ioid in [CANCELLED, AGAIN] {
+            client.send(&cancel(dut, ioid));
+        }
+        client.send(&codec.build_get(dut, AGAIN));
+        client.send(&codec.build_destroy_request(dut, DESTROYED));
+        client.send(&codec.build_put(dut, PUT, &[1, 0b10, 0]));
+        let before_put = std::iter::from_fn(|| {
+            let ran = runs.recv_timeout(FACT_BUDGET).expect("the PUT");
+            (ran != Command::Put).then_some(())
+        });
+        let before_put = before_put.count();
+        // A slow source has all its reads begun.
+        let at_once = after.is_zero();
+        assert!(!at_once || before_put <= AHEAD, "{before_put} values");
+
+        let mut answered = Vec::new();
+        client.send(&echo(b"asked"));
+        let left = GET_OPS.len() - 2;
+        let (mut put, mut echoed) = (false, false);
+        while answered.len() < left || !put || !echoed {
+            let (command, body) = client.next();
+            if command == Command::Echo.code() {
+                echoed |= body == b"asked";
+                continue;
+            }
+            let (ioid, subcommand, success) = op_reply(&body);
+            assert_eq!((subcommand, success), (0, true));
+            if command == Command::Put.code() {
+                put = true;
+                continue;
+            }
+            assert!(body.len() > LARGE, "{ioid} cut to {}", body.len());
+            answered.push(ioid);
+        }
+        client.send(&echo(b"last"));
+        while client.next() != (Command::Echo.code(), b"last".to_vec()) {}
+        let gone = [CANCELLED, AGAIN, DESTROYED];
+        let mut expected: Vec<u32> = GET_OPS.filter(|ioid| !gone.contains(ioid)).collect();
+        expected.push(AGAIN);
+        if at_once {
+            assert_eq!(before_put + runs.try_iter().count(), left + 1);
+        } else {
+            answered.sort_unstable();
+            expected.sort_unstable();
+        }
+        assert_eq!(answered, expected);
+    }
+}
+
+/// The value is as new as its place, so the updates posted while it waited come
+/// before it.
+fn a_get_that_waited_comes_behind_the_updates_of_then<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const MONITOR: u32 = 90;
+    const KNOB: u32 = 91;
+    let served = Served::start(&serve, |_| ());
+    let codec = PvaCodec::new();
+    let asked = ASKED..ASKED + MORE;
+    let mut reader = served.reader_with(|client, knob| {
+        let request = build_pv_request_value_only(false);
+        client.send(&codec.build_monitor_init(knob, MONITOR, &request, None));
+        assert!(op_reply(&client.reply(Command::Monitor)).2);
+        client.send(&codec.build_monitor_start(knob, MONITOR));
+        client.reply(Command::Monitor);
+        open_gets(client, knob, KNOB..KNOB + 1);
+        open_gets(client, client.sid, asked.clone());
+    });
+    reader.ask(asked);
+    reader.client.send(&codec.build_get(reader.knob, KNOB));
+    reader.put();
+    assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
+    for post in [1.0, 2.0] {
+        served.knob.try_post(nt_scalar(post));
+    }
+    reader.read(LARGE * 2);
+    let mut updates = Vec::new();
+    let value = |body: &[u8]| f64::from_le_bytes(*body.last_chunk().expect("a value"));
+    loop {
+        let (command, body) = reader.client.next();
+        match op_reply(&body) {
+            (KNOB, 0, true) if command == Command::Get.code() => {
+                assert_eq!((value(&body), updates.last()), (2.0, Some(&2.0)));
+                break;
+            }
+            // The overrun flags are its last byte.
+            (MONITOR, 0, _) => updates.push(value(&body[..body.len() - 1])),
+            _ => {}
+        }
+    }
+}
+
+/// Four RPCs, each asked again on its answer, keep the line full. A GET waits for
+/// what was there before it, not for what comes.
+fn a_get_has_its_turn_beside_answers_that_keep_coming<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const BUSY: std::ops::Range<u32> = 10..14;
+    let ran = parking_lot::Mutex::new(channel().0);
+    let after = Duration::ZERO;
+    let source = Arc::new(Anew { ran, after });
+    let (_server, addr) = serve(source, isolated_config(), Some(4096));
+    let mut client = Client::connect_small(addr);
+    let dut = client.sid;
+    let request = build_pv_request_value_only(false);
+    let rpc = |ioid, subcommand| op(Command::Rpc, dut, ioid, subcommand, &[&request]);
+    for ioid in BUSY {
+        client.send(&rpc(ioid, 0x08));
+        assert!(op_reply(&client.reply(Command::Rpc)).2);
+    }
+    open_gets(&mut client, dut, GET..GET + 1);
+    BUSY.for_each(|ioid| client.send(&rpc(ioid, 0)));
+    let full = BUSY.len();
+    for answers in 0.. {
+        assert!(answers < 5 * full, "{answers} answers, none to the GET");
+        if answers == full {
+            client.send(&PvaCodec::new().build_get(dut, GET));
+        }
+        let (ioid, _, success) = op_reply(&client.next().1);
+        assert!(success);
+        if ioid == GET {
+            break;
+        }
+        client.send(&rpc(ioid, 0));
+    }
+}
+
 macro_rules! on_every_driver {
     ($($scene:ident)*) => {
         mod blocking {
@@ -348,4 +594,7 @@ on_every_driver! {
     a_flood_of_echoes_holds_one_answer
     a_channel_ends_while_nothing_is_read
     a_client_outlives_a_source_that_blocks
+    a_get_takes_its_value_when_there_is_room
+    a_get_that_waited_comes_behind_the_updates_of_then
+    a_get_has_its_turn_beside_answers_that_keep_coming
 }

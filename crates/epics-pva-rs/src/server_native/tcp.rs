@@ -2175,7 +2175,6 @@ impl std::task::Wake for PutWatch {
 /// give one op any number of them: past `limit` bytes an op with an answer in
 /// line runs no other EXEC ([`begin_exec`]). What the client no longer waits for
 /// keeps none from running ([`HostQueue::take_back`], [`Self::make_room`]).
-#[derive(Default)]
 struct ReplyLine {
     waiting: parking_lot::Mutex<WaitingReplies>,
     writer: epics_base_rs::runtime::sync::AtomicWaker,
@@ -2195,12 +2194,23 @@ struct ReplyLine {
 
 /// The bytes of the answers given and not written: the sum of the
 /// [`LineBytes`], which alone move it.
-#[derive(Default)]
+///
+/// With `limit` of them a read waits before it takes its value, oldest first, and
+/// the connection reads on. It waits for those that are there when it is next, not
+/// for the answers that PUTs and RPCs give meanwhile. Stricter than pvxs on
+/// purpose, which holds the value of every request: a client that asks and takes
+/// no answer has a waiting task per op here.
 struct HeldBytes {
     sum: std::sync::atomic::AtomicUsize,
     limit: usize,
     /// An [`Encoding`] lives.
     encoding: std::sync::atomic::AtomicBool,
+    /// What has left `sum` while that was at `limit` or over.
+    gone: std::sync::atomic::AtomicUsize,
+    /// One permit: of the read that is next for room, until its answer is in `sum`.
+    next: Arc<tokio::sync::Semaphore>,
+    /// Of that read. A reply may wait beside it.
+    to_read: epics_base_rs::runtime::sync::AtomicWaker,
     /// Of the reply whose turn has come: there is room, or no [`Encoding`].
     room: epics_base_rs::runtime::sync::AtomicWaker,
 }
@@ -2216,6 +2226,31 @@ impl HeldBytes {
         }
         let encoding = Encoding(self, std::marker::PhantomData);
         self.has_room().then_some(encoding)
+    }
+
+    /// Can a read start at once? The permit goes from one that waits to the other,
+    /// so there is none here while one does.
+    fn starts_read(&self) -> bool {
+        self.has_room() && self.next.available_permits() > 0
+    }
+
+    /// Wait for the room to start a read.
+    async fn wait_to_read(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let next = self.next.clone().acquire_owned().await.ok();
+        // `gone` first, or it would wait for ever for an answer that leaves in between.
+        let gone = self.gone.load(Ordering::Acquire);
+        let over = self.sum.load(Ordering::Relaxed).checked_sub(self.limit);
+        std::future::poll_fn(|cx| {
+            self.to_read.register(cx.waker());
+            let since = self.gone.load(Ordering::Relaxed).wrapping_sub(gone);
+            if over.is_none_or(|over| since > over) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        next
     }
 }
 
@@ -2313,7 +2348,10 @@ impl LineBytes {
 
 impl Drop for LineBytes {
     fn drop(&mut self) {
-        if self.held.sum.fetch_sub(self.bytes, Ordering::Relaxed) >= self.held.limit {
+        let before = self.held.sum.fetch_sub(self.bytes, Ordering::Relaxed);
+        if before >= self.held.limit {
+            self.held.gone.fetch_add(self.bytes, Ordering::Release);
+            self.held.to_read.wake();
             self.held.room.wake();
         }
     }
@@ -2753,10 +2791,9 @@ struct ReplyTurn {
     left: Left,
 }
 
-#[derive(Default)]
 enum Left {
-    #[default]
-    Nothing,
+    /// With the permit of a read that waited for room ([`HeldBytes::wait_to_read`]).
+    Nothing(Option<tokio::sync::OwnedSemaphorePermit>),
     /// The reply is in `rx`.
     Queued,
     /// The reply of a read, laid in the line at this place: the writer takes it
@@ -2794,7 +2831,7 @@ impl ReplyTurn {
         Self {
             host: host.clone(),
             number,
-            left: Left::Nothing,
+            left: Left::Nothing(None),
         }
     }
 
@@ -2860,9 +2897,9 @@ impl Drop for ReplyTurn {
             .turns
             .binary_search_by_key(&self.number, |turn| turn.number);
         let turn = at.ok().and_then(|at| line.turns.remove(at));
-        let mut unsent = None;
-        match std::mem::take(&mut self.left) {
-            Left::Nothing => {}
+        let (mut started, mut unsent) = (None, None);
+        match std::mem::replace(&mut self.left, Left::Nothing(None)) {
+            Left::Nothing(permit) => started = permit,
             Left::Queued => line.queued += 1,
             Left::Answer(answer) if line.closed => unsent = Some(answer),
             Left::Answer(answer) => {
@@ -2874,7 +2911,7 @@ impl Drop for ReplyTurn {
             }
         }
         self.host.settle(line);
-        drop((turn, unsent));
+        drop((turn, unsent, started));
     }
 }
 
@@ -2889,11 +2926,20 @@ async fn read_in_turn<T>(
     use std::task::{Context, Poll, Waker};
     let mut read = std::pin::pin!(read);
     let host = &tx.tx.host;
-    let turn = ReplyTurn::take_to_read(host, ioid);
+    let held = &host.replies.held;
+    let started = if held.starts_read() {
+        None
+    } else {
+        // Boxed, so that the other reads carry nothing of it.
+        Box::pin(held.wait_to_read()).await
+    };
+    let mut turn = ReplyTurn::take_to_read(host, ioid);
     let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
     if let Poll::Ready(got) = first {
+        turn.left = Left::Nothing(started);
         return (got, turn);
     }
+    drop(started);
     let waiting = UntilRead(Arc::new(WaitingRead {
         host: Arc::downgrade(host),
         ioid,
@@ -7347,11 +7393,20 @@ impl HostQueue {
             small: Default::default(),
             large_written: Default::default(),
             replies: ReplyLine {
+                waiting: Default::default(),
+                writer: Default::default(),
+                writers: Default::default(),
+                after_poll: Default::default(),
+                updates: Default::default(),
                 held: Arc::new(HeldBytes {
+                    sum: Default::default(),
                     limit: answers,
-                    ..Default::default()
+                    encoding: Default::default(),
+                    gone: Default::default(),
+                    next: Arc::new(tokio::sync::Semaphore::new(1)),
+                    to_read: Default::default(),
+                    room: Default::default(),
                 }),
-                ..Default::default()
             },
         }
     }
@@ -20453,7 +20508,7 @@ mod tests {
             begin_exec(
                 &mut channels.get_mut(&sid).unwrap(),
                 ioid,
-                &Default::default()
+                &HostQueue::new(1, 1).replies
             )
             .is_some(),
             "a second EXEC must be accepted after cancel (pvxs serverget.cpp:511-514)"
@@ -20560,7 +20615,7 @@ mod tests {
         let exec_id = begin_exec(
             &mut channels.get_mut(&sid).unwrap(),
             ioid,
-            &Default::default(),
+            &HostQueue::new(1, 1).replies,
         )
         .expect("a non-last EXEC is accepted after cancel");
 
@@ -28660,6 +28715,30 @@ mod reply_order_tests {
         }
     }
 
+    /// The reply whose turn has come waits for the line as the next read does.
+    #[epics_macros_rs::epics_test]
+    async fn room_in_the_line_wakes_a_reply_and_the_next_read() {
+        use std::sync::atomic::AtomicBool;
+        let wire = Wire::new(8);
+        let (line, queue) = (wire.fill_line(), wire.tx.tx.budget.acquire_now(usize::MAX));
+        assert!(queue.is_some());
+        let woken = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let [by_reply, by_read] = woken.clone().map(|flag| {
+            Waker::from(Arc::new(Meanwhile(move || {
+                flag.store(true, Ordering::Relaxed)
+            })))
+        });
+        let (guard, tx, turn) = (wire.guard(1), wire.tx.clone(), wire.read());
+        let mut reply = Box::pin(guard.reply(&tx, turn, |_| ExecReply::done(frame(1))));
+        let mut read = Box::pin(read_in_turn(&tx, 2, std::future::ready(())));
+        let polled = reply.as_mut().poll(&mut Context::from_waker(&by_reply));
+        assert!(polled.is_pending());
+        let polled = read.as_mut().poll(&mut Context::from_waker(&by_read));
+        assert!(polled.is_pending());
+        drop(line);
+        assert_eq!(woken.map(|flag| flag.load(Ordering::Relaxed)), [true; 2]);
+    }
+
     /// The result of an RPC waits as it is while the writer's queue is full.
     #[epics_macros_rs::epics_test]
     async fn an_rpc_is_encoded_once_the_writer_has_room() {
@@ -28882,13 +28961,14 @@ mod reply_order_tests {
         for source in sources {
             let _ = source.send(());
         }
+        drop(full);
         while !owed.iter().all(|id| got.contains(id)) {
             got.extend(wire.written_now().await);
             epics_base_rs::runtime::task::yield_now().await;
         }
         let once: std::collections::HashSet<_> = got.iter().collect();
         assert_eq!(once.len(), got.len(), "{got:?}");
-        drop((full, monitors));
+        drop(monitors);
         wire.written_now().await;
         assert_eq!((wire.waiting(), wire.held()), (0, 0));
         assert_ages(&wire.tx.tx.host.lock());
@@ -31748,7 +31828,7 @@ mod bfr15_tests {
         let op_id = begin_exec(
             &mut channels.get_mut(&sid).unwrap(),
             ioid,
-            &Default::default(),
+            &HostQueue::new(1, 1).replies,
         )
         .expect("Idle op accepts the exec");
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Executing);
@@ -32240,7 +32320,7 @@ mod bfr15_tests {
         let op_id2 = begin_exec(
             &mut channels.get_mut(&sid).unwrap(),
             ioid,
-            &Default::default(),
+            &HostQueue::new(1, 1).replies,
         )
         .expect("re-EXEC accepted after an error reply");
 

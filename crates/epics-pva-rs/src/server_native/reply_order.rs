@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use epics_base_rs::runtime::sync::oneshot;
@@ -126,8 +126,12 @@ fn a_burst_is_answered_in_its_order<S>(serve: impl FnOnce(DynSource) -> (S, Sock
 
 const WIDTH: usize = 8000;
 
-/// An array whose replies fill the writer's queue, and what its PUTs tell.
-struct Wide(parking_lot::Mutex<std::sync::mpsc::Sender<()>>);
+/// An array whose replies fill the writer's queue. Its elements are the number of
+/// its PUTs, each of which `put` tells of.
+struct Wide {
+    put: parking_lot::Mutex<std::sync::mpsc::Sender<()>>,
+    puts: AtomicU32,
+}
 
 impl ChannelSource for Wide {
     fn list_pvs(&self) -> Vec<RecordName> {
@@ -144,14 +148,16 @@ impl ChannelSource for Wide {
     }
     async fn get_value(&self, _: &[u8]) -> Option<PvField> {
         let mut array = PvStructure::new("epics:nt/NTScalarArray:1.0");
-        let value = TypedScalarArray::Double(vec![0.0; WIDTH].into());
+        let puts = self.puts.load(Ordering::SeqCst);
+        let value = TypedScalarArray::Double(vec![puts.into(); WIDTH].into());
         array
             .fields
             .push(("value".into(), PvField::ScalarArrayTyped(value)));
         Some(PvField::Structure(array))
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
-        let _ = self.0.lock().send(());
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        let _ = self.put.lock().send(());
         Ok(())
     }
     async fn is_writable(&self, _: &[u8]) -> bool {
@@ -162,17 +168,19 @@ impl ChannelSource for Wide {
     }
 }
 
-/// The client reads nothing until its last PUT is carried out.
-fn a_put_passes_no_read_that_waits_for_the_writer<S>(
-    serve: impl FnOnce(DynSource) -> (S, SocketAddr),
-) {
+/// No value behind the answer of a PUT is older than that PUT. The client reads
+/// nothing until its last PUT is carried out.
+fn a_read_answered_behind_a_put_has_its_value<S>(serve: impl FnOnce(DynSource) -> (S, SocketAddr)) {
     const OPS: u32 = 400;
     let (put, puts) = std::sync::mpsc::channel();
-    let (_server, addr) = serve(Arc::new(Wide(parking_lot::Mutex::new(put))));
+    let source = Wide {
+        put: parking_lot::Mutex::new(put),
+        puts: AtomicU32::new(0),
+    };
+    let (_server, addr) = serve(Arc::new(source));
     let mut client = Client::connect(addr);
     let sid = client.create(2, "dut");
     let (codec, req) = (PvaCodec::new(), build_pv_request_value_only(false));
-    let expected: Vec<u32> = (1..=OPS).collect();
     let inits = (1..=OPS).flat_map(|ioid| match ioid % 3 {
         0 => codec.build_get_init(sid, ioid, &req),
         _ => codec.build_put_init(sid, ioid, &req),
@@ -193,8 +201,18 @@ fn a_put_passes_no_read_that_waits_for_the_writer<S>(
     for _ in (1..=OPS).filter(|ioid| ioid % 3 == 2) {
         puts.recv_timeout(FACT_BUDGET).expect("a PUT");
     }
-    let answered: Vec<u32> = (1..=OPS).map(|_| op_reply(&client.next().1).0).collect();
-    assert_eq!(answered, expected);
+    let (mut answered, mut puts) = (HashSet::new(), 0);
+    for _ in 1..=OPS {
+        let (_, body) = client.next();
+        let (ioid, _, success) = op_reply(&body);
+        assert!(success && answered.insert(ioid), "{ioid}");
+        if ioid % 3 == 2 {
+            puts += 1;
+        } else {
+            let value = f64::from_le_bytes(*body.last_chunk().expect("a value"));
+            assert!(value >= f64::from(puts), "{ioid}: {value} behind {puts}");
+        }
+    }
 }
 
 /// A counter another thread raises and posts, both under its lock.
@@ -641,18 +659,18 @@ fn the_tokio_driver_answers_a_burst_in_its_order() {
 }
 
 #[test]
-fn the_blocking_driver_lets_no_put_pass_a_read_that_waits_for_the_writer() {
-    a_put_passes_no_read_that_waits_for_the_writer(driven_by(DriverKind::Blocking));
+fn the_blocking_driver_answers_a_read_behind_a_put_with_its_value() {
+    a_read_answered_behind_a_put_has_its_value(driven_by(DriverKind::Blocking));
 }
 
 #[cfg(unix)]
 #[test]
-fn the_reactor_driver_lets_no_put_pass_a_read_that_waits_for_the_writer() {
-    a_put_passes_no_read_that_waits_for_the_writer(driven_by(DriverKind::Reactor));
+fn the_reactor_driver_answers_a_read_behind_a_put_with_its_value() {
+    a_read_answered_behind_a_put_has_its_value(driven_by(DriverKind::Reactor));
 }
 
 #[cfg(tokio_backend)]
 #[test]
-fn the_tokio_driver_lets_no_put_pass_a_read_that_waits_for_the_writer() {
-    a_put_passes_no_read_that_waits_for_the_writer(super::read_race::driven_by_tokio);
+fn the_tokio_driver_answers_a_read_behind_a_put_with_its_value() {
+    a_read_answered_behind_a_put_has_its_value(super::read_race::driven_by_tokio);
 }

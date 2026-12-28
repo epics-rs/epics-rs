@@ -1557,7 +1557,9 @@ name = "fact-budget"
 version = "0.38.2"
 dependencies = [
  "ctor",
+ "libc",
  "own-process",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

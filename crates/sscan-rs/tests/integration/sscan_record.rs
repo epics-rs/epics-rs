@@ -63,6 +63,10 @@ fn arr(db: &PvDatabase, pv: &str, n: usize) -> Vec<f64> {
     }
 }
 
+fn text_of(db: &PvDatabase, pv: &str) -> String {
+    db.get_pv(pv).unwrap().text_g().to_string()
+}
+
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !f() {
@@ -200,6 +204,197 @@ async fn only_an_acquisition_clears_udf() {
     start(&db, "S").await;
     finished(&db, "S").await;
     assert_eq!(udf(&db), 0, "the next scan acquired");
+}
+
+/// A positioner that refuses a target past its limits, 120 and `AT.C`.
+const LIMITED: &str = r#"
+record(ao, "X") {
+}
+record(calc, "AT") {
+  field(INPA, "X NPP")
+  field(INPB, "AT NPP")
+  field(CALC, "A>120||A<C?B:A")
+}
+record(sscan, "S") {
+  field(MPTS, "10")
+  field(NPTS, "8")
+  field(P1PV, "X")
+  field(D01PV, "AT")
+  field(T1PV, "AT.PROC")
+}"#;
+
+async fn scan_from(db: &PvDatabase, from: f64) -> [Vec<f64>; 2] {
+    put_field(db, "X", "VAL", EpicsValue::Double(from)).await;
+    put_field(db, "AT", "PROC", EpicsValue::Short(1)).await;
+    wait_until("S.P1CV", || f64_of(db, "S.P1CV") == from).await;
+    assert_eq!(f64_of(db, "AT"), from);
+    start(db, "S").await;
+    finished(db, "S").await;
+    ["S.P1RA", "S.D01DA"].map(|a| arr(db, a, 8))
+}
+
+/// Some positioners act on a change alone, so a scan starts a last digit
+/// beside the place its positioner stands at. Carried on, the digit would
+/// take the last point past a limit the scan ends at.
+#[epics_base_rs::epics_test]
+async fn the_digit_of_the_start_is_in_no_later_point() {
+    let db = ioc(LIMITED).await;
+    connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
+    for (sp, ep, low, elsewhere) in [
+        (113.0, 120.0, -120.0, 110.0),
+        (-113.0, -120.0, -120.0, -110.0),
+        (7.0, 0.0, 0.0, 10.0),
+        (0.1, 0.8, 0.0, 10.0),
+    ] {
+        put(&db, "AT.C", EpicsValue::Double(low)).await;
+        put(&db, "S.P1SP", EpicsValue::Double(sp)).await;
+        put(&db, "S.P1EP", EpicsValue::Double(ep)).await;
+        let [places, read] = scan_from(&db, elsewhere).await;
+        assert_eq!(places[0], sp);
+        let [near, read_near] = scan_from(&db, sp).await;
+        assert_ne!(near[0], sp);
+        assert_eq!(near[1..], places[1..], "{sp} to {ep}");
+        assert_eq!(read_near, read, "{sp} to {ep}");
+    }
+}
+
+/// The points of a scan of `n` steps of `si` from `at`.
+fn sums(at: f64, si: f64, n: usize) -> Vec<f64> {
+    let next = |at: &f64| Some(at + si);
+    std::iter::successors(Some(at), next).take(n + 1).collect()
+}
+
+/// Four positioners of a scan as long as `MPTS` allows.
+const FOUR: &str = r#"
+record(ao, "X1") {}
+record(ao, "X2") {}
+record(ao, "X3") {}
+record(ao, "X4") {}
+record(sscan, "S") {
+  field(MPTS, "1001")
+  field(P1PV, "X1")
+  field(P2PV, "X2")
+  field(P3PV, "X3")
+  field(P4PV, "X4")
+}"#;
+
+fn is_past(at: f64, end: f64, si: f64) -> bool {
+    (at - end) * si.signum() > 0.0
+}
+
+/// The sum of a scan's steps can come out past its end by its rounding, where
+/// a motor whose limit is the end does not go.
+#[epics_base_rs::epics_test]
+async fn a_linear_scan_goes_no_further_than_its_end() {
+    let db = ioc(FOUR).await;
+    connected(&db, "S", &["P1NV", "P2NV", "P3NV", "P4NV"]).await;
+    let end = [
+        (113.0, 120.0),
+        (-113.0, -120.0),
+        (100.0, 120.0),
+        (3.0, 11.5),
+    ];
+    let (from, to) = (10001.865, 10009.126);
+    let far = [(from, to), (-from, -to), (119.0, 120.0), (-119.0, -120.0)];
+    let wide = [(1e15, 3e15), (-1e15, -3e15), (1e-9, 1e-8), (-1e12, 1e12)];
+    let two = [(-6.0, -1.8), (6.0, 1.8), (0.0, 5.0), (5.0, 4.0)];
+    let around = [(-0.1, 5.1), (0.1, -5.1), (0.0, 5.2), (0.0, 7.0)];
+    // The points, and where the first two positioners stand ahead of it.
+    for (npts, ranges, stand) in [
+        (6, end, Some(0.0)),
+        (11, end, Some(0.0)),
+        (11, end, Some(113.0)),
+        (1001, far, Some(0.0)),
+        (12, wide, Some(0.0)),
+        (2, two, Some(0.0)),
+        (8, around, None),
+    ] {
+        put(&db, "S.NPTS", EpicsValue::Long(npts)).await;
+        let from = [1.0, -1.0].map(|side| side * stand.unwrap_or(113.0));
+        let from = [from[0], from[1], 100.3, 0.0];
+        for (i, (sp, ep)) in (1..).zip(ranges) {
+            let relative = EpicsValue::Enum(stand.is_none().into());
+            put(&db, &format!("S.P{i}AR"), relative).await;
+            put(&db, &format!("S.P{i}SP"), EpicsValue::Double(sp)).await;
+            put(&db, &format!("S.P{i}EP"), EpicsValue::Double(ep)).await;
+            let at = from[i - 1];
+            put_field(&db, &format!("X{i}"), "VAL", EpicsValue::Double(at)).await;
+            let cv = format!("S.P{i}CV");
+            wait_until(&cv, || f64_of(&db, &cv) == at).await;
+        }
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        for (i, (sp, ep)) in (1..).zip(ranges) {
+            let reference = if stand.is_none() { from[i - 1] } else { 0.0 };
+            let si = f64_of(&db, &format!("S.P{i}SI"));
+            let mut places = sums(reference + sp, si, npts as usize - 1);
+            let (last, end) = (places.last_mut().unwrap(), reference + ep);
+            let past = is_past(*last, end, si);
+            assert!(past || i > 2, "no case: {sp} to {ep}, {npts} points");
+            if past {
+                *last = end;
+            }
+            if places[0] == from[i - 1] {
+                places[0] *= 1.0 + f64::EPSILON;
+            }
+            let driven = arr(&db, &format!("S.P{i}RA"), npts as usize);
+            assert_eq!(driven.len(), places.len());
+            for (j, (driven, place)) in driven.iter().zip(&places).enumerate() {
+                assert_eq!(driven, place, "{sp} to {ep}: point {j} of {npts}");
+            }
+        }
+    }
+}
+
+/// The check ahead of a scan sees the places the scan goes to.
+#[epics_base_rs::epics_test]
+async fn a_scan_to_its_positioners_limit_is_within_the_limits() {
+    let mut four = FOUR.to_string();
+    for (x, low, high) in [("X1", -7.0, 7.0), ("X2", -7.0, 0.1), ("X3", -0.1, 7.0)] {
+        let limits = format!(r#""{x}") {{ field(DRVL, "{low}") field(DRVH, "{high}") }}"#);
+        four = four.replace(&format!(r#""{x}") {{}}"#), &limits);
+    }
+    let db = ioc(&four).await;
+    connected(&db, "S", &["P1NV", "P2NV", "P3NV"]).await;
+    wait_until("S.P3HR", || f64_of(&db, "S.P3HR") == 7.0).await;
+    for (i, npts, sp, ep) in [
+        (1, 26, 0.0, 7.0),
+        (1, 26, 0.0, -7.0),
+        (2, 3, -1.9, 0.1),
+        (3, 3, 1.9, -0.1),
+    ] {
+        put(&db, "S.NPTS", EpicsValue::Long(npts)).await;
+        put(&db, &format!("S.P{i}SP"), EpicsValue::Double(sp)).await;
+        put(&db, &format!("S.P{i}EP"), EpicsValue::Double(ep)).await;
+        put_field(&db, "S", "CMND", EpicsValue::Enum(1)).await;
+        assert_eq!(text_of(&db, "S.SMSG"), "SCAN Values within limits");
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        let driven = arr(&db, &format!("S.P{i}RA"), npts as usize);
+        assert_eq!(driven.last(), Some(&ep));
+
+        let beyond = EpicsValue::Double(ep * (1.0 + 1e-12));
+        put(&db, &format!("S.P{i}EP"), beyond).await;
+        put_field(&db, "S", "CMND", EpicsValue::Enum(1)).await;
+        assert_ne!(text_of(&db, "S.SMSG"), "SCAN Values within limits");
+        put(&db, &format!("S.P{i}SP"), EpicsValue::Double(0.0)).await;
+        put(&db, &format!("S.P{i}EP"), EpicsValue::Double(0.0)).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_scan_without_a_step_changes_its_drive_by_no_more_than_a_digit() {
+    let db = ioc(LIMITED).await;
+    connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
+    put(&db, "S.P1SP", EpicsValue::Double(5.0)).await;
+    put(&db, "S.P1EP", EpicsValue::Double(5.0)).await;
+    let [places, _] = scan_from(&db, 5.0).await;
+    assert!(places.windows(2).all(|w| w[0] != w[1]), "{places:?}");
+    let digit = 5.0 * f64::EPSILON;
+    assert!(
+        places.iter().all(|at| (at - 5.0).abs() <= digit),
+        "{places:?}"
+    );
 }
 
 #[epics_base_rs::epics_test]

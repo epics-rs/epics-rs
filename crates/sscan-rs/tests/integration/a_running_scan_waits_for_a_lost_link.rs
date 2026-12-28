@@ -744,6 +744,46 @@ fn a_scan_held_for_a_link_keeps_its_points() {
     });
 }
 
+/// A client may prepare the next scan once the last point is in, as in C, but
+/// not while the scan is on its way back.
+#[test]
+fn a_scan_takes_new_points_between_its_last_one_and_its_way_back() {
+    let records = SCAN.replace(
+        "field(P1PV",
+        r#"field(PASM, "START POS") field(AWAIT, "1") field(P1PV"#,
+    );
+    with_ioc(&records, async |ioc| {
+        let puts = async |value: f64| {
+            for field in ["NPTS", "P1SP", "P1EP"] {
+                let field = format!("S.{field}");
+                let before = ioc.get(&field);
+                let put = ioc.db.put_pv(&field, EpicsValue::Double(value)).await;
+                let is = if put.is_ok() { value } else { before };
+                assert_eq!(ioc.get(&field), is, "{field}");
+                assert_eq!(put.is_ok(), ioc.get("S.DSTATE") == 5.0, "{field}");
+            }
+        };
+        ioc.connected().await;
+        let runs = ioc.starts().await;
+        ioc.point(1.0).await;
+        ioc.point(2.0).await;
+        ioc.point_up_to(At::Read).await;
+        puts(4.0).await;
+        ioc.answers("R", 3.0).await;
+        ioc.answers("D", 30.0).await;
+        ioc.until("S.DSTATE", |state| state == 5.0).await;
+        puts(5.0).await;
+        ioc.write("S", "AWAIT", EpicsValue::Short(0)).await;
+        drop(ioc.server.written("A").await);
+        puts(6.0).await;
+        ioc.moves("A").await;
+        ioc.until("RUNS", |n| n == runs).await;
+        assert_eq!((ioc.get("S.CPT"), ioc.get("S.NPTS")), (3.0, 5.0));
+        assert_eq!(ioc.array("S.P1RA"), [1.0, 2.0, 3.0]);
+        assert_eq!(ioc.array("S.D01DA"), [10.0, 20.0, 30.0]);
+    });
+}
+
 /// The `WAIT` of a client that works on a point's trigger is not taken for
 /// the end of its work on the next one. A trigger that was cut off may have
 /// reached no client, and is not waited for.

@@ -150,28 +150,23 @@ impl SscanRecord {
         match self.dstate {
             dstate::TRIG_ARRAY_READ..=dstate::ARRAY_GET_CALLBACK_WAIT => Some(Step::Arrays),
             dstate::SAVE_DATA_WAIT => None,
-            _ => self.stage(),
-        }
-    }
-
-    /// The step `FAZE` alone tells.
-    fn stage(&self) -> Option<Step> {
-        match self.faze {
-            faze::INIT_SCAN | faze::BEFORE_SCAN | faze::BEFORE_SCAN_WAIT => Some(Step::Start),
-            faze::MOVE_MOTORS
-            | faze::CHECK_MOTORS
-            | faze::TRIG_DETCTRS
-            | faze::READ_DETCTRS
-            | faze::RECORD_SCALAR_DATA => Some(Step::Point),
-            faze::RETRACE_MOVE | faze::RETRACE_WAIT => Some(Step::Return),
-            faze::AFTER_SCAN_DO | faze::AFTER_SCAN_WAIT => Some(Step::AfterScan),
-            _ => None,
+            _ => match self.faze {
+                faze::INIT_SCAN | faze::BEFORE_SCAN | faze::BEFORE_SCAN_WAIT => Some(Step::Start),
+                faze::MOVE_MOTORS
+                | faze::CHECK_MOTORS
+                | faze::TRIG_DETCTRS
+                | faze::READ_DETCTRS
+                | faze::RECORD_SCALAR_DATA => Some(Step::Point),
+                faze::RETRACE_MOVE | faze::RETRACE_WAIT => Some(Step::Return),
+                faze::AFTER_SCAN_DO | faze::AFTER_SCAN_WAIT => Some(Step::AfterScan),
+                _ => None,
+            },
         }
     }
 
     /// Whether the scan is at its points, or on the way back from them.
     pub(crate) fn takes_points(&self) -> bool {
-        matches!(self.stage(), Some(Step::Point | Step::Return))
+        matches!(self.step(), Some(Step::Point | Step::Return))
     }
 
     fn step_name(&self) -> String {

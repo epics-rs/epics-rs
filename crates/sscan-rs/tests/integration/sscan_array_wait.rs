@@ -678,6 +678,51 @@ async fn the_arrays_are_read_after_their_trigger() {
     }
 }
 
+/// A client may prepare the next scan while this one waits for its arrays or
+/// for `AWAIT`. As in C, arrays not in yet go by the new points: `NPTS` of
+/// each, and the places of a scan that has them from no point of its own.
+#[epics_base_rs::epics_test]
+async fn the_next_scans_points_are_taken_behind_the_last_point() {
+    for held in [ARRAY_READ_WAIT, ARRAY_GET_CALLBACK_WAIT, SAVE_DATA_WAIT] {
+        for scan in SCANS {
+            println!("{scan:?} {held}");
+            let mut ioc = Ioc::new(scan).await;
+            let client = if held == ARRAY_GET_CALLBACK_WAIT {
+                ioc.scan_to_the_final_get().await
+            } else {
+                ioc.remote("A").hold();
+                ioc.put("AWAIT", EpicsValue::Short(1)).await;
+                let client = ioc.scan().await;
+                ioc.reached("DSTATE", ARRAY_READ_WAIT).await;
+                client
+            };
+            if held == SAVE_DATA_WAIT {
+                ioc.remote("A").release();
+                ioc.reached("DSTATE", SAVE_DATA_WAIT).await;
+            }
+            assert_eq!(ioc.number("FAZE"), RECORD_SCALAR_DATA);
+            ioc.put("NPTS", EpicsValue::Long(2)).await;
+            ioc.put("P1SP", EpicsValue::Double(-1.0)).await;
+            ioc.scan_up_to(5.0).await;
+            assert_eq!(ioc.number("DSTATE"), held);
+            ioc.remote("A").release();
+            ioc.detector().release();
+            ioc.put("AWAIT", EpicsValue::Short(0)).await;
+            ioc.ends(client).await;
+            let (places, read) = match scan.0.contains("1D ARRAY") {
+                _ if held == SAVE_DATA_WAIT => ([1.0, 2.0, 3.0], W),
+                false => ([1.0, 2.0, 3.0], [7.0, 6.0, 7.0]),
+                true => ([-1.0, 5.0, 5.0], [7.0, 6.0, 6.0]),
+            };
+            ioc.arrays_are(read);
+            match ioc.db.get_pv("S.P1RA").unwrap() {
+                EpicsValue::DoubleArray(v) => assert_eq!(v[..3], places),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
 /// The late answer to a killed scan's get is none of the PV's that took the
 /// detector's place.
 #[epics_base_rs::epics_test]

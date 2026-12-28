@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
@@ -3733,24 +3733,80 @@ fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
     });
 }
 
-/// A record's own `in` waits there, however short its time.
-fn waits_without_time(ends: Ends, settings: &str) {
+/// The `in` of H alone hears `pieces`.
+fn h_reads(ends: Ends, settings: &str, pieces: &str, go: impl AsyncFnOnce(&Ioc)) {
     let protocol = format!("h {{ {settings} in \"%s\"; }} p {{ in \"%s\"; }}");
     with_lines_and(ends, &[PASSIVE, H].concat(), &protocol, async |ioc| {
-        let data = b"QNOTHING|NOTHING|NOTHING|5\n".to_vec();
+        let data = format!("Q{pieces}").into_bytes();
         asks(ioc, [RequestOp::OctetWrite { data }]);
+        go(ioc).await;
+    });
+}
+
+async fn h_is(ioc: &Ioc, value: &str) {
+    ioc.put("H", "PROC", "1");
+    ioc.until("H", value).await;
+    ioc.until("H.SEVR", "0").await;
+}
+
+/// The ReplyTimeout begins with the `in`, and only input ends it.
+fn no_read_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    let settings = "ReplyTimeout = 100000; ReadTimeout = 0;";
+    let pieces = "NOTHING|NOTHING|NOTHING|5\n";
+    h_reads(ends, settings, pieces, async |ioc| {
+        h_is(ioc, "5").await;
+        assert!(*ioc.read_time.lock().unwrap() < Duration::from_secs(100));
+    });
+}
+
+/// What comes after the end is the next `in`'s.
+fn no_reply_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    h_reads(ends, "ReplyTimeout = 0;", "NOTHING|5\n", async |ioc| {
         ioc.put("H", "PROC", "1");
+        ioc.until("H.STAT", TIMEOUT).await;
+        assert_eq!(ioc.get("H"), "");
+        h_is(ioc, "5").await;
+    });
+}
+
+/// The read began in time.
+fn an_answer_at_the_end_of_its_time_from_a_driver_that_never_times_out(ends: Ends) {
+    h_reads(ends, "ReplyTimeout = 20;", "5\n", async |ioc| {
+        let read = holds_read(ioc);
+        ioc.put("H", "PROC", "1");
+        ioc.in_a_read();
+        let since = Instant::now();
+        // not-a-wait: how long the read takes, past the ReplyTimeout
+        wait_until("the end", || since.elapsed() >= Duration::from_millis(40));
+        read.send(()).unwrap();
         ioc.until("H", "5").await;
         ioc.until("H.SEVR", "0").await;
     });
 }
 
-fn no_read_timeout_at_a_driver_that_never_times_out(ends: Ends) {
-    waits_without_time(ends, "ReadTimeout = 0;");
+/// Then the ReadTimeout counts, from the input on. Each `NOTHING` takes 1 ms.
+fn the_rest_of_a_line_from_a_driver_that_never_times_out(ends: Ends) {
+    let settings = "ReplyTimeout = 200; ReadTimeout = 100000;";
+    let pieces = format!("1|{}2\n", "NOTHING|".repeat(300));
+    h_reads(ends, settings, &pieces, async |ioc| h_is(ioc, "12").await);
 }
 
-fn no_reply_timeout_at_a_driver_that_never_times_out(ends: Ends) {
-    waits_without_time(ends, "ReplyTimeout = 0;");
+/// The port's own terminator lets `5` be a whole input.
+fn no_rest_of_a_line_from_a_driver_that_never_times_out(ends: Ends) {
+    let settings = "ReplyTimeout = 100000; ReadTimeout = 50;";
+    h_reads(ends, settings, "5|NOTHING", async |ioc| match ends {
+        Ends::OfProtocol => {
+            ioc.put("H", "PROC", "1");
+            ioc.until("H.STAT", READ).await;
+        }
+        Ends::OfPort => h_is(ioc, "5").await,
+    });
+}
+
+fn max_input_from_a_driver_that_never_times_out(ends: Ends) {
+    let settings = "MaxInput = 3; ReplyTimeout = 100000; ReadTimeout = 100000;";
+    let pieces = "NOTHING|1|NOTHING|23|NOTHING";
+    h_reads(ends, settings, pieces, async |ioc| h_is(ioc, "123").await);
 }
 
 /// `asks_it` makes the record read; the driver's thread calls `text` back then.
@@ -3761,7 +3817,8 @@ fn hears_in_a_read_without_end(
     then: impl AsyncFnOnce(&Ioc),
 ) {
     let (run, init) = ("in \"%s\";", "@init { in \"HELLO\"; }");
-    hears(ends, run, init, async |ioc, reload| {
+    let run = format!("ReplyTimeout = 100000; {run}");
+    hears(ends, &run, init, async |ioc, reload| {
         reload.output();
         listens(ioc);
         ioc.driver(Ioc::port_idle);
@@ -3836,6 +3893,10 @@ both_ends! {
     no_answer_from_a_driver_that_never_times_out
     no_read_timeout_at_a_driver_that_never_times_out
     no_reply_timeout_at_a_driver_that_never_times_out
+    an_answer_at_the_end_of_its_time_from_a_driver_that_never_times_out
+    the_rest_of_a_line_from_a_driver_that_never_times_out
+    no_rest_of_a_line_from_a_driver_that_never_times_out
+    max_input_from_a_driver_that_never_times_out
     a_line_at_a_driver_that_never_times_out
     an_answer_behind_a_line_from_a_driver_that_never_times_out
     only_an_answer_from_a_driver_that_never_times_out

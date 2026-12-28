@@ -5,6 +5,7 @@
 //! nothing.
 
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -519,7 +520,8 @@ fn until_it_has_waited_for_the_rest_of_a_line() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_ioc(P, "", async |ioc| {
+    let protocol = format!("ReadTimeout = 100000; {P}");
+    with_ioc(&protocol, "", async |ioc| {
         loop {
             caught_up(ioc);
             ioc.db_put("JOIN", "VAL", "0");
@@ -530,9 +532,20 @@ fn until_it_has_waited_for_the_rest_of_a_line() {
             ioc.until("SEEN", "11").await;
             waits(ioc);
             in_the_device(ioc, "OK\nE1");
+            let before = ioc.reads.load(Ordering::Relaxed);
             ioc.driver(event);
             ioc.until("SEEN", "1113").await;
             caught_up(ioc);
+            // the read behind `E1` has time only once the record has taken
+            // that, else another follows then
+            wait_until("a wait for the rest of the line", || {
+                match ioc.reads.load(Ordering::Relaxed) - before {
+                    0 | 1 => false,
+                    2 => !ioc.read_time.lock().unwrap().is_zero(),
+                    _ => true,
+                }
+            });
+            ioc.driver(Ioc::port_idle);
             let begun = Instant::now();
             piece(ioc, "4\nE15\nE16\n");
             caught_up(ioc);

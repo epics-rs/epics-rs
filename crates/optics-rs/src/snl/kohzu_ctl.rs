@@ -10,7 +10,10 @@
 use epics_seq_rs::c::*;
 use epics_seq_rs::{ProgramVars, SeqString, SeqVar, StateSet};
 
+use crate::snl::mono_move::monoMove_seconds;
+
 macro_rules! seqg_escaped {
+    (r#"static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
     (r#"short kohzuCtl_LS_TEST = 0;"#) => {};
     (r#"#include <string.h>"#) => {};
     (r#"#include <math.h>"#) => {};
@@ -111,15 +114,6 @@ macro_rules! seqg_escaped {
     };
     ($env:ident, r#"printf("kohzuCtl:thetaLimits\n");"#) => {
         printf("kohzuCtl:thetaLimits\n", &[])
-    };
-    ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving and E changed");"#) => {
-        printf("kohzuCtl:busyChanged\n to Moving and E changed", &[])
-    };
-    ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving and lambda changed");"#) => {
-        printf("kohzuCtl:busyChanged\n to Moving and lambda changed", &[])
-    };
-    ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving and theta changed");"#) => {
-        printf("kohzuCtl:busyChanged\n to Moving and theta changed", &[])
     };
     ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving but unclear why");"#) => {
         printf("kohzuCtl:busyChanged\n to Moving but unclear why", &[])
@@ -225,7 +219,7 @@ macro_rules! seqg_escaped {
 
 epics_seq_rs::include_program!("kohzuCtl");
 
-/// `kohzuCtl_calc2dSpacing` (`kohzuCtl.st:1563-1587`), by the name the SNL
+/// `kohzuCtl_calc2dSpacing` (`kohzuCtl.st:1763-1787`), by the name the SNL
 /// code calls, on the `-r` block.
 #[allow(non_snake_case)]
 fn kohzuCtl_calc2dSpacing() -> f64 {
@@ -234,7 +228,7 @@ fn kohzuCtl_calc2dSpacing() -> f64 {
     s.store(&v.opAlert, &v.avg, &v.nint, &v.seqMsg1)
 }
 
-/// initSequence's block (`kohzuCtl.st:597-620`, `kohzuCtl_soft.st:552-575`):
+/// initSequence's block (`kohzuCtl.st:722-745`, `kohzuCtl_soft.st:704-727`):
 /// each motor is `{P}{M_x}`, or "??????" when either macro is undefined,
 /// and geom is 2 only for a GEOM whose first character is '2'.
 pub(crate) fn name_motors<V: ProgramVars>(

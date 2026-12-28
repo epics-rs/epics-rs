@@ -53,6 +53,7 @@
 //! status, which is what makes "no command falls back to ECA_UNAVAILINSERV" a
 //! checked property of both suites rather than an assumption.
 
+pub mod line;
 pub mod scripted;
 
 use std::collections::VecDeque;

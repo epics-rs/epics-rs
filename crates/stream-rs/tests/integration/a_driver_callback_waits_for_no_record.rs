@@ -1933,28 +1933,31 @@ fn polls_go_on(ioc: &Ioc, what: &str) {
     });
 }
 
-/// the line comes from REC's own poll, as a TCP port's does.
+/// The line comes from REC's own poll, as a TCP port's does, and the turn of
+/// the poll it asks for behind the line comes before it is done with the line.
 #[test]
 fn a_poll_queued_while_its_input_runs_is_not_lost() {
     if crate::common::ran_in_own_process() {
         return;
     }
     test_block_on(async {
-        let protocol = "Terminator = LF; PollPeriod = 2; ReadTimeout = 100; p { in \"A%s\"; }";
+        let protocol = "Terminator = LF; PollPeriod = 2; p { in \"A%s\"; }";
         let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
         polls_go_on(&ioc, "init");
-        let n = 1500;
-        for i in 0..n {
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            write_pieces(&ioc, b"PB\n");
-            ioc.in_a_read();
-            ioc.while_held("REC", || {
-                go.send(()).unwrap();
-                ioc.driver(Ioc::port_idle);
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        write_pieces(&ioc, b"PB\n");
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+            let port = ioc.port.clone();
+            debug_until("queueTimeout=-1 sec) = asynSuccess", move || {
+                Ioc::port_idle(&port)
             });
-            polls_go_on(&ioc, &format!("own line {i}"));
-        }
+        });
+        wait_until("the poll's turn", || stream_rs::error::stream_debug() == 0);
+        polls_go_on(&ioc, "its own line");
     });
 }
 
@@ -2192,22 +2195,33 @@ fn a_message_begun_beside_a_queued_poll() {
     });
 }
 
-/// Calls `34` back at the line of the debug output, between the end of a poll
-/// and the start of the next one's clock.
-struct CalledBackAt(&'static str, PortHandle);
+/// Runs at the line of the debug output.
+struct AtLine<F>(&'static str, F);
 
-impl Write for CalledBackAt {
+impl<F: Fn() + Send> Write for AtLine<F> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if String::from_utf8_lossy(bytes).contains(self.0) {
-            // the input's own lines would wait for this one
+            // the lines of what it runs would wait for this one
             stream_rs::error::set_stream_debug(0);
-            self.1.interrupts().notify(octet("34"));
+            self.1();
         }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+fn debug_until(line: &'static str, then: impl Fn() + Send + 'static) {
+    stream_rs::error::set_stream_debug_file(Some(Box::new(AtLine(line, then))));
+    stream_rs::error::set_stream_debug(2);
+}
+
+/// Calls `34` back at `line`, between the end of a poll and the start of the
+/// next one's clock.
+fn called_back_at(line: &'static str, port: &PortHandle) {
+    let port = port.clone();
+    debug_until(line, move || port.interrupts().notify(octet("34")));
 }
 
 #[test]
@@ -2218,9 +2232,7 @@ fn a_message_begun_as_a_poll_ends() {
     test_block_on(async {
         let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
         let ioc = ioc_on(PortFlags::default(), protocol, NUMBER, |port| {
-            let writer = CalledBackAt("no async input", port.clone());
-            stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
-            stream_rs::error::set_stream_debug(2);
+            called_back_at("no async input", port);
         })
         .await;
         ioc.until("REC", "34").await;
@@ -2248,9 +2260,7 @@ record(calc, "DONE") { field(CALC, "VAL+1") }
         ioc.port
             .submit_blocking(RequestOp::SetEnable { yes: false }, AsynUser::new(0))
             .unwrap();
-        let writer = CalledBackAt("timerExpired", ioc.port.clone());
-        stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
-        stream_rs::error::set_stream_debug(2);
+        called_back_at("timerExpired", &ioc.port);
         wait_until("the refused poll", || stream_rs::error::stream_debug() == 0);
         ioc.put("LATER", "PROC", "1");
         ioc.until("DONE", "1").await;

@@ -149,10 +149,14 @@ impl SscanRecord {
 
     fn step(&self) -> Option<Step> {
         match self.dstate {
-            dstate::TRIG_ARRAY_READ..=dstate::ARRAY_GET_CALLBACK_WAIT => return Some(Step::Arrays),
-            dstate::SAVE_DATA_WAIT => return None,
-            _ => {}
+            dstate::TRIG_ARRAY_READ..=dstate::ARRAY_GET_CALLBACK_WAIT => Some(Step::Arrays),
+            dstate::SAVE_DATA_WAIT => None,
+            _ => self.stage(),
         }
+    }
+
+    /// The step `FAZE` alone tells.
+    fn stage(&self) -> Option<Step> {
         match self.faze {
             faze::INIT_SCAN | faze::BEFORE_SCAN | faze::BEFORE_SCAN_WAIT => Some(Step::Start),
             faze::MOVE_MOTORS
@@ -164,6 +168,11 @@ impl SscanRecord {
             faze::AFTER_SCAN_DO | faze::AFTER_SCAN_WAIT => Some(Step::AfterScan),
             _ => None,
         }
+    }
+
+    /// Whether the scan is at its points, or on the way back from them.
+    pub(crate) fn takes_points(&self) -> bool {
+        matches!(self.stage(), Some(Step::Point | Step::Return))
     }
 
     fn step_name(&self) -> String {

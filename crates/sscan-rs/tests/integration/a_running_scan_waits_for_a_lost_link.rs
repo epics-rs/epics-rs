@@ -654,6 +654,48 @@ fn an_array_lost_behind_its_trigger_is_triggered_once_more() {
     });
 }
 
+/// A scan at work takes no other points, wherever a link holds it.
+#[test]
+fn a_scan_held_for_a_link_keeps_its_points() {
+    with_ioc(SCAN, async |ioc| {
+        ioc.connected().await;
+        for (at, faze) in [(At::Move, 5.0), (At::Trigger, 7.0), (At::Read, 15.0)] {
+            let runs = ioc.starts().await;
+            ioc.point_up_to(at).await;
+            let (name, nv, pv) = LINKS[match at {
+                At::Move => 0,
+                At::Trigger => 3,
+                At::Read => 2,
+            }];
+            let stall = ioc.loses(name, nv).await;
+            if at == At::Read {
+                ioc.answers("R", 77.0).await;
+            }
+            ioc.says("S", &format!("Waiting for {pv} to connect")).await;
+            assert_eq!(ioc.get("S.FAZE"), faze);
+            for (field, value) in [("NPTS", 2.0), ("P1SI", 0.5), ("P1EP", 9.0), ("P1SM", 1.0)] {
+                let field = format!("S.{field}");
+                let before = ioc.get(&field);
+                let put = ioc.db.put_pv(&field, EpicsValue::Double(value)).await;
+                assert!(put.is_err(), "{field} at FAZE {faze}");
+                assert_eq!(ioc.get(&field), before);
+            }
+            for (field, value) in [("AWCT", 0.0), ("AWAIT", 0.0), ("ATIME", 0.5), ("CMND", 0.0)] {
+                ioc.write("S", field, EpicsValue::Double(value)).await;
+                assert_eq!(ioc.get(&format!("S.{field}")), value);
+            }
+            drop(stall);
+            ioc.finds(name, nv).await;
+            for value in [1.0, 2.0, 3.0] {
+                ioc.point(value).await;
+            }
+            ioc.until("RUNS", |n| n == runs).await;
+            assert_eq!(ioc.get("S.CPT"), 3.0);
+            assert_eq!(ioc.array("S.P1RA"), [1.0, 2.0, 3.0]);
+        }
+    });
+}
+
 /// The `WAIT` of a client that works on a point's trigger is not taken for
 /// the end of its work on the next one. A trigger that was cut off may have
 /// reached no client, and is not waited for.

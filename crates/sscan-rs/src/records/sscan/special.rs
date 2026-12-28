@@ -105,7 +105,7 @@ impl SscanRecord {
             if o == ACQM || o == ACQT || pv_field {
                 return false;
             }
-            if self.faze > faze::BEFORE_SCAN_WAIT && self.faze < faze::AFTER_SCAN_DO {
+            if self.takes_points() {
                 return match o {
                     // C reads CMND before the put lands: the value it tests
                     // is the previous command.

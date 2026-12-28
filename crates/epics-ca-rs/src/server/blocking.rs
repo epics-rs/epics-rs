@@ -3495,6 +3495,7 @@ mod tests {
         // `bytes_owed_to_a_refused_body_are_drained_not_parsed`, which
         // delivers the owed bytes first.
         let mut probe = [0u8; 1];
+        // absence-window: a circuit that stays open and idle shows nothing to wait for.
         match with_read_timeout(&c, Duration::from_millis(300)).read(&mut probe) {
             Err(e) if is_read_timeout(e.kind()) => { /* open and idle */ }
             Ok(0) => panic!("server closed the circuit; C keeps it (RSRV_OK at camessage.c:2487)"),
@@ -3553,6 +3554,7 @@ mod tests {
             .unwrap();
 
         let mut hdr = [0u8; CaHeader::SIZE];
+        // absence-window: a server that waits for the body shows nothing to wait for.
         match with_read_timeout(&c, Duration::from_millis(400)).read_exact(&mut hdr) {
             Err(e) if is_read_timeout(e.kind()) => { /* expected: still waiting for the body */ }
             Ok(()) => panic!(
@@ -5824,6 +5826,7 @@ mod tests {
         );
         // And nothing more is queued (the held update has not leaked).
         let mut probe = [0u8; 1];
+        // absence-window: a leaked update would land in it.
         let got = with_read_timeout(&c, Duration::from_millis(300)).read(&mut probe);
         assert!(
             got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
@@ -6171,6 +6174,7 @@ mod tests {
 
         // No completion reply while the record's chain is still async.
         let mut probe = [0u8; 1];
+        // absence-window: an answer ahead of the record's completion would land in it.
         let got = with_read_timeout(&c, Duration::from_millis(300)).read(&mut probe);
         assert!(
             got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
@@ -6901,6 +6905,7 @@ mod tests {
         c.write_all(&read_notify_frame(sid, 500, DBR_DOUBLE_MON))
             .unwrap();
         let mut probe = [0u8; 1];
+        // absence-window: an answer ahead of the postponed write would land in it.
         let got = with_read_timeout(&c, Duration::from_millis(400)).read(&mut probe);
         assert!(
             got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
@@ -6970,6 +6975,7 @@ mod tests {
                 .unwrap();
         }
         let mut probe = [0u8; 1];
+        // absence-window: an answer ahead of the postponed write would land in it.
         let got = with_read_timeout(&c, Duration::from_millis(400)).read(&mut probe);
         assert!(
             got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
@@ -7268,6 +7274,7 @@ mod tests {
         pv.set(EpicsValue::Double(2.0))
             .expect("a value of the PV's type");
         let mut probe = [0u8; 1];
+        // absence-window: an update for the cleared channel would land in it.
         let got = with_read_timeout(&c, Duration::from_millis(400)).read(&mut probe);
         assert!(
             got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),

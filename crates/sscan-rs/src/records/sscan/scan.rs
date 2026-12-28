@@ -109,11 +109,17 @@ impl SscanRecord {
         self.num_pos_cb = 0;
         self.num_trig_cb = 0;
         self.num_aread_cb = 0;
-        for l in &mut self.lpvt[INPUTS] {
-            l.get = match l.get {
-                UserGet::None | UserGet::Answered(_) => UserGet::None,
-                _ => UserGet::Abandoned,
+        for li in INPUTS {
+            let get = match self.lpvt[li].get {
+                UserGet::None | UserGet::Refused { asked: false, .. } | UserGet::Answered(_) => {
+                    UserGet::None
+                }
+                UserGet::Out(_)
+                | UserGet::Again(_)
+                | UserGet::Refused { asked: true, .. }
+                | UserGet::Abandoned => UserGet::Abandoned,
             };
+            self.set_get(li, get);
         }
     }
 
@@ -307,6 +313,7 @@ impl SscanRecord {
             self.init_scan();
         } else if self.pxsc == 1 && self.xsc == 0 {
             // Operator abort.
+            self.drop_refused();
             if self.any_callbacks() {
                 if self.dstate < dstate::PACKED {
                     self.pack_data(own);
@@ -385,7 +392,7 @@ impl SscanRecord {
         }
         self.cpt = 0;
         self.scan_err = 0;
-        let ok = |s: &Self, k: usize| s.nv[k] == PV_OK;
+        let ok = Self::in_use;
         self.val_pos = (0..NUM_POS)
             .rev()
             .find(|&i| ok(self, i))
@@ -433,7 +440,7 @@ impl SscanRecord {
         self.have_fly = false;
         self.flying = false;
         for i in 0..self.val_pos {
-            if self.nv[i] != PV_OK {
+            if !self.in_use(i) {
                 continue;
             }
             let q = &mut self.pos[i];
@@ -453,7 +460,7 @@ impl SscanRecord {
             }
         }
 
-        if self.nv[BS_OUT] == PV_OK && self.faze == faze::INIT_SCAN {
+        if self.in_use(BS_OUT) && self.faze == faze::INIT_SCAN {
             self.set_faze(faze::BEFORE_SCAN);
             self.set_smsg("Before Scan FLNK ...");
         } else {
@@ -476,9 +483,8 @@ impl SscanRecord {
         }
         let mut stage = self.faze;
         if stage == faze::CHECK_MOTORS {
-            let checked = |s: &Self, i: usize| {
-                s.pos[i].r_dl != 0.0 && s.nv[R1_IN + i] == PV_OK && s.nv[i] == PV_OK
-            };
+            let checked =
+                |s: &Self, i: usize| s.pos[i].r_dl != 0.0 && s.in_use(R1_IN + i) && s.in_use(i);
             let unread =
                 |s: &Self, i: usize| s.is_remote_input(R1_IN + i) && !s.is_current(R1_IN + i);
             let mut asked = false;
@@ -523,7 +529,7 @@ impl SscanRecord {
 
             if self.have_fly && !self.flying {
                 for i in 0..self.val_pos {
-                    if self.nv[i] == PV_OK && self.fly_mode(i) {
+                    if self.in_use(i) && self.fly_mode(i) {
                         let npts = self.npts.max(1) as usize;
                         let q = &mut self.pos[i];
                         let old = q.dv;
@@ -566,7 +572,7 @@ impl SscanRecord {
     /// Whether the scan reads `li` by a get-callback. A local PV is read by
     /// `dbGet` when its data are recorded.
     fn is_remote_input(&self, li: usize) -> bool {
-        self.nv[li] == PV_OK
+        self.in_use(li)
             && self.lpvt[li].local.is_none()
             && li
                 .checked_sub(D1_IN)
@@ -577,21 +583,24 @@ impl SscanRecord {
     /// link keeps one answer, of the size last asked for.
     fn ask(&mut self, li: usize, n: usize) {
         match self.lpvt[li].get {
-            UserGet::None | UserGet::Answered(_) => self.send_get(li, n),
-            _ => self.lpvt[li].get = UserGet::Again(n),
+            UserGet::None | UserGet::Refused { asked: false, .. } | UserGet::Answered(_) => {
+                self.send_get(li, n, UserGet::Out(n));
+            }
+            UserGet::Out(_)
+            | UserGet::Again(_)
+            | UserGet::Refused { asked: true, .. }
+            | UserGet::Abandoned => {
+                self.set_get(li, UserGet::Again(n));
+            }
         }
     }
 
     /// `recDynLinkGetCallback(.., userGetCallback)`. C ignores the status, so
     /// a get that was never queued is waited for and never answered.
-    pub(crate) fn send_get(&mut self, li: usize, n: usize) {
+    pub(crate) fn send_get(&mut self, li: usize, n: usize, sent: UserGet) {
         let mut count = n;
         let queued = self.links[li].get_callback(&mut count, Cb::UserGet) == 0;
-        self.lpvt[li].get = if queued {
-            UserGet::Out(n)
-        } else {
-            UserGet::None
-        };
+        self.set_get(li, if queued { sent } else { UserGet::None });
     }
 
     /// `contScan`'s `sscanFAZE_RECORD_SCALAR_DATA` case.
@@ -600,7 +609,7 @@ impl SscanRecord {
         let fill = self.fill();
         for i in 0..NUM_POS {
             let mut seen = None;
-            if self.nv[R1_IN + i] == PV_OK {
+            if self.in_use(R1_IN + i) {
                 seen = self.input_get1(own, R1_IN + i, DbFieldType::Double);
                 if let Some(v) = seen {
                     self.pos[i].r_cv = v;
@@ -609,7 +618,7 @@ impl SscanRecord {
                 let elapsed = WallTime::now().since_unix_epoch().as_secs_f64()
                     - self.time.since_unix_epoch().as_secs_f64();
                 self.pos[i].r_cv = elapsed;
-            } else if self.nv[i] == PV_OK {
+            } else if self.in_use(i) {
                 let q = &self.pos[i];
                 self.pos[i].r_cv = if !self.fly_mode(i) || !self.flying {
                     q.dv
@@ -650,7 +659,7 @@ impl SscanRecord {
             if !self.acq[i] || self.det_buf[i].is_none() {
                 continue;
             }
-            let reading = if self.nv[D1_IN + i] == PV_OK {
+            let reading = if self.in_use(D1_IN + i) {
                 self.input_get1(own, D1_IN + i, DbFieldType::Float)
                     .map_or(self.det[i].reading, |v| v as f32)
             } else {
@@ -682,7 +691,7 @@ impl SscanRecord {
         if self.cpt < self.npts {
             let cpt = self.cpt as usize;
             for i in 0..self.val_pos {
-                if self.nv[i] != PV_OK || self.pos[i].sm == SM_FLY || self.acqt == ACQT_1D_ARRAY {
+                if !self.in_use(i) || self.pos[i].sm == SM_FLY || self.acqt == ACQT_1D_ARRAY {
                     continue;
                 }
                 let q = &mut self.pos[i];
@@ -762,7 +771,7 @@ impl SscanRecord {
             let (sp, si) = (self.pos[i].sp, self.pos[i].si);
             let mut seen = Vec::new();
             if self.lpvt[li].nelem > 1 {
-                if self.nv[li] == PV_OK {
+                if self.in_use(li) {
                     seen = self.input_get(own, li, DbFieldType::Double, npts);
                     let n = seen.len();
                     let buf = &mut self.pos_buf[i][fill];
@@ -798,7 +807,7 @@ impl SscanRecord {
             } else {
                 self.det_buf[i].as_ref().expect("checked")[fill][..npts].to_vec()
             };
-            if self.nv[li] == PV_OK {
+            if self.in_use(li) {
                 let v = self.input_get(own, li, DbFieldType::Float, npts);
                 for (dst, src) in read.iter_mut().zip(&v) {
                     *dst = *src as f32;
@@ -890,7 +899,7 @@ impl SscanRecord {
 
         let mut move_to_ref = false;
         if self.pasm >= pasm::PEAK {
-            let pos_ok = (0..NUM_POS).any(|i| self.nv[i] == PV_OK);
+            let pos_ok = (0..NUM_POS).any(|i| self.in_use(i));
             // Only a put of REFD is clamped (special); a loaded REFD outside
             // 1..=NUM_DET indexes `acqDet` out of bounds in C (C defect, not copied).
             let refd = (self.refd.clamp(1, NUM_DET as i16) - 1) as usize;
@@ -916,9 +925,9 @@ impl SscanRecord {
         let fill = self.fill();
         let refd = (self.refd.clamp(1, NUM_DET as i16) - 1) as usize;
         // The caller's `pos_ok && acq[refd]` (C `moveToRef`, sscanRecord.c:3930):
-        // a detector is PV_OK only after its connect allocated its buffers.
+        // a detector is in use only after its connect allocated its buffers.
         let first = (0..NUM_POS)
-            .find(|&i| self.nv[i] == PV_OK)
+            .find(|&i| self.in_use(i))
             .expect("move_to_ref runs with a valid positioner");
         let ref_buf = self.det_buf[refd]
             .as_ref()
@@ -1008,7 +1017,7 @@ impl SscanRecord {
                 // is advanced past the positioner whose readbacks it used;
                 // each valid positioner gets its own centre of mass instead.
                 for (j, pbuf) in places.iter().enumerate() {
-                    if self.nv[j] != PV_OK {
+                    if !self.in_use(j) {
                         continue;
                     }
                     let (mut sum1, mut sum2) = (0.0f64, 0.0f64);
@@ -1052,7 +1061,7 @@ impl SscanRecord {
 
     /// C `afterScan`.
     pub(crate) fn after_scan(&mut self) {
-        if self.nv[AS_OUT] == PV_OK {
+        if self.in_use(AS_OUT) {
             self.set_faze(faze::AFTER_SCAN_DO);
             self.request_do_puts();
         } else {
@@ -1122,7 +1131,7 @@ impl SscanRecord {
         self.puts_due = false;
         if arrays {
             self.set_dstate(dstate::ARRAY_READ_WAIT);
-            if self.nv[A1_OUT] == 0 {
+            if self.in_use(A1_OUT) {
                 self.num_aread_cb += 1;
                 let status = self.put_callback(A1_OUT, f64::from(self.cd[A1_OUT - T1_OUT]));
                 // C decrements once for any failure and again for
@@ -1144,7 +1153,7 @@ impl SscanRecord {
 
         let mut stage = self.faze;
         if stage == faze::BEFORE_SCAN {
-            if self.nv[BS_OUT] == PV_OK {
+            if self.in_use(BS_OUT) {
                 let bscd = f64::from(self.cd[BS_OUT - T1_OUT]);
                 if self.bswait == LINKWAIT_YES {
                     self.set_faze(faze::BEFORE_SCAN_WAIT);
@@ -1172,7 +1181,7 @@ impl SscanRecord {
             self.num_pos_cb = 1;
             for i in 0..self.val_pos {
                 let not_fly = !self.fly_mode(i);
-                if self.nv[i] == PV_OK && (not_fly || self.cpt == 0) {
+                if self.in_use(i) && (not_fly || self.cpt == 0) {
                     self.num_pos_cb += 1;
                     self.faze = faze::CHECK_MOTORS;
                     let status = self.put_callback(P1_OUT + i, self.pos[i].dv);
@@ -1199,7 +1208,7 @@ impl SscanRecord {
                 self.num_pos_cb = 1;
                 if self.pasm != 0 {
                     for i in 0..self.val_pos {
-                        if self.nv[i] != PV_OK {
+                        if !self.in_use(i) {
                             continue;
                         }
                         let q = &mut self.pos[i];
@@ -1261,7 +1270,7 @@ impl SscanRecord {
             self.post(WCNT);
         }
         for i in 0..self.val_pos {
-            if self.nv[i] == PV_OK && self.fly_mode(i) && self.cpt == 0 {
+            if self.in_use(i) && self.fly_mode(i) && self.cpt == 0 {
                 self.links[P1_OUT + i].put(self.pos[i].dv);
                 self.flying = true;
             }
@@ -1278,7 +1287,7 @@ impl SscanRecord {
         }
         self.num_trig_cb = 1;
         for i in 0..NUM_TRGS {
-            if self.nv[T1_OUT + i] != 0 {
+            if !self.in_use(T1_OUT + i) {
                 continue;
             }
             self.num_trig_cb += 1;
@@ -1301,7 +1310,7 @@ impl SscanRecord {
             return;
         }
         let mut n = 0;
-        if self.nv[AS_OUT] == PV_OK {
+        if self.in_use(AS_OUT) {
             let ascd = f64::from(self.cd[AS_OUT - T1_OUT]);
             if self.aswait == LINKWAIT_YES {
                 self.set_faze(faze::AFTER_SCAN_WAIT);

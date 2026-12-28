@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::protocol::ECA_NORMAL;
+use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_flush};
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
 use raw_ca::scripted::{Server, Stall};
@@ -381,7 +383,7 @@ fn a_scan_started_in_an_outage_runs_with_a_last_trigger_it_may_only_write() {
     const PV_NO_WRITE: f64 = 4.0;
     const SCAN_PENDING: f64 = 13.0;
     with_server(async |server| {
-        server.deny("p");
+        server.leave("p", 2);
         let ioc = Ioc::new(server, RECORDS).await;
         ioc.until("S.D01NV", |v| v == PV_OK).await;
         ioc.until("S.T1NV", |v| v < PV_NO_WRITE).await;
@@ -578,7 +580,7 @@ fn a_position_ahead_of_its_links_connects_is_shown_and_posted() {
         ioc.until("S.P1CV", |v| v == 30.0).await;
         ioc.answers("A", 30.0).await;
         assert_eq!(next(&mut position).await, [30.0]);
-        assert_eq!(ioc.get("S.P1NV"), PV_NO_WRITE);
+        ioc.until("S.P1NV", |nv| nv == PV_NO_WRITE).await;
     });
 }
 
@@ -1026,7 +1028,7 @@ fn a_restart_without_the_right_to_read_scans_the_record_when_it_is_back() {
     with_ioc(RECORDS, async |ioc| {
         ioc.until("SW.INAV", |v| v == 0.0).await;
         let mut input = ioc.monitor("SW.INAV").await;
-        ioc.server.deny("A");
+        ioc.server.leave("A", 2);
         {
             let circuit = ioc.server.monitored("A").await;
             circuit.segment([circuit.disconnect("A")]);
@@ -1039,6 +1041,502 @@ fn a_restart_without_the_right_to_read_scans_the_record_when_it_is_back() {
         }
         ioc.until("SW", |v| v == 6.0).await;
         assert_eq!(ioc.get("SW.SEVR"), 0.0);
+    });
+}
+
+/// Give each channel its rights, in one segment.
+async fn change_rights(ioc: &Ioc, rights: &[(&str, u32)]) {
+    let circuit = ioc.server.monitored("L").await;
+    let each = rights
+        .iter()
+        .map(|(name, bits)| circuit.rights(name, *bits));
+    circuit.segment(each);
+}
+
+/// How the channels of a record lack a right.
+enum Lacking {
+    FromTheStart,
+    AfterAReconnect,
+    TakenAway,
+}
+
+/// A scan whose detector it may not read, whose positioner it may not read
+/// back and whose trigger it may not write waits for the rights, shows each as
+/// it comes, and runs with the last one.
+fn a_scan_waits_for_its_rights(lacking: Lacking) {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(D01PV, "A") field(P1PV, "B") field(T1PV, "P")
+          field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1")
+        }
+    "#;
+    const RIGHTS: [(&str, u32); 3] = [("A", 2), ("B", 2), ("P", 1)];
+    const FIELDS: [&str; 3] = ["S.D01NV", "S.P1NV", "S.T1NV"];
+    const PV_OK: f64 = 0.0;
+    const PV_NO_READ: f64 = 2.0;
+    const PV_NO_WRITE: f64 = 4.0;
+    const PV_NC: f64 = 6.0;
+    const SCAN_PENDING: f64 = 13.0;
+    with_server(async |server| {
+        let leave = || RIGHTS.map(|(name, bits)| server.leave(name, bits));
+        let from_the_start = matches!(lacking, Lacking::FromTheStart);
+        if from_the_start {
+            leave();
+        }
+        let ioc = Ioc::new(server.clone(), &[RECORDS, LAST].concat()).await;
+        ioc.until("LAST.INAV", |v| v == PV_OK).await;
+        if !from_the_start {
+            for field in FIELDS {
+                ioc.until(field, |v| v == PV_OK).await;
+            }
+            drop(ioc.server.monitored("AB").await);
+            ioc.reads("B", 0.0).await;
+        }
+        match lacking {
+            Lacking::FromTheStart => {}
+            Lacking::AfterAReconnect => {
+                leave();
+                let circuit = ioc.server.monitored("L").await;
+                circuit.segment(RIGHTS.map(|(name, _)| circuit.disconnect(name)));
+            }
+            Lacking::TakenAway => change_rights(&ioc, &RIGHTS).await,
+        }
+        {
+            // A, L, P and both of the positioner's, and all but L again.
+            let made = 5 + 4 * u32::from(matches!(lacking, Lacking::AfterAReconnect));
+            drop(ioc.server.made('L', made).await);
+            let circuit = ioc.server.monitored("L").await;
+            circuit.segment([circuit.event("L", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        // As in C, a detector says no more than that it is not usable.
+        let of_a = if from_the_start { PV_NC } else { PV_NO_READ };
+        let states = [of_a, PV_NO_READ, PV_NO_WRITE];
+        for (field, state) in FIELDS.into_iter().zip(states) {
+            ioc.until(field, |v| v == state).await;
+        }
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == SCAN_PENDING).await;
+        // A lost link shows the same until the start finds it `PV_NC`.
+        for (field, state) in FIELDS.into_iter().zip(states) {
+            ioc.until(field, |v| v == state).await;
+        }
+
+        for (field, (name, _)) in FIELDS.into_iter().zip(RIGHTS) {
+            assert_eq!(ioc.get("S.FAZE"), SCAN_PENDING, "ahead of {name}");
+            {
+                let circuit = ioc.server.monitored("L").await;
+                // RSRV sends the value with the right; not every server does.
+                let value = (name != "P" && !from_the_start).then(|| circuit.event(name, 5.0));
+                circuit.segment(value.into_iter().chain([circuit.rights(name, 3)]));
+            }
+            if from_the_start && name != "P" {
+                ioc.answers(name, 5.0).await;
+            }
+            if from_the_start && name == "B" {
+                ioc.answers(name, 5.0).await;
+            }
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        for name in ["B", "P"] {
+            let mut circuit = ioc.server.written(name).await;
+            let put = circuit.written(name, ECA_NORMAL);
+            circuit.segment([put]);
+        }
+        ioc.reads("A", 7.0).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!([ioc.get("S.P1DV"), ioc.get("S.D01CV")], [6.0, 7.0]);
+    });
+}
+
+#[test]
+fn a_scan_waits_for_the_rights_its_links_never_had() {
+    a_scan_waits_for_its_rights(Lacking::FromTheStart);
+}
+
+#[test]
+fn a_scan_waits_for_the_rights_its_links_came_back_without() {
+    a_scan_waits_for_its_rights(Lacking::AfterAReconnect);
+}
+
+#[test]
+fn a_scan_waits_for_the_rights_its_links_lost() {
+    a_scan_waits_for_its_rights(Lacking::TakenAway);
+}
+
+/// A right to read that comes back with no value starts the scan that waits
+/// for it, from where the motor is then: neither the position nor the readback
+/// from before the right went counts.
+fn a_scan_goes_on_with_the_right_to_read_alone(taken_in_the_start: bool) {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "1") field(BSPV, "b") field(FLNK, "RUNS")
+          field(P1PV, "A") field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1")
+          field(R1PV, "B") field(R1DL, "0.5")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    const BEFORE_SCAN_WAIT: f64 = 3.0;
+    with_ioc(RECORDS, async |ioc| {
+        for link in ["S.BSNV", "S.P1NV", "S.R1NV"] {
+            ioc.until(link, |nv| nv == PV_OK).await;
+        }
+        ioc.answers("A", 500.0).await;
+        ioc.until("S.P1CV", |v| v == 500.0).await;
+        {
+            let circuit = ioc.server.monitored("B").await;
+            circuit.segment([circuit.event("B", 500.0)]);
+        }
+        let rights = async |bits| {
+            let circuit = ioc.server.monitored("AB").await;
+            circuit.segment(["A", "B"].map(|name| circuit.rights(name, bits)));
+        };
+        let start = async |faze| {
+            ioc.put("S", "EXSC").await;
+            ioc.until("S.FAZE", |now| now == faze).await;
+        };
+        if taken_in_the_start {
+            start(BEFORE_SCAN_WAIT).await;
+        }
+        rights(2).await;
+        for link in ["S.P1NV", "S.R1NV"] {
+            ioc.until(link, |nv| nv != PV_OK).await;
+        }
+        if taken_in_the_start {
+            ioc.moves("b").await;
+            ioc.says("S", "Waiting for PV's to connect").await;
+        } else {
+            start(SCAN_PENDING).await;
+        }
+        rights(3).await;
+        ioc.answers("A", 30.0).await;
+        ioc.answers("B", 31.0).await;
+        if !taken_in_the_start {
+            ioc.moves("b").await;
+        }
+        drop(ioc.server.written("A").await);
+        assert_eq!((ioc.get("S.P1CV"), ioc.get("S.P1DV")), (30.0, 31.0));
+        ioc.moves("A").await;
+        ioc.answers("B", 31.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!((ioc.get("S.CPT"), ioc.get("S.R1CV")), (1.0, 31.0));
+        // With no scan it is shown all the same.
+        rights(2).await;
+        ioc.until("S.P1NV", |nv| nv != PV_OK).await;
+        let mut shown = ioc.monitor("S.P1CV").await;
+        rights(3).await;
+        ioc.answers("A", 40.0).await;
+        while next(&mut shown).await != [40.0] {}
+    });
+}
+
+#[test]
+fn a_pending_scan_goes_on_with_the_right_to_read_alone() {
+    a_scan_goes_on_with_the_right_to_read_alone(false);
+}
+
+#[test]
+fn a_scan_in_its_start_goes_on_with_the_right_to_read_alone() {
+    a_scan_goes_on_with_the_right_to_read_alone(true);
+}
+
+/// The right to read a positioner goes in a move that ends beside its goal: no
+/// point is taken there.
+#[test]
+fn a_read_back_is_checked_without_the_right_to_read_its_positioner() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(P1PV, "A") field(P1SP, "1") field(P1EP, "1")
+          field(R1PV, "B") field(R1DL, "0.5")
+        }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.reads("A", 0.0).await;
+        scan(ioc, &["S.P1NV", "S.R1NV"]).await;
+        {
+            let mut circuit = ioc.server.written("A").await;
+            let put = circuit.written("A", ECA_NORMAL);
+            circuit.segment([circuit.event("B", 5.0), circuit.rights("A", 2), put]);
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        let ended = ["S.R1CV", "S.CPT", "S.ALRT"].map(|field| ioc.get(field));
+        assert_eq!(ended, [5.0, 0.0, 1.0]);
+    });
+}
+
+/// The right to read a read-back goes in the move to 2, the second of two
+/// points: the trigger waits until it is back, and is written if the
+/// positioner stands `at` its goal.
+fn a_point_waits_for_the_right_to_read_a_read_back(at: f64) {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(P1PV, "A") field(P1SP, "1") field(P1EP, "2")
+          field(R1PV, "B") field(R1DL, "0.5") field(T1PV, "P")
+        }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.reads("A", 0.0).await;
+        scan(ioc, &["S.P1NV", "S.R1NV", "S.T1NV"]).await;
+        {
+            let mut circuit = ioc.server.written("A").await;
+            let put = circuit.written("A", ECA_NORMAL);
+            circuit.segment([circuit.event("B", 1.0), put]);
+        }
+        ioc.moves("P").await;
+        ioc.answers("B", 1.0).await;
+        {
+            let mut circuit = ioc.server.written("A").await;
+            let put = circuit.written("A", ECA_NORMAL);
+            circuit.segment([circuit.rights("B", 2), put]);
+        }
+        ioc.says("S", "Waiting for R1's value").await;
+        assert_eq!(ioc.get("S.CPT"), 1.0);
+        {
+            let circuit = ioc.server.monitored("B").await;
+            circuit.segment([circuit.rights("B", 3)]);
+        }
+        for _ in ["the scan's", "the link's"] {
+            ioc.answers("B", at).await;
+        }
+        let right = at == 2.0;
+        if right {
+            ioc.moves("P").await;
+            ioc.answers("B", at).await;
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        let ended = ["S.R1CV", "S.CPT", "S.ALRT"].map(|field| ioc.get(field));
+        assert_eq!(
+            ended,
+            if right {
+                [2.0, 2.0, 0.0]
+            } else {
+                [at, 1.0, 1.0]
+            }
+        );
+    });
+}
+
+#[test]
+fn a_point_is_taken_when_a_read_back_may_be_read_again() {
+    a_point_waits_for_the_right_to_read_a_read_back(2.0);
+}
+
+#[test]
+fn no_point_is_taken_beside_the_goal_a_read_back_shows_late() {
+    a_point_waits_for_the_right_to_read_a_read_back(9.0);
+}
+
+/// The right to read a relative scan's positioner goes while its before-scan
+/// link is waited for, which answers when the wait for a position is over, as
+/// a second scan says of its own: no move from the place of before.
+#[test]
+fn a_relative_scan_ends_without_the_right_to_read_its_positioner() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(BSPV, "b")
+          field(P1PV, "A") field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "2")
+        }
+        record(sscan, "R") { field(P1PV, "B") field(P1AR, "RELATIVE") }
+    "#;
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, RECORDS).await;
+        let positions = [("S.P1", "A"), ("R.P1", "B")];
+        ioc.reads("AB", 500.0).await;
+        for (positioner, _) in positions {
+            ioc.until(&format!("{positioner}CV"), |v| v == 500.0).await;
+        }
+        scan(&ioc, &["S.BSNV"]).await;
+        drop(ioc.server.written("b").await);
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.rights("A", 2)]);
+        }
+        ioc.until("S.P1NV", |nv| nv != PV_OK).await;
+        drop(ioc.outage(&[("R.P1", "B")]).await);
+        ioc.put("R", "EXSC").await;
+        ioc.says("R", "P1's position is not known").await;
+        ioc.moves("b").await;
+        ioc.says("S", "P1's position is not known").await;
+        let ended = ["S.EXSC", "S.CPT", "S.ALRT"].map(|field| ioc.get(field));
+        assert_eq!(ended, [0.0, 0.0, 1.0]);
+    });
+}
+
+/// A relative scan's limits are not said to hold for a start from before the
+/// right to read its positioner went.
+#[test]
+fn a_relative_start_is_not_known_without_the_right_to_read() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "2") field(P1PV, "A") field(P1AR, "RELATIVE") }
+    "#;
+    const CHECK_LIMITS: i16 = 1;
+    const PREVIEW_SCAN: i16 = 2;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.P1NV", |nv| nv == PV_OK).await;
+        ioc.reads("A", 500.0).await;
+        ioc.until("S.P1CV", |v| v == 500.0).await;
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.rights("A", 2)]);
+        }
+        ioc.until("S.P1NV", |nv| nv != PV_OK).await;
+        for command in [CHECK_LIMITS, PREVIEW_SCAN] {
+            ioc.write("S", "SMSG", EpicsValue::String("".into())).await;
+            ioc.write("S", "CMND", EpicsValue::Short(command)).await;
+            assert_eq!(ioc.message("S"), "P1's position is not known");
+        }
+    });
+}
+
+/// A detector that may be read again is waited for until its metadata are in,
+/// or would have been.
+#[test]
+fn a_scan_waits_for_what_comes_with_the_right_to_read() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(D01PV, "A") field(T1PV, "P") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const PV_NO_READ: f64 = 2.0;
+    const SCAN_PENDING: f64 = 13.0;
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, &[RECORDS, LAST].concat()).await;
+        for field in ["S.D01NV", "S.T1NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        ioc.server.mute("A");
+        change_rights(&ioc, &[("A", 2)]).await;
+        ioc.until("S.D01NV", |v| v == PV_NO_READ).await;
+        let given = {
+            let circuit = ioc.server.monitored("L").await;
+            circuit.segment([circuit.rights("A", 3), circuit.event("L", 1.0)]);
+            Instant::now()
+        };
+        ioc.until("LAST", |last| last == 1.0).await;
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == SCAN_PENDING).await;
+        assert_eq!(ioc.get("S.D01NV"), PV_NO_READ);
+        let mut circuit = ioc.server.written("P").await;
+        assert!(given.elapsed() > Duration::from_secs(6));
+        let put = circuit.written("P", ECA_NORMAL);
+        circuit.segment([put]);
+    });
+}
+
+/// A read-back that is now the time follows neither the value nor the rights
+/// of the PV it was.
+#[test]
+fn a_read_back_of_the_time_has_left_its_pv() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(R1PV, "B") field(D01PV, "A") field(T1PV, "P")
+        }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const NO_PV: f64 = 1.0;
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        for field in ["S.R1NV", "S.D01NV", "S.T1NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        let time = EpicsValue::String("time".into());
+        ioc.write("S", "R1PV", time).await;
+        {
+            let circuit = ioc.server.monitored("L").await;
+            circuit.segment([circuit.rights("B", 1), circuit.event("L", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        assert_eq!(ioc.get("S.R1NV"), NO_PV);
+        ioc.put("S", "EXSC").await;
+        point(ioc).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert!(ioc.get("S.R1CV") > 0.0);
+    });
+}
+
+/// A positioner that never could be read has no position to check or to
+/// preview the scan from.
+#[test]
+fn a_positioner_never_read_keeps_its_previous_position() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "3") field(P1PV, "B") field(P1AR, "RELATIVE") field(P1PP, "4")
+        }
+    "#;
+    const PV_NO_READ: f64 = 2.0;
+    const CHECK_LIMITS: i16 = 1;
+    const PREVIEW_SCAN: i16 = 2;
+    with_server(async |server| {
+        server.leave("B", 2);
+        let ioc = Ioc::new(server, RECORDS).await;
+        ioc.until("S.P1NV", |v| v == PV_NO_READ).await;
+        for command in [CHECK_LIMITS, PREVIEW_SCAN] {
+            ioc.write("S", "CMND", EpicsValue::Short(command)).await;
+            assert_eq!(ioc.get("S.P1PP"), 4.0, "{command}");
+        }
+    });
+}
+
+/// What was written over a PV's limits stays when its rights change, and goes
+/// when it connects again.
+#[test]
+fn limits_written_over_a_pvs_stay_through_a_change_of_its_rights() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(P1PV, "B") field(D01PV, "A") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const PV_NO_READ: f64 = 2.0;
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        let states = async |state| {
+            for field in ["S.P1NV", "S.D01NV"] {
+                ioc.until(field, |v| v == state).await;
+            }
+        };
+        states(PV_OK).await;
+        for field in ["P1HR", "D01HR"] {
+            ioc.write("S", field, EpicsValue::Double(9.0)).await;
+        }
+        for (rights, state) in [(2, PV_NO_READ), (3, PV_OK)] {
+            change_rights(ioc, &[("A", rights), ("B", rights)]).await;
+            states(state).await;
+        }
+        assert_eq!(["S.P1HR", "S.D01HR"].map(|field| ioc.get(field)), [9.0; 2]);
+
+        {
+            let circuit = ioc.server.monitored("AB").await;
+            circuit.segment(["A", "B"].map(|name| circuit.disconnect(name)));
+        }
+        for field in ["S.P1HR", "S.D01HR"] {
+            ioc.until(field, |limit| limit == 0.0).await;
+        }
+    });
+}
+
+/// A trigger it may no longer write ends the scan as in C, which its next
+/// point would else go on without.
+#[test]
+fn a_right_to_write_taken_away_ends_the_scan_that_needs_it() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "3") field(D01PV, "A") field(T1PV, "P") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const PV_NO_WRITE: f64 = 4.0;
+    with_ioc(RECORDS, async |ioc| {
+        for field in ["S.D01NV", "S.T1NV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        ioc.put("S", "EXSC").await;
+        {
+            let mut circuit = ioc.server.written("P").await;
+            let put = circuit.written("P", ECA_NORMAL);
+            circuit.segment([circuit.rights("P", 1), put]);
+        }
+        ioc.reads("A", 5.0).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(
+            ["S.ALRT", "S.CPT", "S.T1NV"].map(|field| ioc.get(field)),
+            [1.0, 1.0, PV_NO_WRITE]
+        );
     });
 }
 
@@ -1111,6 +1609,374 @@ fn a_link_is_used_before_its_connection_is_announced() {
         }
         drop(ioc.server.written("Q").await);
         drop(held);
+    });
+}
+
+const HELD: &str = r#"
+    record(sscan, "S") { field(NPTS, "3") field(D01PV, "A") field(T1PV, "P") }
+"#;
+
+/// How many refused gets the log has a line for.
+fn logged_refusals() -> Arc<AtomicU32> {
+    let refusals = Arc::new(AtomicU32::new(0));
+    let count = refusals.clone();
+    errlog_add_listener(move |line| {
+        count.fetch_add(line.matches("userGetCallback").count() as u32, SeqCst);
+    });
+    refusals
+}
+
+/// Start `S`, whose links' states are `links`.
+async fn scan(ioc: &Ioc, links: &[&str]) {
+    for field in links {
+        ioc.until(field, |v| v == PV_OK).await;
+    }
+    ioc.put("S", "EXSC").await;
+}
+
+/// Start `S` and take the right to read `A` away before its first point is
+/// read: the scan is held there and does not ask until something changes.
+async fn hold_at_the_first_point(ioc: &Ioc) {
+    const PV_NO_READ: f64 = 2.0;
+    let refusals = logged_refusals();
+    scan(ioc, &["S.D01NV", "S.T1NV"]).await;
+    {
+        let mut circuit = ioc.server.written("P").await;
+        let put = circuit.written("P", ECA_NORMAL);
+        circuit.segment([circuit.rights("A", 2), put]);
+    }
+    ioc.until("S.D01NV", |nv| nv == PV_NO_READ).await;
+    // Time for a scan that asks again at once.
+    for round in 1..=50i16 {
+        {
+            let circuit = ioc.server.monitored("L").await;
+            circuit.segment([circuit.event("L", f64::from(round))]);
+        }
+        ioc.until("LAST", |last| last == f64::from(round)).await;
+    }
+    errlog_flush();
+    assert_eq!((ioc.get("S.CPT"), refusals.load(SeqCst)), (0.0, 1));
+}
+
+/// Its trigger's put and its detector's get are answered.
+async fn point(ioc: &Ioc) {
+    {
+        let mut circuit = ioc.server.written("P").await;
+        let put = circuit.written("P", ECA_NORMAL);
+        circuit.segment([put]);
+    }
+    ioc.reads("A", 5.0).await;
+}
+
+const ENDED: [&str; 4] = ["S.ALRT", "S.CPT", "S.D01NV", "S.D01CV"];
+
+#[test]
+fn a_right_to_read_taken_away_holds_the_scan_until_it_is_back() {
+    with_ioc(&[HELD, LAST].concat(), async |ioc| {
+        hold_at_the_first_point(ioc).await;
+        asks_no_more(ioc).await;
+        change_rights(ioc, &[("A", 3)]).await;
+        for _ in ["the scan's", "the link's"] {
+            ioc.answers("A", 5.0).await;
+        }
+        point(ioc).await;
+        point(ioc).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 3.0, 0.0, 5.0]);
+    });
+}
+
+/// An aborted scan leaves no get behind that the next one waits for.
+#[test]
+fn a_scan_held_for_a_right_to_read_ends_at_one_abort() {
+    with_ioc(&[HELD, LAST].concat(), async |ioc| {
+        hold_at_the_first_point(ioc).await;
+        abort(ioc).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        change_rights(ioc, &[("A", 3)]).await;
+        ioc.answers("A", 5.0).await;
+        scan(ioc, &["S.D01NV"]).await;
+        for _ in 0..3 {
+            point(ioc).await;
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 3.0, 0.0, 5.0]);
+    });
+}
+
+/// The scan goes on without a detector whose channel is lost, as it does
+/// where the right was there.
+#[test]
+fn a_scan_held_for_a_right_to_read_goes_on_when_the_channel_is_lost() {
+    let one_point = HELD.replace("\"3\"", "\"1\"");
+    with_ioc(&[&one_point, LAST].concat(), async |ioc| {
+        hold_at_the_first_point(ioc).await;
+        // Not back before the scan's end.
+        ioc.server.mute("A");
+        {
+            let circuit = ioc.server.monitored("A").await;
+            let lost = circuit.disconnect("A");
+            circuit.segment([lost]);
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(["S.ALRT", "S.CPT"].map(|field| ioc.get(field)), [0.0, 1.0]);
+    });
+}
+
+#[test]
+fn a_link_renamed_without_its_right_to_read_gives_its_channel_back() {
+    with_ioc(&[HELD, LAST].concat(), async |ioc| {
+        hold_at_the_first_point(ioc).await;
+        abort(ioc).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        ioc.name("S", "D01PV", "B").await;
+        drop(ioc.server.cleared("A").await);
+        ioc.until("S.D01NV", |nv| nv == PV_OK).await;
+    });
+}
+
+async fn abort(ioc: &Ioc) {
+    ioc.write("S", "EXSC", EpicsValue::Short(0)).await;
+}
+
+/// What rsrv answers a get of a text that is no number with.
+const ECA_GETFAIL: u32 = 152;
+
+/// Refuses the get of `A`.
+async fn refuse(ioc: &Ioc) {
+    let mut circuit = ioc.server.read("A").await;
+    let refusal = circuit.refused("A", ECA_GETFAIL);
+    circuit.segment([refusal]);
+}
+
+/// No get of `A` comes for longer than the pause between two tries.
+async fn asks_no_more(ioc: &Ioc) {
+    // absence-window: a get too many shows nothing else to wait for.
+    let asked = timeout(Duration::from_millis(1500), ioc.server.read("A")).await;
+    assert!(asked.is_err(), "a get too many");
+}
+
+/// The scan holds at a get the server refuses, here of its last point, and
+/// sends it again after a pause.
+#[test]
+fn a_get_the_server_refuses_is_sent_again_after_a_pause() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(D01PV, "A") field(D02PV, "B") field(T1PV, "P")
+        }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        let refusals = logged_refusals();
+        scan(ioc, &["S.D01NV", "S.D02NV", "S.T1NV"]).await;
+        ioc.moves("P").await;
+        ioc.answers("AB", 4.0).await;
+        ioc.moves("P").await;
+        ioc.answers("B", 6.0).await;
+        for _ in 0..2 {
+            drop(ioc.server.read("A").await);
+            let refused = Instant::now();
+            refuse(ioc).await;
+            ioc.says("S", "Waiting for D01's value").await;
+            drop(ioc.server.read("A").await);
+            assert!(refused.elapsed() >= Duration::from_secs(1));
+        }
+        for name in ["B", ""] {
+            let name = EpicsValue::String(name.into());
+            let put = ioc
+                .db
+                .put_record_field_from_ca_no_notify("S", "D01PV", name);
+            assert!(put.await.is_err(), "a PV name changes in a scan");
+        }
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        errlog_flush();
+        assert_eq!(refusals.load(SeqCst), 1);
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 2.0, 0.0, 5.0]);
+        assert_eq!(ioc.get("S.D02CV"), 6.0);
+    });
+}
+
+/// A change of its link sends a refused get at once, and the end of the pause
+/// no second one: not while the first is out, nor once it is answered and the
+/// scan waits for its after-scan link.
+#[test]
+fn a_refused_get_is_sent_once_at_a_change_of_its_link() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(D01PV, "A") field(T1PV, "P") field(ASPV, "Q") field(ASWAIT, "Wait")
+        }
+    "#;
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        let refusals = logged_refusals();
+        scan(ioc, &["S.D01NV", "S.T1NV", "S.ASNV"]).await;
+        ioc.moves("P").await;
+        refuse(ioc).await;
+        change_rights(ioc, &[("A", 1)]).await;
+        let answer = ioc.server.read("A").await.read("A", 5.0);
+        change_rights(ioc, &[("A", 3)]).await;
+        asks_no_more(ioc).await;
+        ioc.server.monitored("A").await.segment([answer]);
+
+        drop(ioc.server.written("P").await);
+        assert_eq!(ioc.message("S"), "Scanning ...");
+        ioc.moves("P").await;
+        refuse(ioc).await;
+        change_rights(ioc, &[("A", 1)]).await;
+        ioc.answers("A", 6.0).await;
+        drop(ioc.server.written("Q").await);
+        asks_no_more(ioc).await;
+        ioc.moves("Q").await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        errlog_flush();
+        assert_eq!(refusals.load(SeqCst), 2);
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 2.0, 0.0, 6.0]);
+    });
+}
+
+/// A paused scan sends no get; the end of the pause does.
+#[test]
+fn a_refused_get_waits_for_the_end_of_a_pause() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(R1PV, "A") field(D01PV, "B") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        scan(ioc, &["S.R1NV", "S.D01NV"]).await;
+        ioc.answers("B", 4.0).await;
+        drop(ioc.server.read("A").await);
+        ioc.put("S", "PAUS").await;
+        refuse(ioc).await;
+        asks_no_more(ioc).await;
+        assert_eq!(ioc.message("S"), "Scan pause asserted");
+        ioc.write("S", "PAUS", EpicsValue::Short(0)).await;
+        ioc.says("S", "Waiting for R1's value").await;
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(
+            ["S.ALRT", "S.CPT", "S.R1CV", "S.D01CV"].map(|field| ioc.get(field)),
+            [0.0, 1.0, 5.0, 4.0]
+        );
+    });
+}
+
+/// An abort waits for the get that is out, but asks no more.
+#[test]
+fn an_abort_ends_at_a_refused_get() {
+    with_ioc(HELD, async |ioc| {
+        scan(ioc, &["S.D01NV", "S.T1NV"]).await;
+        ioc.moves("P").await;
+        drop(ioc.server.read("A").await);
+        abort(ioc).await;
+        ioc.says("S", "Abort: waiting for callback(s)").await;
+        refuse(ioc).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        assert_eq!(ioc.get("S.CPT"), 0.0);
+    });
+}
+
+/// What answers a killed scan's refused get is no value of the next scan.
+#[test]
+fn a_late_answer_to_a_refused_get_counts_for_no_later_point() {
+    const RECORD_SCALAR_DATA: f64 = 15.0;
+    with_ioc(&[HELD, LAST].concat(), async |ioc| {
+        scan(ioc, &["S.D01NV", "S.T1NV"]).await;
+        ioc.moves("P").await;
+        refuse(ioc).await;
+        change_rights(ioc, &[("A", 1)]).await;
+        let late = ioc.server.read("A").await.read("A", 9.0);
+        while ioc.get("S.BUSY") != 0.0 {
+            abort(ioc).await;
+        }
+        ioc.put("S", "EXSC").await;
+        ioc.moves("P").await;
+        ioc.until("S.FAZE", |faze| faze == RECORD_SCALAR_DATA).await;
+        ioc.server.monitored("A").await.segment([late]);
+        ioc.answers("A", 5.0).await;
+        drop(ioc.server.written("P").await);
+        assert_eq!(["S.CPT", "S.D01CV"].map(|field| ioc.get(field)), [1.0, 5.0]);
+        for _ in 0..2 {
+            point(ioc).await;
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        assert_eq!(ENDED.map(|field| ioc.get(field)), [0.0, 3.0, 0.0, 5.0]);
+    });
+}
+
+/// Runs `body` with a scan of `records`, whose detectors `A` and `B` are
+/// arrays, got whole behind the points.
+fn with_arrays(records: &str, body: impl AsyncFnOnce(&Ioc)) {
+    with_server(async |server| {
+        server.array("A", 2);
+        server.array("B", 2);
+        body(&Ioc::new(server, records).await).await;
+    });
+}
+
+/// Answers the gets of one element all points of `S` have, up to those of its
+/// `arrays`.
+async fn points_before(ioc: &Ioc, arrays: &str) {
+    const ARRAY_GET_CALLBACK_WAIT: f64 = 3.0;
+    ioc.answers(arrays, 1.0).await;
+    ioc.until("S.DSTATE", |dstate| dstate == ARRAY_GET_CALLBACK_WAIT)
+        .await;
+}
+
+/// The array `S` read last from a detector.
+fn array_read(ioc: &Ioc, detector: &str) -> Vec<f32> {
+    let array = ioc.db.get_pv(format!("S.{detector}DA"));
+    match array.expect("a field") {
+        EpicsValue::FloatArray(read) => read[..2].to_vec(),
+        read => panic!("{read:?}"),
+    }
+}
+
+/// The gets of whole arrays behind the points are held for as well, when all
+/// others are answered too.
+#[test]
+fn a_refused_array_is_waited_for() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(D01PV, "A") field(D02PV, "B") field(ACQT, "1D ARRAY")
+        }
+    "#;
+    with_arrays(RECORDS, async |ioc| {
+        let refusals = logged_refusals();
+        scan(ioc, &["S.D01NV", "S.D02NV"]).await;
+        points_before(ioc, "AB").await;
+        refuse(ioc).await;
+        ioc.says("S", "Waiting for D01's value").await;
+        ioc.answers("B", 7.0).await;
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        errlog_flush();
+        assert_eq!(refusals.load(SeqCst), 1);
+        assert_eq!(ioc.get("S.ALRT"), 0.0);
+        let read = ["D01", "D02"].map(|detector| array_read(ioc, detector));
+        assert_eq!(read, [[5.0; 2], [7.0; 2]]);
+    });
+}
+
+/// The next scan's gets are its own, not what answers a killed one's.
+#[test]
+fn a_late_answer_to_a_refused_array_is_not_the_next_scans() {
+    const RECORD_SCALAR_DATA: f64 = 15.0;
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "2") field(D01PV, "A") field(ACQT, "1D ARRAY") }
+    "#;
+    with_arrays(RECORDS, async |ioc| {
+        scan(ioc, &["S.D01NV"]).await;
+        points_before(ioc, "A").await;
+        refuse(ioc).await;
+        let late = ioc.server.read("A").await.read("A", 9.0);
+        while ioc.get("S.BUSY") != 0.0 {
+            abort(ioc).await;
+        }
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == RECORD_SCALAR_DATA).await;
+        ioc.server.monitored("A").await.segment([late]);
+        points_before(ioc, "A").await;
+        ioc.answers("A", 5.0).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        assert_eq!(array_read(ioc, "D01"), [5.0; 2]);
     });
 }
 
@@ -1248,7 +2114,7 @@ fn a_wait_record_computes_with_no_value_it_may_not_read_any_more() {
     with_server(async |server| {
         let ioc = with_fives(server).await;
         for name in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"] {
-            ioc.server.deny(name);
+            ioc.server.leave(name, 2);
         }
         ioc.restart(INPUTS, &links()).await;
         drop(ioc.server.reconnected(INPUTS).await);
@@ -1266,11 +2132,45 @@ fn a_wait_record_computes_with_no_value_it_may_not_read_any_more() {
     });
 }
 
+/// Nor with one from before the right to read went away. The next comes with
+/// the right, or is asked for where the server sends none.
+fn a_wait_record_waits_for_a_value_with_its_right_to_read(sent: bool) {
+    with_server(async |server| {
+        let ioc = with_fives(server).await;
+        let rights = async |bits| {
+            let circuit = ioc.server.monitored(INPUTS).await;
+            let names = INPUTS.chars().map(String::from);
+            circuit.segment(names.map(|name| circuit.rights(&name, bits)));
+        };
+        rights(2).await;
+        ioc.passes([(1015.0, INVALID); 12], 10.0).await;
+        rights(3).await;
+        drop(ioc.server.read(INPUTS).await);
+        assert_eq!(ioc.sums_with(30.0).await, [(1015.0, INVALID); 12]);
+        if sent {
+            ioc.brings(INPUTS, 7.0).await;
+        } else {
+            ioc.answers(INPUTS, 7.0).await;
+        }
+        ioc.passes([(1027.0, 0.0); 12], 20.0).await;
+    });
+}
+
+#[test]
+fn a_wait_record_waits_for_the_value_sent_with_its_right_to_read() {
+    a_wait_record_waits_for_a_value_with_its_right_to_read(true);
+}
+
+#[test]
+fn a_wait_record_asks_for_a_value_with_its_right_to_read() {
+    a_wait_record_waits_for_a_value_with_its_right_to_read(false);
+}
+
 /// Nor with a value of its first connection, which brought none.
 #[test]
 fn a_wait_record_computes_with_no_value_it_never_could_read() {
     with_server(async |server| {
-        server.deny("A");
+        server.leave("A", 2);
         let ioc = Ioc::new(server, &sums()).await;
         ioc.until("WA.INAV", |v| v == PV_OK).await;
         assert_eq!(ioc.sums_with(20.0).await[0].1, INVALID);

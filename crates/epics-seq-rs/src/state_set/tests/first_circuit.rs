@@ -152,7 +152,7 @@ fn an_exit_ends_the_wait() {
 fn a_get_denied_by_the_first_circuit_is_refused() {
     with_circuit(async |circuit| {
         let prog = &circuit.prog;
-        circuit.server.deny("q");
+        circuit.server.leave("q", 2);
         let stall = unconnected(circuit);
         let waiting = get(prog, 0);
         drop(stall);

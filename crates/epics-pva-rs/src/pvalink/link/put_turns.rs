@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
+use crate::client_native::ops_v2::REQUESTS_MADE;
 use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
@@ -388,6 +389,20 @@ impl Task {
         let _ = self.poll();
     }
 
+    /// Runs the task at each wake until it has made its next request: its
+    /// timer and the channel's other puts wake it as well as the reply.
+    async fn ask(&mut self) {
+        loop {
+            let made = REQUESTS_MADE.get();
+            let polled = self.poll();
+            if REQUESTS_MADE.get() > made {
+                return;
+            }
+            assert!(polled.is_pending(), "over, no request made");
+            self.woken().await;
+        }
+    }
+
     /// Runs the task at each wake until it is over: one that waits for its
     /// DATA's reply is woken by the channel's other puts as well.
     async fn over(&mut self) {
@@ -591,24 +606,25 @@ impl Bench {
     /// Runs the tasks of `puts`, the last first, for their `step`, read in
     /// their order and answered.
     async fn step<const N: usize>(&mut self, step: Step, mut puts: [(usize, &mut Task); N]) {
-        puts.iter_mut().rev().for_each(|(_, put)| put.run());
+        for (_, put) in puts.iter_mut().rev() {
+            put.ask().await;
+        }
         let expected: [_; N] = std::array::from_fn(|at| (puts[at].0, step));
         for request in self.server.read_of(expected).await {
             self.server.answer(&request);
-        }
-        for (_, put) in &puts {
-            put.woken().await;
         }
     }
 
     /// Both puts started, A's first, and run up to A's place for `step`,
     /// which it has yet to use, and B's request for it, which waits behind.
+    /// None waits before that: the bench's bound may be over by then.
     async fn waiting_at(&mut self, step: Step) -> (Task, Task) {
         let (mut a, mut b) = (self.start(A), self.start(B));
         for before in STEPS.into_iter().take_while(|s| *s < step) {
-            self.step(before, [(A, &mut a), (B, &mut b)]).await;
+            self.step(before, [(A, &mut a)]).await;
+            self.step(before, [(B, &mut b)]).await;
         }
-        b.run();
+        b.ask().await;
         (a, b)
     }
 
@@ -727,7 +743,7 @@ async fn a_put_that_makes_no_request_holds_a_thousand_others_once() {
         }
         match why {
             "refused" => {
-                a.run();
+                a.ask().await;
                 let [refused] = bench.server.read_of([(A, Step::Init)]).await;
                 bench.server.refuse(&refused);
             }
@@ -769,8 +785,8 @@ async fn an_unanswered_put_holds_no_other_back() {
         for step in [Step::Init, Step::Get] {
             bench.step(step, [(A, &mut a), (B, &mut b)]).await;
         }
-        b.run();
-        a.run();
+        b.ask().await;
+        a.ask().await;
         let datas = [(A, Step::Data), (B, Step::Data)];
         let [data, _] = bench.server.read_of(datas).await;
         a.let_go();
@@ -791,15 +807,15 @@ async fn a_put_that_replaces_another_in_part_goes_out_whole_beside_it() {
     for step in [Step::Init, Step::Get] {
         bench.step(step, [(A, &mut first)]).await;
     }
-    first.run();
+    first.ask().await;
     bench.server.read_of([(A, Step::Data)]).await;
     let mut a = bench.start_of(A, [(link, ""), (new_link(), "c")]);
     let mut b = bench.start(B);
     for step in [Step::Init, Step::Get] {
         bench.step(step, [(A, &mut a), (B, &mut b)]).await;
     }
-    b.run();
-    a.run();
+    b.ask().await;
+    a.ask().await;
     let datas = [(A, Step::Data), (B, Step::Data)];
     let [data, _] = bench.server.read_of(datas).await;
     assert_eq!(data.fields, 0b1010, "value and c");
@@ -813,7 +829,7 @@ async fn a_put_left_with_nothing_to_send_gives_its_place_back() {
     for step in [Step::Init, Step::Get] {
         bench.step(step, [(A, &mut waited)]).await;
     }
-    waited.run();
+    waited.ask().await;
     bench.server.read_of([(A, Step::Data)]).await;
     let link = new_link();
     let mut left = bench
@@ -835,7 +851,7 @@ async fn a_put_cancelled_while_its_request_waits_ends_behind_it() {
         let mut bench = up(2, NEVER).await;
         let (mut a, b) = bench.waiting_at(step).await;
         drop(b);
-        a.run();
+        a.ask().await;
         let [request, ..] = bench
             .server
             .read_of([(A, step), (B, step), (B, Step::Destroy)])
@@ -870,7 +886,7 @@ async fn a_put_the_server_refuses_holds_no_other_back() {
     for step in STEPS {
         let mut bench = up(2, NEVER).await;
         let (mut a, b) = bench.waiting_at(step).await;
-        a.run();
+        a.ask().await;
         let [refused, request] = bench.server.read_of([(A, step), (B, step)]).await;
         bench.server.refuse(&refused);
         bench.server.answer(&request);
@@ -961,7 +977,7 @@ async fn run_to_data(bench: &mut Bench, mut put: Task) -> (Task, Request) {
     for step in [Step::Init, Step::Get] {
         bench.step(step, [(A, &mut put)]).await;
     }
-    put.run();
+    put.ask().await;
     let [data] = bench.server.read_of([(A, Step::Data)]).await;
     (put, data)
 }
@@ -992,11 +1008,11 @@ async fn a_forward_with_a_readback_as_new_as_the_value_before_it_asks_once() {
         bench.step(Step::Init, [(A, &mut a)]).await;
         if before_its_get {
             answered(&mut bench, value).await;
-            a.run();
+            a.ask().await;
             let [get] = bench.server.read_of([(A, Step::Get)]).await;
             bench.server.answer_with(&get, readback);
         } else {
-            a.run();
+            a.ask().await;
             let [get] = bench.server.read_of([(A, Step::Get)]).await;
             answered(&mut bench, value).await;
             bench.server.answer_with(&get, readback);
@@ -1016,7 +1032,7 @@ async fn a_forward_to_a_target_that_alters_each_value_asks_once_a_pass() {
         let mut a = bench.start_with(A, "", forward());
         bench.step(Step::Init, [(A, &mut a)]).await;
         answered(&mut bench, value).await;
-        a.run();
+        a.ask().await;
         let [get] = bench.server.read_of([(A, Step::Get)]).await;
         bench.server.answer_with(&get, 5.0);
         a.let_go();
@@ -1039,7 +1055,7 @@ async fn a_forward_with_a_readback_of_a_newer_write_asks_once() {
         for &at in before_its_get {
             answered(&mut bench, values[at].take().unwrap()).await;
         }
-        a.run();
+        a.ask().await;
         let [get] = bench.server.read_of([(A, Step::Get)]).await;
         for &at in since {
             answered(&mut bench, values[at].take().unwrap()).await;
@@ -1063,7 +1079,7 @@ async fn a_forward_with_a_readback_older_than_the_forward_before_it_asks_again()
     bench.server.read_of([(A, Step::Destroy)]).await;
     let mut a = bench.start_with(A, "", forward());
     bench.step(Step::Init, [(A, &mut a)]).await;
-    a.run();
+    a.ask().await;
     let [get] = bench.server.read_of([(A, Step::Get)]).await;
     answered(&mut bench, before).await;
     bench.server.answer(&get);
@@ -1082,12 +1098,11 @@ async fn sent_as(
 ) -> (Task, Request) {
     let mut put = bench.start_with(A, field, staged);
     for step in [Step::Init, Step::Get] {
-        put.run();
+        put.ask().await;
         let [request] = bench.server.read_of([(A, step)]).await;
         bench.server.answer_as(&request, intro, marks, values);
-        put.woken().await;
     }
-    put.run();
+    put.ask().await;
     let [data] = bench.server.read_of([(A, Step::Data)]).await;
     (put, data)
 }
@@ -1123,11 +1138,10 @@ async fn a_forward_with_a_readback_as_new_as_puts_to_two_types_asks_once() {
     let older = sent(&mut bench, five(ProcMode::Pp, false)).await;
     let newer = sent_turned(&mut bench, "", six(), [0.0, 5.0, 0.0]).await;
     let mut a = bench.start_with(A, "", forward());
-    a.run();
+    a.ask().await;
     let [init] = bench.server.read_of([(A, Step::Init)]).await;
     bench.server.answer_turned(&init, [0.0; 3]);
-    a.woken().await;
-    a.run();
+    a.ask().await;
     let [get] = bench.server.read_of([(A, Step::Get)]).await;
     answered(&mut bench, older).await;
     answered(&mut bench, newer).await;
@@ -1248,16 +1262,14 @@ async fn behind_value(mut bench: Bench, value: Task, kept: bool) -> AskingAgain 
         .unwrap();
     let mut b = bench.start(B);
     bench.step(Step::Init, [(A, &mut a), (B, &mut b)]).await;
-    b.run();
-    a.run();
+    b.ask().await;
+    a.ask().await;
     let gets = [(A, Step::Get), (B, Step::Get)];
     let gets = bench.server.read_of(gets).await;
     answered(&mut bench, value).await;
     gets.iter().for_each(|get| bench.server.answer(get));
-    a.woken().await;
-    b.woken().await;
-    b.run();
-    a.run();
+    b.ask().await;
+    a.ask().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
     if !kept {
         let [data] = bench.server.read_of([(B, Step::Data)]).await;
@@ -1323,8 +1335,7 @@ async fn a_put_that_asks_again_holds_other_puts_back_for_a_tenth_of_the_timeout(
         let server = &mut again.bench.server;
         if left == Step::Get {
             server.answer(&late);
-            again.a.woken().await;
-            again.a.run();
+            again.a.ask().await;
             [late] = server.read_of([(A, Step::Get)]).await;
         }
         again.a.let_go();
@@ -1377,15 +1388,13 @@ async fn asked_again(bench: Bench, value: Task, asked: Asked, kept: bool) -> (Be
             break;
         }
         let refused = asked == Asked::Refused(request.step);
-        match refused {
-            true => bench.server.refuse(&request),
-            false => bench.server.answer(&request),
-        }
-        a.woken().await;
-        a.run();
         if refused {
+            bench.server.refuse(&request);
+            a.over().await;
             break;
         }
+        bench.server.answer(&request);
+        a.ask().await;
         let next = STEPS.into_iter().find(|s| *s > request.step).unwrap();
         [request] = bench.server.read_of([(A, next)]).await;
     }
@@ -1457,7 +1466,7 @@ async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward(
     let (mut refused, data) = sent(&mut bench, five(ProcMode::Npp, false)).await;
     let mut a = bench.start_with(A, "", forward());
     bench.step(Step::Init, [(A, &mut a)]).await;
-    a.run();
+    a.ask().await;
     let [get] = bench.server.read_of([(A, Step::Get)]).await;
     answered(&mut bench, seven).await;
     refused.run();
@@ -1524,7 +1533,7 @@ async fn a_put_takes_nothing_along_from_a_data_whose_reply_has_come() {
                     if let Some(first) = first {
                         held = Some(come(&mut bench, first, refused).await);
                     }
-                    put.run();
+                    put.ask().await;
                     let [data] = bench.server.read_of([(A, Step::Data)]).await;
                     let case = format!("{proc:?} {retry} {block} {refused} {at:?}");
                     assert_eq!((data.fields, data.values[0]), (0b10, 7.0), "{case}");
@@ -1553,11 +1562,10 @@ async fn a_forward_sends_back_no_value_whose_reply_has_come() {
             let mut held = come(&mut bench, value, refused).await;
             let mut put = bench.start_with(A, "", forward());
             bench.step(Step::Init, [(A, &mut put)]).await;
-            put.run();
+            put.ask().await;
             let [get] = bench.server.read_of([(A, Step::Get)]).await;
             bench.server.answer_with(&get, 4.0);
-            put.woken().await;
-            put.run();
+            put.ask().await;
             let [data] = bench.server.read_of([(A, Step::Data)]).await;
             let case = format!("{proc:?} {block} {refused}");
             assert_eq!((data.fields, data.values[0]), (0b10, 4.0), "{case}");
@@ -1931,7 +1939,7 @@ async fn a_put_with_nothing_to_send_holds_no_other_back_once_its_channel_is_back
         for step in [Step::Init, Step::Get] {
             bench.step(step, [(A, &mut waited)]).await;
         }
-        waited.run();
+        waited.ask().await;
         bench.server.read_of([(A, Step::Data)]).await;
         let channel = bench.channel(A).await;
         let end = async || {
@@ -1987,7 +1995,7 @@ async fn a_replaced_put_leaves_its_place_to_the_next_at_once() {
         let written = bench.links[A].hand_over(Writer::Link(link), "", value(), false);
         let sending = written.ok().unwrap().sending.unwrap();
         drop(older);
-        forward.run();
+        forward.ask().await;
         drop(forward.let_go());
         crate::test_reactor().spawn(put_task(&bench.client, &pv_name(A), sending));
         for step in STEPS {
@@ -2018,7 +2026,7 @@ async fn a_create_waits_for_an_older_put_of_another_channel_for_the_timeout() {
             bench.finish(B, Step::Init).await;
             done(forward).await;
         } else {
-            value.run();
+            value.ask().await;
             let expected = [(A, Step::Init), (B, Step::Create)];
             bench.server.read_of(expected).await;
         }

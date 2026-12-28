@@ -18,6 +18,7 @@ use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_idle_state};
 use motor_rs::sim_motor::SimMotor;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -177,6 +178,19 @@ struct Axis {
     switches: (f64, f64),
     /// Its access group on a server of its own.
     asg: &'static str,
+}
+
+/// What a program computes of the energy and of the wavelength that belong to an
+/// angle, compared with that angle and that wavelength.
+struct ComputedBack {
+    wavelength: Ordering,
+    by_wavelength: Ordering,
+    by_energy: Ordering,
+}
+
+/// As hrCtl computes it.
+fn pi() -> f64 {
+    4.0 * 1f64.atan()
 }
 
 type Sims = HashMap<&'static str, (Arc<Mutex<SimMotor>>, f64)>;
@@ -1388,10 +1402,77 @@ impl Scene {
         self.drawn_in(&r, by).await;
     }
 
+    /// A limit of the first motor from `near` on that `fits` what the program
+    /// computes back of it. It is looked for, as C libraries differ in the last
+    /// digit of a sine and an arcsine.
+    fn a_limit(&self, r: &Rig, near: f64, fits: impl Fn(&ComputedBack) -> bool) -> f64 {
+        let is = |prog: &'static Prog| std::ptr::eq(self.prog, prog);
+        let hr = is(&HR);
+        let d = if hr {
+            r.f("M:HR1_2d1AO")
+        } else if is(&ML) {
+            2.0 * r.f("M:ml_monoD") / r.f("M:ml_monoOrder")
+        } else if is(&SOFT) {
+            r.f("M:m:2dSpacing")
+        } else {
+            r.f("M:Bragg2dSpacingAO")
+        };
+        let (step, degrees) = if hr {
+            (1.0, 180.0 / pi() / 1e6)
+        } else {
+            (1e-6, 1.0)
+        };
+        let wavelength = |at: f64| {
+            let radians = if hr {
+                at * (pi() / 180.0)
+            } else {
+                at / 57.2958
+            };
+            d * radians.sin()
+        };
+        let angle = |lambda: f64| {
+            let radians = (lambda / d).asin();
+            if hr {
+                radians * (180.0 / pi())
+            } else {
+                57.2958 * radians
+            }
+        };
+        let fits = |limit: &f64| {
+            let at = limit * degrees;
+            let lambda = wavelength(at);
+            let of_energy = 12.3984244 / (12.3984244 / lambda);
+            fits(&ComputedBack {
+                wavelength: of_energy.total_cmp(&lambda),
+                by_wavelength: angle(lambda).total_cmp(&at),
+                by_energy: angle(of_energy).total_cmp(&at),
+            })
+        };
+        let mut limits = (0..300_000).map(|n| near + f64::from(n) * step);
+        limits
+            .find(fits)
+            .unwrap_or_else(|| panic!("no such limit from {near} on"))
+    }
+
     /// Theta's motor gets a limit at which the energy that belongs to it gives a
     /// wavelength one rounding past the wavelength's own limit: that record
-    /// refuses it and tells what it had. That energy.
-    async fn an_energy_whose_wavelength_is_refused(&self, r: &Rig, limit: &str, at: f64) -> f64 {
+    /// refuses it and tells what it had. The angle of that is a rounding inside
+    /// Theta's limit, so that it `moves`, or a rounding past it. The limit, and
+    /// that energy.
+    async fn an_energy_whose_wavelength_is_refused(
+        &self,
+        r: &Rig,
+        limit: &str,
+        moves: bool,
+    ) -> (f64, f64) {
+        let (near, past) = match limit {
+            "LLM" => (6.5, Ordering::Less),
+            _ => (13.0, Ordering::Greater),
+        };
+        let angle = if moves { past.reverse() } else { past };
+        let at = self.a_limit(r, near, |back| {
+            back.wavelength == past && back.by_wavelength == angle
+        });
         r.put(&format!("M:th.{limit}"), at).await;
         r.until("the new limit", |r| {
             r.f(&format!("M:m:Theta.{limit}")) == at
@@ -1405,13 +1486,13 @@ impl Scene {
         let lambda = 12.3984244 / e;
         let (lo, hi) = (r.f("M:m:Lambda.LLM"), r.f("M:m:Lambda.HLM"));
         assert!(lambda < lo || lambda > hi, "{lo} {lambda} {hi}");
-        e
+        (at, e)
     }
 
-    async fn an_energy_at_its_limit(self, limit: &str, at: f64) {
+    async fn an_energy_at_its_limit(self, limit: &str) {
         let (r, _) = self.start().await;
-        let e = self
-            .an_energy_whose_wavelength_is_refused(&r, limit, at)
+        let (at, e) = self
+            .an_energy_whose_wavelength_is_refused(&r, limit, true)
             .await;
         let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
             .await
@@ -1424,11 +1505,11 @@ impl Scene {
         assert_eq!(r.f(self.prog.e), e, "{}", r.shown());
     }
 
-    /// Its angle is the limit, or one rounding past it: nothing moves by it.
-    async fn an_energy_at_its_limit_after_a_stop(self, limit: &str, at: f64) {
+    /// Its angle is one rounding past the limit: nothing moves by it.
+    async fn an_energy_at_its_limit_after_a_stop(self, limit: &str) {
         let r = self.stopped_on_the_way().await;
-        let e = self
-            .an_energy_whose_wavelength_is_refused(&r, limit, at)
+        let (_, e) = self
+            .an_energy_whose_wavelength_is_refused(&r, limit, false)
             .await;
         let mut starts = Stops::starts(&r).await;
         r.put(self.prog.e, e).await;
@@ -1441,10 +1522,10 @@ impl Scene {
 
     /// The setpoints that a refused energy leaves are the last ones that went,
     /// also when those are a limit by now or lie outside it.
-    async fn a_refused_energy_goes_back_to_a_limit(self, stands_at: f64, highest: f64) {
+    async fn a_refused_energy_goes_back_to_a_limit(self, highest: Option<f64>) {
         let (r, _) = self.start().await;
-        let e = self
-            .an_energy_whose_wavelength_is_refused(&r, "HLM", stands_at)
+        let (stands_at, e) = self
+            .an_energy_whose_wavelength_is_refused(&r, "HLM", true)
             .await;
         let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
             .await
@@ -1452,9 +1533,9 @@ impl Scene {
         r.put(self.prog.e, e).await;
         while moving.recv_f64().await != Some(1.0) {}
         self.at_when_done(&r, moving, stands_at).await;
-        r.put("M:th.HLM", highest).await;
-        let refused = self
-            .an_energy_whose_wavelength_is_refused(&r, "LLM", 9.1)
+        r.put("M:th.HLM", highest.unwrap_or(stands_at)).await;
+        let (_, refused) = self
+            .an_energy_whose_wavelength_is_refused(&r, "LLM", false)
             .await;
         r.put(self.prog.e, refused).await;
         let limit = ("E", r.f("M:m:E.LLM"));
@@ -4200,10 +4281,19 @@ impl Scene {
         }
     }
 
-    /// The first motor ends at 12 degrees and the last one typed is for 14.
-    async fn the_last_typed_is_beyond_a_limit(mut self, orders: &[&str], mode: f64) {
-        (self.axes[0].lo, self.axes[0].hi) = (9.0 * self.degree, 12.0 * self.degree);
+    /// The first motor ends at 12 degrees and the last one typed is for 14. The
+    /// limit's own energy and wavelength are refused too: they are what the last
+    /// one is drawn in to.
+    async fn the_last_typed_is_beyond_a_limit(self, orders: &[&str], mode: f64) {
         let (r, _) = self.start().await;
+        let limit = self.a_limit(&r, 12.0, |back| {
+            back.by_wavelength.is_ge() && back.by_energy.is_ge()
+        });
+        r.put(&self.first("HLM"), limit).await;
+        r.until("the new limit", |r| {
+            r.f(&of(self.prog.theta, "DRVH")) == limit
+        })
+        .await;
         let from = self.energy(&r, 10.0);
         for kinds in orders {
             let first = self.typed(&r, kinds)[0];
@@ -4352,16 +4442,17 @@ impl Scene {
         let r = local(self.prog, &self.axes, records).await;
         self.auto(&r).await;
         r.put("M:again.B", self.energy(&r, 14.2)).await;
+        let limit = self.a_limit(&r, 240_000.0, |back| back.by_energy.is_lt());
         self.request(&r, 11.0).await;
         r.until("under way", |r| r.of_motors("DMOV").contains(&0.0))
             .await;
         self.request(&r, 14.0).await;
         r.put(self.prog.theta, 10.5).await;
-        r.put("M:p1.HLM", 240_000.0).await;
+        r.put("M:p1.HLM", limit).await;
         assert!(r.of_motors("DMOV").contains(&0.0), "{}", r.shown());
         r.until("typed again", |r| r.f("M:again.OVAL") != 0.0).await;
         r.rests().await;
-        self.there(&r, 240_000.0 / self.degree);
+        self.there(&r, limit / self.degree);
     }
 }
 
@@ -4373,7 +4464,7 @@ impl Scene {
         if !std::ptr::eq(self.prog, &HR) {
             return degrees;
         }
-        let steps_per_degree = 1e6 * std::f64::consts::PI / 180.0;
+        let steps_per_degree = 1e6 * pi() / 180.0;
         let mut steps = (degrees * steps_per_degree).round();
         while steps / steps_per_degree * steps_per_degree != steps {
             steps += 1.0;
@@ -5639,12 +5730,12 @@ scenes! {
 
     a_z_limit_drawn_in { [kohzu kohzu_soft ml_mono] s => s.free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits"); }
     a_y_limit_drawn_in { [kohzu kohzu_soft] s => s.free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits"); }
-    an_energy_at_its_highest { [kohzu_soft] s => s.free().an_energy_at_its_limit("LLM", 8.7548); }
-    an_energy_at_its_lowest { [kohzu_soft] s => s.free().an_energy_at_its_limit("HLM", 17.2134); }
-    an_energy_at_its_highest_after_a_stop { [kohzu_soft] s => s.free().an_energy_at_its_limit_after_a_stop("LLM", 9.1); }
-    an_energy_at_its_lowest_after_a_stop { [kohzu_soft] s => s.free().an_energy_at_its_limit_after_a_stop("HLM", 12.1); }
-    a_refused_energy_at_a_limit { [kohzu_soft] s => s.free().a_refused_energy_goes_back_to_a_limit(17.2134, 17.2134); }
-    a_refused_energy_past_a_limit { [kohzu_soft] s => s.free().a_refused_energy_goes_back_to_a_limit(17.2134, 16.0); }
+    an_energy_at_its_highest { [kohzu_soft] s => s.free().an_energy_at_its_limit("LLM"); }
+    an_energy_at_its_lowest { [kohzu_soft] s => s.free().an_energy_at_its_limit("HLM"); }
+    an_energy_at_its_highest_after_a_stop { [kohzu_soft] s => s.free().an_energy_at_its_limit_after_a_stop("LLM"); }
+    an_energy_at_its_lowest_after_a_stop { [kohzu_soft] s => s.free().an_energy_at_its_limit_after_a_stop("HLM"); }
+    a_refused_energy_at_a_limit { [kohzu_soft] s => s.free().a_refused_energy_goes_back_to_a_limit(None); }
+    a_refused_energy_past_a_limit { [kohzu_soft] s => s.free().a_refused_energy_goes_back_to_a_limit(Some(12.0)); }
     a_limit_drawn_in { [hr] s => s.free().a_limit_drawn_in("M:p2.HLM", 210_000.0, "Phi 2 will exceed soft limits"); }
     a_z_out_of_its_limits { [ml_mono] s => s.free().limits("z", -500.0, 110.0).a_z_out_of_its_limits(); }
     a_frozen_z_out_of_its_limits { [ml_mono] s => s.free().limits("z", -500.0, 110.0).a_frozen_z_out_of_its_limits(); }

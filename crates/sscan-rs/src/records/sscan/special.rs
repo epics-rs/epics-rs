@@ -156,6 +156,8 @@ impl SscanRecord {
                 if self.paus != self.lpau {
                     if self.paus == 0 {
                         self.set_smsg("Scan pause rescinded");
+                        self.ask_refused(INPUTS);
+                        self.say_refused();
                         if !self.any_callbacks() {
                             // C waits for AWAIT in every state, but its put of
                             // 0 goes on only with the packing.
@@ -289,7 +291,7 @@ impl SscanRecord {
                     && !self.lpvt[i].waiting_for_pos_mon
                     && !self.pvn[i].as_bytes().is_empty()
                 {
-                    self.nv[i] = PV_NC;
+                    self.set_nv(i, PV_NC);
                     self.bad_input = true;
                     if self.links[i].is_added() {
                         self.clear_link(i);
@@ -392,7 +394,7 @@ impl SscanRecord {
     /// `CMND`'s clear.
     fn drop_pv(&mut self, i: usize) {
         if self.nv[i] != NO_PV {
-            self.nv[i] = NO_PV;
+            self.set_nv(i, NO_PV);
             self.post(NV0 + i);
             if self.links[i].is_added() {
                 self.clear_link(i);
@@ -419,7 +421,7 @@ impl SscanRecord {
             self.drop_pv(i);
             return;
         }
-        self.nv[i] = PV_NC;
+        self.set_nv(i, PV_NC);
         match link_type(i) {
             LinkType::PositionerIn => {
                 self.bad_output = true;
@@ -758,7 +760,7 @@ impl SscanRecord {
     pub(crate) fn changed_npts(&mut self) {
         let n1 = f64::from((self.npts - 1).max(1));
         for i in 0..NUM_POS {
-            if self.nv[i] == PV_OK && self.pos[i].sm == SM_TABLE {
+            if self.in_use(i) && self.pos[i].sm == SM_TABLE {
                 if (self.table_pts[i] as i64) < i64::from(self.npts) {
                     self.smsg = msg(&format!("Pts in P{} Table < # of Steps!", i + 1));
                     if self.alrt == 0 {
@@ -848,8 +850,7 @@ impl SscanRecord {
 
     /// The first relative positioner whose start is not known.
     fn unknown_start(&self) -> Option<usize> {
-        (0..NUM_POS)
-            .find(|&i| self.nv[i] == PV_OK && self.pos[i].ar != 0 && self.pos[i].start.is_none())
+        (0..NUM_POS).find(|&i| self.in_use(i) && self.pos[i].ar != 0 && self.pos[i].start.is_none())
     }
 
     pub(crate) fn say_start_unknown(&mut self, i: usize) {
@@ -865,7 +866,7 @@ impl SscanRecord {
     /// check every planned point against its control limits.
     pub(crate) fn check_scan_limits(&mut self) -> bool {
         for i in 0..NUM_POS {
-            if self.nv[i] != PV_OK {
+            if !self.in_use(i) {
                 continue;
             }
             if !self.read_start(i) {
@@ -888,7 +889,7 @@ impl SscanRecord {
             return true;
         }
         for i in 0..NUM_POS {
-            if self.nv[i] == PV_OK
+            if self.in_use(i)
                 && self.pos[i].sm == SM_TABLE
                 && (self.table_pts[i] as i64) < i64::from(self.npts)
             {
@@ -901,7 +902,7 @@ impl SscanRecord {
         }
         let npts = self.npts.max(0) as usize;
         for i in 0..NUM_POS {
-            if self.nv[i] != PV_OK {
+            if !self.in_use(i) {
                 continue;
             }
             for j in 0..npts {
@@ -929,7 +930,7 @@ impl SscanRecord {
     /// detector-`i` array, the step numbers into its read-back array.
     pub(crate) fn preview_scan(&mut self) {
         for i in 0..NUM_POS {
-            if self.nv[i] == PV_OK {
+            if self.in_use(i) {
                 self.read_start(i);
             }
         }
@@ -940,7 +941,7 @@ impl SscanRecord {
         let mpts = self.mpts_len();
         let valid = self.valid;
         for i in 0..NUM_POS {
-            if self.nv[i] != PV_OK {
+            if !self.in_use(i) {
                 continue;
             }
             let values = (0..npts).map(|j| Some(self.planned_position(i, j)? as f32));

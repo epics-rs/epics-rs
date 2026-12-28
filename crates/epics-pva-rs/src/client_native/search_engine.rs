@@ -823,7 +823,7 @@ impl SearchTransport {
 pub struct SearchEngine {
     cmd_tx: our_mpsc::Sender<SearchCommand>,
     /// Unbounded, so a channel can enter the ring from a lock it holds.
-    watch_tx: mpsc::UnboundedSender<Watch>,
+    watch_tx: our_mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
     closed: tokio_util::sync::CancellationToken,
     ignore_guids: IgnoreGuids,
@@ -1022,7 +1022,7 @@ impl SearchEngine {
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
         let (cmd_tx, cmd_rx) = our_mpsc::channel::<SearchCommand>(256);
-        let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
+        let (watch_tx, watch_rx) = our_mpsc::unbounded_channel::<Watch>();
         let closed = tokio_util::sync::CancellationToken::new();
 
         // pvxs warns when a Context can reach nothing, as the user otherwise
@@ -1803,7 +1803,7 @@ pub(super) struct NameServerConfig {
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut cmd_rx: our_mpsc::Receiver<SearchCommand>,
-    mut watch_rx: mpsc::UnboundedReceiver<Watch>,
+    mut watch_rx: our_mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
@@ -1877,13 +1877,13 @@ async fn run_engine(
     // pvxs `split_addr_into` sort+unique (config.cpp:180-182). See
     // `dedup_name_servers`.
     let ns_addrs = dedup_name_servers(name_servers.addrs);
-    let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<NsReply>(64);
+    let (ns_response_tx, mut ns_response_rx) = our_mpsc::channel::<NsReply>(64);
     // pvxs `Connection` pokes the search ring when a name server validates
     // (clientconn.cpp:315-317); one slot, since pokes coalesce anyway.
-    let (ns_ready_tx, mut ns_ready_rx) = mpsc::channel::<()>(1);
+    let (ns_ready_tx, mut ns_ready_rx) = our_mpsc::channel::<()>(1);
     let mut ns_senders: Vec<NsHandle> = Vec::with_capacity(ns_addrs.len());
     for ns_addr in ns_addrs {
-        let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (search_tx, search_rx) = our_mpsc::channel::<Vec<u8>>(64);
         // Per-NS readiness gate. pvxs (src/client.cpp:1221-1225) skips a name
         // server during a search tick unless `serv->ready && serv->connection()`
         // are both true, and keeps no disconnected-side queue (src/client.cpp:1227-1235).
@@ -3267,7 +3267,7 @@ pub(crate) fn advertised_server(addr: SocketAddr, peer: SocketAddr) -> SocketAdd
 /// the instant the connection drops. The engine consults it before forwarding
 /// a SEARCH so frames are never buffered across a disconnected/handshaking NS.
 struct NsHandle {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: our_mpsc::Sender<Vec<u8>>,
     ready: Arc<AtomicBool>,
     /// Bytes queued to this name server's writer but not yet written to the
     /// socket. [`ns_forward`] skips the NS for each datagram while this
@@ -3375,9 +3375,9 @@ struct NsConnParams {
 /// reconnect cycle instead of never noticing.
 async fn ns_task(
     ns_addr: SocketAddr,
-    mut search_rx: mpsc::Receiver<Vec<u8>>,
-    response_tx: mpsc::Sender<NsReply>,
-    ready_tx: mpsc::Sender<()>,
+    mut search_rx: our_mpsc::Receiver<Vec<u8>>,
+    response_tx: our_mpsc::Sender<NsReply>,
+    ready_tx: our_mpsc::Sender<()>,
     ready: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
     params: NsConnParams,
@@ -3473,9 +3473,9 @@ struct NsReply {
 /// SEARCH frames and route decoded SEARCH_RESPONSEs back to the engine.
 async fn ns_run_once(
     ns_addr: SocketAddr,
-    search_rx: &mut mpsc::Receiver<Vec<u8>>,
-    response_tx: &mpsc::Sender<NsReply>,
-    ready_tx: &mpsc::Sender<()>,
+    search_rx: &mut our_mpsc::Receiver<Vec<u8>>,
+    response_tx: &our_mpsc::Sender<NsReply>,
+    ready_tx: &our_mpsc::Sender<()>,
     ready: &AtomicBool,
     queued_bytes: &AtomicUsize,
     params: &NsConnParams,
@@ -7098,9 +7098,9 @@ mod tests {
         let ns_addr = ns_listener.local_addr().unwrap();
         let _ns_handle = spawn_mock_name_server(ns_listener, ns_addr);
 
-        let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (response_tx, mut response_rx) = mpsc::channel::<NsReply>(64);
-        let (ready_tx, _ready_rx) = mpsc::channel::<()>(1);
+        let (search_tx, search_rx) = our_mpsc::channel::<Vec<u8>>(64);
+        let (response_tx, mut response_rx) = our_mpsc::channel::<NsReply>(64);
+        let (ready_tx, _ready_rx) = our_mpsc::channel::<()>(1);
         let ready = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(ns_task(
             ns_addr,
@@ -7553,9 +7553,9 @@ mod tests {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ns_addr = listener.local_addr().unwrap();
-        let (_search_tx, mut search_rx) = mpsc::channel(4);
-        let (response_tx, _response_rx) = mpsc::channel(4);
-        let (ready_tx, mut ready_rx) = mpsc::channel(1);
+        let (_search_tx, mut search_rx) = our_mpsc::channel(4);
+        let (response_tx, _response_rx) = our_mpsc::channel(4);
+        let (ready_tx, mut ready_rx) = our_mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
@@ -7610,7 +7610,7 @@ mod tests {
     /// side finishes first.
     async fn drive_ns_circuit<F, Fut, T>(script: F) -> Result<T, std::io::Result<()>>
     where
-        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
+        F: FnOnce(tokio::net::TcpStream, our_mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         drive_ns_circuit_ignoring(&[], script).await
@@ -7622,7 +7622,7 @@ mod tests {
         script: F,
     ) -> Result<T, std::io::Result<()>>
     where
-        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
+        F: FnOnce(tokio::net::TcpStream, our_mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         use crate::client_native::server_conn::tests::{
@@ -7630,9 +7630,9 @@ mod tests {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ns_addr = listener.local_addr().unwrap();
-        let (_search_tx, mut search_rx) = mpsc::channel(4);
-        let (response_tx, response_rx) = mpsc::channel(4);
-        let (ready_tx, mut ready_rx) = mpsc::channel(1);
+        let (_search_tx, mut search_rx) = our_mpsc::channel(4);
+        let (response_tx, response_rx) = our_mpsc::channel(4);
+        let (ready_tx, mut ready_rx) = our_mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
@@ -7717,9 +7717,9 @@ mod tests {
         tail.extend_from_slice(&resp);
         assert_eq!(tail.len(), crate::frame_rx::STAGING);
 
-        let (_search_tx, mut search_rx) = mpsc::channel(4);
-        let (response_tx, mut response_rx) = mpsc::channel(4);
-        let (ready_tx, _ready_rx) = mpsc::channel(1);
+        let (_search_tx, mut search_rx) = our_mpsc::channel(4);
+        let (response_tx, mut response_rx) = our_mpsc::channel(4);
+        let (ready_tx, _ready_rx) = our_mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
@@ -8621,7 +8621,7 @@ mod tests {
     #[test]
     fn ns_search_to_ready_skips_not_ready_and_keeps_no_backlog() {
         let codec = PvaCodec { big_endian: false };
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut rx) = our_mpsc::channel::<Vec<u8>>(64);
         let ready = Arc::new(AtomicBool::new(false));
         let handles = vec![NsHandle {
             tx,
@@ -8655,8 +8655,8 @@ mod tests {
     #[test]
     fn ns_search_to_ready_targets_only_ready_connections() {
         let codec = PvaCodec { big_endian: false };
-        let (tx_a, mut rx_a) = mpsc::channel::<Vec<u8>>(64);
-        let (tx_b, mut rx_b) = mpsc::channel::<Vec<u8>>(64);
+        let (tx_a, mut rx_a) = our_mpsc::channel::<Vec<u8>>(64);
+        let (tx_b, mut rx_b) = our_mpsc::channel::<Vec<u8>>(64);
         let handles = vec![
             NsHandle {
                 tx: tx_a,
@@ -8685,7 +8685,7 @@ mod tests {
     #[test]
     fn ns_forward_gate_is_byte_based_not_frame_count() {
         let codec = PvaCodec { big_endian: false };
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut rx) = our_mpsc::channel::<Vec<u8>>(64);
         let ready = Arc::new(AtomicBool::new(true));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let handles = vec![NsHandle {
@@ -8754,7 +8754,7 @@ mod tests {
             SearchTransport::Udp(u) => u.response_port(),
             SearchTransport::NameServersOnly => unreachable!(),
         };
-        let (tx, mut ns_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut ns_rx) = our_mpsc::channel::<Vec<u8>>(64);
         let name_server = NsHandle {
             tx,
             ready: Arc::new(AtomicBool::new(true)),
@@ -9205,7 +9205,7 @@ mod tests {
             epics_base_rs::runtime::task::block_on_sync(run_engine(
                 reactor,
                 cmd_rx,
-                mpsc::unbounded_channel().1,
+                our_mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
                 no_name_servers(),
                 ClientTls::Off,

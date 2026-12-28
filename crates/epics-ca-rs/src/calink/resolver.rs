@@ -10,14 +10,14 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::DbFieldType;
 use crate::client::{CaChannel, CaClient, CallbackMonitor, ConnState, EnumReadback};
-use crate::protocol::ECA_DISCONN;
+use crate::protocol::{ECA_DISCONN, ECA_NORDACCESS};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use epics_base_rs::error::{CaOp, CaResult};
+use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::log::errlog_vprintf;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task;
@@ -131,7 +131,7 @@ impl LinkEvents {
             return;
         }
         if self.store.note_string(&monitor.value, snapshot) {
-            connected.request_process();
+            connected.note_value();
         }
     }
 }
@@ -299,6 +299,12 @@ impl LinkAttributes {
 /// for the same reason the disconnect dispatch lives inside
 /// [`Self::mark_disconnected`]: a second site that stored the rights without
 /// dispatching would be the §11.4 defect again on the access axis.
+///
+/// A value may come before the read right that goes with it: rsrv posts the
+/// one and answers the other from two threads (`casAccessRightsCB`,
+/// `camessage.c:1064-1132`). C processes the holder at the event, whose read
+/// fails, and not at the right (`dbCa.c:1091`), so the value waits for the
+/// next change. Here [`Self::note_value`] leaves the process to the right.
 struct LinkConnState {
     flag: AtomicBool,
     /// C `pca->hasReadAccess` (`dbCa.c:831`, `:1027`) — the read half of the
@@ -312,7 +318,9 @@ struct LinkConnState {
     /// access flags inside one `pca->lock` critical section
     /// (`dbCa.c:817-832`), so a connected link never shows the calloc
     /// default; [`Self::sync`] stores a connect's rights before the flag.
-    read_access: AtomicBool,
+    ///
+    /// [`Self::GRANTED`], [`Self::DENIED`] or [`Self::OWED`].
+    read_access: AtomicU8,
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
     /// the same rights event, kept for the link's report. A put asks
     /// [`CaChannel::put_target`].
@@ -347,10 +355,15 @@ struct LinkConnState {
 }
 
 impl LinkConnState {
+    const GRANTED: u8 = 0;
+    const DENIED: u8 = 1;
+    /// Denied, and a value has come that no process has been asked for.
+    const OWED: u8 = 2;
+
     fn new(db: Arc<RwLock<Option<PvDatabase>>>, link: LinkRef<'_>) -> Self {
         Self {
             flag: AtomicBool::new(false),
-            read_access: AtomicBool::new(true),
+            read_access: AtomicU8::new(Self::GRANTED),
             write_access: AtomicBool::new(true),
             native: AtomicU64::new(0),
             n_disconnect: AtomicU64::new(0),
@@ -396,7 +409,29 @@ impl LinkConnState {
     /// The read half of the cached access rights — C `dbCaGetLink`'s
     /// `!pca->hasReadAccess` operand (`dbCa.c:430`).
     fn has_read_access(&self) -> bool {
-        self.read_access.load(Ordering::Acquire)
+        self.read_access.load(Ordering::Acquire) == Self::GRANTED
+    }
+
+    /// A value is stored: process the holder, once it may read it.
+    fn note_value(&self) {
+        let owe = || {
+            let (from, to) = (Self::DENIED, Self::OWED);
+            self.read_access
+                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+        };
+        // The right may have come since the first look.
+        if self.has_read_access() || owe() == Err(Self::GRANTED) {
+            self.request_process();
+        }
+    }
+
+    /// The server's word that the channel may not be read. A value from before
+    /// it was not that of the right to come, which brings its own.
+    fn note_refusal(&self) {
+        let (from, to) = (Self::OWED, Self::DENIED);
+        let _ = self
+            .read_access
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     fn has_write_access(&self) -> bool {
@@ -442,7 +477,8 @@ impl LinkConnState {
             (false, Some((native, count))) => {
                 let packed = u64::from(native as u16) << 32 | u64::from(count);
                 self.native.store(packed, Ordering::Release);
-                self.read_access.store(read, Ordering::Release);
+                let access = if read { Self::GRANTED } else { Self::DENIED };
+                self.read_access.store(access, Ordering::Release);
                 self.write_access.store(write, Ordering::Release);
                 self.mark_connected();
             }
@@ -473,7 +509,8 @@ impl LinkConnState {
     ///   `if (hasReadAccess && hasWriteAccess) goto done`). C processes on
     ///   the loss of EITHER right — not read loss alone — and processes
     ///   NOTHING on a full regain: the holder's alarm clears on the next
-    ///   monitor event, not here. The dispatch is per rights change (one
+    ///   monitor event, not here, unless that event came first
+    ///   ([`Self::note_value`]). The dispatch is per rights change (one
     ///   `accessRightsCallback` per change in C), not edge-deduplicated.
     ///
     /// A dispatched holder whose link lost READ access fails its value
@@ -486,9 +523,14 @@ impl LinkConnState {
         if !self.flag.load(Ordering::Acquire) {
             return false;
         }
-        self.read_access.store(read, Ordering::Release);
+        let owed = if read {
+            self.read_access.swap(Self::GRANTED, Ordering::AcqRel) == Self::OWED
+        } else {
+            self.read_access.fetch_max(Self::DENIED, Ordering::AcqRel);
+            false
+        };
         self.write_access.store(write, Ordering::Release);
-        if read && write {
+        if read && write && !owed {
             return false;
         }
         self.request_process();
@@ -1124,7 +1166,7 @@ impl LinkIntake {
             .store
             .note_native(snapshot, native_count, self.events.string_wanted())
         {
-            self.connected.request_process();
+            self.connected.note_value();
         }
     }
 }
@@ -1132,9 +1174,16 @@ impl LinkIntake {
 /// A monitor's event for `store`. An error (e.g. a transient server-side
 /// problem) leaves the last cached value in place, as C `dbCa.c` keeps it;
 /// the next good event refreshes it.
-fn good_event(event: CaResult<Snapshot>, pv_name: &RecordName) -> Option<Snapshot> {
+fn good_event(
+    event: CaResult<Snapshot>,
+    connected: &LinkConnState,
+    pv_name: &RecordName,
+) -> Option<Snapshot> {
     event
         .inspect_err(|e| {
+            if matches!(e, CaError::ServerError(ECA_NORDACCESS)) {
+                connected.note_refusal();
+            }
             tracing::debug!(
                 pv = %pv_name,
                 error = %e,
@@ -1168,7 +1217,9 @@ async fn run_monitor(
             None,
             processes_holder,
             Box::new(move |event| {
-                if let (Some(intake), Some(event)) = (intake.upgrade(), good_event(event, &pv)) {
+                if let Some(intake) = intake.upgrade()
+                    && let Some(event) = good_event(event, &intake.connected, &pv)
+                {
                     intake.value(event);
                 }
             }),
@@ -1196,7 +1247,7 @@ async fn run_string_monitor(
             processes_holder,
             Box::new(move |event| {
                 if let (Some(intake), Some(this)) = (intake.upgrade(), this.upgrade())
-                    && let Some(event) = good_event(event, &pv)
+                    && let Some(event) = good_event(event, &intake.connected, &pv)
                 {
                     intake.events.note_string(&this, &intake.connected, event);
                 }
@@ -1894,6 +1945,11 @@ mod tests {
     /// A link state on `UP:PV` and a database whose ai `HOLDER` reads it
     /// through a CP link served by a [`FlagLset`].
     fn cp_holder() -> (Arc<LinkConnState>, Arc<FlagLset>, PvDatabase) {
+        holder("UP:PV CP")
+    }
+
+    /// [`cp_holder`] with `inp` as the link.
+    fn holder(inp: &str) -> (Arc<LinkConnState>, Arc<FlagLset>, PvDatabase) {
         use epics_base_rs::server::records::ai::AiRecord;
         let db_slot = Arc::new(RwLock::new(None));
         let (state, lset, db) = block(async {
@@ -1901,7 +1957,7 @@ mod tests {
             db.add_record("HOLDER", Box::new(AiRecord::new(0.0)))
                 .await
                 .unwrap();
-            db.put_pv_static("HOLDER.INP", "UP:PV CP").await.unwrap();
+            db.put_pv_static("HOLDER.INP", inp).await.unwrap();
             let inp = held(&db, "HOLDER", "INP");
             let ext = inp.external().unwrap();
             let state = Arc::new(LinkConnState::new(
@@ -2295,6 +2351,169 @@ mod tests {
         assert_eq!(reads() - base, one);
         step(&state);
         assert_eq!(reads() - base, one, "both were taken");
+    }
+
+    /// The value of a returning read right may come before the right (rsrv
+    /// `casAccessRightsCB`): its holder processes once, when it can read it.
+    #[test]
+    fn a_value_ahead_of_its_read_right_processes_when_the_right_is_there() {
+        for (link, processes) in [("UP:PV CP", 1), ("UP:PV CPP", 1), ("UP:PV CA", 0)] {
+            value_and_right_in_every_order(link, processes);
+        }
+    }
+
+    /// `one`: what one request comes to through `link`.
+    fn value_and_right_in_every_order(link: &str, one: u64) {
+        let (state, lset, db) = holder(link);
+        let (intake, _fetches) = intake(&state);
+        let reads = || lset.reads.load(Ordering::Relaxed);
+        let base = reads();
+        let _not_connected_yet = block(db.process_record("HOLDER"));
+        let per_pass = reads() - base;
+        let passes = || {
+            let base = reads();
+            step(&state);
+            (reads() - base) / per_pass
+        };
+        const NONE: (bool, bool) = (false, false);
+        intake.connection(up(RW));
+        assert_eq!(passes(), 0, "{link}");
+
+        for back in [RW, (true, false)] {
+            intake.connection(up(NONE));
+            assert_eq!(passes(), one, "{link}: the loss");
+            intake.value(double(1.0));
+            intake.value(double(2.0));
+            assert_eq!(passes(), 0, "{link}: not readable yet");
+            intake.connection(up(back));
+            assert_eq!(passes(), one, "{link}: the value, once");
+            intake.connection(up(RW));
+            assert_eq!(passes(), 0, "{link}: nothing is owed");
+        }
+
+        // A right too short to be told leaves a value and a refusal.
+        for back in [RW, (true, false)] {
+            intake.connection(up(NONE));
+            assert_eq!(passes(), one);
+            intake.value(double(2.5));
+            let refused = Err(CaError::ServerError(ECA_NORDACCESS));
+            assert!(good_event(refused, &state, &RecordName::from("UP:PV")).is_none());
+            intake.connection(up(back));
+            assert_eq!(passes(), if back == RW { 0 } else { one }, "{link}");
+            intake.value(double(2.6));
+            assert_eq!(passes(), one, "{link}: its own value");
+            intake.connection(up(RW));
+            step(&state);
+        }
+
+        // The right first: the event processes.
+        intake.connection(up(NONE));
+        assert_eq!(passes(), one);
+        intake.connection(up(RW));
+        assert_eq!(passes(), 0, "{link}: no value came");
+        intake.value(double(3.0));
+        assert_eq!(passes(), one);
+
+        // The write right alone does not make the value readable.
+        intake.connection(up(NONE));
+        assert_eq!(passes(), one);
+        intake.value(double(4.0));
+        intake.connection(up((false, true)));
+        assert_eq!(passes(), one, "{link}: a change of the rights, as in C");
+        intake.connection(up(RW));
+        assert_eq!(passes(), one, "{link}: the value");
+
+        // An outage takes the value with it.
+        for rights in [RW, NONE] {
+            intake.connection(up(NONE));
+            step(&state);
+            intake.value(double(5.0));
+            intake.connection(DOWN);
+            assert_eq!(passes(), one, "{link}: the disconnect");
+            intake.connection(up(rights));
+            assert_eq!(passes(), 0, "{link}: a connect");
+            intake.connection(up(RW));
+            assert_eq!(passes(), 0, "{link}: no value came");
+        }
+    }
+
+    /// The circuit's thread brings the value, the coordinator the right: one
+    /// process, whichever is first and wherever they meet.
+    #[test]
+    fn a_value_that_meets_its_right_processes_once() {
+        const ROUNDS: usize = 5_000;
+        let (state, lset, db) = cp_holder();
+        let base = lset.reads.load(Ordering::Relaxed);
+        process_once(&db);
+        let per_pass = lset.reads.load(Ordering::Relaxed) - base;
+        state.sync(up(RW));
+        let (round, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reached = |count: &AtomicUsize, n| {
+            while count.load(Ordering::Acquire) < n {
+                std::thread::yield_now();
+            }
+        };
+        let mut other_than_once = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1..=ROUNDS {
+                    reached(&round, n);
+                    state.note_value();
+                    done.store(n, Ordering::Release);
+                }
+            });
+            for n in 1..=ROUNDS {
+                state.note_access_rights(false, false);
+                step(&state);
+                let base = lset.reads.load(Ordering::Relaxed);
+                round.store(n, Ordering::Release);
+                // Each round the right is a little later.
+                (0..n % 128).for_each(|_| std::hint::spin_loop());
+                state.note_access_rights(true, true);
+                reached(&done, n);
+                step(&state);
+                let passes = (lset.reads.load(Ordering::Relaxed) - base) / per_pass;
+                other_than_once += usize::from(passes != 1);
+            }
+        });
+        assert_eq!(other_than_once, 0);
+    }
+
+    /// A menu read as a string has a monitor of its own, under the same rule.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_string_ahead_of_its_read_right_processes_when_the_right_is_there() {
+        let (state, lset, _db) = cp_holder();
+        let (intake, _fetches) = intake(&state);
+        let menu = |read| {
+            let rights = AccessRights { read, write: read };
+            ConnState::INITIAL.connected(rights, Some(DbFieldType::Enum), 1)
+        };
+        intake.connection(menu(true));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let reactor = task::Reactor::current().unwrap();
+        let mut monitor = std::sync::Weak::new();
+        let opened = intake.events.read_string((DbFieldType::Enum, 1), |m| {
+            monitor = m;
+            AbortOnDrop(reactor.spawn(std::future::pending::<()>()))
+        });
+        assert!(opened.is_none());
+        let monitor = monitor.upgrade().unwrap();
+
+        intake.connection(menu(false));
+        step(&state);
+        let lost = lset.reads.load(Ordering::Relaxed);
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let one = Snapshot::new(EpicsValue::String("one".into()), 0, 0, at);
+        intake.events.note_string(&monitor, &state, one);
+        step(&state);
+        assert_eq!(lset.reads.load(Ordering::Relaxed), lost, "not readable yet");
+        intake.connection(menu(true));
+        step(&state);
+        assert!(lset.reads.load(Ordering::Relaxed) > lost, "the string");
     }
 
     /// C `eventCallback` only adds `CA_DBPROCESS` (`dbCa.c:958-962`): a

@@ -180,6 +180,19 @@ seqg_escaped!(
 );
 ```
 
+An SNL `break` or `continue` between fragments goes where C's goes, so
+snc-rs must know which `{` belongs to a loop: one after `while (..)`,
+`for (..)`, `switch (..)` or `do` does, one after `if (..)`, `else`, a
+label or nothing does not. It does not expand the macros of escaped C,
+so it refuses the jump after any other text with a `{` (`FOREVER {`,
+`while (1) if (x) {`, an `else {` whose `if` stands so in a loop), a
+macro of the program that opens or closes a brace, a statement without
+its end (`while (1)`, `LOCK` without a `;`), and a brace or a
+statement's end under an `#if`. The message names the text; write the
+loop in SNL, or the jump in the escaped C. A macro from a header that
+opens a brace (`BEGIN_LOOP(1);`) is not seen: a jump after it binds as
+if the macro were not there.
+
 The companion defines `macro_rules! seqg_escaped` with one arm per
 distinct fragment, ahead of the [`include_program!`] call, because
 `macro_rules!` scope is textual:

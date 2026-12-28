@@ -15229,6 +15229,9 @@ ASG(NewGroup) {
             struct Rig {
                 gateway: Gateway,
                 granted: Arc<parking_lot::Mutex<AccessDecision>>,
+                /// A client with a monitor of `WF`, whose right stays.
+                readable: Client,
+                losses: u32,
             }
 
             impl Rig {
@@ -15248,7 +15251,15 @@ ASG(NewGroup) {
                             .pv
                             .set_access_hook(Arc::new(move |_, _| *granted.lock()));
                     }
-                    Some(Self { gateway, granted })
+                    let mut readable = gateway.client().await;
+                    let sid = readable.channel("WF").await;
+                    readable.send([monitor(sid, 1)]).await;
+                    Some(Self {
+                        gateway,
+                        granted,
+                        readable,
+                        losses: 0,
+                    })
                 }
 
                 fn grant(&self, read: bool, write: bool) {
@@ -15275,8 +15286,10 @@ ASG(NewGroup) {
                     (client, sid)
                 }
 
-                /// The right goes, and every one of `clients` is told so.
-                async fn lose<const N: usize>(&self, clients: [&mut Client; N]) {
+                /// The right goes, and every one of `clients` is told so. The
+                /// upstream's own event of it is out too: had the right come
+                /// back before, that event would bring the value of the loss.
+                async fn lose<const N: usize>(&mut self, clients: [&mut Client; N]) {
                     self.grant(false, false);
                     for client in clients {
                         let told = [client.told().await, client.told().await];
@@ -15284,6 +15297,12 @@ ASG(NewGroup) {
                         assert!(told.contains(&Told::NoReadAccess), "{told:?}");
                     }
                     self.gateway.a.pv.outdate();
+                    let wf = self.gateway.upstream.find_pv("WF").expect("upstream PV");
+                    self.losses += 1;
+                    let next = -f64::from(self.losses);
+                    wf.set(EpicsValue::DoubleArray(vec![next].into()))
+                        .expect("a value of the PV's type");
+                    while self.readable.told().await != Told::Event(next) {}
                 }
 
                 /// The right comes back while `A` holds its answers: the

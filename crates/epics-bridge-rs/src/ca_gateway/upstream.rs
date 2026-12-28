@@ -2201,24 +2201,8 @@ impl PvTask {
         }
         if let Some(pv) = self.life.shadow().cloned() {
             pv.set_metadata_seeded(pv.metadata(), seeded);
-            self.post_stored(&pv);
+            pv.post_metadata();
         }
-    }
-
-    /// Post the stored value again, as the metadata that came late shows it.
-    /// While the PV is not current that value may be old, and the event that
-    /// makes it so posts instead.
-    fn post_stored(&mut self, pv: &ProcessVariable) -> bool {
-        if !pv.is_current() {
-            self.alarm_in_step = false;
-            return false;
-        }
-        let post = EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY;
-        match pv.post_snapshot(pv.snapshot(), post) {
-            Ok(()) => self.alarm_in_step = true,
-            Err(status) => self.unfit(status),
-        }
-        true
     }
 
     fn follower(&mut self, monitor: Monitor) -> &mut Follower {
@@ -2611,7 +2595,7 @@ impl PvTask {
         if initial && !missed {
             return;
         }
-        if missed && self.post_stored(&pv) {
+        if missed && pv.post_metadata() {
             return;
         }
         // The post moves the `DBE_LOG | DBE_PROPERTY` monitors to the event,
@@ -8277,9 +8261,10 @@ ASG(NewGroup) {
                 }
                 taken[0] += usize::from(value_first);
                 // The value monitor's first event and `last`, and between
-                // them the metadata that came behind the first.
+                // them the metadata that came behind the first, where that
+                // was taken: one still waiting shows the metadata itself.
                 let expected = match (changed, value_first) {
-                    (true, true) => [3, 3, 3, 2],
+                    (true, true) => [3, 2, 2, 2],
                     // The property event is the third class's own.
                     (true, false) => [2, 2, 3, 2],
                     (false, _) => [2, 2, 2, 2],

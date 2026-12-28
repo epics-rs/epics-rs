@@ -368,7 +368,9 @@ use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
 use epics_base_rs::server::database::filters::ChannelCreateError;
 use epics_base_rs::server::database::{Lookup, NameSearch, PvDatabase};
 use epics_base_rs::server::pv::{IoBlocked, MonitorOpening, WriteEnd};
-use epics_base_rs::types::{DbFieldType, EpicsValue, encode_dbr_into, native_type_for_dbr};
+use epics_base_rs::types::{
+    DBR_GR_STRING, DbFieldType, EpicsValue, encode_dbr_into, native_type_for_dbr,
+};
 
 pub(crate) use epics_base_rs::server::database::channel_io::ChannelTarget;
 
@@ -6538,6 +6540,7 @@ pub(crate) fn register_subscription(
                 data_type: native_type,
                 mask,
                 readable,
+                shows_metadata: shows_metadata(requested_type),
             },
             &context,
             pre_chain,
@@ -7204,6 +7207,12 @@ fn read_advertised(state: &ClientState, sid: u32) -> bool {
         .advertised_access
         .get(&sid)
         .is_some_and(|&level| has_read(level))
+}
+
+/// Whether what `dbr_type` carries of a value depends on the metadata: the text
+/// of a number or an enum, and the graphic and control types.
+fn shows_metadata(dbr_type: u16) -> bool {
+    dbr_type >= DBR_GR_STRING || matches!(native_type_for_dbr(dbr_type), Ok(DbFieldType::String))
 }
 
 /// C `db_event_enable` / `db_event_disable`: whether posts reach the monitor.
@@ -20912,8 +20921,12 @@ mod access_change_walk_tests {
         }
 
         fn subscribe(&mut self, sub_id: u32) {
+            self.subscribe_as(sub_id, epics_base_rs::types::DBR_DOUBLE);
+        }
+
+        fn subscribe_as(&mut self, sub_id: u32, data_type: u16) {
             let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
-            add.data_type = epics_base_rs::types::DBR_DOUBLE;
+            add.data_type = data_type;
             add.count = 1;
             add.cid = self.sid();
             add.available = sub_id;
@@ -21535,6 +21548,49 @@ mod access_change_walk_tests {
                 m.quiet().await;
                 break;
             }
+        }
+    }
+
+    /// Metadata that comes behind the value is shown to the monitors whose
+    /// type carries it or a text made with it, and is no event to the others.
+    #[epics_macros_rs::epics_test]
+    async fn late_metadata_goes_to_the_types_that_show_it() {
+        use epics_base_rs::types::*;
+        const TYPES: [(u16, bool); 8] = [
+            (DBR_DOUBLE, false),
+            (DBR_TIME_DOUBLE, false),
+            (DBR_STS_DOUBLE, false),
+            (DBR_STRING, true),
+            (DBR_TIME_STRING, true),
+            (DBR_GR_DOUBLE, true),
+            (DBR_CTRL_DOUBLE, true),
+            (DBR_CTRL_LONG, true),
+        ];
+        for driver in [Driver::Async, Driver::Blocking] {
+            let mut m = OneMonitor::on(driver, RELAY).await;
+            for (sub_id, (data_type, _)) in (0..).zip(TYPES) {
+                m.subscribe_as(sub_id, data_type);
+            }
+            let given = async |m: &mut OneMonitor| {
+                while let Some(event) = m.take() {
+                    let minor = m.state.client_minor_version();
+                    give_event(driver, event, &m.outbox, minor).await;
+                }
+                let mut given: Vec<u32> = frames(&mut m.drain)
+                    .iter()
+                    .map(|f| u32::from_be_bytes(f[12..16].try_into().unwrap()))
+                    .collect();
+                given.sort();
+                given
+            };
+            assert_eq!(given(&mut m).await, [0, 1, 2, 3, 4, 5, 6, 7], "{driver:?}");
+            assert!(m.db.find_pv(RELAY).unwrap().post_metadata());
+            let shown: Vec<u32> = (0..)
+                .zip(TYPES)
+                .filter_map(|(sub_id, (_, shows))| shows.then_some(sub_id))
+                .collect();
+            assert_eq!(given(&mut m).await, shown, "{driver:?}");
+            m.quiet().await;
         }
     }
 

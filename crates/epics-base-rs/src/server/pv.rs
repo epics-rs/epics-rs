@@ -1263,6 +1263,8 @@ pub struct Subscriber {
     /// the same subscriber resumes on re-enable. Atomic so a rights change
     /// flips it in a shared entry, never by replacing the entry.
     active: std::sync::atomic::AtomicBool,
+    /// [`MonitorOpening::shows_metadata`].
+    shows_metadata: bool,
 }
 
 /// What [`ProcessVariable::open_monitor_on`] opens.
@@ -1273,6 +1275,10 @@ pub struct MonitorOpening {
     /// The client may read the PV. Without it no post reaches the monitor, and
     /// [`ProcessVariable::enable_event`] gives it its first event.
     pub readable: bool,
+    /// What the client gets of an event depends on the PV's metadata, as a
+    /// text or a `DBR_CTRL_*` does: [`ProcessVariable::post_metadata`]
+    /// reaches it.
+    pub shows_metadata: bool,
 }
 
 impl Subscriber {
@@ -1285,6 +1291,7 @@ impl Subscriber {
             sink,
             filters: crate::server::database::filters::FilterChain::new(),
             active: std::sync::atomic::AtomicBool::new(true),
+            shows_metadata: true,
         }
     }
 
@@ -2616,8 +2623,39 @@ impl ProcessVariable {
         Ok(())
     }
 
+    /// Post the stored value again, as metadata that came late shows it: to
+    /// the monitors that show metadata and to those selecting `DBE_PROPERTY`.
+    /// To another it would be one value sent twice, and so to one whose event
+    /// still waits, which is shown as the metadata is at its delivery.
+    /// `false`: the PV is not [`Self::is_current`], and what makes it so posts
+    /// instead.
+    pub fn post_metadata(&self) -> bool {
+        use crate::server::recgbl::EventMask;
+        let value = self.value.read();
+        if !self.is_current() {
+            return false;
+        }
+        let post = EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY;
+        let snapshot = self.snapshot_of(value.clone());
+        self.deliver_to(post, snapshot, 0, Posted::Stored, |sub| {
+            (sub.shows_metadata || sub.delivered_mask(EventMask::PROPERTY).is_some())
+                && sub.sink.report().npend == 0
+        });
+        true
+    }
+
+    fn deliver(
+        &self,
+        post: crate::server::recgbl::EventMask,
+        snapshot: Snapshot,
+        origin: u64,
+        posted: Posted,
+    ) {
+        self.deliver_to(post, snapshot, origin, posted, |_| true);
+    }
+
     /// Single delivery owner: emit `snapshot` to every live subscriber
-    /// whose `DBE_*` mask intersects `post`.
+    /// that `takes` it and whose `DBE_*` mask intersects `post`.
     ///
     /// Every emission path ([`Self::notify_subscribers`] value posts,
     /// [`Self::post_alarm`], [`Self::set_snapshot_as`] and
@@ -2630,12 +2668,13 @@ impl ProcessVariable {
     /// by the caller (one timestamp per logical event); each subscriber gets
     /// a fixed field log of it, a wide value read at delivery only when it
     /// is the one the PV stores.
-    fn deliver(
+    fn deliver_to(
         &self,
         post: crate::server::recgbl::EventMask,
         snapshot: Snapshot,
         origin: u64,
         posted: Posted,
+        takes: impl Fn(&Subscriber) -> bool,
     ) {
         // A pending PV's only event is the one `make_ready` gives.
         if self.is_pending() {
@@ -2668,6 +2707,9 @@ impl ProcessVariable {
             let Some(mask) = sub.delivered_mask(post) else {
                 continue;
             };
+            if !takes(sub) {
+                continue;
+            }
             // The channel-filter chain may suppress this event (e.g.
             // `dbnd` deadband not crossed); the event's mask tells value
             // filters whether to pass through (446e0d4a). The queue appends,
@@ -2815,6 +2857,7 @@ impl ProcessVariable {
             data_type,
             mask,
             readable: true,
+            shows_metadata: true,
         };
         let (sub, reader) = self.attach(user, sid, opening, context, FilterChain::new())?;
         sub.set_active(true);
@@ -2840,6 +2883,7 @@ impl ProcessVariable {
             data_type,
             mask,
             readable: true,
+            shows_metadata: true,
         };
         self.open_monitor_on(user, sid, opening, context, filters)
     }
@@ -2878,6 +2922,7 @@ impl ProcessVariable {
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
         let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
         let mut sub = Subscriber::new(sid, opening.data_type, opening.mask, sink);
+        sub.shows_metadata = opening.shows_metadata;
         sub.set_filters(filters);
         sub.set_active(false);
         let sub = Arc::new(sub);
@@ -3775,6 +3820,7 @@ mod mask_gate_tests {
                     data_type: DbFieldType::Double,
                     mask: DBE_VALUE,
                     readable: true,
+                    shows_metadata: true,
                 },
                 no_context(),
                 parse_filter_chain(r#"{"dbnd":{"d":10}}"#),
@@ -3830,6 +3876,7 @@ mod mask_gate_tests {
                     data_type: DbFieldType::String,
                     mask: DBE_LOG,
                     readable: true,
+                    shows_metadata: true,
                 },
                 no_context(),
                 parse_filter_chain(r#"{"dbnd":{"abs":5}}"#),
@@ -4732,6 +4779,39 @@ mod pending_tests {
         std::iter::from_fn(|| monitor.try_recv().ok().map(value_of))
             .map(|value| value.to_f64().expect("a number"))
             .collect()
+    }
+
+    /// Late metadata has the stored value posted again to the monitors that
+    /// show it and have the value without it.
+    #[epics_macros_rs::epics_test]
+    async fn late_metadata_is_posted_to_those_that_show_it() {
+        let pv = Arc::new(ProcessVariable::new("P:late", EpicsValue::Double(1.0)));
+        let user = EventUser::new();
+        let open = |sid, mask, readable, shows_metadata| {
+            let opening = MonitorOpening {
+                data_type: DbFieldType::Double,
+                mask,
+                readable,
+                shows_metadata,
+            };
+            pv.open_monitor_on(&user, sid, opening, no_context(), FilterChain::new())
+                .expect("a monitor")
+        };
+        let mut plain = open(1, DBE_VALUE, true, false);
+        let mut text = open(2, DBE_VALUE, true, true);
+        let mut property = open(3, DBE_VALUE | DBE_PROPERTY, true, false);
+        let mut waiting = open(4, DBE_VALUE, true, true);
+        let mut denied = open(5, DBE_VALUE, false, true);
+        for monitor in [&mut plain, &mut text, &mut property] {
+            assert_eq!(queued(monitor), [1.0]);
+        }
+        assert!(pv.post_metadata());
+        let mut taken = || [&mut plain, &mut text, &mut property, &mut waiting].map(queued);
+        assert_eq!(taken(), [vec![], vec![1.0], vec![1.0], vec![1.0]]);
+        assert!(queued(&mut denied).is_empty());
+        pv.outdate();
+        assert!(!pv.post_metadata());
+        assert!(taken().iter().all(Vec::is_empty));
     }
 
     /// A GET on a pending PV waits for `make_ready` and is answered with its
@@ -5877,6 +5957,7 @@ mod pending_tests {
                 data_type: DbFieldType::Double,
                 mask: DBE_VALUE,
                 readable: true,
+                shows_metadata: true,
             };
             let mut monitor = pv
                 .open_monitor_on(&user, 1, opening, no_context(), FilterChain::new())
@@ -5887,7 +5968,9 @@ mod pending_tests {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     start.wait();
+                    pv.post_metadata();
                     let _ = pv.set_snapshot_as(first(f64::from(round)), EventMask::VALUE);
+                    pv.post_metadata();
                 });
                 start.wait();
                 from = Some(pv.disable_event(monitor.id()));

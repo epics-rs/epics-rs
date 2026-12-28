@@ -6692,28 +6692,10 @@ impl SrvTx {
     }
 
     /// Send `frame`, which ends channel `sid`, behind what its `monitors` still
-    /// send. The caller, the read loop, does not wait for that: it may be more
-    /// than the writer has room for, and the client may read nothing.
-    async fn send_behind(
-        &self,
-        reactor: &epics_base_rs::runtime::task::Reactor,
-        monitors: Vec<OpEnded>,
-        sid: u32,
-        frame: Vec<u8>,
-    ) {
-        let hosted = !monitors.is_empty();
-        let tx = self.clone();
-        let send = async move {
-            all_ended(monitors).await;
-            if let Some(permit) = tx.reserve_in_turn(AnswersOf::Channel(sid), frame).await {
-                permit.send(None);
-            }
-        };
-        if hosted {
-            reactor.spawn(send);
-        } else {
-            send.await;
-        }
+    /// send.
+    async fn send_behind(&self, monitors: Vec<OpEnded>, sid: u32, frame: Vec<u8>) {
+        all_ended(monitors).await;
+        self.send_in_turn(AnswersOf::Channel(sid), frame).await;
     }
 
     async fn send(
@@ -8768,11 +8750,7 @@ pub(super) async fn handle_connection_io(
     // rides on.
 
     // Server-side echo heartbeat as a deadline arm of the read loop rather
-    // than a per-connection task: send ECHO_REQUEST every 15 s, and stop
-    // beating once the writer is gone. It no longer evaluates the
-    // inactivity deadline — that moved to the writer task, which is the one
-    // part of a connection that cannot be silenced by the connection's own
-    // backpressure.
+    // than a per-connection task: send ECHO_REQUEST every 15 s.
     //
     // The loop holds the interval's next tick across passes, which
     // reproduces the task's fixed 15 s cadence exactly, including tokio's
@@ -8788,21 +8766,13 @@ pub(super) async fn handle_connection_io(
     // for `op_timeout`, so a stall is detected within
     // [`op_timeout`, `op_timeout` + tick period] instead of exactly at
     // `op_timeout` — an acceptable coarsening of a guard whose default
-    // is 64,000 s. Unlike the heartbeat this arm is never latched off:
-    // it must keep watching after `hb_stopped`, or a connection whose
-    // writer has gone and whose peer then wedges mid-frame would never be
-    // reclaimed.
+    // is 64,000 s.
     // On `liveness_clock`, as the `last_frame` stamps it compares are.
     let mut op_deadline_tick = liveness_clock.interval(Period::at_least(
         (op_timeout / 2).min(Duration::from_secs(15)),
         OP_DEADLINE_TICK_FLOOR,
     ));
     op_deadline_tick.tick().await;
-    // Latched when the writer channel closes, so the probe cannot spin
-    // against a writer that is gone while the loop unwinds. Peer silence no
-    // longer latches it: that deadline belongs to the writer task now, and
-    // it ends the connection rather than only the heartbeat.
-    let mut hb_stopped = false;
 
     // Outbound byte order as a shared, mutable per-connection cell, seeded
     // from the configured wire order. The read loop latches a new value if
@@ -9052,7 +9022,7 @@ pub(super) async fn handle_connection_io(
                     &mut rx,
                     &last_rx
                 )));
-                let (inv_open, hb_live) = (!inv_closed, !hb_stopped);
+                let inv_open = !inv_closed;
                 std::future::poll_fn(|cx| {
                     use futures_util::Stream;
                     use std::task::Poll::Ready;
@@ -9088,10 +9058,9 @@ pub(super) async fn handle_connection_io(
                     if let Ready(control) = arms.poll(Arm::Closed, |cx| close_rx.poll_recv(cx)) {
                         return Ready(LoopWake::Closed(control));
                     }
-                    if hb_live
-                        && arms
-                            .poll(Arm::Heartbeat, |cx| hb_ticks.as_mut().poll_next(cx))
-                            .is_ready()
+                    if arms
+                        .poll(Arm::Heartbeat, |cx| hb_ticks.as_mut().poll_next(cx))
+                        .is_ready()
                     {
                         return Ready(LoopWake::Heartbeat);
                     }
@@ -9420,19 +9389,13 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::Heartbeat => {
-                    // Server-side echo heartbeat: probe only. The inactivity
-                    // deadline it used to evaluate here moved to the writer
-                    // task, which can act on it — this arm could not, because
-                    // the `tx.send` below parks on a congested queue and the
-                    // next tick never arrives.
                     let h = PvaHeader::control(true, order, ControlCommand::EchoRequest.code(), 0);
                     let mut buf = Vec::with_capacity(8);
                     h.write_into(&mut buf);
-                    if tx.send(buf).await.is_err() {
-                        // Writer gone. The `tx.closed()` arm above unwinds the
-                        // connection on the next iteration; stop beating so
-                        // this arm cannot spin in the meantime.
-                        hb_stopped = true;
+                    // Behind a full queue it would prove nothing: what stands
+                    // there already asks the peer to take bytes.
+                    if let Some(slot) = tx.reserve_rx_now(buf.len()) {
+                        slot.send(buf.into(), Outbound::Frame);
                     }
                     continue;
                 }
@@ -10245,10 +10208,12 @@ enum DestroyCause {
 ///
 /// 1. ends the channel's data-phase tasks and waits for each one's last
 ///    poll ([`OpEnd`]), so a frame its source finished before the teardown
-///    goes out ahead of DESTROY_CHANNEL, as a MONITOR subscriber's does
-///    without this wait ([`SrvTx::send_behind`]) and an answer in line does
-///    ([`AnswersOf::Channel`]),
-/// 2. removes `sid` from the connection table,
+///    goes out ahead of DESTROY_CHANNEL, as a MONITOR subscriber's
+///    ([`SrvTx::send_behind`]) and an answer in line
+///    ([`AnswersOf::Channel`]) do,
+/// 2. removes `sid` from the connection table, of a server-initiated
+///    teardown before step 1, whose rest is no longer the read loop's
+///    ([`apart`]),
 /// 3. runs [`close_channel`] (dropping every `OpState`, which releases
 ///    source-side subscriptions, then the bound source's `onClose`, pvxs
 ///    `ServerChan::cleanup` serverchan.cpp:43-60),
@@ -10277,36 +10242,6 @@ async fn finalize_channel_destroy(
     let Some(ch) = channels.get(&sid) else {
         return false;
     };
-    if cause == DestroyCause::ClientInitiated {
-        ch.ops().values().for_each(OpState::destroy);
-    }
-    // The channel stays in the table over this wait: a connection dropped
-    // during it closes the channels the table holds ([`ConnChannels`]).
-    all_ended(ch.end_tasks()).await;
-    let monitors = ch.end_monitors();
-    // Removing the channel drops every OpState in `ops`, which ends the
-    // associated subscriber and data-phase tasks — preventing orphaned spawns
-    // from holding the source's broadcast subscription. `close_channel` does
-    // that op teardown first, then notifies the bound source's `onClose`.
-    let Some(ch) = channels.remove(&sid) else {
-        return false;
-    };
-    // Capture the channel's stat before `close_channel` consumes the
-    // state, so the server-initiated path can charge the reply below.
-    let stat = ch.stat.clone();
-    // `close_channel` delivers `onClose` with the channel's stored
-    // open-time credential, not `ctx.cred` (the connection's current
-    // identity) — pinned.
-    close_channel(ch, ctx.peer);
-
-    // Client-initiated DESTROY: pvxs `handle_DESTROY_CHANNEL()` erases the
-    // channel from `chanBySID` BEFORE sending the reply, so drop the report
-    // entry now. With no channel `statTx` charge below, a concurrent report
-    // never shows this channel carrying the destroy reply.
-    if cause == DestroyCause::ClientInitiated {
-        ctx.peer_entry.channel_closed(sid);
-    }
-
     let mut payload = Vec::new();
     payload.put_u32(sid, ctx.order);
     payload.put_u32(cid, ctx.order);
@@ -10319,28 +10254,63 @@ async fn finalize_channel_destroy(
     let mut buf = Vec::new();
     h.write_into(&mut buf);
     buf.extend_from_slice(&payload);
-    // Server-initiated close charges the reply to the channel's `statTx`
-    // (pvxs `ch->statTx += 16u`, serverchan.cpp:152); the client-initiated
-    // path charges only the connection counter (the writer task's
-    // `bytes_out`), matching pvxs serverchan.cpp:409-410.
-    match cause {
+    let tasks = match cause {
         DestroyCause::ClientInitiated => {
-            let answers = AnswersOf::Channel(sid);
-            ctx.tx.send_in_turn(answers, buf).await
+            ch.ops().values().for_each(OpState::destroy);
+            // The channel stays in the table over this wait: a connection
+            // dropped during it closes the channels the table holds
+            // ([`ConnChannels`]).
+            all_ended(ch.end_tasks()).await;
+            ch.end_monitors();
+            Vec::new()
         }
-        DestroyCause::ServerInitiated => {
-            stat.add_tx(buf.len());
-            ctx.tx.send_behind(ctx.reactor, monitors, sid, buf).await;
-            // Server-initiated close drops the report entry AFTER charging the
-            // reply (pvxs `cleanup()` runs after `ch->statTx += 16u`). Folded
-            // into this finalizer so no teardown caller can forget it — a no-op
-            // for a SID never registered (`channel_closed` is gated on a
-            // successful map removal). The client-initiated path already
-            // dropped it above.
+        DestroyCause::ServerInitiated => ch.end_tasks(),
+    };
+    let Some(ch) = channels.remove(&sid) else {
+        return false;
+    };
+    match cause {
+        // pvxs `handle_DESTROY_CHANNEL()` erases the channel from `chanBySID`
+        // before it sends the reply, which it charges to no channel
+        // (serverchan.cpp:409-410), so no report shows it there.
+        DestroyCause::ClientInitiated => {
+            close_channel(ch, ctx.peer);
             ctx.peer_entry.channel_closed(sid);
+            ctx.tx.send_in_turn(AnswersOf::Channel(sid), buf).await;
+        }
+        // pvxs charges the reply to the channel (`ch->statTx += 16u`,
+        // serverchan.cpp:152) and drops the channel's report entry behind it.
+        DestroyCause::ServerInitiated => {
+            ch.stat.add_tx(buf.len());
+            let mut gone = ConnChannels {
+                table: ChannelTable::new(),
+                peer: ctx.peer,
+            };
+            gone.insert(sid, ch);
+            let (tx, peer_entry) = (ctx.tx.clone(), ctx.peer_entry.clone());
+            apart(ctx.reactor, async move {
+                all_ended(tasks).await;
+                let monitors = gone.get(&sid).map(|ch| ch.end_monitors());
+                drop(gone);
+                tx.send_behind(monitors.unwrap_or_default(), sid, buf).await;
+                peer_entry.channel_closed(sid);
+            });
         }
     }
     true
+}
+
+/// Run `send` as far as it goes at once, the rest as a task: what the read
+/// loop sends unasked waits for room without it. A client that reads nothing
+/// would else keep it from reading for ever.
+fn apart(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    send: impl Future<Output = ()> + Send + 'static,
+) {
+    let mut send = Box::pin(send);
+    if futures_util::FutureExt::now_or_never(send.as_mut()).is_none() {
+        reactor.spawn(send);
+    }
 }
 
 /// Force-disconnect every channel this connection serves under
@@ -24843,8 +24813,8 @@ mod tests {
             tx.send_in_turn(AnswersOf::Op(1), next).await;
         } else {
             let monitors = op.end_monitor().into_iter().collect();
-            tx.send_behind(&crate::test_reactor(), monitors, 1, next)
-                .await;
+            let tx = tx.clone();
+            crate::test_reactor().spawn(async move { tx.send_behind(monitors, 1, next).await });
         }
         drop(op);
         let mut wire = pass(&mut queues).await;
@@ -31444,13 +31414,9 @@ mod tx_byte_budget_tests {
                 (task, ())
             })
             .await;
-        tx.send_behind(
-            &crate::test_reactor(),
-            vec![end.end()],
-            1,
-            b"destroy".to_vec(),
-        )
-        .await;
+        let ended = vec![end.end()];
+        crate::test_reactor()
+            .spawn(async move { tx.send_behind(ended, 1, b"destroy".to_vec()).await });
         let mut wire = Vec::new();
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();

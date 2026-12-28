@@ -89,6 +89,8 @@ mod read_race;
 mod reply_order;
 pub mod search;
 #[cfg(test)]
+mod slow_client;
+#[cfg(test)]
 mod stopped_client;
 // One UDP datagram's worth of SEARCH decode on top of [`search`]: chained
 // message drain, ORIGIN_TAG forward decision, reply-destination resolution,

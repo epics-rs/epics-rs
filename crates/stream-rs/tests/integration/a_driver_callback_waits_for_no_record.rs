@@ -349,6 +349,12 @@ fn patient(protocol: &str) -> String {
     format!("{times} {protocol}")
 }
 
+/// The text of the protocol file from here on.
+pub(super) fn protocol(text: &str) {
+    let dir = std::env::var_os("STREAM_PROTOCOL_PATH").unwrap();
+    std::fs::write(std::path::Path::new(&dir).join("p.proto"), patient(text)).unwrap();
+}
+
 /// Records on [`PORT`], `beside` called with the port before their
 /// iocInit.
 pub(super) async fn ioc(

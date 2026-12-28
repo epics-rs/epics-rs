@@ -19,7 +19,7 @@ use redirect::{db_path, process};
 use stream_rs::epics::{iocsh_commands, stream_report_record};
 
 use super::a_bus_lock_has_one_owner::Debug;
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, protocol, wait_until};
 use super::an_owed_cycle_comes_first::{ENDED, LowBand};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, input};
 
@@ -46,12 +46,6 @@ fn commands() {
     for command in iocsh_commands() {
         register_command(command);
     }
-}
-
-/// The protocol file's text from here on.
-fn protocol(text: &str) {
-    let dir = std::env::var_os("STREAM_PROTOCOL_PATH").unwrap();
-    std::fs::write(Path::new(&dir).join("p.proto"), text).unwrap();
 }
 
 /// `count` cycles of `name`, `invalid` of them with the alarm.

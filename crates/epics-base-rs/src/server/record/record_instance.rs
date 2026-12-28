@@ -10234,7 +10234,7 @@ impl RecordInstance {
         match &self.device {
             DeviceSlot::Empty => None,
             DeviceSlot::Here(dev) => Some(std::ptr::from_ref(&**dev).cast::<u8>() as usize),
-            DeviceSlot::Lent(_) => Some(std::ptr::from_ref(&self.device).cast::<u8>() as usize),
+            DeviceSlot::Lent(..) => Some(std::ptr::from_ref(&self.device).cast::<u8>() as usize),
         }
     }
 

@@ -698,7 +698,7 @@ impl LinkSet for CaLinks {
 /// What a local link's monitors share with the link: C `caLink`'s
 /// cached value and its `CA_DBPROCESS` request.
 struct LocalState {
-    store: LinkEventStore,
+    store: Arc<LinkEventStore>,
     process: ExternalCpProcess,
     /// Events delivered, counted under [`LocalEvents::delivery`].
     taken: AtomicU64,
@@ -794,7 +794,7 @@ impl LocalLink {
     ) -> Option<Arc<Self>> {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
-            store: LinkEventStore::default(),
+            store: link.latch().events().clone(),
             process: ExternalCpProcess::awaiting_first_event(link),
             taken: AtomicU64::new(0),
             string: ArcSwapOption::empty(),

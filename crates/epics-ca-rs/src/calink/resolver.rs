@@ -48,15 +48,15 @@ struct StringMonitor {
 /// What dbCa's two monitors write: `pgetNative`, the string monitor, and
 /// the stamp both overwrite.
 struct LinkEvents {
-    store: LinkEventStore,
+    store: Arc<LinkEventStore>,
     /// `Some` is C `pvlOptInpString`.
     string: parking_lot::Mutex<Option<Arc<StringMonitor>>>,
 }
 
 impl LinkEvents {
-    fn new() -> Self {
+    fn new(store: Arc<LinkEventStore>) -> Self {
         Self {
-            store: LinkEventStore::default(),
+            store,
             string: parking_lot::Mutex::new(None),
         }
     }
@@ -882,7 +882,7 @@ impl CaLinkResolver {
     /// The link over a network channel. MUST NOT block: it runs under the
     /// `links` lock.
     fn start_net(&self, client: &CaClient, pv_name: RecordName, link: LinkRef<'_>) -> Arc<CaLink> {
-        let events = Arc::new(LinkEvents::new());
+        let events = Arc::new(LinkEvents::new(link.latch().events().clone()));
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));
         let attributes = Arc::new(LinkAttributes::new());
         let (fetches, fetches_rx) = mpsc::unbounded_channel();
@@ -1637,7 +1637,7 @@ mod tests {
         let (fetches, connections) = mpsc::unbounded_channel();
         let intake = LinkIntake {
             connected: state.clone(),
-            events: Arc::new(LinkEvents::new()),
+            events: Arc::new(LinkEvents::new(Arc::default())),
             attributes: Arc::new(LinkAttributes::new()),
             fetches,
         };
@@ -2126,7 +2126,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_read_that_adds_the_string_monitor_fails_whatever_it_delivers() {
         let reactor = task::Reactor::current().expect("test runtime");
-        let events = LinkEvents::new();
+        let events = LinkEvents::new(Arc::default());
         let native = (DbFieldType::Enum, 1);
         let delivers_at_once = |monitor: std::sync::Weak<StringMonitor>| {
             let monitor = monitor.upgrade().expect("the monitor being opened");

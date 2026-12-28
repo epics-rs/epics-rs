@@ -25,6 +25,7 @@ mod a_refused_request_ends_the_run;
 mod a_reload_ends_the_one_that_waits;
 mod a_run_ends_once;
 mod a_separator_matches_only_input;
+mod a_wait_on_a_udp_server_port;
 mod an_event_crossing_its_timeout;
 mod an_input_without_end;
 mod an_owed_cycle_comes_first;

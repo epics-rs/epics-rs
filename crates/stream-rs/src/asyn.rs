@@ -23,6 +23,7 @@ use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
 use epics_base_rs::runtime::time::{deadline_from_now, duration_from_secs, thread_sleep_quantum};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::exit;
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::buffer::StreamBuffer;
@@ -1433,11 +1434,12 @@ impl Inner {
         // An I/O Intr record has its input by callback alone. Where the port
         // calls back what it reads, a read of the `@init` gives a copy, or
         // what the read of another left above the driver, and waits on for the
-        // answer until this.
-        let copied = (!poll && client.keeps_old_input() && port.calls_back_octets())
-            .then(|| deadline_from_now(duration_from_secs(timeout)));
+        // answer.
+        let copied = !poll && client.keeps_old_input() && port.calls_back_octets();
         let mut wait_for_reply = true;
         let mut drains = false;
+        // ReplyTimeout from here, then ReadTimeout from the last input.
+        let mut end = deadline_from_now(duration_from_secs(timeout));
         loop {
             let mut read_more: isize = 0;
             let mut ignored = false;
@@ -1470,16 +1472,18 @@ impl Inner {
             let awaited = io_action == IoAction::Read && !superseded;
             let own = awaited && !heard;
             // Some drivers, as the UDP server port's, never time out: a read
-            // of nothing is a success there. It ends a read that no `in` waits
-            // for or whose `in` has input to take first, and the `@init`'s
-            // behind a copy once its time is over. Any other `in` waits on, as
-            // in C.
-            if status == AsynStatus::Success
-                && buffer.is_empty()
-                && eom_reason.is_empty()
-                && (!awaited || drains || copied.is_some() && timeout == 0.0)
-            {
-                status = AsynStatus::Timeout;
+            // of nothing is a success there. The `in` that waits looks again
+            // until its time is over, where C's looks for ever and keeps the
+            // port. A process that ends waits for the port.
+            if status == AsynStatus::Success && buffer.is_empty() && eom_reason.is_empty() {
+                let waits = own && connected;
+                if waits && Instant::now() < end && !exit::begun() {
+                    timeout = secs_until(end);
+                    continue;
+                }
+                if waits || !awaited || drains {
+                    status = AsynStatus::Timeout;
+                }
             }
             let received = buffer.len() as isize - taken_back as isize;
             let drained = drains && status == AsynStatus::Timeout;
@@ -1515,13 +1519,13 @@ impl Inner {
                 status = AsynStatus::Success;
                 silent = timeout;
             }
-            if copied.is_some() && status != AsynStatus::Success {
+            if copied && status != AsynStatus::Success {
                 buffer.clear();
             }
-            let copy = copied.filter(|_| own && status == AsynStatus::Success);
+            let copy = copied && own && status == AsynStatus::Success;
             match status {
                 AsynStatus::Success => {
-                    if !own || copy.is_some() {
+                    if !own || copy {
                         debug!(
                             format!(
                                 "AsynDriverInterface::readHandler({}): AsyncRead poll: \
@@ -1745,13 +1749,16 @@ impl Inner {
             let left = secs(read_timeout_ms) - silent;
             timeout = match (copy, self.state.lock().stands(wait)) {
                 _ if drains => 0.0,
-                (Some(due), _) => secs_until(due),
-                (None, Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due)) => {
+                (true, _) => secs_until(end),
+                (false, Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due)) => {
                     left.min(secs_until(due))
                 }
                 _ => left,
             };
             wait_for_reply = false;
+            if !drains {
+                end = deadline_from_now(duration_from_secs(timeout));
+            }
         }
 
         // restore original EOS. C restores only when the old terminator

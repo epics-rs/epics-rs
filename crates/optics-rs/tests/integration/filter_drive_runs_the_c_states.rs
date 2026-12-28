@@ -1481,7 +1481,7 @@ const CUT_OFF: &str = "ERROR: Move cut off, to be made again";
 /// A move whose wait time does not come is made again, and Message keeps
 /// saying why. A newer setpoint still takes its place, in an IOC that stays
 /// connected too; an invalid mask and a new energy do not hold it.
-async fn replaces_a_move_without_its_wait_time(newer: &str, all_out: f64, end: &str) {
+async fn replaces_a_move_without_its_wait_time(newer: &str, all_out: f64) {
     let Some(port) = guarded_motor::rerun() else {
         return;
     };
@@ -1508,7 +1508,9 @@ async fn replaces_a_move_without_its_wait_time(newer: &str, all_out: f64, end: &
     let message = async || string_of(&f.ioc, "F:f:Message").await;
     assert_eq!(message().await, CUT_OFF);
     ask(newer, all_out).await;
-    assert!(once(async || message().await == end).await);
+    // The pass after it makes "OK" of "OK - No change".
+    assert!(once(async || message().await.starts_with("OK")).await);
+    assert_eq!(f64_of(&f.ioc, "F:f:Fi1:Set").await, 0.0);
     silent.release();
     server.shutdown_background();
     seq_stop(f.tid);
@@ -1516,13 +1518,12 @@ async fn replaces_a_move_without_its_wait_time(newer: &str, all_out: f64, end: &
 
 #[epics_base_rs::epics_test]
 async fn a_newer_mask_replaces_a_move_without_its_wait_time() {
-    replaces_a_move_without_its_wait_time("FilterMaskSetpoint", 0.0, "OK").await;
+    replaces_a_move_without_its_wait_time("FilterMaskSetpoint", 0.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_newer_transmission_replaces_a_move_without_its_wait_time() {
-    let end = "OK - No change";
-    replaces_a_move_without_its_wait_time("TransmissionSetpoint", 1.0, end).await;
+    replaces_a_move_without_its_wait_time("TransmissionSetpoint", 1.0).await;
 }
 
 /// A move cut off between its halves leaves both blades in, and is shown so

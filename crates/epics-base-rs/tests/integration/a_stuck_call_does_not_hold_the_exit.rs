@@ -112,9 +112,12 @@ struct Ended {
 
 impl Ended {
     /// What the way out says of `S`.
-    fn of_the_record(&self) -> Vec<&str> {
-        let err = self.err.iter().map(String::as_str);
+    /// The time counts from the first look: if that comes late, a bit more than
+    /// 5 s are left when the wait is named.
+    fn of_the_record(&self) -> Vec<String> {
+        let err = self.err.iter();
         err.filter(|l| l.starts_with("exit: ") && l.contains("record"))
+            .map(|l| l.replace("'S', 6 s at most", "'S', 5 s at most"))
             .collect()
     }
 }

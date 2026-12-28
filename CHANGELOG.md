@@ -224,6 +224,7 @@ Command lines
 - sscan: a pause, an abort or a process pass from outside during the last array read no longer leaves the scan BUSY or ends it with wrong arrays, and a put-callback to EXSC is always answered. A pause right before a step's puts no longer leaves the scan standing.
 - sscan: a pause no longer takes PDLY, DDLY or the client wait from the point it ends on, and a pass from outside (PROC, FLNK, a PP put) no longer cuts PDLY, DDLY or RDLY short, where C reads the point at once.
 - sscan: GO in `alignParms.db` starts the scan behind the settings it sends. The start could arrive first, as it does in C, and the scan ran with the old ones; an IOC that loads its own copy of the file still does that.
+- sscan: a scan started while the IOC of its detectors is away waits for every one of its links, and then runs with all of them; C goes on at the first link that is back, and the scan could record 0 for a whole detector and still say SCAN Complete. A link whose server is up but does not answer the request for its limits and units is waited for `EPICS_CA_CONN_TMO` + 6 s (36 s by default), then used without them. 0.38.2 has the fault.
 - autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
 - autosave: a write or an fsync that fails, as on a full disk, no longer replaces the last good save, request or `asVerify` file; the save is tried again.
 - autosave: a change or a trigger that comes while a set is being saved is in the next save; it was lost until the PV changed again.
@@ -525,6 +526,8 @@ Command lines
 - A record disabled while its delay (`ODLY`, `SDLY`, sseq's `DLYn`) or its asynchronous read runs sends its outputs and can be processed again; it stayed active until a restart.
 - A swait with an output whose `FLNK` names itself processes once; it ran without end.
 - swait: an "I/O Intr" record no longer writes its output for the first values its inputs get at the start of the IOC, as in C; it wrote a value made of the database file's, before autosave had restored them. With `OOPT` "On Change" the first write then comes when `VAL` changes.
+- swait: an I/O Intr record takes its input's value again after the input's CA server restarts, as in C. It could stay at the old value with SEVR INVALID until the input changed next, for good on a PV that never changes. 0.38.2 has the fault.
+- swait and sscan: a record that runs behind the completion of a put reads every value that the other IOC sent before it, as in C. A wait record's input or a scan's `P1CV` could still be an older one when it arrived just before the completion and its record had a lower `PRIO` than the one whose put completed, and rarely also with the same `PRIO`.
 - swait and sscan: their links are connected once the IOC runs, as in C, no longer during `iocInit` or a pause. `iocInit` and `iocRun` return with the links to records of the same IOC connected, after 1 s at the latest.
 - swait and sscan: a link to a PV of another IOC connects also when the program installs its CA client after it built the database; it stayed dead until a restart.
 - transform, dfanout, aSub, seq, scaler and scanparm take each output link and its value when that output is put, so an output changed by the one before it goes where C sends it.

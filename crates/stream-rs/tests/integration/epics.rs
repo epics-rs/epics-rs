@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+use epics_base_rs::runtime::task::{CallbackPriority, spawn_background, spawn_background_after};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
@@ -578,12 +578,18 @@ fn hold_band() -> mpsc::Sender<()> {
     release
 }
 
-/// Wait until the record's callback band has run what was asked of it.
-fn wait_band() {
+/// Wait until the record's callback band has run what is asked of it within
+/// `delay`.
+fn wait_band(delay: Duration) {
     let (ran_tx, ran) = mpsc::channel();
-    drop(spawn_background(CallbackPriority::Low, async move {
+    let ran_all = async move {
         let _ = ran_tx.send(());
-    }));
+    };
+    drop(spawn_background_after(
+        CallbackPriority::Low,
+        delay,
+        ran_all,
+    ));
     ran.recv_timeout(fact_budget::FACT_BUDGET)
         .expect("the callback band never got to its last request");
 }
@@ -786,6 +792,8 @@ async fn run_case(name: &str) {
         wait_lines(processed + 1 - drv);
         put_scan("I/O Intr").await;
         drop(restarting);
+        // absence-window: a `wait` that a later put did not cancel expires
+        wait_band(Duration::from_secs(1));
     }
     if has("pauserun") {
         let last = |line: &str| want.iter().rposition(|l| l == line);
@@ -801,7 +809,7 @@ async fn run_case(name: &str) {
     player.join().unwrap();
     epics_base_rs::runtime::log::errlog_flush();
     wait_lines(want.len() - errlog_want - drv);
-    wait_band();
+    wait_band(Duration::ZERO);
     stream_rs::error::set_stream_debug(0);
     epics_base_rs::runtime::log::errlog_flush();
 

@@ -109,17 +109,14 @@ impl SscanRecord {
             return false;
         };
         let found = matches!(event, LinkEvent::Ctrl(_));
-        let up = matches!(event, LinkEvent::Up { .. });
         let value = event.monitored();
+        let first = !self.links[li].is_valued();
         match self.links[li].apply(generation, event) {
             Some(Cb::Search) => self.pv_search_callback(own, li, found),
-            Some(Cb::PosMon) => self.pos_mon_callback(li, value),
+            Some(Cb::PosMon) => self.pos_mon_callback(li, value, first),
             Some(Cb::PosMonGet) => self.pos_mon_get_cb(li),
-            Some(Cb::Readback) => self.lpvt[li].valued = true,
             Some(Cb::Notify) => self.notify_callback(li),
             Some(Cb::UserGet) => self.user_get_callback(li),
-            // Still announced, the link has not taken it: an earlier link's.
-            None if up && !self.links[li].is_announced() => self.lpvt[li].valued = false,
             None => {}
         }
         more
@@ -180,11 +177,7 @@ impl SscanRecord {
             ca_type,
             scalar,
             search_callback: Some(Cb::Search),
-            monitor_callback: match link_type(li) {
-                LinkType::PositionerIn => Some(Cb::PosMon),
-                LinkType::Readback => Some(Cb::Readback),
-                _ => None,
-            },
+            monitor_callback: (li < R1_IN).then_some(Cb::PosMon),
         };
         let host = LinkHost {
             handle: &handle,
@@ -519,7 +512,7 @@ impl SscanRecord {
     /// Whether what link `li` reads came on the connection it has now. Until
     /// that has brought a value, it is an earlier one's.
     pub(crate) fn is_current(&self, li: usize) -> bool {
-        self.lpvt[li].valued && self.links[li].is_announced()
+        self.links[li].is_valued() && self.links[li].is_announced()
     }
 
     /// The positioner a scan waits for before it takes where it stands, and
@@ -556,9 +549,9 @@ impl SscanRecord {
     }
 
     /// C `posMonCallback`: positioner `li`'s value changed to `value`, which
-    /// is posted whatever the link has learned since.
-    fn pos_mon_callback(&mut self, li: usize, value: Option<f64>) {
-        let first = !std::mem::replace(&mut self.lpvt[li].valued, true);
+    /// is posted whatever the link has learned since; the `first` of its
+    /// connection may be what the scan waits for.
+    fn pos_mon_callback(&mut self, li: usize, value: Option<f64>, first: bool) {
         // A monitor of the PV the link was retargeted from, before the new
         // PV's search callback.
         if self.nv[li] & PV_NO_READ != 0 {
@@ -676,10 +669,7 @@ impl SscanRecord {
                 ));
                 self.send_get(li, n);
             }
-            UserGet::Out(n) => {
-                self.lpvt[li].get = UserGet::Answered(n);
-                self.lpvt[li].valued = true;
-            }
+            UserGet::Out(n) => self.lpvt[li].get = UserGet::Answered(n),
             UserGet::Again(n) => self.send_get(li, n),
             UserGet::Abandoned => {
                 self.lpvt[li].get = UserGet::None;
@@ -956,7 +946,7 @@ mod tests {
             with_sscan(&h, "SNAN", |s: &mut SscanRecord, _| {
                 for cv in [f64::NAN, -f64::NAN] {
                     s.pos[0].cv = cv;
-                    s.pos_mon_callback(0, None);
+                    s.pos_mon_callback(0, None, true);
                 }
             });
         })

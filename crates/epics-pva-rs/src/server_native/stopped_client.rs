@@ -50,7 +50,11 @@ fn desc() -> FieldDesc {
 }
 
 fn array(post: f64) -> PvField {
-    let elements = TypedScalarArray::Double(vec![post; ARRAY / 8].into());
+    array_of(ARRAY, post)
+}
+
+fn array_of(bytes: usize, post: f64) -> PvField {
+    let elements = TypedScalarArray::Double(vec![post; bytes / 8].into());
     let mut value = PvStructure::new("array_t");
     value.set("value", PvField::ScalarArrayTyped(elements));
     value.set("post", PvField::Scalar(ScalarValue::Double(post)));
@@ -232,9 +236,18 @@ impl<S> Served<S> {
         serve: impl FnOnce(DynSource, PvaServerConfig) -> (S, SocketAddr),
         send_timeout: Duration,
     ) -> Self {
+        Self::start_of(serve, send_timeout, ARRAY)
+    }
+
+    /// The source's array has `bytes`, until the first post.
+    fn start_of(
+        serve: impl FnOnce(DynSource, PvaServerConfig) -> (S, SocketAddr),
+        send_timeout: Duration,
+        bytes: usize,
+    ) -> Self {
         let (tx, closed) = std::sync::mpsc::channel();
         let source = Arc::new(Arrays {
-            now: array(0.0),
+            now: array_of(bytes, 0.0),
             monitors: Mutex::default(),
             ends: Mutex::default(),
             closed: tx,
@@ -326,12 +339,12 @@ impl<S> Served<S> {
         (client, execs)
     }
 
-    fn replies_nobody_reads(&self, command: Command, subcmd: u8) {
+    fn replies_nobody_reads(&self, command: Command, subcmd: u8, bytes: usize) {
         let (mut client, execs) = self.execs(command, subcmd, "ring");
         let since = large::since_now();
         client.send(&execs);
         // A block is up to twice the frame that grew it.
-        self.assert_held(client, &since, 2 * (send_budget() + 2 * ARRAY));
+        self.assert_held(client, &since, 2 * (send_budget() + 2 * bytes));
     }
 
     /// Every RPC is served when the channel closes, and few are answered.
@@ -436,7 +449,12 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
         (Command::Put, 0x40),
         (Command::Rpc, 0x00),
     ] {
-        start(Duration::from_secs(1)).replies_nobody_reads(command, subcmd);
+        // The second fills the budget alone, however much the system buffers.
+        for bytes in [ARRAY, ARRAY.max(2 * send_budget().next_power_of_two())] {
+            large::wait_for_none();
+            Served::start_of(&serve, Duration::from_secs(1), bytes)
+                .replies_nobody_reads(command, subcmd, bytes);
+        }
     }
 }
 

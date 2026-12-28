@@ -1200,10 +1200,15 @@ impl<E> OwedReply<'_, E>
 where
     E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
 {
-    /// Encode the reply, which has its turn from then on; its length.
-    async fn encode(&mut self) -> usize {
+    async fn come(&mut self) {
         if let UnsentReply::Waiting(_, turn) = &self.reply {
             turn.come().await;
+        }
+    }
+
+    /// Encode the reply, whose turn has come; its length.
+    fn encode(&mut self) -> usize {
+        if let UnsentReply::Waiting(..) = &self.reply {
             if let UnsentReply::Waiting(encode, turn) =
                 std::mem::replace(&mut self.reply, UnsentReply::Released)
             {
@@ -2154,13 +2159,25 @@ struct ReplyLine {
     after_poll: std::sync::atomic::AtomicBool,
     /// Has the marks that the updates posted for this connection go by.
     updates: Arc<QueueBudget>,
-    /// The bytes of the answers given and not written: the sum of the
-    /// [`LineBytes`], which alone move it.
-    held: Arc<std::sync::atomic::AtomicUsize>,
-    /// A read's reply is being encoded ahead of its turn: one at a time, so that
-    /// `held` passes `limit` by one of them.
+    held: Arc<HeldBytes>,
+    /// A read's reply is being encoded for the line: one at a time, so that `held`
+    /// passes its limit by one of them.
     encoding: tokio::sync::Mutex<()>,
+}
+
+/// The bytes of the answers given and not written: the sum of the
+/// [`LineBytes`], which alone move it.
+#[derive(Default)]
+struct HeldBytes {
+    sum: std::sync::atomic::AtomicUsize,
     limit: usize,
+    room: epics_base_rs::runtime::sync::AtomicWaker,
+}
+
+impl HeldBytes {
+    fn has_room(&self) -> bool {
+        self.sum.load(Ordering::Relaxed) < self.limit
+    }
 }
 
 #[derive(Default)]
@@ -2226,7 +2243,7 @@ struct HeldAnswer {
 /// until the writer has written and freed it ([`WriteBatch::reset`]); dropping
 /// them anywhere returns them once.
 struct LineBytes {
-    held: Arc<std::sync::atomic::AtomicUsize>,
+    held: Arc<HeldBytes>,
     bytes: usize,
 }
 
@@ -2238,7 +2255,9 @@ impl LineBytes {
 
 impl Drop for LineBytes {
     fn drop(&mut self) {
-        self.held.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.held.sum.fetch_sub(self.bytes, Ordering::Relaxed) >= self.held.limit {
+            self.held.room.wake();
+        }
     }
 }
 
@@ -2522,7 +2541,7 @@ impl WaitingReplies {
 impl ReplyLine {
     fn hold(&self, answer: Answer) -> HeldAnswer {
         let bytes = answer.held();
-        self.held.fetch_add(bytes, Ordering::Relaxed);
+        self.held.sum.fetch_add(bytes, Ordering::Relaxed);
         let held = self.held.clone();
         HeldAnswer {
             answer,
@@ -2533,7 +2552,7 @@ impl ReplyLine {
     /// Whether `op` may have another answer. A full line first drops those that
     /// no op waits for.
     fn make_room(&self, op: u64) -> bool {
-        if self.held.load(Ordering::Relaxed) < self.limit {
+        if self.held.has_room() {
             return true;
         }
         let mut line = self.waiting.lock();
@@ -2546,7 +2565,7 @@ impl ReplyLine {
         let mut all = due.chain(numbered).chain(answers);
         let has_one = all.any(|answer| answer.op == Some(op));
         drop(line);
-        !has_one || self.held.load(Ordering::Relaxed) < self.limit
+        !has_one || self.held.has_room()
     }
 }
 
@@ -2586,7 +2605,7 @@ impl HostQueue {
     /// The client no longer waits for the answers of `op`. Those still in line
     /// are dropped; one that has left it is sent, if there is room.
     fn take_back(&self, op: u64) {
-        if self.replies.held.load(Ordering::Relaxed) == 0 {
+        if self.replies.held.sum.load(Ordering::Relaxed) == 0 {
             return;
         }
         let has = |answer: &Answer| answer.op == Some(op);
@@ -6217,6 +6236,10 @@ impl TxBudget {
             .map_err(|_closed| ())
     }
 
+    fn has_room(&self) -> bool {
+        self.sem.available_permits() > 0
+    }
+
     fn acquire_now(&self, len: usize) -> Option<TxBytes> {
         self.sem
             .clone()
@@ -6646,6 +6669,21 @@ impl SrvTx {
         Some(ReplyPermit { slot, frame, turn })
     }
 
+    /// Wait for room in the line or in `rx`. A reply whose turn has come may not
+    /// wait for the line alone: what is laid there behind it leaves after it.
+    async fn room_for_reply(&self) {
+        let line = &self.host.replies.held;
+        let mut in_rx = std::pin::pin!(self.budget.acquire(1));
+        std::future::poll_fn(|cx| {
+            line.room.register(cx.waker());
+            if line.has_room() || in_rx.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
     /// [`Self::reserve_rx`], if neither bound has to be waited for.
     fn reserve_rx_now(&self, len: usize) -> Option<RxSlot<'_>> {
         let tx = self.rx_sender()?;
@@ -6667,7 +6705,7 @@ impl SrvTx {
     ) {
         let mut line = self.host.replies.waiting.lock();
         let goes_next = line.due.is_empty() && line.is_clear();
-        if goes_next && matches!(body, AnswerBody::Rpc(_)) {
+        if goes_next && matches!(body, AnswerBody::Rpc(_)) && self.budget.has_room() {
             let encode = || body.encode(|| self.frame());
             body = AnswerBody::Encoded(parking_lot::MutexGuard::unlocked(&mut line, encode));
         }
@@ -7033,7 +7071,10 @@ impl HostQueue {
             }),
             written: Default::default(),
             replies: ReplyLine {
-                limit: answers,
+                held: Arc::new(HeldBytes {
+                    limit: answers,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         }
@@ -8057,6 +8098,7 @@ impl ExecPermit<'_> {
 }
 
 /// Whose answer it is ([`Answer`]).
+#[derive(Clone, Copy)]
 struct AnswerKey {
     sid: u32,
     ioid: u32,
@@ -8139,7 +8181,9 @@ impl ChannelTx {
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
         let (encode, turn) = match reply {
-            UnsentReply::Waiting(encode, turn) if turn.has_come() => (encode, turn),
+            UnsentReply::Waiting(encode, turn) if self.tx.budget.has_room() && turn.has_come() => {
+                (encode, turn)
+            }
             reply => return Err(reply),
         };
         let reply = encode(&self.tx);
@@ -8163,7 +8207,7 @@ impl ChannelTx {
             return Err(reply);
         };
         let line = &self.tx.host.replies;
-        if line.held.load(Ordering::Relaxed) >= line.limit {
+        if !line.held.has_room() {
             return Err(UnsentReply::Waiting(encode, turn));
         }
         let reply = encode(&self.tx);
@@ -8205,18 +8249,26 @@ impl ChannelTx {
             Ok((reply, slot, turn)) => (reply, Some(slot), turn),
             Err(reply) => {
                 let mut owed = OwedReply { tx: self, reply };
-                if let Some(of) = of {
+                for its_turn in [false, true] {
+                    if its_turn {
+                        owed.come().await;
+                    }
+                    let Some(of) = of else { continue };
                     let encoding = &self.tx.host.replies.encoding;
                     let _one = match encoding.try_lock() {
                         Ok(one) => one,
                         Err(_) => encoding.lock().await,
                     };
+                    if its_turn {
+                        self.tx.room_for_reply().await;
+                    }
                     match self.lay_reply(owed.into_reply(), of) {
                         Ok((ok, turn)) => return (ok, turn.map(ExecPermit::Line)),
                         Err(reply) => owed = OwedReply { tx: self, reply },
                     }
                 }
-                let len = owed.encode().await;
+                drop(self.tx.budget.acquire(1).await);
+                let len = owed.encode();
                 let slot = self.tx.reserve_rx(len).await;
                 let (reply, turn) = owed.release();
                 (reply, slot.ok(), turn)
@@ -26878,12 +26930,15 @@ mod put_answer_line_tests {
         host.join(answer(1, 2), true);
         let waits = host.join(answer(1, 1), false).unwrap();
         host.take_back(1);
-        assert_eq!(line.held.load(Ordering::Relaxed), 2 * answer(1, 1).held());
+        assert_eq!(
+            line.held.sum.load(Ordering::Relaxed),
+            2 * answer(1, 1).held()
+        );
         host.updates_delivered(waits);
         drop(turn);
         let left: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
         assert_eq!(left, [1, 2]);
-        assert_eq!(line.held.load(Ordering::Relaxed), 0);
+        assert_eq!(line.held.sum.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -26926,7 +26981,10 @@ mod put_answer_line_tests {
         }
         host.take_back(1);
         assert!(line.make_room(1));
-        assert_eq!(line.held.load(Ordering::Relaxed), 2 * answer(1, 1).held());
+        assert_eq!(
+            line.held.sum.load(Ordering::Relaxed),
+            2 * answer(1, 1).held()
+        );
         for _ in 0..3 {
             host.join(answer(1, 1), true);
             host.take_back(1);
@@ -26934,7 +26992,7 @@ mod put_answer_line_tests {
         }
         let left: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
         assert_eq!(left, [2]);
-        assert_eq!(line.held.load(Ordering::Relaxed), 0);
+        assert_eq!(line.held.sum.load(Ordering::Relaxed), 0);
     }
 
     /// The last request of an op may leave its answer in line when the next op
@@ -27058,16 +27116,16 @@ mod reply_order_tests {
         /// its task.
         fn fill_line(&self) -> LineBytes {
             let line = &self.tx.tx.host.replies;
-            line.held.fetch_add(line.limit, Ordering::Relaxed);
+            line.held.sum.fetch_add(line.held.limit, Ordering::Relaxed);
             LineBytes {
                 held: line.held.clone(),
-                bytes: line.limit,
+                bytes: line.held.limit,
             }
         }
 
         /// The bytes of the answers given and not written.
         fn held(&self) -> usize {
-            self.tx.tx.host.replies.held.load(Ordering::Relaxed)
+            self.tx.tx.host.replies.held.sum.load(Ordering::Relaxed)
         }
 
         fn guard(&self, id: u16) -> ExecFinishGuard {
@@ -27936,6 +27994,42 @@ mod reply_order_tests {
         wire.reply(first, 1);
         assert_eq!(wire.written_now().await, [1, 2, 3]);
         assert_eq!(wire.held(), 0);
+    }
+
+    /// The line and the writer's queue are full as its turn has come.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_is_encoded_once_either_store_has_room() {
+        use std::sync::atomic::AtomicBool;
+        for line_first in [true, false] {
+            let mut wire = Wire::new(8);
+            let mut line = Some(wire.fill_line());
+            let mut queue = wire.tx.tx.budget.acquire_now(usize::MAX);
+            assert!(queue.is_some());
+            let [encoded, woken] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+            let set = |flag: &Arc<AtomicBool>| {
+                let flag = flag.clone();
+                move || flag.store(true, Ordering::Relaxed)
+            };
+            let waker = Waker::from(Arc::new(Meanwhile(set(&woken))));
+            let mut cx = Context::from_waker(&waker);
+            let (guard, tx, turn, encodes) =
+                (wire.guard(1), wire.tx.clone(), wire.read(), set(&encoded));
+            let mut reply = Box::pin(guard.reply(&tx, turn, move |_| {
+                encodes();
+                ExecReply::done(frame(1))
+            }));
+            assert!(reply.as_mut().poll(&mut cx).is_pending());
+            if line_first {
+                line = None;
+            } else {
+                queue = None;
+            }
+            assert!(woken.load(Ordering::Relaxed));
+            assert!(!encoded.load(Ordering::Relaxed));
+            assert!(reply.as_mut().poll(&mut cx).is_ready());
+            drop((line, queue));
+            assert_eq!(wire.written_now().await, [1]);
+        }
     }
 
     /// Another that is being encoded costs a reply no place in the line.
@@ -30178,7 +30272,8 @@ mod bfr15_tests {
             srv_tx,
             crate::server_native::peers::ChannelStat::new(String::new()),
         );
-        chan_tx.send(vec![0u8; LEN / 2]).await.expect("a frame");
+        // It leaves room, but not for a whole reply.
+        chan_tx.send(vec![0u8]).await.expect("a frame");
         let encoded = Arc::new(AtomicUsize::new(0));
         let reply = || {
             let (chan_tx, encoded) = (chan_tx.clone(), encoded.clone());

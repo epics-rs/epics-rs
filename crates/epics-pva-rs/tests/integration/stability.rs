@@ -35,7 +35,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(tokio_backend)]
-use tokio::sync::{Mutex, mpsc};
+use epics_base_rs::runtime::sync::mpsc;
+#[cfg(tokio_backend)]
+use tokio::sync::Mutex;
 
 #[cfg(tokio_backend)]
 use epics_pva_rs::client_native::context::PvaClient;

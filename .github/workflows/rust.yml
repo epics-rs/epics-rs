@@ -34,6 +34,16 @@ jobs:
         python3 -c 'import os; os.close(os.openpty()[0])'
         python3 -c 'import socket; s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(("::1", 0)); s.sendto(b"x", s.getsockname())'
         ip -4 -o addr show scope global up | grep -q .
+    # epics-pva-rs's `test_netns` tests make interfaces of their own in an
+    # unprivileged network namespace, which Ubuntu's AppArmor refuses; with the
+    # variable set they fail then, instead of skipping.
+    - name: Network namespaces for the tests
+      run: |
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        unshare -rn sh -ec 'ip link set lo up; ip link add d0 type dummy; ip link add v0 type veth'
+        echo TEST_NETNS_REQUIRED=1 >> "$GITHUB_ENV"
     - name: Format
       run: cargo fmt --all -- --check
     # Cargo registry + target cache. Placed after the toolchain step
@@ -123,6 +133,16 @@ jobs:
         python3 -c 'import os; os.close(os.openpty()[0])'
         python3 -c 'import socket; s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(("::1", 0)); s.sendto(b"x", s.getsockname())'
         ip -4 -o addr show scope global up | grep -q .
+    # epics-pva-rs's `test_netns` tests make interfaces of their own in an
+    # unprivileged network namespace, which Ubuntu's AppArmor refuses; with the
+    # variable set they fail then, instead of skipping.
+    - name: Network namespaces for the tests
+      run: |
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        unshare -rn sh -ec 'ip link set lo up; ip link add d0 type dummy; ip link add v0 type veth'
+        echo TEST_NETNS_REQUIRED=1 >> "$GITHUB_ENV"
     # epics-oracle-rs boots the compiled C `softIoc` for ground truth and fails
     # loudly (by design) without the C EPICS tree, which no runner has.
     - name: Every feature-gated test, compiled and run
@@ -210,6 +230,16 @@ jobs:
         python3 -c 'import os; os.close(os.openpty()[0])'
         python3 -c 'import socket; s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(("::1", 0)); s.sendto(b"x", s.getsockname())'
         ip -4 -o addr show scope global up | grep -q .
+    # epics-pva-rs's `test_netns` tests make interfaces of their own in an
+    # unprivileged network namespace, which Ubuntu's AppArmor refuses; with the
+    # variable set they fail then, instead of skipping.
+    - name: Network namespaces for the tests
+      run: |
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        unshare -rn sh -ec 'ip link set lo up; ip link add d0 type dummy; ip link add v0 type veth'
+        echo TEST_NETNS_REQUIRED=1 >> "$GITHUB_ENV"
     - name: The exec backend is what this job actually built
       run: cargo nextest run --profile ci --workspace -E 'binary(integration) & test(/^rtems_exec_model_gate::/)'
     - name: Workspace on the exec backend

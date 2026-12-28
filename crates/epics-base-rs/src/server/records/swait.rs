@@ -310,6 +310,11 @@ pub struct SwaitRecord {
     // gate and runs against the frozen VAL.
     #[state]
     fetch_failed: bool,
+    /// The input the last pass had no value of. An I/O Intr record passes again
+    /// when that has come, whatever the input's INxP: C leaves such a record in
+    /// alarm until another input changes.
+    #[state]
+    missing: Option<usize>,
     // Simulation mode — C `swaitRecord.dbd:497-517` (SIOL, SVAL, SIML, SIMM,
     // SIMS) and `swaitRecord.c:402-422`. The record had none of these fields, so
     // a swait could not be put into simulation at all: SIMM was unreadable and
@@ -428,6 +433,7 @@ impl Default for SwaitRecord {
             status_posts: 0,
             name_posts: 0,
             fetch_failed: false,
+            missing: None,
             siml: PvString::new(),
             simm: 0,
             siol: PvString::new(),
@@ -690,9 +696,11 @@ impl SwaitRecord {
             Queued::Link(li, generation, event, admitted) => (li, generation, event, admitted),
             Queued::OwedPass => return self.take_owed_pass(),
         };
+        let found = matches!(event, LinkEvent::Ctrl(_));
+        let value = event.monitored();
         match self.links[li].apply(generation, event) {
-            Some(Cb::Search) => self.pv_search_callback(li),
-            Some(Cb::Input) if admitted && self.input_changed(li, scan) => {
+            Some(Cb::Search) => self.pv_search_callback(li, found),
+            Some(Cb::Input) if admitted && self.input_changed(li, value, scan) => {
                 return Owes::Process;
             }
             Some(Cb::Notify) => {
@@ -727,16 +735,25 @@ impl SwaitRecord {
 
     /// C `inputChanged` and the `ioIntProcess` it requests
     /// (swaitRecord.c:818-900), one lock hold here: on an I/O Intr record an
-    /// INxP input takes the monitored value, and the record processes, or
-    /// owes a process once the ODLY wait ends.
-    fn input_changed(&mut self, li: usize, scan: ScanType) -> bool {
-        if scan != ScanType::IoIntr || self.inp_passive[li] == 0 {
+    /// INxP input takes the monitored value, each its own as from `monitorQ`,
+    /// and the record processes, or owes a process once the ODLY wait ends.
+    /// Not with a value ahead of its link's connect, of which the pass would
+    /// have none: it comes again behind that.
+    fn input_changed(&mut self, li: usize, value: Option<f64>, scan: ScanType) -> bool {
+        if scan != ScanType::IoIntr {
             return false;
         }
-        let Some(&[v]) = self.links[li].get(1) else {
+        let Some(value) = value else {
             return false;
         };
-        self.num_vals[li] = v;
+        if self.inp_passive[li] != 0 {
+            self.num_vals[li] = value;
+        } else if self.missing != Some(li) {
+            return false;
+        }
+        if self.input(li, true).is_none() {
+            return false;
+        }
         let pass = match self.links[li].start_of_value(&self.links[OUT_INDEX]) {
             Some(start) => InputPass::Start(start),
             None => InputPass::Changed,
@@ -749,13 +766,10 @@ impl SwaitRecord {
         true
     }
 
-    /// C `pvSearchCallback` (swaitRecord.c:976-1000).
-    fn pv_search_callback(&mut self, li: usize) {
-        let status = if self.links[li].connection_status() == 0 {
-            SWAIT_PV_OK
-        } else {
-            SWAIT_PV_NC
-        };
+    /// C `pvSearchCallback` (swaitRecord.c:976-1000), called with what the
+    /// link learned then, which may have changed since.
+    fn pv_search_callback(&mut self, li: usize, found: bool) {
+        let status = if found { SWAIT_PV_OK } else { SWAIT_PV_NC };
         if self.pv_status[li] != status {
             self.pv_status[li] = status;
             self.status_posts |= 1 << li;
@@ -773,8 +787,12 @@ impl SwaitRecord {
     /// lacks one: C finds OUT not yet searched for. Here it is connected by
     /// then, for a pass somebody asks for.
     fn exec_output(&mut self, pass: Option<InputPass>) -> bool {
-        let no_dol = self.dopt != 0
-            && (self.pv_status[DOL_INDEX] == SWAIT_PV_NC || self.links[DOL_INDEX].first_due());
+        let dol = if self.dopt != 0 {
+            self.links[DOL_INDEX].current()
+        } else {
+            None
+        };
+        let no_dol = self.dopt != 0 && self.pv_status[DOL_INDEX] != SWAIT_NO_PV && dol.is_none();
         let start = match pass {
             Some(InputPass::Start(at)) => Some(at),
             Some(InputPass::Changed) | None if !no_dol => None,
@@ -785,12 +803,10 @@ impl SwaitRecord {
         // ahead of `monitor()` (`:475`), so the FLNK target reads this VAL with
         // the last cycle's SEVR, STAT and TIME. The cycle's tail runs it after
         // the posts, as the put callback's comes after them. Not copied.
-        self.fwd_link = withheld || self.pv_status[OUT_INDEX] != SWAIT_PV_OK;
+        self.fwd_link = withheld || !self.links[OUT_INDEX].is_ready();
         if !self.fwd_link {
             let value = if self.dopt != 0 {
-                if self.pv_status[DOL_INDEX] == SWAIT_PV_OK
-                    && let Some(&[v]) = self.links[DOL_INDEX].get(1)
-                {
+                if let Some(v) = dol {
                     self.dold_post |= v != self.dold;
                     self.dold = v;
                 }
@@ -798,8 +814,13 @@ impl SwaitRecord {
             } else {
                 self.val
             };
-            if self.links[OUT_INDEX].put_callback(value, Cb::Notify) == NOTIFY_IN_PROGRESS {
-                self.links[OUT_INDEX].put(value);
+            match self.links[OUT_INDEX].put_callback(value, Cb::Notify) {
+                NOTIFY_IN_PROGRESS => {
+                    self.links[OUT_INDEX].put(value);
+                }
+                // The channel has closed since.
+                -1 => self.fwd_link = true,
+                _ => {}
             }
         }
         withheld
@@ -807,29 +828,28 @@ impl SwaitRecord {
 
     /// C `fetch_values` (swaitRecord.c:686-705): a `PV_NC` input, or a
     /// `PV_OK` one whose `recDynLinkGet` fails, fails the fetch at once; a
-    /// `NO_PV` input keeps its value, as an I/O Intr record's INxP input
-    /// keeps the one its monitor brought.
-    fn fetch_values(&mut self) -> bool {
+    /// `NO_PV` input keeps its value. `Err` is the input that failed it.
+    fn fetch_values(&mut self) -> Result<(), usize> {
         for i in 0..DOL_INDEX {
-            match self.pv_status[i] {
-                SWAIT_PV_NC => return false,
-                SWAIT_PV_OK if self.io_intr && self.inp_passive[i] != 0 => {}
-                SWAIT_PV_OK => match self.links[i].get(1) {
-                    Some(&[v]) => self.num_vals[i] = v,
-                    Some(_) => {}
-                    None => return false,
-                },
-                _ => {}
+            if self.pv_status[i] != SWAIT_NO_PV {
+                self.num_vals[i] = self.input(i, self.io_intr).ok_or(i)?;
             }
         }
-        true
+        Ok(())
     }
 
-    /// An input of this pass has had no value. One that is connected ahead of
-    /// its first reads as 0, as in C.
-    fn unread(&self) -> bool {
-        self.fetch_failed
-            || !self.simulation_active && self.links[..DOL_INDEX].iter().any(RecDynLink::first_due)
+    /// What a pass has from the link of input `i`: an I/O Intr record's INxP
+    /// input the value its monitor brought, as both that and the link's status
+    /// are the callbacks' to set. A link has no value until its present
+    /// connection has brought one: C reads 0 from a channel ahead of its first
+    /// event, after every reconnect too.
+    fn input(&self, i: usize, io_intr: bool) -> Option<f64> {
+        if io_intr && self.inp_passive[i] != 0 {
+            let valued = self.pv_status[i] == SWAIT_PV_OK && self.links[i].is_valued();
+            valued.then_some(self.num_vals[i])
+        } else {
+            self.links[i].current()
+        }
     }
 }
 
@@ -1465,7 +1485,12 @@ impl Record for SwaitRecord {
         // holds SVAL and SIMM_ALARM is already raised (both by the framework's
         // simulation owner). No calc runs, so no CALC_ALARM — and none can leak
         // in from an earlier failed cycle, because `check_alarms` consumed it.
-        self.fetch_failed = !self.simulation_active && !self.fetch_values();
+        self.missing = if self.simulation_active {
+            None
+        } else {
+            self.fetch_values().err()
+        };
+        self.fetch_failed = self.missing.is_some();
         if !self.simulation_active && !self.fetch_failed {
             // C `swaitRecord.c:409-410` — inside that gate, `calcPerform` runs
             // unconditionally, and a -1 is CALC_ALARM/INVALID with VAL left
@@ -1495,7 +1520,7 @@ impl Record for SwaitRecord {
         // C `schedOutput` (swaitRecord.c:719-729) without ODLY: `execOutput`
         // at once, ahead of the OVAL update.
         let pass = match self.input_pass.take() {
-            Some(InputPass::Changed) | None if self.unread() => Some(InputPass::Unread),
+            Some(InputPass::Changed) | None if self.fetch_failed => Some(InputPass::Unread),
             asked => asked,
         };
         let delayed = self.odly > 0.0;

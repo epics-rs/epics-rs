@@ -23,6 +23,7 @@ use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
 use epics_base_rs::runtime::time::{deadline_from_now, duration_from_secs, thread_sleep_quantum};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::exit;
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::buffer::StreamBuffer;
@@ -1433,11 +1434,12 @@ impl Inner {
         // An I/O Intr record has its input by callback alone. Where the port
         // calls back what it reads, a read of the `@init` gives a copy, or
         // what the read of another left above the driver, and waits on for the
-        // answer until this.
-        let copied = (!poll && client.keeps_old_input() && port.calls_back_octets())
-            .then(|| deadline_from_now(duration_from_secs(timeout)));
+        // answer.
+        let copied = !poll && client.keeps_old_input() && port.calls_back_octets();
         let mut wait_for_reply = true;
         let mut drains = false;
+        // ReplyTimeout from here, then ReadTimeout from the last input.
+        let mut end = deadline_from_now(duration_from_secs(timeout));
         loop {
             let mut read_more: isize = 0;
             let mut ignored = false;
@@ -1470,16 +1472,18 @@ impl Inner {
             let awaited = io_action == IoAction::Read && !superseded;
             let own = awaited && !heard;
             // Some drivers, as the UDP server port's, never time out: a read
-            // of nothing is a success there. It ends a read that no `in` waits
-            // for or whose `in` has input to take first, and the `@init`'s
-            // behind a copy once its time is over. Any other `in` waits on, as
-            // in C.
-            if status == AsynStatus::Success
-                && buffer.is_empty()
-                && eom_reason.is_empty()
-                && (!awaited || drains || copied.is_some() && timeout == 0.0)
-            {
-                status = AsynStatus::Timeout;
+            // of nothing is a success there. The `in` that waits looks again
+            // until its time is over, where C's looks for ever and keeps the
+            // port. A process that ends waits for the port.
+            if status == AsynStatus::Success && buffer.is_empty() && eom_reason.is_empty() {
+                let waits = own && connected;
+                if waits && Instant::now() < end && !exit::begun() {
+                    timeout = secs_until(end);
+                    continue;
+                }
+                if waits || !awaited || drains {
+                    status = AsynStatus::Timeout;
+                }
             }
             let received = buffer.len() as isize - taken_back as isize;
             let drained = drains && status == AsynStatus::Timeout;
@@ -1515,13 +1519,13 @@ impl Inner {
                 status = AsynStatus::Success;
                 silent = timeout;
             }
-            if copied.is_some() && status != AsynStatus::Success {
+            if copied && status != AsynStatus::Success {
                 buffer.clear();
             }
-            let copy = copied.filter(|_| own && status == AsynStatus::Success);
+            let copy = copied && own && status == AsynStatus::Success;
             match status {
                 AsynStatus::Success => {
-                    if !own || copy.is_some() {
+                    if !own || copy {
                         debug!(
                             format!(
                                 "AsynDriverInterface::readHandler({}): AsyncRead poll: \
@@ -1743,15 +1747,18 @@ impl Inner {
                 self.client_name
             ));
             let left = secs(read_timeout_ms) - silent;
-            timeout = match (copy, self.state.lock().stands(wait)) {
+            timeout = match self.state.lock().stands(wait) {
                 _ if drains => 0.0,
-                (Some(due), _) => secs_until(due),
-                (None, Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due)) => {
+                Wait::Open(None) if ignored && awaited => secs_until(end),
+                Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due) => {
                     left.min(secs_until(due))
                 }
                 _ => left,
             };
             wait_for_reply = false;
+            if !drains {
+                end = deadline_from_now(duration_from_secs(timeout));
+            }
         }
 
         // restore original EOS. C restores only when the old terminator
@@ -2892,11 +2899,49 @@ mod tests {
         }
     }
 
+    /// A device whose driver calls back its one reply. Its record has input to
+    /// take until the second read; the others tell their time.
+    struct CallsBack {
+        base: PortDriverBase,
+        input: Mutex<mpsc::Receiver<Arc<()>>>,
+        taken: Option<Arc<()>>,
+        times: Mutex<mpsc::Sender<Duration>>,
+    }
+
+    impl PortDriver for CallsBack {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn calls_back_octets(&self) -> bool {
+            true
+        }
+        fn read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+            if self.taken.take().is_none() {
+                let _ = self.times.lock().send(user.timeout.unwrap());
+                if let Ok(input) = self.input.lock().recv() {
+                    self.taken = Some(input);
+                    buf[0] = b'7';
+                    return OctetReadResult::ok(1, EomReason::END);
+                }
+            }
+            let mut read = OctetReadResult::ok(0, EomReason::empty());
+            read.status = Err(AsynError::Status {
+                status: AsynStatus::Timeout,
+                message: "no input".into(),
+            });
+            read
+        }
+    }
+
     /// A record that hears how its reads end, and what waits for it to take
     /// its input when the test says so.
     struct Reads {
         ends: Mutex<mpsc::Sender<StreamIoStatus>>,
         behind: Mutex<Vec<DriverCallback>>,
+        keeps_old_input: bool,
         /// Runs once as a driver's callback asks for the terminator.
         asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -2907,6 +2952,7 @@ mod tests {
             let reads = Self {
                 ends: Mutex::new(ends),
                 behind: Mutex::default(),
+                keeps_old_input: false,
                 asked: Mutex::default(),
             };
             (Arc::new(reads), ended)
@@ -2923,6 +2969,9 @@ mod tests {
         fn read_callback(&self, status: StreamIoStatus, _: ReadInput<'_>) -> isize {
             let _ = self.ends.lock().send(status);
             0
+        }
+        fn keeps_old_input(&self) -> bool {
+            self.keeps_old_input
         }
         fn in_terminator_defined(&self) -> bool {
             let asked = self.asked.lock().take();
@@ -2998,6 +3047,39 @@ mod tests {
         let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
         let ends: Vec<_> = ended.try_iter().collect();
         assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
+    }
+
+    /// The input that stands before the answer of an `in` is taken while the
+    /// port is read empty: the answer still has all of its time.
+    #[test]
+    fn an_in_reads_on_for_its_answer_as_its_record_takes_older_input() {
+        reads_on_as_its_record_takes_older_input("OLDER_INPUT", false);
+        reads_on_as_its_record_takes_older_input("OLDER_INPUT_INIT", true);
+    }
+
+    fn reads_on_as_its_record_takes_older_input(port: &'static str, keeps_old_input: bool) {
+        let (gives, input) = mpsc::channel();
+        let (times, time) = mpsc::channel();
+        let _port = connected_port(port, |base| CallsBack {
+            base,
+            input: Mutex::new(input),
+            taken: None,
+            times: Mutex::new(times),
+        });
+        let (mut reads, _) = Reads::new();
+        Arc::get_mut(&mut reads).unwrap().keeps_old_input = keeps_old_input;
+        let client: Arc<dyn Client> = reads;
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
+        });
+        assert!(inner.connect_to_bus(port, 0));
+        assert!(inner.read_request(1_000_000, 1_000, 0, IoAction::Read, |_| ()));
+        let time = || time.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!(time(), Duration::from_secs(1000));
+        gives.send(inner.state.lock().landing.clone()).unwrap();
+        drop(gives);
+        let rest = time();
+        assert!(rest > Duration::from_secs(500), "{port}: {rest:?}");
     }
 
     /// A driver's callback begins during the read of an `in` and is on its

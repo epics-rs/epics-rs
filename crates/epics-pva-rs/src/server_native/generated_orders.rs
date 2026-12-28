@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::crossed_exec::op;
 use super::read_race::{Client, driven_with_buffers, nt_scalar, op_reply};
@@ -21,6 +22,7 @@ use crate::server_native::config::PvaServerConfig;
 use crate::server_native::driver::DriverKind;
 use crate::server_native::source::DynSource;
 use crate::server_native::{SharedPV, SharedSource};
+use epics_libcom_rs::runtime::time::deadline_from_now;
 
 const LE: crate::proto::ByteOrder = crate::proto::ByteOrder::Little;
 const SEEDS: std::ops::Range<u64> = 0..32;
@@ -30,9 +32,9 @@ const IOIDS: u32 = 16;
 /// The GET that ends a round.
 const FENCE: u32 = 99;
 const LAST: u8 = 0x10;
-/// For how many looks a client that reads nothing waits for its PUTs to run:
-/// they may wait for it in turn.
-const STALL: usize = 20_000;
+/// How long a client that reads nothing waits for its PUTs to run: they may wait
+/// for it in turn. The server's `send_timeout` ends a longer stall.
+const STALL: Duration = Duration::from_millis(50);
 
 /// splitmix64
 pub(super) struct Dice(pub(super) u64);
@@ -651,10 +653,10 @@ fn a_generated_order(mut client: Client, counters: &Arc<Counters>, dice: &mut Di
         let mut slow = if reads == 1 { 200 } else { 0 };
         if reads == 0 {
             let run = || (session.sure.iter()).all(|tag| counters.posted.lock().contains_key(tag));
-            let _ = (0..STALL).find(|_| {
+            let over = deadline_from_now(STALL);
+            while !run() && Instant::now() < over {
                 std::thread::yield_now();
-                run()
-            });
+            }
         }
         while session.owed() {
             session.next(&mut client, counters);

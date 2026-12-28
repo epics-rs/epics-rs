@@ -51,9 +51,9 @@ call. No caller passes a duration.
 
 A mock that reads with `set_read_timeout(30 ms)` and reads on can lose a
 request on Windows: the `recv` that `SO_RCVTIMEO` cancels may take with it the
-bytes that arrive at that moment. `with_read_timeout(&socket, wait)` puts the
-wait on a peek and reads only what has arrived. A read whose expiry fails the
-test needs none of this.
+bytes that arrive at that moment, and may end in error 997 in place of a
+timeout. `with_read_timeout(&socket, wait)` waits in a `poll` and reads only what
+has arrived. A read whose expiry fails the test needs none of this.
 
 ## Not covered
 

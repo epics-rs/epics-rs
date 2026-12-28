@@ -1709,7 +1709,7 @@ mod tests {
         let names = ["CLI:HELD".into()];
         let channel = client.create_channel("CLI:HELD");
         let connected = channel.clone();
-        let (seen, mut pended) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, mut pended) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _monitor = channel
             .subscribe_callback(crate::protocol::DBE_VALUE, move |_| {
                 let _ = seen.send(

@@ -137,7 +137,7 @@ async fn a_blocked_connect_callback_leaves_another_client_answering() {
         .timeout(FACT_BUDGET)
         .build();
 
-    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (entered_tx, mut entered) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     // Dropping `release` lets the callback return.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Mutex::new(held);

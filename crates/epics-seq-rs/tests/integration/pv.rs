@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision, RunOutcome, ServerInitArgs};
 use epics_base_rs::server::iocsh::registry::{
@@ -16,7 +17,6 @@ use epics_ca_rs::server::{RsrvServing, rsrv_init};
 use epics_seq_rs::pv::{PvEvent, PvEventType, PvSystem, PvVar};
 use epics_seq_rs::{PvSevr, PvStat, PvType};
 use named_port::HeldPort;
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Ev {

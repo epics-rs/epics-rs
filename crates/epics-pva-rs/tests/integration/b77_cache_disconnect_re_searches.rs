@@ -54,7 +54,10 @@ enum Ev {
     Value(f64),
 }
 
-async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ev>, what: &str) -> Ev {
+async fn next(
+    rx: &mut epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Ev>,
+    what: &str,
+) -> Ev {
     tokio::time::timeout(FACT_BUDGET, rx.recv())
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
@@ -74,7 +77,7 @@ async fn a_monitor_runs_again_after_its_channel_is_disconnected_from_the_cache()
         .timeout(FACT_BUDGET)
         .build();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let tx_conn = tx.clone();
     let handle = client
         .pvmonitor_handle(

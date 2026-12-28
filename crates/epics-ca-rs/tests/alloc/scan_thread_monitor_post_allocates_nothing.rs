@@ -142,7 +142,10 @@ const DBR_CTRL_DOUBLE: u16 = 34;
 
 /// A `DBR_CTRL_DOUBLE`, `DBE_VALUE` monitor spoken on the wire, the type the
 /// client library does not subscribe with. Yields `(precision, value)`.
-async fn ctrl_monitor(port: u16, name: &str) -> tokio::sync::mpsc::UnboundedReceiver<(i16, f64)> {
+async fn ctrl_monitor(
+    port: u16,
+    name: &str,
+) -> epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<(i16, f64)> {
     let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -179,7 +182,7 @@ async fn ctrl_monitor(port: u16, name: &str) -> tokio::sync::mpsc::UnboundedRece
     out.extend_from_slice(&[0u8; 2]);
     sock.write_all(&out).await.expect("event add");
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let (hdr, body) = next_frame(&mut sock, &mut acc).await;

@@ -79,7 +79,7 @@ async fn member_moves(alias: bool, gap: bool) {
     }
     let (_server, client) = serve(&db, GROUP).await;
 
-    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = client.pvmonitor_events(
         "G",
         None,

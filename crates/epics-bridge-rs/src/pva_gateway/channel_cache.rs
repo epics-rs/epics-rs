@@ -7117,16 +7117,19 @@ mod tests {
         let window = Duration::from_millis(200);
         let mut admission = Box::pin(cache.admit_connection("US:ABSENT", window));
         let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        let mut ended = 0;
+        assert!(still_pending(&mut admission).await);
+        assert!(
+            cache.drop_entry("US:ABSENT").await,
+            "no hold ended under the admission"
+        );
         let refused = loop {
             assert!(Instant::now() < deadline, "each end gave a new window");
             let step = window / 4;
             match epics_base_rs::runtime::task::timeout(step, &mut admission).await {
                 Ok(admitted) => break admitted,
-                Err(_) => ended += u32::from(cache.drop_entry("US:ABSENT").await),
-            }
+                Err(_) => cache.drop_entry("US:ABSENT").await,
+            };
         };
-        assert!(ended > 0, "no hold ended under the admission");
         assert!(
             matches!(refused, Err(GwError::UpstreamTimeout(_))),
             "{refused:?}"

@@ -392,7 +392,7 @@ impl EpidFastDeviceSupport {
     /// [`start_callback_loop_with_port`]: Self::start_callback_loop_with_port
     pub fn start_callback_loop(
         &self,
-        input_rx: tokio::sync::mpsc::Receiver<f64>,
+        input_rx: epics_base_rs::runtime::sync::mpsc::Receiver<f64>,
         output_fn: Arc<Mutex<dyn FnMut(f64) + Send>>,
     ) {
         self.connect(
@@ -419,7 +419,7 @@ impl EpidFastDeviceSupport {
     /// [`set_output_port`]: Self::set_output_port
     pub fn start_callback_loop_with_port(
         &self,
-        input_rx: tokio::sync::mpsc::Receiver<f64>,
+        input_rx: epics_base_rs::runtime::sync::mpsc::Receiver<f64>,
         output_sync_io: SyncIOHandle,
         output_reason: usize,
     ) {
@@ -680,7 +680,7 @@ enum OutputLink {
 
 /// What drives `do_pid` on the `epidFast` thread.
 enum InputLink {
-    Samples(tokio::sync::mpsc::Receiver<f64>),
+    Samples(epics_base_rs::runtime::sync::mpsc::Receiver<f64>),
     /// C `dataCallback` on `reason`, and `intervalCallback` when the
     /// interval is subscribed.
     Interrupts {

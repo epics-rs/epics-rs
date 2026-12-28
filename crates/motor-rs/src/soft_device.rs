@@ -347,10 +347,11 @@ impl DeviceSupport for SoftMotor {
             }
             Event::Link(input, generation, event) => {
                 let blank = self.starts_undefined(input, &event);
+                let value = event.monitored();
                 let link = &mut self.links[input as usize];
                 if link.apply(generation, event).is_some()
                     && !blank
-                    && let Some(&[value]) = link.get(1)
+                    && let Some(value) = value
                 {
                     return self.monitored(rec, input, value);
                 }

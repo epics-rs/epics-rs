@@ -74,7 +74,7 @@ async fn another_client_answers_while(port: u16, hold: Hold) {
         ch.wait_connected(T).await.expect("connect");
     }
 
-    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (entered_tx, mut entered) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let gate = Arc::new(Gate::default());
     let held = gate.clone();
     let block = move || {
@@ -119,7 +119,7 @@ async fn another_client_answers_while(port: u16, hold: Hold) {
         late
     });
     let got = other_ch.get_with_timeout(T).await;
-    let (update_tx, mut update) = tokio::sync::mpsc::unbounded_channel();
+    let (update_tx, mut update) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let other_monitor = other_ch
         .subscribe_callback(DBE_VALUE, move |_| {
             let _ = update_tx.send(());

@@ -17,8 +17,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use epics_base_rs::runtime::task::Reactor;
 use epics_pva_rs::client_native::channel::{Channel, ChannelState, ConnectionPool};

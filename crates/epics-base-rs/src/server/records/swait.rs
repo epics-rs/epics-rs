@@ -737,6 +737,8 @@ impl SwaitRecord {
     /// (swaitRecord.c:818-900), one lock hold here: on an I/O Intr record an
     /// INxP input takes the monitored value, each its own as from `monitorQ`,
     /// and the record processes, or owes a process once the ODLY wait ends.
+    /// Not with a value ahead of its link's connect, of which the pass would
+    /// have none: it comes again behind that.
     fn input_changed(&mut self, li: usize, value: Option<f64>, scan: ScanType) -> bool {
         if scan != ScanType::IoIntr {
             return false;
@@ -747,6 +749,9 @@ impl SwaitRecord {
         if self.inp_passive[li] != 0 {
             self.num_vals[li] = value;
         } else if self.missing != Some(li) {
+            return false;
+        }
+        if self.input(li, true).is_none() {
             return false;
         }
         let pass = match self.links[li].start_of_value(&self.links[OUT_INDEX]) {
@@ -823,27 +828,28 @@ impl SwaitRecord {
 
     /// C `fetch_values` (swaitRecord.c:686-705): a `PV_NC` input, or a
     /// `PV_OK` one whose `recDynLinkGet` fails, fails the fetch at once; a
-    /// `NO_PV` input keeps its value, as an I/O Intr record's INxP input
-    /// keeps the one its monitor brought: both that value and its link's
-    /// status are the callbacks' to set. A link has no value until its present
-    /// connection has brought one: C reads 0 from a channel ahead of its first
-    /// event, after every reconnect too. `Err` is the input that failed it.
+    /// `NO_PV` input keeps its value. `Err` is the input that failed it.
     fn fetch_values(&mut self) -> Result<(), usize> {
         for i in 0..DOL_INDEX {
-            match self.pv_status[i] {
-                SWAIT_NO_PV => {}
-                status if self.io_intr && self.inp_passive[i] != 0 => {
-                    if status != SWAIT_PV_OK || !self.links[i].is_valued() {
-                        return Err(i);
-                    }
-                }
-                _ => match self.links[i].current() {
-                    Some(v) => self.num_vals[i] = v,
-                    None => return Err(i),
-                },
+            if self.pv_status[i] != SWAIT_NO_PV {
+                self.num_vals[i] = self.input(i, self.io_intr).ok_or(i)?;
             }
         }
         Ok(())
+    }
+
+    /// What a pass has from the link of input `i`: an I/O Intr record's INxP
+    /// input the value its monitor brought, as both that and the link's status
+    /// are the callbacks' to set. A link has no value until its present
+    /// connection has brought one: C reads 0 from a channel ahead of its first
+    /// event, after every reconnect too.
+    fn input(&self, i: usize, io_intr: bool) -> Option<f64> {
+        if io_intr && self.inp_passive[i] != 0 {
+            let valued = self.pv_status[i] == SWAIT_PV_OK && self.links[i].is_valued();
+            valued.then_some(self.num_vals[i])
+        } else {
+            self.links[i].current()
+        }
     }
 }
 

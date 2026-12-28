@@ -465,10 +465,9 @@ struct LinkChan {
     /// Whether a search callback tells the record of each connect.
     announced: bool,
     learned: Arc<UnlistedPriorityInheritanceMutex<Learned>>,
-    /// Stores the event in `learned`, then hands it to the record.
+    /// [`InOrder::deliver`].
     deliver: Tell,
-    /// Hands it to the record alone.
-    tell: Tell,
+    order: Arc<InOrder>,
     /// Set by the search, before the record can learn of a connect.
     route: OnceLock<Route>,
     /// Its place among [`RecDynLinks::starting`].
@@ -545,6 +544,42 @@ impl Drop for Settle<'_> {
     }
 }
 
+/// Tells the record of a link's events in the order the link learned them.
+struct InOrder {
+    learned: Arc<UnlistedPriorityInheritanceMutex<Learned>>,
+    /// Held while the record is told, for which a [`Deliver`] may wait for the
+    /// record's lock: never with `learned`, which is read under that lock.
+    turn: UnlistedPriorityInheritanceMutex<()>,
+    tell: Tell,
+}
+
+impl InOrder {
+    fn deliver(&self, event: LinkEvent) {
+        self.tell(|learned| {
+            learned.learn(&event);
+            Some(event)
+        });
+    }
+
+    /// Tells the event `known` finds in what the link learned, if any, behind
+    /// all the link learned before.
+    fn tell(&self, known: impl FnOnce(&mut Learned) -> Option<LinkEvent>) -> bool {
+        {
+            let mut learned = self.learned.lock();
+            let Some(event) = known(&mut learned) else {
+                return false;
+            };
+            learned.untold.push_back(event);
+        }
+        let _turn = self.turn.lock();
+        loop {
+            let next = self.learned.lock().untold.pop_front();
+            let Some(event) = next else { return true };
+            (self.tell)(event)
+        }
+    }
+}
+
 /// A network channel and what delivers its events.
 struct Served {
     /// Its connection handler, then the task its requests are finished on.
@@ -577,6 +612,8 @@ struct Learned {
     n_request: usize,
     monitored: Option<Monitored>,
     meta: Metadata,
+    /// What [`InOrder`] has yet to tell the record.
+    untold: VecDeque<LinkEvent>,
 }
 
 /// The last value a monitor brought, beside its elements in the buffer.
@@ -600,6 +637,7 @@ impl Learned {
             n_request: 0,
             monitored: None,
             meta: Metadata::default(),
+            untold: VecDeque::new(),
         }
     }
 
@@ -638,10 +676,10 @@ impl Learned {
         }
     }
 
-    /// What the monitor brought last since the link connected.
+    /// What the monitor brought last on the connection the link has.
     fn since_connect(&self) -> Option<Values> {
         let last = self.monitored.as_ref().filter(|last| last.since_connect)?;
-        Some(Values {
+        self.connected.then(|| Values {
             values: self.buffer.clone(),
             status: last.status,
             severity: last.severity,
@@ -762,22 +800,23 @@ impl<K: Copy> RecDynLink<K> {
         let learned = Arc::new(UnlistedPriorityInheritanceMutex::new(Learned::new(
             spec.scalar,
         )));
-        let tell: Tell = Arc::new(move |event| deliver(generation, event));
+        let order = Arc::new(InOrder {
+            turn: UnlistedPriorityInheritanceMutex::new(()),
+            learned: learned.clone(),
+            tell: Arc::new(move |event| deliver(generation, event)),
+        });
         let chan = Arc::new(LinkChan {
             pvname: pvname.to_owned(),
             io: spec.io,
             ca_type: spec.ca_type,
             scalar: spec.scalar,
             announced: spec.search_callback.is_some(),
-            learned: learned.clone(),
+            learned,
             deliver: {
-                let tell = tell.clone();
-                Arc::new(move |event| {
-                    learned.lock().learn(&event);
-                    tell(event)
-                })
+                let order = order.clone();
+                Arc::new(move |event| order.deliver(event))
             },
-            tell,
+            order,
             route: OnceLock::new(),
             added: starting.is_some().then(Instant::now),
             searched: OnceLock::new(),
@@ -1396,7 +1435,7 @@ impl Served {
             announced: link.announced,
             learned: link.learned.clone(),
             deliver: link.deliver.clone(),
-            tell: link.tell.clone(),
+            order: link.order.clone(),
             monitor: Mutex::default(),
             connected,
             settle,
@@ -1516,7 +1555,7 @@ struct Connects {
     announced: bool,
     learned: Arc<UnlistedPriorityInheritanceMutex<Learned>>,
     deliver: Tell,
-    tell: Tell,
+    order: Arc<InOrder>,
     monitor: Mutex<LinkMonitor>,
     /// The last connect, by its [`Learned::connects`].
     connected: tokio::sync::watch::Sender<u32>,
@@ -1587,33 +1626,41 @@ impl Connects {
             }
         };
         (self.deliver)(LinkEvent::Ctrl(meta));
-        self.found(nelem);
+        if self.found(nelem) {
+            self.tell_again();
+        }
     }
 
     /// The server is up and has left the control get of `connect` unanswered
     /// for `limit`: the link connects as after a failed one. An answer that
     /// comes yet announces it again, with its metadata.
     fn unanswered(self: &Arc<Self>, connect: u32, limit: Duration) {
-        let (announce, nelem) = {
-            let mut learned = self.learned.lock();
+        let mut nelem = 0;
+        let announced = self.order.tell(|learned| {
             let getting = learned.connected && learned.state == State::Getting;
             if !getting || learned.connects != connect {
-                return;
+                return None;
             }
             let announce = LinkEvent::Ctrl(learned.meta.clone());
             learned.learn(&announce);
-            (announce, learned.nelem)
-        };
+            nelem = learned.nelem;
+            Some(announce)
+        });
+        if !announced {
+            return;
+        }
         tracing::warn!("recDynLink:getCallback: no answer in {limit:?}");
-        (self.tell)(announce);
-        self.found(nelem);
+        if self.found(nelem) {
+            self.tell_known();
+        }
     }
 
-    /// What follows a connect that is announced.
-    fn found(self: &Arc<Self>, nelem: u32) {
+    /// What follows a connect that is announced, but for the monitor's value:
+    /// whether the record is to be told that again.
+    fn found(self: &Arc<Self>, nelem: u32) -> bool {
         if self.io == Io::Output {
             self.settle.send_replace(true);
-            return;
+            return false;
         }
         let first = {
             let mut monitor = self.monitor.lock().unwrap();
@@ -1625,9 +1672,8 @@ impl Connects {
         };
         if first {
             self.add_monitor(nelem);
-        } else if self.announced {
-            self.tell_again();
         }
+        !first && self.announced
     }
 
     fn add_monitor(self: &Arc<Self>, nelem: u32) {
@@ -1661,10 +1707,8 @@ impl Connects {
     fn tell_again(self: &Arc<Self>) {
         let link = Arc::downgrade(self);
         let done = Box::new(move |_| {
-            let Some(link) = link.upgrade() else { return };
-            let last = link.learned.lock().since_connect();
-            if let Some(values) = last {
-                (link.deliver)(LinkEvent::Monitor(values));
+            if let Some(link) = link.upgrade() {
+                link.tell_known();
             }
         });
         let (channel, dbr_type) = (self.channel.clone(), self.ca_type.time_dbr());
@@ -1673,6 +1717,13 @@ impl Connects {
             // return brings a value.
             let _ = channel.get_callback(dbr_type, 1, done).await;
         });
+    }
+
+    /// The value of [`Self::tell_again`], at once: for a server that answers no
+    /// get.
+    fn tell_known(&self) {
+        let known = |learned: &mut Learned| learned.since_connect().map(LinkEvent::Monitor);
+        self.order.tell(known);
     }
 }
 
@@ -2181,6 +2232,23 @@ mod tests {
         (db, chan, handler, monitor, called)
     }
 
+    /// What finishes the connects of a [`scripted_link`], once the dispatcher
+    /// has put it there: behind the handler the test has already.
+    async fn connects(db: &PvDatabase) -> Arc<Connects> {
+        let link = chan(db, 0);
+        let served = async {
+            loop {
+                if let Some(Route::Network(served)) = link.route.get()
+                    && let Some(served) = served.get()
+                {
+                    return served.connects.clone();
+                }
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(served, "not a network link").await
+    }
+
     fn read(v: f64) -> Snapshot {
         let at = std::time::SystemTime::UNIX_EPOCH;
         Snapshot::new(EpicsValue::Double(v), 0, 0, at)
@@ -2313,13 +2381,7 @@ mod tests {
     async fn a_connect_with_no_answer_keeps_the_links_metadata() {
         let (db, chan, handler, _monitor, called) = scripted_link().await;
         let link = || with_t(&db, |t| (t.links[0].is_announced(), t.links[0].units(8)));
-        let connects = with_t(&db, |t| {
-            let route = t.links[0].pvt.as_ref().unwrap().chan.route.get();
-            let Some(Route::Network(served)) = route else {
-                panic!("not a network link");
-            };
-            served.get().unwrap().connects.clone()
-        });
+        let connects = connects(&db).await;
         let give_up = |connect| connects.unanswered(connect, Duration::ZERO);
         let units = |units: &str| Some(units.to_string());
         for (connect, before, now) in [(2, "", "mm"), (3, "mm", "deg")] {
@@ -2384,6 +2446,97 @@ mod tests {
             assert_eq!(chan.turns(&db), calls);
         }
         assert_eq!(holds(&db), Some(3.0));
+    }
+
+    /// A server that answers no get has the value its monitor brought ahead of
+    /// the connect told behind it, with no get for it.
+    #[epics_macros_rs::epics_test]
+    async fn a_silent_servers_value_is_told_behind_its_connect() {
+        let (db, chan, handler, monitor, _called) = scripted_link().await;
+        let (search, told) = ((Some(Cb::Search), None), (Some(Cb::Monitor), Some(1.0)));
+        let connects = connects(&db).await;
+        for (connect, ahead) in [(2, true), (3, false)] {
+            chan.later.send_replace(Some(Vec::new()));
+            chan.restart(&handler);
+            if ahead {
+                monitor(value(1.0));
+            }
+            connects.unanswered(connect, Duration::ZERO);
+            assert!(chan.get.lock().unwrap().is_none());
+
+            let value = ahead.then_some(told);
+            let calls: Vec<_> = [search, (None, None)]
+                .into_iter()
+                .chain(value)
+                .chain([search])
+                .chain(value)
+                .collect();
+            assert_eq!(chan.turns(&db), calls);
+        }
+    }
+
+    /// What the circuit brings while a value is told again is learned at once
+    /// and told behind it.
+    #[test]
+    fn a_value_told_again_is_told_ahead_of_what_the_link_learns_meanwhile() {
+        let up = || LinkEvent::Up {
+            nelem: 1,
+            access: (true, true),
+        };
+        let first = |v| {
+            LinkEvent::Monitor(Values {
+                values: vec![v],
+                status: 0,
+                severity: 0,
+            })
+        };
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let meanwhile = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+        let again = Arc::new(AtomicBool::new(false));
+        let order = Arc::new_cyclic(|order: &Weak<InOrder>| {
+            let (order, told) = (order.clone(), told.clone());
+            let (again, meanwhile) = (again.clone(), meanwhile.clone());
+            InOrder {
+                turn: UnlistedPriorityInheritanceMutex::new(()),
+                learned: Arc::new(UnlistedPriorityInheritanceMutex::new(Learned::new(true))),
+                tell: Arc::new(move |event| {
+                    if again.swap(false, Ordering::Relaxed) {
+                        let order = order.upgrade().unwrap();
+                        let circuit = order.clone();
+                        *meanwhile.lock().unwrap() = Some(std::thread::spawn(move || {
+                            for event in [LinkEvent::Down, up(), first(2.0)] {
+                                circuit.deliver(event);
+                            }
+                        }));
+                        let started = Instant::now();
+                        while order.learned.lock().connected {
+                            let waits = started.elapsed() < fact_budget::FACT_BUDGET;
+                            assert!(waits, "the loss waits for the record");
+                            std::thread::yield_now();
+                        }
+                        // absence-window: nothing the link learns now is told ahead
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    told.lock().unwrap().push(match event {
+                        LinkEvent::Monitor(values) => format!("{}", values.values[0]),
+                        event => format!("{event:?}").chars().take(2).collect(),
+                    });
+                }),
+            }
+        });
+        for event in [up(), LinkEvent::Ctrl(Metadata::default()), first(1.0)] {
+            order.deliver(event);
+        }
+        again.store(true, Ordering::Relaxed);
+        assert!(order.tell(|learned| learned.since_connect().map(LinkEvent::Monitor)));
+        meanwhile.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(
+            *told.lock().unwrap(),
+            ["Up", "Ct", "1", "1", "Do", "Up", "2"]
+        );
+
+        order.deliver(LinkEvent::Down);
+        assert!(!order.tell(|learned| learned.since_connect().map(LinkEvent::Monitor)));
     }
 
     /// A value told again has the alarm it came with.

@@ -2243,7 +2243,7 @@ fn an_init_that_resets_the_device_and_fails() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let init = "@init { out \"DROP\"; wait 300; out \"F\"; event(4) 300; }";
+    let init = "@init { out \"DROP\"; event(8) 100000; out \"F\"; event(4) 300; }";
     let protocol = format!("p {{ PollPeriod = 50; in \"%s\"; {init} }}");
     with_ioc(IO_INTR, &protocol, async |ioc| {
         sent(ioc, "DROP F DROP F");

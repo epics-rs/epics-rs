@@ -2508,9 +2508,10 @@ mod tests {
                                 circuit.deliver(event);
                             }
                         }));
-                        let limit = Instant::now() + fact_budget::FACT_BUDGET;
+                        let started = Instant::now();
                         while order.learned.lock().connected {
-                            assert!(Instant::now() < limit, "the loss waits for the record");
+                            let waits = started.elapsed() < fact_budget::FACT_BUDGET;
+                            assert!(waits, "the loss waits for the record");
                             std::thread::yield_now();
                         }
                         // absence-window: nothing the link learns now is told ahead

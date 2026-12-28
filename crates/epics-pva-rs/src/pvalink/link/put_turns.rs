@@ -1604,6 +1604,32 @@ async fn a_reply_that_came_before_its_circuit_ended_counts() {
     );
 }
 
+/// The target's answer to a value was read behind an update that is not handed
+/// on yet, and the circuit ends: the value is not sent again, and what the put
+/// is told has its place behind the update.
+#[epics_macros_rs::epics_test]
+async fn a_reply_read_behind_a_held_update_counts_at_the_circuits_end() {
+    for refused in BOTH {
+        let mut bench = up(1, NEVER).await;
+        let channel = bench.links[A].channel.clone();
+        channel.up();
+        let value = sent(&mut bench, five(ProcMode::Pp, true)).await;
+        let up = bench.channel(A).await;
+        let (conn, _) = within("circuit", up.ensure_active()).await.unwrap();
+        let _monitor = conn.fence().hold_an_update();
+        let mut held = come(&mut bench, value, refused).await;
+        bench.server.lose(0);
+        until("the circuit's end", || !up.is_active()).await;
+        let left = channel.down(&pv_name(A)).expect("it was up");
+        assert!(left.is_none(), "{refused}");
+        let (result, after) = held.result.try_recv().expect("told by the reply");
+        assert_eq!(result.is_err(), refused);
+        assert!(!after.is_reached(), "{refused}");
+        conn.fence().hand_on_ready();
+        assert!(after.is_reached(), "{refused}");
+    }
+}
+
 /// A 7 went out behind a 5 whose reply never came, and the 7's did: refused, the
 /// 5 goes again on the next circuit; accepted, only its processing does. The
 /// 5's task is the first to run.

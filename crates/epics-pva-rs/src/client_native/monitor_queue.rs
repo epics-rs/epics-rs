@@ -836,6 +836,28 @@ impl DeliveryFence {
         }
     }
 
+    /// An update read now, which waits for [`Self::hand_on_ready`].
+    #[cfg(test)]
+    pub(crate) fn hold_an_update(self: &Arc<Self>) -> MonitorStream {
+        struct Update;
+        impl Deliver for Update {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let (sink, monitor) = MonitorSink::new(1, false, self);
+        monitor.attach_unrun(Box::new(Update));
+        let order = crate::proto::ByteOrder::Little;
+        let command = crate::proto::Command::Monitor.code();
+        sink.push(Frame {
+            header: crate::proto::PvaHeader::application(true, order, command, 0),
+            payload: bytes::Bytes::new(),
+        });
+        monitor
+    }
+
     /// Hands on every entry appended so far, as the task does once woken.
     #[cfg(test)]
     pub(crate) fn hand_on_ready(&self) {

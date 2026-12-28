@@ -1268,6 +1268,12 @@ async fn tls_over(
 }
 
 impl ServerConn {
+    /// The updates and replies of this circuit in the order they were read.
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> &Arc<DeliveryFence> {
+        &self.circuit.fence
+    }
+
     /// Open a plain TCP connection, run the handshake, and start
     /// background tasks.
     pub async fn connect(

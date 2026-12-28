@@ -81,6 +81,11 @@ pub trait PortCalls {
     fn octet_read(&mut self, op: OctetReadOp, user: crate::user::AsynUser) -> OctetRead {
         octet_outcome(self.call(&mut op.into_op(), user))
     }
+
+    /// [`PortDriver::calls_back_octets`] of the port's driver.
+    fn calls_back_octets(&mut self) -> bool {
+        false
+    }
 }
 
 /// Why a queued [`RequestCell`] left its queue without running — the three

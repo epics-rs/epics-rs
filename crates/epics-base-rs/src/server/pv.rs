@@ -1616,6 +1616,8 @@ pub struct ProcessVariable {
     /// [`Serving::Value`] under the `value` write hold an attach reads it
     /// under.
     serving: std::sync::atomic::AtomicU8,
+    /// See [`Self::outdate`]. Written under the `value` write hold.
+    current: std::sync::atomic::AtomicBool,
     /// Wakes the GETs parked on a pending PV, at [`Self::forward_pending`],
     /// [`Self::make_ready`] or [`Self::destroy`].
     ready_wake: tokio::sync::Notify,
@@ -1626,6 +1628,8 @@ pub struct ProcessVariable {
     elements: Elements,
     /// See [`Self::under_whole_name`].
     whole_name: bool,
+    /// See [`Self::relaying`].
+    relay: bool,
     /// The PV was built with a count of its own, [`Self::with_no_elements`] or
     /// [`Self::announcing`].
     either_shape: bool,
@@ -1738,6 +1742,7 @@ impl ProcessVariable {
         Self {
             elements: Elements::AtLeast(initial.count() as u32),
             whole_name: false,
+            relay: false,
             either_shape: false,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
@@ -1751,6 +1756,7 @@ impl ProcessVariable {
             read_refresh: parking_lot::RwLock::new(None),
             attach_hook: parking_lot::RwLock::new(None),
             serving: std::sync::atomic::AtomicU8::new(Serving::Value as u8),
+            current: std::sync::atomic::AtomicBool::new(true),
             ready_wake: tokio::sync::Notify::new(),
             writes: Arc::new(WriteIo {
                 held: parking_lot::Mutex::new(Held::default()),
@@ -1807,6 +1813,19 @@ impl ProcessVariable {
         self.whole_name
     }
 
+    /// This PV relaying another one's events: a proxy's PV, whose source posts
+    /// an event of its own when the rights it grants change. A server so posts
+    /// none here for a change of the write right.
+    pub fn relaying(mut self) -> Self {
+        self.relay = true;
+        self
+    }
+
+    /// Whether the PV relays another one's events ([`Self::relaying`]).
+    pub fn is_relay(&self) -> bool {
+        self.relay
+    }
+
     /// C `dbAddr.no_elements`: what a channel to this PV advertises at create
     /// and clamps a request's count to. A shorter value does not lower it, so
     /// a fixed-count reply is zero-filled past the value as rsrv pads past
@@ -1841,6 +1860,21 @@ impl ProcessVariable {
     /// Whether [`Self::make_ready`] is still owed.
     pub fn is_pending(&self) -> bool {
         self.serving() != Serving::Value
+    }
+
+    /// The source's events no longer reach this PV, so its value may be an old
+    /// one: no monitor is given it and a GET asks the source
+    /// ([`Self::set_read_refresh`]), until the source's next value is posted.
+    /// The metadata stays good.
+    pub fn outdate(&self) {
+        let _value = self.value.write();
+        self.current.store(false, Ordering::Release);
+    }
+
+    /// Whether the PV has a value and it is its source's of now, no
+    /// [`Self::pending`] or [`Self::outdate`] standing.
+    pub fn is_current(&self) -> bool {
+        !self.is_pending() && self.current.load(Ordering::Acquire)
     }
 
     fn serving(&self) -> Serving {
@@ -1905,6 +1939,7 @@ impl ProcessVariable {
             user_tag: snapshot.user_tag,
         });
         *value = snapshot.value;
+        self.current.store(true, Ordering::Release);
         self.serve(Serving::Value);
         // Loaded in the write hold: a monitor attached after it found the PV
         // ready and took its own first event.
@@ -2298,7 +2333,14 @@ impl ProcessVariable {
     /// destroyed first.
     pub async fn read_snapshot(&self, dbr_type: u16) -> Result<Snapshot, CaError> {
         let mut snap = match self.until_readable().await? {
-            None => return Ok(self.snapshot()),
+            None => {
+                if !self.is_current() {
+                    let (done, answered) = ReadDone::to_wait_for();
+                    self.refresh(dbr_type, done).await;
+                    answered.await?;
+                }
+                return Ok(self.snapshot());
+            }
             // Never graft the fresh value onto the stored snapshot's
             // alarm/time, which may be stale or the bare-PV default.
             Some(ReadSource::Fetch(hook)) => hook(dbr_type).await?,
@@ -2325,7 +2367,12 @@ impl ProcessVariable {
     pub async fn read_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
         let source = match self.until_readable().await {
             Ok(Some(source)) => source,
-            Ok(None) => return done.answer(Ok(self.snapshot())),
+            Ok(None) if self.is_current() => return done.answer(Ok(self.snapshot())),
+            Ok(None) => {
+                let pv = self.clone();
+                done.map(move |result| result.map(|_| pv.snapshot()));
+                return self.refresh(dbr_type, done).await;
+            }
             Err(e) => return done.answer(Err(e)),
         };
         let pv = self.clone();
@@ -2345,7 +2392,11 @@ impl ProcessVariable {
     /// write it took so far: once `done` has a value, [`Self::snapshot`] shows
     /// all that was marked before ([`Self::mark_write`]) or something newer.
     /// `done` is called and the future resolves as in [`Self::read_with`].
-    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, mut done: ReadDone) {
+    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
+        self.refresh(dbr_type, done).await
+    }
+
+    async fn refresh(&self, dbr_type: u16, mut done: ReadDone) {
         done.refreshes = Some(Refresh {
             behind: self.writes.marked.load(Ordering::SeqCst),
             writes: self.writes.clone(),
@@ -2390,14 +2441,14 @@ impl ProcessVariable {
     /// every record-backed and cached PV takes: [`Self::snapshot`] of the
     /// stored value, produced with no `.await` and no reactor dependency.
     /// `None` when a gateway no-cache [`ReadHook`] IS installed, whose `hook()`
-    /// is a genuine upstream network GET, or while the PV is
-    /// [`Self::pending`]; the caller must then take the async
+    /// is a genuine upstream network GET, or while the PV is not
+    /// [`Self::is_current`]; the caller must then take the async
     /// [`Self::read_snapshot`] instead. This keeps the hook / no-hook decision
     /// in one owner, in lockstep with `read_snapshot` — the only difference is
     /// that the async wait is surfaced to the caller as `None` rather than
     /// performed here.
     pub fn read_snapshot_local(&self) -> Option<Snapshot> {
-        if self.is_pending() {
+        if !self.is_current() {
             return None;
         }
         match self.read_source() {
@@ -2451,6 +2502,7 @@ impl ProcessVariable {
         let mut value = self.value.write();
         let new_value = self.fitted(&value, new_value)?;
         *value = new_value.clone();
+        self.current.store(true, Ordering::Release);
         // A plain value write carries no explicit alarm/time — revert to
         // the bare-PV default so a stale full-snapshot's metadata does
         // not linger on a value the client never stamped.
@@ -2516,7 +2568,9 @@ impl ProcessVariable {
 
     /// Store `snapshot` and post it in one `value` hold, as every write of
     /// this PV does: a read never pairs one write's value with another's
-    /// alarm, and a monitor's last event is the last write.
+    /// alarm, and a monitor's last event is the last write. One that posts
+    /// nothing is a read's answer, which no event has to follow, so it does
+    /// not end [`Self::outdate`].
     fn store(
         &self,
         mut value: parking_lot::RwLockWriteGuard<'_, EpicsValue>,
@@ -2532,6 +2586,9 @@ impl ProcessVariable {
             timestamp: snapshot.timestamp,
             user_tag: snapshot.user_tag,
         });
+        if !post.is_empty() {
+            self.current.store(true, Ordering::Release);
+        }
         self.deliver(post, snapshot, 0, Posted::Stored);
         Ok(())
     }
@@ -2808,10 +2865,11 @@ impl ProcessVariable {
         self.post_single_held(id, &self.value.read());
     }
 
-    /// [`Self::post_single_event`] under the caller's hold of `value`. A
-    /// pending PV posts nothing: [`Self::make_ready`] gives the first event.
+    /// [`Self::post_single_event`] under the caller's hold of `value`. A PV
+    /// that is not [`Self::is_current`] posts nothing: what makes it current
+    /// gives the event.
     fn post_single_held(&self, id: AttachId, value: &EpicsValue) {
-        if self.is_pending() {
+        if !self.is_current() {
             return;
         }
         if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
@@ -2823,7 +2881,7 @@ impl ProcessVariable {
     /// slot `id`, in one value hold as [`Self::post_single_event`].
     pub(crate) fn post_read(&self, id: AttachId) -> bool {
         let value = self.value.read();
-        if self.is_pending() {
+        if !self.is_current() {
             return false;
         }
         self.subscribers
@@ -2840,6 +2898,25 @@ impl ProcessVariable {
         if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
             sub.set_active(active);
         }
+    }
+
+    /// [`Self::set_subscriber_active`]`(id, true)` and
+    /// [`Self::post_single_event`] in one `value` hold, so a value posted
+    /// meanwhile reaches the subscriber once.
+    pub fn enable_event(&self, id: AttachId) {
+        let value = self.value.read();
+        self.set_subscriber_active(id, true);
+        self.post_single_held(id, &value);
+    }
+
+    /// [`Self::set_subscriber_active`]`(id, false)`. `false` when the PV is
+    /// [`Self::outdate`]d, so that a subscriber added since has had no event
+    /// and gets none before [`Self::enable_event`]; a pending PV still owes it
+    /// [`Self::make_ready`]'s.
+    pub fn disable_event(&self, id: AttachId) -> bool {
+        let _value = self.value.read();
+        self.set_subscriber_active(id, false);
+        self.is_pending() || self.is_current()
     }
 
     /// Remove the subscriber holding slot `id` (its reader's
@@ -2913,7 +2990,8 @@ impl ProcessVariable {
     }
 
     /// `fresh`, LIVE, given this PV's identity: its name, whole
-    /// ([`Self::under_whole_name`]) if it is, and each of its
+    /// ([`Self::under_whole_name`]) if it is, whether it relays
+    /// ([`Self::relaying`]), and each of its
     /// write / access / read / attach hooks, display, control and enum
     /// metadata that `fresh` has none of its own for.
     ///
@@ -2930,6 +3008,7 @@ impl ProcessVariable {
         }
         fresh.name = self.name.clone();
         fresh.whole_name |= self.whole_name;
+        fresh.relay |= self.relay;
         fill(fresh.write_hook.get_mut(), self.write_hook());
         fill(fresh.access_hook.get_mut(), self.access_hook());
         fill(fresh.read_source.get_mut(), self.read_source());
@@ -4482,7 +4561,7 @@ mod destruction_tests {
 
     #[epics_macros_rs::epics_test]
     async fn respawn_carries_the_hooks_and_metadata_onto_a_live_pv() {
-        let pv = ProcessVariable::new("D:respawn", EpicsValue::Double(1.0));
+        let pv = ProcessVariable::new("D:respawn", EpicsValue::Double(1.0)).relaying();
         pv.set_write_hook(Arc::new(|_v, _ctx| {
             Box::pin(async {
                 let sent: WriteForward = forward_at_once(|_| Ok(()));
@@ -4517,6 +4596,7 @@ mod destruction_tests {
         let fresh = pv.respawn(ProcessVariable::new("D:respawn", EpicsValue::Double(5.0)));
         assert!(!fresh.is_destroyed(), "the replacement is live");
         assert!(pv.is_destroyed(), "the corpse stays a corpse");
+        assert!(fresh.is_relay(), "a relay's replacement relays");
         assert!(fresh.write_hook().is_some(), "write hook carried");
         assert!(fresh.access_hook().is_some(), "access hook carried");
         assert!(fresh.read_hook().is_some(), "read hook carried");
@@ -4560,6 +4640,7 @@ mod destruction_tests {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+    use crate::server::recgbl::EventMask;
     use crate::types::DBR_TIME_DOUBLE;
     use std::future::Future;
     use std::task::Poll;
@@ -5163,6 +5244,163 @@ mod pending_tests {
         let event = monitor.try_recv().expect("its first event");
         assert_eq!(value_of(event), EpicsValue::Double(9.0));
         assert!(monitor.try_recv().is_err(), "one first event");
+    }
+
+    fn monitor_of(pv: &Arc<ProcessVariable>, sid: u32) -> EventReader {
+        pv.add_monitor_on(
+            &EventUser::new(),
+            sid,
+            DbFieldType::Double,
+            DBE_VALUE,
+            no_context(),
+            FilterChain::new(),
+        )
+        .expect("a monitor")
+    }
+
+    fn values(monitor: &mut EventReader) -> Vec<EpicsValue> {
+        std::iter::from_fn(|| monitor.try_recv().ok().map(value_of)).collect()
+    }
+
+    /// No monitor is given the value of an outdated PV, one added to it or
+    /// enabled again on it included; the source's next value reaches each
+    /// once.
+    #[epics_macros_rs::epics_test]
+    async fn an_outdated_pv_gives_its_value_to_no_monitor() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+        let mut had = monitor_of(&pv, 1);
+        assert_eq!(values(&mut had), [EpicsValue::Double(1.0)]);
+        assert!(pv.disable_event(had.id()), "it had its first event");
+        pv.outdate();
+        assert!(!pv.is_current());
+        let mut late = monitor_of(&pv, 2);
+        assert!(!pv.disable_event(late.id()), "it had no event");
+        for monitor in [&had, &late] {
+            pv.enable_event(monitor.id());
+            pv.post_single_event(monitor.id());
+            assert!(!pv.post_read(monitor.id()));
+        }
+        assert_eq!((values(&mut had), values(&mut late)), (vec![], vec![]));
+
+        pv.set_snapshot(first(2.0)).expect("a double");
+        assert!(pv.is_current());
+        for monitor in [&mut had, &mut late] {
+            assert_eq!(values(monitor), [EpicsValue::Double(2.0)]);
+            assert!(pv.disable_event(monitor.id()));
+            pv.enable_event(monitor.id());
+            assert_eq!(values(monitor), [EpicsValue::Double(2.0)]);
+        }
+    }
+
+    /// A pending PV still owes a monitor its first event, outdated or not.
+    #[epics_macros_rs::epics_test]
+    async fn a_pending_pv_outdated_gives_the_first_event_of_make_ready() {
+        for outdated in [false, true] {
+            let pv = pending();
+            let mut monitor = monitor_of(&pv, 1);
+            if outdated {
+                pv.outdate();
+            }
+            assert!(!pv.is_current());
+            assert!(pv.disable_event(monitor.id()), "{outdated}");
+            pv.enable_event(monitor.id());
+            assert!(values(&mut monitor).is_empty(), "{outdated}");
+            pv.make_ready(first(9.0), &reactor());
+            assert!(pv.is_current(), "{outdated}");
+            assert_eq!(values(&mut monitor), [EpicsValue::Double(9.0)]);
+        }
+    }
+
+    /// A value that is posted ends [`ProcessVariable::outdate`]; one that is
+    /// only stored, and an event that stores none, do not.
+    #[epics_macros_rs::epics_test]
+    async fn only_a_posted_value_makes_an_outdated_pv_current() {
+        type Post = fn(&ProcessVariable);
+        let posts: [(&str, bool, Post); 6] = [
+            ("a set", true, |pv| {
+                pv.set(EpicsValue::Double(2.0)).expect("a double");
+            }),
+            ("a value event", true, |pv| {
+                pv.set_snapshot_as(first(2.0), EventMask::VALUE)
+                    .expect("a double");
+            }),
+            ("a log event's value", true, |pv| {
+                pv.set_snapshot_as(first(2.0), EventMask::LOG)
+                    .expect("a double");
+            }),
+            ("a stored answer", false, |pv| {
+                pv.set_snapshot_as(first(2.0), EventMask::NONE)
+                    .expect("a double");
+            }),
+            ("an event alone", false, |pv| {
+                pv.post_snapshot(first(2.0), EventMask::LOG)
+                    .expect("a double");
+            }),
+            ("a property event", false, |pv| {
+                pv.refresh_property(PvMetadata::default(), first(2.0))
+                    .expect("a double");
+            }),
+        ];
+        for (name, current, post) in posts {
+            let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+            pv.outdate();
+            post(&pv);
+            assert_eq!(pv.is_current(), current, "{name}");
+            assert_eq!(pv.read_snapshot_local().is_some(), current, "{name}");
+        }
+    }
+
+    /// A GET on an outdated PV is answered by what its source answers, with
+    /// the error too; without a way to ask, by the stored value.
+    #[epics_macros_rs::epics_test]
+    async fn a_get_on_an_outdated_pv_asks_the_source() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+        pv.outdate();
+        let got = pv.read_snapshot(DBR_TIME_DOUBLE).await.expect("a value");
+        assert_eq!(got.value, EpicsValue::Double(1.0));
+
+        let sent = Sent::default();
+        let (refresh, owed) = reads_into(&sent);
+        pv.set_read_refresh(refresh);
+        assert!(pv.read_snapshot_local().is_none(), "no sync answer");
+        for answer in [Some(2.0), None] {
+            let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
+            assert!(poll_once(read.as_mut()).await.is_pending());
+            let (done, asked) = Asked::new();
+            pv.clone().read_with(DBR_TIME_DOUBLE, done).await;
+            assert!(asked.answers.lock().is_empty());
+            for done in std::mem::take(&mut *owed.lock()) {
+                done.answer(match answer {
+                    Some(value) => {
+                        pv.set_snapshot_as(first(value), EventMask::NONE)
+                            .expect("a double");
+                        Ok(first(value))
+                    }
+                    None => Err(CaError::Timeout),
+                });
+            }
+            let got = read.await.map(|snapshot| snapshot.value);
+            match answer {
+                Some(value) => {
+                    assert_eq!(got.expect("answered"), EpicsValue::Double(value));
+                    assert!(matches!(
+                        asked.answers.lock()[..],
+                        [Ok(EpicsValue::Double(v))] if v == value
+                    ));
+                }
+                None => {
+                    assert!(matches!(got, Err(CaError::Timeout)));
+                    assert!(matches!(asked.answers.lock()[..], [Err(CaError::Timeout)]));
+                }
+            }
+        }
+        assert_eq!(sent.lock().len(), 4);
+
+        pv.set(EpicsValue::Double(3.0)).expect("a double");
+        assert_eq!(
+            pv.read_snapshot_local().map(|s| s.value),
+            Some(EpicsValue::Double(3.0))
+        );
     }
 
     /// A PV that has its value keeps it, whether it was made with one or a

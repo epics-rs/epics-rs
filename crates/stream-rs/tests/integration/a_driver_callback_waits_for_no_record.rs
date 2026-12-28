@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -49,8 +49,15 @@ pub(super) const PORT: &str = "DEV";
 /// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
 /// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
 /// finding the connection closed, `AGAIN` before one a new connection made as it
-/// is read, `LATE` before one that is there for a read which has time. After an asynInt32 write of 7 or 8 the next
-/// read finds it closed, and after 8 a connect fails once.
+/// is read, `LATE` before one that is there for a read which has time, `PAUSE`
+/// before those there for a read which has 10 s, `TALK` before a line that comes
+/// at each read from then on, `COUNT1` before the lines 1, 2, … that come at
+/// each, with time or none, in two pieces, `ENDLESS` before an `x` at each,
+/// `NOTHING` a success without a byte, as a UDP server port's, and the last one
+/// at each read from then on; the next comes behind `HEARD` when `REC` has
+/// taken what was called back. After an asynInt32 write of 7 or 8 the next
+/// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
+/// 96 MiB of `x`, as much as each read takes.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -58,6 +65,8 @@ struct Dev {
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
+    long: usize,
+    owes: Option<Vec<u8>>,
     read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
     refuses: bool,
@@ -78,6 +87,9 @@ impl PortDriver for Dev {
     }
     fn base_mut(&mut self) -> &mut PortDriverBase {
         &mut self.base
+    }
+    fn calls_back_octets(&self) -> bool {
+        self.base.octet_interrupt_process || self.owes.is_some()
     }
     fn connect(&mut self, user: &AsynUser) -> AsynResult<()> {
         if std::mem::take(&mut self.refuses) {
@@ -102,7 +114,7 @@ impl PortDriver for Dev {
             bands_take_rec(&self.db);
         }
         let first = writes.iter().filter(|w| *w == data).count() == 1;
-        if data == b"F\n" && first {
+        if data.ends_with(b"F\n") && first {
             self.base.interrupts.notify(event(4));
         }
         if data == b"LOST\n" && first {
@@ -115,9 +127,11 @@ impl PortDriver for Dev {
         if data == b"B\n" {
             self.asked = true;
         }
-        // `Q` as `P`, but only the read itself gives the pieces
-        if let [first @ (b'P' | b'Q'), pieces @ ..] = data {
+        // `Q` as `P`, but only the read itself gives the pieces, and `U` with
+        // the driver to call each back as the next read comes
+        if let [first @ (b'P' | b'Q' | b'U'), pieces @ ..] = data {
             self.base.octet_interrupt_process = *first == b'P';
+            self.owes = (*first == b'U').then(Vec::new);
             self.pieces = pieces.split(|c| *c == b'|').map(<[u8]>::to_vec).collect();
         }
         if data == b"A;" {
@@ -133,6 +147,70 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let time = user.timeout.unwrap_or_default();
         *self.read_time.lock().unwrap() = time;
+        if let Some(owed @ [_, ..]) = self.owes.as_deref() {
+            let owed = octet(std::str::from_utf8(owed).unwrap());
+            self.owes = Some(Vec::new());
+            self.base.interrupts.notify(owed);
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"LONG") {
+            if self.long < 96 << 20 {
+                buf.fill(b'x');
+                self.long += buf.len();
+                return OctetReadResult::ok(buf.len(), EomReason::empty());
+            }
+            self.pieces.pop_front();
+        }
+        if let Some(line) = self
+            .pieces
+            .front()
+            .and_then(|piece| piece.strip_prefix(b"TALK"))
+        {
+            let next = [b"LATE", line, b"\n"].concat();
+            let (_talks, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+            self.pieces.push_front(next);
+        }
+        if let Some(line) = self
+            .pieces
+            .front()
+            .and_then(|piece| piece.strip_prefix(b"COUNT"))
+        {
+            let line = line.to_vec();
+            let next = std::str::from_utf8(&line).unwrap().parse::<u32>().unwrap() + 1;
+            self.pieces[0] = format!("COUNT{next}").into_bytes();
+            self.pieces.push_front(b"\n".to_vec());
+            self.pieces.push_front(line);
+            let (_counts, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
+            if self.pieces.len() > 1 {
+                self.pieces.pop_front();
+            }
+            let (_empty, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+            return OctetReadResult::ok(0, EomReason::empty());
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"ENDLESS") {
+            self.pieces.push_front(b"x".to_vec());
+            let (_goes_on, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"HEARD") {
+            self.pieces.pop_front();
+            drop(self.db.lock_for_put("REC", "PROC", &EpicsValue::Char(1)));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"PAUSE") {
+            self.pieces.pop_front();
+            if time < Duration::from_secs(10) {
+                self.pieces.push_front(b"PAUSE".to_vec());
+                self.pieces.push_front(b"TIMEOUT".to_vec());
+            }
+        }
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
             if let Some(last) = piece.strip_suffix(b"EOF") {
@@ -167,8 +245,15 @@ impl PortDriver for Dev {
                     message: "no input".into(),
                 });
             }
-            buf[..piece.len()].copy_from_slice(piece);
-            return OctetReadResult::ok(piece.len(), EomReason::empty());
+            let (read, rest) = piece.split_at(buf.len().min(piece.len()));
+            buf[..read.len()].copy_from_slice(read);
+            if !rest.is_empty() {
+                self.pieces.push_front(rest.to_vec());
+            }
+            if let Some(owed) = &mut self.owes {
+                owed.extend_from_slice(read);
+            }
+            return OctetReadResult::ok(read.len(), EomReason::empty());
         }
         if std::mem::take(&mut self.asked) {
             self.wait_to_go();
@@ -231,6 +316,17 @@ impl Dev {
     }
 }
 
+type Callback = Box<dyn FnOnce(&PortHandle) + Send>;
+/// The driver's callback that the subroutine `driver` waits for.
+static IN_THE_CYCLE: Mutex<Option<Callback>> = Mutex::new(None);
+
+pub(super) fn in_the_cycle(callback: impl FnOnce(&PortHandle) + Send + 'static) {
+    *IN_THE_CYCLE.lock().unwrap() = Some(Box::new(callback));
+}
+
+/// Whether the port knows no terminators.
+pub(super) static NO_EOS: AtomicBool = AtomicBool::new(false);
+
 pub(super) struct Ioc {
     /// The protocol file's, which `streamReload` reads again.
     dir: tempfile::TempDir,
@@ -274,7 +370,9 @@ pub(super) async fn ioc_on(
     let interrupts = InterfaceMask::OCTET | InterfaceMask::INT32;
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mut base = PortDriverBase::new(PORT, 1, flags, interfaces, interrupts);
-    base.install_octet_interpose(Box::new(EosInterpose::default()));
+    if !NO_EOS.load(Ordering::Relaxed) {
+        base.install_octet_interpose(Box::new(EosInterpose::default()));
+    }
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
@@ -286,6 +384,8 @@ pub(super) async fn ioc_on(
         base,
         called_back: false,
         pieces: VecDeque::new(),
+        long: 0,
+        owes: None,
         read_time: read_time.clone(),
         reads: reads.clone(),
         refuses: false,
@@ -308,6 +408,13 @@ pub(super) async fn ioc_on(
     beside(&port);
 
     let builder = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new());
+    let driver = port.clone();
+    let builder = builder.register_subroutine("driver", move |_| {
+        if let Some(callback) = IN_THE_CYCLE.lock().unwrap().take() {
+            std::thread::scope(|scope| drop(scope.spawn(|| callback(&driver))));
+        }
+        Ok(0)
+    });
     let ioc = stream_rs::dev::register(builder)
         .with_database(db.clone())
         .db_string(records, &HashMap::new())

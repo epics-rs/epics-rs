@@ -340,6 +340,36 @@ pub fn mcast_prep_v4_on(
     v4_by_index::leave_by(sock, index, iface)
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd"
+))]
+fn option<T>(
+    socket: &impl std::os::fd::AsRawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: &T,
+) -> io::Result<()> {
+    // SAFETY: `value` is live for the call and its size is the length given.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&raw const *value).cast(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// IPv4 multicast options that name their interface by index.
 #[cfg(all(
     not(epics_embedded_target),
@@ -374,7 +404,12 @@ mod v4_by_index {
         source: Ipv4Addr,
     ) -> io::Result<()> {
         let on = mreqn(Ipv4Addr::UNSPECIFIED, source, index);
-        option(&socket.as_fd(), libc::IP_MULTICAST_IF, &on)
+        super::option(
+            &socket.as_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            &on,
+        )
     }
 
     #[cfg(any(target_os = "dragonfly", target_os = "netbsd", windows))]
@@ -429,7 +464,8 @@ mod v4_by_index {
         } else {
             libc::IP_DROP_MEMBERSHIP
         };
-        option(socket, name, &mreqn(group, Ipv4Addr::UNSPECIFIED, index))
+        let on = mreqn(group, Ipv4Addr::UNSPECIFIED, index);
+        super::option(socket, libc::IPPROTO_IP, name, &on)
     }
 
     #[cfg(any(
@@ -447,35 +483,6 @@ mod v4_by_index {
             imr_multiaddr: in_addr(group),
             imr_address: in_addr(addr),
             imr_ifindex: index as libc::c_int,
-        }
-    }
-
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd"
-    ))]
-    fn option<T>(
-        socket: &impl std::os::fd::AsRawFd,
-        name: libc::c_int,
-        value: &T,
-    ) -> io::Result<()> {
-        // SAFETY: `value` is live for the call and its size is the length given.
-        let rc = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                name,
-                (&raw const *value).cast(),
-                std::mem::size_of::<T>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
         }
     }
 
@@ -528,7 +535,7 @@ mod v4_by_index {
         } else {
             MCAST_LEAVE_GROUP
         };
-        option(socket, name, &req)
+        super::option(socket, libc::IPPROTO_IP, name, &req)
     }
 }
 
@@ -559,53 +566,178 @@ mod v4_by_index {
     }
 }
 
-/// What the interfaces take, by the kernel's own tables. Linux keeps the
-/// membership of an interface that went on the socket, and one that comes
-/// back under the same index does not know of it.
+/// What the interfaces take. Linux keeps the membership of an interface that
+/// went on the socket, and one that comes back under the same index does not
+/// know of it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod on_device {
-    use super::{Ipv4Addr, Ipv6Addr, Membership};
+    use super::{IpAddr, Ipv4Addr, Ipv6Addr, Membership, io, option};
+    use socket2::SockAddr;
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
 
-    /// Whether the interface of `membership` takes the group, or any where
-    /// the routing table chose it; true where the kernel does not tell.
-    pub(super) fn takes(membership: Membership) -> bool {
-        let table = |name| std::fs::read_to_string(format!("/proc/thread-self/net/{name}"));
-        match membership {
-            Membership::V4OnIndex { group, index } => {
-                table("igmp").map_or(true, |table| in_igmp(&table, group, index))
+    /// What `socket` has to leave before it can take `membership`, which it
+    /// has, once more: that one, by its interface, if the interface no longer
+    /// takes the group. `None` where the kernel does not tell.
+    pub(super) fn lost(socket: &UdpSocket, membership: Membership) -> Option<Membership> {
+        let group = membership.group();
+        let on = match membership.index() {
+            0 => {
+                let host = crate::net::iface_indexes().ok()?;
+                let host = host.into_iter().map(|(_, index)| index);
+                having(host, |index| kept_out(socket, group, index)).ok()?
             }
-            Membership::V4OnAddr { group, .. } => {
-                table("igmp").map_or(true, |table| in_igmp(&table, group, 0))
+            index => vec![index],
+        };
+        if on.is_empty() {
+            return Some(membership);
+        }
+        let index = on.into_iter().find(|on| is_lost(socket, group, *on))?;
+        Some(match group {
+            IpAddr::V4(group) => Membership::V4OnIndex { group, index },
+            IpAddr::V6(group) => Membership::V6 { group, index },
+        })
+    }
+
+    /// The kernel hands its table out in pieces, and one that starts after a
+    /// group went skips another: a group it does not name can be there. A
+    /// source filter is refused for one that is not, but it is reported on
+    /// the link, so the table goes first; and where a host allows no filter,
+    /// two readings alike have to do.
+    fn is_lost(socket: &UdpSocket, group: IpAddr, index: u32) -> bool {
+        let table = listed(group).ok();
+        let at = (index, in_hex(group));
+        if table.as_ref().is_some_and(|table| table.contains(&at)) {
+            return false;
+        }
+        match keep_out(socket, group, index, 1) {
+            Ok(()) => {
+                let _ = keep_out(socket, group, index, 0);
+                false
             }
-            Membership::V6 { group, index } => {
-                table("igmp6").map_or(true, |table| in_igmp6(&table, group, index))
-            }
+            Err(e) => match e.raw_os_error() {
+                Some(libc::ESRCH | libc::ENODEV) => true,
+                _ => table.is_some() && table == listed(group).ok(),
+            },
         }
     }
 
-    /// An interface has a line and each of its groups one below it, in hex
-    /// as the address lies in memory. `index` 0 is any.
-    fn in_igmp(table: &str, group: Ipv4Addr, index: u32) -> bool {
-        let group = format!("{:08X}", u32::from_ne_bytes(group.octets()));
-        let mut on = None;
-        table.lines().skip(1).any(|line| {
-            let first = line.split_whitespace().next();
-            if line.starts_with('\t') {
-                return (index == 0 || on == Some(index)) && first == Some(&group);
+    /// The interfaces of `host` that a socket has a group on, which
+    /// `kept_out` asks it.
+    pub(super) fn having(
+        host: impl IntoIterator<Item = u32>,
+        kept_out: impl Fn(u32) -> io::Result<u32>,
+    ) -> io::Result<Vec<u32>> {
+        let mut on = Vec::new();
+        for index in host {
+            match kept_out(index) {
+                Ok(_) => on.push(index),
+                Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {}
+                // Linux before 5.13, of an interface without IPv6.
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {}
+                Err(e) => return Err(e),
             }
-            on = first.and_then(|n| n.parse().ok());
-            false
+        }
+        Ok(on)
+    }
+
+    /// The groups of `group`'s family that the interfaces take, each with its
+    /// interface's index.
+    fn listed(group: IpAddr) -> io::Result<Vec<(u32, String)>> {
+        let table = |name| std::fs::read_to_string(format!("/proc/thread-self/net/{name}"));
+        Ok(match group {
+            IpAddr::V4(_) => igmp(&table("igmp")?),
+            IpAddr::V6(_) => igmp6(&table("igmp6")?),
         })
     }
 
+    /// A group as the tables have it: IPv4 as the address lies in memory.
+    fn in_hex(group: IpAddr) -> String {
+        match group {
+            IpAddr::V4(group) => format!("{:08X}", u32::from_ne_bytes(group.octets())),
+            IpAddr::V6(group) => format!("{:032x}", u128::from(group)),
+        }
+    }
+
+    /// An interface has a line and each of its groups one below it.
+    fn igmp(table: &str) -> Vec<(u32, String)> {
+        let mut on = 0;
+        let groups = table.lines().skip(1).filter_map(|line| {
+            let first = line.split_whitespace().next()?;
+            if line.starts_with('\t') {
+                return Some((on, first.to_owned()));
+            }
+            on = first.parse().unwrap_or(0);
+            None
+        });
+        groups.collect()
+    }
+
     /// A line for each group: the interface's index and name, the group.
-    fn in_igmp6(table: &str, group: Ipv6Addr, index: u32) -> bool {
-        let group = format!("{:032x}", u128::from(group));
-        table.lines().any(|line| {
+    fn igmp6(table: &str) -> Vec<(u32, String)> {
+        let groups = table.lines().filter_map(|line| {
             let mut fields = line.split_whitespace();
-            let on = fields.next().and_then(|n| n.parse().ok());
-            (index == 0 || on == Some(index)) && fields.nth(1) == Some(&group)
-        })
+            let on = fields.next()?.parse().ok()?;
+            Some((on, fields.nth(1)?.to_owned()))
+        });
+        groups.collect()
+    }
+
+    /// `struct group_filter` with room for one source.
+    #[repr(C)]
+    struct GroupFilter {
+        interface: u32,
+        group: libc::sockaddr_storage,
+        mode: u32,
+        sources: u32,
+        source: libc::sockaddr_storage,
+    }
+
+    /// `group` from every source, but for the first `sources` of one that no
+    /// host has (RFC 5737, RFC 3849).
+    fn filter(group: IpAddr, interface: u32, sources: u32) -> (libc::c_int, GroupFilter) {
+        const V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let (level, source) = match group {
+            IpAddr::V4(_) => (libc::IPPROTO_IP, V4.into()),
+            IpAddr::V6(_) => (libc::IPPROTO_IPV6, V6.into()),
+        };
+        let storage = |ip: IpAddr| SockAddr::from(std::net::SocketAddr::from((ip, 0))).as_storage();
+        let filter = GroupFilter {
+            interface,
+            group: storage(group),
+            mode: libc::MCAST_EXCLUDE as u32,
+            sources,
+            source: storage(source),
+        };
+        (level, filter)
+    }
+
+    fn keep_out(socket: &UdpSocket, group: IpAddr, index: u32, sources: u32) -> io::Result<()> {
+        let (level, filter) = filter(group, index, sources);
+        option(socket, level, libc::MCAST_MSFILTER, &filter)
+    }
+
+    /// How many sources `socket` keeps out of `group` on `index`;
+    /// `AddrNotAvailable` where it does not have the group there.
+    pub(super) fn kept_out(socket: &UdpSocket, group: IpAddr, index: u32) -> io::Result<u32> {
+        let (level, mut filter) = filter(group, index, 0);
+        let mut len = std::mem::size_of::<GroupFilter>() as libc::socklen_t;
+        // SAFETY: both are live for the call, and `len` is the size of `filter`.
+        let rc = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                level,
+                libc::MCAST_MSFILTER,
+                (&raw mut filter).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            Ok(filter.sources)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 
@@ -668,9 +800,14 @@ impl CollectorUdpSocket {
     pub fn join(&self, membership: Membership) -> io::Result<()> {
         match self.add(membership) {
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && !on_device::takes(membership) => {
-                self.leave(membership)?;
-                self.add(membership)
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                let Some(lost) = on_device::lost(&self.socket, membership) else {
+                    return Err(e);
+                };
+                // The one lost can be another interface's. Each round takes a
+                // membership of the group off the socket, so they end.
+                self.leave(lost)?;
+                self.join(membership)
             }
             // WSAEINVAL over IPv4; over IPv6 not seen yet, so both. Windows
             // gives them for a group no socket could take as well.
@@ -2187,6 +2324,79 @@ mod tests {
             "{nowhere:?}"
         );
         assert_eq!(kind(loopback), Err(io::ErrorKind::AddrInUse));
+    }
+
+    /// A group the socket has stays its own while others come and go on the
+    /// interface: that moves the lines of the kernel's table under a reader,
+    /// and these are too many for one read of it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_held_group_is_in_use_while_others_come_and_go() {
+        const SOCKETS: u8 = 8;
+        /// Linux gives a socket 20 (`igmp_max_memberships`), and it has the
+        /// ORIGIN_TAG group.
+        const EACH: u8 = 18;
+        const OTHER: u8 = SOCKETS * EACH;
+        let host = crate::net::IfaceMap::new().expect("the interfaces").all();
+        let lo = host.iter().find(|i| i.ip == Ipv4Addr::LOCALHOST);
+        let index = lo.expect("a loopback interface").index;
+        let v4 = |n| Membership::V4OnIndex {
+            group: Ipv4Addr::new(239, 255, 43, n),
+            index,
+        };
+        let v6 = |n: u8| Membership::V6 {
+            group: Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x43, n.into()),
+            index,
+        };
+        let any: [(IpAddr, &dyn Fn(u8) -> Membership); 2] = [
+            (Ipv4Addr::UNSPECIFIED.into(), &v4),
+            (Ipv6Addr::UNSPECIFIED.into(), &v6),
+        ];
+        for (any, at) in any {
+            let bind = || CollectorUdpSocket::bind((any, 0).into()).expect("collector bind");
+            let sockets: Vec<_> = (0..SOCKETS).map(|_| bind()).collect();
+            let held = || (0..OTHER).map(|n| (&sockets[usize::from(n / EACH)], at(n)));
+            for (socket, at) in held() {
+                socket.join(at).expect("join on loopback");
+            }
+            let (visitor, other) = (bind(), at(OTHER));
+            let done = AtomicBool::new(false);
+            let taken_again = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = visitor.join(other);
+                        let _ = visitor.leave(other);
+                    }
+                });
+                let again = (0..10).flat_map(|_| held()).filter(|(socket, at)| {
+                    let again = socket.join(*at).map_err(|e| e.kind());
+                    again != Err(io::ErrorKind::AddrInUse)
+                });
+                let again = again.count();
+                done.store(true, Ordering::Relaxed);
+                again
+            });
+            assert_eq!(taken_again, 0, "of {any}");
+            let kept_out = held().map(|(socket, at)| {
+                let kept_out = on_device::kept_out(&socket.socket, at.group(), index);
+                kept_out.expect("a filter of a group it has")
+            });
+            assert_eq!(kept_out.max(), Some(0), "sources of {any}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_socket_has_no_group_on_an_interface_without_ipv6() {
+        let refused = |errno| Err(io::Error::from_raw_os_error(errno));
+        let on = on_device::having(1..=3, |index| match index {
+            1 => refused(libc::ENODEV),
+            2 => refused(libc::EADDRNOTAVAIL),
+            _ => Ok(0),
+        });
+        assert_eq!(on.map_err(|e| e.kind()), Ok(vec![3]));
+        let untold = on_device::having(1..=3, |_| refused(libc::ENOPROTOOPT));
+        assert!(untold.is_err(), "{untold:?}");
     }
 
     /// A woken collector's waiting receive returns `Ok(None)` at once rather

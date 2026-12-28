@@ -1681,6 +1681,18 @@ fn a_scan_held_for_a_right_to_read_goes_on_when_the_channel_is_lost() {
     });
 }
 
+#[test]
+fn a_link_renamed_without_its_right_to_read_gives_its_channel_back() {
+    with_ioc(&[HELD, LAST].concat(), async |ioc| {
+        hold_at_the_first_point(ioc).await;
+        abort(ioc).await;
+        ioc.until("S.BUSY", |busy| busy == 0.0).await;
+        ioc.name("S", "D01PV", "B").await;
+        drop(ioc.server.cleared("A").await);
+        ioc.until("S.D01NV", |nv| nv == PV_OK).await;
+    });
+}
+
 async fn abort(ioc: &Ioc) {
     ioc.write("S", "EXSC", EpicsValue::Short(0)).await;
 }

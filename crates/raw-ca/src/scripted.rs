@@ -17,9 +17,9 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT, DBR_TIME_LONG};
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::protocol::{
-    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
-    CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CA_PROTO_VERSION,
-    CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL,
+    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO,
+    CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN,
+    CA_PROTO_VERSION, CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL,
 };
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
@@ -40,6 +40,7 @@ struct Channel {
     /// The answer that waits for [`Server::behind_reconnect`]'s own monitor.
     behind_monitor: Vec<u8>,
     creates: u32,
+    cleared: bool,
 }
 
 #[derive(Default)]
@@ -236,6 +237,7 @@ impl Server {
                     circuit.socket = Some(socket.try_clone().expect("the circuit"));
                     nth = Some(circuit.ended);
                 }
+                CA_PROTO_CLEAR_CHANNEL => circuit.of(req.cid).cleared = true,
                 CA_PROTO_EVENT_ADD => {
                     assert!(is_time(req.data_type));
                     let ch = circuit.of(req.cid);
@@ -361,6 +363,16 @@ impl Server {
         self.when("made", name, |circuit| {
             let made = circuit.channels.values().map(|ch| ch.creates).sum::<u32>();
             (made < channels).then(|| format!("{channels} channels, but {made}"))
+        })
+        .await
+    }
+
+    /// The circuit of `name` once its client gave back every channel to it.
+    pub async fn cleared(&self, name: &str) -> MutexGuard<'_, Circuit> {
+        let first = name.chars().next().expect("a name");
+        self.when("cleared", first, |circuit| {
+            let open = circuit.named(name).filter(|ch| !ch.cleared).count();
+            (open > 0).then(|| format!("{open} of {name}"))
         })
         .await
     }

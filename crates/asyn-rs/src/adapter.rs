@@ -741,8 +741,9 @@ struct InterruptFifo {
     /// which hands them over in its `Delivery`.
     overflows: u64,
     /// C `asyncProcessingActive`: a queued write holds the record PACT, and
-    /// the callbacks it collects are rung for when PACT is released.
-    processing_async: bool,
+    /// the callbacks it collects, `numDeferredOutputCallbacks` of them, are
+    /// rung for when PACT is released.
+    writing: Option<usize>,
     /// The record's process requests. A doorbell that carries no count:
     /// [`Self::waiting`] is what the record is owed, and [`Self::ring`] keeps
     /// that many outstanding as far as the channel holds.
@@ -869,7 +870,7 @@ impl InterruptFifo {
             store: CallbackStore::sized(DEFAULT_RING_BUFFER_SIZE),
             left: None,
             overflows: 0,
-            processing_async: false,
+            writing: None,
             bell,
             rung: 0,
         }
@@ -920,7 +921,7 @@ impl InterruptFifo {
     /// callback. Inside a queued write nothing rings until it ends
     /// (`devAsynInt32.c:607-613`).
     fn ring(&mut self) {
-        if !self.processing_async
+        if self.writing.is_none()
             && self.outstanding() < self.waiting()
             && self.bell.try_send(()).is_ok()
         {
@@ -955,9 +956,14 @@ impl InterruptFifo {
     /// (devAsynInt32.c:574, devAsynOctet.c:518) and stays one process behind
     /// for good, not copied.
     fn end_processing(&mut self) {
-        if std::mem::take(&mut self.processing_async) {
+        if self.writing.take().is_some() {
             self.ring();
         }
+    }
+
+    /// A queued write's hold begins.
+    fn begin_processing(&mut self) {
+        self.writing = Some(0);
     }
 
     /// Leaves a ringSize-0 callback for the record to take in, one more
@@ -1068,6 +1074,9 @@ impl InterruptFifo {
                     self.overflows += 1;
                 }
                 entries.push_back(entry);
+                if let Some(collected) = &mut self.writing {
+                    *collected += 1;
+                }
                 fresh
             }
             CallbackStore::Latest { owed, .. } => {
@@ -1129,11 +1138,16 @@ impl InterruptFifo {
 
     /// C `outputCallbackCallback` for a callback whose `dbProcess` did not
     /// process: a ring entry is popped and dropped, `gotValue` is left
-    /// (devAsynOctet.c:587-589).
+    /// (devAsynOctet.c:587-589). A queued write drops every callback from
+    /// before it as it starts, so none can undo it, and keeps what it
+    /// collects. C drops them only where their pass meets PACT, and there
+    /// what the write collected too; not copied.
     fn discard(&mut self) -> Option<Delivery> {
-        match self.store {
-            CallbackStore::Ring { .. } => self.pop(),
-            CallbackStore::Latest { .. } => None,
+        match &self.store {
+            CallbackStore::Ring { entries, .. } if entries.len() > self.writing.unwrap_or(0) => {
+                self.pop()
+            }
+            _ => None,
         }
     }
 }
@@ -1152,14 +1166,25 @@ impl AsynDeviceSupport {
     /// process it, until [`DeviceSupport::pact_released`].
     fn queue_write(&mut self, op: RequestOp, user: AsynUser, finish: Finish) -> AsynResult<()> {
         if self.takes_output_callbacks() {
-            self.interrupt_fifo.lock().unwrap().processing_async = true;
+            self.interrupt_fifo.lock().unwrap().begin_processing();
         }
         let queued = self.queue(op, user, finish);
         if queued.is_err() {
-            // Refused: the record never goes PACT.
+            // Refused: the record never goes PACT, and keeps its callbacks.
             self.pact_released();
+        } else if self.takes_output_callbacks() {
+            while self.discard_callback() {}
         }
         queued
+    }
+
+    /// Whether a callback was there to [`InterruptFifo::discard`].
+    fn discard_callback(&self) -> bool {
+        let dropped = self.interrupt_fifo.lock().unwrap().discard();
+        if let Some(d) = &dropped {
+            self.popped(d);
+        }
+        dropped.is_some()
     }
 
     /// Create from a [`PortHandle`].
@@ -5262,12 +5287,17 @@ impl DeviceSupport for AsynDeviceSupport {
         // entry. `read()` already cleared the flag on the cycles that did
         // process, so this only fires on a genuine bail.
         if self.output_callback_pending {
-            let dropped = self.interrupt_fifo.lock().unwrap().discard();
-            if let Some(d) = &dropped {
-                self.popped(d);
-            }
+            self.discard_callback();
             self.output_callback_pending = false;
         }
+    }
+
+    /// C's scalars drop the value here (devAsynInt32.c:632-640), and the pass
+    /// the breakpoint's thread runs writes the setpoint to the device again.
+    /// Its arrays keep it (devAsynXXXArray.cpp:288-298), as every output does
+    /// here.
+    fn put_off_readback_callback(&mut self) {
+        self.interrupt_fifo.lock().unwrap().answered();
     }
 
     fn output_callback_readback(&self) -> bool {
@@ -11043,7 +11073,7 @@ mod tests {
         ads.init(&mut lo).unwrap();
         let mut rx = ads.io_intr_receiver().expect("readback receiver");
         while rx.try_recv().is_ok() {}
-        ads.interrupt_fifo.lock().unwrap().processing_async = true;
+        ads.interrupt_fifo.lock().unwrap().begin_processing();
         burst(&ads, &int32s(1..=20));
         assert!(
             rx.try_recv().is_err(),

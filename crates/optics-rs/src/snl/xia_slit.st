@@ -553,7 +553,7 @@ string  hsc_response;
     PVPUTSTR(s_oeos,  OEOS);                            \
     PROCESS_HSC(PVPUTSTR(s_aout,  hsc_command));        \
     pvGet(s_nawt);                                      \
-    written = !pvSeverity(s_answer)                     \
+    written = got && !pvSeverity(s_nawt)                \
               && s_nawt >= strlen(hsc_command);         \
 }
 /* The one place that stops every axis: due until the port wrote it. */
@@ -1257,8 +1257,6 @@ ss xiahsc {
       /* C defect fixed: C never assigned SNLtaskName, which the
       ** DEBUG_PRINT/DEBUG_PRINT1 header prints with %s. */
       SNLtaskName = macValueGet("name");
-      pvGet (s_ainp);
-      pvGet (s_aout);
       PVPUT(init, 1);		/* need to initialize */
       init_delay = 1.0;		/* time to delay before re-init */
       /*
@@ -1291,6 +1289,9 @@ ss xiahsc {
 
       PVPUT(enable,       1);
       PVPUT(s_tmot,    .250); /* seconds (generic serial used milliseconds) */
+      /* last: they wait for a serial record that is away */
+      pvGet (s_ainp);
+      pvGet (s_aout);
 
     } state init
   }
@@ -1379,6 +1380,10 @@ ss xiahsc {
       init_delay = error ? 30 : 0;	/* a client can put init again at once */
     } state init
     when (!init && delay(0.1)) {
+      /* here: the get of S_PORT_CONFIG waits for a serial record that is away */
+      efClear (hOrient_mon);
+      efClear (vOrient_mon);
+
       PVPUT(hBusy,   MOTOR_IDLE);
       PVPUT(vBusy,   MOTOR_IDLE);
       PVPUT(error,   NO_ERROR);
@@ -1409,11 +1414,6 @@ ss xiahsc {
       ENTER(h, TARGET_LOST, l, r, h0, width);
       ENTER(v, TARGET_LOST, b, t, v0, height);
       CALIBRATED();	/* don't reset pos. to zero */
-
-      efClear (hID_mon);
-      efClear (vID_mon);
-      efClear (hOrient_mon);
-      efClear (vOrient_mon);
 
       /*
        * Now, everything is initialized

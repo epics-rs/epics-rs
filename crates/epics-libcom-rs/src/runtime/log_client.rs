@@ -914,6 +914,24 @@ mod tests {
         *PREFIX.lock().expect("prefix") = None;
     }
 
+    /// What reaches the log server up to its first newline. The restart thread
+    /// flushes every 5 s; this flushes itself.
+    fn flushed_line(peer: &TcpStream, deadline: std::time::Instant) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        while !got.ends_with(b"\n") && std::time::Instant::now() < deadline {
+            ioc_log_flush();
+            // not-a-wait: how often the client is flushed; expiry only loops.
+            let mut polled = fact_budget::with_read_timeout(peer, Duration::from_millis(100));
+            match polled.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+        }
+        got
+    }
+
     /// `accept` with a deadline. `TcpListener::accept` has none of its own, so
     /// a client that never connects is a hang and not a failure — and the
     /// reason it would not connect is exactly what the fresh process below
@@ -960,9 +978,7 @@ mod tests {
         set_ioc_log_disable(false);
         ioc_log_init().expect("the client must start");
 
-        let mut peer = accept_within(&server, Duration::from_secs(10));
-        peer.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let peer = accept_within(&server, Duration::from_secs(10));
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
             assert!(std::time::Instant::now() < deadline, "never connected");
@@ -972,23 +988,9 @@ mod tests {
         crate::runtime::log::errlog_printf("bind failed\n");
         crate::runtime::log::errlog_flush();
 
-        // The restart thread flushes every 5 s; push now so the test does not
-        // have to wait for it.
-        let mut buf = [0u8; 256];
-        let mut got = String::new();
-        for _ in 0..50 {
-            ioc_log_flush();
-            match peer.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    got.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    break;
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
         assert_eq!(
-            got, "ioc=TEST bind failed\n",
+            String::from_utf8_lossy(&flushed_line(&peer, deadline)),
+            "ioc=TEST bind failed\n",
             "the server must see the prefix then the message"
         );
     }
@@ -1013,9 +1015,7 @@ mod tests {
         *PREFIX.lock().expect("prefix") = None;
         set_ioc_log_disable(false);
         ioc_log_init().expect("the client must start");
-        let mut peer = accept_within(&server, Duration::from_secs(10));
-        peer.set_read_timeout(Some(Duration::from_millis(100)))
-            .expect("read timeout");
+        let peer = accept_within(&server, Duration::from_secs(10));
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
             assert!(std::time::Instant::now() < deadline, "never connected");
@@ -1025,18 +1025,7 @@ mod tests {
         crate::runtime::log::errlog_printf_bytes(&[b"rd a\xffb\n"]);
         crate::runtime::log::errlog_flush();
 
-        let mut got = Vec::new();
-        let mut buf = [0u8; 64];
-        for _ in 0..50 {
-            ioc_log_flush();
-            match peer.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => got.extend_from_slice(&buf[..n]),
-                Err(_) if got.ends_with(b"\n") => break,
-                Err(_) => {}
-            }
-        }
-        assert_eq!(got, b"rd a\xffb\n");
+        assert_eq!(flushed_line(&peer, deadline), b"rd a\xffb\n");
     }
 
     /// C `logClientShow` at level 2 prints the buffer with `"%.*s"` between

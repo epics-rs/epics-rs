@@ -95,6 +95,7 @@ fn run(scenario: &str) {
             rec.conv.urip = 1;
             rec.set_rdbl_error(true);
             rec.stat.mip = MipFlags::JOG_REQ;
+            rec.ctrl.stop = 1;
             rec.plan_motion(CommandSource::Stop);
         }
         other => panic!("unknown scenario {other}"),

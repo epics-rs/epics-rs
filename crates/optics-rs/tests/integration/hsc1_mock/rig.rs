@@ -71,29 +71,52 @@ pub fn child_output() -> Option<Output> {
 /// The child's case, and none in the parent once they all passed.
 #[must_use = "the test returns when this is none: its body already ran in the children"]
 pub fn case_of<T: Debug>(cases: &[T]) -> Option<&T> {
-    const CASE: &str = "HSC1_CASE";
     if is_child() {
-        let case: usize = std::env::var(CASE).unwrap().parse().unwrap();
-        epics_base_rs::stderr_println!("{:?}", cases[case]);
-        return Some(&cases[case]);
+        return Some(this_case(cases));
     }
-    all_passed(CASE, (0..cases.len()).map(|case| case.to_string()));
+    all_passed((0..cases.len()).map(|case| vec![(CASE, case.to_string())]));
     None
 }
 
-/// Runs a child of this test for each of `values`, in its variable `key`. All
+/// [`case_of`] with a CA search port for each case that no other test has.
+#[cfg(tokio_backend)]
+#[must_use = "the test returns when this is none: its body already ran in the children"]
+pub fn case_of_on_ca<T: Debug>(cases: &[T]) -> Option<&T> {
+    if is_child() {
+        return Some(this_case(cases));
+    }
+    let held: Vec<_> = cases.iter().map(|_| named_port::HeldPort::udp()).collect();
+    all_passed(held.iter().enumerate().map(|(case, held)| {
+        let mut vars = own_process::ca_search([held.port]);
+        vars.push((CASE, case.to_string()));
+        vars
+    }));
+    None
+}
+
+const CASE: &str = "HSC1_CASE";
+
+fn this_case<T: Debug>(cases: &[T]) -> &T {
+    let case: usize = std::env::var(CASE).unwrap().parse().unwrap();
+    epics_base_rs::stderr_println!("{:?}", cases[case]);
+    &cases[case]
+}
+
+/// Runs a child of this test with each of `vars` in its environment. All
 /// are read while they run: a child stands still at its next line once its
 /// pipe is full, and a user's many pipes are of 8 KiB each.
-fn all_passed(key: &str, values: impl IntoIterator<Item = String>) {
+fn all_passed(vars: impl IntoIterator<Item = Vec<(&'static str, String)>>) {
     let test = std::thread::current().name().unwrap().to_owned();
-    let start = |value: &str| {
+    let start = |vars: &[(&str, String)]| {
         let mut child = own_process::Child::new(&test);
-        child.command().env(key, value);
+        child
+            .command()
+            .envs(vars.iter().map(|(key, value)| (key, value)));
         child.spawn()
     };
     std::thread::scope(|s| {
-        for value in values {
-            s.spawn(move || passed(start(&value), || start(&value)));
+        for vars in vars {
+            s.spawn(move || passed(start(&vars), || start(&vars)));
         }
     });
 }
@@ -186,6 +209,20 @@ impl Rig {
         release
     }
 
+    /// Start the program anew, held at its first use of the record `pv`, the
+    /// connect of a channel included, until the sender is dropped.
+    #[must_use = "the program goes on when this is dropped"]
+    pub fn start_again<V: ProgramVars>(
+        &mut self,
+        prog: &'static SeqProgram<V>,
+        pv: &str,
+    ) -> mpsc::Sender<()> {
+        seq_stop(self.task);
+        let held = self.hold_record(pv.to_string());
+        self.task = run(prog, &self.db);
+        held
+    }
+
     /// The program's state.
     pub fn state(&self) -> Option<&'static str> {
         seq_current_state(self.task)
@@ -272,6 +309,10 @@ impl OctetInterpose for Slowed {
     }
 }
 
+fn run<V: ProgramVars>(prog: &'static SeqProgram<V>, db: &Arc<PvDatabase>) -> SeqThreadId {
+    seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, db).expect("program starts")
+}
+
 /// `prog` on `template` against modules `ids`. `setup` runs on the mock
 /// before the port connects; `pre` are the `dbpf`s between `iocInit` and
 /// `seq`.
@@ -294,6 +335,13 @@ pub async fn start_at_site<V: ProgramVars>(
     setup: impl FnOnce(&Hsc1),
     pre: &[(&str, &str)],
 ) -> Rig {
+    let (hsc, serial, rt) = asyn_record(ids, setup);
+    let records = format!("{serial}{site}");
+    start_ioc(prog, template, IocBuilder::new(), &records, hsc, rt, pre).await
+}
+
+/// The mock, and an asyn record on a port to it.
+fn asyn_record(ids: &[&str], setup: impl FnOnce(&Hsc1)) -> (Hsc1, String, PortRuntimeHandle) {
     static PORTS: AtomicUsize = AtomicUsize::new(0);
     let port = format!("HSC{}", PORTS.fetch_add(1, Ordering::Relaxed));
     let hsc = Hsc1::start(ids);
@@ -304,25 +352,32 @@ pub async fn start_at_site<V: ProgramVars>(
     let rt = PortManager::global()
         .register_port(claim_port_driver(&port).unwrap(), driver, &open_owner())
         .unwrap();
+    let record = format!(
+        "record(asyn, \"T:asyn\") {{\n  field(PORT, \"{port}\")\n  field(ADDR, \"0\")\n}}\n"
+    );
+    (hsc, record, rt)
+}
 
+async fn start_ioc<V: ProgramVars>(
+    prog: &'static SeqProgram<V>,
+    template: &str,
+    builder: IocBuilder,
+    records: &str,
+    hsc: Hsc1,
+    rt: PortRuntimeHandle,
+    pre: &[(&str, &str)],
+) -> Rig {
     let macros: HashMap<String, String> = [("P", "T:"), ("HSC", "hsc1:")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let (db, _) = IocBuilder::new()
+    let (db, _) = builder
         .register_record_type("asyn", || Box::new(AsynRecord::default()))
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("transform", || Box::new(TransformRecord::default()))
-        .db_string(
-            &format!(
-                "record(asyn, \"T:asyn\") {{\n  field(PORT, \"{port}\")\n  field(ADDR, \"0\")\n}}\n"
-            ),
-            &HashMap::new(),
-        )
-        .unwrap()
         .db_file(&format!("{DB}{template}"), &macros)
         .unwrap()
-        .db_string(site, &HashMap::new())
+        .db_string(records, &HashMap::new())
         .unwrap()
         .build_served()
         .await
@@ -335,7 +390,7 @@ pub async fn start_at_site<V: ProgramVars>(
     if !hsc.is_off() {
         watch_errors(&db).await;
     }
-    let task = seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, &db).expect("program starts");
+    let task = run(prog, &db);
     Rig {
         db,
         hsc,
@@ -343,6 +398,64 @@ pub async fn start_at_site<V: ProgramVars>(
         _scan: scan,
         _port: rt,
     }
+}
+
+/// The asyn record in an IOC of its own, found over CA.
+#[cfg(tokio_backend)]
+pub struct SerialIoc {
+    record: String,
+    serving: Mutex<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(tokio_backend)]
+impl SerialIoc {
+    async fn serve(record: &str) -> tokio::task::JoinHandle<()> {
+        let server = epics_ca_rs::server::CaServer::builder()
+            .port(
+                std::env::var("EPICS_CA_SERVER_PORT")
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .tcp_port(0)
+            .register_record_type("asyn", || Box::new(AsynRecord::default()))
+            .db_string(record, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = server.run().await;
+        })
+    }
+
+    pub async fn go_away(&self) {
+        self.serving.lock().unwrap().abort();
+        let gone = || self.serving.lock().unwrap().is_finished();
+        assert!(eventually(gone).await);
+    }
+
+    pub async fn come_back(&self) {
+        let serving = Self::serve(&self.record).await;
+        *self.serving.lock().unwrap() = serving;
+    }
+}
+
+/// [`start`] with the asyn record in a [`SerialIoc`], in a child of
+/// [`case_of_on_ca`].
+#[cfg(tokio_backend)]
+pub async fn start_with_serial_ioc<V: ProgramVars>(
+    prog: &'static SeqProgram<V>,
+    template: &str,
+    ids: &[&str],
+    setup: impl FnOnce(&Hsc1),
+    pre: &[(&str, &str)],
+) -> (Rig, SerialIoc) {
+    let (hsc, record, rt) = asyn_record(ids, setup);
+    let serving = Mutex::new(SerialIoc::serve(&record).await);
+    let client = crate::guarded_motor::client();
+    let rig = start_ioc(prog, template, client, "", hsc, rt, pre).await;
+    (rig, SerialIoc { record, serving })
 }
 
 /// `dbpf pv v`: a CA client's put, which processes the record.
@@ -492,5 +605,5 @@ fn each_child_is_read_while_the_other_runs() {
     let children = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = children.local_addr().unwrap().port().to_string();
     std::thread::spawn(move || [children.accept().unwrap(), children.accept().unwrap()]);
-    all_passed(BOTH_WROTE, [port.clone(), port]);
+    all_passed([port.clone(), port].map(|port| vec![(BOTH_WROTE, port)]));
 }

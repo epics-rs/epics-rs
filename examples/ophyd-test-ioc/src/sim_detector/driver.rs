@@ -378,8 +378,8 @@ mod tests {
     fn a_free_running_acquisition_never_leaves_parrays0_empty() {
         let rt = create_moving_dot(
             &asyn_rs::registry::claim_port("OPHYD_DOT_SLOT_FREE").unwrap(),
-            1024,
-            1024,
+            128,
+            128,
             64_000_000,
             NDArrayOutput::new(),
         )
@@ -389,6 +389,7 @@ mod tests {
         h.write_int32_blocking(p.image_mode, 0, ImageMode::Continuous as i32)
             .unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 0.0).unwrap();
+        h.write_float64_blocking(p.acquire_period, 0, 0.0).unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
         let owner = rt.pool().owner();
         let deadline =
@@ -399,8 +400,8 @@ mod tests {
         }
         let first = h.read_int32_blocking(p.base.array_counter, 0).unwrap();
         let (mut samples, mut empty) = (0u32, 0u32);
-        while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < first + 3 {
-            assert!(std::time::Instant::now() < deadline, "no third image");
+        while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < first + 20 {
+            assert!(std::time::Instant::now() < deadline, "no 20 images");
             for _ in 0..100 {
                 samples += 1;
                 empty += u32::from(owner.array(0).is_none());

@@ -16,6 +16,7 @@ use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_SEARCH,
     CA_PROTO_VERSION, CaHeader,
 };
+use fact_budget::{FACT_BUDGET, with_read_timeout};
 
 const DBR_DOUBLE: u16 = 6;
 /// Below the second a set holds a link at most.
@@ -80,27 +81,23 @@ fn create(circuit: &mut TcpStream, cid: u32) {
 fn serve(tcp: TcpListener) -> (bool, Duration) {
     let (mut circuit, _) = tcp.accept().unwrap();
     let up = Instant::now();
-    circuit
-        // absence-window: SET:IN is not subscribed while SET:OUT is not created.
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
     let mut version = CaHeader::new(CA_PROTO_VERSION);
     version.count = 13;
     circuit.write_all(&version.to_bytes()).unwrap();
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
     let (mut input, mut output, mut subscribed) = (None, None, false);
     loop {
-        match circuit.read(&mut chunk) {
+        // absence-window: SET:IN is not subscribed while SET:OUT is not created.
+        let read = with_read_timeout(&circuit, Duration::from_millis(100)).read(&mut chunk);
+        match read {
             Ok(0) => panic!("the client closed the circuit"),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err(e) if e.kind() == ErrorKind::TimedOut => {
                 if let (Some(_), Some(output)) = (input, output.take()) {
                     let held = (subscribed, up.elapsed());
                     create(&mut circuit, output);
                     // The client's requests are read on until it subscribes.
-                    circuit
-                        .set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                        .unwrap();
+                    let mut circuit = with_read_timeout(&circuit, FACT_BUDGET);
                     while !subscribed {
                         let n = circuit.read(&mut chunk).expect("SET:IN is subscribed");
                         buf.extend_from_slice(&chunk[..n]);

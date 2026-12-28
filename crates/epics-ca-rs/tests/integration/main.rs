@@ -53,6 +53,7 @@ mod a_remote_asg_input_holds_up_no_ioc_init;
 mod a_remote_ca_link_reads_char_signed;
 mod a_remote_ca_link_reads_char_text_by_its_channel_count;
 mod a_remote_link_put_that_does_not_convert_alarms;
+mod a_removed_pv_is_freed_whatever_its_monitors_left_unsent;
 mod a_reopened_pv_ends_its_ca_channels;
 mod a_request_behind_a_clear_channel_is_answered_after_it;
 mod a_search_flood_leaves_the_circuits_served;

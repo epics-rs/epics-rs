@@ -49,7 +49,7 @@
 //! Parking a runtime worker would be unacceptable, so the chain runs on the
 //! lock set's own thread, which exists to be parked. Every other caller does
 //! what C's does: queues the entry point, signals that thread, and returns
-//! without running record support ([`Before::Skip`]).
+//! without running record support ([`Before::PutOff`]).
 //!
 //! # What the hooks are
 //!
@@ -119,9 +119,11 @@ struct EntryPoint {
 pub enum Before {
     /// Run record support. C's `return 0`.
     Run,
-    /// Skip record support and return. C's `return 1` — either the entry point
-    /// was handed to the continuation thread (`:751`), or `pact` is set and C
-    /// deliberately skips the rest of `dbProcess` so no alarms fire (`:761`).
+    /// Skip record support and return: the entry point was handed to the
+    /// continuation thread, which owes it this pass. C's `return 1` (`:751`).
+    PutOff,
+    /// Skip record support and return: `pact` is set and C deliberately skips
+    /// the rest of `dbProcess` so no alarms fire (`:761`). No pass is owed.
     Skip,
 }
 
@@ -439,12 +441,13 @@ impl BreakpointTable {
                 || CONTINUATION_FOR.with(|c| *c.borrow() == Some(id));
             if !mine {
                 stack.sets[idx].note_entrypoint(record, !pact, callback);
-                if !pact {
-                    let ex = stack.sets[idx].ex.clone();
-                    drop(stack);
-                    ex.signal();
+                if pact {
+                    return Before::Skip;
                 }
-                return Before::Skip;
+                let ex = stack.sets[idx].ex.clone();
+                drop(stack);
+                ex.signal();
+                return Before::PutOff;
             }
 
             // C `:756-761`: with pact set, skip the rest of dbProcess so no
@@ -1216,8 +1219,8 @@ mod tests {
         let table = BreakpointTable::new();
         table.set(&db, "BP:a", |_, _| {}).expect("dbb");
 
-        assert_eq!(table.before_process(&db, b"BP:a", false), Before::Skip);
-        assert_eq!(table.before_process(&db, b"BP:a", false), Before::Skip);
+        assert_eq!(table.before_process(&db, b"BP:a", false), Before::PutOff);
+        assert_eq!(table.before_process(&db, b"BP:a", false), Before::PutOff);
         {
             let stack = table.lock();
             let ep = &stack.sets[0].ep_queue[0];
@@ -1257,7 +1260,7 @@ mod tests {
             (&[false, true], false),
         ] {
             for &pass in passes {
-                assert_eq!(table.before_process(&db, b"BP:a", pass), Before::Skip);
+                assert_eq!(table.before_process(&db, b"BP:a", pass), Before::PutOff);
             }
             let ep = &mut table.lock().sets[0].ep_queue[0];
             assert_eq!(ep.callback, callback, "{passes:?}");
@@ -1274,7 +1277,7 @@ mod tests {
         let table = BreakpointTable::new();
         table.set(&db, "BP:a", |_, _| {}).expect("dbb");
         let put_off = |callback| {
-            assert_eq!(table.before_process(&db, b"BP:a", callback), Before::Skip);
+            assert_eq!(table.before_process(&db, b"BP:a", callback), Before::PutOff);
         };
         for (put_before, put_during) in [(false, false), (false, true), (true, false)] {
             put_off(true);

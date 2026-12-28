@@ -1022,10 +1022,10 @@ impl Events {
             return;
         }
         let mut cx = Context::from_waker(waker);
-        let (mut taken, mut last) = (Vec::new(), Vec::new());
+        let mut last = Vec::new();
         // The last owner of a route drops the client's closure, which may
         // wait on another context's callback: never in the turn.
-        while self.deliver_turn(&mut cx, &mut taken, &mut last) {
+        while self.deliver_turn(&mut cx, &mut last) {
             last.clear();
         }
     }
@@ -1033,41 +1033,34 @@ impl Events {
     /// Entries to their callbacks in the consumer's turn, until none is
     /// ready or the turn lets go of the last owner of a context, which goes
     /// to `last` for the caller to drop after the turn; whether entries may
-    /// remain. `taken` holds each context the turn takes until it lets go.
-    fn deliver_turn(
-        &self,
-        cx: &mut Context<'_>,
-        taken: &mut Vec<DeliveryContext>,
-        last: &mut Vec<Box<dyn Send>>,
-    ) -> bool {
+    /// remain.
+    fn deliver_turn(&self, cx: &mut Context<'_>, last: &mut Vec<Box<dyn Send>>) -> bool {
         let _consumer = self.consumer.lock();
         let _delivering = Delivering::enter(self);
         loop {
             let mut entry = None;
-            let ready = self
-                .user
-                .poll_next_freeing(cx, &mut entry, taken)
-                .is_ready();
+            let ready = self.user.poll_next_into(cx, &mut entry).is_ready();
             // An ended producer's subscription ends when the client drops it.
-            match entry {
+            let taken: Option<DeliveryContext> = match entry {
                 Some(CircuitEvent::Event { context, event, .. }) => {
                     if let Some(route) = context.downcast_ref::<Route>() {
                         self.running.wait(route.record);
                         route.deliver(event);
                     }
-                    taken.push(context);
+                    Some(context)
                 }
                 Some(CircuitEvent::Reply {
                     hold: Some(hold), ..
-                }) => {
-                    if let Ok(read) = hold.downcast::<ReadDone>() {
+                }) => match hold.downcast::<ReadDone>() {
+                    Ok(read) => {
                         read.0.read_done();
-                        taken.push(read.0);
+                        Some(read.0)
                     }
-                }
-                _ => {}
-            }
-            last.extend(taken.drain(..).filter_map(let_go));
+                    Err(_) => None,
+                },
+                _ => None,
+            };
+            last.extend(taken.and_then(let_go));
             if !ready || !last.is_empty() {
                 return ready;
             }

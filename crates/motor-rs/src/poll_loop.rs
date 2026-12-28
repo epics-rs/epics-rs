@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use asyn_rs::error::{AsynError, AsynResult};
 use asyn_rs::interfaces::motor::{
     AsynMotor, Model1Motor, MotorStatus, PollFailure, PortSet, PortSets, Readback, StatusWrite,
 };
-use asyn_rs::port_handle::{ForbidBlocking, forbid_blocking};
+use asyn_rs::port_handle::{ForbidBlocking, PortHandle, forbid_blocking};
+use asyn_rs::request::RequestOp;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::sync::mpsc;
@@ -22,10 +24,9 @@ use crate::device_state::*;
 use crate::flags::{MotorCommand, PidGainKind, Speed, StoredSpeeds};
 use crate::trace::MotorTrace;
 
-/// Queue of what reaches an axis's poller thread from outside it.
-///
-/// Unbounded like the asyn request queue C `devMotorAsyn::build_trans` feeds,
-/// so a record pass never waits on the driver.
+/// A harness's own channel to an axis, whose poller it stands in for or
+/// feeds; an axis of a [`ControllerBuilder`](crate::builder::ControllerBuilder)
+/// is reached on its controller's queue.
 pub type MotorCommandSender = mpsc::UnboundedSender<ToAxis>;
 
 /// What reaches an axis's poller, in the order sent.
@@ -43,6 +44,11 @@ pub enum ToAxis {
     /// A model-2 driver's parameter callback: the status drvMotorAsyn's
     /// `intCallback` hands every record on the axis (drvMotorAsyn.c:822-920).
     Callback(MotorStatus),
+    /// What a driver's own thread read
+    /// ([`StatusReporter`](crate::device_support::StatusReporter)): posted
+    /// only if it changed the last status (`statusChanged_`,
+    /// asynMotorAxis.cpp:316-322), with no poll.
+    Report(MotorStatus),
 }
 
 /// Told once the poller has run a [`ToAxis::Synced`] batch; dropped unrun,
@@ -115,52 +121,381 @@ pub enum PollCommand {
     /// sends after commanding a move: a pass now, with the forced fast
     /// polls reloaded.
     Wakeup,
-    /// A driver thread's own status sets and `callParamCallbacks` on the
-    /// axis, as OMS's `omsPoller` makes: posted only if it changed the last
-    /// status (`statusChanged_`, asynMotorAxis.cpp:316-322). The driver is
-    /// not polled and no fast polls are reloaded. Send with `blocking_send`.
-    Post(MotorStatus),
     Shutdown,
 }
 
-/// The poller's two queues: poll control, and the driver commands a record
-/// pass queued (drained first, so a ForcePoll sees their effect).
+/// The channels a harness drives a poller by.
 pub struct PollerInbox {
     pub poll: mpsc::Receiver<PollCommand>,
     pub commands: mpsc::UnboundedReceiver<ToAxis>,
 }
 
-/// An address's queue and the records bound there, as the axis there takes
-/// them. The queue is the address's, as C queues a record's request on the
-/// port and its port thread finds the axis when it runs it
+/// What a [`RequestQueue`] holds for the poller to run.
+#[derive(Debug)]
+enum Request {
+    /// A [`ToAxis::Batch`], or a [`ToAxis::Synced`] with its waiter.
+    Commands(CommandBatch, Option<Ran>),
+    /// [`PollCommand::ForcePoll`].
+    Poll(Option<RecordId>),
+    /// [`PollCommand::Shutdown`], or an axis's poll requests all sent.
+    Shutdown,
+}
+
+/// What was already set on an axis off the poller, for the poller to post.
+#[derive(Debug)]
+enum Post {
+    Written(Written),
+    Callback(MotorStatus),
+    Report(MotorStatus),
+}
+
+impl Post {
+    /// Set on `status` what this set on the axis.
+    fn set_on(&self, status: &mut MotorStatus) {
+        let whole = match self {
+            Self::Written(Written { write, .. }) => match &write.polled {
+                Some(Ok(polled)) => polled.clone(),
+                Some(Err(failed)) => failed.status(),
+                None => {
+                    for field in &write.fields {
+                        field.apply(status);
+                    }
+                    return;
+                }
+            },
+            Self::Callback(status) | Self::Report(status) => status.clone(),
+        };
+        let last = std::mem::replace(status, whole).readbacks;
+        let sets = status.readbacks.take_sets();
+        for (readback, set) in Readback::ALL.into_iter().zip(sets) {
+            status
+                .readbacks
+                .set(readback, set.unwrap_or(last.get(readback)));
+        }
+    }
+}
+
+/// Everything sent to a controller's axes, in the order sent: C's asyn port
+/// queue, where every motor request has the one priority. A request waits
+/// for those sent before it, whichever axis they are for, and no others.
+/// Unbounded like C's, so a record pass never waits on the driver.
+///
+/// Beside the requests, what was set on the axes off the poller, which it
+/// posts before it runs another. C sets an axis's parameters at once, so a
+/// status to be posted starts from [`Place::status`], which has these on it,
+/// and a post leaves the queue under the controller lock alone.
+///
+/// A sender touches only the channel, closed as the poller ends, so it never
+/// waits for a reader of `requests`.
+pub(crate) struct RequestQueue {
+    channel: mpsc::UnboundedSender<Sent>,
+    requests: Mutex<Requests>,
+}
+
+/// What a [`RequestQueue`]'s channel carries.
+enum Sent {
+    Request(PlaceRef, Request),
+    Post(PlaceRef, Post),
+    /// C `wakeupPoller`.
+    Wakeup,
+}
+
+struct Requests {
+    channel: mpsc::UnboundedReceiver<Sent>,
+    waiting: std::collections::VecDeque<(PlaceRef, Request)>,
+    posts: std::collections::VecDeque<(PlaceRef, Post)>,
+    /// C `pollEventId_`, a binary event: a wakeup with no pass waiting is
+    /// kept for the next wait.
+    woken: bool,
+}
+
+impl Default for RequestQueue {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            channel: tx,
+            requests: Mutex::new(Requests {
+                channel: rx,
+                waiting: Default::default(),
+                posts: Default::default(),
+                woken: false,
+            }),
+        }
+    }
+}
+
+impl Requests {
+    fn take(&mut self, sent: Sent) {
+        match sent {
+            Sent::Request(to, request) => self.waiting.push_back((to, request)),
+            Sent::Post(to, post) => self.posts.push_back((to, post)),
+            Sent::Wakeup => self.woken = true,
+        }
+    }
+
+    fn take_all(&mut self) {
+        while let Ok(sent) = self.channel.try_recv() {
+            self.take(sent);
+        }
+    }
+
+    /// The first request for an axis of `axes`. One for an axis still
+    /// joining them waits for it; one whose address has none any more is
+    /// dropped.
+    fn next(&mut self, axes: &[Axis]) -> Option<(AxisAt, Request)> {
+        let mut first = 0;
+        while let Some((to, _)) = self.waiting.get(first) {
+            if let Some(at) = AxisAt::find(axes, to) {
+                let (_, request) = self.waiting.remove(first)?;
+                return Some((at, request));
+            }
+            if to.0.strong_count() == 0 {
+                self.waiting.remove(first);
+            } else {
+                first += 1;
+            }
+        }
+        None
+    }
+
+    /// Whether a post waits for one of `axes`. One for an address that has
+    /// no axis any more is dropped.
+    fn has_posts(&mut self, axes: &[Axis]) -> bool {
+        self.posts.retain(|(to, _)| to.0.strong_count() > 0);
+        (self.posts.iter()).any(|(to, _)| AxisAt::find(axes, to).is_some())
+    }
+}
+
+impl RequestQueue {
+    /// Everything sent so far.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Requests> {
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        requests.take_all();
+        requests
+    }
+
+    fn push(&self, place: &PlaceRef, request: Request) -> bool {
+        self.add(place, |to| Sent::Request(to, request))
+    }
+
+    fn send(&self, place: &PlaceRef, message: ToAxis) -> bool {
+        let post = match message {
+            ToAxis::Batch(batch) => return self.push(place, Request::Commands(batch, None)),
+            ToAxis::Synced(batch, ran) => {
+                return self.push(place, Request::Commands(batch, Some(ran)));
+            }
+            ToAxis::Written(written) => Post::Written(written),
+            ToAxis::Callback(status) => Post::Callback(status),
+            ToAxis::Report(status) => Post::Report(status),
+        };
+        self.add(place, |to| Sent::Post(to, post))
+    }
+
+    /// `false` with no poller to run it, now or later.
+    fn add(&self, place: &PlaceRef, sent: impl FnOnce(PlaceRef) -> Sent) -> bool {
+        place.0.strong_count() > 0 && self.channel.send(sent(place.clone())).is_ok()
+    }
+
+    fn wakeup(&self) {
+        let _ = self.channel.send(Sent::Wakeup);
+    }
+
+    fn take_woken(&self) -> bool {
+        std::mem::take(&mut self.lock().woken)
+    }
+
+    /// The next request and the axis it is for.
+    fn next(&self, axes: &[Axis]) -> Option<(AxisAt, Request)> {
+        self.lock().next(axes)
+    }
+
+    fn has_posts(&self, axes: &[Axis]) -> bool {
+        self.lock().has_posts(axes)
+    }
+
+    /// What the poller wakes for: the next request, or a wakeup or a post,
+    /// which stay for [`MotorPollLoop::serve`] to take.
+    fn poll_next(&self, axes: &[Axis], cx: &mut std::task::Context<'_>) -> std::task::Poll<Wake> {
+        use std::task::Poll;
+        let mut requests = self.lock();
+        loop {
+            if let Some((at, request)) = requests.next(axes) {
+                return Poll::Ready(Wake::Request(at, request));
+            }
+            if requests.woken || requests.has_posts(axes) {
+                return Poll::Ready(Wake::Look);
+            }
+            match requests.channel.poll_recv(cx) {
+                Poll::Ready(Some(sent)) => requests.take(sent),
+                // Closed only by `end`.
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    /// The first post waiting for one of `places`.
+    fn take_post(&self, places: &[Place], _: &ControllerHeld<'_>) -> Option<Post> {
+        let mut requests = self.lock();
+        let at =
+            (requests.posts.iter()).position(|(to, _)| places.iter().any(|place| place.is(to)))?;
+        requests.posts.remove(at).map(|(_, post)| post)
+    }
+
+    /// Set on `status` what the posts waiting for `place` set on the axis.
+    fn set_posts_on(&self, place: &Place, status: &mut MotorStatus) {
+        for (_, post) in (self.lock().posts.iter()).filter(|(to, _)| place.is(to)) {
+            post.set_on(status);
+        }
+    }
+
+    fn end(&self) {
+        let mut requests = self.lock();
+        requests.channel.close();
+        requests.take_all();
+        let dropped = (
+            std::mem::take(&mut requests.waiting),
+            std::mem::take(&mut requests.posts),
+        );
+        drop(requests);
+        drop(dropped);
+    }
+}
+
+/// Where a [`Place`] is among a loop's axes: axis `.0`'s place `.1`.
+#[derive(Clone, Copy)]
+struct AxisAt(usize, usize);
+
+impl AxisAt {
+    fn find(axes: &[Axis], to: &PlaceRef) -> Option<Self> {
+        axes.iter().enumerate().find_map(|(index, axis)| {
+            let place = axis.places.iter().position(|place| place.is(to))?;
+            Some(Self(index, place))
+        })
+    }
+}
+
+/// A poll loop's hold of its queue, which ends with the loop however that
+/// ends: no sender then waits for a poller that is gone.
+struct Served(Arc<RequestQueue>);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The way to an axis from outside its poller.
+#[derive(Clone)]
+pub(crate) enum AxisSender {
+    /// Its controller's queue, for the axis at the place.
+    Queue(Arc<RequestQueue>, PlaceRef),
+    /// A harness's own channels.
+    Harness(MotorCommandSender, mpsc::Sender<PollCommand>),
+}
+
+impl AxisSender {
+    /// Send `message`; `false` once the poller has ended.
+    pub(crate) fn send(&self, message: ToAxis) -> bool {
+        match self {
+            Self::Queue(queue, place) => queue.send(place, message),
+            Self::Harness(channel, _) => channel.send(message).is_ok(),
+        }
+    }
+
+    /// [`Place::status`]; `None` for a harness's channels, or once the axis
+    /// is gone.
+    pub(crate) fn status(&self, held: &ControllerHeld<'_>) -> Option<MotorStatus> {
+        match self {
+            Self::Queue(_, place) => place.upgrade().map(|place| place.status(held)),
+            Self::Harness(..) => None,
+        }
+    }
+
+    /// [`PollCommand::ForcePoll`], behind what is queued now.
+    pub(crate) fn force_poll(&self, requester: Option<RecordId>) {
+        match self {
+            Self::Queue(queue, place) => {
+                queue.push(place, Request::Poll(requester));
+            }
+            Self::Harness(_, polls) => {
+                let _ = polls.try_send(PollCommand::ForcePoll(requester));
+            }
+        }
+    }
+
+    /// C `wakeupPoller`.
+    pub(crate) fn wakeup(&self) {
+        match self {
+            Self::Queue(queue, _) => queue.wakeup(),
+            Self::Harness(_, polls) => {
+                let _ = polls.try_send(PollCommand::Wakeup);
+            }
+        }
+    }
+
+    /// Whether a poller is there to take what is sent.
+    pub(crate) fn is_open(&self) -> bool {
+        match self {
+            Self::Queue(queue, place) => place.0.strong_count() > 0 && !queue.channel.is_closed(),
+            Self::Harness(channel, _) => !channel.is_closed(),
+        }
+    }
+}
+
+/// An address of a controller and the records bound there, as the axis
+/// there takes them. A request is queued for the address, as C queues a
+/// record's on the port and its port thread finds the axis when it runs it
 /// (asynMotorController.cpp:532-537): an axis placed at the address takes
-/// over what the one before it left.
+/// over what was sent to the one before it.
 pub(crate) struct Place(Arc<PlaceState>);
 
 struct PlaceState {
-    queue: Mutex<AxisQueue>,
+    requests: Arc<RequestQueue>,
+    inlet: Mutex<Inlet>,
     records: AxisSubscribers,
 }
 
-struct AxisQueue {
-    poll: mpsc::Receiver<PollCommand>,
-    commands: mpsc::UnboundedReceiver<ToAxis>,
-    /// Record passes [`Axis::take_posts`] took off `commands`, to run ahead
-    /// of anything still on it.
-    batches: std::collections::VecDeque<ToAxis>,
+/// The channels others hold the ends of, whose messages the poller moves to
+/// the controller's queue before it takes the next request from it.
+struct Inlet {
+    /// `None` once it told of the end.
+    poll: Option<mpsc::Receiver<PollCommand>>,
+    /// A harness's.
+    commands: Option<mpsc::UnboundedReceiver<ToAxis>>,
 }
 
 /// The [`Place`] the axes at an address hold, gone with the last of them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PlaceRef(std::sync::Weak<PlaceState>);
 
+impl std::fmt::Debug for PlaceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PlaceRef({:p})", self.0.as_ptr())
+    }
+}
+
 impl Place {
-    pub(crate) fn new(inbox: PollerInbox, records: AxisSubscribers) -> Self {
+    /// A place of `controller`, whose axis takes the poll requests of `poll`.
+    pub(crate) fn new(
+        controller: &SharedControllerPoll,
+        poll: mpsc::Receiver<PollCommand>,
+        records: AxisSubscribers,
+    ) -> Self {
+        Self::with_inlet(controller, poll, None, records)
+    }
+
+    fn with_inlet(
+        controller: &SharedControllerPoll,
+        poll: mpsc::Receiver<PollCommand>,
+        commands: Option<mpsc::UnboundedReceiver<ToAxis>>,
+        records: AxisSubscribers,
+    ) -> Self {
+        records.call_back_on(&controller.callbacks);
         Self(Arc::new(PlaceState {
-            queue: Mutex::new(AxisQueue {
-                poll: inbox.poll,
-                commands: inbox.commands,
-                batches: std::collections::VecDeque::new(),
+            requests: controller.requests.clone(),
+            inlet: Mutex::new(Inlet {
+                poll: Some(poll),
+                commands,
             }),
             records,
         }))
@@ -170,12 +505,71 @@ impl Place {
         PlaceRef(Arc::downgrade(&self.0))
     }
 
+    /// The way to the axis here.
+    pub(crate) fn sender(&self) -> AxisSender {
+        AxisSender::Queue(self.0.requests.clone(), self.downgrade())
+    }
+
+    fn is(&self, to: &PlaceRef) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0), to.0.as_ptr())
+    }
+
     fn records(&self) -> &AxisSubscribers {
         &self.0.records
     }
 
-    fn queue(&self) -> std::sync::MutexGuard<'_, AxisQueue> {
-        self.0.queue.lock().unwrap_or_else(|e| e.into_inner())
+    /// The status of the axis whose first place this is, as C's parameters
+    /// hold it: the one last posted and, on it, every set still to be. What
+    /// a poll writes into, posted before the lock goes.
+    fn status(&self, _: &ControllerHeld<'_>) -> MotorStatus {
+        self.take_in_commands();
+        let mut status = self.records().status();
+        self.0.requests.set_posts_on(self, &mut status);
+        // A poll's sets are its own.
+        status.readbacks.take_sets();
+        status
+    }
+
+    fn inlet(&self) -> std::sync::MutexGuard<'_, Inlet> {
+        self.0.inlet.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue what a harness has sent so far.
+    fn take_in_commands(&self) {
+        if let Some(commands) = &mut self.inlet().commands {
+            while let Ok(message) = commands.try_recv() {
+                self.0.requests.send(&self.downgrade(), message);
+            }
+        }
+    }
+
+    /// Queue what is on the channels, the commands first so that a poll
+    /// request sent after one sees its effect, and wait on both in `cx`.
+    fn take_in(&self, cx: &mut std::task::Context<'_>) {
+        use std::task::Poll;
+        let mut inlet = self.inlet();
+        let push = |request| {
+            self.0.requests.push(&self.downgrade(), request);
+        };
+        if let Some(commands) = &mut inlet.commands {
+            while let Poll::Ready(Some(message)) = commands.poll_recv(cx) {
+                self.0.requests.send(&self.downgrade(), message);
+            }
+        }
+        while let Some(poll) = &mut inlet.poll {
+            match poll.poll_recv(cx) {
+                Poll::Ready(Some(PollCommand::ForcePoll(requester))) => {
+                    push(Request::Poll(requester))
+                }
+                Poll::Ready(Some(PollCommand::Wakeup)) => self.0.requests.wakeup(),
+                // C shutdownPoller ends the controller's one poller.
+                Poll::Ready(Some(PollCommand::Shutdown) | None) => {
+                    inlet.poll = None;
+                    push(Request::Shutdown);
+                }
+                Poll::Pending => break,
+            }
+        }
     }
 }
 
@@ -200,6 +594,7 @@ pub struct MotorPollLoop {
     joining: Option<mpsc::UnboundedReceiver<Joining>>,
     schedule: Schedule,
     controller_poll: SharedControllerPoll,
+    requests: Served,
 }
 
 /// An add to a running poller, and the reply once it has taken it.
@@ -281,13 +676,12 @@ pub(crate) struct SharedControllerPoll {
     lock: Arc<Mutex<()>>,
     move_to_home: Arc<MoveToHomeEvent>,
     queue: Arc<Mutex<PortQueue>>,
-    /// C `pollEventId_`, a binary event: a wakeup with no pass waiting is
-    /// kept for the next wait.
-    wake: Arc<tokio::sync::Notify>,
+    requests: Arc<RequestQueue>,
     first_polls: FirstPolls,
     /// [`MotorPollLoop::start`] has given the poller its thread, which runs
     /// what is queued with no harness to drive it.
     serving: Arc<std::sync::atomic::AtomicBool>,
+    callbacks: CallbackThread,
 }
 
 /// A controller's [`FirstPollPending`]s, each one listed in the process's.
@@ -396,7 +790,7 @@ impl SharedControllerPoll {
     /// C `asynMotorController::wakeupPoller`: the poller runs a pass now,
     /// whether or not the controller has an axis yet.
     pub(crate) fn wakeup(&self) {
-        self.wake.notify_one();
+        self.requests.wakeup();
     }
 
     /// C `asynMotorController::setMovingPollPeriod`, less its wakeupPoller.
@@ -732,8 +1126,6 @@ pub(crate) struct Axis {
     /// The io_intr pulses owed for processes the callbacks asked for.
     pulses: Pulses,
     posts: Posts,
-    /// A move ran: C `wakeupPoller`.
-    woken: bool,
     /// The controller port and axis whose parameters mirror the status.
     controller: Option<(String, i32)>,
     /// The controller whose queue the mirror's sets go through.
@@ -863,17 +1255,23 @@ fn stale_data_max_delay(update_delay: Duration, quantum: Duration) -> Duration {
 
 /// The record's speed write `command` on an asynMotorController axis: the
 /// port's own `writeFloat64`, whose base stores the parameter the next
-/// move reads (asynMotorController.cpp:289, :297-300).
-fn write_controller_speed(trace: &MotorTrace, command: &MotorCommand) {
-    let Some(port) = crate::devices::controller_port_handle(trace.port()) else {
-        return;
-    };
-    let Some((function, WriteValue::Float64(value))) = c_write(command) else {
-        return;
-    };
-    if let Err(e) = port.write_float64_blocking(function as usize, trace.addr(), value) {
+/// move reads (asynMotorController.cpp:289, :297-300). `Err` is a write the
+/// port's queue refused.
+fn write_controller_speed(
+    port: Option<&PortHandle>,
+    trace: &MotorTrace,
+    command: &MotorCommand,
+) -> AsynResult<()> {
+    if let Some(port) = port
+        && let Some((function, value @ WriteValue::Float64(_))) = c_write(command)
+        && let Err(e) = write_port(port, trace, function, value)
+    {
+        if e.is_queue_refused() {
+            return Err(e);
+        }
         dev_motor_asyn_reply(trace, command, function, Some(&e.message_display()));
     }
+    Ok(())
 }
 
 /// `command` on the speeds an asynMotorController axis moves on: its
@@ -895,16 +1293,32 @@ fn on_controller_speeds(trace: &MotorTrace, command: &MotorCommand) -> Option<Mo
     })
 }
 
+/// A record's move-class command that ran: its `asynCallback`, sent on drop.
+///
+/// C defect, not copied: a load's comes before the GET_INFO behind it and
+/// hands the record the encoder count of the last poll before the load
+/// (devMotorAsyn.c:717-726). Here it waits for the end of its batch.
+struct MoveDone<'a>(&'a AxisSubscribers, RecordId, &'a MotorCommand);
+
+impl Drop for MoveDone<'_> {
+    fn drop(&mut self) {
+        self.0.move_done(self.1, self.2);
+    }
+}
+
 /// [`Axis::speeds_for`]'s verdict on a record command.
 enum Speeds {
     /// A speed write the store took; no driver call follows.
     Stored,
     /// A move or stop on the stored speeds.
     Resolved(MotorCommand),
+    /// A speed write the port's queue refused.
+    Refused(AsynError),
 }
 
 /// A `motorPoller` thread [`MotorPollLoop::start`] started; awaiting it
-/// waits for the thread to end. Dropping it leaves the thread running.
+/// waits for the thread to end, and with it the last callback it made.
+/// Dropping it leaves the thread running.
 pub struct PollerThread(Option<oneshot::Receiver<()>>);
 
 impl std::future::Future for PollerThread {
@@ -1037,7 +1451,6 @@ impl Axis {
             speeds: StoredSpeeds::default(),
             pulses: Pulses::new(),
             posts: Posts::Poller,
-            woken: false,
             controller: None,
             controller_poll: SharedControllerPoll::default(),
             mirrored_word: None,
@@ -1146,30 +1559,6 @@ impl Axis {
         self.places.push(place);
     }
 
-    /// The next message on the axis's queues, a set-aside batch ahead of
-    /// its queue's own, and the place it came from.
-    fn next_message(&self) -> Option<(usize, ToAxis)> {
-        self.places.iter().enumerate().find_map(|(at, place)| {
-            let mut queue = place.queue();
-            let message = match queue.batches.pop_front() {
-                Some(message) => message,
-                None => queue.commands.try_recv().ok()?,
-            };
-            Some((at, message))
-        })
-    }
-
-    fn run_queued_commands(&mut self, controller_poll: &SharedControllerPoll, tick: Instant) {
-        // A batch's driver calls take the queue's posts, setting aside the
-        // batches behind them.
-        while let Some((place, message)) = self.next_message() {
-            self.receive(place, message, controller_poll, tick);
-        }
-        for io_intr in self.pulses.drain(..) {
-            let _ = io_intr.try_send(());
-        }
-    }
-
     /// Send the owed pulses a queue has room for, under the controller's
     /// lock as C's statusCallback processes the record under it
     /// (devMotorAsyn.c:756-764); the rest stay owed.
@@ -1194,46 +1583,29 @@ impl Axis {
         }
     }
 
-    /// Take one message from the queue of place `place`, on the wake at
-    /// `tick`.
-    fn receive(
-        &mut self,
-        place: usize,
-        message: ToAxis,
-        controller_poll: &SharedControllerPoll,
-        tick: Instant,
-    ) {
-        match message {
-            ToAxis::Batch(batch) => self.execute(place, &batch, controller_poll, tick),
-            ToAxis::Synced(batch, ran) => {
-                self.execute(place, &batch, controller_poll, tick);
-                ran.ran();
+    /// Post what the queue holds for the axis beside the commands, which
+    /// wait their turn: what controller-port writes set on it, the driver's
+    /// callbacks and its thread's reports. Run before the axis's own next
+    /// post, a poll's or a command's: each write and report queued it inside
+    /// its own lock region, where C posts it before it unlocks
+    /// (asynMotorController.cpp:243, :417), so none is posted after something
+    /// newer.
+    fn take_posts(&mut self, held: &ControllerHeld<'_>) {
+        for place in &self.places {
+            place.take_in_commands();
+        }
+        while let Some(post) = self.next_post(held) {
+            match post {
+                Post::Written(written) => self.take_written(written),
+                Post::Callback(status) => self.take_callback(status),
+                Post::Report(status) => self.take_report(status),
             }
-            ToAxis::Written(written) => self.take_written(written),
-            ToAxis::Callback(status) => self.take_callback(status),
         }
     }
 
-    /// Post what the queue holds beside the record passes, which wait their
-    /// turn: what controller-port writes set on the axis and the driver's
-    /// callbacks. Run before a poll under the controller lock, as each write
-    /// queued it inside its own lock region and C's write posts before it
-    /// unlocks (asynMotorController.cpp:243, :417); and after each driver
-    /// call, whose callbacks C makes inside the call.
-    fn take_posts(&mut self) {
-        for at in 0..self.places.len() {
-            loop {
-                let message = self.places[at].queue().commands.try_recv();
-                match message {
-                    Ok(ToAxis::Written(written)) => self.take_written(written),
-                    Ok(ToAxis::Callback(status)) => self.take_callback(status),
-                    Ok(message @ (ToAxis::Batch(_) | ToAxis::Synced(..))) => {
-                        self.places[at].queue().batches.push_back(message)
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
+    fn next_post(&self, held: &ControllerHeld<'_>) -> Option<Post> {
+        let requests = &self.places.first()?.0.requests;
+        requests.take_post(&self.places, held)
     }
 
     /// Post what a controller-port write set on the axis.
@@ -1248,6 +1620,12 @@ impl Axis {
     fn take_callback(&mut self, mut status: MotorStatus) {
         self.take_readbacks(&mut status);
         self.post(status);
+    }
+
+    /// Post what the driver's own thread read, if it changed the status.
+    fn take_report(&mut self, mut status: MotorStatus) {
+        self.take_readbacks(&mut status);
+        self.notify(status, false);
     }
 
     /// Run a record's commands, posting each write's status change; a
@@ -1272,43 +1650,63 @@ impl Axis {
         }
         let motor = self.driver.motor();
         let records = self.places[place].records().clone();
-        let drv_port = batch
-            .trace
-            .is_model2()
-            .then(|| crate::devices::drv_motor_asyn_port_handle(batch.trace.port()))
-            .flatten();
+        let queue = if batch.trace.is_model2() {
+            crate::devices::drv_motor_asyn_port_handle(batch.trace.port())
+        } else if batch.trace.is_controller() && batch.record.is_some() {
+            crate::devices::controller_port_handle(batch.trace.port())
+        } else {
+            None
+        };
         let port = PortCtx::of(&batch.trace);
         let sender = batch.record.map(|record| (place, record));
         let mut cdir = None;
-        for command in &batch.commands {
+        let mut load = None;
+        for (at, command) in batch.commands.iter().enumerate() {
             if let MotorCommand::MoveDirection { forward } = *command {
                 cdir = Some(forward);
                 continue;
             }
             // devMotorSim's GET_INFO only sets needUpdate (devMotorSim.c
-            // build_trans): no driver call, no process.
+            // build_trans): no driver call.
             if let (MotorCommand::Poll, Some(record)) = (command, batch.record)
                 && batch.trace.is_motor_interface()
             {
-                records.get_info(record);
+                self.pulses.extend(records.get_info(record));
                 continue;
+            }
+            // C asks at `queueRequest`, and lets the axis's requests wait in
+            // the port's queue once it took them (asynManager.c:877). This
+            // thread serves every axis, so the whole rest is refused: a move
+            // must not run without the speeds before it.
+            if batch.record.is_some()
+                && let Some(Err(e)) = queue.as_ref().map(|q| q.check_enabled(batch.trace.addr()))
+            {
+                return refuse_queued(&records, batch, at, &e, load);
             }
             if batch.record.is_some() {
                 async_callback_flow(&batch.trace, command);
             }
-            if let (Some(drv), Motor::Polled(motor)) = (&drv_port, &motor)
+            if let (Some(drv), true, Motor::Polled(motor)) =
+                (&queue, batch.trace.is_model2(), &motor)
                 && let Some(write) = drv_motor_asyn_write(command)
             {
                 // The port's write takes the axis lock itself.
-                let result = write_drv_motor_asyn(drv, &batch.trace, write);
+                let result = write_port(drv, &batch.trace, write.0, write.1);
+                if let Err(e) = &result
+                    && e.is_queue_refused()
+                {
+                    return refuse_queued(&records, batch, at, e, load);
+                }
                 let Ok(mut locked) = motor.lock() else {
                     return;
                 };
                 let axis_write =
                     drvset_axis_write(&mut *locked, command, Some(write), result.is_ok());
                 drop(locked);
+                let held = controller_poll.hold();
+                self.take_posts(&held);
                 self.post_writes(axis_write, sender);
-                self.take_posts();
+                drop(held);
                 let failure = result.err().map(|e| e.message_display().to_string());
                 dev_motor_asyn_reply(
                     &batch.trace,
@@ -1319,7 +1717,10 @@ impl Axis {
                 if command.is_move()
                     && let Some(record) = batch.record
                 {
-                    records.move_done(record, command);
+                    let done = MoveDone(&records, record, &batch.commands[at]);
+                    if matches!(command, MotorCommand::SetPosition { .. }) {
+                        load = Some(done);
+                    }
                 }
                 continue;
             }
@@ -1327,9 +1728,10 @@ impl Axis {
             // The port route already moves on the port's own parameters.
             let command = match batch
                 .record
-                .and_then(|_| self.speeds_for(&batch.trace, command))
+                .and_then(|_| self.speeds_for(queue.as_ref(), &batch.trace, command))
             {
                 Some(Speeds::Stored) => continue,
+                Some(Speeds::Refused(e)) => return refuse_queued(&records, batch, at, &e, load),
                 Some(Speeds::Resolved(c)) => {
                     stored = c;
                     &stored
@@ -1350,6 +1752,7 @@ impl Axis {
                 self.await_fresh_status(tick);
             }
             let trace = &batch.trace;
+            let axis = Place(self.places[0].0.clone());
             let mut poisoned = false;
             execute_command(
                 trace,
@@ -1367,32 +1770,44 @@ impl Axis {
                                 let _ = motor.set_closed_loop(&AsynUser::new(0), true);
                                 std::thread::sleep(delay);
                             }
-                            drive(&mut *motor, trace, command, c, quiet, &records)
+                            drive(&mut *motor, trace, command, c, quiet, || axis.status(held))
                         }),
-                        Motor::Model1(motor) => lock_axis(motor, own, held)
-                            .map(|mut motor| drive_model1(&mut *motor, command, &records)),
+                        Motor::Model1(motor) => lock_axis(motor, own, held).map(|mut motor| {
+                            drive_model1(&mut *motor, command, || axis.status(held))
+                        }),
                     };
                     poisoned = driven.is_none();
                     driven
                 },
-                &mut |write| self.post_writes(write, sender),
+                &mut |held, write| {
+                    self.take_posts(held);
+                    if let (MotorCommand::SetPosition { .. }, Some(record)) =
+                        (command, batch.record)
+                    {
+                        records.load_ran(record);
+                    }
+                    self.post_writes(write, sender);
+                },
             );
             if poisoned {
                 return;
             }
-            self.take_posts();
             if !command.is_move() {
                 continue;
             }
             if let Some(record) = batch.record {
-                records.move_done(record, command);
+                let done = MoveDone(&records, record, &batch.commands[at]);
+                if matches!(command, MotorCommand::SetPosition { .. }) {
+                    load = Some(done);
+                }
             }
             if !matches!(command, MotorCommand::SetPosition { .. }) {
                 match &mut self.driver {
                     // drvMotorSim's motorProcTask keeps its period: nothing
                     // wakes it (drvMotorSim.c:660-690). A drvMotorAsyn port
                     // wakes its poller itself.
-                    Driver::Polled(_) => self.woken = batch.trace.is_controller(),
+                    Driver::Polled(_) if batch.trace.is_controller() => controller_poll.wakeup(),
+                    Driver::Polled(_) => {}
                     // A MOTION or VELOCITY message replaces the held move
                     // and clears its count (motordrvCom.cc:415-437).
                     Driver::Task { held, .. } => {
@@ -1428,11 +1843,18 @@ impl Axis {
     /// model-2 axis's are its port's. A model-1 driver keeps none: each
     /// SET_* reaches it in the record's order, as C's `build_trans` appends
     /// each to the message.
-    fn speeds_for(&mut self, trace: &MotorTrace, command: &MotorCommand) -> Option<Speeds> {
+    fn speeds_for(
+        &mut self,
+        port: Option<&PortHandle>,
+        trace: &MotorTrace,
+        command: &MotorCommand,
+    ) -> Option<Speeds> {
         if trace.is_controller() {
             if command.is_speed_write() {
-                write_controller_speed(trace, command);
-                return Some(Speeds::Stored);
+                return Some(match write_controller_speed(port, trace, command) {
+                    Ok(()) => Speeds::Stored,
+                    Err(e) => Speeds::Refused(e),
+                });
             }
             if !command.runs_on_speeds() {
                 return None;
@@ -1639,9 +2061,7 @@ impl Axis {
     fn failed_poll_status(&mut self, failed: FailedPoll) -> MotorStatus {
         // The bits are the driver's own sets after what it wrote, so C's
         // status_ changes only if the two together differ from the last.
-        let mut left = failed.left;
-        left.problem |= failed.bits.problem;
-        left.comms_error |= failed.bits.comms_error;
+        let mut left = failed.status();
         self.take_readbacks(&mut left);
         let last = self.last_status();
         if last != left {
@@ -1669,7 +2089,6 @@ impl Axis {
     }
 
     fn poll_result(&mut self, polled_by: &Polled) -> Result<MotorStatus, FailedPoll> {
-        self.take_posts();
         let user = AsynUser::new(0);
         // An `Err` is the C driver poll bailing to its error label, which
         // raises what `poll_failure` names. A poisoned driver mutex has no C
@@ -1677,7 +2096,7 @@ impl Axis {
         // way, so a `STUP=BUSY` refresh cannot latch (record/status_update.rs
         // :48-58). C's poller ignores the poll status
         // (asynMotorController.cpp:658), so a failure prints nothing.
-        let last = self.last_status();
+        let last = self.places[0].status(polled_by.held());
         let polled = match &self.driver {
             Driver::Polled(motor) => {
                 let Some(mut motor) = lock_axis(motor, self.own_port(), polled_by.held()) else {
@@ -1702,7 +2121,7 @@ impl Axis {
                 None => Err(FailedPoll::poisoned(last)),
             },
         };
-        self.take_posts();
+        self.take_posts(polled_by.held());
         polled
     }
 
@@ -1773,10 +2192,9 @@ impl Axis {
         let (Some((place, record)), Some(cdir)) = (held.sender, &mut held.cdir) else {
             return self.poll_result(polled);
         };
-        self.take_posts();
         let before = *cdir;
-        let mut status = self.last_status();
-        let polled = match lock_axis(motor, None, polled.held()) {
+        let mut status = self.places[0].status(polled.held());
+        let result = match lock_axis(motor, None, polled.held()) {
             Some(mut motor) => match motor.poll_in_motion(&AsynUser::new(0), cdir, &mut status) {
                 Ok(()) => Ok(status),
                 Err(_) => Err(FailedPoll::of(motor.poll_failure(), status)),
@@ -1786,8 +2204,8 @@ impl Axis {
         if *cdir != before {
             self.places[place].records().set_driver_cdir(record, *cdir);
         }
-        self.take_posts();
-        polled
+        self.take_posts(polled.held());
+        result
     }
 
     /// A model-1 INFO's wait before it reads the status: what is left of
@@ -1931,17 +2349,16 @@ impl MotorPollLoop {
         idle_poll_interval: Duration,
         forced_fast_polls: u32,
     ) -> Self {
+        let controller_poll = SharedControllerPoll::default();
+        let PollerInbox { poll, commands } = inbox;
+        let place = Place::with_inlet(&controller_poll, poll, Some(commands), subscribers);
         Self::controller(
-            vec![Axis::polled(
-                Place::new(inbox, subscribers),
-                motor,
-                Model2Params::default(),
-            )],
+            vec![Axis::polled(place, motor, Model2Params::default())],
             None,
             moving_poll_interval,
             idle_poll_interval,
             forced_fast_polls,
-            SharedControllerPoll::default(),
+            controller_poll,
         )
     }
 
@@ -1968,10 +2385,10 @@ impl MotorPollLoop {
 
     /// A model-1 driver's task over its `axes`, scanning the held moves
     /// every `scan`. C motor_task has no startup pass: each axis's status is
-    /// the one its `motor_init` read ([`Axis::task`]).
-    pub(crate) fn motor_task(axes: Vec<Axis>, scan: Duration) -> Self {
-        let none = SharedControllerPoll::default();
-        Self::assembled(axes, None, Schedule::MotorTask { scan }, none)
+    /// the one its `motor_init` read ([`Axis::task`]). `poll` is the one the
+    /// axes' places were made of.
+    pub(crate) fn motor_task(axes: Vec<Axis>, scan: Duration, poll: SharedControllerPoll) -> Self {
+        Self::assembled(axes, None, Schedule::MotorTask { scan }, poll)
     }
 
     /// The loop over `axes` in address order. A poller's startup pass runs
@@ -1987,6 +2404,7 @@ impl MotorPollLoop {
             axes,
             joining,
             schedule,
+            requests: Served(controller_poll.requests.clone()),
             controller_poll,
         }
     }
@@ -2038,26 +2456,88 @@ impl MotorPollLoop {
                 let _ = io_intr.try_send(());
             }
         }
+        self.run_callbacks();
         self.next_pass(moving);
     }
 
-    /// Run the commands queued so far on the calling thread: for a harness
+    fn run_callbacks(&self) {
+        for place in self.axes.iter().flat_map(|axis| &axis.places) {
+            place.0.records.run_callbacks();
+        }
+    }
+
+    /// Run the requests queued so far on the calling thread: for a harness
     /// standing in for the poller thread. The IOC path is [`Self::start`]'s
     /// thread.
     pub fn run_queued_commands(&mut self) {
         let tick = Instant::now();
-        for axis in &mut self.axes {
-            axis.run_queued_commands(&self.controller_poll, tick);
+        loop {
+            for place in self.axes.iter().flat_map(|axis| &axis.places) {
+                place.take_in_commands();
+            }
+            self.take_posts();
+            let next = self.requests.0.next(&self.axes);
+            let ended = next.is_none();
+            if let Some((at, request)) = next {
+                self.perform(at, request, tick);
+            }
+            for io_intr in self.axes.iter_mut().flat_map(|axis| axis.pulses.drain(..)) {
+                let _ = io_intr.try_send(());
+            }
+            self.run_callbacks();
+            if ended {
+                return;
+            }
         }
     }
 
-    /// Run a batch of axis `index`'s commands on the wake at `tick` and send
-    /// what they posted, as C's write ends in `pAxis->callParamCallbacks()`
-    /// before its `wakeupPoller` (asynMotorController.cpp:317-320).
-    async fn execute(&mut self, index: usize, place: usize, message: ToAxis, tick: Instant) {
-        let axis = &mut self.axes[index];
-        axis.receive(place, message, &self.controller_poll, tick);
-        axis.send_pulses().await;
+    /// Post what was set on the axes off the poller; whether anything was.
+    fn take_posts(&mut self) -> bool {
+        if !self.requests.0.has_posts(&self.axes) {
+            return false;
+        }
+        let held = self.controller_poll.hold();
+        for axis in &mut self.axes {
+            axis.take_posts(&held);
+        }
+        true
+    }
+
+    /// Run a request on the wake at `tick`; `false` once it ends the loop.
+    fn perform(&mut self, at: AxisAt, request: Request, tick: Instant) -> bool {
+        let motor_task = self.is_motor_task();
+        let axis = &mut self.axes[at.0];
+        match request {
+            Request::Commands(batch, ran) => {
+                axis.execute(at.1, &batch, &self.controller_poll, tick);
+                if let Some(ran) = ran {
+                    ran.ran();
+                }
+            }
+            Request::Poll(requester) if motor_task => {
+                axis.await_fresh_status(tick);
+                let polled = polled::after(&self.controller_poll);
+                let status = axis.poll_result(&polled);
+                axis.publish_info(status, requester.map(|record| (at.1, record)));
+            }
+            // C motorUpdateStatus_ (asynMotorController.cpp:217-221).
+            Request::Poll(_) => {
+                let polled = polled::after(&self.controller_poll);
+                axis.poll_and_notify(true, &polled);
+            }
+            // C shutdownPoller ends the controller's one poller.
+            Request::Shutdown => return false,
+        }
+        true
+    }
+
+    /// [`Self::perform`], then send what the request posted, as C's write
+    /// ends in `pAxis->callParamCallbacks()` before its `wakeupPoller`
+    /// (asynMotorController.cpp:317-320).
+    async fn run(&mut self, at: AxisAt, request: Request, tick: Instant) -> bool {
+        let serving = self.perform(at, request, tick);
+        self.axes[at.0].send_pulses().await;
+        serving
     }
 
     fn is_motor_task(&self) -> bool {
@@ -2198,6 +2678,8 @@ impl MotorPollLoop {
         let startup = (!self.is_motor_task()).then(|| self.controller_poll.first_poll_pending());
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let serving = self.controller_poll.serving.clone();
+        let callbacks = self.controller_poll.callbacks.start();
+        let callbacks = callbacks.inspect_err(thread_create_refused).ok();
         // C startPoller (asynMotorController.cpp:572-575).
         let spawned = spawn_dedicated_thread(
             "motorPoller".into(),
@@ -2205,6 +2687,9 @@ impl MotorPollLoop {
             StackSizeClass::Medium,
             move || {
                 let _ = block_on_sync(self.serve(startup));
+                if let Some(callbacks) = callbacks {
+                    callbacks.end();
+                }
                 drop(done_tx);
             },
         );
@@ -2220,41 +2705,25 @@ impl MotorPollLoop {
         }
     }
 
-    /// The next queued message of any axis: every axis's driver commands
-    /// first, so a ForcePoll sees their effect.
-    fn inbox(
-        axes: &mut [Axis],
-        joining: &mut Option<mpsc::UnboundedReceiver<Joining>>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Wake> {
+    /// What wakes the poller, an add first: its caller waits for it. The add
+    /// is taken before the channels are looked at, so a wakeup sent ahead of
+    /// it is raised by then.
+    fn poll_wake(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Wake> {
         use std::task::Poll;
-        for (index, axis) in axes.iter().enumerate() {
-            for (at, place) in axis.places.iter().enumerate() {
-                let mut queue = place.queue();
-                if let Some(message) = queue.batches.pop_front() {
-                    return Poll::Ready(Wake::Batch(index, at, message));
-                }
-                if let Poll::Ready(Some(message)) = queue.commands.poll_recv(cx) {
-                    return Poll::Ready(Wake::Batch(index, at, message));
-                }
-            }
+        let add = match &mut self.joining {
+            Some(rx) => rx.poll_recv(cx),
+            None => Poll::Pending,
+        };
+        for place in self.axes.iter().flat_map(|axis| &axis.places) {
+            place.take_in(cx);
         }
-        for (index, axis) in axes.iter().enumerate() {
-            for (at, place) in axis.places.iter().enumerate() {
-                if let Poll::Ready(cmd) = place.queue().poll.poll_recv(cx) {
-                    return Poll::Ready(Wake::Command(index, at, cmd));
-                }
-            }
+        match add {
+            Poll::Ready(Some(join)) => return Poll::Ready(Wake::Join(Box::new(join))),
+            // The axis list is gone: no axis can join any more.
+            Poll::Ready(None) => self.joining = None,
+            Poll::Pending => {}
         }
-        if let Some(rx) = joining {
-            match rx.poll_recv(cx) {
-                Poll::Ready(Some(join)) => return Poll::Ready(Wake::Join(Box::new(join))),
-                // The axis list is gone: no axis can join any more.
-                Poll::Ready(None) => *joining = None,
-                Poll::Pending => {}
-            }
-        }
-        Poll::Pending
+        self.requests.0.poll_next(&self.axes, cx)
     }
 
     /// The pass a wakeup runs, and when the next is due.
@@ -2283,63 +2752,46 @@ impl MotorPollLoop {
         let mut due = self.startup_pass().await;
         drop(startup);
         loop {
-            for axis in &mut self.axes {
-                axis.send_pulses().await;
-            }
+            self.send_pulses().await;
             // Only a poller pass moves `due`: C's motorUpdateStatus_ and
             // non-move writes run on the port thread, beside the poller's
             // running event wait.
             let wait = due.map(|at| at.saturating_duration_since(Instant::now()));
-            let woken = self.controller_poll.wake.clone();
             let wake = tokio::select! {
                 biased;
-                wake = std::future::poll_fn(|cx| Self::inbox(&mut self.axes, &mut self.joining, cx)) => wake,
-                _ = woken.notified() => Wake::Wakeup,
-                _ = sleep_background(wait.unwrap_or_default()), if wait.is_some() => Wake::Due,
+                wake = std::future::poll_fn(|cx| self.poll_wake(cx)) => wake,
+                _ = sleep_background(wait.unwrap_or_default()), if wait.is_some() => Wake::Look,
             };
+            if self.take_posts() {
+                self.send_pulses().await;
+            }
             match wake {
-                Wake::Batch(index, place, batch) if self.is_motor_task() => {
+                Wake::Request(at, request) if self.is_motor_task() => {
                     // One wake drains the driver's whole queue after the
                     // query (motordrvCom.cc:255, :351).
                     let tick = Instant::now();
                     let stale = self.query_task(tick).await;
-                    self.execute(index, place, batch, tick).await;
-                    for axis in &mut self.axes {
-                        axis.run_queued_commands(&self.controller_poll, tick);
+                    let mut next = Some((at, request));
+                    while let Some((at, request)) = next {
+                        if !self.run(at, request, tick).await {
+                            return;
+                        }
+                        next = self.requests.0.next(&self.axes);
                     }
                     due = self.task_due(tick, stale);
                 }
-                Wake::Batch(index, place, batch) => {
-                    self.execute(index, place, batch, Instant::now()).await;
-                    if std::mem::take(&mut self.axes[index].woken) {
-                        due = self.poller_pass(true).await;
+                Wake::Request(at, request) => {
+                    if !self.run(at, request, Instant::now()).await {
+                        return;
                     }
                 }
-                Wake::Command(index, place, cmd) => match cmd {
-                    Some(PollCommand::ForcePoll(requester)) if self.is_motor_task() => {
-                        let tick = Instant::now();
-                        let stale = self.query_task(tick).await;
-                        self.axes[index].await_fresh_status(tick);
-                        let polled = polled::after(&self.controller_poll);
-                        let axis = &mut self.axes[index];
-                        let status = axis.poll_result(&polled);
-                        axis.publish_info(status, requester.map(|record| (place, record)));
-                        due = self.task_due(tick, stale);
-                    }
-                    // C motorUpdateStatus_ (asynMotorController.cpp:217-221).
-                    Some(PollCommand::ForcePoll(_)) => {
-                        let polled = polled::after(&self.controller_poll);
-                        self.axes[index].poll_and_notify(true, &polled);
-                    }
-                    Some(PollCommand::Wakeup) => due = self.wakeup_pass().await,
-                    Some(PollCommand::Post(mut status)) => {
-                        let axis = &mut self.axes[index];
-                        axis.take_readbacks(&mut status);
-                        axis.notify(status, false);
-                    }
-                    // C shutdownPoller ends the controller's one poller.
-                    Some(PollCommand::Shutdown) | None => return,
-                },
+                // The pass asked for polls the new axis with the others.
+                Wake::Join(join) if self.requests.0.take_woken() => {
+                    let Joining { join, joined } = *join;
+                    join.place(&mut self.axes);
+                    due = self.wakeup_pass().await;
+                    let _ = joined.send(());
+                }
                 // C's pass that polled a moving axis waits the moving
                 // period next (:686-694).
                 Wake::Join(join) => {
@@ -2349,10 +2801,15 @@ impl MotorPollLoop {
                         due = Some(due.map_or(soon, |at| at.min(soon)));
                     }
                 }
-                Wake::Wakeup => due = self.wakeup_pass().await,
-                Wake::Due => {
-                    due = self.timed_pass().await;
-                }
+                Wake::Look => {}
+            }
+            // A pass that is due runs before the next request, as C's
+            // poller, a thread of its own, takes the controller lock
+            // between two of the port thread's.
+            if self.requests.0.take_woken() {
+                due = self.wakeup_pass().await;
+            } else if due.is_some_and(|at| at <= Instant::now()) {
+                due = self.timed_pass().await;
             }
         }
     }
@@ -2360,14 +2817,11 @@ impl MotorPollLoop {
 
 /// What woke the poller thread.
 enum Wake {
-    /// A message on axis `.0`'s place `.1`.
-    Batch(usize, usize, ToAxis),
-    /// A poll request on axis `.0`'s place `.1`.
-    Command(usize, usize, Option<PollCommand>),
+    Request(AxisAt, Request),
     Join(Box<Joining>),
-    /// [`SharedControllerPoll::wakeup`].
-    Wakeup,
-    Due,
+    /// A pass is due, or [`SharedControllerPoll::wakeup`] asks for one, or a
+    /// post waits.
+    Look,
 }
 
 /// C `asynMotorController`'s parameter index for `cmd` (createParam order,
@@ -2478,18 +2932,21 @@ fn drv_motor_asyn_write(cmd: &MotorCommand) -> Option<(i32, WriteValue)> {
     Some((drv_motor_asyn_reason(cmd)?, value))
 }
 
-/// devMotorAsyn's `pasynFloat64->write` / `pasynInt32->write` of `write` to
-/// the model-2 port on the record's axis (devMotorAsyn.c:689-708).
-fn write_drv_motor_asyn(
-    port: &asyn_rs::port_handle::PortHandle,
+/// devMotorAsyn's `pasynFloat64->write` / `pasynInt32->write` on the record's
+/// axis (devMotorAsyn.c:689-708). The controller's thread makes it for one
+/// axis while the others wait, so it never waits for an enable.
+fn write_port(
+    port: &PortHandle,
     trace: &MotorTrace,
-    (reason, value): (i32, WriteValue),
-) -> asyn_rs::error::AsynResult<()> {
-    let reason = reason as usize;
-    match value {
-        WriteValue::Float64(v) => port.write_float64_blocking(reason, trace.addr(), v),
-        WriteValue::Int32(v) => port.write_int32_blocking(reason, trace.addr(), v),
-    }
+    reason: i32,
+    value: WriteValue,
+) -> AsynResult<()> {
+    let op = match value {
+        WriteValue::Float64(value) => RequestOp::Float64Write { value },
+        WriteValue::Int32(value) => RequestOp::Int32Write { value },
+    };
+    port.submit_blocking_or_refuse(reason as usize, trace.addr(), op)
+        .map(|_| ())
 }
 
 /// The position a SET_POSITION or encoder-position write sets.
@@ -2611,6 +3068,14 @@ impl FailedPoll {
     fn of(bits: PollFailure, left: MotorStatus) -> Self {
         Self { bits, left }
     }
+
+    /// What it wrote with the bits it raises set.
+    fn status(&self) -> MotorStatus {
+        let mut left = self.left.clone();
+        left.problem |= self.bits.problem;
+        left.comms_error |= self.bits.comms_error;
+        left
+    }
 }
 
 /// An axis's MOTOR_POSITION, MOTOR_ENCODER_POSITION and MOTOR_ACT_VELOCITY,
@@ -2684,8 +3149,6 @@ fn poll_driver(
     user: &AsynUser,
     mut status: MotorStatus,
 ) -> Result<MotorStatus, FailedPoll> {
-    // A poll's sets are its own.
-    status.readbacks.take_sets();
     match motor.poll(user, &mut status) {
         Ok(()) => Ok(status),
         Err(_) => Err(FailedPoll::of(motor.poll_failure(), status)),
@@ -2698,7 +3161,6 @@ fn poll_model1(
     user: &AsynUser,
     mut status: MotorStatus,
 ) -> Result<MotorStatus, FailedPoll> {
-    status.readbacks.take_sets();
     match motor.poll(user, &mut status) {
         Ok(()) => Ok(status),
         Err(_) => Err(FailedPoll::of(motor.poll_failure(), status)),
@@ -2860,6 +3322,37 @@ pub(crate) fn build_trans_flow(
     }
 }
 
+/// devMotorAsyn's line for each of `commands` that asynManager would not
+/// queue for `refusal`: `build_trans`'s (devMotorAsyn.c:641-648), or
+/// init_controller's for its SyncIO writes.
+pub(crate) fn refuse_queue(trace: &MotorTrace, commands: &[MotorCommand], refusal: &AsynError) {
+    let refusal = refusal.message_display();
+    for command in commands {
+        let function = driver_reason(trace, command).unwrap_or(0);
+        if MotorAsynMessage::of(command).is_none() {
+            dev_motor_asyn_reply(trace, command, function, Some(&refusal));
+            continue;
+        }
+        trace.print(
+            TraceMask::ERROR,
+            function,
+            format_args!(
+                "devMotorAsyn::build_trans: {} error calling queueRequest, {refusal}\n",
+                trace.record()
+            ),
+        );
+    }
+}
+
+/// `driverReasons[command]`, the port's function `cmd` writes.
+fn driver_reason(trace: &MotorTrace, cmd: &MotorCommand) -> Option<i32> {
+    if trace.is_model2() {
+        drv_motor_asyn_reason(cmd)
+    } else {
+        c_write(cmd).map(|(function, _)| function)
+    }
+}
+
 /// C `asynCallback`'s opening line for a record's `cmd`
 /// (devMotorAsyn.c:668-674), on the reason the port's write carries.
 fn async_callback_flow(trace: &MotorTrace, cmd: &MotorCommand) {
@@ -2923,15 +3416,20 @@ pub fn execute_commands(
         Some(axis) if trace.is_controller() => axis.controller_poll().clone(),
         _ => SharedControllerPoll::default(),
     };
-    let records = axis.map(|axis| axis.records().clone()).unwrap_or_default();
     for cmd in commands {
         execute_command(
             trace,
             cmd,
             &port,
             &poll,
-            |_, c, quiet| Some(drive(&mut *motor, trace, cmd, c, quiet, &records)),
-            on_write,
+            |held, c, quiet| {
+                let status = || match &axis {
+                    Some(axis) => axis.status(held),
+                    None => MotorStatus::default(),
+                };
+                Some(drive(&mut *motor, trace, cmd, c, quiet, status))
+            },
+            &mut |_, write| on_write(write),
         );
     }
 }
@@ -2944,17 +3442,21 @@ pub fn execute_model1_commands(
     commands: &[MotorCommand],
     on_write: &mut dyn FnMut(AxisWrite),
 ) {
-    let records = crate::devices::axis_at(trace.port(), trace.addr())
-        .map(|axis| axis.records().clone())
-        .unwrap_or_default();
+    let axis = crate::devices::axis_at(trace.port(), trace.addr());
     for cmd in commands {
         execute_command(
             trace,
             cmd,
             &PortCtx::default(),
             &SharedControllerPoll::default(),
-            |_, _, _| Some(drive_model1(&mut *motor, cmd, &records)),
-            on_write,
+            |held, _, _| {
+                let status = || match &axis {
+                    Some(axis) => axis.status(held),
+                    None => MotorStatus::default(),
+                };
+                Some(drive_model1(&mut *motor, cmd, status))
+            },
+            &mut |_, write| on_write(write),
         );
     }
 }
@@ -3015,7 +3517,7 @@ fn execute_command(
     port: &PortCtx,
     poll: &SharedControllerPoll,
     drive: impl FnOnce(&ControllerHeld<'_>, Option<(i32, WriteValue)>, bool) -> Option<Driven>,
-    on_write: &mut dyn FnMut(AxisWrite),
+    on_write: &mut dyn FnMut(&ControllerHeld<'_>, AxisWrite),
 ) {
     if port.params {
         poll.set_port(trace.port());
@@ -3049,7 +3551,7 @@ fn execute_command(
             &status,
             &|mask, args| trace.print(mask, function, args),
         ));
-        on_write(AxisWrite::default());
+        on_write(&held, AxisWrite::default());
         store(outcome.delta);
         let status = outcome.status.unwrap_or(status);
         let failure = status.as_ref().err().map(|e| e.message_display());
@@ -3086,7 +3588,7 @@ fn execute_command(
         sets.append(port_sets);
         poll.post_sets(Some(axis), sets);
     }
-    on_write(write);
+    on_write(&held, write);
 
     // The base closing line, which neither a drvMotorAsyn port nor a
     // subclass branch that skips the base prints.
@@ -3165,14 +3667,14 @@ pub(crate) struct Driven {
 /// it unless `quiet`, on the axis's lock. It reaches no port, so the lock is
 /// never held across a port call: one would wait on a port thread that
 /// waits on the lock for a direct write. `c` is the base function and value;
-/// a GET_INFO polls into the status `records` hold.
+/// a GET_INFO polls into `status`, the axis's as the poll starts.
 pub(crate) fn drive(
     motor: &mut dyn AsynMotor,
     trace: &MotorTrace,
     cmd: &MotorCommand,
     c: Option<(i32, WriteValue)>,
     quiet: bool,
-    records: &AxisSubscribers,
+    status: impl FnOnce() -> MotorStatus,
 ) -> Driven {
     let user = AsynUser::new(0);
     let port = trace.port();
@@ -3338,8 +3840,7 @@ pub(crate) fn drive(
             if drvset {
                 motor.force_callback(&user);
             }
-            let mut status = records.status();
-            status.readbacks.take_sets();
+            let mut status = status();
             let r = motor.poll(&user, &mut status);
             polled = Some(match &r {
                 Ok(()) => Ok(status),
@@ -3388,7 +3889,7 @@ pub(crate) fn drive(
 fn drive_model1(
     motor: &mut dyn Model1Motor,
     cmd: &MotorCommand,
-    records: &AxisSubscribers,
+    status: impl FnOnce() -> MotorStatus,
 ) -> Driven {
     let user = AsynUser::new(0);
     let mut polled = None;
@@ -3421,7 +3922,7 @@ fn drive_model1(
         // INFO ignores what `setstat` returns and calls the record back
         // (motordrvCom.cc:441-471).
         MotorCommand::Poll => {
-            polled = Some(poll_model1(motor, &user, records.status()));
+            polled = Some(poll_model1(motor, &user, status()));
             Ok(())
         }
         // The motor task holds it with the move it precedes.
@@ -3540,15 +4041,9 @@ impl MissingAxis {
 /// [`execute_commands`] for a [`MissingAxis`]: every write fails before the
 /// driver prints anything, and devMotorAsyn reports it as for any failure.
 pub fn refuse_commands(trace: &MotorTrace, missing: MissingAxis, commands: &[MotorCommand]) {
-    let model2 = trace.is_model2();
     for command in commands {
-        let c = c_write(command);
-        let function = if model2 {
-            drv_motor_asyn_reason(command)
-        } else {
-            c.map(|(function, _)| function)
-        };
-        let method = match c {
+        let function = driver_reason(trace, command);
+        let method = match c_write(command) {
             Some((_, WriteValue::Int32(_))) => "writeInt32",
             _ => "writeFloat64",
         };
@@ -3556,6 +4051,25 @@ pub fn refuse_commands(trace: &MotorTrace, missing: MissingAxis, commands: &[Mot
         async_callback_flow(trace, command);
         dev_motor_asyn_reply(trace, command, function.unwrap_or(0), Some(&message));
     }
+}
+
+/// The commands of `batch` from `at` on, refused by their port's queue with
+/// `e`, for the record to end what they were to begin.
+/// `load` ran before them.
+fn refuse_queued(
+    records: &AxisSubscribers,
+    batch: &CommandBatch,
+    at: usize,
+    e: &AsynError,
+    load: Option<MoveDone>,
+) {
+    drop(load);
+    let Some(record) = batch.record else {
+        return;
+    };
+    let commands = &batch.commands[at..];
+    refuse_queue(&batch.trace, commands, e);
+    records.refused(record, commands);
 }
 
 /// devMotorAsyn's own line for a finished `cmd`: `init_controller`'s report
@@ -3691,7 +4205,11 @@ pub(crate) mod drv_motor_asyn_stand_in {
             base: PortDriverBase::new(
                 port,
                 1,
-                PortFlags::default(),
+                PortFlags {
+                    multi_device: true,
+                    can_block: true,
+                    ..PortFlags::default()
+                },
                 asyn_rs::port::InterfaceMask::INT32
                     | asyn_rs::port::InterfaceMask::UINT32_DIGITAL
                     | asyn_rs::port::InterfaceMask::FLOAT64
@@ -3719,6 +4237,16 @@ mod tests {
 
     use super::*;
     use crate::device_state::passes::Reads;
+
+    impl MotorPollLoop {
+        async fn execute(&mut self, index: usize, place: usize, message: ToAxis, tick: Instant) {
+            let ToAxis::Batch(batch) = message else {
+                panic!("only commands wait their turn");
+            };
+            self.run(AxisAt(index, place), Request::Commands(batch, None), tick)
+                .await;
+        }
+    }
 
     /// Opens `gate` on `handle`'s port and returns once the asyn-boot-flush
     /// that runs has posted, so it cannot post a test's sets late: the
@@ -3986,6 +4514,36 @@ mod tests {
         let controller_poll = poll_loop.controller_poll.clone();
         poll_loop.axes[0].execute(0, &batch, &controller_poll, Instant::now());
         assert_eq!(reads.take(), [Some(moving)]);
+    }
+
+    /// The poller serves the port's other axes too, so it does not wait
+    /// where C's port thread passes the one axis over.
+    #[test]
+    fn a_command_to_a_disabled_model2_axis_is_refused() {
+        let port = "PLM2DISABLED";
+        let (mut poll_loop, axis, _params) = model2_sim(port, Vec::new(), Vec::new());
+        let asyn = crate::devices::drv_motor_asyn_port_handle(port).unwrap();
+        let trace = Arc::new(MotorTrace::with_user(axis.address().clone()));
+        let (record, state, reads) = bind_accepting(&poll_loop, &trace);
+        let batch = CommandBatch {
+            trace,
+            record: Some(record),
+            commands: vec![MotorCommand::MoveAbsolute {
+                position: 2.0,
+                min_velocity: 0.1,
+                velocity: 1.0,
+                acceleration: 1.0,
+            }],
+        };
+        let controller_poll = poll_loop.controller_poll.clone();
+        for enabled in [false, true] {
+            asyn.set_enable(0, enabled).unwrap();
+            state.lock().unwrap().move_queued();
+            poll_loop.axes[0].execute(0, &batch, &controller_poll, Instant::now());
+            assert_eq!(reads.take().len(), 1);
+            let refused = state.lock().unwrap().take_refused();
+            assert_eq!(refused.expect("no move is pending").is_empty(), enabled);
+        }
     }
 
     #[test]
@@ -4616,7 +5174,7 @@ mod tests {
         let mut record = crate::record::MotorRecord::new();
         support.init(&mut record).unwrap();
         support.bind_dev_sup_gate(&asyn_rs::registry::open_owner());
-        let reads = crate::device_state::passes::bind_support(&mut *support, None);
+        let reads = crate::device_state::passes::bind_support(&mut *support, record.mailbox());
         (record, support, reads)
     }
 
@@ -4855,7 +5413,7 @@ mod tests {
         let mut support = slot.attach(user, Duration::ZERO, None);
         support.bind_dev_sup_gate(&asyn_rs::registry::open_owner());
         let state = support.device_state().clone();
-        let reads = crate::device_state::passes::bind_support(&mut support, Some(state));
+        let reads = crate::device_state::passes::bind_support(&mut support, state);
         (support, reads)
     }
 
@@ -5846,6 +6404,80 @@ mod tests {
         }
     }
 
+    /// Once either lock is free, a newer reading or a command may take its
+    /// place in the queue. The report is stalled as the channel, which no
+    /// poller takes from, allocates a message's place.
+    #[test]
+    fn a_report_is_queued_before_its_locks_are_let_go() {
+        use std::sync::TryLockError::WouldBlock;
+
+        const ROOM: usize = 32;
+        let motor = Arc::new(Mutex::new(crate::sim_motor::SimMotor::new()));
+        let mut controller = crate::builder::ControllerBuilder::new();
+        let user = TraceUser::Asyn {
+            port: "PLREPORTLOCKS".into(),
+            addr: 0,
+        };
+        let axis = controller.axis(motor.clone(), user).axis;
+        let reporter = axis.status_reporter(&motor).unwrap();
+        let poll_loop = controller.build(SCAN, SCAN, 0);
+        let gate = alloc_count::stall::Gate::leaked();
+        let driver = std::thread::spawn(move || {
+            let message = size_of::<Sent>();
+            gate.arm_this_thread_within(message..2 * message);
+            (0..=ROOM).all(|_| reporter.report(|_| Some(MotorStatus::default())))
+        });
+        gate.wait_stalled("no report allocated");
+        let axis_held = matches!(motor.try_lock(), Err(WouldBlock));
+        let controller = &poll_loop.controller_poll.lock;
+        let controller_held = matches!(controller.try_lock(), Err(WouldBlock));
+        gate.release();
+        assert!(driver.join().unwrap());
+        assert!(
+            axis_held && controller_held,
+            "{axis_held} {controller_held}"
+        );
+    }
+
+    /// A record's init waits for the commands it queued, which nobody runs
+    /// once the poller ended in the one before them.
+    #[test]
+    fn an_init_queued_behind_a_driver_s_panic_is_let_go() {
+        let port = "PLINITBEHIND";
+        let gate = epics_base_rs::runtime::interrupt_accept::InterruptGate::new();
+        crate::devices::register_controller_port(&gate, port, 1, ()).unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Racing {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            own: 0,
+        }));
+        let mut controller = crate::builder::ControllerBuilder::new();
+        let user = TraceUser::Asyn {
+            port: port.into(),
+            addr: 0,
+        };
+        crate::devices::register_axis(controller.axis(motor, user).axis).unwrap();
+        let (mut moving, _support, _moves) = bind_motor_record(port, 0);
+        let (mut initialising, _init_support, _reads) = bind_motor_record(port, 0);
+        let poll_loop = controller.build(SCAN, SCAN, 0);
+        let requests = poll_loop.requests.0.clone();
+        let _poller = poll_loop.start();
+        moving.send_special(vec![move_to(1.0)]);
+        entered.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ran_tx.send(initialising.send_init(move_to(2.0))));
+        let give_up = deadline_from_now(fact_budget::FACT_BUDGET);
+        while requests.lock().waiting.is_empty() {
+            assert!(Instant::now() < give_up, "the init sent nothing");
+            std::thread::yield_now();
+        }
+        // The driver panics on the gone sender.
+        drop(release);
+        assert_eq!(ran.recv_timeout(fact_budget::FACT_BUDGET), Ok(true));
+    }
+
     /// A port poll that waits on the lock a poller's write holds runs after
     /// the write's sets land, as C's lock orders them.
     #[test]
@@ -5958,9 +6590,10 @@ mod tests {
     fn model1_task_on(motor: Arc<Mutex<dyn Model1Motor>>) -> MotorPollLoop {
         let (_poll_tx, poll) = mpsc::channel(1);
         let (_tx, commands) = mpsc::unbounded_channel();
-        let inbox = PollerInbox { poll, commands };
-        let axis = Axis::task(Place::new(inbox, AxisSubscribers::new()), motor);
-        let poll_loop = MotorPollLoop::motor_task(vec![axis], SCAN);
+        let controller = SharedControllerPoll::default();
+        let place = Place::with_inlet(&controller, poll, Some(commands), AxisSubscribers::new());
+        let axis = Axis::task(place, motor);
+        let poll_loop = MotorPollLoop::motor_task(vec![axis], SCAN, controller);
         poll_loop.axes[0].places[0]
             .records()
             .set_status(MotorStatus::default());
@@ -6292,9 +6925,54 @@ mod tests {
         handle
             .write_int32_blocking(crate::controller_port::index::UPDATE_STATUS, 0, 1)
             .unwrap();
-        poll_loop.axes[0].take_posts();
+        poll_loop.take_posts();
         let status = poll_loop.axes[0].last_status();
         assert!(status.high_limit && status.position() == 7.0, "{status:?}");
+    }
+
+    /// C's setIntegerParam and setDoubleParam work on the one param list, so
+    /// what a poll starts from has every set on it, in their order; a status
+    /// says of a readback it did not set nothing.
+    #[test]
+    fn a_status_to_poll_into_has_every_waiting_set_on_it() {
+        let poll_loop = poller_on(Arc::new(Mutex::new(FieldWriter::default())));
+        let first = &poll_loop.axes[0].places[0];
+        let held = poll_loop.controller_poll.hold();
+        let send = |post| {
+            assert!(first.0.requests.send(&first.downgrade(), post));
+            first.status(&held)
+        };
+        let write = |write| ToAxis::Written(Written::new(write, false));
+        let status = send(write(AxisWrite {
+            fields: vec![
+                StatusWrite::Position(3.0),
+                StatusWrite::Velocity(2.0),
+                StatusWrite::PowerOn(true),
+            ],
+            ..AxisWrite::default()
+        }));
+        assert!(status.powered && status.position() == 3.0, "{status:?}");
+        let moved = MotorStatus {
+            high_limit: true,
+            ..MotorStatus::default()
+        };
+        let status = send(ToAxis::Report(moved.with_position(4.0)));
+        assert!(status.high_limit && !status.powered, "{status:?}");
+        assert_eq!(status.position(), 4.0);
+        assert_eq!(status.readbacks.get(Readback::Velocity), 2.0);
+        let status = send(ToAxis::Callback(MotorStatus::default()));
+        assert!(!status.high_limit && status.position() == 4.0, "{status:?}");
+        let left = MotorStatus::default().with_position(6.0);
+        let mut status = send(write(AxisWrite {
+            polled: Some(Err(FailedPoll::of(
+                PollFailure::PROBLEM_AND_COMMS_ERROR,
+                left,
+            ))),
+            ..AxisWrite::default()
+        }));
+        assert!(status.problem && status.comms_error, "{status:?}");
+        assert_eq!(status.position(), 6.0);
+        assert_eq!(status.readbacks.take_sets(), [None; 3]);
     }
 
     /// A dead controller's polls each set PROBLEM again and leave the same
@@ -7148,6 +7826,99 @@ mod tests {
         assert!(script.lock().unwrap().0.is_empty());
     }
 
+    /// A poll may overtake a load the record has queued.
+    #[test]
+    fn the_first_poll_after_a_load_answers_it() {
+        use epics_base_rs::server::device_support::DeviceSupport;
+        let script = vec![Some(at(1.0)), Some(at(2.0))];
+        let (mut poll_loop, _, mut support) = interface_task(MotorStatus::default(), script);
+        let state = support.device_state().clone();
+        let read = || state.lock().unwrap().update_values();
+        let load = || vec![MotorCommand::SetPosition { position: 2.0 }];
+        let commands = crate::device_state::DeviceActions {
+            commands: load(),
+            ..Default::default()
+        };
+        state.lock().unwrap().hand_over(commands, None);
+        support
+            .write(&mut crate::record::MotorRecord::new())
+            .unwrap();
+        assert!(now(poll_loop.timed_pass()).is_some());
+        assert_eq!(poll_loop.axes[0].last_status(), at(1.0));
+        assert_eq!(read(), None);
+        let batch = ToAxis::from(interface_batch(load()));
+        now(poll_loop.execute(0, 0, batch, Instant::now()));
+        assert!(now(poll_loop.timed_pass()).is_some());
+        assert_eq!(read(), Some(at(2.0)));
+    }
+
+    /// The record's pass that sends `commands`, a load, and its batch.
+    fn load_batch(
+        support: &mut crate::device_support::MotorDeviceSupport,
+        commands: &[MotorCommand],
+    ) -> ToAxis {
+        use epics_base_rs::server::device_support::DeviceSupport;
+        let actions = crate::device_state::DeviceActions {
+            commands: commands.to_vec(),
+            ..Default::default()
+        };
+        let state = support.device_state().clone();
+        state.lock().unwrap().hand_over(actions, None);
+        support
+            .write(&mut crate::record::MotorRecord::new())
+            .unwrap();
+        ToAxis::from(interface_batch(commands.to_vec()))
+    }
+
+    /// The load's write posts what waits first.
+    #[test]
+    fn a_report_made_before_a_load_does_not_answer_it() {
+        let (mut poll_loop, _, mut support) = interface_task(MotorStatus::default(), vec![]);
+        let state = support.device_state().clone();
+        let read = || state.lock().unwrap().update_values();
+        let load = [MotorCommand::SetPosition { position: 1.0 }];
+        for reported in [None, Some(at(1.0))] {
+            let batch = load_batch(&mut support, &load);
+            let place = &poll_loop.axes[0].places[0];
+            if let Some(status) = reported.clone() {
+                let report = ToAxis::Report(status);
+                assert!(place.0.requests.send(&place.downgrade(), report));
+            }
+            now(poll_loop.execute(0, 0, batch, Instant::now()));
+            assert_eq!(read().is_some(), reported.is_none());
+        }
+    }
+
+    /// No post answers a load that changes no count.
+    #[test]
+    fn a_load_that_changes_no_count_is_answered() {
+        use epics_base_rs::server::device_support::DeviceSupport;
+        for ahead in [None, Some(at(3.0))] {
+            let (mut poll_loop, _, mut support) = interface_task(MotorStatus::default(), vec![]);
+            let state = support.device_state().clone();
+            let mut io_intr = support.io_intr_receiver().unwrap();
+            let load = [
+                MotorCommand::SetPosition { position: 1.0 },
+                MotorCommand::Poll,
+            ];
+            for loads in ["a new count", "the same"] {
+                let batch = load_batch(&mut support, &load);
+                if let Some(status) = ahead.clone() {
+                    poll_loop.axes[0].publish(status);
+                    poll_loop.axes[0].publish(at(1.0));
+                }
+                now(poll_loop.execute(0, 0, batch, Instant::now()));
+                assert!(io_intr.try_recv().is_ok(), "{loads}, {ahead:?}");
+                assert!(io_intr.try_recv().is_err(), "{loads}, {ahead:?}: one pass");
+                let read = state.lock().unwrap().update_values();
+                assert_eq!(read.map(|status| status.position()), Some(1.0));
+                let poll = ToAxis::from(interface_batch(vec![MotorCommand::Poll]));
+                now(poll_loop.execute(0, 0, poll, Instant::now()));
+                assert!(io_intr.try_recv().is_err(), "{loads}: a GET_INFO alone");
+            }
+        }
+    }
+
     /// HOMR from rest on the high limit: motorAxisHome's done=0 callback
     /// posts at once with the other bits as they were; the finished write
     /// processes nothing more (no asynCallback), and the task keeps its
@@ -7188,7 +7959,7 @@ mod tests {
         );
         assert!(io_intr.try_recv().is_ok());
         assert!(io_intr.try_recv().is_err());
-        assert!(!poll_loop.axes[0].woken);
+        assert!(!poll_loop.requests.0.take_woken());
     }
 
     /// A motor recording the order of its GET_INFO calls.
@@ -7247,11 +8018,7 @@ mod tests {
         motor.lock().unwrap().0.clear();
         axis.send(MotorCommand::Poll);
         poll_loop.run_queued_commands();
-        assert_eq!(motor.lock().unwrap().0, ["force_callback"]);
-        assert!(matches!(
-            poll_loop.axes[0].places[0].queue().poll.try_recv(),
-            Ok(PollCommand::ForcePoll(None))
-        ));
+        assert_eq!(motor.lock().unwrap().0, ["force_callback", "poll"]);
     }
 
     /// asynMotorController's GET_INFO only polls (asynMotorController.cpp:

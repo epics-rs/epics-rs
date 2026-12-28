@@ -2,6 +2,7 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::recgbl::{rec_gbl_get_alarm_double, rec_gbl_get_graphic_double};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
+use crate::asked::Drive;
 use crate::coordinate;
 use crate::fields::*;
 use crate::flags::*;
@@ -141,6 +142,7 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "RLNK" => Some(EpicsValue::String(rec.links.rlnk.clone())),
         "STOO" => Some(EpicsValue::String(rec.links.stoo.clone())),
         "DINP" => Some(EpicsValue::String(rec.links.dinp.clone())),
+        "LOCK" => Some(EpicsValue::Short(rec.links.lock)),
         "RINP" => Some(EpicsValue::String(rec.links.rinp.clone())),
         "INIT" => Some(EpicsValue::String(rec.links.init.clone())),
         "PREM" => Some(EpicsValue::String(rec.links.prem.clone())),
@@ -182,9 +184,12 @@ pub(crate) fn motor_put_field(
     // C special() runs only on a database put: a dbLoadRecords field() is a
     // raw struct write, and init_record reconciles what it loaded.
     if !rec.internal.init_invariants_synced {
-        return motor_store_field(rec, name, value);
+        return motor_load_field(rec, name, value);
     }
     check_loadpos(rec, name)?;
+    if let Some(why) = no_setting(name, &value) {
+        return Err(refused(name, why));
+    }
     match name {
         // Position writes store the field raw, like C's special() (2595-2607,
         // a DMOV blink only); the do_work collection (2187-2235) and the
@@ -195,6 +200,11 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
+            // DOL is read into VAL, and its value stands.
+            if rec.closed_loop_dol_collection() {
+                return Ok(());
+            }
+            rec.ask(Drive::Val, v);
             if rec.conv.set != 0 && rec.conv.igset == 0 && rec.conv.foff.is_frozen() {
                 rec.pos.val = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -209,6 +219,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
+            rec.ask(Drive::Dval, v);
             if rec.conv.set != 0 && rec.conv.igset == 0 {
                 rec.pos.dval = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -220,10 +231,11 @@ pub(crate) fn motor_put_field(
         }
         "RVAL" => {
             let v = as_long(value, name)?;
-            // Under closed-loop OMSL with a DB-link DOL the collection
-            // never reads RVAL (1994): the put stays inert, and is not a
-            // SET-mode redefinition either.
-            if rec.conv.set != 0 && rec.conv.igset == 0 && !rec.closed_loop_dol_collection() {
+            if rec.closed_loop_dol_collection() {
+                return Ok(());
+            }
+            rec.ask(Drive::Rval, f64::from(v));
+            if rec.conv.set != 0 && rec.conv.igset == 0 {
                 rec.pos.rval = v;
                 rec.last_write = Some(CommandSource::Set);
             } else {
@@ -250,15 +262,27 @@ pub(crate) fn motor_put_field(
                     if !v.is_finite() {
                         return Err(refused(name, "offset is not finite"));
                     }
+                    rec.end_target_of_old_frame();
+                    rec.collect_put();
+                    for load in &mut rec.internal.loads {
+                        load.off = v;
+                        if v != rec.pos.off {
+                            load.dol = None;
+                        }
+                    }
                     rec.pos.off = v;
                     // Recalculate user coords from dial
                     rec.pos.val = coordinate::dial_to_user(rec.pos.dval, rec.conv.dir, rec.pos.off);
                     rec.pos.rbv = coordinate::dial_to_user(rec.pos.drbv, rec.conv.dir, rec.pos.off);
                     // C: also update LVAL so offset change doesn't trigger false retarget
-                    rec.internal.lval =
-                        coordinate::dial_to_user(rec.internal.ldvl, rec.conv.dir, rec.pos.off);
+                    rec.internal.set_lval(coordinate::dial_to_user(
+                        rec.internal.ldvl,
+                        rec.conv.dir,
+                        rec.pos.off,
+                    ));
                     // C special OFF (2786-2793).
                     rec.mark(m::VAL | m::RBV);
+                    rec.reframe_position();
                     rec.set_userlimits();
                     Ok(())
                 }
@@ -270,6 +294,8 @@ pub(crate) fn motor_put_field(
             match value {
                 EpicsValue::Short(v) => {
                     let dir = MotorDir(v);
+                    rec.end_target_of_old_frame();
+                    rec.collect_put();
                     // C: branch on FOFF
                     if rec.conv.foff.is_frozen() {
                         // FOFF=Frozen: recalculate VAL from DVAL
@@ -287,9 +313,11 @@ pub(crate) fn motor_put_field(
                             return Err(refused(name, "offset is not finite"));
                         };
                         rec.pos.off = off;
+                        rec.reframe_loads(dir, None);
                         rec.mark(m::OFF);
                     }
                     rec.conv.dir = dir;
+                    rec.reframe_position();
                     // C special DIR (2769-2783).
                     rec.pos.rbv = coordinate::dial_to_user(rec.pos.drbv, rec.conv.dir, rec.pos.off);
                     rec.mark(m::RBV);
@@ -308,7 +336,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.fof = v;
                 rec.conv.foff = FreezeOffset::FROZEN;
-                rec.internal.put_posted |= m::PUT_FOFF;
+                rec.queue_put_post("FOFF", EpicsValue::Short(rec.conv.foff.0));
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -317,7 +345,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.vof = v;
                 rec.conv.foff = FreezeOffset::VARIABLE;
-                rec.internal.put_posted |= m::PUT_FOFF;
+                rec.queue_put_post("FOFF", EpicsValue::Short(rec.conv.foff.0));
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -330,7 +358,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.sset = v;
                 rec.conv.set = 1;
-                rec.internal.put_posted |= m::PUT_SET;
+                rec.queue_put_post("SET", EpicsValue::Short(rec.conv.set));
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -339,7 +367,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.suse = v;
                 rec.conv.set = 0;
-                rec.internal.put_posted |= m::PUT_SET;
+                rec.queue_put_post("SET", EpicsValue::Short(rec.conv.set));
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -354,10 +382,10 @@ pub(crate) fn motor_put_field(
                 if rec.conv.urev != urev {
                     rec.mark(m::UREV);
                 }
-                apply_mres_cascade(rec, rescale);
                 // C special MRES (2835): MARK(M_MRES) unconditionally —
                 // the pp(TRUE) process pass re-anchors (do_work 1936).
-                rec.internal.res_reanchor = true;
+                ask_reanchor(rec);
+                apply_mres_cascade(rec, rescale);
                 rec.mark(m::MRES);
                 Ok(())
             }
@@ -372,9 +400,9 @@ pub(crate) fn motor_put_field(
                     return Err(refused(name, "not finite"));
                 }
                 // C special ERES (2927-2929): don't allow ERES = 0.
-                rec.conv.eres = if v == 0.0 { rec.conv.mres } else { v };
                 // C special ERES (2930): MARK(M_ERES) unconditionally.
-                rec.internal.res_reanchor = true;
+                ask_reanchor(rec);
+                rec.conv.eres = if v == 0.0 { rec.conv.mres } else { v };
                 rec.mark(m::ERES);
                 Ok(())
             }
@@ -405,15 +433,14 @@ pub(crate) fn motor_put_field(
                 if clamped {
                     rec.mark(m::SREV);
                 }
-                let old_mres = rec.conv.mres;
                 rec.conv.srev = v;
-                rec.conv.mres = mres;
                 // C special SREV (2919-2922): MARK(M_MRES) only when
                 // MRES actually changed.
-                if rec.conv.mres != old_mres {
-                    rec.internal.res_reanchor = true;
+                if mres != rec.conv.mres {
+                    ask_reanchor(rec);
                     rec.mark(m::MRES);
                 }
+                rec.conv.mres = mres;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -424,14 +451,13 @@ pub(crate) fn motor_put_field(
                 let Some(rescale) = rescale(rec, v / rec.conv.srev as f64, v) else {
                     return Err(refused(name, NO_STEP));
                 };
-                let old_mres = rec.conv.mres;
-                apply_mres_cascade(rec, rescale);
                 // C special UREV (2848-2853): MARK(M_MRES) only when
                 // MRES actually changed.
-                if rec.conv.mres != old_mres {
-                    rec.internal.res_reanchor = true;
+                if rescale.mres != rec.conv.mres {
+                    ask_reanchor(rec);
                     rec.mark(m::MRES);
                 }
+                apply_mres_cascade(rec, rescale);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -448,7 +474,7 @@ pub(crate) fn motor_put_field(
                     if rec.stat.msta.contains(MstaFlags::ENCODER_PRESENT) {
                         if rec.conv.urip == 1 {
                             rec.conv.urip = 0;
-                            rec.internal.put_posted |= m::PUT_URIP;
+                            rec.queue_put_post("URIP", EpicsValue::Short(rec.conv.urip));
                         }
                     } else {
                         // No encoder available, cannot use UEIP.
@@ -456,7 +482,7 @@ pub(crate) fn motor_put_field(
                         // path MARKs M_UEIP — a plain UEIP change never
                         // fires the do_work re-anchor.
                         rec.conv.ueip = 0;
-                        rec.internal.res_reanchor = true;
+                        ask_reanchor(rec);
                         rec.mark(m::UEIP);
                         return Ok(());
                     }
@@ -476,7 +502,7 @@ pub(crate) fn motor_put_field(
                 // unless the encoder check demotes it).
                 if v == 1 && rec.conv.ueip == 1 {
                     rec.conv.ueip = 0;
-                    rec.internal.res_reanchor = true;
+                    ask_reanchor(rec);
                     rec.mark(m::UEIP);
                 }
                 rec.conv.urip = v;
@@ -596,7 +622,6 @@ pub(crate) fn motor_put_field(
                     rec.mark(m::DLLM);
                 }
                 rec.mark(m::HLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -627,7 +652,6 @@ pub(crate) fn motor_put_field(
                     rec.mark(m::DHLM);
                 }
                 rec.mark(m::LLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -639,7 +663,6 @@ pub(crate) fn motor_put_field(
                 // dbLoadRecords field() is a raw write.
                 rec.set_dial_limit(true);
                 rec.mark(m::DHLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -650,7 +673,6 @@ pub(crate) fn motor_put_field(
                 // C special() runs set_dial_lowlimit (2811).
                 rec.set_dial_limit(false);
                 rec.mark(m::DLLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -792,13 +814,14 @@ pub(crate) fn motor_put_field(
                     ));
                 }
                 // C special() after-write (3084-3090): any value other
-                // than ON is forced back to OFF and does not trigger the
-                // protocol.
-                rec.stat.stup = if v == 1 { 1 } else { 0 };
-                // C 3087-3088 posts the forced OFF.
+                // than ON is forced back to OFF, posted and answered with
+                // ERROR.
                 if v != 1 {
+                    rec.stat.stup = 0;
                     rec.internal.put_posted |= m::PUT_STUP;
+                    return Err(refused(name, "only On can be put"));
                 }
+                rec.stat.stup = 1;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -849,10 +872,16 @@ pub(crate) fn motor_put_field(
         },
         "NTMF" => match value {
             EpicsValue::UShort(v) => {
-                // C motorRecord.cc:3093-3100: integer compare, minimum 2.
+                // C motorRecord.cc:3093-3100: integer compare, minimum 2,
+                // which is stored, posted and answered with ERROR.
                 // The DBF_USHORT field already truncated any fractional CA
                 // put before special() runs.
-                rec.timing.ntmf = if v < 2 { 2 } else { v };
+                if v < 2 {
+                    rec.timing.ntmf = 2;
+                    rec.queue_put_post("NTMF", EpicsValue::UShort(2));
+                    return Err(refused(name, "less than 2"));
+                }
+                rec.timing.ntmf = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -878,28 +907,57 @@ pub(crate) fn motor_put_field(
     }
 }
 
-/// A raw field write: the whole put at load, and the put of every field
-/// with no special() case at runtime.
+/// C's `dbPutString`, a `field()` of the load and autosave's restore in both
+/// passes: the raw write, with no special() after init either. init_record
+/// judges what came before it.
+pub(super) fn motor_load_field(
+    rec: &mut MotorRecord,
+    name: &str,
+    value: EpicsValue,
+) -> CaResult<()> {
+    if rec.internal.init_invariants_synced {
+        let limit = matches!(name, "HLM" | "LLM" | "DHLM" | "DLLM");
+        if !limit && let Some(why) = no_loaded_setting(name, &value) {
+            return Err(refused(name, why));
+        }
+        // Before init the sync judges a speed with the ceiling above it.
+        if SPEEDS.contains(&name) && matches!(value, EpicsValue::Double(v) if !v.is_finite()) {
+            return Err(refused(name, "not finite"));
+        }
+    }
+    let (val, dval, rval) = (rec.pos.val, rec.pos.dval, rec.pos.rval);
+    motor_store_field(rec, name, value)?;
+    match name {
+        "VAL" if rec.pos.val != val => rec.ask_restored(|changed| &mut changed.val),
+        "DVAL" if rec.pos.dval != dval => rec.ask_restored(|changed| &mut changed.dval),
+        "RVAL" if rec.pos.rval != rval => rec.ask_restored(|changed| &mut changed.rval),
+        "SET" | "IGSET" | "FOFF" => rec.restored_in(),
+        _ => {}
+    }
+    if rec.internal.init_invariants_synced {
+        open_nan_limits(rec);
+    } else {
+        // was_position_restored reads the source, and the init readback drops
+        // it before any pass.
+        rec.last_write = match name {
+            "VAL" => Some(CommandSource::Val),
+            "DVAL" => Some(CommandSource::Dval),
+            "RVAL" => Some(CommandSource::Rval),
+            "RLV" => Some(CommandSource::Rlv),
+            _ => rec.last_write,
+        };
+    }
+    Ok(())
+}
+
+/// A raw field write: the whole of a load, and the put of every field with
+/// no special() case at runtime.
 fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> CaResult<()> {
     match name {
-        // A position write keeps its source: was_position_restored reads
-        // it, and the init readback drops it before any pass.
-        "VAL" => as_f64(value, name).map(|v| {
-            rec.pos.val = v;
-            rec.last_write = Some(CommandSource::Val);
-        }),
-        "DVAL" => as_f64(value, name).map(|v| {
-            rec.pos.dval = v;
-            rec.last_write = Some(CommandSource::Dval);
-        }),
-        "RVAL" => as_long(value, name).map(|v| {
-            rec.pos.rval = v;
-            rec.last_write = Some(CommandSource::Rval);
-        }),
-        "RLV" => as_f64(value, name).map(|v| {
-            rec.pos.rlv = v;
-            rec.last_write = Some(CommandSource::Rlv);
-        }),
+        "VAL" => as_f64(value, name).map(|v| rec.pos.val = v),
+        "DVAL" => as_f64(value, name).map(|v| rec.pos.dval = v),
+        "RVAL" => as_long(value, name).map(|v| rec.pos.rval = v),
+        "RLV" => as_f64(value, name).map(|v| rec.pos.rlv = v),
         "OFF" => as_f64(value, name).map(|v| rec.pos.off = v),
         "DIR" => as_i16(value, name).map(|v| rec.conv.dir = MotorDir(v)),
         "FOF" => as_i16(value, name).map(|v| rec.conv.fof = v),
@@ -1157,6 +1215,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         "RLNK" => put_link_string(value, &mut rec.links.rlnk, name),
         "STOO" => put_link_string(value, &mut rec.links.stoo, name),
         "DINP" => put_link_string(value, &mut rec.links.dinp, name),
+        "LOCK" => as_i16(value, name).map(|v| rec.links.lock = v),
         "RINP" => put_link_string(value, &mut rec.links.rinp, name),
         // Read only by a model-1 device at init (motordevCom.cc:310).
         "INIT" => put_link_string(value, &mut rec.links.init, name),
@@ -1307,7 +1366,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "LVAL" => match value {
             EpicsValue::Double(v) => {
-                rec.internal.lval = v;
+                rec.internal.set_lval(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1537,6 +1596,98 @@ pub(super) fn refused(name: &str, why: &str) -> CaError {
     CaError::InvalidValue(format!("{name}: {why}"))
 }
 
+/// Why `value` is no setting for the field. A C defect not copied: special()
+/// stores a NaN limit, deadband or gain, and every comparison against it is
+/// false, which switches the check off; a backlash or settling time that is
+/// not finite never ends. An infinite limit is an open one.
+fn no_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
+    let v = match *value {
+        EpicsValue::Double(v) => v,
+        EpicsValue::Float(v) => v.into(),
+        _ => return None,
+    };
+    if v.is_finite() {
+        return None;
+    }
+    match name {
+        "HLM" | "LLM" | "DHLM" | "DLLM" | "RHLM" | "RLLM" | "RDBD" | "SPDB" | "FRAC" | "PCOF"
+        | "ICOF" | "DCOF"
+            if v.is_nan() =>
+        {
+            Some("not a number")
+        }
+        "BDST" | "DLY" => Some("not finite"),
+        _ => None,
+    }
+}
+
+/// [`no_setting`] of a loaded or restored value, which no special() judges:
+/// the offset and the resolutions too, whose puts have rules of their own.
+fn no_loaded_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
+    match (name, value) {
+        ("OFF" | "MRES" | "UREV" | "ERES" | "RRES", EpicsValue::Double(v)) if !v.is_finite() => {
+            Some("not finite")
+        }
+        _ => no_setting(name, value),
+    }
+}
+
+/// Before init_record derives anything: a loaded value that is no setting
+/// takes the field's default. A dial limit, and the raw one it may come from,
+/// is [`motor_sync_limits_at_init`]'s to judge.
+pub(super) fn motor_drop_loaded_non_settings(rec: &mut MotorRecord) {
+    let dropped: Vec<_> = super::dbd_generated::MOTOR_FIELDS
+        .iter()
+        .map(|field| field.name)
+        .filter(|name| !matches!(*name, "DHLM" | "DLLM" | "RHLM" | "RLLM"))
+        .filter(|name| {
+            motor_get_field(rec, name).is_some_and(|v| no_loaded_setting(name, &v).is_some())
+        })
+        .collect();
+    if dropped.is_empty() {
+        return;
+    }
+    let defaults = MotorRecord::new();
+    for name in &dropped {
+        let default = motor_get_field(&defaults, name).expect("a declared field");
+        motor_store_field(rec, name, default).expect("the field's own type");
+    }
+    report_defaults(rec, &dropped, "loaded as NaN or infinite");
+}
+
+fn report_defaults(rec: &MotorRecord, fields: &[&str], why: &str) {
+    epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+        "{}: motor init_record: {} {why}, default taken\n",
+        rec.trace().record(),
+        fields.join(", "),
+    ));
+}
+
+/// C keeps a loaded NaN limit, and no comparison finds a target past it: that
+/// side is open.
+fn open_nan_limits(rec: &mut MotorRecord) {
+    let l = &mut rec.limits;
+    let mut opened = Vec::new();
+    for (name, limit, open) in [
+        ("HLM", &mut l.hlm, f64::INFINITY),
+        ("LLM", &mut l.llm, f64::NEG_INFINITY),
+        ("DHLM", &mut l.dhlm, f64::INFINITY),
+        ("DLLM", &mut l.dllm, f64::NEG_INFINITY),
+    ] {
+        if limit.is_nan() {
+            *limit = open;
+            opened.push(name);
+        }
+    }
+    if !opened.is_empty() {
+        epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+            "{}: motor: {} NaN as loaded, taken as open\n",
+            rec.trace().record(),
+            opened.join(", "),
+        ));
+    }
+}
+
 const NO_STEP: &str = "leaves no motor step, or a speed or limit that is not finite";
 
 /// The #231 LOAD_POS block: a SET-mode redefinition that needs the
@@ -1572,7 +1723,7 @@ fn has_step(mres: f64, urev: f64) -> bool {
 
 /// The resolution an MRES or UREV put stores and the speeds and dial
 /// limits it derives (C velcheckB, motorRecord.cc:2855-2909), built only
-/// by [`rescale`] and so only when every one is finite.
+/// by [`rescale`].
 struct Rescale {
     mres: f64,
     urev: f64,
@@ -1582,8 +1733,9 @@ struct Rescale {
 }
 
 /// The rescale of an MRES or UREV put to `mres` and `urev`, or None when
-/// it leaves no step or a speed, dial or user limit that is not finite.
-/// A C defect not copied: velcheckB stores |UREV|·S and RHLM·MRES
+/// it leaves no step, a speed that is not finite, or a dial or user limit
+/// that is not finite where the present dial limit is: an open limit stays
+/// open. A C defect not copied: velcheckB stores |UREV|·S and RHLM·MRES
 /// unchecked, so on motorSim (VELO 1, DHLM 100 at MRES 0.001) UREV 1e308
 /// makes VELO and DHLM infinite, MRES 1e305 DHLM, and MRES 1e303 at OFF
 /// 1e308 HLM, after which a VAL put of 1 drives DVAL to -1e308.
@@ -1600,17 +1752,44 @@ fn rescale(rec: &MotorRecord, mres: f64, urev: f64) -> Option<Rescale> {
     // "MRES < 0 swaps DHLM DLLM"), leaving the raw registers
     // untouched. Raw is always populated here: init seeds it and
     // every runtime dial/user limit put maintains it.
-    let (low, high) = (rec.limits.rllm * mres, rec.limits.rhlm * mres);
+    let (low, high) = if rec.conv.mres > 0.0 {
+        (rec.limits.dllm, rec.limits.dhlm)
+    } else {
+        (rec.limits.dhlm, rec.limits.dllm)
+    };
+    let limits = [(rec.limits.rllm, low), (rec.limits.rhlm, high)].map(|(raw, present)| {
+        // A dial limit restored over an open one left the raw limit open.
+        let raw = if raw.is_infinite() {
+            present / rec.conv.mres
+        } else {
+            raw
+        };
+        let dial = raw * mres;
+        let user = coordinate::dial_to_user(dial, rec.conv.dir, rec.pos.off);
+        (user.is_finite() || present.is_infinite()).then_some(dial)
+    });
+    let [Some(low), Some(high)] = limits else {
+        return None;
+    };
     let (dhlm, dllm) = if mres > 0.0 { (high, low) } else { (low, high) };
-    let (hlm, llm) = coordinate::dial_limits_to_user(dhlm, dllm, rec.conv.dir, rec.pos.off);
-    let finite = [dhlm, dllm, hlm, llm].iter().all(|x| x.is_finite());
-    finite.then_some(Rescale {
+    Some(Rescale {
         mres,
         urev,
         speeds,
         dhlm,
         dllm,
     })
+}
+
+fn ask_reanchor(rec: &mut MotorRecord) {
+    let now = rec.resolution();
+    rec.internal.other_counts.get_or_insert(OtherCounts {
+        now,
+        loading: None,
+        limits: false,
+    });
+    rec.internal.res_reanchor = true;
+    rec.end_target_of_old_counts();
 }
 
 /// Store an MRES or UREV put's [`Rescale`]: the resolution, then the
@@ -1631,25 +1810,27 @@ fn apply_mres_cascade(rec: &mut MotorRecord, rescale: Rescale) {
     rec.conv.mres = rescale.mres;
     rec.conv.urev = rescale.urev;
     rescale.speeds.commit(rec);
-    let (dhlm, dllm) = (rec.limits.dhlm, rec.limits.dllm);
+    // C 2877-2909: posted from special(), not marked. A negative MRES swaps
+    // the pair and posts the user limits once more.
+    let high = ("DHLM", rec.limits.dhlm, rescale.dhlm);
+    let low = ("DLLM", rec.limits.dllm, rescale.dllm);
     rec.limits.dhlm = rescale.dhlm;
     rec.limits.dllm = rescale.dllm;
-    if rescale.mres < 0.0 {
-        rec.internal.put_posted |= m::PUT_HLM_SWAP | m::PUT_LLM_SWAP;
-    }
-    // C 2877-2909: posted from special(), not marked.
-    if rec.limits.dhlm != dhlm {
-        rec.internal.put_posted |= m::PUT_DHLM;
-    }
-    if rec.limits.dllm != dllm {
-        rec.internal.put_posted |= m::PUT_DLLM;
-    }
-    rec.internal.put_posted |= m::PUT_HLM | m::PUT_LLM;
     rec.set_userlimits();
-    // C restores the RDBD >= |MRES| invariant at the next process pass
-    // (do_work 1973); enforcing here is the same invariant, one pass
-    // earlier.
-    rec.enforce_min_retry_deadband();
+    let (dial, user_posts) = if rescale.mres > 0.0 {
+        ([low, high], 1)
+    } else {
+        ([high, low], 2)
+    };
+    for (field, old, new) in dial {
+        if new != old {
+            rec.queue_put_post(field, EpicsValue::Double(new));
+        }
+    }
+    for _ in 0..user_posts {
+        rec.queue_put_post("HLM", EpicsValue::Double(rec.limits.hlm));
+        rec.queue_put_post("LLM", EpicsValue::Double(rec.limits.llm));
+    }
 }
 
 /// Reconcile the SREV/UREV/MRES resolution triple at IOC init — the head
@@ -1658,21 +1839,6 @@ fn apply_mres_cascade(rec: &mut MotorRecord, rescale: Rescale) {
 /// write. A nonzero loaded UREV wins over a loaded MRES; SREV is clamped
 /// sane first so both derivations divide by the final value.
 pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
-    // A C defect not copied: a loaded NaN or infinite UREV, MRES or ERES
-    // passes these zero tests and init_record's ERES seed (692-696), and
-    // the readback and DVAL go non-finite; a loaded one in RRES reads
-    // RRBV as 0, as the put does. Each takes its field default, as a
-    // loaded non-finite OFF does; the rules below then apply.
-    if !rec.conv.urev.is_finite() {
-        rec.conv.urev = 0.0;
-    }
-    if !rec.conv.eres.is_finite() {
-        rec.conv.eres = 0.0;
-        rec.mark(m::ERES);
-    }
-    if !rec.conv.rres.is_finite() {
-        rec.conv.rres = 0.0;
-    }
     // C 3905-3909: SREV (steps/revolution) must be sane.
     if rec.conv.srev <= 0 {
         rec.conv.srev = 200;
@@ -1683,8 +1849,8 @@ pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
         rec.conv.mres = rec.conv.urev / rec.conv.srev as f64;
         rec.mark(m::MRES);
     }
-    // The MRES test of the defect above: an MRES that is not finite, or
-    // whose UREV (3922-3927) overflows, takes its default too.
+    // A C defect not copied: an MRES whose UREV (3922-3927) overflows is
+    // kept; it takes its default.
     if !(rec.conv.mres * rec.conv.srev as f64).is_finite() {
         rec.conv.mres = 0.0;
     }
@@ -1719,23 +1885,44 @@ pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
 /// divide by the final UREV (C runs both inside the same
 /// check_speed_and_resolution call, resolution first).
 pub(crate) fn motor_sync_speed_at_init(rec: &mut MotorRecord) {
-    let sync = |vel: VelocityFields| {
-        let mut change = VelocityChange::new(rec, vel, rec.conv.urev);
-        change.sync_at_init();
-        change.admit()
-    };
-    // A load the sync cannot keep finite leaves the fields at their
-    // defaults, as a dropped put leaves them as they were; ACCU, a menu,
-    // keeps its load. The defaults sync finite (0, ACCL 0.2, BACC 0.5) at
-    // any UREV motor_sync_resolution_at_init leaves.
-    let defaults = VelocityFields {
+    if let Some(finite) = synced_speeds(rec) {
+        finite.load(rec);
+        return;
+    }
+    // A loaded speed the sync cannot keep finite is left at its default, as
+    // a refused put leaves it as it was; the others keep their load. The
+    // defaults sync finite at any UREV motor_sync_resolution_at_init leaves.
+    let loaded = SPEEDS.map(|name| motor_get_field(rec, name).expect("a declared field"));
+    rec.vel = VelocityFields {
         accu: rec.vel.accu,
         ..VelocityFields::default()
     };
-    let finite = sync(rec.vel.clone())
-        .or_else(|| sync(defaults))
-        .expect("the default velocity fields sync finite");
-    finite.commit(rec);
+    let mut dropped = Vec::new();
+    for (name, value) in SPEEDS.into_iter().zip(loaded) {
+        let kept = rec.vel.clone();
+        motor_store_field(rec, name, value).expect("the field's own type");
+        if synced_speeds(rec).is_none() {
+            rec.vel = kept;
+            dropped.push(name);
+        }
+    }
+    synced_speeds(rec)
+        .expect("each step synced finite")
+        .load(rec);
+    report_defaults(rec, &dropped, "would leave a speed NaN or infinite");
+}
+
+/// The speeds and accelerations, a ceiling ahead of what it clamps and a
+/// speed ahead of the acceleration derived from it.
+const SPEEDS: [&str; 14] = [
+    "SMAX", "VMAX", "SBAS", "VBAS", "S", "VELO", "ACCL", "ACCS", "SBAK", "BVEL", "BACC", "HVEL",
+    "JVEL", "JAR",
+];
+
+fn synced_speeds(rec: &MotorRecord) -> Option<FiniteVelocity> {
+    let mut change = VelocityChange::new(rec, rec.vel.clone(), rec.conv.urev);
+    change.sync_at_init();
+    change.admit()
 }
 
 /// C `motorRecord.cc:653-670` — CARD is a function of the OUT link's TYPE:
@@ -1811,63 +1998,34 @@ pub(crate) fn motor_failed_dset_init(rec: &mut MotorRecord, readback: bool) {
 /// leave the raw pair untouched until init).
 pub(crate) fn motor_sync_limits_at_init(rec: &mut MotorRecord) {
     let mres = rec.conv.mres;
-    if mres != 0.0 {
-        if mres > 0.0 {
-            // C 3968-3992.
-            if rec.limits.rllm != 0.0 {
-                rec.limits.dllm = rec.limits.rllm * mres;
-                rec.mark(m::DLLM);
-            }
-            if rec.limits.rllm != rec.limits.dllm / mres {
-                rec.limits.rllm = rec.limits.dllm / mres;
-                rec.mark(m::RLLM);
-            }
-            if rec.limits.rhlm != 0.0 {
-                rec.limits.dhlm = rec.limits.rhlm * mres;
-                rec.mark(m::DHLM);
-            }
-            if rec.limits.rhlm != rec.limits.dhlm / mres {
-                rec.limits.rhlm = rec.limits.dhlm / mres;
-                rec.mark(m::RHLM);
-            }
-        } else {
-            // C 3993-4017: MRES < 0 register convention.
-            let abs_mres = mres.abs();
-            if rec.limits.rllm != 0.0 {
-                rec.limits.dhlm = rec.limits.rllm * abs_mres;
-                rec.mark(m::DHLM);
-            }
-            if rec.limits.rllm != rec.limits.dhlm / abs_mres {
-                rec.limits.rllm = rec.limits.dhlm / abs_mres;
-                rec.mark(m::RLLM);
-            }
-            if rec.limits.rhlm != 0.0 {
-                rec.limits.dllm = rec.limits.rhlm * abs_mres;
-                rec.mark(m::DLLM);
-            }
-            if rec.limits.rhlm != rec.limits.dllm / abs_mres {
-                rec.limits.rhlm = rec.limits.dllm / abs_mres;
-                rec.mark(m::RHLM);
-            }
-        }
+    if mres == 0.0 {
+        return;
     }
-}
-
-/// Re-evaluate LVIO after a soft-limit put.
-/// C: `270347df` (PR #108) — an inverted high/low pair (LLM > HLM or
-/// DLLM > DHLM) sets LVIO immediately, without waiting for the next poll.
-/// When the pair is valid again, LVIO is recomputed from the current DVAL
-/// so a corrected limit clears the latched violation even on an idle axis
-/// that is not being polled.
-fn detect_inverted_limits(limits: &mut LimitFields, dval: f64) {
-    if limits.dllm > limits.dhlm || limits.llm > limits.hlm {
-        limits.lvio = 1;
+    let crossed = mres < 0.0;
+    let mres = mres.abs();
+    let (raw_of_low, raw_of_high) = if crossed {
+        (rec.limits.rhlm, rec.limits.rllm)
     } else {
-        limits.lvio = i16::from(coordinate::check_soft_limits(
-            dval,
-            limits.dhlm,
-            limits.dllm,
-        ));
+        (rec.limits.rllm, rec.limits.rhlm)
+    };
+    if raw_of_low != 0.0 {
+        rec.limits.dllm = raw_of_low * mres;
+        rec.mark(m::DLLM);
+    }
+    if raw_of_high != 0.0 {
+        rec.limits.dhlm = raw_of_high * mres;
+        rec.mark(m::DHLM);
+    }
+    open_nan_limits(rec);
+    let (low, high) = (rec.limits.dllm / mres, rec.limits.dhlm / mres);
+    let (rllm, rhlm) = if crossed { (high, low) } else { (low, high) };
+    if rec.limits.rllm != rllm {
+        rec.limits.rllm = rllm;
+        rec.mark(m::RLLM);
+    }
+    if rec.limits.rhlm != rhlm {
+        rec.limits.rhlm = rhlm;
+        rec.mark(m::RHLM);
     }
 }
 
@@ -1884,8 +2042,7 @@ enum DialLimit {
 /// special() before the pp pass runs do_work); false when the device
 /// refused it.
 fn forward_limit(rec: &mut MotorRecord, side: DialLimit, dial: f64) -> bool {
-    let command = rec.dial_limit_command(side == DialLimit::High, dial);
-    rec.send_special(vec![command])
+    rec.send_dial_limit(side == DialLimit::High, dial)
 }
 
 /// Send the driver forward for a PID-coefficient put (C special pidcof,
@@ -1900,7 +2057,7 @@ fn queue_pid_gain_forward(rec: &mut MotorRecord, kind: PidGainKind, gain: f64) {
 /// the raw image of a dial HIGH limit is `dhlm / mres` with the SIGNED
 /// resolution; under MRES < 0 it addresses the LOW raw register
 /// (SET_LOW_LIMIT -> RLLM).
-fn update_raw_from_dial_high(rec: &mut MotorRecord, dial: f64) {
+pub(super) fn update_raw_from_dial_high(rec: &mut MotorRecord, dial: f64) {
     if rec.conv.mres == 0.0 {
         return;
     }
@@ -1916,7 +2073,7 @@ fn update_raw_from_dial_high(rec: &mut MotorRecord, dial: f64) {
 
 /// C set_dial_lowlimit (motorRecord.cc:4294-4326): mirror — under
 /// MRES < 0 the dial LOW limit addresses the HIGH raw register.
-fn update_raw_from_dial_low(rec: &mut MotorRecord, dial: f64) {
+pub(super) fn update_raw_from_dial_low(rec: &mut MotorRecord, dial: f64) {
     if rec.conv.mres == 0.0 {
         return;
     }

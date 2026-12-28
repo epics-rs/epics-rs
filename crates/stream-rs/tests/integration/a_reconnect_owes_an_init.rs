@@ -2183,6 +2183,94 @@ fn polls_for_seconds(ioc: &Ioc) {
     });
 }
 
+/// The thread that is in the init of `REC`, to stop at its next debug line.
+static INIT_THREAD: std::sync::Mutex<
+    Option<(std::thread::ThreadId, std::sync::mpsc::Receiver<()>)>,
+> = std::sync::Mutex::new(None);
+
+/// A debug line's time stamp, taken before the output is locked.
+fn stops() -> String {
+    let stopped = INIT_THREAD
+        .lock()
+        .unwrap()
+        .take_if(|(thread, _)| *thread == std::thread::current().id());
+    if let Some((_, go)) = stopped {
+        let _ = go.recv();
+    }
+    String::new()
+}
+
+/// StreamDevice's debug output, which holds the init of `REC` from the end of
+/// its own `@init` until the pass is over that a failed later one asks for.
+struct HoldsTheInit(Option<Sender<()>>);
+
+impl std::io::Write for HoldsTheInit {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(bytes);
+        if line.contains("initRecord REC: waiting for initDone") {
+            let (go, waits) = channel();
+            self.0 = Some(go);
+            *INIT_THREAD.lock().unwrap() = Some((std::thread::current().id(), waits));
+            stream_rs::error::set_print_timestamp_function(stops);
+        }
+        if line.contains("protocolFinishHook(REC, ReplyTimeout)")
+            && let Some(go) = self.0.take()
+        {
+            std::thread::spawn(move || {
+                // the first may run before the pass is asked for
+                drop(LowBand::all(1));
+                drop(LowBand::all(1));
+                let _ = go.send(());
+            });
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `sends` is what the `@init` of iocInit and that of the new connection send;
+/// the second fails while the record is still in its init.
+fn the_next_init_fails_in_the_init_of_the_record(init: &str, sends: &str) {
+    let protocol = format!(
+        "LockTimeout = 100000; WriteTimeout = 100000; ReplyTimeout = 100000; \
+         ReadTimeout = 100000; p {{ in \"%s\"; @init {{ {init} }} }}"
+    );
+    stream_rs::error::set_stream_debug_file(Some(Box::new(HoldsTheInit(None))));
+    stream_rs::error::set_stream_debug(1);
+    with_ioc(IO_INTR, &protocol, async |ioc| {
+        stream_rs::error::set_stream_debug(0);
+        sent(ioc, sends);
+        shows_timeout(ioc, "1").await;
+    });
+}
+
+/// The `@init` of a new connection fails while iocInit is still in the init of
+/// the record.
+#[test]
+fn an_init_that_fails_before_iocinit_goes_on() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    the_next_init_fails_in_the_init_of_the_record(
+        "out \"DROP\"; wait 1000; out \"F\"; event(4) 300;",
+        "DROP F DROP F",
+    );
+}
+
+/// Nor is the value of the lost connection shown as a good one.
+#[test]
+fn an_init_that_fails_behind_a_value_before_iocinit_goes_on() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    the_next_init_fails_in_the_init_of_the_record(
+        "out \"DROP\"; wait 1000; out \"F\"; event(4) 300; out \"P7\"; in \"%s\";",
+        "DROP F P7 DROP F",
+    );
+}
+
 async fn shows_timeout(ioc: &Ioc, cycle: &str) {
     ioc.until("N", cycle).await;
     ioc.until("REC.STAT", "10").await;

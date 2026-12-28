@@ -17,9 +17,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::runtime::background::OnceCallback;
 use crate::runtime::background::facility::{recover, run_isolated};
 use crate::runtime::sync::{Event, Signalled};
-use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
+use crate::runtime::task::{
+    MandatoryThread, StackSizeClass, ThreadPriority, background_scan_once_record,
+};
 use crate::runtime::taskwd::{CheckIn, TASKWD_DELAY, taskwd_insert};
 use crate::runtime::time::{deadline_after, deadline_from_now};
 use crate::server::database::PvDatabase;
@@ -186,7 +189,16 @@ pub struct ScanControl {
     io_intr: parking_lot::Mutex<IoIntrJudge>,
     /// Held to queue a `scanOnce` request and to store EXIT, so a request is
     /// either refused or queued before `stop` returns.
-    once: crate::runtime::sync::UnlistedPriorityInheritanceMutex<()>,
+    once: crate::runtime::sync::UnlistedPriorityInheritanceMutex<Once>,
+}
+
+/// The way to the `scanOnce` thread.
+#[derive(Default)]
+struct Once {
+    /// The [`OnceHold`]s that live.
+    holds: u32,
+    /// What was asked for under them, in order.
+    waiting: Vec<OnceCallback>,
 }
 
 #[derive(Default)]
@@ -211,7 +223,7 @@ impl ScanControl {
             dyn_links: crate::runtime::interrupt_accept::InterruptGate::opened(),
             lists_built: std::sync::atomic::AtomicBool::new(false),
             io_intr: parking_lot::Mutex::default(),
-            once: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
+            once: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(Once::default()),
         }
     }
 
@@ -312,12 +324,20 @@ impl ScanControl {
         self.stopped_as.load(std::sync::atomic::Ordering::Acquire) == SCAN_CTL_EXIT
     }
 
-    /// Run `queue`, which queues a `scanOnce` request, unless the facility
-    /// has stopped.
-    pub(crate) fn admit_once(&self, queue: impl FnOnce()) {
-        let _admitting = self.once.lock();
-        if !self.is_exiting() {
-            queue();
+    /// Queue what `ask` returns for the `scanOnce` thread, behind the
+    /// [`OnceHold`]s that live, unless the facility has stopped.
+    pub(crate) fn admit_once(&self, ask: impl FnOnce() -> Option<OnceCallback>) {
+        let mut once = self.once.lock();
+        if self.is_exiting() {
+            return;
+        }
+        let Some(request) = ask() else {
+            return;
+        };
+        if once.holds == 0 {
+            background_scan_once_record(request);
+        } else {
+            once.waiting.push(request);
         }
     }
 
@@ -385,12 +405,44 @@ impl ScanControl {
     }
 }
 
+/// `scanOnce` requests wait while one lives: C has no `onceTask` before
+/// `scanInit` (`dbScan.c:206`), and a pass then would reach devices that have
+/// not had their init.
+#[must_use]
+pub(crate) struct OnceHold(PvDatabase);
+
+impl OnceHold {
+    pub(crate) fn of(db: &PvDatabase) -> Self {
+        db.scan_control().once.lock().holds += 1;
+        Self(db.clone())
+    }
+}
+
+impl Drop for OnceHold {
+    fn drop(&mut self) {
+        let control = self.0.scan_control();
+        // What an exit leaves is dropped behind the lock: it may lock a record.
+        let waiting;
+        let mut once = control.once.lock();
+        once.holds -= 1;
+        if once.holds > 0 {
+            return;
+        }
+        waiting = std::mem::take(&mut once.waiting);
+        if !control.is_exiting() {
+            waiting.into_iter().for_each(background_scan_once_record);
+        }
+    }
+}
+
 /// A build's hold on its database: the link sets hear
-/// [`LinkSet::ioc_building`](crate::server::database::LinkSet::ioc_building)
-/// and the `recDynLink`s' commands wait. Every way out of the build ends it.
+/// [`LinkSet::ioc_building`](crate::server::database::LinkSet::ioc_building),
+/// the `recDynLink`s' commands wait, and `scanOnce` requests do until
+/// [`Self::scan_inited`]. Every way out of the build ends it.
 #[must_use]
 pub(crate) struct BuildHold {
     db: Arc<PvDatabase>,
+    once: Option<OnceHold>,
     /// An `iocRun` follows, whose [`ScanControl::run`] serves the commands.
     runs: bool,
 }
@@ -402,8 +454,14 @@ impl BuildHold {
         db.ioc_building();
         Self {
             db: db.clone(),
+            once: Some(OnceHold::of(db)),
             runs: false,
         }
+    }
+
+    /// The build has had its `scanInit`.
+    pub(crate) fn scan_inited(&mut self) {
+        self.once = None;
     }
 
     /// The build is `iocBuilt`.
@@ -3419,6 +3477,60 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// In order when the last hold is gone, and as refused requests, the
+    /// record's place on the ring given back, when the scan stopped meanwhile.
+    #[epics_macros_rs::epics_test]
+    async fn once_requests_wait_for_the_last_hold() {
+        use crate::server::records::calc::CalcRecord;
+        let db = PvDatabase::new();
+        for name in ["Y", "Z"] {
+            db.add_record(name, Box::new(CalcRecord::new("VAL+1")))
+                .await
+                .unwrap();
+        }
+        db.ioc_init().await;
+        let get = |pv: &str| db.get_pv(pv).unwrap().to_f64().unwrap();
+        let after = |pv: &'static str, was: f64| {
+            let db = db.clone();
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            async move {
+                while db.get_pv(pv).unwrap().to_f64().unwrap() == was {
+                    assert!(Instant::now() < deadline, "{pv} was not processed");
+                    crate::runtime::task::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        };
+
+        let outer = OnceHold::of(&db);
+        let inner = OnceHold::of(&db);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for n in 0..3 {
+            let order = order.clone();
+            let request = move || order.lock().unwrap().push(n);
+            db.scan_control().admit_once(|| Some(Box::new(request)));
+        }
+        db.scan_once(b"Y");
+        db.scan_once(b"Y");
+        drop(inner);
+        // absence-window: no request runs under the outer hold
+        crate::runtime::task::sleep(Duration::from_millis(50)).await;
+        assert!(order.lock().unwrap().is_empty() && get("Y") == 0.0);
+        drop(outer);
+        after("Y", 0.0).await;
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
+        db.scan_once(b"Z");
+        after("Z", 0.0).await;
+        assert_eq!((get("Y"), get("Z")), (1.0, 1.0), "one place on the ring");
+
+        let hold = OnceHold::of(&db);
+        db.scan_once(b"Y");
+        assert!(db.get_record("Y").unwrap().queue_once().is_none());
+        db.scan_control().stop();
+        drop(hold);
+        assert!(db.get_record("Y").unwrap().queue_once().is_some());
+        assert_eq!(get("Y"), 1.0);
     }
 
     /// Wait until `db`'s strong count satisfies `pred`, or panic after the fact budget.

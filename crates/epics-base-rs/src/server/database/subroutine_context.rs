@@ -97,15 +97,13 @@ impl PvDatabase {
             return;
         };
         self.scan_control().admit_once(|| {
-            let Some(ticket) = cell.queue_once() else {
-                return;
-            };
+            let ticket = cell.queue_once()?;
             let db = self.clone();
-            crate::runtime::task::background_scan_once_record(Box::new(move || {
+            Some(Box::new(move || {
                 drop(ticket);
                 let mut visited = ProcStack::new();
                 let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);
-            }));
+            }))
         });
     }
 }

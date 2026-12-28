@@ -6,7 +6,7 @@
 //! whichever route loaded it.
 
 use crate::runtime::log::{ERL_ERROR, ERL_WARNING};
-use crate::server::database::{PvDatabase, RecordLoad};
+use crate::server::database::{InitEnd, PvDatabase, RecordLoad};
 use crate::server::record::Record;
 use crate::types::EpicsValue;
 
@@ -402,6 +402,7 @@ pub(crate) async fn install_records<H: InstallHost>(
             // C's order. Only a merge into a record created BEFORE the load
             // (programmatically, already eager-inited) re-inits in place.
             let init_deferred = host.db().record_init_deferred(&def.name);
+            let mut init_again = None;
 
             // A MERGE re-applies the new block's fields to a record that
             // is already in the database and already initialised, so
@@ -497,17 +498,18 @@ pub(crate) async fn install_records<H: InstallHost>(
                     );
                     let name = def.name.to_str_lossy();
                     let err = &|line: &str| crate::stderr_println!("{line}");
+                    let init = &*init_again.insert(InitEnd::new(host.db(), &rec_arc));
                     let reached = {
                         let mut inst = rec_arc.write();
                         let (reached, owed) = inst.run_init_pass0(&name);
-                        let mut inst = host.db().pay_device_init(&rec_arc, inst, owed, &name, err);
+                        let mut inst = host.db().pay_device_init(init, inst, owed, &name, err);
                         if reached {
                             inst.run_add_record(&name, input);
                         }
                         reached
                     };
                     let inst = if reached {
-                        host.db().run_init_pass1(&rec_arc, &name, err)
+                        host.db().run_init_pass1(init, &name, err)
                     } else {
                         rec_arc.write()
                     };

@@ -2061,7 +2061,7 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     err: &E,
     hooks: BuildHooks,
 ) -> BuildHold {
-    let held = BuildHold::of(db);
+    let mut held = BuildHold::of(db);
     steps.reach(InitHookState::AfterCallbackInit);
     // Every external link set is registered here, before any record
     // initialises and before `setup_external_link_opens`, which opens nothing
@@ -2083,6 +2083,7 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     steps.reach(InitHookState::AfterFinishDevSup);
     // Leaves scanning paused (`dbScan.c:199`) until `iocRun`'s `scanRun`.
     scan_init(db).await;
+    held.scan_inited();
     held
 }
 

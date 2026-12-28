@@ -1487,13 +1487,14 @@ pub fn wire_device_to_record(
     rec: &std::sync::Arc<crate::server::record::RecordCell>,
     dev: Box<dyn DeviceSupport>,
 ) {
+    let init = crate::server::database::InitEnd::new(db, rec);
     let mut instance = rec.write();
     let record_type = instance.record.record_type();
     instance.common.dtyp.bind(record_type);
     attach_device_to_record(&mut instance, dev);
     let owed = init_device_support(&mut instance, InitStage::Wire);
     let name = instance.name.to_str_lossy().into_owned();
-    drop(db.pay_device_init(rec, instance, owed, &name, &|line| {
+    drop(db.pay_device_init(&init, instance, owed, &name, &|line| {
         crate::stderr_print!("{line}")
     }));
 }
@@ -1770,6 +1771,7 @@ fn finish_device_init(
                 crate::server::recgbl::rec_gbl_set_sevr(&mut instance.common, stat, sevr);
             }
             instance.enter_pact();
+            instance.drop_queued_notifies();
             DsetInit::Failed
         }
         // iocInit.c:570 discards init_record's status: the dset printed its

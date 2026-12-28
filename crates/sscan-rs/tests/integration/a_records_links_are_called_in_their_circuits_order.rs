@@ -249,6 +249,8 @@ fn a_put_before_the_disconnect_is_announced_ends_the_scan() {
         let held = hold_low_band();
         ioc.put("S", "EXSC").await;
         ioc.until("S.FAZE", |faze| faze == BEFORE_SCAN).await;
+        // Asked for behind the connect that `INAV` tells of; the stall holds it.
+        drop(ioc.server.monitored("l").await);
         // `b` stays without a connection.
         let _stall = ioc.server.stall('b');
         {

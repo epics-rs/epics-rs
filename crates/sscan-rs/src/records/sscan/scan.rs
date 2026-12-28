@@ -24,25 +24,38 @@ fn secs_since(t: Option<Instant>, now: Instant) -> f64 {
 
 /// Where a positioner was at each point of a scan. A readback need not have the
 /// drive's zero, sign or scale, so a point it did not see lies on the line of
-/// those it saw.
+/// the two it saw that were driven next to it. Outside all it saw the line is
+/// that of the two driven farthest apart, which noise tilts the least, and goes
+/// on for no more than their distance: from there the place goes as the drive.
 fn places(driven: &[f64], seen: &[Option<f64>]) -> Vec<f64> {
-    let points = 0..seen.len();
-    let read = points.clone().filter_map(|j| Some((j, seen[j]?)));
-    let read: Vec<(usize, f64)> = read.collect();
-    let unseen = |j: usize| match read[..] {
-        [] => driven[j],
-        [(only, at)] => at + driven[j] - driven[only],
-        [first, .., last] => {
-            let next = read.partition_point(|(k, _)| *k < j);
-            let ((a, from), (b, to)) = match next.checked_sub(1) {
-                Some(prev) if next < read.len() => (read[prev], read[next]),
-                _ => (first, last),
-            };
-            from + (to - from) * (j as f64 - a as f64) / (b - a) as f64
-        }
+    let read = driven.iter().zip(seen);
+    let mut read: Vec<(f64, f64)> = read
+        .filter_map(|(at, seen)| Some((*at, (*seen)?)))
+        .filter(|(at, seen)| at.is_finite() && seen.is_finite())
+        .collect();
+    read.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let (Some(&low), Some(&high)) = (read.first(), read.last()) else {
+        return driven.to_vec();
     };
-    points
-        .map(|j| seen[j].unwrap_or_else(|| unseen(j)))
+    let unseen = |at: f64| {
+        let next = read.partition_point(|(a, _)| *a < at);
+        if let (Some(prev), Some((b, to))) = (next.checked_sub(1), read.get(next)) {
+            let (a, from) = read[prev];
+            return from + (to - from) * ((at - a) / (b - a));
+        }
+        let (near, saw) = if next == 0 { low } else { high };
+        let way = at - near;
+        let span = high.0 - low.0;
+        if span == 0.0 {
+            return saw + way;
+        }
+        let known = way.abs().min(span).copysign(way) / span;
+        saw + way + (high.1 - low.1 - span) * known
+    };
+    driven
+        .iter()
+        .zip(seen)
+        .map(|(at, seen)| seen.unwrap_or_else(|| unseen(*at)))
         .collect()
 }
 
@@ -1390,5 +1403,97 @@ impl SscanRecord {
                 self.post_mask(df(i, d::CA), mask);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every reading, and that of the points `unread` taken away.
+    fn placed(driven: &[f64], unread: &[usize], reads: impl Fn(usize) -> f64) -> Vec<f64> {
+        let seen: Vec<Option<f64>> = (0..driven.len())
+            .map(|j| (!unread.contains(&j)).then(|| reads(j)))
+            .collect();
+        let places = places(driven, &seen);
+        for (place, seen) in places.iter().zip(&seen) {
+            assert_eq!(seen.unwrap_or(*place), *place);
+        }
+        places
+    }
+
+    #[track_caller]
+    fn near(place: f64, right: f64, by: f64) {
+        assert!((place - right).abs() <= by, "{place}, not {right}");
+    }
+
+    const UNEVEN: [f64; 13] = [
+        0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0,
+    ];
+
+    #[test]
+    fn an_unread_point_is_where_its_drive_puts_it() {
+        let turning: Vec<f64> = (-6i32..=6).map(|j| f64::from(12 - 2 * j.abs())).collect();
+        let linear: Vec<f64> = (0..13).map(|j| 100.0 - 0.5 * f64::from(j)).collect();
+        let unread = [&[0][..], &[6], &[12], &[5, 6, 7], &[0, 1, 11, 12]];
+        let as_the_drive: [fn(f64) -> f64; 2] = [|at| at, |at| at - 4.0];
+        let on_its_own: [fn(f64) -> f64; 2] = [|at| 1.01 * at, |at| 300.0 - 3.0 * at];
+        for (tables, encoders) in [
+            (vec![&UNEVEN[..], &turning, &linear], as_the_drive),
+            (vec![&turning, &linear], on_its_own),
+        ] {
+            for (driven, unread) in tables.iter().flat_map(|t| unread.map(|u| (t, u))) {
+                for encoder in encoders {
+                    let places = placed(driven, unread, |j| encoder(driven[j]));
+                    for (place, at) in places.iter().zip(*driven) {
+                        near(*place, encoder(*at), 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two readings close together say nothing of the scale far away, and a
+    /// point between two lies between them.
+    #[test]
+    fn an_encoders_noise_does_not_grow_with_the_way() {
+        let noise = |j: usize| if j.is_multiple_of(2) { 0.001 } else { -0.001 };
+        for driven in [
+            [0.0, 0.001, 0.002, 1000.0, 2000.0],
+            [0.0, 1000.0, 1000.001, 1000.002, 2000.0],
+            [2000.0, 1000.0, 0.002, 0.001, 0.0],
+        ] {
+            for unread in [&[0][..], &[1], &[2], &[3], &[4], &[0, 1], &[3, 4], &[0, 4]] {
+                let places = placed(&driven, unread, |j| driven[j] + noise(j));
+                for (place, at) in places.iter().zip(driven) {
+                    near(*place, at, 0.0031);
+                }
+            }
+        }
+        let steps: Vec<f64> = (0..101).map(|j| 10.0 + 0.01 * f64::from(j)).collect();
+        let lost: Vec<usize> = (2..101).collect();
+        for reads in [[10.0, 10.0], [9.998, 10.015]] {
+            let places = placed(&steps, &lost, |j| reads[j]);
+            for (place, at) in places.iter().zip(&steps) {
+                near(*place, *at, 0.021);
+            }
+        }
+    }
+
+    #[test]
+    fn readings_at_one_drive_give_the_zero_alone() {
+        let driven = [5.0, 6.0, 5.0, 8.0];
+        assert_eq!(placed(&driven, &[1, 2, 3], |_| 7.0), [7.0, 8.0, 7.0, 10.0]);
+        let twice = placed(&driven, &[1, 3], |j| 7.0 + 0.001 * j as f64);
+        near(twice[1], 8.0, 0.002);
+        near(twice[3], 10.0, 0.002);
+        assert_eq!(placed(&driven, &[0, 1, 2, 3], |_| 7.0), driven);
+        // A client can put this to a table.
+        for unread in [0, 2] {
+            let places = placed(&[0.0, f64::NAN, 2.0], &[unread], |j| j as f64);
+            assert_eq!(places[unread], unread as f64);
+        }
+        let seen = [Some(f64::NAN), Some(1.0), None];
+        assert_eq!(places(&[0.0, 1.0, 2.0], &seen)[2], 2.0);
     }
 }

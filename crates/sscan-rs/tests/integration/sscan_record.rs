@@ -607,13 +607,15 @@ record(sscan, "S") {
     }
 }
 
+/// The states of an mbbo, by which a text is told for each point.
+const STATES: [&str; POINTS] = [
+    "ZR", "ON", "TW", "TH", "FR", "FV", "SX", "SV", "EI", "NI", "TE", "EL", "TV",
+];
+
 /// Where an encoder could not be read the feature's place is told from its other
 /// readings: they need not have the drive's zero, sign or scale.
 #[epics_base_rs::epics_test]
 async fn a_failed_encoder_read_moves_no_feature() {
-    const STATES: [&str; POINTS] = [
-        "ZR", "ON", "TW", "TH", "FR", "FV", "SX", "SV", "EI", "NI", "TE", "EL", "TV",
-    ];
     const TEXTS: &str = r#"
 record(mbbo, "TEXTS") { field(DOL, "K") field(OMSL, "closed_loop") field(FLNK, "ENCODED") }
 record(stringin, "ENCODED") { field(INP, "TEXTS") }
@@ -671,6 +673,93 @@ record(fanout, "ENCODING") {{ field(LNK1, "TEXTS") field(LNK2, "G") }}"#
             }
         }
     }
+}
+
+/// The scan `S` of the motor `X` over a table, whose peak the after-scan move
+/// goes to, wherever the readback `ENCODED` could not be read.
+fn over_a_table(fields: &str) -> String {
+    format!(
+        r#"record(ao, "X") {{}}
+record(sscan, "S") {{
+  field(MPTS, "{POINTS}") field(NPTS, "{POINTS}") field(PASM, "PEAK POS")
+  field(P1PV, "X") field(P1SM, "TABLE") field(R1PV, "ENCODED") {fields}
+}}"#
+    )
+}
+
+async fn put_table(db: &PvDatabase, table: [f64; POINTS]) {
+    let table = EpicsValue::DoubleArray(table.to_vec().into());
+    put_field(db, "S", "P1PA", table).await;
+}
+
+const UNEVEN: [f64; POINTS] = [
+    0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0,
+];
+
+/// The steps of a table are no guide to where an unread point is: its own
+/// entry is, in uneven steps and where the table turns.
+#[epics_base_rs::epics_test]
+async fn an_unread_point_of_a_table_is_placed_by_its_entry() {
+    let turning: [f64; POINTS] = std::array::from_fn(|j| 12.0 - 2.0 * (j as f64 - AT as f64).abs());
+    for table in [UNEVEN, turning] {
+        let texts: String = STATES
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != AT)
+            .map(|(j, state)| format!("field({state}ST, \"{}\") ", table[j]))
+            .collect();
+        let scan = over_a_table(r#"field(D01PV, "NEAR") field(T1PV, "K.PROC")"#);
+        let db = ioc(&format!(
+            r#"record(calc, "K") {{ field(VAL, "-1") field(CALC, "VAL+1") field(FLNK, "TEXTS") }}
+record(mbbo, "TEXTS") {{
+  field(DOL, "K") field(OMSL, "closed_loop") field(FLNK, "ENCODED")
+  {texts} field(SXST, "none")
+}}
+record(stringin, "ENCODED") {{ field(INP, "TEXTS") field(FLNK, "NEAR") }}
+record(calc, "NEAR") {{ field(INPA, "K") field(CALC, "-ABS(A-{AT})") }}
+{scan}"#
+        ))
+        .await;
+        connected(&db, "S", &["P1NV", "R1NV", "D01NV", "T1NV"]).await;
+        put_table(&db, table).await;
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        assert_eq!(arr(&db, "S.D01DA", POINTS)[AT], 0.0);
+        let end = f64_of(&db, "X");
+        assert!((end - table[AT]).abs() < 1e-9, "{table:?}: {end}");
+    }
+}
+
+/// A 1D ARRAY scan over [`UNEVEN`] with its peak at the last point, which its
+/// readback does not reach; held before its arrays are read.
+async fn an_array_over_a_table() -> Arc<PvDatabase> {
+    const SEEN: usize = POINTS - 1;
+    let scan = over_a_table(r#"field(D01PV, "W") field(T1PV, "T.PROC") field(ACQT, "1D ARRAY")"#);
+    let db = ioc(&format!(
+        r#"record(calc, "T") {{}}
+record(waveform, "W") {{ field(FTVL, "FLOAT") field(NELM, "{POINTS}") }}
+record(waveform, "ENCODED") {{ field(FTVL, "DOUBLE") field(NELM, "{SEEN}") }}
+{scan}"#
+    ))
+    .await;
+    connected(&db, "S", &["P1NV", "R1NV", "D01NV", "T1NV"]).await;
+    let ramp: Vec<f32> = (0..POINTS).map(|j| j as f32).collect();
+    put_field(&db, "W", "VAL", EpicsValue::FloatArray(ramp.into())).await;
+    let seen = EpicsValue::DoubleArray(UNEVEN[..SEEN].to_vec().into());
+    put_field(&db, "ENCODED", "VAL", seen).await;
+    put_table(&db, UNEVEN).await;
+    put_field(&db, "S", "AWCT", EpicsValue::Short(1)).await;
+    start(&db, "S").await;
+    wait_until("S.WTNG", || f64_of(&db, "S.WTNG") == 1.0).await;
+    db
+}
+
+#[epics_base_rs::epics_test]
+async fn a_point_past_an_array_readback_is_placed_by_its_entry() {
+    let db = an_array_over_a_table().await;
+    put_field(&db, "S", "WAIT", EpicsValue::Short(0)).await;
+    finished(&db, "S").await;
+    assert!((f64_of(&db, "X") - UNEVEN[POINTS - 1]).abs() < 1e-9);
 }
 
 /// In a 1D ARRAY scan the places are those of the scan itself, from the start

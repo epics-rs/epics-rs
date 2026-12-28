@@ -76,6 +76,8 @@ mod crossed_exec;
 #[cfg(test)]
 mod generated_orders;
 #[cfg(test)]
+mod large_writes;
+#[cfg(test)]
 mod monitor_ends;
 #[cfg(test)]
 mod put_answers;

@@ -6134,6 +6134,25 @@ const WRITER_COALESCE_BYTES: usize = 64 * 1024;
 /// stream lasted.
 const WRITER_PASS_FRAMES: usize = 64;
 
+/// A write of so many bytes lets the connection's other tasks run before the
+/// next: to a client that reads as fast, the socket is always ready, and the
+/// writer kept the read loop off its thread for 128 such writes, tokio's bound.
+const WRITER_YIELD_BYTES: usize = 1 << 20;
+
+/// To the end of the queue of tasks. tokio's `yield_now` returns only once its worker
+/// has nothing else to do, so behind every large reply being encoded there.
+async fn let_others_run() {
+    let mut gone = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut gone, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 /// The updates written after a read began before its reply no longer waits for
 /// those of PVs with another name ([`HostQueue::owes_older`]).
 const OTHER_NAMES_BYTES: u64 = 256 * 1024;
@@ -8707,6 +8726,9 @@ pub(super) async fn handle_connection_io(
                     Ok(Ok(sent)) => {
                         // bytes_out counter for PvaServer::report().
                         peer_entry_writer.touch_tx(sent);
+                        if sent >= WRITER_YIELD_BYTES {
+                            let_others_run().await;
+                        }
                     }
                     Ok(Err(e)) => {
                         debug!(peer = ?writer_peer, error = %e, "writer task: TCP write failed, dropping connection");

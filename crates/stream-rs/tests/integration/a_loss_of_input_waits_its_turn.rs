@@ -12,6 +12,7 @@ use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, event, ioc, octet, reconnect, wait_until};
+use super::an_owed_cycle_comes_first::LowBand;
 
 /// `LOG` gets two digits of each cycle of `REC`: its value and its `SEVR`.
 const RECORDS: &str = r#"
@@ -214,6 +215,7 @@ fn twice_before_an_in() {
         give(ioc, "1\n");
         waits_in(ioc, "AcceptEvent");
         held(ioc, |port| too_much(port, "2\n", "0\n"));
+        drop(LowBand::all(1));
         held(ioc, |port| too_much(port, "3\n", "0"));
         go_on(ioc);
         // the next run meets the first loss at its first `in`, the one after
@@ -383,7 +385,11 @@ fn inside_a_frame(terminator: &str, next: Vec<String>) {
         waits_in(ioc, "AsyncMode");
         held(ioc, |port| too_much(port, "0", "0"));
         shows(ioc, "03");
-        ioc.driver(move |port| next.iter().for_each(|next| piece(port, next)));
+        for next in next {
+            // two frames at once are more than is kept for a record
+            drop(LowBand::all(1));
+            ioc.driver(move |port| piece(port, &next));
+        }
         shows(ioc, "03 50");
     });
 }

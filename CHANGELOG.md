@@ -343,7 +343,8 @@ Command lines
 - optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
-- std `delayDo`: an action put while the line to its records was cut is done when it is back; it was lost, as in C. A line that comes back in standby is no activity.
+- std `delayDo`: an action put while the line to its records was cut is done when it is back; it was lost, as in C. A line that comes back in standby is no activity, and a disable, a standby or an activity from the cut counts before the action.
+- std `delayDo`: an activity that begins just as a standby ends is followed; it was taken for one that was over, so the action ran during it and not after it, as in C.
 - optics mono programs (`kohzuCtl`, `kohzuCtl_soft`, `ml_monoCtl`, `hrCtl`): `Moving` stays 1 until the motors rest, also when their IOC answers late or its line is cut in the move; it could read 0 before they ran, as in C.
 - optics mono programs: a motor that ends on its limit switch no longer keeps `Moving` at 1 for good with a stop every second. The message stays until it is acknowledged, and the motor can be driven off the switch.
 - optics mono programs: a move that a motor refuses or never gets ends with `A motor refused the move`, the alert and Manual, and the motors already sent are stopped; it read as done.

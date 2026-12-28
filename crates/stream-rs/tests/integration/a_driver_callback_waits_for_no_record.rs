@@ -37,6 +37,7 @@ use fact_budget::FACT_BUDGET;
 use super::a_bus_lock_has_one_owner::Debug;
 
 pub(super) const PORT: &str = "DEV";
+pub(super) const LONG: usize = 96 << 20;
 
 /// A port that calls `HELLO` back inside an asynInt32 write of 1, by another
 /// thread inside the first of 2, and `4` by another thread inside each of 4;
@@ -57,7 +58,7 @@ pub(super) const PORT: &str = "DEV";
 /// at each read from then on; the next comes behind `HEARD` when `REC` has
 /// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
-/// 96 MiB of `x`, as much as each read takes.
+/// `LONG` bytes of `x`, as much as each read takes.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -65,7 +66,7 @@ struct Dev {
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
-    long: usize,
+    long: Arc<AtomicUsize>,
     owes: Option<Vec<u8>>,
     read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
@@ -153,9 +154,9 @@ impl PortDriver for Dev {
             self.base.interrupts.notify(owed);
         }
         if self.pieces.front().is_some_and(|piece| piece == b"LONG") {
-            if self.long < 96 << 20 {
+            if self.long.load(Ordering::Relaxed) < LONG {
                 buf.fill(b'x');
-                self.long += buf.len();
+                self.long.fetch_add(buf.len(), Ordering::Relaxed);
                 return OctetReadResult::ok(buf.len(), EomReason::empty());
             }
             self.pieces.pop_front();
@@ -336,6 +337,8 @@ pub(super) struct Ioc {
     /// What the last read had.
     pub(super) read_time: Arc<Mutex<Duration>>,
     pub(super) reads: Arc<AtomicUsize>,
+    /// How much of `LONG` has been read.
+    pub(super) long: Arc<AtomicUsize>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -377,6 +380,7 @@ pub(super) async fn ioc_on(
     let go = Arc::new(Mutex::new(None));
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
     let reads = Arc::new(AtomicUsize::new(0));
+    let long = Arc::new(AtomicUsize::new(0));
     let dev = Dev {
         db: db.clone(),
         go: go.clone(),
@@ -384,7 +388,7 @@ pub(super) async fn ioc_on(
         base,
         called_back: false,
         pieces: VecDeque::new(),
-        long: 0,
+        long: long.clone(),
         owes: None,
         read_time: read_time.clone(),
         reads: reads.clone(),
@@ -430,6 +434,7 @@ pub(super) async fn ioc_on(
         go,
         read_time,
         reads,
+        long,
         writes,
     }
 }

@@ -1418,20 +1418,40 @@ fn skips_the_end_of_a_cut_line_that_waited_for_the_record() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "ReadTimeout = 2000; p { in '%*d;%d'; event(4); }";
-    with_ioc(protocol, "", async |ioc| {
+    let protocol = |timeout| {
+        format!("ReadTimeout = {timeout}; PollPeriod = 100000; p {{ in '%*d;%d'; event(4); }}")
+    };
+    let mut timeout = 2000;
+    with_ioc(&protocol(timeout), "", async |ioc| {
         let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
-        piece(ioc, "9;10\n");
-        waits();
-        ioc.driver(flood);
-        ioc.driver(event);
-        ioc.until("AL", "1").await;
-        wait_until("the I/O Intr run", || polls(ioc));
-        ioc.while_held("REC", || {
-            piece(ioc, "1;45\n11;12\n");
-            // not-a-wait: the record is held for longer than ReadTimeout
-            std::thread::sleep(Duration::from_millis(2100));
-        });
+        loop {
+            piece(ioc, "9;10\n");
+            waits();
+            let begin = Instant::now();
+            ioc.driver(flood);
+            ioc.driver(event);
+            ioc.until("AL", "1").await;
+            wait_until("the I/O Intr run", || polls(ioc));
+            let held = Duration::from_millis(timeout);
+            let mut in_time = false;
+            ioc.while_held("REC", || {
+                piece(ioc, "1;45\n11;12\n");
+                in_time = begin.elapsed() < held;
+                if in_time {
+                    // not-a-wait: the record is held for longer than ReadTimeout
+                    std::thread::sleep(held + Duration::from_millis(100));
+                }
+            });
+            if in_time {
+                break;
+            }
+            // the silence was the device's
+            timeout *= 2;
+            ioc.reload("REC", &protocol(timeout), "").output();
+            wait_until("the I/O Intr run", || polls(ioc));
+            ioc.db_put("JOIN", "VAL", "0");
+            ioc.db_put("AL", "VAL", "0");
+        }
         waits();
         ioc.driver(event);
         ioc.until("SEEN", "101012").await;

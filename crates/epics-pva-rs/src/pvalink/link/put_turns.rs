@@ -432,6 +432,9 @@ struct Bench {
     server: Server,
     client: PvaClient,
     links: Vec<PvaLink>,
+    /// Held as each link's monitor holds its own: the client sweeps a channel
+    /// that nobody has used for 10 to 20 s from its cache.
+    _channels: Vec<Arc<crate::client_native::channel::Channel>>,
 }
 
 /// `channels` up on one circuit of a client whose timeout is `bound`.
@@ -465,9 +468,9 @@ async fn searching(nobody: &std::net::UdpSocket, channels: usize) -> Bench {
 }
 
 async fn of(server: Server, client: PvaClient, channels: usize) -> Bench {
-    let mut links = Vec::new();
+    let (mut links, mut held) = (Vec::new(), Vec::new());
     for pv in (0..channels).map(pv_name) {
-        client.channel(&pv).await.unwrap();
+        held.push(client.channel(&pv).await.unwrap());
         let config = PvaLinkConfig::defaults_for(&pv, LinkDirection::Out);
         links.push(PvaLink::for_test_with_client(config, client.clone()));
     }
@@ -475,6 +478,7 @@ async fn of(server: Server, client: PvaClient, channels: usize) -> Bench {
         server,
         client,
         links,
+        _channels: held,
     }
 }
 

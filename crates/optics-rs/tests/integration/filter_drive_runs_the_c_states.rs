@@ -1440,6 +1440,74 @@ async fn a_move_whose_last_put_is_lost_is_made_after_the_outage() {
     seq_stop(f.tid);
 }
 
+/// A move from the blades `from` to `mask` whose `nth` put is lost, with the
+/// blades back before its wait time, of their own IOC or not, is over.
+async fn a_put_lost_in_a_short_outage(from: [u8; 2], mask: u8, nth: usize) {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(&(blade_there(1, from[0]) + &blade_there(2, from[1]))).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&[], "").await;
+    put(&f.ioc, "F:f:WaitTime", EpicsValue::Double(1.5)).await;
+    line.cut_at(CA_PROTO_WRITE, nth);
+    put(
+        &f.ioc,
+        "F:f:FilterMaskSetpoint",
+        EpicsValue::Double(mask.into()),
+    )
+    .await;
+    assert!(once(async || line.is_cut()).await);
+    line.mend();
+    let want = [mask & 1, mask >> 1].map(f64::from);
+    ends_at(&f, &there, want, "after the outage").await;
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn the_first_blade_in_is_put_again_after_a_short_outage() {
+    a_put_lost_in_a_short_outage([0, 0], 3, 1).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn the_last_blade_in_is_put_again_after_a_short_outage() {
+    a_put_lost_in_a_short_outage([0, 0], 3, 2).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn the_first_blade_out_is_put_again_after_a_short_outage() {
+    a_put_lost_in_a_short_outage([1, 1], 0, 1).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn the_last_blade_out_is_put_again_after_a_short_outage() {
+    a_put_lost_in_a_short_outage([1, 1], 0, 2).await;
+}
+
+/// The wait time answers here, and the blade that does not go in is back
+/// before it is over.
+#[epics_base_rs::epics_test]
+async fn a_blade_stays_in_while_the_one_that_replaces_it_is_lost_for_a_moment() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(&blade_there(1, 0)).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&[], &blade_there(2, 1)).await;
+    put(&f.ioc, "F:f:WaitTime", EpicsValue::Double(1.5)).await;
+    line.cut_at(CA_PROTO_WRITE, 1);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    assert!(once(async || line.is_cut()).await);
+    line.mend();
+    assert!(once(async || f64_of(&f.ioc, "F:f:Fi2:Set").await == 0.0).await);
+    assert_eq!(f64_of(&there, "F:f:Fi1:Set").await, 1.0);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// No blade leaves the beam before the one that replaces it has answered.
 #[epics_base_rs::epics_test]
 async fn a_blade_stays_in_while_the_one_that_replaces_it_is_lost() {

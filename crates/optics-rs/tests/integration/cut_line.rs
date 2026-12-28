@@ -77,6 +77,10 @@ impl Line {
         self.0.lock().unwrap().fails_at = Some((command, nth, Fault::Silence));
     }
 
+    pub fn is_cut(&self) -> bool {
+        self.0.lock().unwrap().circuits.is_none()
+    }
+
     pub fn mend(&self) {
         let mut state = self.0.lock().unwrap();
         state.fails_at = None;

@@ -109,6 +109,12 @@ option +r;
 #define WANTED \
   (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & fltrsOf & fltrsEnbl & ~fltrsLock))
 
+/* Only an answer of the blade itself, behind the put, says that it arrived. */
+#define ARRIVED(blades) \
+  for(j = 0; (j < nFltrs) && !lost; j++) { \
+    if((blades) & (1 << j)) { NEED(pvGet(SET[j])); } \
+  }
+
 #define PRESSED \
   (TRANSM_UP || TRANSM_DN || (asked[1] != 0.) || (asked[2] != 0.))
 
@@ -1067,10 +1073,10 @@ static double secs(epicsTimeStamp stamp)
             }
           }
 
+          ARRIVED(fltrsEnbl & fltrsReq)
+
           /* Give them time to get in if something changed */
           if(doWait){
-            /* From the IOC of the blades any answer says that the puts before
-            ** it have arrived. */
             NEED(pvGet(FILTER_WAIT_TIME));
             epicsThreadSleep(FILTER_WAIT_TIME);
           }
@@ -1085,6 +1091,8 @@ static double secs(epicsTimeStamp stamp)
               }
             }
           }
+
+          ARRIVED(fltrsEnbl & ~fltrsReq)
 
           /* Give them time to get out if something changed*/
           if(doWait){

@@ -159,8 +159,10 @@ pub(crate) enum After {
 }
 
 /// What the scan's one timer runs for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Timer {
+    /// The end of the wait for a positioner's value.
+    Position,
     /// `RDLY`, after a pause.
     Resume,
     /// `PDLY` or `DDLY`.
@@ -440,7 +442,11 @@ fn own_index(name: &str) -> Option<usize> {
 /// C `posFields`: one positioner's fields, readback included.
 #[derive(Clone, Default)]
 pub(crate) struct Pos {
+    /// As last read, of whatever connection: shown, never moved to.
     pub pp: f64,
+    /// Where the positioner stood when the scan started, if its link had
+    /// brought that on the connection it then had.
+    pub start: Option<f64>,
     pub cv: f64,
     pub dv: f64,
     pub lv: f64,
@@ -465,11 +471,25 @@ pub(crate) struct Pos {
     pub pr: i16,
 }
 
+impl Pos {
+    /// `at` as the scan drives to it: from the start in a relative scan.
+    pub(crate) fn driven_to(&self, at: f64) -> Option<f64> {
+        if self.ar == 0 {
+            Some(at)
+        } else {
+            self.start.map(|start| start + at)
+        }
+    }
+}
+
 /// C `detFields`.
 #[derive(Clone, Default)]
 pub(crate) struct Det {
     pub hr: f64,
     pub lr: f64,
+    /// The last reading; `cv` is the last point's value, a sum in an adding
+    /// scan.
+    pub reading: f32,
     pub cv: f32,
     pub lv: f32,
     pub ne: u32,
@@ -486,6 +506,8 @@ pub(crate) struct LinkPvt {
     pub lookup_time: Option<Instant>,
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
+    /// When the search callback last found the link.
+    pub announced_at: Option<Instant>,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
     /// link not `useDynLinkAlways`), read by `dbGet`.
     pub local: Option<LocalPv>,
@@ -644,6 +666,12 @@ pub struct SscanRecord {
     pub(crate) lpvt: Vec<LinkPvt>,
     pub(crate) pa: [Vec<f64>; NUM_POS],
     pub(crate) pos_buf: [[Vec<f64>; 2]; NUM_POS],
+    /// Where each positioner was driven to at each point, absolute and as its
+    /// link is driven. `pos_buf` is the axis clients see: it may be a time, or
+    /// the distance from the start.
+    pub(crate) driven: [Vec<f64>; NUM_POS],
+    /// What its readback PV said there, if it could be read.
+    pub(crate) seen: [Vec<Option<f64>>; NUM_POS],
     /// Allocated for the first four detectors at init and for the others
     /// when their PV first connects; `None` reads as C's `nullArray`.
     pub(crate) det_buf: Vec<Option<[Vec<f32>; 2]>>,
@@ -770,6 +798,8 @@ impl Default for SscanRecord {
             lpvt: vec![LinkPvt::default(); NUM_LINKS],
             pa: Default::default(),
             pos_buf: Default::default(),
+            driven: Default::default(),
+            seen: Default::default(),
             det_buf: vec![None; NUM_DET],
             null: Vec::new(),
             data_buffer: Vec::new(),
@@ -1590,6 +1620,8 @@ impl SscanRecord {
         self.pa = std::array::from_fn(|_| vec![0.0; n]);
         self.valid = 0;
         self.pos_buf = std::array::from_fn(|_| [vec![0.0; n], vec![0.0; n]]);
+        self.driven = std::array::from_fn(|_| vec![0.0; n]);
+        self.seen = std::array::from_fn(|_| vec![None; n]);
         self.null = vec![0.0; n];
         self.data_buffer = vec![0.0; n];
         for i in 0..NUM_DET {

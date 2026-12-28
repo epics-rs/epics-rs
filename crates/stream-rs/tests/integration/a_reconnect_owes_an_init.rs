@@ -738,6 +738,8 @@ fn hears(ends: Ends, run: &str, init: &str, go: impl AsyncFnOnce(&Ioc, Reload)) 
 
 /// An event that comes before the output in front of the wait is none.
 fn waits_for_the_event(ioc: &Ioc) {
+    // not the wait that ends by an event under way
+    drop(LowBand::all(1));
     wait_until("the event's wait", || {
         ioc.report("REC", "active command=event ")
     });

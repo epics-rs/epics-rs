@@ -1430,8 +1430,8 @@ fn what_a_passive_record_has_left_is_no_value_behind_the_init() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "ReadTimeout = 10; ReplyTimeout = 10; Terminator = LF; \
-        p { in \"%s\"; @init { out \"P1\\n2\"; in \"%*d\"; } }";
+    let protocol = "Terminator = LF; \
+        p { in \"%s\"; @init { out \"Q1\\n2\"; in \"%*d\"; } }";
     NO_EOS.store(true, Ordering::Relaxed);
     test_block_on(async {
         let ioc = ioc(protocol, PASSIVE, true, |_| {}).await;
@@ -1445,7 +1445,10 @@ fn what_a_passive_record_has_left_is_no_value_behind_the_init() {
         wait_until("the @init", || ioc.writes.lock().unwrap().len() == 2);
         assert_eq!(cycle("1").await, "0");
         assert_eq!(ioc.get("REC"), "2");
-        assert_eq!(cycle("2").await, "3");
+        let data = b"Q5\n".to_vec();
+        asks(&ioc, [RequestOp::OctetWrite { data }]);
+        assert_eq!(cycle("2").await, "0");
+        assert_eq!(ioc.get("REC"), "5");
     });
 }
 

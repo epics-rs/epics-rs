@@ -8,8 +8,11 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::sseq::SseqRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_gather_stats};
+use epics_seq_rs::{
+    ProgramVars, SeqProgram, SeqThreadId, seq, seq_current_state, seq_gather_stats,
+};
 use raw_ca::line::{self, Line};
+use seq_validate::delay_do_held as held;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +59,20 @@ impl Far {
     /// The program idle after one activity, or in standby from its start.
     /// `doSeq` takes `runs_for`, and counts its runs.
     async fn start(ports: [u16; 2], standby: f64, runs_for: &str) -> Self {
+        Self::start_of(&delayDo, ports, standby, runs_for).await
+    }
+
+    async fn start_held(ports: [u16; 2]) -> Self {
+        held::delayDoRegistrar();
+        Self::start_of(&held::delayDo, ports, 0.0, "0").await
+    }
+
+    async fn start_of(
+        program: &'static SeqProgram<impl ProgramVars>,
+        ports: [u16; 2],
+        standby: f64,
+        runs_for: &str,
+    ) -> Self {
         let template = std::fs::read_to_string(format!("{}/delayDo.db", std_rs::STD_DB_DIR));
         let count = r#"record(calc, "T:dd:runs") { field(CALC, "VAL+1") field(VAL, "0") }"#;
         let delay = DELAY.as_secs_f64().to_string();
@@ -91,7 +108,7 @@ impl Far {
         put(&ioc, "standbyCalc", standby).await;
         let mut far = Self {
             ran: 0.0,
-            tid: seq(&delayDo, "P=T:,R=dd", 0, &client).expect("delayDo starts"),
+            tid: seq(program, "P=T:,R=dd", 0, &client).expect("delayDo starts"),
             ioc,
             line,
             _serving,
@@ -325,8 +342,12 @@ async fn a_disable_in_the_cut_drops_the_action() {
 #[epics_base_rs::epics_test]
 async fn activity_in_the_cut_puts_the_action_off() {
     let Some(ports) = line::rerun() else { return };
-    let far = Far::start(ports, 0.0, "0").await;
-    due_in_the_cut(&far, async |far| far.put("activeCalc", 1.0).await).await;
+    let far = Far::start_held(ports).await;
+    due_in_the_cut(&far, async |far| {
+        far.put("activeCalc", 1.0).await;
+        hold_until_told(far, "owed ? 0. : delayPeriod").await;
+    })
+    .await;
     far.shows("active").await;
     assert_eq!(far.runs(), 0.0);
     far.put("activeCalc", 0.0).await;
@@ -395,5 +416,52 @@ async fn a_put_done_in_the_cut_is_not_put_again() {
     far.until("doSeq runs", Far::running).await;
     far.cut(async |far| far.until("doSeq over", |far| !far.running()).await)
         .await;
+    far.ends_idle_after(1.0).await;
+}
+
+/// In a cut: the program is at the look on the line with `text` as `told` is
+/// set.
+async fn hold_until_told(far: &Far, text: &str) {
+    far.until("told clear", |_| !held::is_told()).await;
+    held::hold_at(text);
+}
+
+#[epics_base_rs::epics_test]
+async fn activity_told_as_standby_is_left_is_followed() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start_held(ports).await;
+    far.put("standbyCalc", 1.0).await;
+    far.shows("standby").await;
+    let active_heard = async |value| {
+        far.put("activeCalc", value).await;
+        far.until("activeCalc heard", |_| f64::from(held::active()) == value)
+            .await;
+    };
+    active_heard(1.0).await;
+    active_heard(0.0).await;
+    held::hold_at("(efTest(active_mon) || resumeWaiting)");
+    far.put("standbyCalc", 0.0).await;
+    far.until("held", |_| held::is_held()).await;
+    active_heard(1.0).await;
+    held::let_go();
+    far.shows("active").await;
+    assert_eq!(far.runs(), 0.0);
+    far.put("activeCalc", 0.0).await;
+    far.ends_idle_after(1.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_wait_goes_on_as_standby_is_left_in_the_cut() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start_held(ports).await;
+    due_in_the_cut(&far, async |far| far.put("standbyCalc", 1.0).await).await;
+    far.shows("standby").await;
+    far.until("told set", |_| held::is_told()).await;
+    far.line.late("T:dd:activeCalc", Duration::from_millis(50));
+    far.cut(async |far| {
+        far.put("standbyCalc", 0.0).await;
+        hold_until_told(far, "! efTest(active_mon) )").await;
+    })
+    .await;
     far.ends_idle_after(1.0).await;
 }

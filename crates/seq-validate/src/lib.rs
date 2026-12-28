@@ -4,6 +4,7 @@
 //! ([`unit_test`]). `tests/integration/validate.rs` runs each program as the
 //! validate `.t` scripts do and holds its results to C's.
 
+pub mod delay_do_held;
 pub mod seq_snc;
 pub mod stdlib;
 pub mod support;

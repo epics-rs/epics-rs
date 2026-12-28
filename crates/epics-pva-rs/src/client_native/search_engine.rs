@@ -523,7 +523,7 @@ impl UdpTransport {
 /// collectors, or from collectors of this client's own without `share_udp`.
 struct Beacons {
     /// Read only by the engine loop; the lock is never contended.
-    rx: tokio::sync::Mutex<mpsc::Receiver<crate::udp_collector::Beacon>>,
+    rx: tokio::sync::Mutex<our_mpsc::Receiver<crate::udp_collector::Beacon>>,
     /// Empty where no family could bind: beacon-driven fast reconnect is
     /// best-effort.
     _listeners: Vec<crate::udp_collector::Listener>,
@@ -532,7 +532,7 @@ struct Beacons {
 #[cfg(test)]
 impl Beacons {
     fn none() -> Self {
-        let (_, rx) = mpsc::channel(1);
+        let (_, rx) = our_mpsc::channel(1);
         Self {
             rx: tokio::sync::Mutex::new(rx),
             _listeners: Vec::new(),
@@ -548,7 +548,7 @@ impl Beacons {
     fn bind(config: &ClientSearchConfig) -> Self {
         use crate::udp_collector::{Family, McastGroup, UdpManager};
         let manager = UdpManager::instance(config.share_udp);
-        let (tx, rx) = mpsc::channel(BEACON_BACKLOG);
+        let (tx, rx) = our_mpsc::channel(BEACON_BACKLOG);
         // pvxs `Config::expand` (`config.cpp:640-643`): the address list's
         // groups join only under `autoAddrList`.
         let groups =

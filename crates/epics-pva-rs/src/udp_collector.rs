@@ -1076,7 +1076,7 @@ impl UdpManager {
         port: u16,
         dests: Dests,
         joins: &[Group],
-        to: tokio::sync::mpsc::Sender<Beacon>,
+        to: mpsc::Sender<Beacon>,
     ) -> io::Result<Listener> {
         self.listen(family, port, dests.into(), at(joins), Deliver::Beacon(to))
     }
@@ -1089,7 +1089,7 @@ impl UdpManager {
         family: Family,
         port: u16,
         joins: &[McastGroup],
-        to: tokio::sync::mpsc::Sender<Beacon>,
+        to: mpsc::Sender<Beacon>,
     ) -> io::Result<Listener> {
         self.listen(family, port, Takes::Any, listed(joins), Deliver::Beacon(to))
     }
@@ -1343,7 +1343,7 @@ impl Entry {
 
 enum Deliver {
     Search(SearchQueue),
-    Beacon(tokio::sync::mpsc::Sender<Beacon>),
+    Beacon(mpsc::Sender<Beacon>),
 }
 
 /// The collector's end of a [`SearchListener`]'s queue, which holds at most
@@ -4624,13 +4624,13 @@ pub(crate) mod tests {
     #[test]
     fn a_full_beacon_queue_drops_without_holding_the_collector() {
         let manager = UdpManager::instance(false);
-        let (idle_tx, idle_rx) = tokio::sync::mpsc::channel(4);
+        let (idle_tx, idle_rx) = mpsc::channel(4);
         let lease = own_number();
         let port = lease.port;
         let _idle = manager
             .on_beacon(Family::V4, port, Dests::Any, &[], idle_tx)
             .expect("a collector binds");
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let (tx, mut rx) = mpsc::channel(256);
         let _reading = manager
             .on_beacon(Family::V4, port, Dests::Any, &[], tx)
             .expect("the same collector");
@@ -4648,6 +4648,35 @@ pub(crate) mod tests {
             assert!(Instant::now() < until, "the reading listener took {got}");
         }
         assert_eq!(idle_rx.len(), 4);
+    }
+
+    /// A beacon queue ends when the last of its listeners is dropped, after
+    /// what was queued.
+    #[test]
+    fn a_beacon_queue_ends_with_its_last_listener() {
+        let manager = UdpManager::instance(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let lease = own_number();
+        let port = lease.port;
+        let [first, last] = [tx.clone(), tx].map(|tx| {
+            manager
+                .on_beacon(Family::V4, port, Dests::Any, &[], tx)
+                .expect("a collector binds")
+        });
+        drop(first);
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a sender");
+        sender
+            .send_to(&beacon_frame(), (Ipv4Addr::LOCALHOST, port))
+            .expect("send a BEACON");
+        let until = deadline();
+        while rx.is_empty() {
+            assert!(Instant::now() < until, "the BEACON never arrived");
+            std::thread::yield_now();
+        }
+        drop(last);
+        let got = rx.blocking_recv().expect("the queued BEACON");
+        assert_eq!(got.bytes[..], beacon_frame()[..]);
+        assert!(rx.blocking_recv().is_none(), "one listener was left");
     }
 
     /// The WARN messages logged on this thread while `f` runs.
@@ -4699,7 +4728,7 @@ pub(crate) mod tests {
                     port,
                     Dests::Any,
                     &[fails, joins],
-                    tokio::sync::mpsc::channel(1).0,
+                    mpsc::channel(1).0,
                 )
                 .expect("a collector binds")
         };
@@ -4748,7 +4777,7 @@ pub(crate) mod tests {
     fn a_v6_collector_leaves_a_held_v4_port_held() {
         let held = named_port::HeldPort::closed_udp();
         let manager = UdpManager::instance(false);
-        let (tx, _beacons) = tokio::sync::mpsc::channel(1);
+        let (tx, _beacons) = mpsc::channel(1);
         let _v6 = manager
             .on_beacon(Family::V6, held.port, Dests::Any, &[], tx)
             .expect("a v6 collector binds beside the v4 hold");

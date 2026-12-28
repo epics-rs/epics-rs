@@ -543,6 +543,92 @@ async fn the_move_to_a_feature_goes_to_no_readback_of_the_time() {
     }
 }
 
+/// An edge's sign follows the first positioner. Standing, it has no direction,
+/// whatever the last bit the scan adds to a repeated put does to its place; the
+/// least step down is one.
+#[epics_base_rs::epics_test]
+async fn a_positioner_that_stands_turns_no_edge_round() {
+    const DATA: &str = r#"
+record(calc, "K") { field(CALC, "VAL+1") field(FLNK, "BOX") }
+record(calc, "BOX") { field(INPA, "K") field(CALC, "1/(1+EXP(2*(3-A)))-1/(1+EXP(2*(9-A)))") }
+record(ao, "X1") { field(FLNK, "OFF") }
+record(calc, "OFF") { field(INPA, "X1") field(CALC, "A+5") field(FLNK, "BACK") }
+record(calc, "BACK") { field(INPA, "X1") field(CALC, "-A") }
+record(ao, "X2") {}
+"#;
+    // What a readback sees: the place, or its negative, from its own zero.
+    let readbacks = [
+        ("", 1.0, 0.0),
+        ("time", 1.0, 0.0),
+        ("X1", 1.0, 0.0),
+        ("OFF", 1.0, 5.0),
+        ("BACK", -1.0, 0.0),
+    ];
+    let mut wrong = Vec::new();
+    let ways = [-5.0, 0.0, 5.0].map(|at| (at, at));
+    let ways = ways
+        .into_iter()
+        .chain([(0.0, -1.2e-6), (1000.0, 1000.0 - 1.2e-6)]);
+    for (from, to) in ways {
+        for (readback, sign, zero) in readbacks {
+            let sees = |at: f64| sign * at + zero;
+            let scan = format!(
+                r#"record(sscan, "S") {{
+  field(MPTS, "{POINTS}") field(NPTS, "{POINTS}") field(R1PV, "{readback}")
+  field(P1PV, "X1") field(P1SP, "{from}") field(P1EP, "{to}")
+  field(P2PV, "X2") field(P2SP, "0") field(P2EP, "12")
+  field(D01PV, "BOX") field(T1PV, "K.PROC")
+}}"#
+            );
+            let db = ioc(&format!("{DATA}{scan}")).await;
+            connected(&db, "S", &["P1NV", "P2NV", "D01NV", "T1NV"]).await;
+            for (i, (first, last)) in [(from, to), (0.0, 12.0)].into_iter().enumerate() {
+                let step = (last - first) / (POINTS - 1) as f64;
+                let table = (0..POINTS)
+                    .map(|j| first + j as f64 * step)
+                    .collect::<Vec<_>>();
+                put(
+                    &db,
+                    &format!("S.P{}PA", i + 1),
+                    EpicsValue::DoubleArray(table.into()),
+                )
+                .await;
+            }
+            let falls = sees(to) < sees(from);
+            let (up, down) = if falls { (9, 3) } else { (3, 9) };
+            for (mode, feature, at) in [
+                (LINEAR, RISING_EDGE, up),
+                (LINEAR, FALLING_EDGE, down),
+                (TABLE, RISING_EDGE, up),
+                (TABLE, FALLING_EDGE, down),
+                (LINEAR, CENTRE, 6),
+                (TABLE, CENTRE, 6),
+            ] {
+                put_field(&db, "X1", "VAL", EpicsValue::Double(20.0)).await;
+                wait_until("S.P1CV", || f64_of(&db, "S.P1CV") == 20.0).await;
+                put(&db, "K.VAL", EpicsValue::Double(-1.0)).await;
+                put(&db, "S.P1SM", EpicsValue::Enum(mode)).await;
+                put(&db, "S.P2SM", EpicsValue::Enum(mode)).await;
+                put(&db, "S.PASM", EpicsValue::Enum(feature)).await;
+                start(&db, "S").await;
+                finished(&db, "S").await;
+                let place = from + at as f64 * (to - from) / (POINTS - 1) as f64;
+                let ends = ["X1", "X2"].map(|motor| f64_of(&db, motor));
+                let case = format!("{from} to {to}, R1PV {readback:?}, mode {mode}, {feature}");
+                let places = [sees(place), at as f64];
+                if ends
+                    .iter()
+                    .zip(places)
+                    .any(|(end, at)| (end - at).abs() > 1e-5)
+                {
+                    wrong.push(format!("{case}: {ends:?}, not {places:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A readback that cannot be read names no place: the motor goes to where the
 /// feature was driven to, not to the reading of some point before it. A
 /// positioner without a PV shows its axis, the point number, as C's does.

@@ -18,6 +18,24 @@ fn nudge(dv: &mut f64, old: f64) {
     }
 }
 
+/// The step between two of a positioner's places, to divide by: never under
+/// 1e-6. The last bits that [`nudge`] adds to a standing drive, and that an
+/// encoder makes of them, are no direction.
+fn stride(driven: &[f64], places: &[f64], from: usize, to: usize) -> f64 {
+    let d = places[to] - places[from];
+    if d.abs() >= 1.0e-6 || d.is_nan() {
+        return d;
+    }
+    let size = [driven[from], driven[to], places[from], places[to]]
+        .into_iter()
+        .fold(0.0, |size: f64, at| size.max(at.abs()));
+    if d < -4.0 * f64::EPSILON * size {
+        -1.0e-6
+    } else {
+        1.0e-6
+    }
+}
+
 fn secs_since(t: Option<Instant>, now: Instant) -> f64 {
     t.map_or(f64::INFINITY, |t| now.duration_since(t).as_secs_f64())
 }
@@ -931,10 +949,7 @@ impl SscanRecord {
                     let mut deriv = ddata.clone();
                     let mut i = 1;
                     while i + 1 < cpt {
-                        let mut d = pbuf[i + 1] - pbuf[i - 1];
-                        if d.abs() < 1.0e-6 {
-                            d = if d < 0.0 { -1.0e-6 } else { 1.0e-6 };
-                        }
+                        let d = stride(&self.driven[first], pbuf, i - 1, i + 1);
                         deriv[i] = (f64::from(ddata[i + 1] - ddata[i - 1]) / d) as f32;
                         i += 1;
                     }
@@ -996,10 +1011,7 @@ impl SscanRecord {
                     }
                     let (mut sum1, mut sum2) = (0.0f64, 0.0f64);
                     for i in 1..cpt {
-                        let mut d = pbuf[i] - pbuf[i - 1];
-                        if d.abs() < 1.0e-6 {
-                            d = if d < 0.0 { -1.0e-6 } else { 1.0e-6 };
-                        }
+                        let d = stride(&self.driven[j], pbuf, i - 1, i);
                         let y = f64::from((ddata[i] + ddata[i - 1]) / 2.0);
                         sum1 += ((pbuf[i] + pbuf[i - 1]) / 2.0) * y * d;
                         sum2 += y * d;
@@ -1418,6 +1430,55 @@ impl SscanRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The drive of a scan that goes from `first` to the `next` place.
+    fn drive(first: f64, next: impl Fn(f64) -> f64) -> Vec<f64> {
+        let driven = std::iter::successors(Some(first), |&old| {
+            let mut dv = next(old);
+            nudge(&mut dv, old);
+            Some(dv)
+        });
+        driven.take(200).collect()
+    }
+
+    #[test]
+    fn a_step_has_the_direction_of_its_drive_and_a_standing_drive_none() {
+        let encoders: [fn(f64) -> f64; 5] = [
+            |at| at,
+            |at| -at,
+            |at| at + 5.0,
+            |at| at - 5.0,
+            |at| at / 3.0,
+        ];
+        for at in [-1000.0, -5.0, -1.9, -1e-9, 0.0, 1e-9, 1.1, 5.0, 1000.0] {
+            for driven in [drive(at, |old| old + 0.0), drive(at, |_| at)] {
+                for encoder in encoders {
+                    let places: Vec<f64> = driven.iter().map(|&at| encoder(at)).collect();
+                    for i in 1..199 {
+                        for from in [i - 1, i] {
+                            let step = stride(&driven, &places, from, i + 1);
+                            assert_eq!(step, 1.0e-6, "at {at}, {places:?}");
+                        }
+                    }
+                }
+            }
+        }
+        for from in [-1000.0, 0.0, 1000.0] {
+            for (step, floor) in [(1.0e-7, 1.0e-6), (-1.0e-7, -1.0e-6), (-1.0e-11, -1.0e-6)] {
+                let driven = drive(from, |old| old + step);
+                for i in 1..driven.len() {
+                    assert_eq!(
+                        stride(&driven, &driven, i - 1, i),
+                        floor,
+                        "{from} by {step}"
+                    );
+                }
+            }
+        }
+        for step in [-1.0e-6, 1.0e-6, -0.5, 0.5] {
+            assert_eq!(stride(&[0.0; 2], &[0.0, step], 0, 1), step);
+        }
+    }
 
     /// Every reading, and that of the points `unread` taken away.
     fn placed(driven: &[f64], unread: &[usize], reads: impl Fn(usize) -> f64) -> Vec<f64> {

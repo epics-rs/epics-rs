@@ -159,8 +159,10 @@ pub(crate) enum After {
 }
 
 /// What the scan's one timer runs for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Timer {
+    /// The end of the wait for a positioner's value.
+    Position,
     /// `RDLY`, after a pause.
     Resume,
     /// `PDLY` or `DDLY`.
@@ -440,7 +442,11 @@ fn own_index(name: &str) -> Option<usize> {
 /// C `posFields`: one positioner's fields, readback included.
 #[derive(Clone, Default)]
 pub(crate) struct Pos {
+    /// As last read, of whatever connection: shown, never moved to.
     pub pp: f64,
+    /// Where the positioner stood when the scan started, if its link had
+    /// brought that on the connection it then had.
+    pub start: Option<f64>,
     pub cv: f64,
     pub dv: f64,
     pub lv: f64,
@@ -465,6 +471,17 @@ pub(crate) struct Pos {
     pub pr: i16,
 }
 
+impl Pos {
+    /// `at` as the scan drives to it: from the start in a relative scan.
+    pub(crate) fn driven_to(&self, at: f64) -> Option<f64> {
+        if self.ar == 0 {
+            Some(at)
+        } else {
+            self.start.map(|start| start + at)
+        }
+    }
+}
+
 /// C `detFields`.
 #[derive(Clone, Default)]
 pub(crate) struct Det {
@@ -486,6 +503,11 @@ pub(crate) struct LinkPvt {
     pub lookup_time: Option<Instant>,
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
+    /// Of a positioner or its readback: a value has come since the link last
+    /// connected.
+    pub valued: bool,
+    /// When the search callback last found the link.
+    pub announced_at: Option<Instant>,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
     /// link not `useDynLinkAlways`), read by `dbGet`.
     pub local: Option<LocalPv>,
@@ -526,6 +548,7 @@ pub(crate) enum Cb {
     Search,
     PosMon,
     PosMonGet,
+    Readback,
     Notify,
     UserGet,
 }

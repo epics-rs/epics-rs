@@ -321,6 +321,11 @@ impl SscanRecord {
             }
             LinkType::Readback => {
                 if pv.starts_with("TIME") || pv.starts_with("time") {
+                    // C leaves the link of an earlier PV open: its next connect
+                    // makes that PV the read-back again.
+                    if self.links[i].is_added() {
+                        self.clear_link(i);
+                    }
                     self.lpvt[i].ts = true;
                     self.nv[i] = NO_PV;
                     self.post(NV0 + i);

@@ -23,6 +23,7 @@ use fact_budget::FACT_BUDGET;
 use raw_ca::scripted::{Server, Stall};
 
 const PV_OK: f64 = 0.0;
+const NO_PV: f64 = 1.0;
 const IDLE: f64 = 0.0;
 const INIT_SCAN: f64 = 1.0;
 const SCAN_PENDING: f64 = 13.0;
@@ -53,6 +54,11 @@ impl Ioc {
 
     async fn put(&self, record: &str, field: &str) {
         self.write(record, field, EpicsValue::Short(1)).await;
+    }
+
+    async fn name(&self, record: &str, field: &str, pv: &str) {
+        let value = EpicsValue::String(pv.into());
+        self.write(record, field, value).await;
     }
 
     async fn write(&self, record: &str, field: &str, value: EpicsValue) {
@@ -643,6 +649,108 @@ fn a_relative_scan_waits_for_the_position_behind_its_before_scan_link() {
         ioc.moves("A").await;
         ioc.until("RUNS", |runs| runs == 1.0).await;
         assert_eq!((ioc.get("S.CPT"), ioc.get("S.P1DV")), (1.0, 31.0));
+    });
+}
+
+/// A readback set to `time` has no link whose loss holds a scan.
+#[test]
+fn a_readback_set_to_time_gives_its_link_up() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(R1PV, "b") field(FLNK, "RUNS") }
+        record(sscan, "WITNESS") { field(NPTS, "1") field(R1PV, "b") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        for field in ["S.R1NV", "WITNESS.R1NV"] {
+            ioc.until(field, |nv| nv == PV_OK).await;
+        }
+        ioc.name("S", "R1PV", "time").await;
+        drop(ioc.server.monitored("b").await);
+        let stall = ioc.server.stall('b');
+        {
+            let circuit = ioc.server.monitored("b").await;
+            circuit.segment([circuit.disconnect("b")]);
+        }
+        ioc.until("WITNESS.R1NV", |nv| nv != PV_OK).await;
+        ioc.put("S", "EXSC").await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("S.R1NV"), NO_PV);
+        drop(stall);
+    });
+}
+
+/// The names of a new scan, written over one that waits for a PV, start it
+/// once, with all of them. The clear before them starts nothing; `CMND` clears
+/// no names then.
+#[test]
+fn a_waiting_scan_takes_the_names_of_a_new_one() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(P1PV, "Q") field(P1SP, "5") field(P1EP, "5") field(FLNK, "RUNS")
+        }
+        record(sscan, "BEHIND") { field(NPTS, "1") field(FLNK, "PASSED") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+        record(calc, "PASSED") { field(CALC, "VAL+1") }
+    "#;
+    with_server(async |server| {
+        server.mute("Q");
+        let ioc = Ioc::new(server, RECORDS).await;
+        ioc.put("S", "EXSC").await;
+        ioc.says("S", "Waiting for PV's to connect").await;
+        let stall = ioc.server.stall('A');
+        ioc.name("S", "P1PV", "").await;
+        // A pass the clear asked for is over once a later one is.
+        ioc.put("BEHIND", "EXSC").await;
+        ioc.until("PASSED", |passed| passed == 1.0).await;
+        let names = [
+            ("P1PV", "A"),
+            ("R1PV", "time"),
+            ("D01PV", "D"),
+            ("T1PV", "T"),
+        ];
+        for (field, pv) in names {
+            ioc.name("S", field, pv).await;
+        }
+        assert_eq!(ioc.get("RUNS"), 0.0);
+        drop(stall);
+        ioc.answers("A", 30.0).await;
+        ioc.moves("A").await;
+        ioc.moves("T").await;
+        ioc.answers("D", 7.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!((ioc.get("S.P1DV"), ioc.get("S.D01CV")), (5.0, 7.0));
+    });
+}
+
+/// A scan that waits for a PV waits for the one its name is changed to.
+#[test]
+fn a_waiting_scan_waits_for_the_pv_of_its_new_name() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(P1PV, "A") field(R1PV, "B") field(FLNK, "RUNS")
+          field(P1SP, "5") field(P1EP, "5")
+        }
+        record(sscan, "WITNESS") { field(NPTS, "1") field(P1PV, "W") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.R1NV", |nv| nv == PV_OK).await;
+        let new = ioc.server.stall('c');
+        let positions = [("S.P1", "A"), ("WITNESS.P1", "W")];
+        let old = ioc.positions_then_an_outage(&positions).await;
+        ioc.put("S", "EXSC").await;
+        ioc.says("S", "Waiting for PV's to connect").await;
+        ioc.name("S", "P1PV", "c").await;
+        ioc.name("S", "R1PV", "e").await;
+        drop(old);
+        ioc.until("WITNESS.P1NV", |nv| nv == PV_OK).await;
+        assert_eq!((ioc.get("S.FAZE"), ioc.get("RUNS")), (SCAN_PENDING, 0.0));
+        drop(new);
+        ioc.answers("c", 30.0).await;
+        ioc.moves("c").await;
+        ioc.answers("e", 31.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("S.R1CV"), 31.0);
     });
 }
 

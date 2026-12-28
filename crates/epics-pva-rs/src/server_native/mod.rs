@@ -76,6 +76,8 @@ mod crossed_exec;
 #[cfg(test)]
 mod generated_orders;
 #[cfg(test)]
+mod large_writes;
+#[cfg(test)]
 mod monitor_ends;
 #[cfg(test)]
 mod put_answers;
@@ -86,6 +88,8 @@ mod read_race;
 #[cfg(test)]
 mod reply_order;
 pub mod search;
+#[cfg(test)]
+mod slow_client;
 #[cfg(test)]
 mod stopped_client;
 // One UDP datagram's worth of SEARCH decode on top of [`search`]: chained

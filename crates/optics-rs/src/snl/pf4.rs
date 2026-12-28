@@ -12,6 +12,10 @@
 #![allow(non_snake_case, clippy::too_many_arguments)]
 
 use crate::data::chantler::{FILTER_MATERIALS, FilterMaterial, other_absorption_length_um};
+use epics_base_rs::server::database::parse_pv_name;
+use epics_base_rs::server::record::StampMode;
+use epics_base_rs::types::WallTime;
+use epics_libcom_rs::runtime::general_time::get_current;
 use epics_seq_rs::Place;
 use epics_seq_rs::c::*;
 use std::sync::{Mutex, PoisonError};
@@ -20,6 +24,8 @@ macro_rules! seqg_escaped {
     (r#"#include <stdio.h>"#) => {};
     (r#"#include <math.h>"#) => {};
     (r#"#include <string.h>"#) => {};
+    (r#"#include <epicsTime.h>"#) => {};
+    (r#"#include <dbAccess.h>"#) => {};
     (r#"#include "chantler.h""#) => {};
     // `epicsMutex`, whose guard a program that ends between two puts leaves.
     (r#"static epicsMutex energyPuts;"#) => {
@@ -34,6 +40,20 @@ macro_rules! seqg_escaped {
     ($env:ident, r#"epicsGuard<epicsMutex> look(meeting);"#) => {
         let _look = MEETING.lock().unwrap_or_else(PoisonError::into_inner);
     };
+    // Below in Rust.
+    (r#"static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }"#) => {};
+    (r#"static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }"#) => {};
+    ($env:ident, r#"{ DBADDR at; timedHere = !dbNameToAddr(timedName, &at) && dbIsValueField(at.pfldDes) && at.pfldDes->process_passive && !at.precord->tse && dbLinkIsConstant(&at.precord->tsel); }"#) => {
+        let name = $env.var().timedName.get().to_c_vec();
+        let (record, field) = parse_pv_name(&name);
+        let timed = $env.database().get_record(record).is_some_and(|r| {
+            let r = r.read();
+            field == r.record.primary_field()
+                && r.record.process_passive_fields().contains(&field)
+                && r.common.stamp_mode() == StampMode::Plain
+        });
+        $env.var().timedHere.set(timed.into());
+    };
     // The prototypes (`:239-251`).
     (r#"static double TiAbsorptionLength(double); static double GlassAbsorptionLength(double); static double AlAbsorptionLength(double); static int isLegalOther(char *s); static double OtherAbsorptionLength(double keV, char *species); static int fillShowArrays(char *species, int N, float *E, float *T); static int numInArray(int,short*,short); static void sortDecreasing(int,double*,short*,int); static double thickZ(int,int,int,int,int,int,int,int,int,int,double,double,double,double); static void RecalcFilters(double,short*,double*,int,int,int,int,int,int,double,double,double,double, char *, char *, char *, char *);"#) => {};
     // The functions (`:628-984`), below in Rust.
@@ -41,6 +61,16 @@ macro_rules! seqg_escaped {
 }
 
 epics_seq_rs::include_program!("pf4");
+
+/// `putTime`: when a record processed, in seconds.
+fn putTime(at: WallTime) -> f64 {
+    at.since_unix_epoch().as_secs_f64()
+}
+
+/// `timeNow`: the time a record processed now would get, on that scale.
+fn timeNow() -> f64 {
+    putTime(get_current())
+}
 
 /// `AlAbsorptionLength` (`pf4.st:632-653`), microns.
 fn AlAbsorptionLength(keV: f64) -> f64 {

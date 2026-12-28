@@ -246,6 +246,11 @@ impl CaLinks {
         let db = PvDatabase {
             inner: self.db.upgrade()?,
         };
+        // A removal marks the link before it takes the route, so a link found
+        // with neither is at its first open.
+        if link.is_removed() {
+            return None;
+        }
         let channel = LocalChannel::create(&db, link.name).await;
         // The link starts as its route is published, under this lock: two
         // first opens of one link start one channel, the loser's drops
@@ -2083,6 +2088,65 @@ record(ao, "OUT") { field(OUT, "SRC CA") }
         }
         opener.join().unwrap();
         assert_eq!(monitors(), 1);
+    }
+
+    /// C `dbCaTask` services a cleared link's `CA_CLEAR_CHANNEL` before its
+    /// `CA_CONNECT`: whatever removes a link, a connect or a put that comes
+    /// after it creates no channel, so the name is not looked up again.
+    #[epics_macros_rs::epics_test]
+    async fn a_removed_link_creates_no_channel() {
+        #[derive(Clone, Copy, Debug)]
+        enum Removal {
+            NewLink,
+            Exit,
+            RecordDeleted,
+        }
+        for removal in [Removal::NewLink, Removal::Exit, Removal::RecordDeleted] {
+            let db = crate::server::ioc_builder::IocBuilder::new()
+                .db_string(
+                    r#"record(ai, "Y") {}
+                       record(ao, "Z") { field(OUT, "Y.VAL{\"gone\":{}} CA") }"#,
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+                .0;
+            db.initialize_link_locality().await;
+            db.process_cp_links_on_connect().await;
+            let (_, _, out) = db
+                .record_link_fields("Z")
+                .into_iter()
+                .find(|(f, _, _)| f == "OUT")
+                .unwrap();
+            let out = out.external().unwrap();
+            let link = LinkRef::new(out.name, out.open);
+            let links = &db.inner.ca_links;
+            links.connect_link(link, None).await;
+            assert!(links.routes.read().contains_key(&link.serial()));
+            match removal {
+                Removal::NewLink => db
+                    .put_record_field_from_ca("Z", "OUT", EpicsValue::String("Y".into()))
+                    .await
+                    .map(drop)
+                    .unwrap(),
+                Removal::Exit => db.close_links(false),
+                Removal::RecordDeleted => assert!(db.remove_record("Z").await),
+            }
+            assert!(!links.routes.read().contains_key(&link.serial()));
+            let errlog = crate::runtime::log::ErrlogCapture::start();
+            links.connect_link(link, None).await;
+            let put = links
+                .put_value(link, EpicsValue::Double(1.0), LinkPutOp::Plain)
+                .await;
+            let logged = errlog.finish();
+            assert!(put.is_err(), "{removal:?}");
+            assert!(
+                !logged.iter().any(|line| line.contains("'gone'")),
+                "{removal:?}: {logged:?}"
+            );
+        }
     }
 
     /// C `dbCaTask` services no `CA_CONNECT` before `dbCaRun`

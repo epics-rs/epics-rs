@@ -648,6 +648,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     ("epics-pva-rs", "src/pvalink/link/overlapping_puts.rs"),
     ("epics-pva-rs", "src/server/pva_server.rs"),
+    ("epics-pva-rs", "src/server_native/large_writes.rs"),
     (
         "epics-pva-rs",
         "tests/integration/a_channel_close_follows_what_its_source_did_first.rs",

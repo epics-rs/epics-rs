@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 use tokio::sync::mpsc;
@@ -18,7 +19,7 @@ use super::generated_orders::cancel;
 use super::read_race::{Client, driven_by, driven_with, nt_scalar, op_reply};
 use crate::codec::PvaCodec;
 use crate::proto::Command;
-use crate::pv_request::build_pv_request_value_only;
+use crate::pv_request::{build_pv_request_pipeline, build_pv_request_value_only};
 use crate::pvdata::encode::{encode_pv_field, encode_type_desc};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray,
@@ -199,6 +200,9 @@ fn a_put_passes_no_read_that_waits_for_the_writer<S>(
 /// A counter another thread raises and posts, both under its lock.
 struct Raised {
     value: parking_lot::Mutex<(f64, Option<mpsc::Sender<PvField>>)>,
+    /// A gateway's: the reads that wait for that thread, which answers them
+    /// with the value and then raises it.
+    asked: Option<parking_lot::Mutex<Vec<oneshot::Sender<f64>>>>,
     over: AtomicBool,
 }
 
@@ -213,6 +217,11 @@ impl ChannelSource for Raised {
         nt_scalar_desc()
     }
     async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        if let Some(asked) = &self.asked {
+            let (answer, answered) = oneshot::channel();
+            asked.lock().push(answer);
+            return answered.await.ok().map(nt_scalar);
+        }
         let value = self.value.lock().0;
         std::thread::yield_now();
         Some(nt_scalar(value))
@@ -232,26 +241,30 @@ impl ChannelSource for Raised {
 
 /// Each reply to a GET (ioid 2) or readback (3) holds a value at least as new
 /// as every event (1) ahead of it.
-fn no_event_passes_a_read_older_than_it<S>(serve: impl FnOnce(DynSource) -> (S, SocketAddr)) {
+fn no_event_passes_a_read_older_than_it<S>(
+    relayed: bool,
+    serve: impl FnOnce(DynSource) -> (S, SocketAddr),
+) {
     let source = Arc::new(Raised {
         value: Default::default(),
+        asked: relayed.then(Default::default),
         over: AtomicBool::new(false),
     });
     let (_server, addr) = serve(source.clone());
     let mut client = Client::connect(addr);
     let (sid, codec) = (client.sid, PvaCodec::new());
     let req = build_pv_request_value_only(false);
-    client.send(&codec.build_monitor_init(sid, 1, &req, None));
-    client.send(&codec.build_get_init(sid, 2, &req));
-    client.send(&codec.build_put_init(sid, 3, &req));
-    for ioid in 1..=3 {
-        assert_eq!(op_reply(&client.next().1), (ioid, 0x08, true));
-    }
-    client.send(&codec.build_monitor_start(sid, 1));
     let raising = source.clone();
     let raiser = std::thread::spawn(move || {
         while !raising.over.load(Ordering::Relaxed) {
             let mut value = raising.value.lock();
+            for answer in raising
+                .asked
+                .iter()
+                .flat_map(|a| std::mem::take(&mut *a.lock()))
+            {
+                let _ = answer.send(value.0);
+            }
             value.0 += 1.0;
             let raised = nt_scalar(value.0);
             let _ = value.1.as_ref().map(|post| post.try_send(raised));
@@ -259,8 +272,19 @@ fn no_event_passes_a_read_older_than_it<S>(serve: impl FnOnce(DynSource) -> (S, 
             std::thread::yield_now();
         }
     });
+    let inits = [
+        codec.build_monitor_init(sid, 1, &req, None),
+        codec.build_get_init(sid, 2, &req),
+        codec.build_put_init(sid, 3, &req),
+    ];
+    for (ioid, init) in (1..).zip(inits) {
+        client.send(&init);
+        assert_eq!(op_reply(&client.next().1), (ioid, 0x08, true));
+    }
+    client.send(&codec.build_monitor_start(sid, 1));
     let mut newest = 0.0;
     let mut late = Vec::new();
+    let mut crossed = 0;
     for _ in 0..2000 {
         client.send(&codec.build_get(sid, 2));
         client.send(&op(Command::Put, sid, 3, 0x40, &[]));
@@ -280,7 +304,7 @@ fn no_event_passes_a_read_older_than_it<S>(serve: impl FnOnce(DynSource) -> (S, 
                 }
             }
         }
-        assert_eq!(replies, [2, 3]);
+        crossed += u32::from(replies != [2, 3]);
     }
     source.over.store(true, Ordering::Relaxed);
     raiser.join().expect("the raiser");
@@ -291,6 +315,91 @@ fn no_event_passes_a_read_older_than_it<S>(serve: impl FnOnce(DynSource) -> (S, 
         "ioid, its value, the event ahead of it; {} such replies",
         late.len()
     );
+    // Reads that wait are answered as their source answers them.
+    if !relayed {
+        assert_eq!(crossed, 0, "readbacks ahead of the GET before them");
+    }
+}
+
+/// One monitor is never started, one is stopped and one has used up its window.
+/// Each holds updates from before the GET, which it sends once it may. A fourth,
+/// of the PV's other name, sends its own ahead of the GET.
+fn a_read_waits_for_no_monitor_that_may_not_send<S>(
+    serve: impl FnOnce(DynSource) -> (S, SocketAddr),
+) {
+    const MONITORS: std::ops::RangeInclusive<u32> = 1..=3;
+    let (pv, source) = (SharedPV::new(), SharedSource::new());
+    let desc = nt_scalar_desc().expect("a type");
+    pv.open(desc, nt_scalar(0.0)).expect("open");
+    source.add("dut", pv.clone());
+    source.add("alias", pv.clone());
+    let (_server, addr) = serve(Arc::new(source));
+    let mut client = Client::connect(addr);
+    let (sid, codec) = (client.sid, PvaCodec::new());
+    let alias = client.create(2, "alias");
+    let req = build_pv_request_value_only(false);
+    let window = build_pv_request_pipeline(&["value"], 4, false);
+    let inits = [
+        codec.build_monitor_init(sid, 1, &req, None),
+        codec.build_monitor_init(sid, 2, &req, None),
+        codec.build_monitor_init(sid, 3, &window, Some(4)),
+        codec.build_get_init(sid, 4, &req),
+        codec.build_monitor_init(alias, 5, &req, None),
+    ];
+    for (ioid, init) in (1..).zip(inits) {
+        client.send(&init);
+        let (opened, _, ok) = op_reply(&client.next().1);
+        assert_eq!((opened, ok), (ioid, true));
+    }
+    let next = |client: &mut Client| {
+        let body = client.next().1;
+        let ioid = op_reply(&body).0;
+        // Behind the ioid, the subcommand, a reply's status and one byte of
+        // changed fields with its length.
+        let at = 7 + usize::from(ioid == 4);
+        let value = f64::from_le_bytes(body[at..at + 8].try_into().expect("a value"));
+        (ioid, value)
+    };
+    client.send(&codec.build_monitor_start(sid, 2));
+    assert_eq!(next(&mut client), (2, 0.0));
+    client.send(&codec.build_monitor_pause(sid, 2));
+    client.send(&codec.build_monitor_start(sid, 3));
+    assert_eq!(next(&mut client), (3, 0.0));
+    let mut newest = 0.0;
+    for _ in 1..4 {
+        newest += 1.0;
+        pv.try_post(nt_scalar(newest));
+        assert_eq!(next(&mut client), (3, newest));
+    }
+    client.send(&codec.build_monitor_start(alias, 5));
+    while next(&mut client) != (5, newest) {}
+    for _ in 0..50 {
+        for _ in 0..6 {
+            newest += 1.0;
+            pv.try_post(nt_scalar(newest));
+        }
+        client.send(&codec.build_get(sid, 4));
+        let mut sent = 0.0;
+        loop {
+            match next(&mut client) {
+                (5, value) => sent = value,
+                answer => {
+                    assert_eq!((answer, sent), ((4, newest), newest));
+                    break;
+                }
+            }
+        }
+    }
+    client.send(&codec.build_monitor_start(sid, 1));
+    client.send(&codec.build_monitor_start(sid, 2));
+    client.send(&codec.build_monitor_ack(sid, 3, 1000));
+    let mut behind: HashSet<u32> = MONITORS.collect();
+    while !behind.is_empty() {
+        let (ioid, value) = next(&mut client);
+        if value == newest {
+            behind.remove(&ioid);
+        }
+    }
 }
 
 /// The answers of an op's EXECs, told apart.
@@ -462,19 +571,53 @@ fn the_tokio_driver_answers_an_exec_after_a_cancel() {
 
 #[test]
 fn the_blocking_driver_sends_no_event_ahead_of_an_older_read() {
-    no_event_passes_a_read_older_than_it(driven_by(DriverKind::Blocking));
+    no_event_passes_a_read_older_than_it(false, driven_by(DriverKind::Blocking));
+}
+
+#[test]
+fn the_blocking_driver_sends_no_event_ahead_of_an_older_relayed_read() {
+    no_event_passes_a_read_older_than_it(true, driven_by(DriverKind::Blocking));
 }
 
 #[cfg(unix)]
 #[test]
 fn the_reactor_driver_sends_no_event_ahead_of_an_older_read() {
-    no_event_passes_a_read_older_than_it(driven_by(DriverKind::Reactor));
+    no_event_passes_a_read_older_than_it(false, driven_by(DriverKind::Reactor));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reactor_driver_sends_no_event_ahead_of_an_older_relayed_read() {
+    no_event_passes_a_read_older_than_it(true, driven_by(DriverKind::Reactor));
 }
 
 #[cfg(tokio_backend)]
 #[test]
 fn the_tokio_driver_sends_no_event_ahead_of_an_older_read() {
-    no_event_passes_a_read_older_than_it(super::read_race::driven_by_tokio);
+    no_event_passes_a_read_older_than_it(false, super::read_race::driven_by_tokio);
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_tokio_driver_sends_no_event_ahead_of_an_older_relayed_read() {
+    no_event_passes_a_read_older_than_it(true, super::read_race::driven_by_tokio);
+}
+
+#[test]
+fn the_blocking_driver_lets_a_read_pass_monitors_that_may_not_send() {
+    a_read_waits_for_no_monitor_that_may_not_send(driven_by(DriverKind::Blocking));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reactor_driver_lets_a_read_pass_monitors_that_may_not_send() {
+    a_read_waits_for_no_monitor_that_may_not_send(driven_by(DriverKind::Reactor));
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_tokio_driver_lets_a_read_pass_monitors_that_may_not_send() {
+    a_read_waits_for_no_monitor_that_may_not_send(super::read_race::driven_by_tokio);
 }
 
 #[test]

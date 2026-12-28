@@ -364,6 +364,11 @@ impl<T> MonitorRing<T> {
         self.shared.inner.lock().items.len()
     }
 
+    /// The reply the next element stands behind.
+    pub(crate) fn front_behind(&self) -> Option<u64> {
+        self.shared.inner.lock().items.front_behind()
+    }
+
     pub(crate) fn sealer(&self) -> Arc<dyn SealQueue>
     where
         T: Send + 'static,
@@ -596,12 +601,13 @@ impl<T> MonitorRing<T> {
     /// an mpsc-backed monitor stream read identically — the server's existing
     /// drain idiom (`tcp.rs:2245`, `while let Ok(e) = rx.try_recv()`) works over
     /// either without a conversion at the seam.
+    #[inline(always)]
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let mut inner = self.shared.inner.lock();
-        if let Some(v) = inner.items.pop_front() {
+        if let Some(v) = inner.items.pop_due() {
             return Ok(v);
         }
-        if inner.producer_done {
+        if inner.producer_done && inner.items.is_empty() {
             return Err(TryRecvError::Disconnected);
         }
         Err(TryRecvError::Empty)

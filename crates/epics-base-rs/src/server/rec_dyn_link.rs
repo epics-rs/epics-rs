@@ -2508,9 +2508,10 @@ mod tests {
                                 circuit.deliver(event);
                             }
                         }));
-                        let limit = Instant::now() + fact_budget::FACT_BUDGET;
+                        let started = Instant::now();
                         while order.learned.lock().connected {
-                            assert!(Instant::now() < limit, "the loss waits for the record");
+                            let waits = started.elapsed() < fact_budget::FACT_BUDGET;
+                            assert!(waits, "the loss waits for the record");
                             std::thread::yield_now();
                         }
                         // absence-window: nothing the link learns now is told ahead
@@ -2906,14 +2907,15 @@ mod tests {
         for li in [0, 1] {
             waits_no_more(&chan(&db, li)).await;
         }
-        assert_eq!(*client.0.lock().unwrap(), ["NET:1", "NET:2"]);
-        add_input(&db, 0, "NET:3");
-        let asked = async {
-            while client.0.lock().unwrap().len() < 3 {
+        let asked = async |names| {
+            while client.0.lock().unwrap().len() < names {
                 crate::runtime::task::yield_now().await;
             }
         };
-        within(asked, "no search with the client there").await;
+        within(asked(2), "no search of the links that waited").await;
+        assert_eq!(*client.0.lock().unwrap(), ["NET:1", "NET:2"]);
+        add_input(&db, 0, "NET:3");
+        within(asked(3), "no search with the client there").await;
     }
 
     /// Without a client one search waits for each link, however often the

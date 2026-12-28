@@ -1216,8 +1216,12 @@ where
         }
     }
 
-    fn release(mut self) -> (ExecReply, ReplyTurn) {
-        match std::mem::replace(&mut self.reply, UnsentReply::Released) {
+    fn into_reply(mut self) -> UnsentReply<E> {
+        std::mem::replace(&mut self.reply, UnsentReply::Released)
+    }
+
+    fn release(self) -> (ExecReply, ReplyTurn) {
+        match self.into_reply() {
             UnsentReply::Encoded(reply, turn) => (reply, turn),
             UnsentReply::Waiting(..) | UnsentReply::Released => {
                 unreachable!("an OwedReply is released once, by value, after encode")
@@ -8200,22 +8204,18 @@ impl ChannelTx {
         let (ExecReply { frame, ok, ran }, slot, turn) = match self.reserve_reply_now(reply) {
             Ok((reply, slot, turn)) => (reply, Some(slot), turn),
             Err(reply) => {
-                let laid = match of {
-                    Some(of) => {
-                        let encoding = &self.tx.host.replies.encoding;
-                        let _one = match encoding.try_lock() {
-                            Ok(one) => one,
-                            Err(_) => encoding.lock().await,
-                        };
-                        self.lay_reply(reply, of)
-                    }
-                    None => Err(reply),
-                };
-                let reply = match laid {
-                    Ok((ok, turn)) => return (ok, turn.map(ExecPermit::Line)),
-                    Err(reply) => reply,
-                };
                 let mut owed = OwedReply { tx: self, reply };
+                if let Some(of) = of {
+                    let encoding = &self.tx.host.replies.encoding;
+                    let _one = match encoding.try_lock() {
+                        Ok(one) => one,
+                        Err(_) => encoding.lock().await,
+                    };
+                    match self.lay_reply(owed.into_reply(), of) {
+                        Ok((ok, turn)) => return (ok, turn.map(ExecPermit::Line)),
+                        Err(reply) => owed = OwedReply { tx: self, reply },
+                    }
+                }
                 let len = owed.encode().await;
                 let slot = self.tx.reserve_rx(len).await;
                 let (reply, turn) = owed.release();
@@ -27952,6 +27952,32 @@ mod reply_order_tests {
         assert!(polled(reply.as_mut()).is_ready());
         drop(before);
         assert_eq!(wire.written_now().await, [1]);
+    }
+
+    /// The end of its channel finds it behind another that is being encoded.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_behind_the_one_being_encoded_leaves_ahead_of_its_channels_end() {
+        let mut wire = Wire::new(8);
+        let host = wire.tx.tx.host.clone();
+        let before = wire.read();
+        let encoding = host.replies.encoding.lock().await;
+        let ExecRun::Promoted(end) = wire.get(1) else {
+            panic!("the reply waits for the one being encoded");
+        };
+        let end = end.end();
+        // Once its op's end has it, it goes alone.
+        let with_its_op = || {
+            let line = host.replies.waiting.lock();
+            line.turns.get(1).is_some_and(|turn| turn.reads.is_some())
+        };
+        while with_its_op() {
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        drop(encoding);
+        drop(before);
+        all_ended(vec![end]).await;
+        assert_eq!(wire.written_now().await, [1]);
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
     }
 
     /// Its bytes stand until the write that has them is over.

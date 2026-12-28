@@ -2999,13 +2999,15 @@ impl Scene {
             r.put(&format!("M:HR1_{index}AO"), 3.0).await;
         }
         r.until("the new indices taken", |r| {
-            let energy = HC / (r.f(spacing[0]) * sin(r.f(r.prog.theta)));
             r.f(r.prog.mode) == 0.0
                 && spacing
                     .iter()
                     .zip(was)
                     .all(|(pv, was)| (r.f(pv) * 3.0 / was - 1.0).abs() < 1e-6)
-                && (r.f(r.prog.e) / energy - 1.0).abs() < 1e-6
+                && {
+                    let energy = HC / (r.f(spacing[0]) * sin(r.f(r.prog.theta)));
+                    (r.f(r.prog.e) / energy - 1.0).abs() < 1e-6
+                }
         })
         .await;
         r.put(self.prog.mode, 1.0).await;

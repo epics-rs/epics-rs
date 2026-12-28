@@ -375,6 +375,12 @@ struct IoidGuard {
     turn: Turn,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many requests this thread's ops made, sent or waiting their turn.
+    pub(crate) static REQUESTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// When an op's next request goes out.
 #[derive(Clone, Copy)]
 enum Turn {
@@ -411,6 +417,8 @@ impl IoidGuard {
     /// Queues the op's next request: `Some` when it waits its turn, until
     /// then at most.
     fn send(&self, sid: u32, frame: Vec<u8>) -> PvaResult<Option<Instant>> {
+        #[cfg(test)]
+        REQUESTS_MADE.set(REQUESTS_MADE.get() + 1);
         match self.turn {
             Turn::Next(bound) => {
                 let due = deadline_from_now(bound);

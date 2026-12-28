@@ -117,7 +117,12 @@ fn with_ioc(records: &str, body: impl AsyncFnOnce(&Ioc)) {
 }
 
 fn with_server(body: impl AsyncFnOnce(Arc<Server>)) {
-    let Some(server) = Server::start(None) else {
+    with_reconnect(None, body);
+}
+
+/// [`with_server`], which sends `value` behind a channel's reconnect.
+fn with_reconnect(value: Option<(&'static str, f64)>, body: impl AsyncFnOnce(Arc<Server>)) {
+    let Some(server) = Server::start(value) else {
         return;
     };
     let runtime = ioc_runtime_builder().build().expect("the IOC's runtime");
@@ -333,6 +338,73 @@ fn an_outage_shows_after_its_end() {
         assert_eq!(next(&mut input).await, [SWAIT_PV_NC, PV_OK]);
         assert_ne!(next(&mut positioner).await, [PV_OK]);
         ioc.until("S.P1NV", |v| v == PV_OK).await;
+    });
+}
+
+/// A record its input scans reads the input again after a restart of its
+/// server, though the value is the old one and comes ahead of the connect's
+/// announcement: once told as it happens, once with every callback waiting.
+#[test]
+fn a_restarts_first_value_scans_the_record_behind_the_connect() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "A") field(INAN, "A") field(INAP, "1") field(SCAN, "I/O Intr")
+        }
+    "#;
+    const INVALID: f64 = 3.0;
+    with_reconnect(Some(("A", 5.0)), async |server| {
+        let ioc = Ioc::new(server, &[RECORDS, LAST].concat()).await;
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.event("A", 5.0)]);
+        }
+        ioc.until("SW", |v| v == 5.0).await;
+        ioc.until("LAST.INAV", |v| v == 0.0).await;
+        let mut severity = ioc.monitor("SW.SEVR").await;
+        for (round, waiting) in [(1.0, false), (2.0, true)] {
+            let held = waiting.then(hold_low_band);
+            {
+                let circuit = ioc.server.monitored("A").await;
+                circuit.segment([circuit.disconnect("A")]);
+            }
+            {
+                let mut circuit = ioc.server.read("A").await;
+                let behind = [circuit.read("A", 9.0), circuit.event("L", round)];
+                circuit.segment(behind);
+            }
+            ioc.until("LAST", |v| v == round).await;
+            drop(held);
+            assert_eq!(next(&mut severity).await, [INVALID, 0.0]);
+            assert_eq!(ioc.get("SW"), 5.0);
+        }
+    });
+}
+
+/// A channel that comes back with no right to read scans its record when the
+/// right is back.
+#[test]
+fn a_restart_without_the_right_to_read_scans_the_record_when_it_is_back() {
+    const RECORDS: &str = r#"
+        record(swait, "SW") {
+          field(CALC, "A") field(INAN, "A") field(INAP, "1") field(SCAN, "I/O Intr")
+        }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("SW.INAV", |v| v == 0.0).await;
+        let mut input = ioc.monitor("SW.INAV").await;
+        ioc.server.deny("A");
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.disconnect("A")]);
+        }
+        assert_ne!(next(&mut input).await, [0.0]);
+        ioc.until("SW.INAV", |v| v == 0.0).await;
+        {
+            let circuit = ioc.server.reconnected("A").await;
+            circuit.segment([circuit.rights("A", 3), circuit.event("A", 6.0)]);
+        }
+        ioc.until("SW", |v| v == 6.0).await;
+        assert_eq!(ioc.get("SW.SEVR"), 0.0);
     });
 }
 

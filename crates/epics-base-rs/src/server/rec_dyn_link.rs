@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -477,6 +477,7 @@ struct LinkChan {
     /// Whether a search callback tells the record of each connect.
     announced: bool,
     learned: Arc<UnlistedPriorityInheritanceMutex<Learned>>,
+    void: Void,
     /// [`InOrder::deliver`].
     deliver: Tell,
     order: Arc<InOrder>,
@@ -612,6 +613,19 @@ impl Drop for Served {
     }
 }
 
+/// How many of the values [`Learned::brought`] counts are void: they came before
+/// the connect, or before the right to read went away. The one count of them,
+/// which only [`Learned::void_all`] raises, under the link's lock: the record
+/// asks for it at every event, without that lock.
+#[derive(Clone, Default)]
+struct Void(Arc<AtomicU64>);
+
+impl Void {
+    fn covers(&self, number: u64) -> bool {
+        number <= self.0.load(Ordering::Acquire)
+    }
+}
+
 /// The part of `dynLinkPvt` the channel's callbacks write.
 struct Learned {
     scalar: bool,
@@ -632,9 +646,7 @@ struct Learned {
     n_request: usize,
     /// The values the monitor and gets brought.
     brought: u64,
-    /// Those of them that count no longer: they came before the connect, or
-    /// before the right to read went away.
-    void: u64,
+    void: Void,
     monitored: Option<Monitored>,
     meta: Metadata,
     /// What [`InOrder`] has yet to tell the record.
@@ -663,7 +675,7 @@ impl Learned {
             buffer: Vec::new(),
             n_request: 0,
             brought: 0,
-            void: 0,
+            void: Void::default(),
             monitored: None,
             meta: Metadata::default(),
             untold: VecDeque::new(),
@@ -678,7 +690,7 @@ impl Learned {
                 self.nelem = *nelem;
                 self.state = State::Getting;
                 self.ask();
-                self.void = self.brought;
+                self.void_all();
             }
             // C leaves `state` at `stateConnected`: only `ca_state` moves.
             LinkEvent::Down => self.connected = false,
@@ -725,11 +737,16 @@ impl Learned {
         LinkEvent::Ctrl(self.meta.clone())
     }
 
+    /// No value brought so far counts from here on.
+    fn void_all(&mut self) {
+        self.void.0.store(self.brought, Ordering::Release);
+    }
+
     /// The monitor's last value, if it counts.
     fn counting(&self) -> Option<&Monitored> {
         self.monitored
             .as_ref()
-            .filter(|last| last.number > self.void)
+            .filter(|last| !self.void.covers(last.number))
     }
 
     /// What the monitor brought last, if it counts.
@@ -862,9 +879,9 @@ impl<K: Copy> RecDynLink<K> {
         let generation = self.generation;
         let starting = (!links.gate.is_open()).then(|| links.starting.claim());
         let first_due = starting.is_some() && spec.io == Io::Input;
-        let learned = Arc::new(UnlistedPriorityInheritanceMutex::new(Learned::new(
-            spec.scalar,
-        )));
+        let learned = Learned::new(spec.scalar);
+        let void = learned.void.clone();
+        let learned = Arc::new(UnlistedPriorityInheritanceMutex::new(learned));
         let order = Arc::new(InOrder {
             turn: UnlistedPriorityInheritanceMutex::new(()),
             learned: learned.clone(),
@@ -877,6 +894,7 @@ impl<K: Copy> RecDynLink<K> {
             scalar: spec.scalar,
             announced: spec.search_callback.is_some(),
             learned,
+            void,
             deliver: {
                 let order = order.clone();
                 Arc::new(move |event| order.deliver(event))
@@ -998,8 +1016,16 @@ impl<K: Copy> RecDynLink<K> {
     /// connected and since it may be read. Until the monitor or a get brings
     /// one, [`Self::get`] still reads an earlier one.
     pub fn is_valued(&self) -> bool {
-        let told = self.pvt.as_ref().map(|p| p.brought);
-        told.is_some_and(|told| self.learned(|l| (told > l.void).then_some(())).is_some())
+        self.valued(|| ())
+    }
+
+    /// [`Self::is_valued`]; `between` runs between its two reads.
+    fn valued(&self, between: impl FnOnce()) -> bool {
+        self.pvt.as_ref().is_some_and(|p| {
+            let told = p.brought;
+            between();
+            !p.chan.void.covers(told)
+        })
     }
 
     /// Whether the channel is one C's search callback calls `PV_OK`.
@@ -1701,7 +1727,7 @@ impl Connects {
         let mut asked = None;
         self.order.tell(|learned| {
             if !read {
-                learned.void = learned.brought;
+                learned.void_all();
             }
             if read && denied && learned.connected {
                 asked = Some((learned.ask(), learned.nelem));
@@ -2559,6 +2585,40 @@ mod tests {
         changed(true, true);
         chan.asked().await(Ok(read(8.0)));
         assert_eq!(counts(), (true, Some(8.0)));
+    }
+
+    /// A connection or a right to read lost while the record asks voids the
+    /// value it was told of. The next, brought in that moment too, counts once
+    /// the record is told of it.
+    #[epics_macros_rs::epics_test]
+    async fn a_loss_while_the_record_asks_voids_the_value_it_was_told() {
+        let (db, chan, handler, monitor, _called) = scripted_link().await;
+        let valued = |between: &dyn Fn()| with_t(&db, |t| t.links[0].valued(between));
+        let denied = || {
+            chan.change_rights(false, true);
+            chan.change_rights(true, true);
+        };
+        let reconnected = || {
+            chan.restart(&handler);
+            chan.answer();
+        };
+        for (lose, how) in [(&denied as &dyn Fn(), "right"), (&reconnected, "connect")] {
+            for brings in [false, true] {
+                monitor(value(5.0));
+                assert!(valued(&|| ()), "{how}");
+                chan.later.send_replace(Some(Vec::new()));
+                let lost = || {
+                    lose();
+                    if brings {
+                        monitor(value(7.0));
+                    }
+                };
+                assert!(!valued(&lost), "{how}: lost between the two reads");
+                assert!(!valued(&|| ()), "{how}: lost before them");
+                chan.turns(&db);
+                assert_eq!(valued(&|| ()), brings, "{how}: told");
+            }
+        }
     }
 
     #[epics_macros_rs::epics_test]

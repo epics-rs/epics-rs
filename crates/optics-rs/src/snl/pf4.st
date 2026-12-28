@@ -296,11 +296,13 @@ void takeShown(void)
 	}
 }
 
-/* Whether the times of a PV are from the clock of this IOC */
+/* Whether the times of a PV are those of its puts: from the clock of this IOC,
+** and of a field that is posted as its record processes. A put posts any other
+** before that, with the time of the processing before. */
 int isTimed(char *name)
 {
 	timedName = name;
-	%{{ DBADDR at; timedHere = !dbNameToAddr(timedName, &at) && !at.precord->tse && dbLinkIsConstant(&at.precord->tsel); }}%
+	%{{ DBADDR at; timedHere = !dbNameToAddr(timedName, &at) && dbIsValueField(at.pfldDes) && at.pfldDes->process_passive && !at.precord->tse && dbLinkIsConstant(&at.precord->tsel); }}%
 	return timedHere;
 }
 #define AT(_VAR_) putTime(pvTimeStamp(_VAR_))

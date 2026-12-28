@@ -162,12 +162,14 @@ fn links_looks<V: ProgramVars>(
                 .with_c_bytes(|n| String::from_utf8_lossy(n).into())
         })
         .collect();
-    let fires = look(|| links(env, trn, next));
-    if !fires {
-        let of = SeqThreadId::current().0;
-        LINKED.lock().unwrap().insert(of, connected);
-    }
-    fires
+    look(|| {
+        let fires = links(env, trn, next);
+        if !fires {
+            let of = SeqThreadId::current().0;
+            LINKED.lock().unwrap().insert(of, connected);
+        }
+        fires
+    })
 }
 
 /// The look of the program that a test holds. The mark is an event of the
@@ -3340,6 +3342,7 @@ async fn idle_after(saved: &str, before: &[Put]) -> (Arc<PvDatabase>, ScanOwner,
 }
 
 /// What `inputs` does comes to the program before a look, or `within` one.
+/// Then `links` has found nothing more to do.
 async fn in_a_look(ioc: &PvDatabase, within: bool, inputs: impl AsyncFnOnce()) {
     let is = async |want| {
         let look = async || LOOK.0.lock().unwrap().0;
@@ -3354,6 +3357,7 @@ async fn in_a_look(ioc: &PvDatabase, within: bool, inputs: impl AsyncFnOnce()) {
             let look = &mut *LOOK.0.lock().unwrap();
             if look.1 == 0 {
                 look.0 = to;
+                LINKED.lock().unwrap().clear();
             }
             look.1 == 0
         };
@@ -3378,6 +3382,8 @@ async fn in_a_look(ioc: &PvDatabase, within: bool, inputs: impl AsyncFnOnce()) {
         mark();
         is(Look::Free).await;
     }
+    let is_over = async || !LINKED.lock().unwrap().is_empty();
+    assert!(once(is_over, true).await);
 }
 
 async fn inputs_in_a_look(within: bool, before: &[Put], inputs: &[Put], want: Bank) {
@@ -3821,6 +3827,91 @@ without_an_order! {
     TURNED: use_mono_on_with_the_time_of_its_device_behind_an_energy:
         r#"record(bo, "PF:pf:useMono") { field(TSE, "-2") }"#,
         [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+}
+
+/// The blades are fields of the records `hw` that a put posts before it
+/// processes the record, if it does: their events have the time of the
+/// processing before. Then the input of the later look counts, and in one look
+/// the blade.
+async fn blades_without_the_times_of_their_puts(
+    (hw, [b1, b2, b3, b4], is_in): (&str, [&'static str; 4], EpicsValue),
+    bank_is_on: bool,
+    looks: impl FnOnce(Put) -> Vec<Vec<Put>>,
+    want: (f64, [bool; 4]),
+) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let hw = format!(r#"{hw} record(ao, "PF:mono") {{ field(VAL, "10") }}"#);
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), &hw, SAVED_ON).await;
+    let args = format!("P=PF:,H=pf:,B=A,BP=,B1={b1},B2={b2},B3={b3},B4={b4},M=PF:mono");
+    let tid = seq_pf4(&args, &ioc);
+    let shown = async || {
+        let mut blades = [false; 4];
+        for (blade, pv) in blades.iter_mut().zip([b1, b2, b3, b4]) {
+            *blade = f64_of(&ioc, pv).await != 0.0;
+        }
+        (f64_of(&ioc, POSITION_5.0).await, blades)
+    };
+    is_served(&ioc).await;
+    if !bank_is_on {
+        bank_off(&ioc, tid).await;
+    }
+    for puts in looks((b2, is_in)) {
+        in_a_look(&ioc, false, async || put_all(&ioc, &puts).await).await;
+    }
+    put_all(&ioc, &[BANK_ON]).await;
+    assert_eq!(once(shown, want).await, want);
+    is_served(&ioc).await;
+    assert_eq!(shown().await, want);
+    seq_stop(tid);
+}
+
+const BLADE_2_ALONE: (f64, [bool; 4]) = (2.0, [false, true, false, false]);
+const BLADES_1_AND_3: (f64, [bool; 4]) = (5.0, [true, false, true, false]);
+
+macro_rules! blades_without_the_times_of_their_puts {
+    ($($name:ident: $blades:expr,)*) => {$(
+        mod $name {
+            use super::*;
+
+            #[epics_base_rs::epics_test]
+            async fn a_blade_behind_a_position_with_the_bank_off() {
+                let looks = |blade_2| vec![vec![POSITION_5], vec![blade_2]];
+                blades_without_the_times_of_their_puts($blades, false, looks, BLADE_2_ALONE).await;
+            }
+
+            #[epics_base_rs::epics_test]
+            async fn a_position_behind_a_blade_with_the_bank_off() {
+                let looks = |blade_2| vec![vec![blade_2], vec![POSITION_5]];
+                blades_without_the_times_of_their_puts($blades, false, looks, BLADES_1_AND_3).await;
+            }
+
+            #[epics_base_rs::epics_test]
+            async fn a_blade_right_behind_a_position() {
+                let looks = |blade_2| vec![vec![POSITION_5, blade_2]];
+                blades_without_the_times_of_their_puts($blades, true, looks, BLADE_2_ALONE).await;
+            }
+        }
+    )*};
+}
+blades_without_the_times_of_their_puts! {
+    fields_of_a_transform: (
+        r#"record(transform, "PF:hw") {}"#,
+        ["PF:hw.A", "PF:hw.B", "PF:hw.C", "PF:hw.D"],
+        EpicsValue::Double(1.0),
+    ),
+    bits_of_an_mbbo_direct: (
+        r#"record(mbboDirect, "PF:hw") {}"#,
+        ["PF:hw.B0", "PF:hw.B1", "PF:hw.B2", "PF:hw.B3"],
+        EpicsValue::Char(1),
+    ),
+    values_a_put_does_not_process: (
+        r#"record(calc, "PF:c1") {} record(calc, "PF:c2") {}
+           record(calc, "PF:c3") {} record(calc, "PF:c4") {}"#,
+        ["PF:c1", "PF:c2", "PF:c3", "PF:c4"],
+        EpicsValue::Double(1.0),
+    ),
 }
 
 /// The records have times from before the start: none, an hour ago, and still

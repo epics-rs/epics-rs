@@ -43,11 +43,16 @@ macro_rules! seqg_escaped {
     // Below in Rust.
     (r#"static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }"#) => {};
     (r#"static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }"#) => {};
-    ($env:ident, r#"{ DBADDR at; timedHere = !dbNameToAddr(timedName, &at) && !at.precord->tse && dbLinkIsConstant(&at.precord->tsel); }"#) => {
+    ($env:ident, r#"{ DBADDR at; timedHere = !dbNameToAddr(timedName, &at) && dbIsValueField(at.pfldDes) && at.pfldDes->process_passive && !at.precord->tse && dbLinkIsConstant(&at.precord->tsel); }"#) => {
         let name = $env.var().timedName.get().to_c_vec();
-        let record = $env.database().get_record(parse_pv_name(&name).0);
-        let plain = record.is_some_and(|r| r.read().common.stamp_mode() == StampMode::Plain);
-        $env.var().timedHere.set(plain.into());
+        let (record, field) = parse_pv_name(&name);
+        let timed = $env.database().get_record(record).is_some_and(|r| {
+            let r = r.read();
+            field == r.record.primary_field()
+                && r.record.process_passive_fields().contains(&field)
+                && r.common.stamp_mode() == StampMode::Plain
+        });
+        $env.var().timedHere.set(timed.into());
     };
     // The prototypes (`:239-251`).
     (r#"static double TiAbsorptionLength(double); static double GlassAbsorptionLength(double); static double AlAbsorptionLength(double); static int isLegalOther(char *s); static double OtherAbsorptionLength(double keV, char *species); static int fillShowArrays(char *species, int N, float *E, float *T); static int numInArray(int,short*,short); static void sortDecreasing(int,double*,short*,int); static double thickZ(int,int,int,int,int,int,int,int,int,int,double,double,double,double); static void RecalcFilters(double,short*,double*,int,int,int,int,int,int,double,double,double,double, char *, char *, char *, char *);"#) => {};

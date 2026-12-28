@@ -399,6 +399,19 @@ impl SscanRecord {
             return;
         }
 
+        if self.acqt == ACQT_1D_ARRAY {
+            // Now: a client can put the next scan's while the arrays come in.
+            for (i, q) in self.pos.iter().enumerate() {
+                for (j, driven) in self.driven[i].iter_mut().enumerate() {
+                    let at = match q.sm {
+                        SM_TABLE => self.pa[i][j],
+                        _ => q.sp + j as f64 * q.si,
+                    };
+                    *driven = q.driven_to(at).unwrap_or(at);
+                }
+            }
+        }
+
         self.have_fly = false;
         self.flying = false;
         for i in 0..self.val_pos {
@@ -604,7 +617,9 @@ impl SscanRecord {
                 Some(prev) => self.driven[i][prev] + q.si,
                 None => q.driven_to(q.sp).unwrap_or(q.dv),
             };
-            if let Some(slot) = self.driven[i].get_mut(cpt) {
+            if self.acqt != ACQT_1D_ARRAY
+                && let Some(slot) = self.driven[i].get_mut(cpt)
+            {
                 *slot = driven;
                 self.seen[i][cpt] = seen;
             }
@@ -745,14 +760,8 @@ impl SscanRecord {
             } else {
                 continue;
             }
-            let q = &self.pos[i];
-            for (j, driven) in self.driven[i][..npts].iter_mut().enumerate() {
-                let at = match q.sm {
-                    SM_TABLE => self.pa[i][j],
-                    _ => sp + j as f64 * si,
-                };
-                *driven = q.driven_to(at).unwrap_or(at);
-                self.seen[i][j] = seen.get(j).copied();
+            for (j, place) in self.seen[i][..npts].iter_mut().enumerate() {
+                *place = seen.get(j).copied();
             }
         }
 

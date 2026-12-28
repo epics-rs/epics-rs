@@ -759,7 +759,19 @@ async fn a_point_past_an_array_readback_is_placed_by_its_entry() {
     let db = an_array_over_a_table().await;
     put_field(&db, "S", "WAIT", EpicsValue::Short(0)).await;
     finished(&db, "S").await;
-    assert!((f64_of(&db, "X") - UNEVEN[POINTS - 1]).abs() < 1e-9);
+    let end = f64_of(&db, "X");
+    assert!((end - UNEVEN[POINTS - 1]).abs() < 1e-9, "{end}");
+}
+
+/// A table put while the scan runs is the next scan's: this one was not there.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_of_an_array_goes_to_no_table_put_since() {
+    let db = an_array_over_a_table().await;
+    put_table(&db, UNEVEN.map(|at| 2.0 * at)).await;
+    put_field(&db, "S", "WAIT", EpicsValue::Short(0)).await;
+    finished(&db, "S").await;
+    let end = f64_of(&db, "X");
+    assert!((end - UNEVEN[POINTS - 1]).abs() < 1e-9, "{end}");
 }
 
 /// In a 1D ARRAY scan the places are those of the scan itself, from the start

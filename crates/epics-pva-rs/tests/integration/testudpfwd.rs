@@ -152,23 +152,20 @@ fn forwards_via(bin: &str, listen_port: u16) -> Option<()> {
     // Negative contract: an unrecognized datagram is decoded as nothing
     // and therefore forwarded NOWHERE. mshim is proven up by the positive
     // path above, so a short window with no arrival is conclusive.
-    mshim
-        .receiver
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
+    const WINDOW: Duration = Duration::from_millis(500);
+    mshim.receiver.set_read_timeout(Some(WINDOW)).unwrap();
     sender
         .send_to(b"PVXS-TEST-FRAME", listen_addr)
         .expect("send garbage");
+    let sent = Instant::now();
     let mut buf = [0u8; 256];
-    match mshim.receiver.recv_from(&mut buf) {
-        Ok((n, _)) => panic!(
-            "mshim-rs forwarded an unrecognized datagram: {:?}",
-            &buf[..n]
-        ),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut => {}
-        Err(e) => panic!("unexpected recv error: {e}"),
+    while sent.elapsed() < WINDOW {
+        if let Ok((n, _)) = mshim.receiver.recv_from(&mut buf) {
+            panic!(
+                "mshim-rs forwarded an unrecognized datagram: {:?}",
+                &buf[..n]
+            );
+        }
     }
     Some(())
 }

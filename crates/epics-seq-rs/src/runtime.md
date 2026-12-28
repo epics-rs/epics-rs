@@ -172,7 +172,7 @@ with several texts:
 // hrCtl.st:572-580: `%%if (hrCtl_LS_TEST) {` SNL `%%} else {` SNL `%%}`
 seqg_escaped!(seqg_env, r#"if (hrCtl_LS_TEST) {"#, { /* SNL */ },
     r#"} else {"#, { /* SNL */ }, r#"}"#);
-// ml_monoCtl.st:647-648: a `printf` over two `%%` lines
+// ml_monoCtl.st:610-611: a `printf` over two `%%` lines
 seqg_escaped!(
     seqg_env,
     r#"printf("ml_monoCtl:waitForCmndEnter: ml_monoMoving=%d; ml_monoDone=%d\n","#,

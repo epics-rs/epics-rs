@@ -2556,15 +2556,16 @@ impl ReplyLine {
             return true;
         }
         let mut line = self.waiting.lock();
-        drop(take_out(&mut line.due, |(_, due)| {
+        let unasked = take_out(&mut line.due, |(_, due)| {
             due.answer().is_some_and(|answer| answer.op.is_none())
-        }));
+        });
         let due = line.due.iter().filter_map(|(_, due)| due.answer());
         let numbered = line.numbered.iter().map(|next| &next.answer.answer);
         let answers = line.answers.iter().map(|waiting| &waiting.answer.answer);
         let mut all = due.chain(numbered).chain(answers);
         let has_one = all.any(|answer| answer.op == Some(op));
         drop(line);
+        drop(unasked);
         !has_one || self.held.has_room()
     }
 }
@@ -2786,23 +2787,23 @@ impl Drop for ReplyTurn {
             .turns
             .binary_search_by_key(&self.number, |turn| turn.number);
         let mut turn = at.ok().and_then(|at| line.turns.remove(at));
+        let mut unsent = None;
         match std::mem::take(&mut self.left) {
             Left::Nothing => {}
             Left::Queued => line.queued += 1,
+            Left::Answer(answer) if line.closed => unsent = Some(answer),
             Left::Answer(answer) => {
-                if !line.closed {
-                    let next = NumberedAnswer {
-                        number: self.number,
-                        reads: turn.as_mut().and_then(|turn| turn.reads.take()),
-                        answer,
-                    };
-                    let at = line.numbered.partition_point(|n| n.number < self.number);
-                    line.numbered.insert(at, next);
-                }
+                let next = NumberedAnswer {
+                    number: self.number,
+                    reads: turn.as_mut().and_then(|turn| turn.reads.take()),
+                    answer,
+                };
+                let at = line.numbered.partition_point(|n| n.number < self.number);
+                line.numbered.insert(at, next);
             }
         }
         self.host.settle(line);
-        drop(turn);
+        drop((turn, unsent));
     }
 }
 
@@ -28030,6 +28031,55 @@ mod reply_order_tests {
             drop((line, queue));
             assert_eq!(wire.written_now().await, [1]);
         }
+    }
+
+    /// Whoever waits for room may take the line where it is woken: a reply's task
+    /// that its band's shutdown drops there gives its place up.
+    #[epics_macros_rs::epics_test]
+    async fn the_line_is_free_when_its_room_wakes_a_reply() {
+        use std::sync::atomic::AtomicBool;
+        let watch = |wire: &Wire| {
+            let [woken, free] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+            let (host, of) = (wire.tx.tx.host.clone(), (woken.clone(), free.clone()));
+            let waker = Waker::from(Arc::new(Meanwhile(move || {
+                of.1.store(host.replies.waiting.try_lock().is_some(), Ordering::Relaxed);
+                of.0.store(true, Ordering::Relaxed);
+            })));
+            let seen = move || [&woken, &free].map(|flag| flag.load(Ordering::Relaxed));
+            (waker, seen)
+        };
+
+        let wire = Wire::full().await;
+        wire.rpc(1);
+        wire.tx.tx.host.take_back(1);
+        let replies = &wire.tx.tx.host.replies;
+        let line = wire.fill_line();
+        let (reply, seen) = watch(&wire);
+        replies.held.room.register(&reply);
+        assert!(replies.make_room(2));
+        assert_eq!(seen(), [true, true], "room in the line");
+        drop(line);
+
+        let mut wire = Wire::new(8);
+        let (_before, turn) = (wire.read(), wire.read());
+        let reply = UnsentReply::Waiting(|_: &SrvTx| ExecReply::done(frame(1)), turn);
+        let of = AnswerKey {
+            sid: 1,
+            ioid: 1,
+            op: 1,
+        };
+        let tx = wire.tx.clone();
+        let (_, laid) = tx.reserve_reply(reply, Some(of)).await;
+        wire.queues = Wire::new(1).queues;
+        let _line = wire.fill_line();
+        let (reply, seen) = watch(&wire);
+        wire.tx.tx.host.replies.held.room.register(&reply);
+        drop(laid);
+        assert_eq!(
+            seen(),
+            [true, true],
+            "a reply laid in a line that has closed"
+        );
     }
 
     /// Another that is being encoded costs a reply no place in the line.

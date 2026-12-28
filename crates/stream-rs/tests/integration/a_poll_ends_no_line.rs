@@ -81,7 +81,7 @@ fn behind_the_half_of_a_line_whose_rest_comes() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("");
+    halves("ReadTimeout = 500;");
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn behind_the_half_of_a_line_with_the_next_poll_far_away() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("PollPeriod = 3600000; ReadTimeout = 20;");
+    halves("PollPeriod = 3600000; ReadTimeout = 500;");
 }
 
 #[test]

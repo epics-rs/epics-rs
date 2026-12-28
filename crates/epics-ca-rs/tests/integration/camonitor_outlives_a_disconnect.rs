@@ -5,11 +5,12 @@
 
 use std::net::{Ipv4Addr, UdpSocket};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::client::{CaClient, ConnectionEvent};
 use epics_ca_rs::server::CaServer;
 use fact_budget::FACT_BUDGET;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 async fn until(events: &mut broadcast::Receiver<ConnectionEvent>, wanted: ConnectionEvent) {
     while events.recv().await.expect("the channel lives") != wanted {}

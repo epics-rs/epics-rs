@@ -517,7 +517,7 @@ fn sniff(endpoints: Vec<BindEndpoint>, filters: &Arc<Filters>) {
             }));
         }
         if !filters.client_only {
-            let (tx, mut beacons) = tokio::sync::mpsc::channel(256);
+            let (tx, mut beacons) = epics_base_rs::runtime::sync::mpsc::channel(256);
             held.push(
                 manager
                     .on_beacon(Family::V4, ep.port, dests, &joins, tx)

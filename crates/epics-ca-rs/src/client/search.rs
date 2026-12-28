@@ -3861,7 +3861,7 @@ async fn fire_searches(
 /// behavior under TCP stall: bounded queue, drop excess, log + bump
 /// the metric so operators can see queue pressure. Lp #739789.
 fn ns_try_send(ns_tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) {
-    use tokio::sync::mpsc::error::TrySendError;
+    use epics_base_rs::runtime::sync::mpsc::error::TrySendError;
     match ns_tx.try_send(frame) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::context::{CacheAction, PvaClient};

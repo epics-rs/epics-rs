@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use epics_base_rs::runtime::sync::mpsc::UnboundedReceiver;
 use epics_pva_rs::ScalarType;
 use epics_pva_rs::client_native::CacheAction;
 use epics_pva_rs::client_native::context::PvaClient;
@@ -15,7 +16,6 @@ use epics_pva_rs::nt::NTScalar;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 const PV: &str = "CIRCUIT:PV";
 const HOLDER: &str = "CIRCUIT:HOLDER";
@@ -90,7 +90,7 @@ async fn circuits_across_a_restart(
         .build();
 
     let monitor = async |pv: &str| {
-        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, events) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let on_event = move |event| {
             let _ = tx.send(event);
         };

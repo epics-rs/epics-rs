@@ -6903,7 +6903,7 @@ ASG(NewGroup) {
         other: &str,
     ) -> (
         CaClient,
-        tokio::sync::mpsc::UnboundedReceiver<(PvWrite, Option<WriteDone>)>,
+        epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<(PvWrite, Option<WriteDone>)>,
         Vec<tokio::task::JoinHandle<()>>,
         UpstreamManager,
     ) {
@@ -6917,7 +6917,7 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream CA server"),
         );
-        let (writes, received) = tokio::sync::mpsc::unbounded_channel();
+        let (writes, received) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let hook: WriteHook = Arc::new(move |write, _ctx| {
             let writes = writes.clone();
             Box::pin(async move {
@@ -6973,7 +6973,7 @@ ASG(NewGroup) {
         use epics_base_rs::server::pv::PutStarted;
         use epics_ca_rs::protocol::ECA_PUTFAIL;
         let db = PvDatabase::new();
-        let (dones, mut taken) = tokio::sync::mpsc::unbounded_channel();
+        let (dones, mut taken) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let hook: WriteHook = Arc::new(move |_value, _ctx| {
             let dones = dones.clone();
             Box::pin(async move {
@@ -14437,10 +14437,10 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     mod client_reads {
         use super::*;
+        use epics_base_rs::runtime::sync::mpsc;
         use epics_ca_rs::protocol::*;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::sync::mpsc;
 
         async fn bounded<T>(what: &str, step: impl Future<Output = T>) -> T {
             tokio::time::timeout(fact_budget::FACT_BUDGET, step)

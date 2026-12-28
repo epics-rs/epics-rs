@@ -37,8 +37,9 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
 use crate::procserv::outlet::Outlet;

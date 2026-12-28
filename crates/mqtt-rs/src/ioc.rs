@@ -134,7 +134,7 @@ impl CommandHandler for MqttConfigHandler {
         // MQTT. Topic params themselves are created on demand when records bind.
         let overlay = take_pending_topics(&port_name);
 
-        let (publish_tx, publish_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (publish_tx, publish_rx) = epics_libcom_rs::runtime::sync::mpsc::unbounded_channel();
         // Shared broker-connection flag: the event loop is the sole writer, the
         // driver write path the reader (C parity: publish fails while
         // disconnected, mqttClient.cpp:70-72). Starts down until the first

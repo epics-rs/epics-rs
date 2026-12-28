@@ -62,7 +62,7 @@ fn fixture(pv_name: &str) -> (PvaServer, PvaClient) {
 }
 
 async fn next_event(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorConnEvent>,
+    rx: &mut epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<MonitorConnEvent>,
     what: &str,
 ) -> MonitorConnEvent {
     tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv())
@@ -77,7 +77,7 @@ async fn next_event(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raw_frames_handle_reports_upstream_loss_without_terminating() {
     let (server, client) = fixture("CONN:RAW:PV");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
 
     let handle = client
         .pvmonitor_raw_frames_handle(
@@ -128,7 +128,7 @@ async fn raw_frames_handle_reports_upstream_loss_without_terminating() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_handle_reports_upstream_loss_without_terminating() {
     let (server, client) = fixture("CONN:TYPED:PV");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
 
     let handle = client
         .pvmonitor_handle(
@@ -177,7 +177,7 @@ async fn typed_handle_reports_upstream_loss_without_terminating() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_departure_per_connect_no_disconnect_storm() {
     let (server, client) = fixture("CONN:ONCE:PV");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
 
     let _handle = client
         .pvmonitor_raw_frames_handle(
@@ -221,7 +221,7 @@ async fn one_departure_per_connect_no_disconnect_storm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_init_is_not_initialized() {
     let (_server, client) = fixture("CONN:REFUSED:PV");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let refused = epics_pva_rs::pv_request::PvRequestExpr::parse("record[_filter=notjson]")
         .expect("the request parses")
         .to_pv_field();
@@ -274,8 +274,8 @@ async fn a_removed_shared_pv_lets_its_monitor_reach_the_next_one() {
         .server_addr(server.tcp_addr())
         .timeout(fact_budget::FACT_BUDGET)
         .build();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (value_tx, mut value_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
+    let (value_tx, mut value_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let _handle = client
         .pvmonitor_handle(
             "CONN:SWAP:PV",
@@ -323,7 +323,7 @@ async fn close_disconnects_the_channels_of_every_server_of_the_source() {
             .server_addr(server.tcp_addr())
             .timeout(fact_budget::FACT_BUDGET)
             .build();
-        let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut edges) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let down = tx.clone();
         let watch = client
             .connect("CONN:TWO:PV")
@@ -346,7 +346,10 @@ async fn close_disconnects_the_channels_of_every_server_of_the_source() {
     }
 }
 
-async fn next_edge(rx: &mut tokio::sync::mpsc::UnboundedReceiver<bool>, what: &str) -> bool {
+async fn next_edge(
+    rx: &mut epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<bool>,
+    what: &str,
+) -> bool {
     tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv())
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))

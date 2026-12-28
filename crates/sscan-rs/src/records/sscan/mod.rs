@@ -36,7 +36,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName, WallTi
 use super::dbd_generated::{
     MENU_SSCAN_DSTATE, MENU_SSCAN_FAZE, MENU_SSCAN_PASM, SSCAN_DBADDR, SSCAN_FIELDS, SSCAN_NOACCESS,
 };
-use crate::rec_dyn_link::RecDynLink;
+use crate::rec_dyn_link::{Metadata, RecDynLink};
 
 /// C `#define VERSION 5.53`, stored into VERS by `init_record` pass 0.
 const VERSION: f64 = 5.53;
@@ -506,7 +506,13 @@ pub(crate) struct LinkPvt {
     pub lookup_time: Option<Instant>,
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
-    /// When the search callback last found the link.
+    /// The metadata the record's fields were last filled from, of the
+    /// connection the link has.
+    pub shown: Option<Metadata>,
+    /// C's `PV_OK` of the PV by this index, which a right taken away leaves
+    /// standing: see [`SscanRecord::in_use`].
+    pub in_use: bool,
+    /// When the search callback last found the link, since that connected.
     pub announced_at: Option<Instant>,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
     /// link not `useDynLinkAlways`), read by `dbGet`.
@@ -524,12 +530,17 @@ pub(crate) enum UserGet {
     Abandoned,
     /// An earlier get is out; this one is sent when it is answered.
     Again(usize),
+    /// Refused for want of the read right; sent again when the link's change.
+    Denied(usize),
     Answered(usize),
 }
 
 impl UserGet {
     fn is_waited_for(self) -> bool {
-        matches!(self, UserGet::Out(_) | UserGet::Again(_))
+        matches!(
+            self,
+            UserGet::Out(_) | UserGet::Again(_) | UserGet::Denied(_)
+        )
     }
 }
 
@@ -1093,7 +1104,7 @@ impl SscanRecord {
             DSTATE => self.dstate = u16_of(o, v)?,
             COPYTO => self.copyto = i32_of(o, v)?,
             _ if (PV0..PV0 + NUM_PVS).contains(&o) => self.pvn[o - PV0] = str_of(o, v)?,
-            _ if (NV0..NV0 + NUM_PVS).contains(&o) => self.nv[o - NV0] = u16_of(o, v)?,
+            _ if (NV0..NV0 + NUM_PVS).contains(&o) => self.set_nv(o - NV0, u16_of(o, v)?),
             _ if (POS0..DET0).contains(&o) => {
                 let (i, off) = ((o - POS0) / POS_SIZE, (o - POS0) % POS_SIZE);
                 match off {
@@ -1658,12 +1669,12 @@ impl SscanRecord {
         for i in 0..NUM_PVS {
             if is_blank(&self.pvn[i]) {
                 self.pvn[i] = PvString::default();
-                self.nv[i] = NO_PV;
+                self.set_nv(i, NO_PV);
             } else if !self.pvn[i].as_bytes().is_empty() {
-                self.nv[i] = PV_NC;
+                self.set_nv(i, PV_NC);
                 self.lookup_pv(own, i);
             } else {
-                self.nv[i] = NO_PV;
+                self.set_nv(i, NO_PV);
             }
         }
         self.dstate = dstate::UNPACKED;

@@ -51,8 +51,8 @@ pub struct Circuit {
     channels: BTreeMap<u32, Channel>,
     /// Its IOC takes no request.
     stalled: bool,
-    /// The names its IOC denies READ.
-    denied: Vec<&'static str>,
+    /// The [`Circuit::rights`] of the names its IOC denies one.
+    denied: Vec<(&'static str, u32)>,
     /// [`Server::mute`].
     mute: Vec<&'static str>,
 }
@@ -220,7 +220,7 @@ impl Server {
                     ch.creates += 1;
                     let behind = (self.behind_reconnect)
                         .filter(|&(name, _)| ch.creates > 1 && ch.name != name);
-                    frames.extend(rights(req.cid, if circuit.denies(req.cid) { 2 } else { 3 }));
+                    frames.extend(rights(req.cid, circuit.leaves(req.cid)));
                     reply.data_type = DbFieldType::Double as u16;
                     reply.count = 1;
                     reply.cid = req.cid;
@@ -245,7 +245,7 @@ impl Server {
                         }
                     };
                     let behind = std::mem::take(&mut ch.behind_monitor);
-                    frames.extend(if circuit.denies(req.cid) {
+                    frames.extend(if circuit.leaves(req.cid) & 1 == 0 {
                         refusal(&req, ECA_NORDACCESS)
                     } else {
                         answer(&req, first)
@@ -325,12 +325,12 @@ impl Server {
         Stall { server: self, ioc }
     }
 
-    /// The IOC of `name` denies READ to each of its channels made from now on,
-    /// one made again after a disconnect too. Other [`Circuit::rights`] hold
-    /// for the channel they are sent to.
-    pub fn deny(&self, name: &'static str) {
+    /// The IOC of `name` leaves each of its channels made from now on the
+    /// [`Circuit::rights`] `bits`, one made again after a disconnect too.
+    /// Others sent hold for the channel they are sent to.
+    pub fn leave(&self, name: &'static str, bits: u32) {
         let ioc = ioc_of(name.chars().next().expect("a name"));
-        self.circuits[ioc].lock().unwrap().denied.push(name);
+        self.circuits[ioc].lock().unwrap().denied.push((name, bits));
     }
 
     /// The IOC of `name` answers no control get of it from now on; see
@@ -340,6 +340,16 @@ impl Server {
         self.circuits[ioc].lock().unwrap().mute.push(name);
     }
 
+    /// The circuit of `name` once it made `channels`, each as often as it was
+    /// made again.
+    pub async fn made(&self, name: char, channels: u32) -> MutexGuard<'_, Circuit> {
+        self.when("made", name, |circuit| {
+            let made = circuit.channels.values().map(|ch| ch.creates).sum::<u32>();
+            (made < channels).then(|| format!("{channels} channels, but {made}"))
+        })
+        .await
+    }
+
     /// The circuit of `names` once `ready` holds for a channel of each.
     async fn once(
         &self,
@@ -347,19 +357,31 @@ impl Server {
         names: &str,
         ready: impl Fn(&Channel) -> bool,
     ) -> MutexGuard<'_, Circuit> {
-        let circuit = &self.circuits[ioc_of(names.chars().next().expect("a name"))];
-        let missing = || {
-            let circuit = circuit.lock().unwrap();
+        let first = names.chars().next().expect("a name");
+        self.when(what, first, |circuit| {
             let is_ready = |n: &char| circuit.named(n.encode_utf8(&mut [0; 4])).any(&ready);
-            names.chars().filter(|n| !is_ready(n)).collect::<String>()
-        };
+            let missing: String = names.chars().filter(|n| !is_ready(n)).collect();
+            (!missing.is_empty()).then_some(missing)
+        })
+        .await
+    }
+
+    /// The circuit of `name` once `missing` finds nothing.
+    async fn when(
+        &self,
+        what: &str,
+        name: char,
+        missing: impl Fn(&Circuit) -> Option<String>,
+    ) -> MutexGuard<'_, Circuit> {
+        let circuit = &self.circuits[ioc_of(name)];
+        let missing = || missing(&circuit.lock().unwrap());
         timeout(FACT_BUDGET, async {
-            while !missing().is_empty() {
+            while missing().is_some() {
                 self.changed.notified().await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("never {what}: {}", missing()));
+        .unwrap_or_else(|_| panic!("never {what}: {}", missing().unwrap_or_default()));
         circuit.lock().unwrap()
     }
 }
@@ -398,8 +420,10 @@ impl Circuit {
         self.channels.get_mut(&sid).expect("a channel")
     }
 
-    fn denies(&self, sid: u32) -> bool {
-        self.denied.contains(&self.channels[&sid].name.as_str())
+    fn leaves(&self, sid: u32) -> u32 {
+        let name = &self.channels[&sid].name;
+        let set = self.denied.iter().rev().find(|(denied, _)| denied == name);
+        set.map_or(3, |&(_, bits)| bits)
     }
 
     fn is_mute(&self, sid: u32) -> bool {
@@ -465,6 +489,7 @@ impl Circuit {
         frame.to_bytes().to_vec()
     }
 
+    /// `bits`: 1 to read, 2 to write.
     pub fn rights(&self, name: &str, bits: u32) -> Vec<u8> {
         self.cids(name).flat_map(|cid| rights(cid, bits)).collect()
     }

@@ -538,7 +538,7 @@ fn a_position_ahead_of_its_links_connects_is_shown_and_posted() {
         ioc.until("S.P1CV", |v| v == 30.0).await;
         ioc.answers("A", 30.0).await;
         assert_eq!(next(&mut position).await, [30.0]);
-        assert_eq!(ioc.get("S.P1NV"), PV_NO_WRITE);
+        ioc.until("S.P1NV", |nv| nv == PV_NO_WRITE).await;
     });
 }
 

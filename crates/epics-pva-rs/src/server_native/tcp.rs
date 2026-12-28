@@ -27780,11 +27780,20 @@ mod reply_order_tests {
     }
 
     /// The read looks while the monitor has its turn, and nothing is queued yet.
-    /// What takes its value at its turn is newer than the read.
+    /// What takes its value at its turn is newer than the read. Once so much is
+    /// written, one of another name is not waited for.
     #[epics_macros_rs::epics_test]
     async fn an_answer_waits_for_the_update_whose_turn_it_is() {
-        for places_posts in [true, false] {
+        for (name, places_posts, written, waits) in [
+            ("", true, 0, true),
+            ("", false, 0, false),
+            ("", true, OTHER_NAMES_BYTES, true),
+            ("other", true, 0, true),
+            ("other", true, OTHER_NAMES_BYTES, false),
+        ] {
             let mut wire = Wire::new(8);
+            let stat = crate::server_native::peers::ChannelStat::new(name.into());
+            let reads_of = std::mem::replace(&mut wire.tx.stat, stat);
             let (post, mut posts) = mpsc::unbounded_channel();
             let (reads, read) = std::sync::mpsc::channel::<ReplyTurn>();
             let (came, seen) = std::sync::mpsc::channel();
@@ -27799,11 +27808,14 @@ mod reply_order_tests {
                 (task, post)
             });
             let (_monitor, post) = opened.await;
+            wire.tx.stat = reads_of;
             assert_eq!(wire.written_now().await, [1]);
             post.send(()).unwrap();
             reads.send(wire.read()).unwrap();
+            let host = &wire.tx.tx.host;
+            host.written.fetch_add(written, Ordering::Relaxed);
             assert_eq!(wire.written_now().await, [2]);
-            assert_eq!(seen.try_recv(), Ok(!places_posts));
+            assert_eq!(seen.try_recv(), Ok(!waits), "{name} {written}");
         }
     }
 

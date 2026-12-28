@@ -2538,7 +2538,7 @@ pub(super) mod tests {
     /// the pieces it is done with: a read that finds none waiting comes after
     /// everything the connection does with the one before.
     struct Pieces {
-        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        rx: epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Vec<u8>>,
         read: usize,
         consumed: tokio::sync::watch::Sender<usize>,
     }
@@ -2569,7 +2569,7 @@ pub(super) mod tests {
     /// A connection fed through [`Pieces`], on a [`ManualClock`].
     struct PieceFed {
         clock: Arc<crate::liveness_clock::ManualClock>,
-        pieces: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        pieces: epics_base_rs::runtime::sync::mpsc::UnboundedSender<Vec<u8>>,
         consumed: tokio::sync::watch::Receiver<usize>,
         sent: usize,
         conn: tokio::task::JoinHandle<PvaResult<()>>,
@@ -2578,7 +2578,7 @@ pub(super) mod tests {
     impl PieceFed {
         fn start(config: PvaServerConfig) -> PieceFed {
             let clock = Arc::new(crate::liveness_clock::ManualClock::default());
-            let (pieces, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (pieces, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let consumed = tokio::sync::watch::Sender::new(0);
             let watching = consumed.subscribe();
             let init = ConnInit {

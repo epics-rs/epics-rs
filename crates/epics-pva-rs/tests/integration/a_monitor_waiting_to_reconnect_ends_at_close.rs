@@ -33,7 +33,7 @@ async fn a_monitor_waiting_to_reconnect_ends_at_close() {
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
         let client = server.client_config();
 
-        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut events) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let session = tokio::spawn({
             let client = client.clone();
             async move {

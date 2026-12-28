@@ -101,8 +101,10 @@ impl<T> CommandReceiver<T> {
     /// Poll for the next command without awaiting.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         self.0.try_recv().map_err(|e| match e {
-            tokio::sync::mpsc::error::TryRecvError::Empty => TryRecvError::Empty,
-            tokio::sync::mpsc::error::TryRecvError::Disconnected => TryRecvError::Disconnected,
+            epics_libcom_rs::runtime::sync::mpsc::error::TryRecvError::Empty => TryRecvError::Empty,
+            epics_libcom_rs::runtime::sync::mpsc::error::TryRecvError::Disconnected => {
+                TryRecvError::Disconnected
+            }
         })
     }
 }

@@ -31,7 +31,7 @@ async fn ends_denied(deny: impl AsyncFn(&PvDatabase)) {
         .server_addr(server.tcp_addr())
         .timeout(FACT_BUDGET)
         .build();
-    let (seen, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut updates) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = tokio::spawn(async move {
         client
             .pvmonitor_events(PV, None, MonitorEventMask::default(), move |event| {

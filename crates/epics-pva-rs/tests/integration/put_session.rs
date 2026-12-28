@@ -11,8 +11,9 @@
 
 use std::io::Cursor;
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 use epics_pva_rs::client_native::context::{CacheAction, PvaClient};
 use epics_pva_rs::client_native::ops_v2::{PutError, encode_pv_request_value};

@@ -105,7 +105,7 @@ async fn an_init_ending_the_stream_without_a_type_finishes() {
         .timeout(FACT_BUDGET)
         .build();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let handle = client
         .pvmonitor_handle(
             "NULL:PV",

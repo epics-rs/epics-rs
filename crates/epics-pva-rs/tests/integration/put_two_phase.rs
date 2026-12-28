@@ -50,7 +50,7 @@ fn value_of(v: &PvField) -> f64 {
 }
 
 async fn next_conn_event(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorConnEvent>,
+    rx: &mut epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<MonitorConnEvent>,
 ) -> MonitorConnEvent {
     tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await
@@ -157,7 +157,7 @@ async fn commit_on_a_lost_circuit_is_disconnected_not_requeued() {
     let (pv, _) = mailbox(1.5);
     let server = serve(pv.clone());
     let client = server.client_config();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let _watch = client
         .pvmonitor_handle(
             "TP:VAL",

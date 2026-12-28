@@ -678,8 +678,8 @@ async fn self_reaching_gateway(
     watched: &'static str,
 ) -> (
     MultiTenantPvaGateway,
-    tokio::sync::mpsc::UnboundedSender<Seen>,
-    tokio::sync::mpsc::UnboundedReceiver<Seen>,
+    epics_base_rs::runtime::sync::mpsc::UnboundedSender<Seen>,
+    epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Seen>,
 ) {
     let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -709,7 +709,7 @@ async fn self_reaching_gateway(
         .expect("gateway starts");
     let stserver = gw.downstream("stserver").expect("stserver");
     let stserver = SocketAddr::from((Ipv4Addr::LOCALHOST, stserver.config().udp_port));
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let seen = tx.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];

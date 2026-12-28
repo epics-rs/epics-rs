@@ -68,7 +68,7 @@ async fn a_single_record_and_a_group_answer_as_softiocpvx() {
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
             };
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let sub = client
                 .pvmonitor_handle_from(
                     "A",

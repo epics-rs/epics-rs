@@ -98,6 +98,7 @@ struct ChannelIntake {
 struct Shown {
     connection: Option<Connect>,
     handlers: Vec<NetworkCalls<Connection>>,
+    access: Vec<NetworkCalls<(bool, bool)>>,
 }
 
 impl ChannelIntake {
@@ -119,6 +120,13 @@ impl ChannelIntake {
         let change = match (std::mem::replace(&mut shown.connection, now), now) {
             (None, Some(connect)) => Connection::Connected(connect),
             (Some(_), None) => Connection::Disconnected,
+            (Some(was), Some(now)) if was.access != now.access => {
+                shown.access.retain(|handler| !handler.ended());
+                for handler in &shown.access {
+                    handler.call(circuit, now.access);
+                }
+                return;
+            }
             _ => return,
         };
         shown.handlers.retain(|handler| !handler.ended());
@@ -198,6 +206,16 @@ impl ClientChannel for NetChannel {
     ) -> Result<ClientSubscription, String> {
         let (subscription, calls) = self.events.network_callback(handler)?;
         self.intake.add_handler(calls);
+        let channel = self.channel.clone();
+        Ok(ClientSubscription::new((subscription, channel)))
+    }
+
+    fn subscribe_access(
+        &self,
+        handler: Box<dyn Fn((bool, bool)) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        let (subscription, calls) = self.events.network_callback(handler)?;
+        self.intake.shown.lock().access.push(calls);
         let channel = self.channel.clone();
         Ok(ClientSubscription::new((subscription, channel)))
     }

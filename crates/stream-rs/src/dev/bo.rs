@@ -38,6 +38,19 @@ fn c_str(s: &[u8]) -> &[u8] {
     &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
 }
 
+/// The state whose name the input is.
+fn scan_state(io: &StreamIo<'_>, bo: &BoRecord, format: &Format<'_>) -> Option<i64> {
+    let mut buffer = [0u8; ZNAM_SIZE];
+    if io.scanf_string(format, &mut buffer) == ERROR as isize {
+        return None;
+    }
+    let buffer = c_str(&buffer);
+    [&bo.znam, &bo.onam]
+        .iter()
+        .position(|name| c_str(name.as_bytes()) == buffer)
+        .map(|state| state as i64)
+}
+
 fn read_data(
     io: &StreamIo<'_>,
     record: &mut dyn Record,
@@ -64,20 +77,10 @@ fn read_data(
                 return ERROR;
             }
         }
-        Dbf::String => {
-            let mut buffer = [0u8; ZNAM_SIZE];
-            if io.scanf_string(format, &mut buffer) == ERROR as isize {
-                return ERROR;
-            }
-            let buffer = c_str(&buffer);
-            if c_str(bo.znam.as_bytes()) == buffer {
-                val = 0;
-            } else if c_str(bo.onam.as_bytes()) == buffer {
-                val = 1;
-            } else {
-                return ERROR;
-            }
-        }
+        Dbf::String => match scan_state(io, bo, format) {
+            Some(state) => val = state,
+            None => return ERROR,
+        },
         _ => return ERROR,
     }
     bo.val = (val != 0) as u16;
@@ -152,6 +155,13 @@ impl StreamRecordType for Bo {
             write_data: Some(write_data),
             map_error: false,
         }
+    }
+
+    fn takes_input(&self, io: &StreamIo<'_>, record: &mut dyn Record, format: &Format<'_>) -> bool {
+        if format.type_ == Dbf::String {
+            return scan_state(io, bo(record), format).is_some();
+        }
+        io.skip_values(format, 1, ZNAM_SIZE)
     }
 
     fn is_output(&self) -> bool {

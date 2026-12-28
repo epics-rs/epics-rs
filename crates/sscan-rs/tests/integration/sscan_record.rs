@@ -558,6 +558,74 @@ record(sscan, "S") {
     assert_eq!(f64_of(&db, "S.P1DV"), 4.0);
 }
 
+/// In a 1D ARRAY scan the places are those of the scan itself, from the start
+/// and out of the table too, and an array readback's as far as it reaches.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_of_an_array_goes_to_the_place_driven_to() {
+    const SEEN: usize = 5;
+    let arrays = format!(
+        r#"record(waveform, "W") {{ field(FTVL, "FLOAT") field(NELM, "{POINTS}") }}
+record(waveform, "ENCODER") {{ field(FTVL, "DOUBLE") field(NELM, "{POINTS}") }}
+record(waveform, "SHORT") {{ field(FTVL, "DOUBLE") field(NELM, "{SEEN}") }}
+"#
+    );
+    let scan = features(
+        r#"field(R2PV, "time") field(R3PV, "ENCODER") field(R4PV, "SHORT")
+           field(D01PV, "W") field(ACQT, "1D ARRAY")"#,
+    );
+    let db = ioc(&format!("{arrays}{scan}")).await;
+    let links = ["P1NV", "P2NV", "P3NV", "P4NV", "R3NV", "R4NV", "D01NV"];
+    connected(&db, "S", &links).await;
+    let encoders: Vec<f64> = (0..POINTS).map(|j| 300.0 + 3.0 * j as f64).collect();
+    put_field(
+        &db,
+        "ENCODER",
+        "VAL",
+        EpicsValue::DoubleArray(encoders.clone().into()),
+    )
+    .await;
+    for mode in [LINEAR, TABLE, FLY] {
+        let seen: Vec<f64> = (0..SEEN).map(|j| 70.0 + planned(3, j, mode)).collect();
+        put_field(
+            &db,
+            "SHORT",
+            "VAL",
+            EpicsValue::DoubleArray(seen.clone().into()),
+        )
+        .await;
+        for feature in FEATURES {
+            let data = (0..POINTS).map(|j| {
+                let x = j as f64 - AT as f64;
+                let peak = (-x * x / 2.0).exp();
+                let edge = 1.0 / (1.0 + (-x).exp());
+                match feature {
+                    VALLEY => -peak as f32,
+                    RISING_EDGE => edge as f32,
+                    FALLING_EDGE => -edge as f32,
+                    _ => peak as f32,
+                }
+            });
+            let data: Vec<f32> = data.collect();
+            put_field(&db, "W", "VAL", EpicsValue::FloatArray(data.into())).await;
+            let ends = ends(&db, mode, feature).await;
+            let place = |i| planned(i, AT, mode);
+            let places = [place(0), 50.0 + place(1), encoders[AT], 70.0 + place(3)];
+            let case = format!("mode {mode}, feature {feature}");
+            assert_near(ends, places, &case);
+            // The plots stay on the axis they have.
+            for axis in ["S.P1", "S.P2"] {
+                let field = |name| f64_of(&db, &format!("{axis}{name}"));
+                let (first, step) = (field("SP"), field("SI"));
+                let steps: Vec<f64> = (0..POINTS).map(|j| first + j as f64 * step).collect();
+                assert_eq!(arr(&db, &format!("{axis}RA"), POINTS), steps, "{case}");
+            }
+            assert_eq!(arr(&db, "S.P3RA", POINTS), encoders, "{case}");
+            let padded = [&seen[..], &[0.0; POINTS - SEEN]].concat();
+            assert_eq!(arr(&db, "S.P4RA", POINTS), padded, "{case}");
+        }
+    }
+}
+
 /// An array detector's data is read with a get the scan waits for. C counts
 /// the get only when queueing it fails, so the scan reads whatever the
 /// link's monitor last delivered.

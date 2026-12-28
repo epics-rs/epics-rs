@@ -685,12 +685,13 @@ impl SscanRecord {
         for i in 0..NUM_POS {
             let li = R1_IN + i;
             let (sp, si) = (self.pos[i].sp, self.pos[i].si);
+            let mut seen = Vec::new();
             if self.lpvt[li].nelem > 1 {
                 if self.nv[li] == PV_OK {
-                    let v = self.input_get(own, li, DbFieldType::Double, npts);
-                    let n = v.len();
+                    seen = self.input_get(own, li, DbFieldType::Double, npts);
+                    let n = seen.len();
                     let buf = &mut self.pos_buf[i][fill];
-                    buf[..n].copy_from_slice(&v);
+                    buf[..n].copy_from_slice(&seen);
                     buf[n..npts].fill(0.0);
                 } else {
                     for (j, x) in self.pos_buf[i][fill][..npts].iter_mut().enumerate() {
@@ -704,7 +705,17 @@ impl SscanRecord {
             } else {
                 continue;
             }
-            self.place[i][..npts].copy_from_slice(&self.pos_buf[i][fill][..npts]);
+            let q = &self.pos[i];
+            for (j, place) in self.place[i][..npts].iter_mut().enumerate() {
+                let at = match q.sm {
+                    SM_TABLE => self.pa[i][j],
+                    _ => sp + j as f64 * si,
+                };
+                *place = match seen.get(j) {
+                    Some(v) => *v,
+                    None => q.driven_to(at).unwrap_or(at),
+                };
+            }
         }
 
         let add = self.acqm == ACQM_ADD || (self.acqm == ACQM_ACC && self.prev_acqm == ACQM_ACC);

@@ -65,8 +65,12 @@ fn with_ioc(records: &str, protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
 }
 
 fn with_settings(protocol: &str) -> String {
-    format!("Terminator = LF; PollPeriod = 100000; {protocol}")
+    format!("Terminator = LF; {TIMES} {protocol}")
 }
+
+/// None of them runs out unless the scene says its own.
+const TIMES: &str = "PollPeriod = 100000; LockTimeout = 100000; WriteTimeout = 100000; \
+    ReplyTimeout = 100000; ReadTimeout = 100000;";
 
 /// What the device has got.
 fn wire(ioc: &Ioc) -> String {
@@ -282,7 +286,7 @@ fn listens(ioc: &Ioc) {
 
 /// No line is lost to the output of the `@init`, whatever ends the lines.
 fn a_line_in_the_cycle_behind_a_reconnect(protocol: &str, eos: &[u8]) {
-    let protocol = format!("PollPeriod = 100000; {protocol}");
+    let protocol = format!("{TIMES} {protocol}");
     test_block_on(async {
         let ioc = ioc(&protocol, CYCLE, true, |_| {}).await;
         ioc.driver(Ioc::port_idle);
@@ -335,8 +339,8 @@ fn old_lines_in_the_cycle_without_an_init() {
         return;
     }
     test_block_on(async {
-        let protocol = "PollPeriod = 100000; p { in \"%s\"; }";
-        let ioc = ioc(protocol, CYCLE, true, |_| {}).await;
+        let protocol = format!("{TIMES} p {{ in \"%s\"; }}");
+        let ioc = ioc(&protocol, CYCLE, true, |_| {}).await;
         ioc.driver(Ioc::port_idle);
         asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
         listens(&ioc);
@@ -633,7 +637,7 @@ impl Ends {
     fn settings(self, protocol: &str) -> String {
         match self {
             Ends::OfProtocol => with_settings(protocol),
-            Ends::OfPort => format!("OutTerminator = LF; PollPeriod = 100000; {protocol}"),
+            Ends::OfPort => format!("OutTerminator = LF; {TIMES} {protocol}"),
         }
     }
 }
@@ -1111,8 +1115,9 @@ fn a_pause_behind_a_line_the_init_refuses() {
     if crate::common::ran_in_own_process() {
         return;
     }
+    let run = "ReadTimeout = 100; in \"%s\"; event(4) 100000;";
     let init = "@init { event(4) 100000; in \"HELLO\"; out \"S\"; }";
-    behind_a_line(Ends::OfPort, init, async |ioc| {
+    behind_the_first(Ends::OfPort, run, init, async |ioc| {
         let data = b"QTIMEOUT|HELLO\n".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         ioc.driver(reconnect);
@@ -1193,7 +1198,9 @@ fn a_line_left_open_during_a_run_and_a_new_one() {
         in_the_cycle(|port| comes(port, "4\n5"));
         ends_with(ioc, "1", "1").await;
         ends_with(ioc, "2", "2").await;
+        piece(ioc, "\n");
         ends_with(ioc, "4", "3").await;
+        ends_with(ioc, "5", "4").await;
         sent(ioc, "I I");
     });
 }
@@ -1258,10 +1265,9 @@ fn lines_before_an_init_that_takes_long() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "OutTerminator = LF; PollPeriod = 100000; \
-        p { in \"%s\"; @init { out \"I\"; wait 1500; } }";
+    let protocol = Ends::OfPort.settings("p { in \"%s\"; @init { out \"I\"; wait 1500; } }");
     test_block_on(async {
-        let ioc = ioc(protocol, IO_INTR, true, |_| {}).await;
+        let ioc = ioc(&protocol, IO_INTR, true, |_| {}).await;
         polls(&ioc);
         ioc.driver(Ioc::port_idle);
         asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
@@ -1277,10 +1283,9 @@ fn a_new_connection_makes_no_room_for_more() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "OutTerminator = LF; PollPeriod = 100000; \
-        p { in \"%s%*s\"; @init { out \"I\"; } }";
+    let protocol = Ends::OfPort.settings("p { in \"%s%*s\"; @init { out \"I\"; } }");
     test_block_on(async {
-        let ioc = ioc(protocol, IO_INTR, true, |_| {}).await;
+        let ioc = ioc(&protocol, IO_INTR, true, |_| {}).await;
         polls(&ioc);
         ioc.driver(Ioc::port_idle);
         asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
@@ -3490,11 +3495,11 @@ fn a_line_begun_with_no_reply_timeout() {
 }
 
 /// `H` has the bus as the `@init` is owed; `begin` comes before its output.
-fn begun_before_the_lock(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+fn begun_before_the_lock(ends: Ends, times: &str, init: &str, go: impl AsyncFnOnce(&Ioc)) {
     let records = format!("{IO_INTR} {H}");
     let protocol = format!(
         "h {{ out \"H\"; event(5) 100000; }}
-         p {{ in \"%s\"; @init {{ out \"F\"; {init} }} }}"
+         p {{ {times} in \"%s\"; @init {{ out \"F\"; {init} }} }}"
     );
     with_lines_and(ends, &records, &protocol, async |ioc| {
         no_auto_connect(ioc);
@@ -3512,7 +3517,7 @@ fn begun_before_the_lock(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
 }
 
 fn a_line_before_the_lock(ends: Ends) {
-    begun_before_the_lock(ends, "", async |ioc| {
+    begun_before_the_lock(ends, "", "", async |ioc| {
         piece(ioc, "\n");
         release(ioc);
     });
@@ -3546,7 +3551,8 @@ fn a_line_that_ends_before_the_lock(ends: Ends) {
 }
 
 fn a_line_that_ends_behind_the_output(ends: Ends) {
-    begun_before_the_lock(ends, "event(4) 100000;", async |ioc| {
+    let times = "ReadTimeout = 100;";
+    begun_before_the_lock(ends, times, "event(4) 100000;", async |ioc| {
         release(ioc);
         sent(ioc, "F H F");
         at_the_init(ioc);
@@ -3556,7 +3562,7 @@ fn a_line_that_ends_behind_the_output(ends: Ends) {
 }
 
 fn a_line_that_ends_behind_the_init(ends: Ends) {
-    begun_before_the_lock(ends, "", async |ioc| {
+    begun_before_the_lock(ends, "", "", async |ioc| {
         release(ioc);
         sent(ioc, "F H F");
         polls(ioc);
@@ -3817,7 +3823,7 @@ fn hears_in_a_read_without_end(
     then: impl AsyncFnOnce(&Ioc),
 ) {
     let (run, init) = ("in \"%s\";", "@init { in \"HELLO\"; }");
-    let run = format!("ReplyTimeout = 100000; {run}");
+    let run = format!("ReadTimeout = 100; {run}");
     hears(ends, &run, init, async |ioc, reload| {
         reload.output();
         listens(ioc);

@@ -710,7 +710,7 @@ impl SscanRecord {
                 let q = &mut self.pos[i];
                 let old = q.dv;
                 q.at = if q.sm == SM_LINEAR {
-                    q.at + q.si
+                    q.stepped(q.at, 1.0, self.npts)
                 } else {
                     q.driven_to(self.pa[i][cpt]).unwrap_or(q.at)
                 };

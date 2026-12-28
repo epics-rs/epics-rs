@@ -833,7 +833,10 @@ impl SscanRecord {
     pub(super) fn planned_position(&self, i: usize, j: usize) -> Option<f64> {
         let q = &self.pos[i];
         match q.sm {
-            SM_LINEAR => q.driven_to(q.sp).map(|sp| sp + j as f64 * q.si),
+            SM_LINEAR => {
+                let first = q.driven_to(q.sp);
+                first.map(|sp| q.stepped(sp, j as f64, self.npts))
+            }
             SM_TABLE => q.driven_to(self.pa[i][j]),
             SM_FLY => q.driven_to(if j == 0 { q.sp } else { q.ep }),
             _ => Some(0.0),

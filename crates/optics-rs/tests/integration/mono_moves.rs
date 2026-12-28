@@ -2639,7 +2639,9 @@ impl Scene {
         loop {
             self.request(&r, 11.0).await;
             r.idle().await;
+            // The program's 0.1 s run from where it began to wait, behind `from`.
             let from = task::Instant::now();
+            r.idle().await;
             r.put(self.prog.put, 1.0).await;
             r.put(self.prog.e, e).await;
             // not-a-wait: whether both came within the program's 0.1 s.
@@ -4859,7 +4861,9 @@ impl Scene {
             self.put_to(&r, 10.0).await;
             self.request(&r, 11.0).await;
             r.idle().await;
-            let stands = task::Instant::now();
+            // The program's 0.1 s run from where it began to wait, behind `from`.
+            let from = task::Instant::now();
+            r.idle().await;
             r.put(self.prog.put, 1.0).await;
             // The program does not tell the order of two it hears in one look. It
             // answers OperAck behind the one that finds Put.
@@ -4867,7 +4871,7 @@ impl Scene {
             r.until("OperAck taken", |r| r.f(r.prog.ack) == 0.0).await;
             self.stop(&r).await;
             // not-a-wait: whether the STOP came in that time; if not, once more.
-            in_time = stands.elapsed() < Duration::from_millis(50);
+            in_time = from.elapsed() < Duration::from_millis(50);
             r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             r.rests().await;
         }

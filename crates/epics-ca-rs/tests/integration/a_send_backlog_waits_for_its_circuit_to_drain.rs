@@ -13,6 +13,8 @@
 
 #![cfg(feature = "client-core")]
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -73,7 +75,7 @@ struct Mock {
     answering: Arc<RwLock<bool>>,
     writes: Arc<AtomicUsize>,
     healthy_writes: Arc<AtomicUsize>,
-    healthy_end: Arc<Mutex<Option<std::time::Instant>>>,
+    healthy_end: Arc<Mutex<Option<Duration>>>,
     reads: Arc<AtomicUsize>,
     asks: std::sync::mpsc::Sender<Ask>,
     circuit_port: u16,
@@ -230,12 +232,13 @@ impl Mock {
         }
     }
 
-    /// The writes of the healthy circuit and when it ended, once it has.
-    async fn healthy_ended(&self) -> (usize, std::time::Instant) {
+    /// The writes of the healthy circuit and the longest its server stood
+    /// between two passes, once it has ended.
+    async fn healthy_ended(&self) -> (usize, Duration) {
         timeout(FACT_BUDGET, async {
             loop {
-                if let Some(at) = *self.healthy_end.lock().unwrap() {
-                    return (self.healthy_writes.load(Ordering::SeqCst), at);
+                if let Some(held_up) = *self.healthy_end.lock().unwrap() {
+                    return (self.healthy_writes.load(Ordering::SeqCst), held_up);
                 }
                 epics_libcom_rs::runtime::task::sleep(Duration::from_millis(5)).await;
             }
@@ -262,7 +265,7 @@ struct Circuit {
     answering: Arc<RwLock<bool>>,
     writes: Arc<AtomicUsize>,
     healthy_writes: Arc<AtomicUsize>,
-    healthy_end: Arc<Mutex<Option<std::time::Instant>>>,
+    healthy_end: Arc<Mutex<Option<Duration>>>,
     reads: Arc<AtomicUsize>,
     asked: Arc<Mutex<std::sync::mpsc::Receiver<Ask>>>,
     /// Sends an echo, which answers a probe, on each pass that reads nothing.
@@ -277,18 +280,27 @@ impl Circuit {
     /// The circuit read and written through `stream`, which runs on
     /// [`polled`] `socket`.
     fn serve_over(self, socket: &TcpStream, stream: impl Read + Write) {
-        if self.serve_to_its_end(socket, stream) {
-            *self.healthy_end.lock().unwrap() = Some(std::time::Instant::now());
+        let mut held_up = Duration::ZERO;
+        if self.serve_to_its_end(socket, stream, &mut held_up) {
+            *self.healthy_end.lock().unwrap() = Some(held_up);
         }
     }
 
     /// Whether the circuit that ended was the healthy one.
-    fn serve_to_its_end(&self, socket: &TcpStream, mut stream: impl Read + Write) -> bool {
+    fn serve_to_its_end(
+        &self,
+        socket: &TcpStream,
+        mut stream: impl Read + Write,
+        held_up: &mut Duration,
+    ) -> bool {
+        let mut passed = std::time::Instant::now();
         let mut pending = Vec::new();
         let mut chunk = vec![0u8; 1 << 16];
         let mut subscription = None;
         let mut healthy = false;
         while !self.halt.load(Ordering::SeqCst) {
+            *held_up = passed.elapsed().max(*held_up);
+            passed = std::time::Instant::now();
             let answering = self.answering.read().unwrap();
             if !healthy && !*answering {
                 drop(answering);
@@ -956,15 +968,42 @@ async fn overfill_healthy(healthy: &CaChannel, stuck: &[CaChannel]) -> usize {
 const SHORT_TMO: &str = "2";
 const LIMIT: Duration = Duration::from_secs(2);
 
+/// How long each thread of this process has waited for a processor so far.
+/// Only Linux tells, and of a wait only once it is over.
+fn waits_for_a_processor() -> HashMap<OsString, Duration> {
+    std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|thread| {
+            let stat = std::fs::read_to_string(thread.path().join("schedstat")).ok()?;
+            let nanos = stat.split_whitespace().nth(1)?.parse().ok()?;
+            Some((thread.file_name(), Duration::from_nanos(nanos)))
+        })
+        .collect()
+}
+
+/// Whether another thread of this process has a processor or waits for one.
+fn another_runs() -> bool {
+    let own = std::fs::read_link("/proc/thread-self").unwrap_or_default();
+    std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|thread| Some(thread.file_name().as_os_str()) != own.file_name())
+        .filter_map(|thread| std::fs::read_to_string(thread.path().join("stat")).ok())
+        .any(|stat| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('R')))
+}
+
 /// What one circuit waits for must not be added to what another does, and
 /// must not take a healthy one's puts. `stick` has the servers of `stuck`
 /// circuits take no more; `end` ends the client, `false` if that never ends.
 ///
 /// The client gives up a healthy circuit too, puts and all, once a send on it
 /// has waited `LIMIT`, which a machine that holds the test up can make it do.
-/// No send waits longer than the circuit lasts from its first put on, so puts
-/// lost on one that ended sooner are the client's fault, and a loss on one
-/// that lasted longer says nothing: the run is taken again.
+/// Either end can be what stood, so a run that loses puts is taken again only
+/// if one of them was seen to stand for half of that: the circuit's server
+/// between two passes, or a thread without a processor.
 async fn ends_inside_its_bound(
     ports: [u16; 2],
     stuck: u8,
@@ -977,29 +1016,43 @@ async fn ends_inside_its_bound(
         let port = mock.circuit_port;
         let (client, circuits, healthy) = stuck_and_healthy(&mock, stuck).await;
         stick(&circuits, port).await;
-        let first_put = std::time::Instant::now();
+        let before = waits_for_a_processor();
         let given = overfill_healthy(&healthy, &circuits).await;
         let bound = bound_past_stuck_servers(&client);
         let started = epics_libcom_rs::runtime::task::Instant::now();
         let ended = end(client, port).await;
         let took = started.elapsed();
-        let (arrived, last) = mock.healthy_ended().await;
+        assert!(ended && took < bound, "{took:?} of {bound:?}");
+        let (arrived, held_up) = mock.healthy_ended().await;
         mock.stop();
 
-        assert!(ended && took < bound, "{took:?} of {bound:?}");
         if arrived == given {
             return;
         }
-        let lasted = last - first_put;
+        timeout(FACT_BUDGET, async {
+            while another_runs() {
+                epics_libcom_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every thread gets a processor inside the budget");
+        let starved = waits_for_a_processor()
+            .into_iter()
+            .map(|(thread, wait)| {
+                wait.saturating_sub(before.get(&thread).copied().unwrap_or_default())
+            })
+            .max()
+            .unwrap_or_default();
+        let stood = format!("its server stood {held_up:?}, a thread {starved:?}");
         assert!(
-            lasted >= LIMIT,
-            "{arrived} of {given} puts of the healthy circuit arrive, in {lasted:?}"
+            arrived < given && held_up.max(starved) >= LIMIT / 2,
+            "{arrived} of {given} puts of the healthy circuit arrive, {stood}"
         );
-        println!("taken again: {arrived} of {given} puts arrive, in {lasted:?}");
+        println!("taken again: {arrived} of {given} puts arrive, {stood}");
         // Ends before the runner does, which would lose the lines above.
         assert!(
             begun.elapsed() < FACT_BUDGET,
-            "every run loses puts of the healthy circuit, {LIMIT:?} or more after the first"
+            "every run is held up and loses puts of the healthy circuit"
         );
     }
 }

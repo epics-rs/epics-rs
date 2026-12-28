@@ -1153,6 +1153,27 @@ async fn a_newer_setpoint_replaces_a_move_cut_off() {
 async fn a_request_cut_off_ends_at(
     at: [u8; 2],
     before: Option<&str>,
+    request: (&str, f64),
+    outages: &[&[(&str, f64)]],
+    want: [f64; 2],
+) {
+    a_request_cut_at(CA_PROTO_WRITE, at, before, request, outages, want).await;
+}
+
+/// A refused request puts nothing: its pass is cut at the first blade read.
+async fn a_refused_request_cut_off_ends_at(
+    at: [u8; 2],
+    request: (&str, f64),
+    in_outage: &[(&str, f64)],
+    want: [f64; 2],
+) {
+    a_request_cut_at(CA_PROTO_READ_NOTIFY, at, None, request, &[in_outage], want).await;
+}
+
+async fn a_request_cut_at(
+    command: u16,
+    at: [u8; 2],
+    before: Option<&str>,
     (request, value): (&str, f64),
     outages: &[&[(&str, f64)]],
     want: [f64; 2],
@@ -1177,13 +1198,13 @@ async fn a_request_cut_off_ends_at(
     }
     let first = f64_of(&f.ioc, "F:f:Fi1:Transmission").await;
     let relative = request == "TransmissionSetpoint";
-    line.cut_at(CA_PROTO_WRITE, 1);
+    line.cut_at(command, 1);
     change(request, if relative { value * first } else { value }).await;
     for (nth, changes) in outages.iter().enumerate() {
         if nth > 0 {
             let before = f64_of(&f.ioc, "F:tables").await;
             line.mend();
-            line.cut_at(CA_PROTO_WRITE, 1);
+            line.cut_at(command, 1);
             assert!(once(async || f64_of(&f.ioc, "F:tables").await > before).await);
         }
         assert!(is_in(&f, "init").await);
@@ -1294,40 +1315,20 @@ async fn new_transmissions_in_the_outage_choose_no_other_blades() {
 #[epics_base_rs::epics_test]
 async fn an_invalid_mask_cut_off_puts_no_blade_back() {
     let moved: &[_] = &[("Fi2:Set", 0.0)];
-    a_request_cut_off_ends_at(
-        [0, 1],
-        None,
-        ("FilterMaskSetpoint", 16.0),
-        &[moved],
-        [0.0; 2],
-    )
-    .await;
+    a_refused_request_cut_off_ends_at([0, 1], ("FilterMaskSetpoint", 16.0), moved, [0.0; 2]).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_step_up_too_many_cut_off_puts_no_blade_back() {
     let moved: &[_] = &[("Fi1:Set", 1.0)];
-    a_request_cut_off_ends_at(
-        [0, 0],
-        None,
-        ("TransmissionStepUp", 1.0),
-        &[moved],
-        [1.0, 0.0],
-    )
-    .await;
+    a_refused_request_cut_off_ends_at([0, 0], ("TransmissionStepUp", 1.0), moved, [1.0, 0.0]).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_step_down_too_many_cut_off_puts_no_blade_back() {
     let moved: &[_] = &[("Fi1:Set", 0.0)];
-    a_request_cut_off_ends_at(
-        [1, 1],
-        None,
-        ("TransmissionStepDown", 1.0),
-        &[moved],
-        [0.0, 1.0],
-    )
-    .await;
+    a_refused_request_cut_off_ends_at([1, 1], ("TransmissionStepDown", 1.0), moved, [0.0, 1.0])
+        .await;
 }
 
 /// C defect fixed: C put the last pattern with the transmission of now, so of
@@ -1595,6 +1596,77 @@ async fn a_newer_transmission_replaces_a_move_without_its_wait_time() {
     replaces_a_move_without_its_wait_time("TransmissionSetpoint", 1.0).await;
 }
 
+/// Both blades are out as the first is asked in, and the second, no part of
+/// that move by the change `by`, is moved by hand between its halves.
+async fn a_blade_moved_by_hand_between_the_halves_stays(
+    by: (&str, f64),
+    in_outage: Option<(&str, f64)>,
+) {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(&(blade_there(1, 0) + &blade_there(2, 0))).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&["Transmission"], PASSES).await;
+    let ask = async |(pv, to)| put(&f.ioc, &format!("F:f:{pv}"), EpicsValue::Double(to)).await;
+    let before = f64_of(&f.ioc, "F:tables").await;
+    ask(by).await;
+    assert!(once(async || f64_of(&f.ioc, "F:tables").await > before).await);
+    assert!(is_in(&f, "waiting").await);
+    let first_in = ("FilterMaskSetpoint", 1.0);
+    let hold = || Hold::of(&f.ioc, "F:f:WaitTime");
+    let wait = if let Some(change) = in_outage {
+        line.cut_at(CA_PROTO_WRITE, 1);
+        ask(first_in).await;
+        assert!(is_in(&f, "init").await);
+        ask(change).await;
+        let wait = hold();
+        line.mend();
+        wait
+    } else {
+        let wait = hold();
+        ask(first_in).await;
+        wait
+    };
+    assert!(once(async || blades_there(&there).await == [1.0, 0.0]).await);
+    put(&there, "F:f:Fi2:Set", EpicsValue::Double(1.0)).await;
+    wait.release();
+    is_made_with(&f, &there, [1.0, 1.0]).await;
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_locked_blade_moved_by_hand_during_a_move_stays() {
+    a_blade_moved_by_hand_between_the_halves_stays(("Fi2:Lock", 1.0), None).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_in_the_outage_and_moved_by_hand_during_the_move_stays() {
+    let [off, on] = [0.0, 1.0].map(|to| ("Fi2:Enable", to));
+    a_blade_moved_by_hand_between_the_halves_stays(off, Some(on)).await;
+}
+
+/// The same with the locked blade in, and moved before the first half.
+#[epics_base_rs::epics_test]
+async fn a_locked_blade_moved_by_hand_before_a_move_stays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let blades = blade_there(1, 0) + &blade_there(2, 1);
+    let f = boot_with_blades_there(&[], &blades).await;
+    fixes_the_second_blade(&f, "Fi2:Lock").await;
+    let ask = async |pv, to| put(&f.ioc, &format!("F:f:{pv}"), EpicsValue::Double(to)).await;
+    let message = Hold::of(&f.ioc, "F:f:Message");
+    ask("FilterMaskSetpoint", 1.0).await;
+    goes_on_in(&f, "action").await;
+    ask("Fi2:Set", 0.0).await;
+    message.release();
+    is_made_with(&f, &f.ioc, [1.0, 0.0]).await;
+    seq_stop(f.tid);
+}
+
 /// A move cut off between its halves leaves both blades in, and is shown so
 /// for the whole outage.
 #[epics_base_rs::epics_test]
@@ -1848,6 +1920,31 @@ async fn a_mask_moves_the_others_when_a_blade_is_disabled_before_its_table() {
 #[epics_base_rs::epics_test]
 async fn a_blade_of_a_mask_disabled_before_its_table_and_enabled_again_stays_in() {
     a_mask_waiting_for_a_table_leaves_the_second_in(None, 3.0, &[0.0, 1.0]).await;
+}
+
+/// An invalid mask is still refused after the outage.
+#[epics_base_rs::epics_test]
+async fn an_invalid_mask_cut_off_before_its_table_moves_no_blade() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let MaskTaken {
+        f,
+        there,
+        server,
+        line,
+        up,
+    } = MaskTaken::of(ports, None, 16.0).await;
+    line.cut_at(CA_PROTO_READ_NOTIFY, 5);
+    up.release();
+    assert!(is_in(&f, "init").await);
+    line.mend();
+    let message = async || string_of(&f.ioc, "F:f:Message").await;
+    assert!(once(async || message().await == "ERROR! Invalid mask.").await);
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades_there(&there).await, [0.0, 1.0]);
+    server.shutdown_background();
+    seq_stop(f.tid);
 }
 
 /// The same with the blades read and the line lost before the move.

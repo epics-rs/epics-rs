@@ -104,10 +104,11 @@ option +r;
 
 #define VALID(mask) ((mask >= 0) && (mask <= maxMask))
 
-/* fltrsSetpt for the blades it was chosen for. All others, also one enabled or
-** unlocked since, stay where they are. */
-#define WANTED \
-  (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & fltrsOf & fltrsEnbl & ~fltrsLock))
+/* The blades a move puts. All others, also one enabled or unlocked since the
+** pattern was chosen, stay where they are, or where a hand puts them. */
+#define MOVED (fltrsOf & fltrsEnbl & ~fltrsLock)
+
+#define WANTED (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & MOVED))
 
 /* A mask whose pass ends before its action stays as it was taken: it is a
 ** pattern already, for the blades of that time. */
@@ -1071,7 +1072,7 @@ static double secs(epicsTimeStamp stamp)
           /* Start by putting in enabled filters */
           doWait = 0;
           for(j = 0; j < nFltrs; j++) {
-            if(ENBL[j] && (fltrsEnbl & (1 << j))){
+            if(ENBL[j] && (MOVED & (1 << j))){
               if(fltrsReq & (1 << j)) {
                 if(SET[j] == 0) doWait = 1;
                 SET[j] = 1; NEED(pvPut(SET[j]));
@@ -1079,7 +1080,7 @@ static double secs(epicsTimeStamp stamp)
             }
           }
 
-          ARRIVED(fltrsEnbl & fltrsReq)
+          ARRIVED(MOVED & fltrsReq)
 
           /* Give them time to get in if something changed */
           if(doWait){
@@ -1090,7 +1091,7 @@ static double secs(epicsTimeStamp stamp)
           /* Then take out the other enabled filters */
           doWait = 0;
           for(j = 0; (j < nFltrs) && !lost; j++) {
-            if(ENBL[j] && (fltrsEnbl & (1 << j))){
+            if(ENBL[j] && (MOVED & (1 << j))){
               if((fltrsReq & (1 << j)) == 0) {
                 if(SET[j] == 1) doWait = 1;
                 SET[j] = 0; NEED(pvPut(SET[j]));
@@ -1098,7 +1099,7 @@ static double secs(epicsTimeStamp stamp)
             }
           }
 
-          ARRIVED(fltrsEnbl & ~fltrsReq)
+          ARRIVED(MOVED & ~fltrsReq)
 
           /* Give them time to get out if something changed*/
           if(doWait){

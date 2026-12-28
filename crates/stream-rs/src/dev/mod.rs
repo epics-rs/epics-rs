@@ -33,9 +33,9 @@
 use epics_base_rs::server::device_support::DeviceSupport;
 use epics_base_rs::server::ioc_app::{DeviceSupportContext, IocApplication};
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::DevSup;
+use epics_base_rs::server::record::{DevSup, Ftype};
 
-use crate::epics::StreamDevice;
+use crate::epics::{Dbf, Format, MAX_STRING_SIZE, StreamDevice, StreamIo};
 
 pub mod aai;
 pub mod aao;
@@ -58,6 +58,19 @@ pub mod scalcout;
 pub mod stringin;
 pub mod stringout;
 pub mod waveform;
+
+/// [`StreamRecordType::takes_input`](crate::epics::StreamRecordType::takes_input)
+/// of an array: up to NELM values, but one string into characters.
+fn skip_array(io: &StreamIo<'_>, format: &Format<'_>, ftvl: Ftype, nelm: i32) -> bool {
+    let elements = nelm.max(0) as usize;
+    let chars = matches!(ftvl, Ftype::Char | Ftype::UChar);
+    let (most, size) = if chars && format.type_ == Dbf::String {
+        (1, elements)
+    } else {
+        (elements, MAX_STRING_SIZE)
+    };
+    io.skip_values(format, most, size)
+}
 
 /// A record type's row: its name, its `device()` line and its device.
 struct RecordType {

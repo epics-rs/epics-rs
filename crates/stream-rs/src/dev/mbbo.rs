@@ -38,6 +38,19 @@ fn post(io: &StreamIo<'_>, mbbo: &MbboRecord, field: &'static str, mask: EventMa
     }
 }
 
+/// The state whose name the input is, 65535 for a text that is none.
+fn scan_state(io: &StreamIo<'_>, mbbo: &MbboRecord, format: &Format<'_>) -> Option<u16> {
+    // sizeof(mbbo->zrst)
+    let mut buffer = [0u8; 26];
+    if io.scanf_string(format, &mut buffer) == ERROR as isize {
+        return None;
+    }
+    let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+    let mut names = mbbo.state_strings().into_iter();
+    let state = names.position(|s| s.as_bytes() == &buffer[..end]);
+    Some(state.map_or(65535, |state| state as u16))
+}
+
 fn read_data(
     io: &StreamIo<'_>,
     record: &mut dyn Record,
@@ -73,17 +86,10 @@ fn read_data(
             }
         }
         Dbf::String => {
-            // sizeof(mbbo->zrst)
-            let mut buffer = [0u8; 26];
-            if io.scanf_string(format, &mut buffer) == ERROR as isize {
+            let Some(state) = scan_state(io, mbbo, format) else {
                 return ERROR;
-            }
-            let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-            mbbo.val = mbbo
-                .state_strings()
-                .iter()
-                .position(|s| s.as_bytes() == &buffer[..end])
-                .map_or(65535, |i| i as u16);
+            };
+            mbbo.val = state;
         }
         _ => return ERROR,
     }
@@ -191,6 +197,13 @@ impl StreamRecordType for Mbbo {
             // devmbboStream.c:167 returns streamInitRecord's status unmapped.
             map_error: false,
         }
+    }
+
+    fn takes_input(&self, io: &StreamIo<'_>, record: &mut dyn Record, format: &Format<'_>) -> bool {
+        if format.type_ == Dbf::String {
+            return scan_state(io, mbbo(record), format).is_some_and(|state| state < 16);
+        }
+        io.skip_values(format, 1, 26)
     }
 
     fn is_output(&self) -> bool {

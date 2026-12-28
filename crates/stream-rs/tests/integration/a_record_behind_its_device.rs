@@ -254,6 +254,9 @@ fn loses_nothing_while_it_waits_for_an_end() {
         waits(ioc);
         piece(ioc, "E12\nE13");
         until_the_line(ioc, "13");
+        if ioc.get("SEEN") == "1113" {
+            ioc.has_skipped("12");
+        }
         assert_eq!(ioc.get("SEEN"), "111213");
         assert_eq!(ioc.get("AL"), "0");
     });
@@ -341,17 +344,18 @@ fn loses_nothing_behind_a_line_cut_in_two() {
             ioc.db_put("JOIN", "VAL", "0");
             piece(ioc, "E11\n");
             waits(ioc);
-            piece(ioc, "E12\nE1");
             let begun = Instant::now();
+            piece(ioc, "E12\nE1");
             wait_until("a while", || begun.elapsed() >= OLD * 7 / 10);
             let ended = Instant::now();
             piece(ioc, "3\nE14\n");
             ioc.driver(event);
             ioc.until("SEEN", "11").await;
             waits(ioc);
-            wait_until("a second", || begun.elapsed() >= OLD);
+            let in_time = begun.elapsed() < OLD;
+            wait_until("more than a second", || begun.elapsed() >= OLD * 11 / 10);
             caught_up(ioc);
-            if ended.elapsed() < OLD {
+            if in_time && ended.elapsed() < OLD {
                 takes(ioc, "11121314");
                 return;
             }

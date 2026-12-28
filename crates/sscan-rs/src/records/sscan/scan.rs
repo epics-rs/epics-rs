@@ -206,8 +206,7 @@ impl SscanRecord {
         }
 
         if self.faze == faze::SCAN_PENDING {
-            self.check_connections();
-            if self.xsc == 0 || self.bad_output || self.bad_input {
+            if self.xsc == 0 || !self.links_up() || self.awaits_position() {
                 return false;
             }
             self.set_alrt(0);
@@ -244,6 +243,9 @@ impl SscanRecord {
             self.post_log(DATA);
             self.clear_waits();
             self.zero_callbacks();
+            for q in &mut self.pos {
+                q.start = None;
+            }
             self.set_faze(faze::INIT_SCAN);
             self.busy = 1;
             self.post(BUSY);
@@ -323,6 +325,9 @@ impl SscanRecord {
 
     /// C `initScan`.
     pub(crate) fn init_scan(&mut self) {
+        if self.faze == faze::BEFORE_SCAN_WAIT && self.awaits_position() {
+            return;
+        }
         self.cpt = 0;
         self.scan_err = 0;
         let ok = |s: &Self, k: usize| s.nv[k] == PV_OK;
@@ -364,16 +369,15 @@ impl SscanRecord {
                 continue;
             }
             let q = &mut self.pos[i];
-            q.dv = if q.sm == SM_TABLE {
+            let first = if q.sm == SM_TABLE {
                 self.pa[i][0]
             } else {
                 q.sp
             };
-            if q.ar != 0 {
-                q.dv += q.pp;
+            q.dv = q.driven_to(first).unwrap_or(q.dv);
+            if let Some(start) = q.start {
+                nudge(&mut q.dv, start);
             }
-            let pp = q.pp;
-            nudge(&mut q.dv, pp);
             self.post(pf(i, p::DV));
             if self.fly_mode(i) {
                 self.have_fly = true;
@@ -403,8 +407,23 @@ impl SscanRecord {
         }
         let mut stage = self.faze;
         if stage == faze::CHECK_MOTORS {
+            let checked = |s: &Self, i: usize| {
+                s.pos[i].r_dl != 0.0 && s.nv[R1_IN + i] == PV_OK && s.nv[i] == PV_OK
+            };
+            let unread =
+                |s: &Self, i: usize| s.is_remote_input(R1_IN + i) && !s.is_current(R1_IN + i);
+            let mut asked = false;
             for i in 0..NUM_POS {
-                if self.pos[i].r_dl == 0.0 || self.nv[R1_IN + i] != PV_OK || self.nv[i] != PV_OK {
+                if checked(self, i) && unread(self, i) {
+                    self.ask(R1_IN + i, 1);
+                    asked = true;
+                }
+            }
+            if asked && self.gets_waiting() != 0 {
+                return;
+            }
+            for i in 0..NUM_POS {
+                if !checked(self, i) || unread(self, i) {
                     continue;
                 }
                 if let Some(v) = self.input_get1(own, R1_IN + i, DbFieldType::Double) {
@@ -444,7 +463,7 @@ impl SscanRecord {
                         } else {
                             q.ep
                         };
-                        q.dv = if q.ar != 0 { q.pp + end } else { end };
+                        q.dv = q.driven_to(end).unwrap_or(old);
                         nudge(&mut q.dv, old);
                     }
                 }
@@ -529,7 +548,7 @@ impl SscanRecord {
                     // recorded); the first point is the start position.
                     match cpt.checked_sub(1) {
                         Some(prev) => self.pos_buf[i][fill][prev] + q.si,
-                        None => q.sp + if q.ar != 0 { q.pp } else { 0.0 },
+                        None => q.driven_to(q.sp).unwrap_or(q.dv),
                     }
                 } else {
                     self.pa[i][cpt]
@@ -583,14 +602,11 @@ impl SscanRecord {
                 }
                 let q = &mut self.pos[i];
                 let old = q.dv;
-                if q.sm == SM_LINEAR {
-                    q.dv += q.si;
+                q.dv = if q.sm == SM_LINEAR {
+                    old + q.si
                 } else {
-                    q.dv = self.pa[i][cpt];
-                    if q.ar != 0 {
-                        q.dv += q.pp;
-                    }
-                }
+                    q.driven_to(self.pa[i][cpt]).unwrap_or(old)
+                };
                 nudge(&mut q.dv, old);
             }
             self.set_faze(faze::MOVE_MOTORS);
@@ -881,9 +897,10 @@ impl SscanRecord {
                 }
                 found = mark.is_some_and(|m| m < cpt);
                 for i in 0..self.val_pos {
-                    self.pos[i].dv = match mark {
+                    let q = &mut self.pos[i];
+                    q.dv = match mark {
                         Some(m) if found => self.pos_buf[i][fill][m],
-                        _ => self.pos[i].pp,
+                        _ => q.start.unwrap_or(q.dv),
                     };
                 }
             }
@@ -907,11 +924,12 @@ impl SscanRecord {
                         sum1 += ((pbuf[i] + pbuf[i - 1]) / 2.0) * y * d;
                         sum2 += y * d;
                     }
+                    let q = &mut self.pos[j];
                     if sum2.abs() > 1.0e-6 {
                         found = true;
-                        self.pos[j].dv = sum1 / sum2;
+                        q.dv = sum1 / sum2;
                     } else {
-                        self.pos[j].dv = self.pos[j].pp;
+                        q.dv = q.start.unwrap_or(q.dv);
                     }
                 }
             }
@@ -1090,28 +1108,27 @@ impl SscanRecord {
                         if self.nv[i] != PV_OK {
                             continue;
                         }
-                        let pasm = self.pasm;
                         let q = &mut self.pos[i];
                         let old = q.dv;
-                        match pasm {
-                            pasm::START => {
-                                q.dv = if q.sm == SM_TABLE {
-                                    self.pa[i][0]
-                                } else {
-                                    q.sp
-                                };
-                                if q.ar != 0 {
-                                    q.dv += q.pp;
-                                }
-                            }
+                        let back = match self.pasm {
+                            pasm::START => q.driven_to(if q.sm == SM_TABLE {
+                                self.pa[i][0]
+                            } else {
+                                q.sp
+                            }),
                             // `packData` has set `p_dv` already.
                             pasm::PEAK
                             | pasm::VALLEY
                             | pasm::RISING_EDGE
                             | pasm::FALLING_EDGE
-                            | pasm::COM => {}
-                            _ => q.dv = q.pp,
-                        }
+                            | pasm::COM => Some(old),
+                            _ => q.start,
+                        };
+                        let Some(back) = back else {
+                            self.say_start_unknown(i);
+                            continue;
+                        };
+                        q.dv = back;
                         nudge(&mut q.dv, old);
                         self.set_faze(faze::RETRACE_WAIT);
                         self.num_pos_cb += 1;

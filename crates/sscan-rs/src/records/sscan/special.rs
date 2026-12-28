@@ -17,6 +17,10 @@ const SPC_SC_FFO: i16 = 117;
 const SPC_SC_F: i16 = 118;
 const SPC_SC_MO: i16 = 120;
 
+fn start_unknown(i: usize) -> String {
+    format!("P{}'s position is not known", i + 1)
+}
+
 /// The code C's "no handler" message prints.
 fn special_code(s: Special) -> i16 {
     match s {
@@ -304,10 +308,14 @@ impl SscanRecord {
         self.xsc = 1;
         self.post(XSC);
         self.check_connections();
-        if self.bad_output || self.bad_input {
+        let connecting = self.bad_output || self.bad_input;
+        if connecting || self.awaited_position().is_some() {
             self.set_alrt(1);
             self.set_smsg("Waiting for PV's to connect");
             self.set_faze(faze::SCAN_PENDING);
+            if !connecting {
+                self.awaits_position();
+            }
         } else {
             self.set_alrt(0);
         }
@@ -817,20 +825,39 @@ impl SscanRecord {
 
     /// Positioner `i`'s drive value at point `j` (`checkScanLimits`,
     /// `previewScan`).
-    fn planned_position(&self, i: usize, j: usize) -> f64 {
+    fn planned_position(&self, i: usize, j: usize) -> Option<f64> {
         let q = &self.pos[i];
-        let rel = if q.ar != 0 { q.pp } else { 0.0 };
         match q.sm {
-            SM_LINEAR => {
-                if q.ar != 0 {
-                    (q.pp + q.sp) + j as f64 * q.si
-                } else {
-                    q.sp + j as f64 * q.si
-                }
-            }
-            SM_TABLE => rel + self.pa[i][j],
-            SM_FLY => rel + if j == 0 { q.sp } else { q.ep },
-            _ => 0.0,
+            SM_LINEAR => q.driven_to(q.sp).map(|sp| sp + j as f64 * q.si),
+            SM_TABLE => q.driven_to(self.pa[i][j]),
+            SM_FLY => q.driven_to(if j == 0 { q.sp } else { q.ep }),
+            _ => Some(0.0),
+        }
+    }
+
+    /// C's `recDynLinkGet` into `p_pp`: `false` when there is no link to read.
+    fn read_start(&mut self, i: usize) -> bool {
+        let read = self.link_get1(i);
+        if let Some(v) = read {
+            self.pos[i].pp = v;
+        }
+        self.pos[i].start = read.filter(|_| self.is_current(i));
+        self.post(pf(i, p::PP));
+        read.is_some() || self.links[i].is_announced()
+    }
+
+    /// The first relative positioner whose start is not known.
+    fn unknown_start(&self) -> Option<usize> {
+        (0..NUM_POS)
+            .find(|&i| self.nv[i] == PV_OK && self.pos[i].ar != 0 && self.pos[i].start.is_none())
+    }
+
+    pub(crate) fn say_start_unknown(&mut self, i: usize) {
+        let unknown = start_unknown(i);
+        self.errlog(&format!("{}: {unknown}", self.name));
+        self.set_smsg(&unknown);
+        if self.alrt == 0 {
+            self.set_alrt(1);
         }
     }
 
@@ -841,12 +868,7 @@ impl SscanRecord {
             if self.nv[i] != PV_OK {
                 continue;
             }
-            let got = self.link_get1(i);
-            if let Some(v) = got {
-                self.pos[i].pp = v;
-            }
-            self.post(pf(i, p::PP));
-            if got.is_none() {
+            if !self.read_start(i) {
                 self.errlog(&format!(
                     "{}:checkScanLimits: could not get current value",
                     self.name
@@ -857,6 +879,10 @@ impl SscanRecord {
                 }
                 return false;
             }
+        }
+        if let Some(i) = self.unknown_start() {
+            self.say_start_unknown(i);
+            return false;
         }
         if knob(&SSCAN_RECORD_DONT_CHECK_LIMITS) != 0 && self.xsc != 0 {
             return true;
@@ -879,7 +905,9 @@ impl SscanRecord {
                 continue;
             }
             for j in 0..npts {
-                let value = self.planned_position(i, j);
+                let Some(value) = self.planned_position(i, j) else {
+                    break;
+                };
                 let (lr, hr) = (self.pos[i].lr, self.pos[i].hr);
                 let side = if lr != 0.0 && value < lr {
                     "< LO_Limit"
@@ -902,11 +930,11 @@ impl SscanRecord {
     pub(crate) fn preview_scan(&mut self) {
         for i in 0..NUM_POS {
             if self.nv[i] == PV_OK {
-                if let Some(v) = self.link_get1(i) {
-                    self.pos[i].pp = v;
-                }
-                self.post(pf(i, p::PP));
+                self.read_start(i);
             }
+        }
+        if let Some(i) = self.unknown_start() {
+            self.set_smsg(&start_unknown(i));
         }
         let npts = self.npts.max(0) as usize;
         let mpts = self.mpts_len();
@@ -915,9 +943,10 @@ impl SscanRecord {
             if self.nv[i] != PV_OK {
                 continue;
             }
-            let values: Vec<f32> = (0..npts)
-                .map(|j| self.planned_position(i, j) as f32)
-                .collect();
+            let values = (0..npts).map(|j| Some(self.planned_position(i, j)? as f32));
+            let Some(values) = values.collect::<Option<Vec<f32>>>() else {
+                continue;
+            };
             let pos = &mut self.pos_buf[i][valid];
             for (j, x) in pos[..npts].iter_mut().enumerate() {
                 *x = j as f64;

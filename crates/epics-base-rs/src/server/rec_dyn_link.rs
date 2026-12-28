@@ -1485,7 +1485,7 @@ type Making = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// client would have given up a dead one, which stays quiet for
 /// `EPICS_CA_CONN_TMO`, at least a second, and leaves an echo unanswered for
 /// 5 s; and a second more, for the client's word to come first.
-fn silence_limit() -> Duration {
+pub fn silence_limit() -> Duration {
     let set = EPICS_CA_CONN_TMO.get();
     let secs = set.and_then(|secs| epics_parse_double(&secs).ok());
     let quiet = secs.filter(|s| *s > 0.0 && s.is_finite()).unwrap_or(30.0);

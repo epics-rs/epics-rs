@@ -3491,7 +3491,15 @@ fn goes_on_behind_a_line_begun(ends: Ends, answer: &str) {
         go_on(ioc);
         sent(ioc, "QHELLO G G PTIMEOUT|4 5|AGAINTIMEOUT|HELLO 6 G");
         waits_for_the_event(ioc);
+        let read = holds_read(ioc);
         go_on(ioc);
+        ioc.in_a_read();
+        let next = holds_read(ioc);
+        read.send(()).unwrap();
+        ioc.in_a_read();
+        // the `in` asks for more, which a port without a connection refuses
+        drop(LowBand::all(1));
+        next.send(()).unwrap();
         shows_all(ioc, 2, &["4", "6"]).await;
         polls(ioc);
     });

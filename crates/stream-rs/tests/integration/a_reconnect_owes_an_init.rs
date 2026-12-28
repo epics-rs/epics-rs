@@ -16,6 +16,8 @@ use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background, test_block_on};
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::*;
+use epics_libcom_rs::runtime::time::deadline_from_now;
+use fact_budget::FACT_BUDGET;
 
 use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{
@@ -32,6 +34,11 @@ record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
 record(calc, "N") { field(CALC, "VAL+1") }
 record(ai, "T") { }
 record(ao, "TO") { }
+"#;
+/// The value of `REC` whose cycle `N` has counted.
+const SEEN: &str = r#"
+record(calc, "N") { field(FLNK, "SEEN") }
+record(stringin, "SEEN") { field(INP, "REC") }
 "#;
 const H: &str = r#"
 record(stringin, "H") { field(DTYP, "stream") field(INP, "@p.proto h DEV 0") }
@@ -266,6 +273,32 @@ fn keeps(ioc: &Ioc, text: &'static str) {
 async fn shows(ioc: &Ioc, value: &str, cycles: &str) {
     ioc.until("N", cycles).await;
     assert_eq!(ioc.get("REC"), value);
+}
+
+/// Each of the `lines` that `scene` brings, whose last is "4", has its own
+/// cycle. Those that wait for a second, less the time of the `@init`, may be
+/// skipped: the scene is made again when it took that long. Records: [`SEEN`].
+async fn shows_each(ioc: &Ioc, lines: usize, init: Duration, scene: impl Fn()) -> usize {
+    let end = deadline_from_now(FACT_BUDGET);
+    let cycles = || ioc.get("N").parse::<usize>().unwrap();
+    let mut scenes = 0;
+    loop {
+        scenes += 1;
+        polls(ioc);
+        let before = cycles();
+        let begin = Instant::now();
+        scene();
+        ioc.until("SEEN", "4").await;
+        let late = begin.elapsed() >= init + Duration::from_secs(1);
+        let skipped = late && cycles() < before + lines && Instant::now() < end;
+        polls(ioc);
+        piece(ioc, "5\n");
+        ioc.until("SEEN", "5").await;
+        if !skipped {
+            assert_eq!(cycles(), before + lines + 1);
+            return scenes;
+        }
+    }
 }
 
 /// `text` is kept over a reconnect, and `callback` made in the cycle that
@@ -1266,14 +1299,14 @@ fn lines_before_an_init_that_takes_long() {
         return;
     }
     let protocol = Ends::OfPort.settings("p { in \"%s\"; @init { out \"I\"; wait 1500; } }");
+    let init = Duration::from_millis(1500);
     test_block_on(async {
-        let ioc = ioc(&protocol, IO_INTR, true, |_| {}).await;
+        let ioc = ioc(&protocol, &format!("{IO_INTR} {SEEN}"), true, |_| {}).await;
         polls(&ioc);
         ioc.driver(Ioc::port_idle);
         asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
-        keeps(&ioc, "1\n2\n3\n4\n");
-        shows(&ioc, "4", "4").await;
-        sent(&ioc, "I I");
+        let scenes = shows_each(&ioc, 4, init, || keeps(&ioc, "1\n2\n3\n4\n")).await;
+        sent(&ioc, &format!("I{}", " I".repeat(scenes)));
     });
 }
 
@@ -2870,25 +2903,25 @@ fn unread_lines(ends: Ends, init: &str, kept: &'static str, unread: &str) {
     let submit = |port: &PortHandle, op| port.submit_blocking(op, AsynUser::new(0)).unwrap();
     let protocol = ends.settings(&format!("p {{ in \"%s\"; {init} }}"));
     test_block_on(async {
-        let ioc = &ioc(&protocol, IO_INTR, true, |port| {
+        let ioc = &ioc(&protocol, &format!("{IO_INTR} {SEEN}"), true, |port| {
             let eos = if of_port { b"\n".into() } else { Vec::new() };
             submit(port, RequestOp::SetInputEos { eos });
         })
         .await;
-        polls(ioc);
-        let data = format!("P{unread}").into_bytes();
-        held(ioc, || {
-            if !kept.is_empty() {
-                piece(ioc, kept);
-            }
-            ioc.driver(move |port| {
-                reconnect(port);
-                submit(port, RequestOp::OctetWrite { data });
-            });
-        });
         let lines = format!("{kept}{unread}").matches('\n').count();
-        ioc.until("REC", "4").await;
-        ioc.until("N", &lines.to_string()).await;
+        shows_each(ioc, lines, Duration::ZERO, || {
+            let data = format!("P{unread}").into_bytes();
+            held(ioc, || {
+                if !kept.is_empty() {
+                    piece(ioc, kept);
+                }
+                ioc.driver(move |port| {
+                    reconnect(port);
+                    submit(port, RequestOp::OctetWrite { data });
+                });
+            });
+        })
+        .await;
         assert_eq!(ioc.get("REC.SEVR"), "0");
     });
 }

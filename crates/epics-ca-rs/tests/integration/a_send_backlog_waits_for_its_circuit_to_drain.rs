@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -69,7 +69,7 @@ enum Ask {
 /// stopped IOC does, and counts the writes and reads it reads. A circuit of
 /// priority `HEALTHY` reads on, and has its writes counted apart.
 struct Mock {
-    answering: Arc<AtomicBool>,
+    answering: Arc<RwLock<bool>>,
     writes: Arc<AtomicUsize>,
     healthy_writes: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
@@ -108,7 +108,7 @@ impl Mock {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
         set_up(&tcp);
         let stop = Arc::new(AtomicBool::new(false));
-        let answering = Arc::new(AtomicBool::new(true));
+        let answering = Arc::new(RwLock::new(true));
         let writes = Arc::new(AtomicUsize::new(0));
         let healthy_writes = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -194,6 +194,12 @@ impl Mock {
         }
     }
 
+    /// Clears or sets `answering`; once it is cleared, no circuit it stops
+    /// still reads.
+    fn answer(&self, on: bool) {
+        *self.answering.write().unwrap() = on;
+    }
+
     async fn unread(&self) -> usize {
         let (tx, rx) = oneshot::channel();
         self.asks.send(Ask::Unread(tx)).expect("mock running");
@@ -233,7 +239,7 @@ fn polled(socket: &TcpStream) -> impl Read + Write {
 
 struct Circuit {
     halt: Arc<AtomicBool>,
-    answering: Arc<AtomicBool>,
+    answering: Arc<RwLock<bool>>,
     writes: Arc<AtomicUsize>,
     healthy_writes: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
@@ -255,7 +261,9 @@ impl Circuit {
         let mut subscription = None;
         let mut healthy = false;
         while !self.halt.load(Ordering::SeqCst) {
-            if !healthy && !self.answering.load(Ordering::SeqCst) {
+            let answering = self.answering.read().unwrap();
+            if !healthy && !*answering {
+                drop(answering);
                 let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
                 if self.sends_on && stream.write_all(&echo).is_err() {
                     return;
@@ -280,6 +288,7 @@ impl Circuit {
                 }
                 continue;
             }
+            let _reading = (!healthy).then_some(answering);
             match stream.read(&mut chunk) {
                 Ok(0) => return,
                 Ok(n) => pending.extend_from_slice(&chunk[..n]),
@@ -594,7 +603,7 @@ async fn async_puts_to_a_stopped_server_wait_with_the_backlog_bounded() {
     };
     let mock = Mock::start(ports);
     let (client, ch) = connected().await;
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     // The mock reads what is already in flight before it stops.
     let _ = mock.unread().await;
 
@@ -606,7 +615,7 @@ async fn async_puts_to_a_stopped_server_wait_with_the_backlog_bounded() {
     let in_client = (queued * FRAME).saturating_sub(mock.unread().await);
     let bound = WAIT_ABOVE + FRAME + sender_holds_at_most();
 
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     let drained = timeout(FACT_BUDGET, waiting.as_mut()).await;
     let written = mock.writes_reach(queued + 1).await;
 
@@ -633,7 +642,7 @@ async fn a_shutdown_sends_every_queued_put_and_refuses_the_waiting_one() {
     };
     let mock = Mock::start(ports);
     let (client, ch) = connected().await;
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let value = array();
@@ -645,7 +654,7 @@ async fn a_shutdown_sends_every_queued_put_and_refuses_the_waiting_one() {
     let refused = timeout(FACT_BUDGET, waiting).await;
     let later = ch.put_nowait(&value).await;
 
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     let ended = timeout(FACT_BUDGET, shutdown).await;
     drop(client);
     let written = mock.writes_reach(queued).await;
@@ -776,7 +785,7 @@ async fn posts_then_reads(mock: Mock, (client, ch): (CaClient, CaChannel), busy:
         .await
         .expect("the first update inside the budget")
         .expect("the callback runs");
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let value = array();
@@ -803,7 +812,7 @@ async fn posts_then_reads(mock: Mock, (client, ch): (CaClient, CaChannel), busy:
         mock.asks.send(Ask::Post(posted)).expect("mock running");
         let _ = timeout(FACT_BUDGET, sent).await;
     }
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     let ended = timeout(FACT_BUDGET, shutdown).await;
     let written = mock.writes.load(Ordering::SeqCst);
     drop(client);
@@ -821,7 +830,7 @@ async fn a_dropped_client_sends_every_queued_put() {
     };
     let mock = Mock::start(ports);
     let (client, ch) = connected().await;
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let value = array();
@@ -830,7 +839,7 @@ async fn a_dropped_client_sends_every_queued_put() {
     let waits = poll_once(waiting.as_mut()).is_none();
     drop(client);
     let refused = timeout(FACT_BUDGET, waiting).await;
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     let written = mock.writes_reach(queued).await;
     mock.stop();
 
@@ -851,7 +860,7 @@ async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
     let (client, ch) = connected().await;
     hold_little(mock.circuit_port);
     let bound = client.shutdown_bound();
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let value = array();
@@ -891,7 +900,7 @@ async fn stuck_and_healthy(mock: &Mock, stuck: u8) -> (CaClient, Vec<CaChannel>,
             .expect("ARRAY connects");
     }
     hold_little(mock.circuit_port);
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     (client, circuits, healthy)
 }
 
@@ -1046,7 +1055,7 @@ async fn a_shutdown_does_not_wait_out_a_server_that_never_closes() {
     };
     let mock = Mock::start(ports);
     let (client, _ch) = connected().await;
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let ended = timeout(FACT_BUDGET, client.shutdown()).await;
@@ -1097,7 +1106,7 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
         .expect("the first update inside the budget")
         .expect("the callback runs");
 
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
     let value = array();
     let queued = overfill(&ch, &value).await;
@@ -1111,7 +1120,7 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
     mock.asks.send(Ask::Post(posted)).expect("mock running");
     let callback_put = timeout(FACT_BUDGET, polled).await;
 
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     let drained = match first_poll {
         Some(done) => Ok(done),
         None => timeout(FACT_BUDGET, waiting.as_mut()).await,
@@ -1139,7 +1148,7 @@ async fn an_async_put_callback_waits_for_the_backlog_and_completes_when_it_lands
     };
     let mock = Mock::start(ports);
     let (client, ch) = connected().await;
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let value = array();
@@ -1148,7 +1157,7 @@ async fn an_async_put_callback_waits_for_the_backlog_and_completes_when_it_lands
     let first_poll = poll_once(put.as_mut());
     let waits = first_poll.is_none();
 
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     let sent = match first_poll {
         Some(sent) => Ok(sent),
         None => timeout(FACT_BUDGET, put.as_mut()).await,
@@ -1198,7 +1207,7 @@ async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() 
     free.wait_connected(FACT_BUDGET)
         .await
         .expect("SCALAR connects at priority 1");
-    mock.answering.store(false, Ordering::SeqCst);
+    mock.answer(false);
     let _ = mock.unread().await;
 
     let value = array();
@@ -1273,7 +1282,7 @@ async fn a_timeout_bounds_the_backlog_wait_and_what_outlasts_it_is_never_sent() 
     )
     .await;
 
-    mock.answering.store(true, Ordering::SeqCst);
+    mock.answer(true);
     // Each answered once the server has read everything queued ahead of it
     // on its circuit.
     let markers = [

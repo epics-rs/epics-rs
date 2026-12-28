@@ -971,6 +971,7 @@ async fn ends_inside_its_bound(
     stick: impl AsyncFn(&[CaChannel], u16),
     end: impl AsyncFn(CaClient, u16) -> bool,
 ) {
+    let begun = std::time::Instant::now();
     loop {
         let mock = Mock::holding_little(ports);
         let port = mock.circuit_port;
@@ -993,6 +994,12 @@ async fn ends_inside_its_bound(
         assert!(
             lasted >= LIMIT,
             "{arrived} of {given} puts of the healthy circuit arrive, in {lasted:?}"
+        );
+        println!("taken again: {arrived} of {given} puts arrive, in {lasted:?}");
+        // Ends before the runner does, which would lose the lines above.
+        assert!(
+            begun.elapsed() < FACT_BUDGET,
+            "every run loses puts of the healthy circuit, {LIMIT:?} or more after the first"
         );
     }
 }

@@ -2821,6 +2821,44 @@ mod tests {
         assert!(!order.tell(Learned::again));
     }
 
+    /// Events that wait while the record is told another are told in the order
+    /// they were learned.
+    #[test]
+    fn events_that_wait_for_the_record_are_told_in_the_order_learned() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let record = told.clone();
+        let order = InOrder {
+            turn: UnlistedPriorityInheritanceMutex::new(()),
+            learned: Arc::new(UnlistedPriorityInheritanceMutex::new(Learned::new(true))),
+            tell: Arc::new(move |event| {
+                if let LinkEvent::Monitor(told) = event {
+                    record.lock().unwrap().push(told.values[0]);
+                }
+            }),
+        };
+        std::thread::scope(|circuits| {
+            let telling = order.turn.lock();
+            for (waiting, v) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+                let order = &order;
+                circuits.spawn(move || {
+                    order.deliver(LinkEvent::Monitor(Values {
+                        values: vec![v],
+                        status: 0,
+                        severity: 0,
+                    }))
+                });
+                let started = Instant::now();
+                while order.learned.lock().untold.len() == waiting {
+                    let waits = started.elapsed() < fact_budget::FACT_BUDGET;
+                    assert!(waits, "the event waits for the record");
+                    std::thread::yield_now();
+                }
+            }
+            drop(telling);
+        });
+        assert_eq!(*told.lock().unwrap(), [1.0, 2.0, 3.0]);
+    }
+
     /// A value told again has the alarm it came with.
     #[epics_macros_rs::epics_test]
     async fn a_value_told_again_keeps_its_alarm() {

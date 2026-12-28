@@ -1013,6 +1013,15 @@ impl Ioc {
         circuit.segment(names.map(|name| circuit.event(&name, value)));
     }
 
+    /// Names `out` as `record`'s output, which had none: no pass before this
+    /// has a put open, behind which the next one's is plain and brings no
+    /// FLNK of its own.
+    async fn puts_to(&self, record: &str, out: &str) {
+        let name = EpicsValue::String(out.into());
+        self.write(record, "OUTN", name).await;
+        self.until(&format!("{record}.OUTV"), |v| v == PV_OK).await;
+    }
+
     /// The server of `names` goes, `links` tell so, and comes back. No value
     /// came since.
     async fn restart(&self, names: &str, links: &[String]) {
@@ -1194,26 +1203,30 @@ fn a_wait_record_scanned_by_an_input_has_no_other_from_before_a_restart() {
     const RECORDS: &str = r#"
         record(swait, "W") {
           field(CALC, "A+B") field(INAN, "A") field(INAP, "1") field(INBN, "B") field(INBP, "1")
-          field(SCAN, "I/O Intr") field(OUTN, "TO") field(FLNK, "RUNS")
+          field(SCAN, "I/O Intr") field(FLNK, "RUNS")
         }
         record(ao, "TO") { }
-        record(calc, "RUNS") { field(CALC, "VAL+1") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") field(FLNK, "SEEN") }
+        record(calc, "SEEN") { field(CALC, "A") field(INPA, "TO") }
     "#;
     with_ioc(RECORDS, async |ioc| {
-        for link in ["W.INAV", "W.INBV", "W.OUTV"] {
+        for link in ["W.INAV", "W.INBV"] {
             ioc.until(link, |v| v == PV_OK).await;
         }
         ioc.brings("A", 5.0).await;
         ioc.brings("B", 10.0).await;
-        ioc.until("TO", |sum| sum == 15.0).await;
+        ioc.until("W.VAL", |sum| sum == 15.0).await;
+        ioc.puts_to("W", "TO").await;
+        ioc.brings("B", 11.0).await;
+        ioc.until("SEEN", |sum| sum == 16.0).await;
         ioc.restart("A", &["W.INAV".into()]).await;
         let before = ioc.get("RUNS");
         ioc.brings("B", 20.0).await;
         ioc.until("RUNS", |runs| runs > before).await;
-        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (15.0, INVALID));
+        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (16.0, INVALID));
         drop(ioc.server.reconnected("A").await);
         ioc.brings("A", 7.0).await;
-        ioc.until("TO", |sum| sum == 27.0).await;
+        ioc.until("SEEN", |sum| sum == 27.0).await;
         assert_eq!(ioc.get("W.SEVR"), 0.0);
     });
 }
@@ -1225,30 +1238,34 @@ fn a_wait_record_passes_again_with_the_value_it_was_missing() {
     const RECORDS: &str = r#"
         record(swait, "W") {
           field(CALC, "A+B") field(INAN, "A") field(INAP, "1") field(INBN, "B") field(INBP, "0")
-          field(SCAN, "I/O Intr") field(OUTN, "TO") field(FLNK, "RUNS")
+          field(SCAN, "I/O Intr") field(FLNK, "RUNS")
         }
         record(ao, "TO") { }
-        record(calc, "RUNS") { field(CALC, "VAL+1") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") field(FLNK, "SEEN") }
+        record(calc, "SEEN") { field(CALC, "A") field(INPA, "TO") }
     "#;
     with_ioc(RECORDS, async |ioc| {
         let runs = async |count: f64| ioc.until("RUNS", |runs| runs == count).await;
-        for link in ["W.INAV", "W.INBV", "W.OUTV"] {
+        for link in ["W.INAV", "W.INBV"] {
             ioc.until(link, |v| v == PV_OK).await;
         }
         ioc.brings("B", 10.0).await;
         ioc.brings("A", 5.0).await;
-        ioc.until("TO", |sum| sum == 15.0).await;
+        ioc.until("W.VAL", |sum| sum == 15.0).await;
+        ioc.puts_to("W", "TO").await;
+        ioc.brings("A", 6.0).await;
+        ioc.until("SEEN", |sum| sum == 16.0).await;
         ioc.restart("AB", &["W.INAV".into(), "W.INBV".into()]).await;
         let before = ioc.get("RUNS");
         ioc.brings("A", 7.0).await;
         runs(before + 1.0).await;
-        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (15.0, INVALID));
+        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (16.0, INVALID));
         ioc.brings("B", 20.0).await;
         runs(before + 2.0).await;
         assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (27.0, 0.0));
         ioc.brings("B", 30.0).await;
         ioc.brings("A", 8.0).await;
-        ioc.until("TO", |sum| sum == 38.0).await;
+        ioc.until("SEEN", |sum| sum == 38.0).await;
         assert_eq!(ioc.get("RUNS"), before + 3.0);
     });
 }

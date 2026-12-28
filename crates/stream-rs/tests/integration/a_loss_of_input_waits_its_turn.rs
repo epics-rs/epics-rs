@@ -25,7 +25,8 @@ record(stringin, "CMD") { field(VAL, "P1\n") }
 "#;
 
 fn with_ioc(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
-    let protocol = format!("Terminator = LF; PollPeriod = 100000; {protocol}");
+    let protocol =
+        format!("Terminator = LF; ReadTimeout = 100000; PollPeriod = 100000; {protocol}");
     test_block_on(async {
         go(&ioc(&protocol, RECORDS, true, |_| {}).await).await;
     });
@@ -172,13 +173,16 @@ fn without_a_terminator() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_ioc("Terminator = \"\"; p { in \"%d\"; }", async |ioc| {
-        waits_in(ioc, "AsyncMode");
-        held(ioc, |port| too_much(port, "1", "2"));
-        shows(ioc, "03");
-        give(ioc, "9");
-        shows(ioc, "03 90");
-    });
+    with_ioc(
+        "Terminator = \"\"; ReadTimeout = 100; p { in \"%d\"; }",
+        async |ioc| {
+            waits_in(ioc, "AsyncMode");
+            held(ioc, |port| too_much(port, "1", "2"));
+            shows(ioc, "03");
+            give(ioc, "9");
+            shows(ioc, "03 90");
+        },
+    );
 }
 
 /// No run pairs a line before a loss with one behind it.

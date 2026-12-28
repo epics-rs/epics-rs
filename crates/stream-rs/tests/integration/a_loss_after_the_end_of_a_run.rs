@@ -13,7 +13,7 @@ record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "N") }
 record(calc, "N") { field(CALC, "VAL+1") }
 "#;
-const LINE: &str = "Terminator = LF; p { in \"%d\"; }";
+const LINE: &str = "Terminator = LF; ReadTimeout = 100000; p { in \"%d\"; }";
 /// What is kept of a driver's input while the record is held.
 const KEPT: usize = 1 << 20;
 

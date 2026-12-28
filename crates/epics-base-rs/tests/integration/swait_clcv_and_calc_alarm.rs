@@ -170,16 +170,16 @@ async fn r10_67_a_gated_cycle_does_not_inherit_the_previous_calc_alarm() {
     w.put_field("INAN", EpicsValue::String("SRC".into()))
         .unwrap();
     db.add_record("W", Box::new(w)).await.unwrap();
-    // INAV reads PV OK once INAN's search connects.
+    // INAN's value lands on the link's first monitor, after INAV reads PV OK.
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while std::time::Instant::now() < deadline {
-        if field(&db, "W", "INAV").await == EpicsValue::Enum(0) {
+        process(&db, "W").await;
+        if field(&db, "W", "A").await == EpicsValue::Double(1.0) {
             break;
         }
         epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
     }
 
-    process(&db, "W").await;
     assert_eq!(alarm(&db, "W").await, (AlarmSeverity::Invalid, CALC_ALARM));
 
     // Break the input link: the fetch gate now fails, so calcPerform does not

@@ -1455,6 +1455,10 @@ fn skips_the_end_of_a_cut_line_that_waited_for_the_record() {
         waits();
         ioc.driver(event);
         ioc.until("SEEN", "101012").await;
+        piece(ioc, "13;14\n");
+        waits();
+        ioc.driver(event);
+        ioc.until("SEEN", "10101214").await;
     });
 }
 

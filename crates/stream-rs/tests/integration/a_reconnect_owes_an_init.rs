@@ -1182,6 +1182,8 @@ fn a_line_behind_the_open_one_of_the_old_connection(ends: Ends) {
         shows_all(ioc, 1, &["0", "1"]).await;
         pieces(ioc, &["2\n3", "4\n"]);
         shows_all(ioc, 3, &["2", "34"]).await;
+        piece(ioc, "5\n");
+        shows_all(ioc, 5, &["5"]).await;
     });
 }
 

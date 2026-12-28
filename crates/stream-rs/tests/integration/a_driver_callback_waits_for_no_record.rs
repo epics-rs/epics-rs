@@ -765,6 +765,12 @@ record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
 record(calc, "N") { field(CALC, "VAL+1") }
 "#;
 
+/// Strings the values of [`NUMBER`]'s cycles together.
+const TAKEN: &str = r#"
+record(calc, "N") { field(FLNK, "TAKEN") }
+record(calc, "TAKEN") { field(INPA, "REC") field(CALC, "VAL*10+A") }
+"#;
+
 /// `SEVR` as [`Ioc::get`] reads it.
 const NO_ALARM: &str = "0";
 const INVALID: &str = "3";
@@ -2172,7 +2178,7 @@ async fn a_poll_queued_behind(write: i32, multi_device: bool, commands: &str) ->
     };
     let debug = Debug::on();
     stream_rs::error::set_stream_debug(2);
-    let ioc = ioc_on(flags, &protocol, NUMBER, |port| {
+    let ioc = ioc_on(flags, &protocol, &format!("{NUMBER}{TAKEN}"), |port| {
         let off = RequestOp::SetAutoConnect { yes: false };
         port.submit_blocking(off, AsynUser::new(0).with_addr(0))
             .unwrap();
@@ -2330,12 +2336,14 @@ fn a_command_beside_a_queued_poll(command: &str) {
         let (ioc, go) = a_poll_queued_behind(write, connect, &commands).await;
         ioc.driver(|port| port.interrupts().notify(octet("5\n")));
         go.send(()).unwrap();
-        ioc.until("N", "1").await;
+        ioc.until("TAKEN", "5").await;
         assert_eq!(ioc.get("REC.STAT"), NO_ALARM);
         let out = ioc.writes.lock().unwrap().contains(&b"A\n".to_vec());
         assert_eq!(out, command.starts_with("out"));
         let connected = ioc.port.is_connected_blocking(0).unwrap();
         assert_eq!(connected, command != "disconnect;");
+        ioc.driver(|port| port.interrupts().notify(octet("6\n")));
+        ioc.until("TAKEN", "56").await;
     });
 }
 

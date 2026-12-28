@@ -282,8 +282,8 @@ fn a_client_outlives_a_source_that_blocks<S>(
         std::thread::sleep(IDLE * 3);
         Ok(())
     });
-    reader.read(LARGE * 2);
     let _alive = reader.keep_alive(ALIVE);
+    reader.read(LARGE * 2);
     reader.put();
     assert_eq!(
         op_reply(&reader.client.reply(Command::Put)),

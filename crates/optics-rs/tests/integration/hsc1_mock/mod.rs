@@ -109,6 +109,8 @@ struct State {
     empty_reads: usize,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
+    /// What [`Hsc1::once_written`] is to run.
+    once_written: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// The next command with this start is not written.
     refused: Option<String>,
     /// The next command with this start does not arrive.
@@ -381,6 +383,21 @@ impl Hsc1 {
     /// A command has met what [`Self::record_behind`] set.
     pub fn met_the_record_behind(&self) -> bool {
         self.state.lock().unwrap().behind.is_none()
+    }
+
+    /// Run `then` once the asyn record has written the next command that starts
+    /// with `cmd`, before the end of its processing.
+    pub fn once_written(&self, cmd: &str, then: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().once_written = Some((cmd.to_string(), Box::new(then)));
+    }
+
+    /// `cmd` is written, see [`Self::once_written`].
+    pub fn written(&self, cmd: &[u8]) {
+        let due = (self.state.lock().unwrap().once_written)
+            .take_if(|(of, _)| cmd.starts_with(of.as_bytes()));
+        if let Some((_, then)) = due {
+            then();
+        }
     }
 
     /// Fail the asyn record's next write that starts with `cmd`.

@@ -14,10 +14,10 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 
 use epics_base_rs::runtime::socket::LISTEN_BACKLOG;
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener};
-use tokio::sync::mpsc;
 
 use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
 use crate::procserv::config::ListenConfig;

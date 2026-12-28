@@ -22,13 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use epics_base_rs::runtime::crt_errno::errno_text;
+use epics_base_rs::runtime::sync::mpsc;
 use nix::errno::Errno;
 use nix::pty::ForkptyResult;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::procserv::error::{ProcServError, ProcServResult};

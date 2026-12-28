@@ -17,9 +17,9 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
 
 use crate::procserv::telnet::{TelnetEvent, TelnetParser, iac_escape};
 
@@ -187,8 +187,10 @@ impl ClientHandle {
             let Ok(room) = self.out_tx.try_reserve() else {
                 return;
             };
-            if let Some(frame) = owed.pop_front() {
-                room.send(frame);
+            if let Some(frame) = owed.pop_front()
+                && room.send(frame).is_err()
+            {
+                return;
             }
         }
     }
@@ -200,8 +202,10 @@ impl ClientHandle {
             let Ok(room) = self.out_tx.reserve().await else {
                 return false;
             };
-            if let Some(frame) = owed.pop_front() {
-                room.send(frame);
+            if let Some(frame) = owed.pop_front()
+                && room.send(frame).is_err()
+            {
+                return false;
             }
         }
         true

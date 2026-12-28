@@ -8,7 +8,7 @@
 //! rather than 1:1 — `Detailed` is a bool not a level, `Timer` is
 //! periodic-only, `Indented` is value-passing not an RAII stream
 //! guard, `ServerGuid` is a plain alias not a distinct type; see each
-//! type's docs. The existing internal [`tokio::sync::mpsc`] /
+//! type's docs. The existing internal [`epics_base_rs::runtime::sync::mpsc`] /
 //! [`tokio::time`] facilities cover the "MPMCFIFO" and timer roles for
 //! production code paths.
 //!
@@ -16,7 +16,7 @@
 //! authored against pvxs whose `using namespace pvxs;` translation
 //! to Rust expects them to be present. None of them are used on the
 //! hot path of the client or server; if you want raw concurrency
-//! primitives, prefer `tokio::sync::mpsc` / `parking_lot::Mutex`
+//! primitives, prefer `epics_base_rs::runtime::sync::mpsc` / `parking_lot::Mutex`
 //! directly.
 
 #[cfg(tokio_backend)]
@@ -229,10 +229,10 @@ impl Timer {
 }
 
 /// Multi-producer / multi-consumer FIFO. pvxs's
-/// `MPMCFIFO` is essentially what `tokio::sync::mpsc` already
+/// `MPMCFIFO` is essentially what `epics_base_rs::runtime::sync::mpsc` already
 /// provides; this newtype is a clarifying re-export rather than
 /// a re-implementation.
-pub use tokio::sync::mpsc::{
+pub use epics_base_rs::runtime::sync::mpsc::{
     UnboundedReceiver as MpmcReceiver, UnboundedSender as MpmcSender,
     unbounded_channel as mpmc_fifo,
 };

@@ -162,7 +162,7 @@ async fn a_blocked_monitor_callback_leaves_another_circuit_answering() {
         .timeout(T)
         .build();
 
-    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (entered_tx, mut entered) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     // Dropping `release` lets the callback return.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let _monitor = monitored
@@ -191,7 +191,7 @@ async fn a_blocked_monitor_callback_leaves_another_circuit_answering() {
         late
     });
     let got = other.pvget(PV).await;
-    let (update_tx, mut update) = tokio::sync::mpsc::unbounded_channel();
+    let (update_tx, mut update) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let other_monitor = other
         .pvmonitor_handle(
             PV,

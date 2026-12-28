@@ -568,7 +568,7 @@ impl PutLog {
 pub(crate) struct LeftWrites {
     server: tokio::sync::watch::Sender<()>,
     /// Closed once the last write is logged; see [`Self::new`].
-    owed: tokio::sync::mpsc::Sender<std::convert::Infallible>,
+    owed: mpsc::Sender<std::convert::Infallible>,
 }
 
 impl Default for LeftWrites {
@@ -581,7 +581,7 @@ impl Default for LeftWrites {
 struct LeftWrite {
     end: WriteEnd,
     log: PutLog,
-    _owed: tokio::sync::mpsc::Sender<std::convert::Infallible>,
+    _owed: mpsc::Sender<std::convert::Infallible>,
 }
 
 impl Drop for LeftWrite {
@@ -592,8 +592,8 @@ impl Drop for LeftWrite {
 
 impl LeftWrites {
     /// With what closes when every circuit is gone and every write logged.
-    fn new() -> (Self, tokio::sync::mpsc::Receiver<std::convert::Infallible>) {
-        let (owed, all_logged) = tokio::sync::mpsc::channel(1);
+    fn new() -> (Self, mpsc::Receiver<std::convert::Infallible>) {
+        let (owed, all_logged) = mpsc::channel(1);
         let server = tokio::sync::watch::Sender::default();
         (Self { server, owed }, all_logged)
     }
@@ -644,24 +644,24 @@ pub(crate) struct ServerWide {
     pub(crate) waiting: Arc<WaitingSearches>,
     /// Held by each circuit's writer while it runs; see
     /// [`ServerLeaves::all_sent`]. `None` only in tests.
-    pub(crate) sending: Option<tokio::sync::mpsc::Sender<std::convert::Infallible>>,
+    pub(crate) sending: Option<mpsc::Sender<std::convert::Infallible>>,
 }
 
 /// What a server that stops waits for.
 #[cfg(tokio_backend)]
 pub(crate) struct ServerLeaves {
     /// Closes when every circuit is gone and every write logged.
-    pub(crate) all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    pub(crate) all_logged: mpsc::Receiver<std::convert::Infallible>,
     /// Closes when every circuit has sent what it had staged. Dropping it
     /// cuts off, all at once, those whose peers have not taken it by then.
-    pub(crate) all_sent: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    pub(crate) all_sent: mpsc::Receiver<std::convert::Infallible>,
 }
 
 #[cfg(tokio_backend)]
 impl ServerWide {
     pub(crate) fn new() -> (Self, ServerLeaves) {
         let (left_writes, all_logged) = LeftWrites::new();
-        let (sending, all_sent) = tokio::sync::mpsc::channel(1);
+        let (sending, all_sent) = mpsc::channel(1);
         let shared = Self {
             left_writes: Arc::new(left_writes),
             waiting: Arc::default(),
@@ -2868,7 +2868,7 @@ impl CircuitWriter {
         sock: W,
         outbox: Outbox,
         drain: OutboxDrain,
-        sending: Option<tokio::sync::mpsc::Sender<std::convert::Infallible>>,
+        sending: Option<mpsc::Sender<std::convert::Infallible>>,
     ) -> Self {
         let (open, over) = tokio::sync::oneshot::channel();
         let task = reactor.spawn(async move {
@@ -18472,8 +18472,8 @@ mod destroyed_channel_teardown_tests {
         destroyed.destroy(CID);
 
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        struct Frames(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        struct Frames(mpsc::UnboundedSender<Vec<u8>>);
         impl EventSink for Frames {
             fn stage(&mut self, bytes: PooledFrame) {
                 let _ = self.0.send(bytes.to_vec());
@@ -18520,7 +18520,7 @@ mod destroyed_channel_teardown_tests {
         Send,
     }
 
-    struct Record(tokio::sync::mpsc::UnboundedSender<Op>);
+    struct Record(mpsc::UnboundedSender<Op>);
 
     impl EventSink for Record {
         fn stage(&mut self, bytes: PooledFrame) {
@@ -18574,7 +18574,7 @@ mod destroyed_channel_teardown_tests {
                 destroyed.destroy(cid);
             }
 
-            let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (op_tx, mut op_rx) = mpsc::unbounded_channel();
             let task = tokio::spawn(run_event_task(
                 user.clone(),
                 ctl_rx,
@@ -18619,7 +18619,7 @@ mod destroyed_channel_teardown_tests {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<EventTaskControl>();
         drop(ctl_tx);
 
-        let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (op_tx, mut op_rx) = mpsc::unbounded_channel();
         run_event_task(
             events,
             ctl_rx,

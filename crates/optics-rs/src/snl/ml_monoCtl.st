@@ -66,6 +66,10 @@ monitor ccMode;
 short   ml_monoMoving; 
 assign  ml_monoMoving to "{P}ml_monoMoving";
 monitor ml_monoMoving;
+evflag  ml_monoMoving_mon;
+sync    ml_monoMoving ml_monoMoving_mon;
+short   movingNow;
+assign  movingNow to "{P}ml_monoMoving";
 
 short   ml_monoDone; 
 
@@ -88,8 +92,8 @@ double  TwoD;
 /* C defect: monitored E, lambda and theta themselves, so an event landing
  * between a pass's assign and its put, such as the clamp dInputChanged's
  * DRVH/DRVL puts post, was put as the pass's value, and a theta request
- * landing before calcMovements replaced the theta it moved to. Requests
- * land in EReq, lambdaReq and thetaReq, which the request arms take. */
+ * landing before calcMovements replaced the theta it moved to. EReq,
+ * lambdaReq and thetaReq bring the events, ASK reads the value. */
 double  E;
 assign  E to "{P}ml_monoE";
 
@@ -97,7 +101,7 @@ double  EReq;
 assign  EReq to "{P}ml_monoE";
 monitor EReq;
 evflag  E_mon;
-sync    EReq E_mon;
+syncQ    EReq E_mon 100;
 
 double  EHi;
 assign  EHi to "{P}ml_monoE.DRVH";
@@ -115,7 +119,7 @@ double  lambdaReq;
 assign  lambdaReq to "{P}ml_monoLambda";
 monitor lambdaReq;
 evflag  lambda_mon;
-sync    lambdaReq lambda_mon;
+syncQ    lambdaReq lambda_mon 100;
 
 double  lambdaHi;
 assign  lambdaHi to "{P}ml_monoLambda.DRVH";
@@ -133,7 +137,7 @@ double  thetaReq;
 assign  thetaReq to "{P}ml_monoTheta";
 monitor thetaReq;
 evflag  theta_mon;
-sync    thetaReq theta_mon;
+syncQ    thetaReq theta_mon 100;
 
 double  thetaHi;
 assign  thetaHi to "{P}ml_monoTheta.DRVH";
@@ -206,12 +210,30 @@ assign  zDmovEcho to "{P}ml_monoZDmov";
 
 short   thetaMotStop;
 assign  thetaMotStop to "{P}{M_THETA}.STOP";
+short   thetaStopTold;
+assign  thetaStopTold to "{P}{M_THETA}.STOP";
+monitor thetaStopTold;
+evflag  thetaStop_mon;
+syncQ    thetaStopTold thetaStop_mon 100;
 
 short   theta2MotStop;
 assign  theta2MotStop to "{P}{M_THETA2}.STOP";
+short   theta2StopTold;
+assign  theta2StopTold to "{P}{M_THETA2}.STOP";
+monitor theta2StopTold;
+evflag  theta2Stop_mon;
+syncQ    theta2StopTold theta2Stop_mon 100;
 
 short   zStop;
 assign  zStop to "{P}{M_Z}.STOP";
+short   zStopTold;
+assign  zStopTold to "{P}{M_Z}.STOP";
+monitor zStopTold;
+evflag  zStop_mon;
+syncQ    zStopTold zStop_mon 100;
+
+short   thetaRests;
+assign  thetaRests to "{P}{M_THETA}.DMOV";
 
 short   thetaDmov;
 assign  thetaDmov to "{P}{M_THETA}.DMOV";
@@ -219,11 +241,17 @@ monitor thetaDmov;
 evflag  thetaDmov_mon;
 sync    thetaDmov thetaDmov_mon;
 
+short   theta2Rests;
+assign  theta2Rests to "{P}{M_THETA2}.DMOV";
+
 short   theta2Dmov;
 assign  theta2Dmov to "{P}{M_THETA2}.DMOV";
 monitor theta2Dmov;
 evflag  theta2Dmov_mon;
 sync    theta2Dmov theta2Dmov_mon;
+
+short   zRests;
+assign  zRests to "{P}{M_Z}.DMOV";
 
 short   zDmov;
 assign  zDmov to "{P}{M_Z}.DMOV";
@@ -311,18 +339,24 @@ assign  theta2MotCmd to "{P}{M_THETA2}";
 double  zMotCmd;
 assign  zMotCmd to "{P}{M_Z}";
 
+double  thetaMotWas;
+double  thetaMotRested;
 double  thetaMotCmdMon;
 assign  thetaMotCmdMon to "{P}{M_THETA}";
 monitor thetaMotCmdMon;
 evflag  thetaMotCmdMon_mon;
 sync    thetaMotCmdMon thetaMotCmdMon_mon;
 
+double  theta2MotWas;
+double  theta2MotRested;
 double  theta2MotCmdMon;
 assign  theta2MotCmdMon to "{P}{M_THETA2}";
 monitor theta2MotCmdMon;
 evflag  theta2MotCmdMon_mon;
 sync    theta2MotCmdMon theta2MotCmdMon_mon;
 
+double  zMotWas;
+double  zMotRested;
 double  zMotCmdMon;
 assign  zMotCmdMon to "{P}{M_Z}";
 monitor zMotCmdMon;
@@ -340,7 +374,7 @@ monitor thSpeed;
 evflag  thetaMotVel_mon;
 sync    thSpeed thetaMotVel_mon;
 
-/* double  th2Time; assume same as thTime */
+double  th2Time;
 double  oldTh2Speed;
 assign  oldTh2Speed to "{P}{M_THETA2}.VELO";
 double  newTh2Speed;
@@ -354,6 +388,7 @@ double  zTime;
 double  oldZSpeed;
 assign  oldZSpeed to "{P}{M_Z}.VELO";
 double  newZSpeed;
+double  moveTime;
 double  zSpeed;
 assign  zSpeed to "{P}{M_Z}.VELO";
 monitor zSpeed;
@@ -441,6 +476,7 @@ assign  zMotSetCmd to "{P}{M_Z}.SET";
 
 /* Each flag as updateSet last put or took it, and the one it mirrors. */
 short   useSetModeLast;
+double  useSetModeAt;
 short   thetaMotSetLast;
 short   theta2MotSetLast;
 short   zMotSetLast;
@@ -524,6 +560,106 @@ short  initSeqDone;
 double hc;
 double radConv;
 double temp;
+#define MOVING	ml_monoMoving
+#include "monoMove.h"
+#define DONE	ml_monoDone
+#define STARTED	initSeqDone
+#define SETPOINTS	ASK(ASKED_THETA, theta, thetaReq, theta_mon, thetaLo, thetaHi); \
+	ASK(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, lambdaLo, lambdaHi); \
+	ASK(ASKED_E, E, EReq, E_mon, ELo, EHi); \
+	THE_LAST_COUNTS
+#define TAKEN(WHAT, X)	X
+#define BACK_TO(WHAT, PREV)	PREV
+#define SHOWN(EACH) \
+	EACH(EHi) EACH(ELo) EACH(lambdaHi) EACH(lambdaLo) EACH(thetaHi) \
+	EACH(thetaLo) EACH(thetaMotDesired) EACH(theta2MotDesired) EACH(zMotDesired) EACH(thetaRdbk) \
+	EACH(lambdaRdbk) EACH(ERdbk) EACH(thetaMotRdbkEcho) EACH(theta2MotRdbkEcho) EACH(zMotRdbkEcho) \
+	EACH(thetaMotVelEcho) EACH(theta2MotVelEcho) EACH(zMotVelEcho) EACH(thetaMotCmdEcho) EACH(theta2MotCmdEcho) \
+	EACH(zMotCmdEcho) EACH(thetaDmovEcho) EACH(theta2DmovEcho) EACH(zDmovEcho)
+#define ASKED_FOR(EACH)	EACH(E) EACH(lambda) EACH(theta) EACH(ml_monoMoving)
+#define BUTTONS(EACH) \
+	EACH(PUT_BUTTON, putVals) EACH(E_INC, ETweakInc) EACH(E_DEC, ETweakDec) \
+	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, thTweakInc) \
+	EACH(TH_DEC, thTweakDec)
+double	OrderUsed, DUsed;
+#define LATTICE_TYPED \
+	(CHANGED(Order_mon, Order, OrderUsed) || CHANGED(D_mon, D, DUsed))
+#define USE_LATTICE \
+	USE(Order_mon, Order, OrderUsed); USE(D_mon, D, DUsed)
+double	thetaHiUsed, thetaLoUsed;
+#define LIMITS_TYPED \
+	((efTest(thetaMotHiLim_mon) || efTest(thetaMotLoLim_mon)) && (!(thetaLo > 0) \
+	|| !SAME(thetaMotHiLim, thetaHiUsed) || !SAME(thetaMotLoLim, thetaLoUsed)))
+#define USE_LIMITS \
+	USE(thetaMotHiLim_mon, thetaMotHiLim, thetaHiUsed); \
+	USE(thetaMotLoLim_mon, thetaMotLoLim, thetaLoUsed)
+double	offsetUsed, rdbkUsed;
+#define OFFSET_TYPED	CHANGED(yOffset_mon, yOffset, offsetUsed)
+#define USE_OFFSET	USE(yOffset_mon, yOffset, offsetUsed)
+#define RDBK_TOLD	CHANGED(thetaMotRdbk_mon, thetaMotRdbk, rdbkUsed)
+#define USE_RDBK	USE(thetaMotRdbk_mon, thetaMotRdbk, rdbkUsed)
+double	theta2HiUsed, theta2LoUsed, rdbk2Used;
+#define LIMITS2_TYPED \
+	(CHANGED(theta2MotHiLim_mon, theta2MotHiLim, theta2HiUsed) \
+	|| CHANGED(theta2MotLoLim_mon, theta2MotLoLim, theta2LoUsed))
+#define USE_LIMITS2 \
+	USE(theta2MotHiLim_mon, theta2MotHiLim, theta2HiUsed); \
+	USE(theta2MotLoLim_mon, theta2MotLoLim, theta2LoUsed)
+#define RDBK2_TOLD	CHANGED(theta2MotRdbk_mon, theta2MotRdbk, rdbk2Used)
+#define USE_RDBK2	USE(theta2MotRdbk_mon, theta2MotRdbk, rdbk2Used)
+#define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
+#define TWEAKED	(TWEAKS_AFTER(NO_PUT, 0) != 0)
+#define TWEAKS_AFTER(PASS, ELSE) \
+	E_TWEAKS_AFTER(PASS, \
+	FIRST(TH_INC, PRESSED(TH_INC, thTweakInc), PASS, \
+	FIRST(TH_DEC, PRESSED(TH_DEC, thTweakDec), PASS, ELSE)))
+#define TYPED_AFTER(PASS) \
+	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
+	FIRST(FOR_SETPOINT, asked, PASS, \
+	TWEAKS_AFTER(PASS, \
+	FIRST(FOR_OFFSET, OFFSET_TYPED, PASS, PUT_NOW))))
+/* What belongs to theta: the other setpoints, and where the motors go. */
+#define ANGLES	\
+	SHOW(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv)); \
+	SHOW(ASKED_E, E, hc/lambda);
+#define TARGETS	\
+	thetaMotDesired = theta; \
+	theta2MotDesired = theta; \
+	if (geom == 1) { \
+		zMotDesired = yOffset/tan(2*theta/radConv); \
+	} else { \
+		printf("ml_mono:calcMovements: unimplemented geom=%d\n", geom); \
+	}
+#define LS_THETA	1
+#define LS_THETA2	4
+#define LS_Z	16
+#define MOTORS_DONE	(AT_REST(LS_THETA, thetaDmov) \
+	&& AT_REST(LS_THETA2, theta2Dmov) \
+	&& AT_REST(LS_Z, zDmov))
+#define MOTORS_LOST	(LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas) \
+	| LOST(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotWas) \
+	| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
+#define STOPS_LOST \
+	(STOP_LOST(LS_THETA, thetaMotStop) || \
+	 STOP_LOST(LS_THETA2, theta2MotStop) || \
+	 STOP_LOST(LS_Z, zStop))
+#define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(theta2Stop_mon) || efTest(zStop_mon))
+#define HEAR_STOPS \
+	HEAR_STOP(LS_THETA, thetaStopTold, thetaMotStop, thetaMotCmd, thetaMotCmdMon, thetaMotDesired, thetaMotWas, thetaMotRested); \
+	HEAR_STOP(LS_THETA2, theta2StopTold, theta2MotStop, theta2MotCmd, theta2MotCmdMon, theta2MotDesired, theta2MotWas, theta2MotRested); \
+	HEAR_STOP(LS_Z, zStopTold, zStop, zMotCmd, zMotCmdMon, zMotDesired, zMotWas, zMotRested)
+#define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
+	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
+#define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
+	READ_MOTOR(LS_THETA2, theta2Rests, theta2MotRdbk, theta2Hls, theta2Lls); \
+	READ_MOTOR(LS_Z, zRests, zMotRdbk, zHls, zLls)
+#define LS_AHEAD	((useSetMode == 0) * \
+	(LS_BITS(LS_THETA, thetaMotDesired > thetaMotRdbk, thetaMotDesired < thetaMotRdbk) \
+	| LS_BITS(LS_THETA2, theta2MotDesired > theta2MotRdbk, theta2MotDesired < theta2MotRdbk) \
+	| LS_BITS(LS_Z, zMotDesired > zMotRdbk, zMotDesired < zMotRdbk)))
+#define SPEEDS_BACK	SPEED_BACK(LS_THETA, thSpeedCmd, oldThSpeed); \
+	SPEED_BACK(LS_THETA2, th2SpeedCmd, oldTh2Speed); \
+	SPEED_BACK(LS_Z, zSpeedCmd, oldZSpeed)
 
 ss ml_monoCtl {
 state init {
@@ -538,15 +674,13 @@ state init {
 state initSequence {
 	when (initSeq == 0) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:initSequence:initSeq=0\n");
-		thetaMotStop = 1;
-		theta2MotStop = 1;
-		zStop = 1;
-		putVals = 0;
-		pvPut(putVals);
-		autoMode = 0;
-		pvPut(autoMode);
-		opAck = 0;
-		pvPut(opAck);
+		USE_LATTICE;
+		pvGet(E);
+		pvGet(lambda);
+		pvGet(theta);
+		ANSWER(PUT_BUTTON, putVals);
+		TO_MANUAL;
+		ANSWER(ACK_BUTTON, opAck);
 
 		/* C defect: strcpy and strcat wrote P and M_* unbounded into the
 		 * 40-byte names, past them when the two exceed 39 chars. */
@@ -610,6 +744,9 @@ state initSequence {
 	when (initSeq == 2) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:initSequence:initSeq=2\n");
 		initSeq = 3;
+		lsSeen = LS_CLOSED;
+		limitStop = NO_LIMIT;
+		ml_monoDone = 1;
 	} state updateRdbk
 
 	when ((initSeq == 3) && delay(1.)) {
@@ -625,26 +762,24 @@ state initSequence {
 }
 
 state waitForCmndEnter {
+	option -t;	/* hearing something does not start the delay anew */
+	entry {
+		LOOK;
+	}
+	when (STOPS_TOLD || UNSEEN) {
+		LOOK;
+	} state waitForCmndEnter
+
 	when (initSeqDone && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter:initSeqDone\n");
-		efClear(Order_mon);
-		efClear(D_mon);
-		/* C's monitored E, lambda and theta kept a request dropped here.
-		 * pvGet reads it from the PV: EReq, lambdaReq and thetaReq can
-		 * still hold the late echo of an earlier put. */
-		if (efTestAndClear(E_mon)) pvGet(E);
-		if (efTestAndClear(lambda_mon)) pvGet(lambda);
-		if (efTestAndClear(theta_mon)) pvGet(theta);
+		efClear(ml_monoMoving_mon);
 	} state waitForCmndReady
 
 	when (!initSeqDone) {
 	} state initSequence
 }
 
-/* C defect: the opAck arm went back through waitForCmndEnter, whose
- * efClears dropped a request landing in its delay, such as a move put just
- * after the ack, and left Moving Busy. It comes here, past the efClears,
- * which only a pass that put E, lambda or theta needs. */
+/* The opAck arm comes here, as it needs no delay. */
 state waitForCmndReady {
 	when () {
 		thetaMotRdbkEcho = thetaMotRdbk;
@@ -674,7 +809,7 @@ state waitForCmndReady {
 		pvPut(theta2DmovEcho);
 		zDmovEcho = zDmov;
 		pvPut(zDmovEcho);
-		if (autoMode || useSetMode) {
+		if (IN_AUTO || useSetMode) {
 			thetaRdbk = thetaMotRdbk;
 			pvPut(thetaRdbk);
 			lambdaRdbk = TwoD*sin(thetaRdbk/radConv);
@@ -682,102 +817,116 @@ state waitForCmndReady {
 			ERdbk = hc/lambdaRdbk;
 			pvPut(ERdbk);
 		}
-		opAck = 0;
-		pvPut(opAck);
+		ANSWER(ACK_BUTTON, opAck);
 		if (ml_monoCtlDebug) {
 			%%printf("ml_monoCtl:waitForCmndEnter: ml_monoMoving=%d; ml_monoDone=%d\n",
 			%%	ml_monoMoving, ml_monoDone);
 		}
-		if (ml_monoMoving && ml_monoDone) {
+		READY_FOR_REQUESTS;
+		if (MOVING_ENDS) {
 			if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter: asserting 'done'.\n");
-			ml_monoMoving=0; ml_monoDone = 0;
+			ml_monoMoving=0;
 			pvPut(ml_monoMoving);
 		}
 	} state waitForCmnd  
 }
 
 state waitForCmnd {
-	when (efTest(Order_mon) || efTest(D_mon)) {
+	option -t;	/* hearing something does not start the delay anew */
+	when (STOPS_TOLD) {
+	} state waitForCmndReady
+
+	when (LATTICE_TYPED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:Order/D_mon\n");
 		sprintf(seqMsg1, "Layer Spacing Changed");
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(Order_mon);
-		efClear(D_mon);
+		USE_LATTICE;
 	} state dInputChanged
 
-	when (efTest(thetaMotHiLim_mon) || efTest(thetaMotLoLim_mon)) {
+	when (LIMITS_TYPED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:thetaMotXxLim_mon\n");
 		sprintf(seqMsg1, "Theta Motor Soft Limits Changed");
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(thetaMotHiLim_mon);
-		efClear(thetaMotLoLim_mon);
+		USE_LIMITS;
 	} state thetaLimits
 
-	when (efTest(theta2MotHiLim_mon) || efTest(theta2MotLoLim_mon)) {
+	when (LIMITS2_TYPED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta2MotXxLim_mon\n");
 		sprintf(seqMsg1, "Theta2 Motor Soft Limits Changed");
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(theta2MotHiLim_mon);
-		efClear(theta2MotLoLim_mon);
+		USE_LIMITS2;
 	} state thetaLimits
 
-	when (efTestAndClear(thetaMotRdbk_mon)) {
+	when (RDBK_TOLD) {
+		USE_RDBK;
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:thetaMotRdbk_mon\n");
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);
 		/*efSet(thetaMotRdbkPseudo_mon);*/
 	} state updateRdbk
 
-	when (efTestAndClear(theta2MotRdbk_mon)) {
+	when (RDBK2_TOLD) {
+		USE_RDBK2;
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta2MotRdbk_mon\n");
 		theta2MotRdbkEcho = theta2MotRdbk;
 		pvPut(theta2MotRdbkEcho);
 		/*efSet(theta2MotRdbkPseudo_mon);*/
 	} state updateRdbk
 
-	when (efTestAndClear(E_mon)) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:E_mon\n");
-		E = EReq;
-	} state eChanged
+	when (asked || SETPOINTS_TOLD) {
+		LOOK;
+	} state request
 
-	when (efTestAndClear(lambda_mon)) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:lambda_mon\n");
-		lambda = lambdaReq;
-	} state lChanged
+	when (cut && OURS_HERE && delay(.1)) {
+		LINE_BACK;
+	} state waitForCmndReady
 
-	when (efTestAndClear(theta_mon)) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta_mon\n");
-		theta = thetaReq;
-	} state thChanged
+	/* A setpoint processed, or put as it is shown, raises Moving too. It sends
+	 * no motor: after a stop that would be a start by itself.
+	 * C defect: had no arm for it, and stayed Busy until the next move. */
+	when (efTestAndClear(ml_monoMoving_mon) && ml_monoMoving) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:ml_monoMoving_mon\n");
+	} state waitForCmndReady
 
-	when (putVals && delay(.1)) {
+	when (UNSEEN) {
+		LOOK;
+	} state waitForCmnd
+
+	when (sped && !causedMove && delay(1.)) {
+		SPEEDS_BACK;
+	} state waitForCmndReady
+
+	when (PUT_PRESSED && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
-	} state move_ml_mono
+	} state calcSpeeds
 
-	when (ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec) {
+	when (TWEAKED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:Tweak\n");
+		button = TWEAKS_AFTER(NO_PUT, 0);
 	} state tweak
 
-	when (efTestAndClear(yOffset_mon) && initSeqDone) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:yOffset_mon\n");
-		autoMode = 0;
-		pvPut(autoMode);
-		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
-		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
-		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
-		pvPut(seqMsg1);
-		sprintf(seqMsg2, "Set to Manual Mode");
-		pvPut(seqMsg2);
-	} state calcMovements
+	when (OFFSET_TYPED && !initSeqDone) {
+		USE_OFFSET;
+	} state waitForCmnd
 
-	when (opAck) {
+	when (OFFSET_TYPED) {
+		USE_OFFSET;
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:yOffset_mon\n");
+	} state offsetChanged
+
+	when (MOTORS_DONE && lsSeen != LS_CLOSED) {
+		lsSeen = LS_CLOSED;
+	} state waitForCmnd
+
+	when (STANDS(ACK_BUTTON, opAck)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:opAck\n");
+		limitStop = NO_LIMIT;
 		opAlert = 0;
 		pvPut(opAlert);
 		sprintf(seqMsg1, " ");
@@ -787,78 +936,111 @@ state waitForCmnd {
 	} state waitForCmndReady
 }
 
+state offsetChanged {
+	when () {
+		TO_MANUAL;
+		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
+		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
+		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
+		pvPut(seqMsg1);
+		sprintf(seqMsg2, "Set to Manual Mode");
+		pvPut(seqMsg2);
+	} state calcMovements
+}
+
+state request {
+	when (asked == ASKED_E) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:E_mon\n");
+		OPEN(E);
+	} state eChanged
+
+	when (asked == ASKED_LAMBDA) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:lambda_mon\n");
+		OPEN(lambda);
+	} state lChanged
+
+	when (asked == ASKED_THETA) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta_mon\n");
+		OPEN(theta);
+	} state thChanged
+
+	when (asked == ASKED_AGAIN) {
+		asked = 0;
+	} state thChanged
+
+	when () {
+	} state waitForCmnd
+}
+
 state tweak {
-	when (ETweakInc || ETweakDec) {
+	when (button == E_INC || button == E_DEC) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:E+\n");
-		temp = E + ETweakVal * (ETweakInc?1:-1);
+		temp = E + ETweakVal * (button == E_INC ? 1 : -1);
+		REQUESTS;
 		if ((temp>=ELo) && (temp<=EHi)) {
-			E = temp;
-			pvPut(E);
+			GIVE(ASKED_E, E, temp);
+			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "E tweak exceeds limit");
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
 		}
-		if (ETweakInc) {
-			ETweakInc = 0;
-			pvPut(ETweakInc);
+		if (button == E_INC) {
+			ANSWER(E_INC, ETweakInc);
 		} else {
-			ETweakDec = 0;
-			pvPut(ETweakDec);
+			ANSWER(E_DEC, ETweakDec);
 		}
 	} state eChanged
 
-	when (LTweakInc || LTweakDec) {
+	when (button == L_INC || button == L_DEC) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:L\n");
-		temp = lambda + LTweakVal * (LTweakInc?1:-1);
+		temp = lambda + LTweakVal * (button == L_INC ? 1 : -1);
+		REQUESTS;
 		if ((temp>=lambdaLo) && (temp<=lambdaHi)) {
-			lambda = temp;
-			pvPut(lambda);
+			GIVE(ASKED_LAMBDA, lambda, temp);
+			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "Lambda tweak exceeds limit");
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
 		}
-		if (LTweakInc) {
-			LTweakInc = 0;
-			pvPut(LTweakInc);
+		if (button == L_INC) {
+			ANSWER(L_INC, LTweakInc);
 		} else {
-			LTweakDec = 0;
-			pvPut(LTweakDec);
+			ANSWER(L_DEC, LTweakDec);
 		}
 	} state lChanged
 
-	when (thTweakInc || thTweakDec) {
+	when (button == TH_INC || button == TH_DEC) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:th\n");
-		temp = theta + thTweakVal * (thTweakInc?1:-1);
+		temp = theta + thTweakVal * (button == TH_INC ? 1 : -1);
+		REQUESTS;
 		if ((temp>=thetaLo) && (temp<=thetaHi)) {
-			theta = temp;
-			pvPut(theta);
+			GIVE(ASKED_THETA, theta, temp);
+			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "Theta tweak exceeds limit");
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
 		}
-		if (thTweakInc) {
-			thTweakInc = 0;
-			pvPut(thTweakInc);
+		if (button == TH_INC) {
+			ANSWER(TH_INC, thTweakInc);
 		} else {
-			thTweakDec = 0;
-			pvPut(thTweakDec);
+			ANSWER(TH_DEC, thTweakDec);
 		}
 	} state thChanged
+
+	when () {
+	} state waitForCmnd
 }
 
 state dInputChanged {
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:dInputChanged\n");
-		/* C's monitored theta already held a request that landed. */
-		if (efTest(theta_mon)) theta = thetaReq;
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Set to Manual Mode");
 		pvPut(seqMsg2);
 		TwoD = ml_monoCtl_calc2dSpacing();
@@ -872,7 +1054,8 @@ state dInputChanged {
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
 		pvPut(opAlert);
-	} state thChanged
+		ASK_AGAIN;
+	} state request
 }
 
 state thetaLimits {
@@ -880,6 +1063,12 @@ state thetaLimits {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:thetaLimits\n");
 		thetaHi = thetaMotHiLim;
 		thetaLo = thetaMotLoLim;
+		/* C defect: read theta's limits only, and drove theta where theta2
+		 * cannot follow. */
+		if (theta2MotHiLim != theta2MotLoLim) {
+			if (theta2MotHiLim < thetaHi) thetaHi = theta2MotHiLim;
+			if (theta2MotLoLim > thetaLo) thetaLo = theta2MotLoLim;
+		}
 		if (thetaHi > 89.0) {
 			thetaHi = 89.0;
 			sprintf(seqMsg2, "ThetaHiLim > 89 deg. (Using 89 deg.)");
@@ -900,14 +1089,23 @@ state thetaLimits {
 		pvPut(EHi);
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
+		if (OUTSIDE(theta, thetaLo, thetaHi)) {
+			theta = CLAMPED(theta, thetaLo, thetaHi);
+			TARGETS;
+			pvPut(thetaMotDesired);
+			pvPut(theta2MotDesired);
+			pvPut(zMotDesired);
+			REQUESTS;
+			ANGLES;
+		}
 	} state checkDone
 }
 
 state eChanged {
 	when () { 
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:eChanged\n");
-		lambda = hc/E;
-		pvPut(lambda);
+		REQUESTS;
+		GIVE(ASKED_LAMBDA, lambda, hc/E);
 	} state lChanged
 }
 
@@ -923,28 +1121,25 @@ state lChanged {
 
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:lChanged\n");
-		theta = radConv * asin(lambda/TwoD);
-		pvPut(theta);
+		REQUESTS;
+		GIVE(ASKED_THETA, theta, radConv * asin(lambda/TwoD));
 	} state thChanged
 }
 
 state thChanged {
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:thChanged\n");
+		REQUESTS;
 		if ((theta <= thetaLo) || (theta >= thetaHi)) {
 			sprintf(seqMsg1, "Theta constrained to LIMIT");
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 		}
-		lambda = TwoD*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);            
+		ANGLES;
 
 		/* Update the readback values as well */
 		thetaRdbk = thetaMotRdbk;
@@ -961,13 +1156,7 @@ state calcMovements {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:calcMovements\n");
 
 		/* Calculate new Z, check against limits */
-		thetaMotDesired = theta;
-		theta2MotDesired = theta;
-		if (geom == 1) {
-			zMotDesired = yOffset/tan(2*theta/radConv);
-		} else {
-			printf("ml_mono:calcMovements: unimplemented geom=%d\n", geom);
-		}
+		TARGETS;
 		if (ccMode != MODE_FREEZE_Z &&
 		   ((zMotDesired < zMotLoLim)||(zMotDesired > zMotHiLim))) {
 			sprintf(seqMsg1, "Z will exceed soft limits");
@@ -976,21 +1165,25 @@ state calcMovements {
 			pvPut(seqMsg2);
 			opAlert = 1;
 			pvPut(opAlert);
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 		}
 		pvPut(thetaMotDesired);
 		pvPut(theta2MotDesired);
 		pvPut(zMotDesired);
+	} state calcSpeeds
+}
 
-		/***** Calculate required speeds ******/
-		/* C defect: took the old speeds from thSpeed, th2Speed and zSpeed,
-		 * whose monitors can still hold the previous move's speed after its
-		 * restore, which this move's restore then put back. They are read
-		 * from VELO, and the monitored ones only feed the VelEcho mirrors. */
-		pvGet(oldThSpeed);
-		pvGet(oldTh2Speed);
-		pvGet(oldZSpeed);
+/* C defect: Put drove with the speeds computed when the value was typed, also
+ * after a motor or its speed had changed. */
+state calcSpeeds {
+	when () {
+		/* C defect: took the old speeds from thSpeed, th2Speed and zSpeed, whose
+		 * monitors can still hold the previous move's speed after its restore,
+		 * which this move's restore then put back. */
+		SPEEDS_BACK;
+		READ_SPEED(LS_THETA, oldThSpeed);
+		READ_SPEED(LS_THETA2, oldTh2Speed);
+		READ_SPEED(LS_Z, oldZSpeed);
 		/* C defect: divided by each motor's speed, which speed control
 		 * itself sets to 0 for a motor with no travel. A zero speed gave
 		 * an inf time, which made every speed 0, or 0/0, a NaN, which
@@ -1000,53 +1193,89 @@ state calcMovements {
 		if (oldZSpeed > 0) zTime = fabs(zMotDesired-zMotRdbk)/oldZSpeed;
 		thTime = 0.0;
 		if (oldThSpeed > 0) thTime = fabs(theta-thetaMotRdbk)/oldThSpeed;
+		th2Time = 0.0;
+		if (oldTh2Speed > 0) th2Time = fabs(theta-theta2MotRdbk)/oldTh2Speed;
 		/* Frozen motors take zero time to move. (tmm) */
 		if (ccMode == MODE_FREEZE_Z) {
 			/* channel-cut mode: Z frozen */
 			zTime = 0.0;
 		}
 		/*** Test for longest time ***/
-		if (thTime >= zTime) {
-			newThSpeed = oldThSpeed;
-			newTh2Speed = oldTh2Speed;
-			/* C defect: divided by thTime when it was 0, putting 0/0, a NaN,
-			 * into Z's VELO when neither motor had to move. */
-			if (thTime > 0) {
-				newZSpeed = fabs(zMotDesired-zMotRdbk)/thTime;
-			} else {
-				newZSpeed = oldZSpeed;
-			}
-		} else {
-			newThSpeed = fabs(theta-thetaMotRdbk)/zTime;
-			newTh2Speed = newThSpeed;
-			newZSpeed = oldZSpeed;
-		}
+		moveTime = thTime;
+		if (th2Time > moveTime) moveTime = th2Time;
+		if (zTime > moveTime) moveTime = zTime;
+		/* The slowest motor keeps its speed, and the others arrive with it.
+		 * C defect: theta2 was given theta's speed, whatever its own. */
+		newThSpeed = oldThSpeed;
+		newTh2Speed = oldTh2Speed;
+		newZSpeed = oldZSpeed;
+		if (thTime < moveTime) newThSpeed = fabs(theta-thetaMotRdbk)/moveTime;
+		if (th2Time < moveTime) newTh2Speed = fabs(theta-theta2MotRdbk)/moveTime;
+		if (zTime < moveTime) newZSpeed = fabs(zMotDesired-zMotRdbk)/moveTime;
 
 	} state move_ml_mono
 }
 
 state move_ml_mono {
-	when (autoMode || putVals || useSetMode) {
+	entry {
+		LOOK_FOR_PUT;
+		LOOK_FOR_STOP;
+	}
+	when (IS_HELD && putPass == NO_PUT) {
+		ml_monoDone = 1;
+	} state waitForCmndEnter
+
+	/* What was typed before Put goes first. */
+	when (putPass == FOR_LATTICE) {
+	} state waitForCmndReady
+
+	when (putPass == FOR_SETPOINT) {
+	} state request
+
+	when (FOR_TWEAK) {
+		button = putPass;
+	} state tweak
+
+	when (putPass == FOR_OFFSET) {
+		USE_OFFSET;
+	} state offsetChanged
+
+	when (IN_AUTO || putPass == PUT_NOW || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
-		thSpeedCmd = newThSpeed;
-		th2SpeedCmd = newThSpeed;
-		zSpeedCmd = newZSpeed;
-		pvPut(thSpeedCmd);
-		pvPut(th2SpeedCmd);
-		if (ccMode == MODE_NORMAL) {
-			pvPut(zSpeedCmd);
+		if (!sped && oldThSpeed >= 0 && oldTh2Speed >= 0 && oldZSpeed >= 0) {
+			SPEED(LS_THETA, thSpeedCmd, newThSpeed);
+			SPEED(LS_THETA2, th2SpeedCmd, newTh2Speed);
+			if (ccMode == MODE_NORMAL) {
+				SPEED(LS_Z, zSpeedCmd, newZSpeed);
+			}
 		}
-		thetaMotCmd = thetaMotDesired;
-		theta2MotCmd = theta2MotDesired;
-		zMotCmd = zMotDesired;
-		pvPut(thetaMotCmd);
-		pvPut(theta2MotCmd);
-		if (ccMode == MODE_NORMAL) {
-			pvPut(zMotCmd);
+		MOVE_BEGINS;
+		if (!useSetMode) {
+			WITHIN(thetaMotDesired, thetaMotHiLim, thetaMotLoLim, "Theta will exceed soft limits");
+			WITHIN(theta2MotDesired, theta2MotHiLim, theta2MotLoLim, "Theta2 will exceed soft limits");
+			if (ccMode == MODE_NORMAL) {
+				WITHIN(zMotDesired, zMotHiLim, zMotLoLim, "Z will exceed soft limits");
+			}
 		}
-		putVals = 0;
-		pvPut(putVals);
+		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas, thetaRests, thetaMotRested, pvPut(thetaMotCmd));
+		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas, theta2Rests, theta2MotRested, pvPut(theta2MotCmd));
+		if (ccMode == MODE_NORMAL) {
+			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, zRests, zMotRested, pvPut(zMotCmd));
+		}
+		TAKE_PUT;
+		LOOK_FOR_LOST(MOTORS_LOST);
+		HEAR_STOPS;
+		if (refused) {
+			RECALL(LS_THETA, thetaMotStop);
+			RECALL(LS_THETA2, theta2MotStop);
+			RECALL(LS_Z, zStop);
+			MOVE_REFUSED;
+		} else if (pressed) {
+			TELL_STOPPED;
+		}
+		ml_monoDone = 0;
 		causedMove = 1;
+		LS_COMMANDED;
 	} state updateRdbk
 
 	when (1) {
@@ -1055,12 +1284,11 @@ state move_ml_mono {
 }
 
 state checkDone {
-	when (thetaDmov && theta2Dmov && zDmov) {
+	when (MOTORS_DONE) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:checkDone: done\n");
-		ml_monoDone = 1;
 	} state waitForCmndEnter
 
-	when (!thetaDmov || !theta2Dmov ||!zDmov) {
+	when (!MOTORS_DONE) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:checkDone: not done\n");
 	} state updateRdbk
 
@@ -1077,11 +1305,27 @@ state updateRdbk {
 		pvPut(opAlert);
 	} state waitForCmndEnter
 
-	when (thetaDmov && theta2Dmov && zDmov) {
+	when (PRESSED_ON_THE_WAY) {
+		HEAR_ON_THE_WAY;
+	} state updateRdbk
+
+	when (LS_STARTED) {
+		LS_START;
+	} state updateRdbk
+
+	when (LS_ENDED) {
+		LS_END;
+	} state updateRdbk
+
+	/* Readback and switch monitors may arrive after *Dmov. */
+	when (atRest && MOTORS_DONE && delay(0.01)) {
 		if (ml_monoCtlDebug) {
 			%%printf("ml_monoCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n",
 			%%	ml_monoDone, ml_monoMoving);
 		}
+		/* C defect: cleared behind the puts, and with it a readback told during them. */
+		USE_RDBK;
+		USE_RDBK2;
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = TwoD * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1089,41 +1333,45 @@ state updateRdbk {
 		pvPut(lambdaRdbk);
 		pvPut(ERdbk);
 		ml_monoDone = 1;
+		LS_REST;
 		efSet(thetaMotRdbkPseudo_mon);
-		efClear(thetaMotRdbk_mon);
 		efSet(theta2MotRdbkPseudo_mon);
-		efClear(theta2MotRdbk_mon);
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:updateRdbk: done\n");
 	} state thetaMotStopped
 
 
-	when (thetaHls || thetaLls || theta2Hls || theta2Lls) {
+	when (LS_HIT(LS_THETA) || LS_HIT(LS_THETA2)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:updateRdbk: Th limit switch\n");
 		sprintf(seqMsg1, "Theta Motor hit a limit switch!");
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stop_ml_mono
 
 	/* Ignore Z limit switches in "channel-cut" mode */
-	when ((ccMode != MODE_FREEZE_Z) && (zHls || zLls)) {
+	when ((ccMode != MODE_FREEZE_Z) && LS_HIT(LS_Z)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:updateRdbk: Z limit switch\n");
 		sprintf(seqMsg1, "Z Motor hit a limit switch!");
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stop_ml_mono
 
-	when ((!thetaDmov || !theta2Dmov ||!zDmov) && delay(.1)) {
+	when (!MOTORS_DONE && STOPS_LOST) {
+		STOP_AGAIN(LS_THETA, thetaMotStop, thetaRests);
+		STOP_AGAIN(LS_THETA2, theta2MotStop, theta2Rests);
+		STOP_AGAIN(LS_Z, zStop, zRests);
+	} state stopped_ml_monoWait
+
+	when (!MOTORS_DONE && delay(.1)) {
 		if (ml_monoCtlDebug>1) %%printf("ml_monoCtl:updateRdbk:moving\n");
+		LS_MOVING;
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = TwoD * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1145,13 +1393,18 @@ state thetaMotStopped {
 			%%printf("ml_monoCtl:thetaMotStopped:causedMove (done=%d,moving=%d)\n",
 			%%	ml_monoDone, ml_monoMoving);
 		}
-		thSpeedCmd = oldThSpeed;
-		th2SpeedCmd = oldTh2Speed;
-		zSpeedCmd = oldZSpeed;
-		pvPut(thSpeedCmd);
-		pvPut(th2SpeedCmd);
-		pvPut(zSpeedCmd);
+		SPEEDS_BACK;
+		if (!refused && limitStop == NO_LIMIT) {
+			LOOK_FOR_LOST(MOTORS_LOST);
+			if (refused) {
+				MOVE_REFUSED;
+			}
+		}
+		HOLD_REQUESTS(STRAYED(LS_THETA, thetaMotCmd, thetaMotDesired)
+			|| STRAYED(LS_THETA2, theta2MotCmd, theta2MotDesired)
+			|| STRAYED(LS_Z, zMotCmd, zMotDesired));
 		causedMove = 0;
+		sent = 0;
 	} state waitForCmndEnter
 
 	/* Someone moved the Theta motor directly */
@@ -1161,21 +1414,21 @@ state thetaMotStopped {
 			%%	ml_monoDone, ml_monoMoving);
 		}
 		if (initSeqDone) {
+			REQUESTS;
 			opAlert = 1;
 			pvPut(opAlert);
-			sprintf(seqMsg1, "Only Theta Motor Moved");
-			pvPut(seqMsg1);
-			sprintf(seqMsg2, "Hit MOVE to Adjust Z");
-			pvPut(seqMsg2);
-			autoMode = 0;
-			pvPut(autoMode);
+			if (limitStop == NO_LIMIT) {
+				sprintf(seqMsg1, "Only Theta Motor Moved");
+				pvPut(seqMsg1);
+				sprintf(seqMsg2, "Hit MOVE to Adjust Z");
+				pvPut(seqMsg2);
+			}
+			TO_MANUAL;
+			HOLD_PUT;
 		}
-		theta = thetaMotRdbk;
-		pvPut(theta);
-		lambda = TwoD*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);  
+		GIVE(ASKED_THETA, theta, thetaMotRdbk);
+		GIVE(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv));
+		GIVE(ASKED_E, E, hc/lambda);
 	} state thChanged
 }
 
@@ -1231,8 +1484,7 @@ state chkMotorLimits {
 
 		if (opAlert) {
 			pvPut(opAlert);
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 		}
@@ -1240,12 +1492,17 @@ state chkMotorLimits {
 }
 
 state chkMotorLimitsExit {
+	option -t;	/* hearing something does not start the delay anew */
 	when (!opAlert) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:chkMotorLimitsExit: OK\n");
 		pvPut(opAlert);
 		sprintf(seqMsg1, "All motors within limits");
 		pvPut(seqMsg1);
 	} state waitForCmndEnter
+
+	when (opAlert && STOPS_TOLD) {
+		HEAR_STOPS;
+	} state chkMotorLimitsExit
 
 	when (opAlert && delay(2.)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:chkMotorLimitsExit: opAlert\n");
@@ -1258,9 +1515,10 @@ state chkMotorLimitsExit {
 state stop_ml_mono {
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:stop_ml_mono\n");
-		pvPut(thetaMotStop);
-		pvPut(theta2MotStop);
-		pvPut(zStop);
+		LS_STOP;
+		STOP_MOTOR(LS_THETA, thetaMotStop);
+		STOP_MOTOR(LS_THETA2, theta2MotStop);
+		STOP_MOTOR(LS_Z, zStop);
 	} state stopped_ml_monoWait
 }
 
@@ -1285,6 +1543,10 @@ state init {
 }
 
 state update {
+	when (!cut && !OURS_HERE) {
+		cut = 1;
+	} state update
+
 	when (efTestAndClear(thetaMotRdbkPseudo_mon)) {
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);
@@ -1376,25 +1638,24 @@ state init {
  * put or took, never with a monitored one. */
 state update {
 	when (efTestAndClear(useSetMode_mon)) {
-		pvGet(useSetModeCmd);
-		if (useSetModeCmd == useSetMode) useSetModeLast = useSetMode;
+		SET_TOLD(useSetMode, useSetModeCmd, useSetModeLast, useSetModeAt);
 		mirrorSet = useSetModeLast;
 	} state mirror
 
 	when (efTestAndClear(thetaMotSet_mon)) {
-		pvGet(thetaMotSetCmd);
+		thetaMotSetCmd = thetaMotSet; pvGet(thetaMotSetCmd);
 		if (thetaMotSetCmd == thetaMotSet) thetaMotSetLast = thetaMotSet;
 		mirrorSet = thetaMotSetLast;
 	} state mirror
 
 	when (efTestAndClear(theta2MotSet_mon)) {
-		pvGet(theta2MotSetCmd);
+		theta2MotSetCmd = theta2MotSet; pvGet(theta2MotSetCmd);
 		if (theta2MotSetCmd == theta2MotSet) theta2MotSetLast = theta2MotSet;
 		mirrorSet = theta2MotSetLast;
 	} state mirror
 
 	when (efTestAndClear(zMotSet_mon)) {
-		pvGet(zMotSetCmd);
+		zMotSetCmd = zMotSet; pvGet(zMotSetCmd);
 		if (zMotSetCmd == zMotSet) zMotSetLast = zMotSet;
 		mirrorSet = zMotSetLast;
 	} state mirror

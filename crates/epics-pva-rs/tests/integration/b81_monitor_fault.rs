@@ -144,7 +144,7 @@ async fn a_monitor_whose_data_frame_does_not_decode_resubscribes() {
         .timeout(FACT_BUDGET)
         .build();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor =
         client.pvmonitor_events("F:PV", None, MonitorEventMask::default(), move |event| {
             let MonitorEvent::Data { value: v, .. } = &event else {
@@ -179,7 +179,7 @@ async fn a_monitor_whose_data_frame_does_not_decode_reports_the_disconnect() {
         .timeout(FACT_BUDGET)
         .build();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let conn_tx = tx.clone();
     let _handle = client
         .pvmonitor_handle(

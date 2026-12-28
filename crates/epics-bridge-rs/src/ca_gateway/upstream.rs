@@ -6920,7 +6920,7 @@ ASG(NewGroup) {
         other: &str,
     ) -> (
         CaClient,
-        tokio::sync::mpsc::UnboundedReceiver<(PvWrite, Option<WriteDone>)>,
+        epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<(PvWrite, Option<WriteDone>)>,
         Vec<tokio::task::JoinHandle<()>>,
         UpstreamManager,
     ) {
@@ -6934,7 +6934,7 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream CA server"),
         );
-        let (writes, received) = tokio::sync::mpsc::unbounded_channel();
+        let (writes, received) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let hook: WriteHook = Arc::new(move |write, _ctx| {
             let writes = writes.clone();
             Box::pin(async move {
@@ -6990,7 +6990,7 @@ ASG(NewGroup) {
         use epics_base_rs::server::pv::PutStarted;
         use epics_ca_rs::protocol::ECA_PUTFAIL;
         let db = PvDatabase::new();
-        let (dones, mut taken) = tokio::sync::mpsc::unbounded_channel();
+        let (dones, mut taken) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let hook: WriteHook = Arc::new(move |_value, _ctx| {
             let dones = dones.clone();
             Box::pin(async move {
@@ -14752,10 +14752,10 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     mod client_reads {
         use super::*;
+        use epics_base_rs::runtime::sync::mpsc;
         use epics_ca_rs::protocol::*;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::sync::mpsc;
 
         async fn bounded<T>(what: &str, step: impl Future<Output = T>) -> T {
             tokio::time::timeout(fact_budget::FACT_BUDGET, step)
@@ -14930,6 +14930,7 @@ ASG(NewGroup) {
             Reply(u32, u32, Option<f64>),
             /// A put callback's id and status.
             Put(u32, u32),
+            Echo,
             Gone,
         }
 
@@ -14983,6 +14984,7 @@ ASG(NewGroup) {
                         (CA_PROTO_WRITE_NOTIFY, _) => {
                             return Told::Put(header.available, header.cid);
                         }
+                        (CA_PROTO_ECHO, _) => return Told::Echo,
                         (CA_PROTO_SERVER_DISCONN, _) => return Told::Gone,
                         _ => {}
                     }
@@ -15039,6 +15041,10 @@ ASG(NewGroup) {
 
         fn get(sid: u32, ioid: u32) -> Vec<u8> {
             request(CA_PROTO_READ_NOTIFY, sid, ioid).to_bytes().to_vec()
+        }
+
+        fn echo() -> Vec<u8> {
+            CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec()
         }
 
         fn write(mut put: CaHeader, value: f64) -> Vec<u8> {
@@ -15599,10 +15605,6 @@ ASG(NewGroup) {
             /// an event then, as an IOC does.
             struct Rig {
                 gateway: Gateway,
-                granted: Arc<parking_lot::Mutex<AccessDecision>>,
-                /// A client with a monitor of `WF`, whose right stays.
-                readable: Client,
-                losses: u32,
             }
 
             impl Rig {
@@ -15612,36 +15614,20 @@ ASG(NewGroup) {
 
                 async fn start_archiving(mode: CacheMode, archive: bool) -> Option<Self> {
                     let gateway = Gateway::start_archiving(mode, archive).await?;
-                    let granted = Arc::new(parking_lot::Mutex::new(AccessDecision {
-                        read: true,
-                        write: true,
-                    }));
-                    for source in [&gateway.a, &gateway.b] {
-                        let granted = granted.clone();
-                        source
-                            .pv
-                            .set_access_hook(Arc::new(move |_, _| *granted.lock()));
-                    }
-                    let mut readable = gateway.client().await;
-                    let sid = readable.channel("WF").await;
-                    readable.send([monitor(sid, 1)]).await;
-                    Some(Self {
-                        gateway,
-                        granted,
-                        readable,
-                        losses: 0,
-                    })
+                    Some(Self { gateway })
                 }
 
-                fn grant(&self, read: bool, write: bool) {
-                    *self.granted.lock() = AccessDecision { read, write };
+                fn grant(&self, name: &str, read: bool, write: bool) {
+                    let granted = AccessDecision { read, write };
+                    let pv = &self.source(name).pv;
+                    pv.set_access_hook(Arc::new(move |_, _| granted));
                     self.gateway.upstream_rights.notify();
                 }
 
-                fn source(&mut self, name: &str) -> &mut Source {
+                fn source(&self, name: &str) -> &Source {
                     match name {
-                        "A" => &mut self.gateway.a,
-                        _ => &mut self.gateway.b,
+                        "A" => &self.gateway.a,
+                        _ => &self.gateway.b,
                     }
                 }
 
@@ -15657,32 +15643,42 @@ ASG(NewGroup) {
                     (client, sid)
                 }
 
-                /// The right goes, and every one of `clients` is told so. The
-                /// upstream's own event of it is out too: had the right come
-                /// back before, that event would bring the value of the loss.
-                async fn lose<const N: usize>(&mut self, clients: [&mut Client; N]) {
-                    self.grant(false, false);
+                /// The right to `name` goes, and every one of `clients` is told
+                /// so. No part of the loss is under way behind this: a monitor
+                /// opened after the gateway's is told of it after them, and a
+                /// client's circuit echoes when it is through with it.
+                async fn lose<const N: usize>(&self, name: &str, clients: [&mut Client; N]) {
+                    let channel = self.gateway.channel(name);
+                    let mut last = channel.subscribe().await.expect("a monitor");
+                    self.grant(name, false, false);
+                    while arrived(&mut last).await.is_some() {}
                     for client in clients {
                         let told = [client.told().await, client.told().await];
                         assert!(told.contains(&Told::Rights(0)), "{told:?}");
                         assert!(told.contains(&Told::NoReadAccess), "{told:?}");
+                        client.send([echo()]).await;
+                        assert_eq!(client.told().await, Told::Echo);
                     }
-                    self.gateway.a.pv.outdate();
-                    let wf = self.gateway.upstream.find_pv("WF").expect("upstream PV");
-                    self.losses += 1;
-                    let next = -f64::from(self.losses);
-                    wf.set(EpicsValue::DoubleArray(vec![next].into()))
-                        .expect("a value of the PV's type");
-                    while self.readable.told().await != Told::Event(next) {}
+                    let pv = &self.source(name).pv;
+                    if pv.is_relay() {
+                        pv.outdate();
+                    }
                 }
 
                 /// The right comes back while `A` holds its answers: the
                 /// gateway's own read of it.
                 async fn own_read(&mut self) -> ReadDone {
                     self.gateway.a.hold(true);
-                    self.grant(true, false);
+                    self.grant("A", true, false);
                     self.gateway.a.asked().await
                 }
+            }
+
+            /// The value of the next event of a monitor upstream, `None`
+            /// without the read right.
+            async fn arrived(monitor: &mut MonitorHandle) -> Option<EpicsValue> {
+                let event = bounded("an event arrives", monitor.recv()).await;
+                event.expect("lives").map(|event| event.value).ok()
             }
 
             /// The new value `pv` has, which it sends no event of.
@@ -15735,7 +15731,7 @@ ASG(NewGroup) {
             /// that opens later.
             #[cfg(tokio_backend)]
             async fn returns_as_one_event(mode: CacheMode) {
-                let Some(mut rig) = Rig::start(mode).await else {
+                let Some(rig) = Rig::start(mode).await else {
                     return;
                 };
                 for name in ["A", "B"] {
@@ -15744,10 +15740,10 @@ ASG(NewGroup) {
                     assert_eq!(old.told().await, Told::Event(value));
                     for (write, rights) in [(false, 1), (true, 3), (false, 1)] {
                         let case = format!("{mode:?} {name} to rights {rights}");
-                        rig.lose([&mut old]).await;
+                        rig.lose(name, [&mut old]).await;
                         value += 1.0;
                         change(&rig.source(name).pv, value);
-                        rig.grant(true, write);
+                        rig.grant(name, true, write);
                         let told = told_with(&mut old, rights).await;
                         assert_eq!(told, Told::Event(value), "{case}");
                         let (mut new, _) = rig.monitored(name).await;
@@ -15857,7 +15853,6 @@ ASG(NewGroup) {
                 };
                 for (name, value_first) in [("L:value", true), ("L:right", false)] {
                     let case = format!("{mode:?} {name}");
-                    rig.grant(false, false);
                     let pv = ProcessVariable::new(name, EpicsValue::Double(1.5));
                     let pv = if value_first { pv } else { pv.pending() };
                     pv.set_metadata(PvMetadata {
@@ -15868,8 +15863,15 @@ ASG(NewGroup) {
                         }),
                         ..Default::default()
                     });
-                    let granted = rig.granted.clone();
-                    pv.set_access_hook(Arc::new(move |_, _| *granted.lock()));
+                    let grant = |pv: &ProcessVariable, all| {
+                        let granted = AccessDecision {
+                            read: all,
+                            write: all,
+                        };
+                        pv.set_access_hook(Arc::new(move |_, _| granted));
+                        rig.gateway.upstream_rights.notify();
+                    };
+                    grant(&pv, false);
                     let pv = rig.gateway.upstream.add_simple_pv(pv).expect("a new PV");
                     let mgr = &rig.gateway.mgr;
                     mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
@@ -15877,7 +15879,7 @@ ASG(NewGroup) {
                         .expect("subscribes");
                     let mut before = Shown::open(&rig.gateway, name).await;
                     before.come_to("denied").await;
-                    rig.grant(true, true);
+                    grant(&pv, true);
                     if !value_first {
                         until("the gateway's monitor", || pv.subscriber_count() > 0).await;
                         pv.make_ready(of(1.5), &reactor());
@@ -15957,7 +15959,7 @@ ASG(NewGroup) {
                             true => Some(rig.gateway.a.asked().await),
                             false => None,
                         };
-                        rig.grant(false, false);
+                        rig.grant("A", false, false);
                         read_right_comes_to(&mut rights, false).await;
                         if let Some(asked) = asked {
                             rig.gateway.a.answer(asked);
@@ -15972,7 +15974,7 @@ ASG(NewGroup) {
                     assert_eq!(task.life.armed(), None, "{case}");
 
                     rig.gateway.a.hold(false);
-                    rig.grant(true, true);
+                    rig.grant("A", true, true);
                     read_right_comes_to(&mut rights, true).await;
                     for armed in ["by the return", "already"] {
                         let event = ConnectionEvent::AccessRightsChanged {
@@ -15992,7 +15994,7 @@ ASG(NewGroup) {
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
             async fn a_log_monitor_has_it_once_too() {
-                let Some(mut rig) = Rig::start_archiving(CacheMode::Cached, true).await else {
+                let Some(rig) = Rig::start_archiving(CacheMode::Cached, true).await else {
                     return;
                 };
                 for name in ["A", "B"] {
@@ -16011,9 +16013,9 @@ ASG(NewGroup) {
                     }
                     for round in 1..=3 {
                         let now = 2.0 * f64::from(round);
-                        rig.lose([&mut value, &mut log]).await;
+                        rig.lose(name, [&mut value, &mut log]).await;
                         change(&pv, now);
-                        rig.grant(true, false);
+                        rig.grant(name, true, false);
                         for client in [&mut value, &mut log] {
                             assert_eq!(told_with(client, 1).await, Told::Event(now), "{name}");
                         }
@@ -16037,10 +16039,10 @@ ASG(NewGroup) {
                 let mut client = rig.gateway.client().await;
                 let sid = client.channel("A").await;
                 rig.gateway.a.hold(true);
-                rig.grant(false, false);
+                rig.grant("A", false, false);
                 assert_eq!(client.told().await, Told::Rights(0));
                 rig.gateway.a.pv.outdate();
-                rig.grant(true, true);
+                rig.grant("A", true, true);
                 assert_eq!(client.told().await, Told::Rights(3));
                 client.send([get(sid, 1)]).await;
                 let done = rig.gateway.a.asked().await;
@@ -16059,12 +16061,12 @@ ASG(NewGroup) {
                     let [a, b, c, d, e] = &mut clients[..] else {
                         unreachable!()
                     };
-                    rig.lose([a, b, c, d, e]).await;
+                    rig.lose("A", [a, b, c, d, e]).await;
                     rig.own_read().await.answer(read_now(now));
                     for client in &mut clients {
                         assert_eq!(told_with(client, 1).await, Told::Event(now));
                     }
-                    rig.grant(true, true);
+                    rig.grant("A", true, true);
                     rig.gateway.a.post(now + 1.0);
                     for client in &mut clients {
                         assert_eq!(told_with(client, 3).await, Told::Event(now + 1.0));
@@ -16083,7 +16085,7 @@ ASG(NewGroup) {
                 };
                 let (mut client, _) = rig.monitored("A").await;
                 assert_eq!(client.told().await, Told::Event(1.0));
-                rig.lose([&mut client]).await;
+                rig.lose("A", [&mut client]).await;
                 let done = rig.own_read().await;
                 rig.gateway.a.post(3.0);
                 assert_eq!(told_with(&mut client, 1).await, Told::Event(3.0));
@@ -16103,6 +16105,9 @@ ASG(NewGroup) {
                 };
                 let (mut client, _) = rig.monitored("A").await;
                 assert_eq!(client.told().await, Told::Event(1.0));
+                let channel = rig.gateway.channel("A");
+                let mut probe = channel.subscribe().await.expect("a monitor");
+                assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(1.0)));
                 let read = read_now(2.0).expect("a value");
                 let mut nan = read.clone();
                 nan.value = EpicsValue::Double(f64::NAN);
@@ -16119,7 +16124,8 @@ ASG(NewGroup) {
                     ("another alarm", &read, &alarm, 2),
                     ("another time", &read, &time, 2),
                 ] {
-                    rig.lose([&mut client]).await;
+                    rig.lose("A", [&mut client]).await;
+                    assert_eq!(arrived(&mut probe).await, None);
                     rig.own_read().await.answer(Ok(answer.clone()));
                     let mut seen = vec![told_with(&mut client, 1).await];
                     for _ in 0..2 {
@@ -16128,8 +16134,11 @@ ASG(NewGroup) {
                             .pv
                             .set_snapshot_as(event.clone(), EventMask::VALUE)
                             .expect("a double");
+                        // Two on their way may become one, by flow control.
+                        arrived(&mut probe).await.expect("the event");
                     }
                     rig.gateway.a.post(9.0);
+                    assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(9.0)));
                     while *seen.last().expect("the answer") != Told::Event(9.0) {
                         seen.push(client.told().await);
                     }
@@ -16150,13 +16159,13 @@ ASG(NewGroup) {
                 let (mut client, sid) = rig.monitored("A").await;
                 assert_eq!(client.told().await, Told::Event(1.0));
                 let read = read_now(2.0).expect("a value");
-                rig.lose([&mut client]).await;
+                rig.lose("A", [&mut client]).await;
                 rig.own_read().await.answer(Ok(read.clone()));
                 assert_eq!(told_with(&mut client, 1).await, Told::Event(2.0));
-                rig.lose([&mut client]).await;
+                rig.lose("A", [&mut client]).await;
                 rig.own_read().await.answer(Err(CaError::Timeout));
                 assert_eq!(client.told().await, Told::Rights(1));
-                rig.grant(true, true);
+                rig.grant("A", true, true);
                 assert_eq!(client.told().await, Told::Rights(3));
                 for ioid in 1..=3 {
                     client.send([get(sid, ioid)]).await;
@@ -16186,13 +16195,18 @@ ASG(NewGroup) {
                 let (mut client, _) = rig.monitored("A").await;
                 assert_eq!(client.told().await, Told::Event(1.0));
                 for while_away in [true, false] {
-                    rig.lose([&mut client]).await;
+                    rig.lose("A", [&mut client]).await;
                     let mut stale = Some(rig.own_read().await);
                     assert_eq!(client.told().await, Told::Rights(1));
-                    rig.lose([&mut client]).await;
+                    rig.lose("A", [&mut client]).await;
                     if while_away {
                         // As a server of pcas, which asks at the request.
-                        rig.granted.lock().read = true;
+                        let granted = AccessDecision {
+                            read: true,
+                            write: false,
+                        };
+                        let pv = &rig.gateway.a.pv;
+                        pv.set_access_hook(Arc::new(move |_, _| granted));
                         stale.take().expect("held").answer(read_now(7.0));
                     }
                     let done = rig.own_read().await;
@@ -16215,7 +16229,7 @@ ASG(NewGroup) {
                 };
                 let (mut client, _) = rig.monitored("A").await;
                 assert_eq!(client.told().await, Told::Event(1.0));
-                rig.lose([&mut client]).await;
+                rig.lose("A", [&mut client]).await;
                 let stale = rig.own_read().await;
                 assert_eq!(client.told().await, Told::Rights(1));
                 let channel = rig.gateway.channel("A");
@@ -16233,7 +16247,7 @@ ASG(NewGroup) {
                 let (read, ()) =
                     tokio::join!(channel.get_with_timeout(fact_budget::FACT_BUDGET), behind);
                 read.expect("the answers arrive in their order");
-                rig.grant(false, false);
+                rig.grant("A", false, false);
                 read_right_comes_to(&mut rights, false).await;
                 rig.gateway.a.pv.outdate();
                 drop(busy);
@@ -16258,7 +16272,7 @@ ASG(NewGroup) {
                 };
                 let (mut client, sid) = rig.monitored("A").await;
                 assert_eq!(client.told().await, Told::Event(1.0));
-                rig.lose([&mut client]).await;
+                rig.lose("A", [&mut client]).await;
                 let unanswered = rig.own_read().await;
                 assert_eq!(client.told().await, Told::Rights(1));
                 let (mut new, _) = rig.monitored("A").await;
@@ -16282,7 +16296,7 @@ ASG(NewGroup) {
             /// before a loss that is `over` by then is.
             #[cfg(tokio_backend)]
             async fn a_late_task_comes_to_a_loss(over: bool) {
-                let Some(mut rig) = Rig::start(CacheMode::Cached).await else {
+                let Some(rig) = Rig::start(CacheMode::Cached).await else {
                     return;
                 };
                 // Its upstream sends an event at the return, or none that would
@@ -16295,25 +16309,21 @@ ASG(NewGroup) {
                 let channel = rig.gateway.channel(name);
                 let mut rights = channel.connection_events();
                 let mut probe = channel.subscribe().await.expect("a monitor");
-                let mut arrived = async || {
-                    let event = bounded("an event arrives", probe.recv()).await;
-                    event.expect("lives").map(|event| event.value).ok()
-                };
-                assert_eq!(arrived().await, Some(EpicsValue::Double(1.0)));
+                assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(1.0)));
                 let entry = rig.gateway.mgr.cache.read().await.get(name);
                 let entry = entry.expect("its entry");
                 let busy = entry.read().await;
                 for value in [2.0, 3.0] {
                     post(value);
-                    assert_eq!(arrived().await, Some(EpicsValue::Double(value)));
+                    assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(value)));
                     until("the task waits for the entry", || entry.try_read().is_err()).await;
                 }
-                rig.grant(false, false);
+                rig.grant(name, false, false);
                 read_right_comes_to(&mut rights, false).await;
-                assert_eq!(arrived().await, None);
+                assert_eq!(arrived(&mut probe).await, None);
                 if over {
                     change(&source, 4.0);
-                    rig.grant(true, true);
+                    rig.grant(name, true, true);
                     read_right_comes_to(&mut rights, true).await;
                 }
                 drop(busy);
@@ -16327,9 +16337,13 @@ ASG(NewGroup) {
                     while !told.contains(&Told::Rights(0)) || !told.contains(&Told::NoReadAccess) {
                         told.push(client.told().await);
                     }
+                    client.send([echo()]).await;
+                    while told.last() != Some(&Told::Echo) {
+                        told.push(client.told().await);
+                    }
                     source.outdate();
                     change(&source, 4.0);
-                    rig.grant(true, true);
+                    rig.grant(name, true, true);
                     while !told.contains(&Told::Rights(3)) || !told.contains(&Told::Event(4.0)) {
                         told.push(client.told().await);
                     }
@@ -16357,7 +16371,7 @@ ASG(NewGroup) {
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
             async fn metadata_from_before_a_told_loss_is_shown_at_the_return() {
-                let Some(mut rig) = Rig::start(CacheMode::Cached).await else {
+                let Some(rig) = Rig::start(CacheMode::Cached).await else {
                     return;
                 };
                 let source = rig.source("A").pv.clone();
@@ -16392,7 +16406,7 @@ ASG(NewGroup) {
                     }
                 };
                 bounded("the metadata arrives", arrived).await;
-                rig.grant(false, false);
+                rig.grant("A", false, false);
                 read_right_comes_to(&mut rights, false).await;
                 drop(busy);
 
@@ -16408,7 +16422,7 @@ ASG(NewGroup) {
                 }
                 source.outdate();
                 change(&source, 4.0);
-                rig.grant(true, true);
+                rig.grant("A", true, true);
                 for client in [&mut client, &mut property] {
                     loop {
                         match client.told().await {
@@ -16433,12 +16447,12 @@ ASG(NewGroup) {
                 assert_eq!(client.told().await, Told::Event(1.0));
                 let mut last = 1.0;
                 for round in 0..300 {
-                    rig.grant(false, false);
+                    rig.grant("B", false, false);
                     if round % 3 != 0 {
                         tokio::task::yield_now().await;
                     }
                     rig.gateway.b.post(f64::from(round) + 1.5);
-                    rig.grant(true, round % 2 == 0);
+                    rig.grant("B", true, round % 2 == 0);
                     rig.gateway.b.post(f64::from(round) + 2.0);
                 }
                 while last != 301.0 {

@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::access_security::AccessChecked;
 use epics_base_rs::types::RecordName;
@@ -20,7 +21,7 @@ use epics_pva_rs::server_native::{
     ChannelContext, ChannelSource, MonitorStream, OpError, PvaServer, PvaServerConfig,
 };
 use fact_budget::FACT_BUDGET;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 fn desc() -> FieldDesc {
     FieldDesc::Structure {

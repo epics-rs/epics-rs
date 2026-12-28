@@ -5,6 +5,7 @@ use epics_base_rs::server::record::{CommonFields, DbLinkType, DevSup, Dset, Ftyp
 use epics_base_rs::server::records::waveform::WaveformRecord;
 use epics_base_rs::types::{EpicsValue, PvString};
 
+use super::skip_array;
 use crate::epics::{
     Dbf, ERROR, Format, OK, StreamDevice, StreamInitArgs, StreamIo, StreamRecordType,
 };
@@ -267,6 +268,11 @@ impl StreamRecordType for Aai {
             write_data: Some(write_data),
             map_error: true,
         }
+    }
+
+    fn takes_input(&self, io: &StreamIo<'_>, record: &mut dyn Record, format: &Format<'_>) -> bool {
+        let array = aai(record);
+        skip_array(io, format, array.ftvl(), array.nelm)
     }
 
     fn is_output(&self) -> bool {

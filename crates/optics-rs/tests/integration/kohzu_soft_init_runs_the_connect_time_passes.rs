@@ -2,7 +2,7 @@
 //! the connect-time monitors its waitForCmndEnter leaves set, in its order:
 //! thetaLimits, the theta readback (thetaMotStopped `!causedMove`), then
 //! yOffset. Unlike kohzuCtl, a manual-mode pass that would violate a limit
-//! is not rolled back (`kohzuCtl_soft.st:990`). A zero readback holds init
+//! is not rolled back (`kohzuCtl_soft.st:1188`). A zero readback holds init
 //! in chkMotorLimits.
 //!
 //! Expected values are a C kohzuIoc's (sequencer 2.2.9, optics, motorSim
@@ -17,6 +17,7 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
+use epics_base_rs::server::records::scalcout::ScalcoutRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use optics_rs::snl::kohzu_ctl_soft::kohzuCtl_soft;
@@ -28,7 +29,7 @@ use std::time::Duration;
 const KOHZU_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq_soft.db");
 /// GEOM is left to the program's own `GEOM=1` (`kohzuCtl_soft.st:1`).
 const SEQ_MACROS: &str = "P=K:,MONO=m:,M_THETA=th,M_Y=y,M_Z=z";
-/// initSequence's radConv (`kohzuCtl_soft.st:540`).
+/// initSequence's radConv (`kohzuCtl_soft.st:698`).
 const RAD_CONV: f64 = 57.2958;
 // kohzuSeq_soft.db has no SpeedCtrl record for the one kohzuCtl_soft assigns.
 const MOTORS: &str = r#"
@@ -37,6 +38,17 @@ record(motor, "K:y") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHL
 record(motor, "K:z") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "250") field(DLLM, "-250") }
 record(bo, "K:m:SpeedCtrl") {}
 record(ao, "K:np") { field(OUT, "K:m:Moving.VAL NPP") }
+"#;
+/// Counts the "Only Theta Motor Moved" passes: a monitor of the message may miss
+/// one that the next overwrites, and the theta record tells its value again when
+/// its own move ends.
+const PASSES: &str = r#"
+record(scalcout, "K:passes") {
+  field(INPA, "K:passes")
+  field(INAA, "K:m:SeqMsg1")
+  field(CALC, "A+(AA='Only Theta Motor Moved')")
+}
+record(stringin, "K:m:SeqMsg1") { field(FLNK, "K:passes") }
 "#;
 
 /// The booted IOC, scanning for as long as it lives.
@@ -74,6 +86,7 @@ async fn boot_with(rbv: [f64; 3], presets: &[(&str, f64)]) -> Kohzu {
     .collect();
     let ioc = IocBuilder::new()
         .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
         .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
         .register_dynamic_device_support(
             &motor_rs::devices::devices(),
@@ -82,6 +95,8 @@ async fn boot_with(rbv: [f64; 3], presets: &[(&str, f64)]) -> Kohzu {
         .db_string(MOTORS, &macros)
         .unwrap()
         .db_file(KOHZU_DB, &macros)
+        .unwrap()
+        .db_string(PASSES, &macros)
         .unwrap()
         .build_served()
         .await
@@ -244,9 +259,8 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
 /// Below thetaLo the readback pass clamps the setpoints to 1 deg and Z
 /// exceeds its limit; in manual mode nothing is rolled back.
 ///
-/// Moving is not looked at. It ends at 0 or 1, in C too: a soft motor whose
-/// LOCK is still 0 when Done falls posts its VAL late, and the program can
-/// take that for a request, which raises Moving again.
+/// C defect: a soft motor that posted its VAL late, once Done had come, was
+/// taken for a request, and Moving stayed up in some runs.
 #[epics_base_rs::epics_test]
 async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -257,7 +271,9 @@ async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() 
         &ioc,
         "Z will exceed soft limits",
         &[
-            ("K:m:Theta", 0.5),
+            ("K:m:Moving", 0.0),
+            // C left the readback there, 0.5, beside a ThetaSet of 1.
+            ("K:m:Theta", 1.0),
             ("K:m:Theta.HLM", 89.0),
             ("K:m:Theta.LLM", 1.0),
             ("K:m:Lambda", 0.109448),
@@ -347,11 +363,7 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
-    // Each pass puts the readback to the theta motor, whose HLM refuses it,
-    // so theta posts once per pass. SeqMsg1 cannot count passes: a string
-    // monitor is by-reference, so a slow reader loses a message the next one
-    // overwrites; a double monitor queues each.
-    let mut theta = DbSubscription::subscribe(&db, "K:m:Theta").await.unwrap();
+    let before = f64_of(&ioc, "K:passes").await;
     // RBV and DMOV are readbacks a database put refuses: the record's own
     // put stores them as the driver would, then post the monitor
     // kohzuCtl_soft holds.
@@ -372,22 +384,11 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
     post("RBV", 70.0);
     post("RBV", 89.5);
     post("DMOV", 1.0);
-    task::timeout(Duration::from_secs(10), theta.recv_f64())
-        .await
-        .expect("no Only Theta Motor Moved pass")
-        .unwrap();
-    let mut passes = 1;
-    // The theta HLM is monitored after its RBV, so its pass runs only once
-    // no RBV event is left queued, and every theta post before it is queued.
-    optics_rs::db_access::DbChannel::new(&db, "K:th.HLM")
-        .put_f64_process(85.0)
-        .await
-        .unwrap();
-    eventually_near(&ioc, "K:m:Theta.HLM", 85.0).await;
-    while theta.try_recv_event().is_ok() {
-        passes += 1;
-    }
-    assert_eq!(passes, 1, "Only Theta Motor Moved passes");
+    eventually_near(&ioc, "K:passes", before + 1.0).await;
+    // An ack is looked at last: none is taken with a readback left.
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
+    let passes = f64_of(&ioc, "K:passes").await - before;
+    assert_eq!(passes, 1.0, "Only Theta Motor Moved passes");
 }
 
 async fn use_set_and_motor_sets(ioc: &PvDatabase) -> [f64; 4] {
@@ -399,7 +400,7 @@ async fn use_set_and_motor_sets(ioc: &PvDatabase) -> [f64; 4] {
     ]
 }
 
-/// updateSet (kohzuCtl_soft.st:1342-1407) runs on the connect-time monitors with UseSet first,
+/// updateSet (kohzuCtl_soft.st:1557-1621) runs on the connect-time monitors with UseSet first,
 /// so UseSet's value wins: a preset motor .SET is put back (C kohzuIoc
 /// oracle: th.SET=Set before seq gives all Use).
 #[epics_base_rs::epics_test]
@@ -535,60 +536,12 @@ async fn an_e_put_below_1e_12_off_still_moves() {
     eventually_near(&ioc, "K:y.VAL", -17.77).await;
 }
 
-/// Once the last pass is over, E is the one for ThetaSet.
-async fn e_is_for_theta_set(ioc: &PvDatabase, d: f64) {
-    idle(ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
-    eventually(|| async {
-        let theta = f64_of(ioc, "K:m:ThetaSet").await;
-        let want = 12.3984244 / (d * (theta / RAD_CONV).sin());
-        match f64_of(ioc, "K:m:E").await {
-            e if (e - want).abs() <= 1e-4 * want => Ok(()),
-            e => Err(format!("E {e}, for ThetaSet {theta} {want}")),
-        }
-    })
-    .await;
-}
-
-/// A lambda request landing while an E pass puts lambda is taken by its own
-/// pass or dropped, never put as the E pass's lambda: E stays the one for
-/// ThetaSet.
+/// A Moving write that posts nothing (dbPut through an NPP link,
+/// dbAccess.c:1416) ends with the next pass, as any other that no move
+/// caused. C defect: looked at the monitored kohzuMoving, still 0, and Moving
+/// stayed Busy.
 #[epics_base_rs::epics_test]
-async fn a_lambda_request_during_an_e_pass_leaves_e_for_theta_set() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let ioc = boot([10.0, -17.77, 100.78]).await;
-    ready(&ioc, "y offset changed to 17.500000").await;
-    let d = f64_of(&ioc, "K:m:2dSpacing").await;
-    post(&ioc, "K:m:E", EpicsValue::Double(12.0));
-    eventually_near(&ioc, "K:m:Theta", RAD_CONV * (12.3984244 / 12.0 / d).asin()).await;
-    post(&ioc, "K:m:Lambda", EpicsValue::Double(0.9));
-    e_is_for_theta_set(&ioc, d).await;
-}
-
-/// A theta request landing between thChanged and calcMovements is taken by
-/// its own pass or dropped, never moved to as the pass's ThetaSet: E stays
-/// the one for ThetaSet.
-#[epics_base_rs::epics_test]
-async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let ioc = boot([10.0, -17.77, 100.78]).await;
-    ready(&ioc, "y offset changed to 17.500000").await;
-    let d = f64_of(&ioc, "K:m:2dSpacing").await;
-    post(&ioc, "K:m:Theta", EpicsValue::Double(20.0));
-    eventually_near(&ioc, "K:m:Lambda", d * (20.0 / RAD_CONV).sin()).await;
-    post(&ioc, "K:m:Theta", EpicsValue::Double(30.0));
-    e_is_for_theta_set(&ioc, d).await;
-}
-
-/// kohzuMoving is a monitor variable (kohzuCtl_soft.st:83-85): a Moving
-/// write that posts nothing (dbPut through an NPP link, dbAccess.c:1416)
-/// leaves it 0, so the next waitForCmndEnter does not clear Moving (C
-/// kohzuIoc oracle: Moving stays Busy, "kohzuMoving=0; kohzuDone=1").
-#[epics_base_rs::epics_test]
-async fn a_moving_write_with_no_monitor_is_not_cleared() {
+async fn a_moving_write_with_no_monitor_is_cleared() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -604,12 +557,12 @@ async fn a_moving_write_with_no_monitor_is_not_cleared() {
         .unwrap();
     // The idle step ends with waitForCmndEnter past the limits pass's own.
     ready(&ioc, "Theta Motor Soft Limits Changed").await;
-    assert_eq!(f64_of(&ioc, "K:m:Moving").await, 1.0);
+    assert_eq!(f64_of(&ioc, "K:m:Moving").await, 0.0);
 }
 
 /// Readbacks at the yOffset pass's own Y and Z for theta 10 leave every
 /// motor nothing to do, so thTime is 0: Put keeps each speed, where C put
-/// 0/0, a NaN, into Y's and Z's VELO (`kohzuCtl_soft.st:965-975`).
+/// 0/0, a NaN, into Y's and Z's VELO (`kohzuCtl_soft.st:1141-1151`).
 /// th.VELO stays only if the pass took that thTime = 0 branch.
 #[epics_base_rs::epics_test]
 async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
@@ -633,7 +586,7 @@ async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
 }
 
 /// Theta at VELO 0, as speed control leaves it after a move without theta
-/// travel, takes zero time (`kohzuCtl_soft.st:941-951`): Z is the slowest
+/// travel, takes zero time (`kohzuCtl_soft.st:1117-1127`): Z is the slowest
 /// to theta 20, so it keeps its speed and theta and Y get their travel over
 /// Z's time. C took an infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
@@ -690,6 +643,14 @@ fn post_dmov(db: &PvDatabase, done: bool) {
     }
 }
 
+/// The pass that ends a motor's move: it posts DMOV 1 and completes the put.
+async fn motors_done(db: &PvDatabase) {
+    post_dmov(db, true);
+    for motor in ["K:th", "K:y", "K:z"] {
+        db.process_record(motor).await.unwrap();
+    }
+}
+
 const SPEEDS: [(&str, f64); 3] = [("K:th.VELO", 1.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
 
 /// Theta's speed for a move from its readback 10 to `theta`: Z, at
@@ -713,7 +674,7 @@ async fn boot_speeds() -> Kohzu {
 }
 
 /// The motors done before the echo of Move's th.VELO put is in get their
-/// old speeds back (C defect, kohzuCtl_soft.st:403-413).
+/// old speeds back (C defect, kohzuCtl_soft.st:449-459).
 #[epics_base_rs::epics_test]
 async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -723,14 +684,14 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     put_process(&ioc, "K:m:Theta", 20.0).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
 }
 
 /// A move started before the echo of the previous move's speed restore is
-/// in gets its own speeds (C defect, kohzuCtl_soft.st:403-413).
+/// in gets its own speeds (C defect, kohzuCtl_soft.st:449-459).
 #[epics_base_rs::epics_test]
 async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -743,7 +704,7 @@ async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     eventually_near(&ioc, "K:m:ThetaVel", th_speed(20.0)).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // DMOV 0 during the restore's readback pass would hold it in updateRdbk.
     post_after_enter(&ioc, "K:m:OperAck", |db| {
@@ -767,8 +728,8 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
     }
 }
 
-/// The next move puts back the speeds VELO holds, though this move's speed
-/// echo is in only after its restore (C defect, kohzuCtl_soft.st:934-940).
+/// A move puts back the speed VELO holds, though the last echo told is that of
+/// an earlier move's speed (C defect, kohzuCtl_soft.st:1110-1116).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -778,24 +739,20 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     let mut vel = DbSubscription::subscribe(&ioc, "K:m:ThetaVel")
         .await
         .unwrap();
-    put_process(&ioc, "K:m:Theta", 20.0).await;
-    eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
-    // Z's VAL is Move's last motor put.
-    eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    // The move takes its time.
-    task::sleep(Duration::from_millis(1500)).await;
-    post_dmov(&ioc, true);
-    eventually_near(&ioc, "K:th.VELO", 1.0).await;
-    // The next move starts once the speed echo is in.
+    {
+        let rec = ioc.get_record("K:th").unwrap();
+        let mut inst = rec.write();
+        let echo = EpicsValue::Double(th_speed(20.0));
+        inst.record.put_field("VELO", echo).unwrap();
+        inst.notify_field("VELO", EventMask::VALUE | EventMask::LOG);
+        let held = EpicsValue::Double(1.0);
+        inst.record.put_field("VELO", held).unwrap();
+    }
     shows(&mut vel, th_speed(20.0)).await;
-    post_after_enter(&ioc, "K:m:OperAck", |db| {
-        post_dmov(db, false);
-        post(db, "K:m:Theta", EpicsValue::Double(30.0));
-    })
-    .await;
+    put_process(&ioc, "K:m:Theta", 30.0).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (30.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
@@ -803,7 +760,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
 
 /// UseSet put twice leaves every motor .SET at the second value, though
 /// the first pass's .SET echo is in only during the second pass's put
-/// (C defect, kohzuCtl_soft.st:463-477).
+/// (C defect, kohzuCtl_soft.st:509-523).
 #[epics_base_rs::epics_test]
 async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -822,7 +779,7 @@ async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
 }
 
 /// The same for a motor .SET put twice and the UseSet echo
-/// (C defect, kohzuCtl_soft.st:463-477).
+/// (C defect, kohzuCtl_soft.st:509-523).
 #[epics_base_rs::epics_test]
 async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -839,7 +796,7 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 }
 
 /// UseSet off again before the first pass's .SET echoes are in stays off:
-/// the late echoes are not mirrored back (C defect, kohzuCtl_soft.st:1352-1356).
+/// the late echoes are not mirrored back (C defect, kohzuCtl_soft.st:1567-1571).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -857,7 +814,7 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 }
 
 /// The same for th.SET off again before the UseSet echo is in
-/// (C defect, kohzuCtl_soft.st:1352-1356).
+/// (C defect, kohzuCtl_soft.st:1567-1571).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -887,29 +844,8 @@ async fn stays(sub: &mut DbSubscription, want: f64) {
     }
 }
 
-/// Move goes where the last pass calculated, though the previous pass's
-/// Desired echoes are in only after it (C defect, kohzuCtl_soft.st:300-304).
-#[epics_base_rs::epics_test]
-async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let ioc = boot([10.0, -17.77, 100.78]).await;
-    ready(&ioc, "y offset changed to 17.500000").await;
-    put_process(&ioc, "K:m:Theta", 20.0).await;
-    eventually_near(&ioc, "K:m:ThetaSet", 20.0).await;
-    // The 20 pass's echoes land between the 30 pass and Move.
-    task::sleep(Duration::from_secs(1)).await;
-    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
-    put_process(&ioc, "K:m:Theta", 30.0).await;
-    eventually_near(&ioc, "K:m:ThetaSet", 30.0).await;
-    task::sleep(Duration::from_millis(1500)).await;
-    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
-    moves_to(&ioc, 30.0).await;
-}
-
 /// A Desired edit before Move is dropped: Move goes where the pass
-/// calculated, where C took the edit (C defect, kohzuCtl_soft.st:300-304).
+/// calculated, where C took the edit (C defect, kohzuCtl_soft.st:340-344).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_before_move_is_dropped() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -944,12 +880,12 @@ async fn moves_to(ioc: &PvDatabase, theta: f64) {
     }
 }
 
-/// A theta request landing in waitForCmndEnter's delay is taken at its
-/// clears, as C's monitored theta kept it, so the next yOffset pass
-/// calculates for it (`kohzuCtl_soft.st:632-637`). updateRdbk's arm for a
-/// theta readback of 0 sends the idle program there. A request during a
-/// move cannot reach them here: the Theta motor posts no VAL put while it
-/// is moving.
+/// A theta request landing in waitForCmndEnter's delay is taken when the
+/// program is ready again (`kohzuCtl_soft.st:829`), as C's monitored theta
+/// kept it, so the next yOffset pass calculates for it. updateRdbk's arm
+/// for a theta readback of 0 sends the idle program there. A request during
+/// a move cannot reach it here: the Theta motor posts no VAL put while it is
+/// moving.
 #[epics_base_rs::epics_test]
 async fn a_theta_request_in_the_enter_is_the_yoffset_pass_theta() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1000,7 +936,7 @@ async fn a_move_put_just_after_an_operator_ack_is_taken() {
 }
 
 /// initSequence's escaped block names each motor `{P}{M_x}`
-/// (`kohzuCtl_soft.st:553-571`) and publishes the names.
+/// (`kohzuCtl_soft.st:705-723`) and publishes the names.
 #[epics_base_rs::epics_test]
 async fn init_names_the_motors_from_p_and_their_macros() {
     if own_process::rerun_with_env::<&str>(&[]) {

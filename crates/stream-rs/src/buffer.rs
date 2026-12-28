@@ -398,7 +398,7 @@ impl StreamBuffer {
         let start = start as usize;
         self.bytes()[start..]
             .windows(s.len())
-            .position(|w| w == s)
+            .position(|w| w[0] == s[0] && w == s)
             .map_or(-1, |i| (start + i) as isize)
     }
 

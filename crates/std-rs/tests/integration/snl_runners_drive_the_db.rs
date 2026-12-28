@@ -119,7 +119,7 @@ async fn put_calc(server: &CaServer, leaf: &str, v: f64) {
     ca_put(server, &format!("{P}{R}:{leaf}"), EpicsValue::Double(v)).await;
 }
 
-/// `init`'s `when (pvConnectCount() == pvAssignCount())` (`delayDo.st:35`)
+/// `init`'s `when (pvConnectCount() == pvAssignCount())` (`delayDo.st:50`)
 /// fires by itself, so a started program lands in `idle` with no input at all
 /// — and `{P}{R}:state` says so, which is the whole point of binding it.
 #[tokio::test]
@@ -138,10 +138,10 @@ async fn a_started_program_publishes_idle_without_being_driven() {
 }
 
 /// `idle → standby → maybeWait → idle` with no active event in between
-/// (`delayDo.st:86-90`, `:109-114`, `:138-142`). The two transient states are
+/// (`delayDo.st:101-105`, `:124-129`, `:153-157`). The two transient states are
 /// the boundary: `maybeWait` must be passed through in the same evaluation
 /// and must never appear on the state PV, because upstream comments its
-/// `PVPUTSTR` out (`:112-113`).
+/// `PVPUTSTR` out (`:127-128`).
 #[tokio::test]
 async fn standby_that_clears_with_nothing_active_returns_to_idle_via_no_visible_state() {
     let Some(server) = delay_do_ioc().await else {
@@ -171,7 +171,7 @@ async fn standby_that_clears_with_nothing_active_returns_to_idle_via_no_visible_
 
 /// The STD-12 case end to end: an `activeCalc` event that lands *while the
 /// machine is in `standby`* is tested by no clause there, so it has to survive
-/// until `maybeWait` reads it (`delayDo.st:130`). Surviving means the machine
+/// until `maybeWait` reads it (`delayDo.st:145`). Surviving means the machine
 /// waits out DELAY and processes `doSeq` — observable here as the sink taking
 /// `STR1`.
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn an_active_event_during_standby_survives_to_arm_the_wait_and_process_dos
 /// and dropped and `standbyCalc` dropped with nothing yielding between them
 /// (the puts complete synchronously on this one-thread runtime) are all
 /// queued when the runner next evaluates, so `maybeWait`, entered on the
-/// standby drop, finds the active event (`delayDo.st:130`): C's monitor
+/// standby drop, finds the active event (`delayDo.st:145`): C's monitor
 /// callbacks have raised every flag by then.
 #[tokio::test]
 async fn monitors_queued_together_all_reach_the_evaluation() {
@@ -249,9 +249,9 @@ async fn monitors_queued_together_all_reach_the_evaluation() {
 }
 
 /// `enable` is the one input whose clause is first in every state that has
-/// one. Dropping it parks the machine in `disable` (`:80-84`); raising it
+/// one. Dropping it parks the machine in `disable` (`:95-99`); raising it
 /// crosses `maybeStandby`, which — like `maybeWait` — is never published
-/// (`:51-52`).
+/// (`:66-67`).
 #[tokio::test]
 async fn dropping_enable_parks_in_disable_and_raising_it_crosses_an_unpublished_state() {
     let Some(server) = delay_do_ioc().await else {
@@ -349,7 +349,7 @@ async fn a_delay_posted_before_the_active_drop_times_its_wait() {
 }
 
 /// C sits in `init` forever when an assigned PV never connects
-/// (`pvConnectCount() == pvAssignCount()`, `delayDo.st:35`), so nothing is
+/// (`pvConnectCount() == pvAssignCount()`, `delayDo.st:50`), so nothing is
 /// ever published to `{P}{R}:state`, which keeps `delayDo.db`'s "init". The hand port returned an error here;
 /// the compiled program does what C does.
 #[tokio::test]
@@ -369,7 +369,7 @@ async fn a_program_whose_pvs_are_absent_stays_in_init() {
     seq_stop(tid);
 }
 
-/// STD-12 boundary 2: the flag `active` consumes (`delayDo.st:160`) does not
+/// STD-12 boundary 2: the flag `active` consumes (`delayDo.st:175`) does not
 /// survive into the next standby cycle, so a standby with no `active` traffic
 /// returns to idle without a second `doSeq`.
 #[tokio::test]

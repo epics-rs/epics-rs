@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use epics_base_rs::runtime::task::Period;
 use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
 use epics_pva_rs::client::PvaClient;
@@ -17,7 +18,6 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 fn reactor() -> epics_base_rs::runtime::task::Reactor {
     epics_base_rs::runtime::task::Reactor::current().expect("in an executor")
@@ -88,7 +88,7 @@ fn gateway(upstream: Arc<PvaClient>, cleanup: Duration) -> (PvaGateway, PvaClien
 
 /// A downstream connect on `name`, reporting each edge.
 async fn watch(ds: &PvaClient, name: &str) -> (ConnectHandle, UnboundedReceiver<&'static str>) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     (report(ds, name, tx, ("up", "down")).await, rx)
 }
 
@@ -279,7 +279,7 @@ async fn a_monitor_follows_a_reload_that_aliases_its_name_elsewhere() {
     );
     gw.source()
         .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:OLD\n"));
-    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut events) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = tokio::spawn(async move {
         ds.pvmonitor_events("GW:N", None, Default::default(), move |event| {
             let _ = tx.send(match &event {
@@ -343,7 +343,7 @@ async fn a_reload_while_the_type_is_awaited_gives_the_new_upstreams() {
     let (gw, ds) = gateway(Arc::new(client(us.tcp_addr())), Duration::from_secs(60));
     gw.source().set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
 
-    let (tx, mut first) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut first) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitoring = ds.clone();
     let monitor = tokio::spawn(async move {
         monitoring
@@ -468,7 +468,7 @@ async fn the_loss_of_one_upstream_closes_only_the_channels_open_on_it() {
         wait_for(&mut first_rx, "up").await,
         "the first peer never connected"
     );
-    let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (second_tx, mut second_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let _h2 = report(&second, "GW:KEPT", second_tx.clone(), ("up", "down")).await;
     assert!(
         wait_for(&mut second_rx, "up").await,
@@ -528,7 +528,7 @@ async fn a_flushed_or_dropped_names_monitors_go_on() {
     let (gw, _ds) = gateway(Arc::new(client(us.tcp_addr())), Duration::from_secs(60));
     let downstream = SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port));
 
-    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let mut tasks = tokio::task::JoinSet::new();
     for peer in 0..PEERS {
         let ds = client(downstream);

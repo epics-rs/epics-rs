@@ -977,10 +977,11 @@ const NO_TRIG: &str = r#"record(sscan, "S") {
 /// No trigger PV: a step scan falls through to the read and never waits
 /// DDLY (contScan, 3388-3395); a fly scan's first point goes through doPuts,
 /// which schedules the read itself (4336), at once with DDLY 0 and through
-/// delayCallback (2431) after DDLY otherwise.
+/// delayCallback (2431) after DDLY otherwise. A step scan that waited its DDLY
+/// would not finish.
 #[epics_base_rs::epics_test]
 async fn with_no_trigger_only_a_fly_start_waits_ddly() {
-    for (fly, ddly) in [(false, 0.3f32), (true, 0.0), (true, 0.3)] {
+    for (fly, ddly) in [(false, 3600.0f32), (true, 0.0), (true, 0.3)] {
         let db = ioc(NO_TRIG).await;
         connected(&db, "S", &["P1NV", "D01NV"]).await;
         if fly {
@@ -990,9 +991,8 @@ async fn with_no_trigger_only_a_fly_start_waits_ddly() {
         let t0 = std::time::Instant::now();
         start(&db, "S").await;
         finished(&db, "S").await;
-        let took = t0.elapsed().as_secs_f64();
-        let waits = fly && ddly > 0.0;
-        assert_eq!(took >= 0.3, waits, "fly {fly} DDLY {ddly}: took {took}");
+        let took = t0.elapsed().as_secs_f32();
+        assert!(!fly || took >= ddly, "DDLY {ddly}: took {took}");
     }
 }
 

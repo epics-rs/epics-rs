@@ -8,6 +8,7 @@ use epics_base_rs::server::record::{
 use epics_base_rs::server::records::waveform::AaoRecord;
 use epics_base_rs::types::{EpicsValue, PvString};
 
+use super::skip_array;
 use crate::epics::{
     Dbf, ERROR, Format, OK, StreamDevice, StreamInitArgs, StreamIo, StreamRecordType,
 };
@@ -316,6 +317,11 @@ impl StreamRecordType for Aao {
             write_data: Some(write_data),
             map_error: true,
         }
+    }
+
+    fn takes_input(&self, io: &StreamIo<'_>, record: &mut dyn Record, format: &Format<'_>) -> bool {
+        let array = aao(record);
+        skip_array(io, format, array.ftvl(), array.nelm)
     }
 
     fn is_output(&self) -> bool {

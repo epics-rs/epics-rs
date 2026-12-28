@@ -83,6 +83,11 @@ impl Room {
         self.size
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        (self.word.load(Ordering::Acquire).div_euclid(ONE).min(0)).unsigned_abs()
+    }
+
     pub(super) fn try_take(&self) -> Result<(), TrySendError<()>> {
         let mut word = self.word.load(Ordering::Acquire);
         loop {

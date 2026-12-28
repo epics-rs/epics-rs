@@ -184,7 +184,7 @@ fn listen(manager: &UdpManager, ep: &Endpoint, out: &Arc<Forwarder>) -> std::io:
         Dests::Only(vec![ep.ip.into()])
     };
     let mut searches = manager.on_search(Family::V4, ep.port, dests.clone(), &joins)?;
-    let (tx, mut beacons) = tokio::sync::mpsc::channel(256);
+    let (tx, mut beacons) = epics_base_rs::runtime::sync::mpsc::channel(256);
     let held = manager.on_beacon(Family::V4, ep.port, dests, &joins, tx)?;
     let to = Arc::clone(out);
     std::thread::spawn(move || {

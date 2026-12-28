@@ -32,11 +32,11 @@ use std::net::SocketAddr;
 #[cfg(tokio_backend)]
 use async_trait::async_trait;
 #[cfg(tokio_backend)]
+use epics_base_rs::runtime::sync::mpsc;
+#[cfg(tokio_backend)]
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 #[cfg(tokio_backend)]
 use epics_ca_rs::discovery::{Backend, DiscoveryEvent};
-#[cfg(tokio_backend)]
-use tokio::sync::mpsc;
 
 // ─── 1. Static-from-file backend ────────────────────────────────────
 //

@@ -8,7 +8,8 @@ use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{DrvUserInfo, DrvUserRequest, PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
-use tokio::sync::{Notify, mpsc};
+use epics_libcom_rs::runtime::sync::mpsc;
+use tokio::sync::Notify;
 
 use crate::address::{PayloadFormat, TopicAddress};
 use crate::config::{MqttConfig, QoS};

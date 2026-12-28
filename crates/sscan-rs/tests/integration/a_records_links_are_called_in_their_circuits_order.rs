@@ -1198,6 +1198,75 @@ fn a_scan_in_its_start_goes_on_with_the_right_to_read_alone() {
     a_scan_goes_on_with_the_right_to_read_alone(true);
 }
 
+/// The right to read `taken`, a positioner or its read-back, goes in a move
+/// that ends beside its goal: no point is taken there.
+fn a_read_back_is_checked_without_the_right_to_read(taken: &str) {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(P1PV, "A") field(P1SP, "1") field(P1EP, "1")
+          field(R1PV, "B") field(R1DL, "0.5")
+        }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.reads("A", 0.0).await;
+        scan(ioc, &["S.P1NV", "S.R1NV"]).await;
+        {
+            let mut circuit = ioc.server.written("A").await;
+            let put = circuit.written("A", ECA_NORMAL);
+            circuit.segment([circuit.event("B", 5.0), circuit.rights(taken, 2), put]);
+        }
+        if taken == "B" {
+            ioc.until("S.R1NV", |nv| nv != PV_OK).await;
+            {
+                let circuit = ioc.server.monitored("B").await;
+                circuit.segment([circuit.rights("B", 3)]);
+            }
+            for _ in ["the scan's", "the link's"] {
+                ioc.answers("B", 5.0).await;
+            }
+        }
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        let ended = ["S.R1CV", "S.CPT", "S.ALRT"].map(|field| ioc.get(field));
+        assert_eq!(ended, [5.0, 0.0, 1.0]);
+    });
+}
+
+#[test]
+fn a_read_back_is_checked_without_the_right_to_read_its_positioner() {
+    a_read_back_is_checked_without_the_right_to_read("A");
+}
+
+#[test]
+fn a_read_back_is_checked_with_its_right_to_read_back() {
+    a_read_back_is_checked_without_the_right_to_read("B");
+}
+
+/// A relative scan's limits are not said to hold for a start from before the
+/// right to read its positioner went.
+#[test]
+fn a_relative_start_is_not_known_without_the_right_to_read() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "2") field(P1PV, "A") field(P1AR, "RELATIVE") }
+    "#;
+    const CHECK_LIMITS: i16 = 1;
+    const PREVIEW_SCAN: i16 = 2;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.P1NV", |nv| nv == PV_OK).await;
+        ioc.reads("A", 500.0).await;
+        ioc.until("S.P1CV", |v| v == 500.0).await;
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.rights("A", 2)]);
+        }
+        ioc.until("S.P1NV", |nv| nv != PV_OK).await;
+        for command in [CHECK_LIMITS, PREVIEW_SCAN] {
+            ioc.write("S", "SMSG", EpicsValue::String("".into())).await;
+            ioc.write("S", "CMND", EpicsValue::Short(command)).await;
+            assert_eq!(ioc.message("S"), "P1's position is not known");
+        }
+    });
+}
+
 /// A detector that may be read again is waited for until its metadata are in,
 /// or would have been.
 #[test]

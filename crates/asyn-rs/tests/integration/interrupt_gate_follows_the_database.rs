@@ -92,6 +92,8 @@ fn publish(handle: &PortHandle, v: i32) {
     handle
         .set_params_and_notify_blocking(0, vec![ParamSetValue::new(0, 0, ParamValue::Int32(v))])
         .unwrap();
+    // Answered once the port has made the callbacks.
+    assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), v);
 }
 
 async fn value(db: &PvDatabase, rec: &str, want: f64) -> bool {

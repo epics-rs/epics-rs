@@ -17,20 +17,24 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_SEARCH, CaHeader, ECA_NORMAL};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
-use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_current_state, seq_stop};
+use epics_seq_rs::c::CSrc;
+use epics_seq_rs::{
+    ChId, EventFn, ProgramVars, SeqProgram, SeqSs, SeqState, SeqThreadId, SeqVar, StateSet,
+    VarModel, seq, seq_current_state, seq_stop,
+};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
 use raw_ca::scripted::Server;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(tokio_backend)]
 use std::io::{Read, Write};
 #[cfg(tokio_backend)]
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(tokio_backend)]
-use std::sync::{Condvar, Mutex, atomic::Ordering};
+use std::sync::{Condvar, atomic::Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -47,6 +51,91 @@ fn macros(kv: &[(&str, &str)]) -> HashMap<String, String> {
     kv.iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+/// `pf4` with `args`, its state `links` keeping [`LINKED`].
+fn seq_pf4(args: &str, ioc: &Arc<PvDatabase>) -> SeqThreadId {
+    let prog = with_links(&pf4, |env, trn, next| {
+        let states = || pf4.ss.iter().flat_map(|ss| ss.states);
+        let links = states().find(|st| st.state_name == "links").unwrap();
+        links_looks(links.event_func, env, trn, next)
+    });
+    seq(prog, args, 0, ioc).expect("pf4 starts")
+}
+
+fn with_links<V>(prog: &'static SeqProgram<V>, looks: EventFn<V>) -> &'static SeqProgram<V> {
+    let state = |st: &'static SeqState<V>| SeqState {
+        event_func: match st.state_name {
+            "links" => looks,
+            _ => st.event_func,
+        },
+        ..*st
+    };
+    let ss = |ss: &'static SeqSs<V>| SeqSs {
+        states: ss.states.iter().map(state).collect::<Vec<_>>().leak(),
+        ..*ss
+    };
+    Box::leak(Box::new(SeqProgram {
+        ss: prog.ss.iter().map(ss).collect::<Vec<_>>().leak(),
+        vars: match prog.vars {
+            VarModel::Static(vars) => VarModel::Static(vars),
+            VarModel::Reentrant => VarModel::Reentrant,
+            VarModel::Safe => VarModel::Safe,
+        },
+        ..*prog
+    }))
+}
+
+/// By the thread of `links`, the pvs that were connected as it last looked
+/// and had nothing to do.
+static LINKED: Mutex<BTreeMap<u64, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+fn links_looks<V: ProgramVars>(
+    links: EventFn<V>,
+    env: &StateSet<V>,
+    trn: &mut usize,
+    next: &mut usize,
+) -> bool {
+    let connected = (0..env.pv_channel_count()).map(ChId);
+    let connected = connected.filter(|&ch| env.pv_connected(ch));
+    // Before `links` compares: one lost since then wakes it again.
+    let connected = connected
+        .map(|ch| {
+            env.pv_name(ch)
+                .with_c_bytes(|n| String::from_utf8_lossy(n).into())
+        })
+        .collect();
+    let fires = links(env, trn, next);
+    if !fires {
+        let of = SeqThreadId::current().0;
+        LINKED.lock().unwrap().insert(of, connected);
+    }
+    fires
+}
+
+/// `goes` takes the IOC that serves `pvs` away. `links` knows an outage only
+/// by finding them disconnected, so nothing brings the IOC back before that.
+#[cfg(tokio_backend)]
+async fn seen_to_go(pvs: impl Fn(&str) -> bool, goes: impl AsyncFnOnce()) {
+    let linked = || -> Vec<String> {
+        let linked = LINKED.lock().unwrap();
+        linked
+            .values()
+            .flatten()
+            .filter(|pv| pvs(pv))
+            .cloned()
+            .collect()
+    };
+    assert!(
+        once(async || !linked().is_empty(), true).await,
+        "`links` has not seen the IOC come in {FACT_BUDGET:?}"
+    );
+    goes().await;
+    assert!(
+        once(async || linked().is_empty(), true).await,
+        "`links` has not seen the loss of {:?} in {FACT_BUDGET:?}",
+        linked()
+    );
 }
 
 /// The program on the IOC; the scan owner keeps the scan threads up.
@@ -93,7 +182,7 @@ fn start(ioc: &Arc<PvDatabase>, b: &str) -> SeqThreadId {
 /// [`start`], with the energy of `mono`.
 fn start_on(ioc: &Arc<PvDatabase>, b: &str, mono: &str) -> SeqThreadId {
     let args = format!("P=PF:,H=pf:,B={b},BP=PF:,B1={b}1,B2={b}2,B3={b}3,B4={b}4,M={mono}");
-    seq(&pf4, &args, 0, ioc).expect("pf4 starts")
+    seq_pf4(&args, ioc)
 }
 
 /// The records of both banks on `builder`, no program running.
@@ -1607,7 +1696,7 @@ async fn blades_away<const N: usize>(
         let on = if away.contains(&n) { "away" } else { "A" };
         args.push_str(&format!(",B{n}={on}{n}"));
     }
-    let tid = seq(&pf4, &args, 0, &ioc).expect("pf4 starts");
+    let tid = seq_pf4(&args, &ioc);
     Some((ports, ioc, scan, tid))
 }
 
@@ -1637,8 +1726,14 @@ impl Served {
 
     /// The IOC goes, and comes back with `db`.
     async fn restart(&mut self, db: Arc<PvDatabase>) {
-        self.stop().await;
+        self.go().await;
         *self = Self::start(db, self.port).await;
+    }
+
+    /// The IOC goes, to come back later.
+    async fn go(&mut self) {
+        let db = self.db.clone();
+        seen_to_go(|pv| db.get_pv(pv).is_ok(), async || self.stop().await).await;
     }
 
     async fn stop(&mut self) {
@@ -1763,8 +1858,15 @@ async fn behind_a_reconnect(
     });
     let (ioc, scan) = pf4_ioc(client, HW, &format!("{SAVED_ON}{SAVED_5}")).await;
     let args = "P=PF:,H=pf:,B=A,BP=,B1=A,B2=B,B3=C,B4=D,M=m";
-    let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
-    server.monitored("ABCD").await.close();
+    let tid = seq_pf4(args, &ioc);
+    let mut away = None;
+    let close = async || {
+        drop(server.monitored("ABCD").await);
+        away = Some(server.stall('A'));
+        server.monitored("ABCD").await.close();
+    };
+    seen_to_go(|pv| "ABCD".contains(pv), close).await;
+    drop(away);
     {
         let blades = server.reconnected("ABCD").await;
         blades.segment(["B", "C", "D"].map(|name| blades.event(name, 0.0)));
@@ -1829,7 +1931,7 @@ async fn puts_while_blade_4_is_gone(
         put_all(&ioc, std::slice::from_ref(put)).await;
         settle().await;
     }
-    blade.0.stop().await;
+    blade.0.go().await;
     for put in puts {
         settle().await;
         put_all(&ioc, std::slice::from_ref(put)).await;
@@ -1928,7 +2030,7 @@ async fn a_position_that_did_not_reach_a_blade_goes_as_the_banks_ioc_restarts() 
     let _scan = ScanOwner::start(ioc.clone());
     let (bank, _) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{SAVED_5}")).await;
     let args = "P=PF:,H=pf:,B=A,BP=PF:,M=PF:mono,B1=A1,B2=A2,B3=A3,B4=away4";
-    let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
+    let tid = seq_pf4(args, &ioc);
     let mut bank = Served::start(bank, banks).await;
     let at = async |bank: &Served, bit: u8| {
         let shown = f64_of(&bank.db, &format!("PF:pf:displayBit{bit}A")).await;
@@ -2361,9 +2463,14 @@ impl BankApart {
         })
     }
 
+    async fn goes(&self) {
+        let cut = async || self.relay.cut();
+        seen_to_go(|pv| self.bank.get_pv(pv).is_ok(), cut).await;
+    }
+
     /// Its IOC restarts with `saved`, and is connected but not heard yet.
     async fn restarts(&self, saved: u16) {
-        self.relay.cut();
+        self.goes().await;
         self.put(saved).await;
         self.relay.hold(saved);
         self.relay.mend();
@@ -2448,7 +2555,7 @@ async fn a_thickness_changed_while_the_banks_ioc_is_away_counts_as_it_returns() 
     let Some(pf) = BankApart::start().await else {
         return;
     };
-    pf.relay.cut();
+    pf.goes().await;
     settle().await;
     pf.blade_1_gets_thicker().await;
     settle().await;
@@ -2801,7 +2908,7 @@ async fn orders(builder: IocBuilder, extra: &str) -> (Arc<PvDatabase>, ScanOwner
 fn start_order(ioc: &Arc<PvDatabase>, n: usize, blade_4: &str) -> SeqThreadId {
     let p = prefix(n);
     let args = format!("P={p},H=pf:,B=A,BP=,M={p}mono,B1={p}A1,B2={p}A2,B3={p}A3,B4={blade_4}");
-    seq(&pf4, &args, 0, ioc).expect("pf4 starts")
+    seq_pf4(&args, ioc)
 }
 
 /// The program waits in a put of `init`.

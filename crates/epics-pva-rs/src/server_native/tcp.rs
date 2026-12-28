@@ -30989,6 +30989,17 @@ mod hosted_subscriber_tests {
                 .peer_count
         }
 
+        type Peers = Vec<(std::net::SocketAddr, crate::server_native::PeerSnapshot)>;
+
+        #[cfg(tokio_backend)]
+        fn tokio_peers(server: &Server) -> Peers {
+            server
+                .downcast_ref::<crate::server_native::PvaServer>()
+                .unwrap()
+                .report()
+                .peers
+        }
+
         /// Shuts the reactor server down with the guard.
         #[cfg(unix)]
         struct ReactorServed(Arc<crate::server_native::reactor::ReactorPvaServer>);
@@ -31036,6 +31047,12 @@ mod hosted_subscriber_tests {
                 .unwrap()
                 .0
                 .active_connections()
+        }
+
+        #[cfg(unix)]
+        fn reactor_peers(server: &Server) -> Peers {
+            let ReactorServed(server) = server.downcast_ref().unwrap();
+            server.peers().snapshot()
         }
 
         fn connect(addr: std::net::SocketAddr) -> TcpStream {
@@ -31229,6 +31246,12 @@ mod hosted_subscriber_tests {
         ) -> (Server, TcpStream) {
             let (served, stream) = serve_with(source, config);
             (Box::new(served), stream)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn blocking_peers(server: &Server) -> Peers {
+            let Served(server) = server.downcast_ref().unwrap();
+            server.peers().snapshot()
         }
 
         /// The value of `big`'s one PV, several times what the socket buffers
@@ -31502,7 +31525,7 @@ mod hosted_subscriber_tests {
         /// A client whose monitor's update the writer is stuck writing to it,
         /// the client reading nothing.
         struct Stuck {
-            _server: Server,
+            server: Server,
             stream: TcpStream,
             source: Arc<Stalls>,
             codec: PvaCodec,
@@ -31551,7 +31574,7 @@ mod hosted_subscriber_tests {
                     stream.read_exact(&mut body).expect("read frame body");
                 };
                 Self {
-                    _server: server,
+                    server,
                     stream,
                     source,
                     codec,
@@ -31572,6 +31595,16 @@ mod hosted_subscriber_tests {
                     "the GET reaches the source while the client reads nothing",
                     || source.gets() > gets,
                 );
+            }
+
+            /// Whether the update is not written yet, so that nothing given
+            /// since has left. A host may take it whole
+            /// ([`accepted_sndbuf`]), and the writer goes on.
+            fn is_stuck(&self, peers: fn(&Server) -> Peers) -> bool {
+                let client = self.stream.local_addr().expect("client address");
+                let peers = peers(&self.server);
+                let peer = peers.iter().find(|(addr, _)| *addr == client);
+                peer.expect("connected").1.bytes_out < self.rest as u64
             }
 
             /// An ECHO, then what the client reads through its reply, past the
@@ -31753,6 +31786,7 @@ mod hosted_subscriber_tests {
         /// channel's end; its own end takes back what has not left.
         fn an_answered_op_is_over_past_a_stuck_writer(
             serve: fn(Arc<Stalls>, PvaServerConfig) -> (Server, TcpStream),
+            peers: fn(&Server) -> Peers,
         ) {
             let req = build_pv_request_value_only(false);
             let one = [&[1, 2, 1][..], &[0; 8]].concat();
@@ -31772,6 +31806,7 @@ mod hosted_subscriber_tests {
                     });
                     frames[5].extend(end(&stuck.codec, stuck.mon_sid, 3));
                     stuck.then_get(frames.concat());
+                    let is_stuck = stuck.is_stuck(peers);
                     let served = stuck.source.served.load(Ordering::SeqCst);
                     assert_eq!(served, 4, "{command:?}, then {name}");
                     let mut seen = stuck.seen_through_echo();
@@ -31780,7 +31815,7 @@ mod hosted_subscriber_tests {
                     seen.extend(stuck.seen_through_echo());
                     seen.retain(|seen| matches!(seen, Seen::Answer(_) | Seen::Destroyed));
                     let mut answers = Vec::from(subcmds.map(Seen::Answer));
-                    if reply.is_none() {
+                    if reply.is_none() && (is_stuck || seen.len() < answers.len()) {
                         answers.pop(); // taken back
                     }
                     answers.extend(reply);
@@ -31792,19 +31827,19 @@ mod hosted_subscriber_tests {
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_answered_op_is_over_past_a_stuck_writer_on_the_tokio_driver() {
-            an_answered_op_is_over_past_a_stuck_writer(tokio_serve);
+            an_answered_op_is_over_past_a_stuck_writer(tokio_serve, tokio_peers);
         }
 
         #[cfg(unix)]
         #[test]
         fn an_answered_op_is_over_past_a_stuck_writer_on_the_reactor_driver() {
-            an_answered_op_is_over_past_a_stuck_writer(reactor_serve);
+            an_answered_op_is_over_past_a_stuck_writer(reactor_serve, reactor_peers);
         }
 
         #[cfg(target_os = "linux")]
         #[test]
         fn an_answered_op_is_over_past_a_stuck_writer_on_the_blocking_driver() {
-            an_answered_op_is_over_past_a_stuck_writer(blocking_serve);
+            an_answered_op_is_over_past_a_stuck_writer(blocking_serve, blocking_peers);
         }
 
         #[cfg(tokio_backend)]

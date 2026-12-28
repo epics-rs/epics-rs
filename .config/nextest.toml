@@ -180,6 +180,12 @@ default-filter = """
   )
 """
 
+# How many rounds it had time for tells how fast the runner's threads take
+# turns, and a passing test shows that nowhere else.
+[[profile.ci.overrides]]
+filter = 'package(seq-validate) and test(=validate::own_flush_queue)'
+success-output = 'immediate'
+
 # Test groups — cap per-group parallelism to match the resource the
 # group contends on (network ports, env vars, tempfiles).
 #
@@ -341,9 +347,10 @@ pva_listener = { max-threads = 1 }
 # IOC spawners that are serialised. See the override block above for why
 # these four and not the other ten.
 ca_softioc = { max-threads = 1 }
-# IOC spawners that are not. `num-cpus` is the scheduler's own ceiling,
-# so membership here changes no scheduling — it records a decision and
-# gives tools/ioc-spawn-gate something to check against.
-ioc_unthrottled = { max-threads = "num-cpus" }
+# IOC spawners that are not. The number is above any slot count, so
+# membership here changes no scheduling — it records a decision and
+# gives tools/ioc-spawn-gate something to check against. Not `num-cpus`:
+# CI runs with more slots than CPUs.
+ioc_unthrottled = { max-threads = 1024 }
 # tempfile / PNG fixture collisions surface as decode errors.
 ndarray_io = { max-threads = 1 }

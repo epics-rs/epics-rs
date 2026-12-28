@@ -32,7 +32,7 @@ use arc_swap::ArcSwap;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::types::RecordName;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{RwLock, watch};
 
 use crate::error::BridgeResult;
@@ -1266,7 +1266,7 @@ impl GatewayServer {
     /// Run the gateway daemon. Blocks until shutdown. SIGTERM and SIGINT end
     /// the process, once the gateway has stopped.
     pub async fn run(self) -> BridgeResult<()> {
-        let ended = self.run_until_told(cfg!(unix)).await;
+        let ended = self.run_until_told(cfg!(unix)).boxed().await;
         // What `main` does next would replace the status it is ending with.
         if epics_base_rs::runtime::exit::exiting() {
             std::future::pending::<()>().await;
@@ -1278,7 +1278,7 @@ impl GatewayServer {
     /// the end was meant for it too: a signal returns [`RunEnd::QuitServer`],
     /// and ends the process when this is not polled for it.
     pub async fn run_to_end(self) -> BridgeResult<RunEnd> {
-        self.run_until_told(false).await
+        self.run_until_told(false).boxed().await
     }
 
     async fn run_until_told(self, a_signal_ends_the_process: bool) -> BridgeResult<RunEnd> {

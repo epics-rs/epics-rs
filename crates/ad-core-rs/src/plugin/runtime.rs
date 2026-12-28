@@ -34,7 +34,7 @@ use epics_libcom_rs::runtime::task::{
 };
 
 use asyn_rs::port_handle::{CallbacksAfter, CallbacksGate, PortHandle};
-use asyn_rs::request::{AnswerHold, AsOf, ParamSetValue, SectionScope};
+use asyn_rs::request::{AnswerHold, AsOf, ParamSetValue, ParamWrites, SectionScope};
 
 use crate::attributes::NDAttributeList;
 use crate::driver::ndarray_driver::{
@@ -64,9 +64,9 @@ use delivery::{Delivery, Routed, SortCounters};
 /// enqueued before it has been fully applied (processor param updates, queue
 /// swaps).
 enum PluginParamMsg {
-    /// A param write to apply: its sequence number, reason, address, value,
-    /// and the write's answer if it waits for this ([`answer_after`]).
-    Change(u64, usize, i32, ParamChangeValue, Option<AnswerHold>),
+    /// A param write to apply: its date, reason, address, value, and the
+    /// write's answer if it waits for this ([`answer_after`]).
+    Change(AsOf, usize, i32, ParamChangeValue, Option<AnswerHold>),
     /// Arrays a write handed to `endProcessCallbacks`, the arrays it posted at
     /// an address (`doCallbacksGenericPointer`), those [`WritePort::hand_on`]
     /// made ready, and its answer.
@@ -97,10 +97,14 @@ enum PluginParamMsg {
     Fence(std::sync::mpsc::SyncSender<()>),
 }
 
-/// The port's end of the param channel, the one place a change is numbered.
-/// A number is published to the plugin's producers only once its change is in
+/// The port's end of the param channel, the one place a change is dated.
+/// A date is published to the plugin's producers only once its change is in
 /// the channel, so an array stamped with it waits only on changes the data
 /// loop can already receive.
+///
+/// C counts and posts under the lock a put holds, so a put is never undone
+/// by a value from before it. Here the data loop's sets are dated with the
+/// last change it has applied, and the port drops those a put has overtaken.
 struct ParamChanges {
     tx: mpsc::UnboundedSender<PluginParamMsg>,
     admission: Arc<crate::plugin::channel::ArrayAdmission>,
@@ -111,7 +115,7 @@ struct ParamChanges {
     /// The plugin's input, which an NDArrayPort/NDArrayAddr write moves.
     /// Weak, so the port cannot keep the data loop from seeing its shutdown.
     sender: WeakNDArraySender,
-    seq: u64,
+    writes: Arc<ParamWrites>,
 }
 
 impl ParamChanges {
@@ -128,26 +132,32 @@ impl ParamChanges {
             enabled,
             blocking,
             sender,
-            seq: 0,
+            writes: Arc::default(),
         }
+    }
+
+    /// The write whose change comes next has also set `reason`.
+    fn set_with_next(&self, reason: usize) {
+        self.writes.as_of().record_write([(reason, 0)]);
     }
 
     /// B14: reliable send on an unbounded channel — never drop param changes.
     fn change(
-        &mut self,
+        &self,
         reason: usize,
         addr: i32,
         value: ParamChangeValue,
         answer: Option<AnswerHold>,
     ) {
-        let seq = self.seq + 1;
+        let as_of = self.writes.as_of();
+        as_of.record_write([(reason, addr)]);
+        let section = as_of.section();
         if self
             .tx
-            .send(PluginParamMsg::Change(seq, reason, addr, value, answer))
+            .send(PluginParamMsg::Change(as_of, reason, addr, value, answer))
             .is_ok()
         {
-            self.seq = seq;
-            self.admission.param_sent(seq);
+            self.admission.param_sent(section);
         }
     }
 
@@ -1315,6 +1325,8 @@ pub struct HandOn {
     plugin_params: PluginBaseParams,
     /// The answer of the write this runs for ([`Receipt::answer`]).
     answer: Option<AnswerHold>,
+    /// The date of the frame's begin sets.
+    begun: AsOf,
 }
 
 impl HandOn {
@@ -1332,18 +1344,19 @@ impl HandOn {
     }
 
     /// Record in `view` the counters C sets as it hands a frame on.
-    fn counters(&self, view: Option<&AttributeView>) -> SortCounters {
+    fn counters(&self, view: Option<&AttributeView>) -> (SortCounters, AsOf) {
         let counters = self.delivery.sort_counters();
         if let Some(view) = view {
-            view.record(self.sets(counters).filter_map(|set| set.stored()));
+            view.record(self.sets(counters.clone()).filter_map(|set| set.stored()));
         }
         counters
     }
 
     /// The sets of `counters`, as [`Self::frame`] returned them.
-    fn sets(&self, counters: SortCounters) -> impl Iterator<Item = ParamUpdate> {
+    fn sets(&self, (counters, as_of): (SortCounters, AsOf)) -> impl Iterator<Item = ParamUpdate> {
         let p = &self.plugin_params;
         [
+            Some(ParamUpdate::AsOf(as_of)),
             Some(ParamUpdate::int32(
                 p.disordered_arrays,
                 counters.disordered_arrays,
@@ -1368,7 +1381,7 @@ struct QueuedPost {
     hand_on: Option<HandOn>,
     /// What the last hand-on set, for the next post: the counters are
     /// absolute, so a later hand-on's replace an earlier one's.
-    set: Option<SortCounters>,
+    set: Option<(SortCounters, AsOf)>,
     view: Option<AttributeView>,
     /// Collects what is handed on instead of delivering it, for a write from
     /// a thread doing another port's work: the plugin below may wait for it.
@@ -1399,19 +1412,29 @@ impl QueuedPost {
     ) {
         let handed_on = self.handed_on();
         let Some(port) = &self.port else { return };
-        let updates: Vec<ParamUpdate> = handed_on.into_iter().chain(updates).collect();
         if let Some(view) = &self.view {
             view.record(
-                begin
-                    .iter()
-                    .cloned()
-                    .chain(updates.iter().filter_map(ParamUpdate::stored)),
+                begin.iter().cloned().chain(
+                    handed_on
+                        .iter()
+                        .chain(&updates)
+                        .filter_map(ParamUpdate::stored),
+                ),
             );
         }
         let sets = begin
             .iter()
             .cloned()
-            .map(|(reason, addr, value)| ParamSetValue::new(reason, addr, value))
+            .map(|(reason, addr, value)| match &self.hand_on {
+                Some(HandOn { begun, .. }) => ParamSetValue::ValueAsOf {
+                    reason,
+                    addr,
+                    value,
+                    as_of: begun.clone(),
+                },
+                None => ParamSetValue::new(reason, addr, value),
+            })
+            .chain(ParamUpdate::param_sets(&handed_on))
             .chain(ParamUpdate::param_sets(&updates))
             .collect();
         if let Err(e) = queue(port, sets) {
@@ -1586,8 +1609,9 @@ impl ParamPost for WritePort<'_> {
             self.handed_on.extend(ready);
         }
         let counters = hand_on.counters(view.as_ref());
-        for side in hand_on.sets(counters).filter_map(SideParam::of) {
-            let _ = set_side(self.base, side);
+        let sets: Vec<_> = hand_on.sets(counters).collect();
+        for set in ParamUpdate::param_sets(&sets) {
+            let _ = self.base.set_param(&set);
         }
     }
 
@@ -2555,6 +2579,7 @@ impl SharedProcessorInner {
             attributes: self.attributes.clone(),
             plugin_params: self.plugin_params,
             answer: answer.cloned(),
+            begun: self.delivery.applied(),
         }
     }
 
@@ -2704,7 +2729,8 @@ impl SharedProcessorInner {
             all_arrays.extend(output.arrays);
             batch = output.batch;
         }
-        self.push_sort_params(&mut batch.sets);
+        let (counters, as_of) = self.delivery.sort_counters();
+        self.sort_params().sets(counters, &as_of, &mut batch.sets);
         ProcessOutput {
             arrays: all_arrays,
             scatter: false,
@@ -2715,10 +2741,6 @@ impl SharedProcessorInner {
         }
     }
 
-    fn push_sort_params(&self, sets: &mut Vec<asyn_rs::request::ParamSetValue>) {
-        self.sort_params().sets(self.delivery.sort_counters(), sets);
-    }
-
     fn sort_params(&self) -> SortParams {
         SortParams {
             disordered_arrays: self.plugin_params.disordered_arrays,
@@ -2727,8 +2749,6 @@ impl SharedProcessorInner {
         }
     }
 
-    /// Build a param batch carrying the runtime status counters:
-    /// DroppedArrays (G1) plus the sort/disorder counters.
     /// Put a control-plane write of a mirrored counter back into the working
     /// copy the data path increments.
     ///
@@ -2744,39 +2764,37 @@ impl SharedProcessorInner {
     ///
     /// This is the one place that does that, so a mirrored counter cannot be
     /// published without its reset path: adding a counter means adding an arm
-    /// here (B12 for `ArrayCounter`, B15 for the other three).
+    /// here (B12 for `ArrayCounter`, B15 for the other three). `QueueFree` is
+    /// deliberately absent: it is recomputed from the queue depth, in C too.
     ///
-    /// Returns `true` if `reason` named a mirrored counter. `QueueFree` is
-    /// deliberately absent — it is recomputed from the queue depth on every
-    /// tick in C and in Rust alike, so a write to it is overwritten rather
-    /// than retained.
-    fn resync_counter(&mut self, reason: usize, value: i32) -> bool {
+    /// Called for every change, with its date: what is counted from here on
+    /// comes after it.
+    fn resync_counter(&mut self, reason: usize, value: i32, as_of: &AsOf) {
+        let p = self.plugin_params;
         if reason == self.ndarray_params.array_counter {
             self.array_counter = value;
-        } else if reason == self.plugin_params.dropped_arrays {
+        } else if reason == p.dropped_arrays {
             self.dropped_arrays
                 .store(value, std::sync::atomic::Ordering::Release);
-        } else if reason == self.plugin_params.dropped_output_arrays {
-            self.delivery.resync_dropped_output_arrays(value);
-        } else if reason == self.plugin_params.disordered_arrays {
-            self.delivery.resync_disordered_arrays(value);
-        } else {
-            return false;
         }
-        true
+        self.delivery.resync(as_of, |sorted| {
+            if reason == p.dropped_output_arrays {
+                sorted.dropped_output_arrays = value;
+            } else if reason == p.disordered_arrays {
+                sorted.disordered_arrays = value;
+            }
+        });
     }
 
+    /// The runtime status counters: DroppedArrays (G1) plus the
+    /// sort/disorder counters.
     fn push_status_params(&self, sets: &mut Vec<asyn_rs::request::ParamSetValue>) {
-        use asyn_rs::request::ParamSetValue;
-        self.push_sort_params(sets);
-        sets.push(ParamSetValue::new(
-            self.plugin_params.dropped_arrays,
-            0,
-            ParamValue::Int32(
-                self.dropped_arrays
-                    .load(std::sync::atomic::Ordering::Acquire),
-            ),
-        ));
+        let (counters, as_of) = self.delivery.sort_counters();
+        self.sort_params().sets(counters, &as_of, sets);
+        let dropped = self
+            .dropped_arrays
+            .load(std::sync::atomic::Ordering::Acquire);
+        sets.push(counted(self.plugin_params.dropped_arrays, dropped, &as_of));
     }
 
     /// Build a ProcessOutput: fires direct interrupts (sync) and collects
@@ -2809,11 +2827,8 @@ impl SharedProcessorInner {
         let sets = &mut batch.sets;
         if let Some((input, begin)) = begin {
             let counter = self.ndarray_params.array_counter;
-            sets.push(ParamSetValue::new(
-                counter,
-                0,
-                ParamValue::Int32(self.array_counter),
-            ));
+            let as_of = self.delivery.applied();
+            sets.push(counted(counter, self.array_counter, &as_of));
             let time_stamp = input.timestamp.to_system_time();
             // C stores these as a frame begins, so they stay those of the
             // frame begun last, whichever ends last.
@@ -2834,7 +2849,7 @@ impl SharedProcessorInner {
                 std_arrays = Some(StdArrayPosts {
                     posts: std::mem::take(&mut routed.waveforms),
                     time_stamp,
-                    array_counter: (counter, self.array_counter),
+                    array_counter: (counter, self.array_counter, as_of),
                     sort_params: self.sort_params(),
                     deferred: std::mem::take(&mut routed.deferred),
                 });
@@ -3684,7 +3699,8 @@ impl PluginPortDriver {
         // the only sign; the queue it settles on is the one the data plane was
         // already built with (`ndarray_channel` floors the same value).
         let starts = reason == p.blocking_callbacks && value == 0 && !self.callback_threads;
-        if reason == p.queue_size || reason == p.num_threads || starts {
+        let threads_created = reason == p.queue_size || reason == p.num_threads || starts;
+        if threads_created {
             let settled = create_callback_threads(
                 self.base.get_int32_param(p.num_threads, 0)?,
                 self.base.get_int32_param(p.max_threads, 0)?,
@@ -3725,6 +3741,9 @@ impl PluginPortDriver {
         self.store_side(posts, side, trace)?;
         self.send_published(publish, addressed, handed_on);
         if !settled {
+            if threads_created {
+                self.param_changes.set_with_next(p.queue_use);
+            }
             self.change(reason, addr, ParamChangeValue::Int32(runs.unwrap_or(value)));
         }
         verdict.into_result()
@@ -4083,8 +4102,8 @@ struct StdArrayPosts {
     posts: Vec<StdArrayPost>,
     /// `pArray->epicsTS`, which every post carries (`:68`).
     time_stamp: std::time::SystemTime,
-    /// ArrayCounter, and the value the frame's batch sets it to.
-    array_counter: (usize, i32),
+    /// ArrayCounter, the value the frame's batch sets it to, and its date.
+    array_counter: (usize, i32, AsOf),
     sort_params: SortParams,
     /// [`delivery::Routed::deferred`].
     deferred: Frame<PublishedArray>,
@@ -4099,27 +4118,29 @@ struct SortParams {
 }
 
 impl SortParams {
-    fn sets(&self, counters: SortCounters, sets: &mut Vec<asyn_rs::request::ParamSetValue>) {
-        use asyn_rs::request::ParamSetValue;
+    fn sets(&self, counters: SortCounters, as_of: &AsOf, sets: &mut Vec<ParamSetValue>) {
         sets.extend([
-            ParamSetValue::new(
-                self.disordered_arrays,
-                0,
-                ParamValue::Int32(counters.disordered_arrays),
-            ),
-            ParamSetValue::new(
+            counted(self.disordered_arrays, counters.disordered_arrays, as_of),
+            counted(
                 self.dropped_output_arrays,
-                0,
-                ParamValue::Int32(counters.dropped_output_arrays),
+                counters.dropped_output_arrays,
+                as_of,
             ),
         ]);
         if let Some(free) = counters.sort_free {
-            sets.push(ParamSetValue::new(
-                self.sort_free,
-                0,
-                ParamValue::Int32(free),
-            ));
+            sets.push(counted(self.sort_free, free, as_of));
         }
+    }
+}
+
+/// A set of what the data path has counted, which a put made since `as_of`
+/// stands over.
+fn counted(reason: usize, value: i32, as_of: &AsOf) -> ParamSetValue {
+    ParamSetValue::ValueAsOf {
+        reason,
+        addr: 0,
+        value: ParamValue::Int32(value),
+        as_of: as_of.clone(),
     }
 }
 
@@ -4663,6 +4684,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         blocking_mode,
         array_sender.downgrade(),
     );
+    let built = param_changes.writes.as_of();
 
     // Capture plugin type and array data handle before mutable borrow
     let plugin_type_name = processor.plugin_type().to_string();
@@ -4751,6 +4773,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         array_callbacks.clone(),
         std_array_data_param,
         port_handle.clone(),
+        built,
     ));
     let port = port_handle.clone();
     let shared = Arc::new(parking_lot::Mutex::new(SharedProcessorInner {
@@ -4816,26 +4839,17 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
     (handle, data_jh)
 }
 
-/// Build a param batch reporting the input-queue depth.
-///
-/// `QUEUE_SIZE` = total capacity, `QUEUE_FREE` = free slots. G2: the param is
-/// named `QUEUE_FREE` and the reconciled semantics are *free slots*, matching
-/// C++ `NDPluginDriverQueueFree = queueSize - pending()`.
-fn queue_status_batch(
+/// `batch` with QueueFree, the only one of the queue's params C's loop sets
+/// (NDPluginDriver.cpp:527-529): QueueSize is the put's.
+fn queue_free_batch(
     mut batch: ParamBatch,
     plugin_params: &PluginBaseParams,
-    max_capacity: usize,
     free: i32,
+    as_of: &AsOf,
 ) -> ParamBatch {
-    use asyn_rs::request::ParamSetValue;
-    batch.sets.extend([
-        ParamSetValue::new(
-            plugin_params.queue_size,
-            0,
-            ParamValue::Int32(max_capacity as i32),
-        ),
-        ParamSetValue::new(plugin_params.queue_use, 0, ParamValue::Int32(free)),
-    ]);
+    batch
+        .sets
+        .push(counted(plugin_params.queue_use, free, as_of));
     batch
 }
 
@@ -5278,9 +5292,9 @@ fn plugin_data_loop<P: NDPluginProcess>(
             Arc::clone(&processor),
             initial_threads,
         );
-        // The sequence number of the last param change applied, and the
-        // arrays taken from the queue that wait for later ones, oldest first.
-        let mut applied: u64 = 0;
+        // The date of the last param change applied, and the arrays taken
+        // from the queue that wait for later ones, oldest first.
+        let mut applied = delivery.applied();
         let mut held: std::collections::VecDeque<ArrayMessage> = std::collections::VecDeque::new();
         // The plugin's admission gate. Held across queue replacements: it
         // belongs to the plugin, not to the queue in front of it, so a
@@ -5371,7 +5385,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 .await;
                             answer_after(&mut callbacks_gate, answer);
                         }
-                        Some(PluginParamMsg::Change(seq, reason, addr, value, answer)) => {
+                        Some(PluginParamMsg::Change(as_of, reason, addr, value, answer)) => {
                             if reason == enable_callbacks_reason {
                                 let on = value.as_i32() != 0;
                                 enabled = on;
@@ -5383,6 +5397,13 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             }
                             if reason == blocking_callbacks_reason {
                                 blocking = value.as_i32() != 0;
+                            }
+                            // Each may have set QueueFree to QueueSize
+                            // (`createCallbackThreads`, `:1024`).
+                            if [queue_size_reason, num_threads_reason, blocking_callbacks_reason]
+                                .contains(&reason)
+                            {
+                                last_queue_free = None;
                             }
                             // NDArrayCallbacks gates downstream array delivery
                             // (C++ endProcessCallbacks NDPluginDriver.cpp:
@@ -5456,7 +5477,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                 // changes applied so far
                                                 // waits, with every array
                                                 // behind it, for the loop.
-                                                Some(msg) if held.is_empty() && msg.params <= applied => {
+                                                Some(msg) if held.is_empty() && msg.params <= applied.section() => {
                                                     pool.dispatch(msg);
                                                 }
                                                 Some(msg) => held.push_back(msg),
@@ -5478,9 +5499,6 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                         }
                                     }
                                 }
-                                // C republishes QueueFree at the new depth
-                                // (`:1008`).
-                                last_queue_free = None;
                             }
                             if reason == num_threads_reason || reason == queue_size_reason {
                                 let want = shared.lock().num_threads.max(1) as usize;
@@ -5502,9 +5520,6 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                         &mut scatter_cursor,
                                     )
                                     .await;
-                                    // C republishes QueueFree after
-                                    // createCallbackThreads (`:1006`).
-                                    last_queue_free = None;
                                 }
                             }
                             // What a held put leaves to this loop, a frame or
@@ -5639,7 +5654,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             // B12/B15: a control-plane write of any mirrored
                             // counter resets it. `resync_counter` owns the whole
                             // family so none can be published without a reset.
-                            shared.lock().resync_counter(reason, value.as_i32());
+                            shared.lock().resync_counter(reason, value.as_i32(), &as_of);
                             // Handle sort param changes
                             if reason == sort_mode_reason {
                                 let mode = value.as_i32();
@@ -5710,7 +5725,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 )
                                     .await;
                             }
-                            applied = seq;
+                            applied = as_of;
                             answer_after(&mut callbacks_gate, answer);
                         }
                         None => break true,
@@ -5719,7 +5734,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                 // Stop receiving once every callback thread is busy: the array
                 // then stays queued, which is what C's blocking
                 // `pToThreadMsgQ_->receive()` does on each of its N threads.
-                msg = next_frame(&mut held, &mut array_rx, applied),
+                msg = next_frame(&mut held, &mut array_rx, applied.section()),
                     if !input_over && pool.out < pool.size() => {
                     match msg {
                         Some(msg) => {
@@ -5739,19 +5754,19 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             // (NDPluginDriver.cpp:383-418): the producer ran
                             // them before `trySend`, which is where C runs
                             // them. Nothing is left to classify.
-                            // G2: update QueueSize/QueueFree from the channel
-                            // depth (C++ NDPluginDriver.cpp:512-513). QueueFree
+                            // G2: update QueueFree from the channel depth
+                            // (C++ NDPluginDriver.cpp:512-513). QueueFree
                             // = max_capacity - pending. Only flush when the
                             // value changed to avoid no-op param callbacks.
                             let max_cap = array_rx.max_capacity();
                             let free = max_cap.saturating_sub(array_rx.pending()) as i32;
                             let queue_batch = if last_queue_free != Some(free) {
                                 last_queue_free = Some(free);
-                                Some(queue_status_batch(
+                                Some(queue_free_batch(
                                     ParamBatch::new(&callbacks_gate),
                                     &plugin_params,
-                                    max_cap,
                                     free,
+                                    &applied,
                                 ))
                             } else {
                                 None
@@ -5820,11 +5835,11 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         let free = max_cap.saturating_sub(array_rx.pending()) as i32;
                         if last_queue_free != Some(free) {
                             last_queue_free = Some(free);
-                            queue_status_batch(
+                            queue_free_batch(
                                 ParamBatch::new(&callbacks_gate),
                                 &plugin_params,
-                                max_cap,
                                 free,
+                                &applied,
                             )
                             .flush(&mut callbacks_gate);
                         }
@@ -14906,6 +14921,174 @@ mod tests {
              reached the plugin ({dropped} counted dropped): the write moved the PV, not the queue"
         );
         assert_eq!(dropped, 0, "DroppedArrays should not have moved");
+    }
+
+    /// Puts `value` into `reason` and runs `meanwhile` inside the put, once it
+    /// has stored and posted the value and before the data loop hears of it.
+    fn put_around(port: &PortHandle, reason: usize, value: i32, meanwhile: impl FnOnce()) {
+        let (parks, running, go) = Parks::new();
+        let _binding = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(reason),
+                    ..Default::default()
+                },
+                move |post| {
+                    if matches!(post.value, ParamValue::Int32(v) if v == value) {
+                        parks.wait();
+                    }
+                },
+            )
+            .unwrap();
+        let put = Put::start(port, reason, value);
+        running.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        meanwhile();
+        drop(go);
+        put.answer().0.unwrap();
+    }
+
+    /// `processor` behind a queue of 3 on a port whose callbacks fire.
+    fn posting_plugin(name: &str, processor: impl NDPluginProcess) -> PluginRuntimeHandle {
+        let claim = asyn_rs::asyn_record::claim_port(name).unwrap();
+        let (handle, _jh) = create_plugin_runtime(
+            &claim,
+            processor,
+            1_000_000,
+            3,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        claim
+            .publish(
+                handle.port_runtime().port_handle().clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        enable_callbacks(&handle);
+        handle
+    }
+
+    /// C's loop reads QueueSize and sets only QueueFree
+    /// (NDPluginDriver.cpp:527-529), under the lock the put holds: what the
+    /// old queue counted comes before the put, never over it.
+    #[test]
+    fn a_frame_of_the_old_queue_leaves_a_queue_size_put_alone() {
+        let count = Default::default();
+        let handle = posting_plugin("QSBEHIND", SinkProcessor { count });
+        let port = handle.port_runtime().port_handle();
+        let p = &handle.plugin_params;
+        put_around(port, p.queue_size, 8, || {
+            send_array(handle.array_sender(), make_test_array(1));
+            params_applied(&handle);
+        });
+        params_applied(&handle);
+        let read = |reason| port.read_int32_blocking(reason, 0).unwrap();
+        assert_eq!((read(p.queue_size), read(p.queue_use)), (8, 8));
+    }
+
+    /// C counts a frame's counters up under the port's lock
+    /// (NDPluginDriver.cpp:245-247, :650-652), so a put stands until the next
+    /// frame, which counts on from it.
+    #[test]
+    fn a_frame_counted_before_a_put_of_a_counter_leaves_the_put_alone() {
+        let count = Default::default();
+        let handle = posting_plugin("CNTBEHIND", SinkProcessor { count });
+        let port = handle.port_runtime().port_handle();
+        let p = &handle.plugin_params;
+        let counters = [
+            ("ArrayCounter", handle.ndarray_params.array_counter, 1),
+            ("DroppedArrays", p.dropped_arrays, 0),
+            ("DroppedOutputArrays", p.dropped_output_arrays, 0),
+            ("DisorderedArrays", p.disordered_arrays, 0),
+        ];
+        let read = |reason| port.read_int32_blocking(reason, 0).unwrap();
+        let mut stood = Vec::new();
+        for (name, reason, per_frame) in counters {
+            put_around(port, reason, 100, || {
+                send_array(handle.array_sender(), make_test_array(1));
+                params_applied(&handle);
+            });
+            params_applied(&handle);
+            let put = read(reason);
+            send_array(handle.array_sender(), make_test_array(2));
+            params_applied(&handle);
+            stood.push((name, put, read(reason) - per_frame));
+        }
+        assert_eq!(stood, counters.map(|(name, ..)| (name, 100, 100)));
+    }
+
+    /// Posts in the middle of its frame, once [`Parks`] lets it go.
+    struct PostsMidFrame {
+        parks: Parks,
+        attributes: Option<PluginAttributes>,
+    }
+
+    impl NDPluginProcess for PostsMidFrame {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            self.parks.wait();
+            let mut post = PortPost::of(self.attributes.as_ref());
+            post.hand_on(array);
+            post.post(Vec::new());
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "PostsMidFrame"
+        }
+        fn bind_attributes(&mut self, attributes: PluginAttributes) {
+            self.attributes = Some(attributes);
+        }
+    }
+
+    /// The post inside a frame carries what the frame's begin set, and a put
+    /// made since is newer, for a monitor as for a read.
+    #[test]
+    fn a_post_inside_a_frame_shows_no_counter_older_than_a_put() {
+        let (parks, running, go) = Parks::new();
+        let attributes = None;
+        let handle = posting_plugin("MIDBEHIND", PostsMidFrame { parks, attributes });
+        let port = handle.port_runtime().port_handle();
+        let p = &handle.plugin_params;
+        let counters = [
+            handle.ndarray_params.array_counter,
+            p.dropped_output_arrays,
+            p.disordered_arrays,
+        ];
+        let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let _bindings = counters.map(|reason| {
+            let posts = posts.clone();
+            port.interrupts()
+                .register_sync_callback(
+                    asyn_rs::interrupt::InterruptFilter {
+                        reason: Some(reason),
+                        ..Default::default()
+                    },
+                    move |post| posts.lock().push((reason, post.value.clone())),
+                )
+                .unwrap()
+        });
+        send_array(handle.array_sender(), make_test_array(1));
+        running.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for reason in counters {
+            port.write_int32_blocking(reason, 0, 100).unwrap();
+        }
+        go.send(()).unwrap();
+        params_applied(&handle);
+        for reason in counters {
+            assert_eq!(port.read_int32_blocking(reason, 0).unwrap(), 100);
+        }
+        let posts = posts.lock();
+        let older: Vec<_> = posts
+            .iter()
+            .skip_while(|(_, value)| !matches!(value, ParamValue::Int32(100)))
+            .filter(|(_, value)| !matches!(value, ParamValue::Int32(100)))
+            .collect();
+        assert!(older.is_empty(), "after the put: {older:?} of {posts:?}");
     }
 
     /// C `driverCallback` republishes QueueFree after every `trySend`, taken

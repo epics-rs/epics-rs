@@ -40,6 +40,10 @@ struct Stage {
     target: Option<f64>,
     on_limit: bool,
     polls: u32,
+    /// The last status and the number of changes up to it, which it carries
+    /// as its encoder position: REP tells which status the record has read.
+    last: MotorStatus,
+    changes: u32,
     sent: Vec<String>,
     /// The next loop command waits in the driver until its sender is gone.
     held: Option<mpsc::Receiver<()>>,
@@ -148,8 +152,12 @@ impl AsynMotor for Axis {
             high_limit: stage.on_limit,
             ..MotorStatus::default()
         }
-        .with_position(stage.position)
-        .with_encoder_position(stage.position);
+        .with_position(stage.position);
+        if *status != stage.last {
+            stage.last = status.clone();
+            stage.changes += 1;
+        }
+        status.set_encoder_position(stage.changes.into());
         Ok(())
     }
 }
@@ -258,10 +266,13 @@ impl Rig {
 
     /// Every status up to now has reached its record.
     async fn polled(&self) {
-        for axis in &self.axes {
+        for (addr, axis) in self.axes.iter().enumerate() {
             let polls = || axis.0.lock().unwrap().polls;
             let from = polls();
             assert!(wait_until(|| polls() - from > 2).await, "no poll");
+            let last = axis.0.lock().unwrap().changes as i32;
+            let read = || matches!(self.get(addr, "REP"), EpicsValue::Long(v) if v >= last);
+            assert!(wait_until(read).await, "status {last} never read");
         }
     }
 

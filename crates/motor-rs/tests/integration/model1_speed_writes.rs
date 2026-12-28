@@ -62,11 +62,8 @@ impl Model1Motor for Card {
         self.log(Call::Accel(acceleration))
     }
     fn move_absolute(&mut self, _: &AsynUser, position: f64) -> AsynResult<()> {
-        if self.holds {
-            self.running = true;
-        } else {
-            self.target = Some(position);
-        }
+        self.running = self.holds;
+        self.target = Some(position);
         self.log(Call::Move(position))
     }
     fn move_relative(&mut self, user: &AsynUser, distance: f64) -> AsynResult<()> {
@@ -82,6 +79,7 @@ impl Model1Motor for Card {
     }
     fn stop(&mut self, _: &AsynUser) -> AsynResult<()> {
         self.running = false;
+        self.target = None;
         self.log(Call::Stop)
     }
     fn set_position(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
@@ -92,7 +90,10 @@ impl Model1Motor for Card {
     }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         if self.running {
-            self.position += 1.0;
+            // A held move stands at its target: past it the record stops it.
+            if self.target != Some(self.position) {
+                self.position += 1.0;
+            }
         } else if let Some(target) = self.target.take() {
             self.position = target;
         }

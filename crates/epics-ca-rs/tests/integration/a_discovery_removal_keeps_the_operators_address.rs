@@ -6,10 +6,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 
+use epics_base_rs::runtime::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::discovery::{Backend, DiscoveryEvent};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use fact_budget::FACT_BUDGET;
 

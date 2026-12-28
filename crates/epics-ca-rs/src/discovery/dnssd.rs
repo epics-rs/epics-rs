@@ -31,13 +31,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use epics_base_rs::runtime::task::{Instant, deadline_from_now, sleep, timeout};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::proto::error::ProtoError;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::{IntoName, TokioAsyncResolver};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::{Backend, DiscoveryEvent};
 

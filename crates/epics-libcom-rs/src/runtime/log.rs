@@ -3562,14 +3562,31 @@ mod tests {
         }
         let console = Stallable::install();
         let stalled = console.0.lock();
-        let kib = "x".repeat(1023) + "\n";
-        let queued = |_: &u32| log_line(LogStream::Console, kib.clone());
-        let taken = (0..4096).filter(queued).count();
-        assert!((1..3000).contains(&taken), "{taken}");
+        let lines: Vec<_> = (0..4096)
+            .map(|i| format!("{i:01023}\n"))
+            .map(|line| log_line(LogStream::Console, line.clone()).then_some(line))
+            .collect();
         drop(stalled);
-        let counted = format!("errlog: lost {} messages\n", 4096 - taken);
-        let text = console.text_to(&counted);
-        assert_eq!(text, kib.repeat(taken) + &counted);
+        let taken = lines.iter().flatten().count();
+        assert!((1..3000).contains(&taken), "{taken}");
+        // In two places, when the worker met the stalled console with a full
+        // queue in hand.
+        let each: String = lines
+            .chunk_by(|a, b| a.is_none() && b.is_none())
+            .map(|run| match &run[0] {
+                Some(line) => line.clone(),
+                None => format!("errlog: lost {} messages\n", run.len()),
+            })
+            .collect();
+        let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+        while console.0.lock().len() < each.len() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let text = console.0.lock().clone();
+        for (written, line) in text.lines().zip(each.lines()) {
+            assert_eq!(written, line);
+        }
+        assert_eq!(text.len(), each.len());
         assert!(log_line(LogStream::Console, "again\n".into()));
         console.text_to("again\n");
     }

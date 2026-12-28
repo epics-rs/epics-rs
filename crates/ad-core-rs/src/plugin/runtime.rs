@@ -15098,22 +15098,23 @@ mod tests {
     fn queue_free_follows_each_enqueue_behind_a_busy_thread() {
         const DEPTH: i32 = 3;
         let (processor, entered, gated) = GatedProcessor::new();
-        let (handle, _jh) = create_plugin_runtime(
-            &asyn_rs::asyn_record::claim_port("QFREE_ENQ").unwrap(),
-            processor,
-            1_000_000,
-            DEPTH,
-            0,
-            "",
-            test_wiring(),
-            DEFAULT_PLUGIN_THREADS,
-        );
+        let handle = posting_plugin("QFREE_ENQ", processor);
         let port = handle.port_runtime().port_handle();
-        let free = || {
-            port.read_int32_blocking(handle.plugin_params.queue_use, 0)
-                .unwrap()
-        };
-        enable_callbacks(&handle);
+        let p = &handle.plugin_params;
+        let read = |reason| port.read_int32_blocking(reason, 0).unwrap();
+        let free = || read(p.queue_use);
+        let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let posted = posts.clone();
+        let _binding = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(p.queue_use),
+                    ..Default::default()
+                },
+                move |post| posted.lock().push(post.value.as_int32().unwrap()),
+            )
+            .unwrap();
 
         send_array(handle.array_sender(), make_test_array(0));
         wait_until("the callback thread to hold frame 0", || {
@@ -15132,19 +15133,23 @@ mod tests {
         }
         wait_until("QueueFree on a full queue", || free() == 0);
         send_array(handle.array_sender(), make_test_array(DEPTH + 1));
-        param_fifo_drained(&handle);
+        wait_until("the refused frame to be counted", || {
+            read(p.dropped_arrays) == 1
+        });
         assert_eq!(free(), 0);
-        assert_eq!(
-            port.read_int32_blocking(handle.plugin_params.dropped_arrays, 0)
-                .unwrap(),
-            1
-        );
 
         gated.release();
         wait_until("the backlog to drain", || {
             gated.processed().len() == DEPTH as usize + 1
         });
-        wait_until("QueueFree on the drained queue", || free() == DEPTH);
+        wait_until("QueueFree on the drained queue", || {
+            posts.lock().last() == Some(&DEPTH)
+        });
+        assert_eq!(free(), DEPTH);
+        let posts = posts.lock();
+        let full = posts.iter().position(|free| *free == 0).unwrap();
+        assert!(posts[..=full].is_sorted_by(|a, b| a > b), "{posts:?}");
+        assert!(posts[full..].iter().copied().eq(0..=DEPTH), "{posts:?}");
     }
 
     /// MinCallbackTime exists to relieve queue pressure, so a frame it gates

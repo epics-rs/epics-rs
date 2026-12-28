@@ -1734,7 +1734,8 @@ async fn a_stop_pressed_as_the_reset_comes_counts() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot(&[("X:flex:mode", 0.0)]).await;
+    // The combined motor links `stop` and `setPoint` into one lock set; here each is held alone.
+    let f = boot_without(&["X:flex"], &[("X:flex:mode", 0.0)]).await;
     command(&f, 0.0).await;
     done(&f).await;
     let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")

@@ -35,6 +35,8 @@ struct Channel {
     reads: VecDeque<CaHeader>,
     /// The puts with a callback, which the test answers.
     writes: VecDeque<CaHeader>,
+    /// The control gets since [`Server::mute`].
+    controls: VecDeque<CaHeader>,
     /// The answer that waits for [`Server::behind_reconnect`]'s own monitor.
     behind_monitor: Vec<u8>,
     creates: u32,
@@ -88,6 +90,13 @@ fn refusal(request: &CaHeader, status: u32) -> Vec<u8> {
 /// `value` to `request`, an EVENT_ADD or a READ_NOTIFY of a DBR_TIME type.
 fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
     answer_with(request, ECA_NORMAL, value)
+}
+
+/// No metadata to `request`, a control get.
+fn control_answer(mut request: CaHeader) -> Vec<u8> {
+    request.postsize = 0;
+    request.cid = ECA_GETFAIL;
+    request.to_bytes().to_vec()
 }
 
 fn answer_with(request: &CaHeader, status: u32, value: f64) -> Vec<u8> {
@@ -189,16 +198,19 @@ impl Server {
                     self.changed.notify_one();
                     continue;
                 }
-                CA_PROTO_READ_NOTIFY if circuit.is_mute(req.cid) => continue,
+                CA_PROTO_READ_NOTIFY if circuit.is_mute(req.cid) => {
+                    circuit.of(req.cid).controls.push_back(req);
+                    self.changed.notify_one();
+                    continue;
+                }
                 CA_PROTO_READ_NOTIFY => {
-                    reply = req;
-                    reply.postsize = 0;
-                    reply.cid = ECA_GETFAIL;
+                    let answer = control_answer(req);
                     let ch = circuit.of(req.cid);
                     if self.own(ch).is_some() && ch.subs.is_empty() {
-                        ch.behind_monitor.extend_from_slice(&reply.to_bytes());
+                        ch.behind_monitor.extend(answer);
                         continue;
                     }
+                    frames.extend(answer);
                 }
                 CA_PROTO_CREATE_CHAN => {
                     let name = String::from_utf8(body).expect("a channel name");
@@ -278,6 +290,13 @@ impl Server {
         self.once("read", name, |ch| !ch.reads.is_empty()).await
     }
 
+    /// The circuit once a control get of each of `names`, all
+    /// [`Self::mute`], waits on it.
+    pub async fn asked(&self, names: &str) -> MutexGuard<'_, Circuit> {
+        self.once("asked", names, |ch| !ch.controls.is_empty())
+            .await
+    }
+
     /// The circuit once a put with a callback to `name` waits on it.
     pub async fn written(&self, name: &str) -> MutexGuard<'_, Circuit> {
         self.once("written", name, |ch| !ch.writes.is_empty()).await
@@ -314,7 +333,8 @@ impl Server {
         self.circuits[ioc].lock().unwrap().denied.push(name);
     }
 
-    /// The IOC of `name` answers no control get of it from now on.
+    /// The IOC of `name` answers no control get of it from now on; see
+    /// [`Circuit::control`].
     pub fn mute(&self, name: &'static str) {
         let ioc = ioc_of(name.chars().next().expect("a name"));
         self.circuits[ioc].lock().unwrap().mute.push(name);
@@ -368,6 +388,7 @@ impl Channel {
         self.subs.clear();
         self.reads.clear();
         self.writes.clear();
+        self.controls.clear();
         self.behind_monitor.clear();
     }
 }
@@ -429,6 +450,11 @@ impl Circuit {
     /// `status`, without a value, to the oldest read of `name`.
     pub fn refused(&mut self, name: &str, status: u32) -> Vec<u8> {
         refusal(&self.oldest(name, |ch| &mut ch.reads), status)
+    }
+
+    /// What another channel's control get has at once, to the oldest of `name`.
+    pub fn control(&mut self, name: &str) -> Vec<u8> {
+        control_answer(self.oldest(name, |ch| &mut ch.controls))
     }
 
     /// `status` to the oldest put with a callback to `name`.

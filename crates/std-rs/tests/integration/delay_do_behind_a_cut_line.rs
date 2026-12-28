@@ -426,23 +426,24 @@ async fn hold_until_told(far: &Far, text: &str) {
     held::hold_at(text);
 }
 
+async fn active_in_the_program(far: &Far, value: f64) {
+    far.put("activeCalc", value).await;
+    far.until("activeCalc heard", |_| f64::from(held::active()) == value)
+        .await;
+}
+
 #[epics_base_rs::epics_test]
 async fn activity_told_as_standby_is_left_is_followed() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::start_held(ports).await;
     far.put("standbyCalc", 1.0).await;
     far.shows("standby").await;
-    let active_heard = async |value| {
-        far.put("activeCalc", value).await;
-        far.until("activeCalc heard", |_| f64::from(held::active()) == value)
-            .await;
-    };
-    active_heard(1.0).await;
-    active_heard(0.0).await;
+    active_in_the_program(&far, 1.0).await;
+    active_in_the_program(&far, 0.0).await;
     held::hold_at("(efTest(active_mon) || resumeWaiting)");
     far.put("standbyCalc", 0.0).await;
     far.until("held", |_| held::is_held()).await;
-    active_heard(1.0).await;
+    active_in_the_program(&far, 1.0).await;
     held::let_go();
     far.shows("active").await;
     assert_eq!(far.runs(), 0.0);
@@ -463,5 +464,20 @@ async fn a_wait_goes_on_as_standby_is_left_in_the_cut() {
         hold_until_told(far, "! efTest(active_mon) )").await;
     })
     .await;
+    far.ends_idle_after(1.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn activity_as_the_wait_ends_puts_the_action_off() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start_held(ports).await;
+    held::hold_at("owed ? 0. : delayPeriod");
+    far.active_and_over().await;
+    far.until("held", |_| held::is_held()).await;
+    active_in_the_program(&far, 1.0).await;
+    held::let_go();
+    far.shows("active").await;
+    assert_eq!(far.runs(), 0.0);
+    far.put("activeCalc", 0.0).await;
     far.ends_idle_after(1.0).await;
 }

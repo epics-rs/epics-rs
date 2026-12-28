@@ -5,7 +5,7 @@ use epics_seq_rs::c::*;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 macro_rules! seqg_escaped {
-    ($code:literal) => {};
+    (r#"static double delayDo_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
 }
 epics_seq_rs::include_program!("delayDoHeld");
 
@@ -85,6 +85,11 @@ fn clears(told: i32) {
     if told != 0 {
         within().told = false;
     }
+}
+
+fn cleared(told: i32) -> i32 {
+    clears(told);
+    1
 }
 
 fn waits(told: i32) {

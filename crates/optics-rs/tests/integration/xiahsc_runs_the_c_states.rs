@@ -2516,7 +2516,8 @@ async fn a_late_outer_limit_is_not_the_origin() {
 
 /// While neither axis is read the program starts again and again. Only its
 /// first start sends the kill, which stops each slit on the line, and one that
-/// a client asks for.
+/// a client asks for. A start reads stop from the record, and kills once more if
+/// the event of that stop comes later.
 #[epics_base_rs::epics_test]
 async fn a_start_that_is_tried_again_kills_nothing() {
     let Some(&(first, pv, state, kills)) = rig::case_of(&[
@@ -2566,8 +2567,42 @@ async fn a_start_that_is_tried_again_kills_nothing() {
         assert!(eventually(|| asked() > before).await);
     }
     let seen = rig.hsc.seen();
-    assert_eq!(orders(&rig, 0), vec!["!ALL K"; kills], "{seen:?}");
+    let sent = orders(&rig, 0);
+    let late = usize::from((pv, state) == ("stop", "init") && sent.len() > kills);
+    assert_eq!(sent, vec!["!ALL K"; kills + late], "{seen:?}");
     assert_eq!(seen[0], "!ALL K", "{seen:?}");
+}
+
+/// A stop meets a start, and a position is put right behind it. The kill for the
+/// event of that stop, too, goes out before the move.
+#[epics_base_rs::epics_test]
+async fn a_move_put_behind_a_stop_during_a_start_is_not_killed() {
+    let Some(&again) = rig::case_of(&[false, true]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.set_silent(again);
+    };
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    if again {
+        rig.expect_missed_reply();
+        in_comm_error(&rig).await;
+        rig.hsc.set_silent(false);
+    } else {
+        booted(&rig).await;
+    }
+    let from = rig.hsc.seen().len();
+    // In comm_error the program looks at the time when an event comes.
+    let start = if again { "debug" } else { "init" };
+    if again {
+        let later = Duration::from_secs(31);
+        general_time::register_current_provider("later", 1, move || Some(WallTime::now() + later));
+    }
+    rig::put_behind_a_stop(&rig, start, from).await;
+    h_axis(&rig, 1.5, 2.0).await;
+    quiet().await;
+    rig::assert_killed_before_the_move(&orders(&rig, from));
 }
 
 /// The network cuts the connection, and the port has not noticed when a stop is

@@ -1491,6 +1491,21 @@ async fn a_move_put_before_an_axis_is_asked_again_is_kept() {
     }
 }
 
+/// A stop meets an init, and a position is put right behind it. The kill for the
+/// event of that stop, too, goes out before the move.
+#[epics_base_rs::epics_test]
+async fn a_move_put_behind_a_stop_during_init_is_not_killed() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig::put_behind_a_stop(&rig, "init", from).await;
+    h_at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    rig::assert_killed_before_the_move(&orders(&rig, from));
+}
+
 /// One reply after the error clears it through the reply's `if (error)`.
 #[epics_base_rs::epics_test]
 async fn one_reply_clears_a_comm_error() {

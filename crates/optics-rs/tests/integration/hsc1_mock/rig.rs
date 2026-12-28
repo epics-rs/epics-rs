@@ -519,6 +519,44 @@ pub async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
     put(&rig.db, &format!("T:hsc1:{pv}"), value).await;
 }
 
+const MOVE_BEHIND_A_STOP: &str = "!H-1 M 1400 1600";
+
+/// Put 1 to `start`, which starts the program anew, and once its init is past its
+/// waits and has not read stop yet, a stop and right behind it the left blade to
+/// 1.5. A program that has not read the axis yet does not take the blade, which is
+/// put again after the read then, until its move is out.
+pub async fn put_behind_a_stop(rig: &Rig, start: &str, from: usize) {
+    let h_busy = rig.db.get_record("T:hsc1:hBusy").unwrap();
+    let put_at = || h_busy.read().common.time;
+    let held = rig.hold("vBusy");
+    let before = put_at();
+    put_hsc(rig, start, "1").await;
+    assert!(eventually(|| put_at() != before).await, "{:?}", rig.state());
+    put_hsc(rig, "stop", "1").await;
+    put_hsc(rig, "l", "1.5").await;
+    drop(held);
+    let since = |cmd: fn(&str) -> bool| rig.hsc.seen()[from..].iter().any(|c| cmd(c));
+    let moved = || since(|c| c == MOVE_BEHIND_A_STOP);
+    let refused = || since(|c| c.ends_with(" P")) && v(rig, "l") != 1.5;
+    for _ in 0..10 {
+        assert!(eventually(|| moved() || refused()).await);
+        if moved() {
+            return;
+        }
+        put_hsc(rig, "l", "1.5").await;
+    }
+    panic!("no move in {:?}", rig.hsc.seen());
+}
+
+/// The stop is killed for by the init that reads it, and by its event if that
+/// comes later.
+pub fn assert_killed_before_the_move(orders: &[String]) {
+    let (mv, kills) = orders.split_last().unwrap();
+    assert_eq!(mv, MOVE_BEHIND_A_STOP, "{orders:?}");
+    assert!(matches!(kills.len(), 1 | 2), "{orders:?}");
+    assert!(kills.iter().all(|c| c == "!ALL K"), "{orders:?}");
+}
+
 /// Poll `probe`: the program runs on its own threads, so every check is of a
 /// value arriving. After a missed reply it may never arrive: the child ends,
 /// to be run again.

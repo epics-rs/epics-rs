@@ -1430,8 +1430,8 @@ async fn a_processing_behind_the_stopped_position_moves_nothing() {
     let site = r#"record(seq, "T:after") { field(DO1, "1") field(LNK1, "T:hsc1:l.PROC PP") }"#;
     let mut rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
     booted(&rig).await;
-    put_hsc(&rig, "l.DRVL", "-5").await;
     put_hsc(&rig, "l.DRVH", "1.2").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
     rig.hsc.set("H-1", |m| m.busy_polls = 1000);
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "l", "0.5").await;

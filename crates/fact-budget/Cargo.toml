@@ -10,6 +10,12 @@ repository.workspace = true
 # which `cargo package` drops from the uploaded manifest.
 publish = false
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 ctor = { workspace = true }
 own-process = { path = "../own-process" }

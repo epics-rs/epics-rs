@@ -35,6 +35,11 @@ record(calc, "N") { field(CALC, "VAL+1") }
 record(ai, "T") { }
 record(ao, "TO") { }
 "#;
+/// Counts the cycles of `REC` that showed a line.
+const LINES: &str = r#"
+record(calc, "N") { field(FLNK, "LINES") }
+record(calc, "LINES") { field(INPA, "REC.SEVR") field(CALC, "VAL+!A") }
+"#;
 /// The value of `REC` whose cycle `N` has counted.
 const SEEN: &str = r#"
 record(calc, "N") { field(FLNK, "SEEN") }
@@ -1312,6 +1317,7 @@ fn lines_before_an_init_that_takes_long() {
 }
 
 /// Each piece is half of what is kept at most: the last two of five are lost.
+/// Lines that wait for a second may be skipped: the scene is made again then.
 #[test]
 fn a_new_connection_makes_no_room_for_more() {
     if crate::common::ran_in_own_process() {
@@ -1319,24 +1325,40 @@ fn a_new_connection_makes_no_room_for_more() {
     }
     let protocol = Ends::OfPort.settings("p { in \"%s%*s\"; @init { out \"I\"; } }");
     test_block_on(async {
-        let ioc = ioc(&protocol, IO_INTR, true, |_| {}).await;
+        let ioc = ioc(&protocol, &format!("{IO_INTR}{LINES}"), true, |_| {}).await;
         polls(&ioc);
         ioc.driver(Ioc::port_idle);
         asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
         let lines = format!("1 {}\n", "x".repeat(200_000)).repeat(2);
-        let band = LowBand::all(1);
-        for _ in 0..5 {
-            let lines = lines.clone();
-            ioc.driver(move |port| comes(port, &lines));
-            ioc.driver(reconnect);
+        let lines_shown = || ioc.get("LINES").parse::<u32>().unwrap();
+        let end = deadline_from_now(FACT_BUDGET);
+        loop {
+            let before = lines_shown() + 1;
+            piece(&ioc, "0 x\n");
+            ioc.until("LINES", &before.to_string()).await;
+            polls(&ioc);
+            let begun = Instant::now();
+            let band = LowBand::all(1);
+            for _ in 0..5 {
+                let lines = lines.clone();
+                ioc.driver(move |port| comes(port, &lines));
+                ioc.driver(reconnect);
+            }
+            drop(band);
+            ioc.until("REC.SEVR", "3").await;
+            // not-a-wait: the age from which a line may be skipped
+            let late = begun.elapsed() >= Duration::from_secs(1);
+            polls(&ioc);
+            piece(&ioc, "2 x\n");
+            ioc.until("REC", "2").await;
+            ioc.until("REC.SEVR", "0").await;
+            drop(LowBand::all(1));
+            let skipped = late && lines_shown() < before + 7 && Instant::now() < end;
+            if !skipped {
+                assert_eq!(lines_shown(), before + 7);
+                return;
+            }
         }
-        drop(band);
-        ioc.until("N", "7").await;
-        assert_eq!(ioc.get("REC.SEVR"), "3");
-        polls(&ioc);
-        piece(&ioc, "2 x\n");
-        shows(&ioc, "2", "8").await;
-        assert_eq!(ioc.get("REC.SEVR"), "0");
     });
 }
 

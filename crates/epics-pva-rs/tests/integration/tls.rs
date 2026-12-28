@@ -3089,3 +3089,227 @@ fn an_environment_client_refuses_a_server_the_site_ca_does_not_vouch_for() {
         }
     });
 }
+
+/// Reads and events of a scalar and of an array longer than a TLS record.
+#[tokio::test]
+async fn a_tls_client_sees_no_event_ahead_of_an_older_read() {
+    use epics_pva_rs::codec::PvaCodec;
+    use epics_pva_rs::pv_request::build_pv_request_value_only;
+    use epics_pva_rs::pvdata::TypedScalarArray;
+    use epics_pva_rs::server_native::{SharedPV, SharedSource};
+    const LONG: usize = 4000;
+    const READS: u32 = 32;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let desc = |value| FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![("value".into(), value)].into(),
+    };
+    let with = |value| {
+        let mut all = PvStructure::new("");
+        all.fields.push(("value".into(), value));
+        PvField::Structure(all)
+    };
+    let short = move |v| with(PvField::Scalar(ScalarValue::Double(v)));
+    let long = move |v| {
+        let value = TypedScalarArray::Double(vec![v; LONG].into());
+        with(PvField::ScalarArrayTyped(value))
+    };
+    let (source, pvs) = (SharedSource::new(), [SharedPV::new(), SharedPV::new()]);
+    pvs[0]
+        .open(desc(FieldDesc::Scalar(ScalarType::Double)), short(0.0))
+        .expect("open");
+    pvs[1]
+        .open(desc(FieldDesc::ScalarArray(ScalarType::Double)), long(0.0))
+        .expect("open");
+    source.add("short", pvs[0].clone());
+    source.add("long", pvs[1].clone());
+    let cfg = PvaServerConfig {
+        tls: Some(tls),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(Arc::new(source), cfg).expect("server start");
+    let addr = server.tls_addr().expect("a TLS port");
+    let plain = TcpStream::connect(addr).await.expect("connect");
+    let stream = connector.connect(server_name(), plain).await;
+    let mut client = RawClient::over(stream.expect("the handshake")).await;
+
+    let (codec, request) = (PvaCodec::new(), build_pv_request_value_only(false));
+    let mut sids = Vec::new();
+    for (pv, name) in (0u32..).zip(["short", "long"]) {
+        let sid = client.create_channel(pv, name).await;
+        client
+            .write(&codec.build_monitor_init(sid, pv, &request, None))
+            .await;
+        assert!(
+            client
+                .next_reply(Command::Monitor)
+                .await
+                .status
+                .is_success()
+        );
+        for ioid in (2 + pv..2 + READS).step_by(2) {
+            client
+                .write(&codec.build_get_init(sid, ioid, &request))
+                .await;
+            assert!(client.next_reply(Command::Get).await.status.is_success());
+        }
+        sids.push(sid);
+    }
+    let over = Arc::new(AtomicBool::new(false));
+    let poster = std::thread::spawn({
+        let over = over.clone();
+        move || {
+            for v in 1.. {
+                pvs[0].try_post(short(v.into()));
+                pvs[1].try_post(long(v.into()));
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+    });
+    let mut asks = Vec::new();
+    for pv in 0..2 {
+        asks.extend(codec.build_monitor_start(sids[pv as usize], pv));
+    }
+    for ioid in 2..2 + READS {
+        asks.extend(codec.build_get(sids[ioid as usize % 2], ioid));
+    }
+    client.write(&asks).await;
+    let (mut newest, mut events, mut older) = ([-1.0; 2], [0; 2], Vec::new());
+    let mut reads = 0;
+    while reads < 4000 {
+        let got = client.poll(FACT_BUDGET).await.expect("an open circuit");
+        let (_, body) = got.expect("a reply");
+        let ioid = u32::from_le_bytes(body[..4].try_into().unwrap());
+        let (pv, is_read) = (ioid as usize % 2, ioid > 1);
+        // Behind the ioid, the subcommand, a reply's status and one byte of
+        // changed fields with its length; an array's length takes five.
+        let at = 7 + usize::from(is_read) + 5 * pv;
+        let (values, rest) = body[at..].as_chunks::<8>();
+        // An event ends with its overruns.
+        let after = usize::from(!is_read);
+        assert_eq!((values.len(), rest.len()), ([1, LONG][pv], after));
+        assert!(values.iter().all(|v| *v == values[0]), "a torn array");
+        let value = f64::from_le_bytes(values[0]);
+        if is_read {
+            older.extend((value < newest[pv]).then_some((ioid, value, newest[pv])));
+            reads += 1;
+            client.write(&codec.build_get(sids[pv], ioid)).await;
+        } else {
+            assert!(value > newest[pv], "{value} behind {}", newest[pv]);
+            (newest[pv], events[pv]) = (value, events[pv] + 1);
+        }
+    }
+    over.store(true, Ordering::Relaxed);
+    poster.join().expect("the poster");
+    assert_eq!(older, [], "ioid, its value, the event ahead of it");
+    assert!(events.iter().all(|n| *n > 10), "{events:?}");
+    server.stop();
+}
+
+/// A client that has not read for a while: its read waits for the updates of the
+/// PV it reads, not for all that stand before it.
+#[tokio::test]
+async fn a_read_over_tls_waits_for_no_backlog_of_other_pvs() {
+    use epics_pva_rs::codec::PvaCodec;
+    use epics_pva_rs::pv_request::build_pv_request_value_only;
+    use epics_pva_rs::pvdata::TypedScalarArray;
+    use epics_pva_rs::server_native::{SharedPV, SharedSource};
+    /// 26 MB in all, more than two sockets hold.
+    const MONITORS: u32 = 64;
+    const UPDATES: u32 = 4;
+    const LONG: usize = 12_800;
+    const READS: [u32; 2] = [5, MONITORS];
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let value = |v: u32| {
+        let mut all = PvStructure::new("");
+        let value = TypedScalarArray::Double(vec![v.into(); LONG].into());
+        all.fields
+            .push(("value".into(), PvField::ScalarArrayTyped(value)));
+        PvField::Structure(all)
+    };
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::Double))].into(),
+    };
+    let source = SharedSource::new();
+    let pvs: Vec<_> = (0..=MONITORS).map(|_| SharedPV::new()).collect();
+    for (n, pv) in pvs.iter().enumerate() {
+        pv.open(desc.clone(), value(0)).expect("open");
+        source.add(n.to_string(), pv.clone());
+    }
+    let cfg = PvaServerConfig {
+        tls: Some(tls),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(Arc::new(source), cfg).expect("server start");
+    let addr = server.tls_addr().expect("a TLS port");
+    let plain = TcpStream::connect(addr).await.expect("connect");
+    let stream = connector.connect(server_name(), plain).await;
+    let mut client = RawClient::over(stream.expect("the handshake")).await;
+
+    let (codec, request) = (PvaCodec::new(), build_pv_request_value_only(false));
+    let mut asks = Vec::new();
+    for pv in 0..=MONITORS {
+        let sid = client.create_channel(pv, &pv.to_string()).await;
+        if READS.contains(&pv) {
+            let init = codec.build_get_init(sid, MONITORS + pv, &request);
+            client.write(&init).await;
+            assert!(client.next_reply(Command::Get).await.status.is_success());
+            asks.extend(codec.build_get(sid, MONITORS + pv));
+        }
+        if pv < MONITORS {
+            let mut monitor = codec.build_monitor_init(sid, pv, &request, None);
+            monitor.extend(codec.build_monitor_start(sid, pv));
+            client.write(&monitor).await;
+            assert!(
+                client
+                    .next_reply(Command::Monitor)
+                    .await
+                    .status
+                    .is_success()
+            );
+            client.poll(FACT_BUDGET).await.expect("an open circuit");
+        }
+    }
+    for v in 1..=UPDATES {
+        for pv in &pvs {
+            pv.try_post(value(v));
+        }
+    }
+    let asked = || {
+        let report = server.report();
+        let channels = report.peers.iter().flat_map(|peer| &peer.1.channels_detail);
+        let read = channels.filter(|channel| READS.iter().any(|pv| channel.name == pv.to_string()));
+        read.map(|channel| channel.rx).sum::<u64>()
+    };
+    let before = asked();
+    client.write(&asks).await;
+    let all = before + asks.len() as u64;
+    epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+        while asked() < all {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the server reads what it is asked");
+
+    let mut order = Vec::new();
+    while order.len() < (MONITORS * UPDATES) as usize + READS.len() {
+        let got = client.poll(FACT_BUDGET).await.expect("an open circuit");
+        let (_, body) = got.expect("a reply");
+        order.push(u32::from_le_bytes(body[..4].try_into().unwrap()));
+    }
+    for pv in READS {
+        let read = order.iter().position(|id| *id == MONITORS + pv).unwrap();
+        let behind = &order[read + 1..];
+        assert!(!behind.contains(&pv), "an older event behind the read");
+        assert!(
+            behind.len() > READS.len(),
+            "PV {pv} waited for every update"
+        );
+    }
+}

@@ -322,7 +322,8 @@ fn no_event_passes_a_read_older_than_it<S>(
 }
 
 /// One monitor is never started, one is stopped and one has used up its window.
-/// Each holds updates from before the GET, which it sends once it may.
+/// Each holds updates from before the GET, which it sends once it may. A fourth,
+/// of the PV's other name, sends its own ahead of the GET.
 fn a_read_waits_for_no_monitor_that_may_not_send<S>(
     serve: impl FnOnce(DynSource) -> (S, SocketAddr),
 ) {
@@ -331,9 +332,11 @@ fn a_read_waits_for_no_monitor_that_may_not_send<S>(
     let desc = nt_scalar_desc().expect("a type");
     pv.open(desc, nt_scalar(0.0)).expect("open");
     source.add("dut", pv.clone());
+    source.add("alias", pv.clone());
     let (_server, addr) = serve(Arc::new(source));
     let mut client = Client::connect(addr);
     let (sid, codec) = (client.sid, PvaCodec::new());
+    let alias = client.create(2, "alias");
     let req = build_pv_request_value_only(false);
     let window = build_pv_request_pipeline(&["value"], 4, false);
     let inits = [
@@ -341,6 +344,7 @@ fn a_read_waits_for_no_monitor_that_may_not_send<S>(
         codec.build_monitor_init(sid, 2, &req, None),
         codec.build_monitor_init(sid, 3, &window, Some(4)),
         codec.build_get_init(sid, 4, &req),
+        codec.build_monitor_init(alias, 5, &req, None),
     ];
     for (ioid, init) in (1..).zip(inits) {
         client.send(&init);
@@ -367,13 +371,24 @@ fn a_read_waits_for_no_monitor_that_may_not_send<S>(
         pv.try_post(nt_scalar(newest));
         assert_eq!(next(&mut client), (3, newest));
     }
+    client.send(&codec.build_monitor_start(alias, 5));
+    while next(&mut client) != (5, newest) {}
     for _ in 0..50 {
         for _ in 0..6 {
             newest += 1.0;
             pv.try_post(nt_scalar(newest));
         }
         client.send(&codec.build_get(sid, 4));
-        assert_eq!(next(&mut client), (4, newest));
+        let mut sent = 0.0;
+        loop {
+            match next(&mut client) {
+                (5, value) => sent = value,
+                answer => {
+                    assert_eq!((answer, sent), ((4, newest), newest));
+                    break;
+                }
+            }
+        }
     }
     client.send(&codec.build_monitor_start(sid, 1));
     client.send(&codec.build_monitor_start(sid, 2));

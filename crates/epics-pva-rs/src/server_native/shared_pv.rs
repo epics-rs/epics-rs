@@ -601,6 +601,7 @@ impl<T> MonitorRing<T> {
     /// an mpsc-backed monitor stream read identically — the server's existing
     /// drain idiom (`tcp.rs:2245`, `while let Ok(e) = rx.try_recv()`) works over
     /// either without a conversion at the seam.
+    #[inline(always)]
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let mut inner = self.shared.inner.lock();
         if let Some(v) = inner.items.pop_due() {

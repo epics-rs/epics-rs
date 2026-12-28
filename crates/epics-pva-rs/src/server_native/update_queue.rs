@@ -14,18 +14,22 @@ use crate::pvdata::{PvField, PvStructure, ScalarValue, TypedScalarArray, UnionIt
 /// than the bound is still delivered. At the bound a queue does what it does
 /// at `queueSize`: a post folds into its tail. Only what no queue may fold
 /// goes past it: a rights change with the value behind it, the end of the
-/// stream, and what a fold adds to a tail.
+/// stream, the one update behind another that waits for a reply, and what a
+/// fold adds to a tail.
 pub(crate) const MONITOR_QUEUE_BYTES: usize = if cfg!(epics_embedded_target) {
     4 << 20
 } else {
     256 << 20
 };
 
-/// The most updates a monitor holds behind a reply that waits, and the bytes
-/// they may fill, unless its `queueSize` lets it hold more. They cannot be sent
-/// before the reply is, so they are no backlog of the client's.
+/// The most updates a monitor holds behind a reply that waits, unless its
+/// `queueSize` lets it hold more. They cannot be sent before the reply is, so
+/// they are no backlog of the client's.
 const HELD_UPDATES: usize = 64;
-const HELD_BYTES: usize = 1 << 20;
+
+/// The part of its [`QueueBudget`] a connection may have in use for a monitor to
+/// hold more than its `queueSize` behind a reply.
+const HELD_SHARE: usize = 16;
 
 /// The bytes one connection's monitor queues hold ([`MONITOR_QUEUE_BYTES`]).
 pub(crate) struct QueueBudget {
@@ -62,11 +66,14 @@ impl ReplyMarks {
     }
 
     /// The first waiting reply is stored ahead of the latest one, so an update
-    /// posted behind a reply is never due before it.
-    pub(crate) fn set(&self, latest: u64, first_waiting: Option<u64>) {
-        self.first_waiting
-            .store(first_waiting.unwrap_or(u64::MAX), Ordering::Release);
+    /// posted behind a reply is never due before it. Whether the first that
+    /// waited before has gone. For one caller at a time.
+    pub(crate) fn set(&self, latest: u64, first_waiting: Option<u64>) -> bool {
+        let first = first_waiting.unwrap_or(u64::MAX);
+        let before = self.first_waiting.load(Ordering::Relaxed);
+        self.first_waiting.store(first, Ordering::Release);
         self.latest.store(latest, Ordering::Release);
+        before < first
     }
 }
 
@@ -85,10 +92,11 @@ impl QueueBudget {
         }
     }
 
-    fn try_take(&self, bytes: usize) -> bool {
+    /// Take `bytes` unless more than `most` were in use then.
+    fn try_take(&self, bytes: usize, most: usize) -> bool {
         self.used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&now| now <= self.limit)
+                used.checked_add(bytes).filter(|&now| now <= most)
             })
             .is_ok()
     }
@@ -181,10 +189,7 @@ impl<T> UpdateQueue<T> {
 
     /// Whether a post finds no slot at `limit`: that many updates may go out,
     /// or it stands behind a reply with as many as may wait there.
-    fn is_full(&self, limit: usize, value: &T) -> bool
-    where
-        T: SquashTail,
-    {
+    fn is_full(&self, limit: usize) -> bool {
         if self.slots.len() < limit {
             return false;
         }
@@ -194,8 +199,7 @@ impl<T> UpdateQueue<T> {
         let due = self
             .slots
             .partition_point(|s| budget.replies.is_due(s.behind));
-        let held = (HELD_BYTES / value.queued_bytes().max(1)).min(HELD_UPDATES);
-        due >= limit || self.slots.len() - due >= held.max(limit)
+        due >= limit || self.slots.len() - due >= HELD_UPDATES.max(limit)
     }
 
     /// Whether a reply that the front was posted behind still waits.
@@ -308,7 +312,7 @@ impl<T: SquashTail> UpdateQueue<T> {
         if self.slots.is_empty() {
             return Some(0);
         }
-        if !never_folds && self.is_full(limit, value) {
+        if !never_folds && self.is_full(limit) {
             return None;
         }
         let Some(budget) = &self.budget else {
@@ -319,7 +323,12 @@ impl<T: SquashTail> UpdateQueue<T> {
             budget.take(bytes);
             return Some(bytes);
         }
-        budget.try_take(bytes).then_some(bytes)
+        let most = if self.slots.len() < limit {
+            budget.limit
+        } else {
+            budget.limit / HELD_SHARE
+        };
+        budget.try_take(bytes, most).then_some(bytes)
     }
 }
 
@@ -467,11 +476,12 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
-    /// Entries and bytes at the bound, and that the last value is kept.
+    /// Entries at the bound, by their number and by their bytes, and that the
+    /// last value is kept.
     #[test]
     fn held_behind_a_waiting_reply_is_bounded_and_keeps_the_last() {
-        for (bytes, most) in [(8 << 10, 64), (8 << 20, 4), (32 << 10, 32)] {
-            let budget = Arc::new(QueueBudget::default());
+        for (bytes, most) in [(8 << 10, 64), (1 << 20, 14)] {
+            let budget = Arc::new(QueueBudget::new(256 << 20));
             let mut q = queue(&budget);
             for n in 0..3 {
                 q.post(4, value(n, bytes), false);
@@ -497,6 +507,29 @@ mod tests {
         }
     }
 
+    /// 500 monitors hold no more between them than the share, whatever each asks
+    /// for in `queueSize` is on top, and each still sends its last value.
+    #[test]
+    fn many_monitors_behind_a_waiting_reply_share_one_bound() {
+        const EACH: usize = 8 << 10;
+        let budget = Arc::new(QueueBudget::new(256 << 20));
+        let mut queues: Vec<_> = (0..500).map(|_| queue(&budget)).collect();
+        budget.replies.set(1, Some(1));
+        for (limit, most) in [(1, 16 << 20), (9, 500 * 8 * EACH)] {
+            for n in 0..200 {
+                for q in &mut queues {
+                    q.post(limit, value(n, EACH), false);
+                }
+            }
+            assert_eq!(budget.used(), most, "queueSize {limit}");
+        }
+        budget.replies.set(1, None);
+        for q in &mut queues {
+            assert_eq!(drain(q).last(), Some(&199));
+        }
+        assert_eq!(budget.used(), 0);
+    }
+
     /// The monitor may not send, so every reply passes it.
     #[test]
     fn held_behind_one_reply_after_another_is_bounded() {
@@ -512,10 +545,10 @@ mod tests {
         assert_eq!(q.len(), HELD_UPDATES);
     }
 
-    /// `queueSize=1`, and a reply waits at every post.
+    /// `queueSize=1`, a reply waits at every post, and the budget has no room.
     #[test]
     fn an_update_goes_out_though_replies_keep_waiting() {
-        let budget = Arc::new(QueueBudget::default());
+        let budget = Arc::new(QueueBudget::new(1 << 20));
         let mut q = queue(&budget);
         budget.replies.set(1, Some(1));
         q.post(1, value(1, 8 << 20), false);

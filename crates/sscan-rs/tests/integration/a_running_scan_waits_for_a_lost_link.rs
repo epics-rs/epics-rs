@@ -715,7 +715,13 @@ fn a_scan_held_for_a_link_keeps_its_points() {
             }
             ioc.says("S", &format!("Waiting for {pv} to connect")).await;
             assert_eq!(ioc.get("S.FAZE"), faze);
-            for (field, value) in [("NPTS", 2.0), ("P1SI", 0.5), ("P1EP", 9.0), ("P1SM", 1.0)] {
+            for (field, value) in [
+                ("NPTS", 2.0),
+                ("P1SI", 0.5),
+                ("P1EP", 9.0),
+                ("P1SM", 1.0),
+                ("P1DV", 9.0),
+            ] {
                 let field = format!("S.{field}");
                 let before = ioc.get(&field);
                 let put = ioc.db.put_pv(&field, EpicsValue::Double(value)).await;

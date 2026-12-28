@@ -1155,7 +1155,10 @@ impl SscanRecord {
                 match off {
                     p::PP => q.pp = f64_of(o, v)?,
                     p::CV => q.cv = f64_of(o, v)?,
-                    p::DV => q.dv = f64_of(o, v)?,
+                    p::DV => {
+                        q.dv = f64_of(o, v)?;
+                        q.at = q.dv;
+                    }
                     p::LV => q.lv = f64_of(o, v)?,
                     p::SP => q.sp = f64_of(o, v)?,
                     p::SI => q.si = f64_of(o, v)?,

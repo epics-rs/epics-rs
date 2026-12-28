@@ -2,7 +2,10 @@
 //! queues it on its subscription and takes it from there: a taken entry's
 //! box holds the next arrival. The client runs on one current-thread
 //! runtime, so its circuit's reader, its coordinator and the consumer are
-//! the one thread counted, over 200 updates after a warm-up. The server
+//! the one thread counted, after a warm-up, in three windows of 200 updates.
+//! One of them must count nothing, not all: the client also allocates by the
+//! clock, the host's interface list once, 1 s after its start if no repeater
+//! has answered, and its search engine's idle wait every 5 s. The server
 //! posts each value on its own runtime once the client took the one before.
 //! The client's repeater port is one nobody beacons to: a beacon from a
 //! server new to the client allocates, and other IOCs on the host beacon.
@@ -24,6 +27,7 @@ use fact_budget::FACT_BUDGET;
 const PV: &str = "ALLOC:AO";
 const WARM: u64 = 20;
 const COUNTED: u64 = 200;
+const WINDOWS: usize = 3;
 
 async fn serve(port: u16) -> Arc<PvDatabase> {
     let (db, _) = IocBuilder::new()
@@ -84,7 +88,7 @@ fn a_monitor_update_allocates_nothing_on_the_client() {
         let taken = taken.clone();
         let handle = server.handle().clone();
         std::thread::spawn(move || {
-            for value in 1..=WARM + COUNTED {
+            for value in 1..=WARM + WINDOWS as u64 * COUNTED {
                 while taken.load(Ordering::Acquire) != value - 1 {
                     std::thread::yield_now();
                 }
@@ -105,12 +109,15 @@ fn a_monitor_update_allocates_nothing_on_the_client() {
     });
     let allocs = rx.recv_timeout(FACT_BUDGET).expect("the client wedged");
     poster.join().expect("the poster");
-    assert_eq!(allocs, 0, "allocations over {COUNTED} updates");
+    assert!(
+        allocs.contains(&0),
+        "allocations over {COUNTED} updates, per window: {allocs:?}"
+    );
 }
 
-/// Take [`WARM`] updates, then [`COUNTED`] more in a window on this thread,
-/// each after the one before was taken; what the window counted.
-async fn take_counted(taken: &AtomicU64) -> u64 {
+/// Take [`WARM`] updates, then [`COUNTED`] more in each window on this
+/// thread, each after the one before was taken; what each window counted.
+async fn take_counted(taken: &AtomicU64) -> [u64; WINDOWS] {
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");
@@ -123,10 +130,16 @@ async fn take_counted(taken: &AtomicU64) -> u64 {
         take_until(&mut monitor, value).await;
         taken.store(value, Ordering::Release);
     }
-    let window = thread::open();
-    for value in WARM + 1..=WARM + COUNTED {
-        take_until(&mut monitor, value).await;
-        taken.store(value, Ordering::Release);
+    let mut value = WARM;
+    let mut allocs = [0; WINDOWS];
+    for allocs in &mut allocs {
+        let window = thread::open();
+        for _ in 0..COUNTED {
+            value += 1;
+            take_until(&mut monitor, value).await;
+            taken.store(value, Ordering::Release);
+        }
+        *allocs = window.close().allocs;
     }
-    window.close().allocs
+    allocs
 }

@@ -170,7 +170,7 @@ fn a_line_that_only_the_port_can_end() {
         return;
     }
     for (mode, protocol, terminator) in [
-        (StartAsync, "p { in '%*s'; }", "\n"),
+        (StartAsync, "ReadTimeout = 100000; p { in '%*s'; }", "\n"),
         (StartNormal, "p { out 'a'; in '%*s'; }", "\n"),
         (StartNormal, "p { out 'a'; in '%*s'; }", ""),
     ] {
@@ -245,7 +245,7 @@ fn a_line_that_begins_before_its_in() {
     }
     for (protocol, terminator) in [
         ("InTerminator = LF; p { in '%*s'; event(4); }", ""),
-        ("p { in '%*s'; event(4); }", "\n"),
+        ("ReadTimeout = 100000; p { in '%*s'; event(4); }", "\n"),
     ] {
         let device = Device::new(protocol, StartAsync, terminator);
         // the bus takes its own off

@@ -15,6 +15,7 @@ use epics_base_rs::runtime::task::test_block_on;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
 use super::a_piece_of_many_lines::{RECORDS, S, piece, with_ioc};
+use super::an_owed_cycle_comes_first::LowBand;
 use super::asyn::ip_port;
 use super::the_end_of_init_brings_io_intr_back::{WAITS, event, polls};
 
@@ -23,6 +24,8 @@ const OLD: Duration = Duration::from_secs(1);
 const P: &str = "p { in 'E%d'; event(4); }";
 
 fn waits(ioc: &Ioc) {
+    // not the wait that ends by an event under way
+    drop(LowBand::all(1));
     wait_until("the event's wait", || ioc.report("REC", WAITS));
 }
 
@@ -36,6 +39,7 @@ fn caught_up(ioc: &Ioc) {
         });
         if !at_in.get() {
             ioc.driver(event);
+            drop(LowBand::all(1));
             continue;
         }
         ioc.driver(Ioc::port_idle);
@@ -218,6 +222,7 @@ fn until_the_line(ioc: &Ioc, last: &str) {
     wait_until("the last line", || {
         if ioc.report("REC", WAITS) {
             ioc.driver(event);
+            drop(LowBand::all(1));
         }
         ioc.get("SEEN").ends_with(last)
     });

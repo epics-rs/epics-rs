@@ -245,23 +245,34 @@ impl Circuit {
     }
 }
 
-/// A client the server warns of and refuses: its address, in the warning.
-fn bad_client(port: u16) -> Result<String, std::io::Error> {
-    let mut bad = TcpStream::connect(("127.0.0.1", port))?;
-    let address = bad.local_addr()?.to_string();
+/// A client the server warns of, by its address, and refuses.
+fn bad_client(mut bad: TcpStream) -> Result<(), std::io::Error> {
     bad.set_read_timeout(Some(fact_budget::FACT_BUDGET))?;
     bad.write_all(&BAD_VERSION)?;
     match bad.read_to_end(&mut Vec::new()) {
         Err(e) if e.kind() != ErrorKind::ConnectionReset => Err(e),
-        _ => Ok(address),
+        _ => Ok(()),
     }
 }
 
-/// [`BAD_CLIENTS`] of them, one at a time.
+/// The addresses of [`BAD_CLIENTS`] of them, one at a time, no two alike: the
+/// port of a client that is gone may come again, so it is held then.
 fn bad_clients(port: u16) -> Result<Vec<String>, String> {
-    (0..BAD_CLIENTS)
-        .map(|nth| bad_client(port).map_err(|e| format!("bad client {nth} is not refused: {e}")))
-        .collect()
+    let (mut clients, mut held) = (Vec::new(), Vec::new());
+    while clients.len() < BAD_CLIENTS {
+        let next = TcpStream::connect(("127.0.0.1", port)).and_then(|client| {
+            let address = client.local_addr()?.to_string();
+            if clients.contains(&address) {
+                held.push(client);
+            } else {
+                bad_client(client)?;
+                clients.push(address);
+            }
+            Ok(())
+        });
+        next.map_err(|e| format!("bad client {} is not refused: {e}", clients.len()))?;
+    }
+    Ok(clients)
 }
 
 fn its_clients_are_served(kind: Console) {
@@ -435,7 +446,9 @@ fn a_warning_right_before_the_end_is_on_the_console() {
     ];
     for end in ends {
         let released = stalled(Console::Pipe, &[]).released();
-        let last = bad_client(released.ioc.port).unwrap();
+        let client = TcpStream::connect(("127.0.0.1", released.ioc.port)).unwrap();
+        let last = client.local_addr().unwrap().to_string();
+        bad_client(client).unwrap();
         let said = released.end(end);
         assert!(
             said.contains(&last),

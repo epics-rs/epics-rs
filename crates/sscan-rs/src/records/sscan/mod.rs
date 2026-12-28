@@ -487,6 +487,9 @@ impl Pos {
 pub(crate) struct Det {
     pub hr: f64,
     pub lr: f64,
+    /// The last reading; `cv` is the last point's value, a sum in an adding
+    /// scan.
+    pub reading: f32,
     pub cv: f32,
     pub lv: f32,
     pub ne: u32,
@@ -663,6 +666,12 @@ pub struct SscanRecord {
     pub(crate) lpvt: Vec<LinkPvt>,
     pub(crate) pa: [Vec<f64>; NUM_POS],
     pub(crate) pos_buf: [[Vec<f64>; 2]; NUM_POS],
+    /// Where each positioner was driven to at each point, absolute and as its
+    /// link is driven. `pos_buf` is the axis clients see: it may be a time, or
+    /// the distance from the start.
+    pub(crate) driven: [Vec<f64>; NUM_POS],
+    /// What its readback PV said there, if it could be read.
+    pub(crate) seen: [Vec<Option<f64>>; NUM_POS],
     /// Allocated for the first four detectors at init and for the others
     /// when their PV first connects; `None` reads as C's `nullArray`.
     pub(crate) det_buf: Vec<Option<[Vec<f32>; 2]>>,
@@ -789,6 +798,8 @@ impl Default for SscanRecord {
             lpvt: vec![LinkPvt::default(); NUM_LINKS],
             pa: Default::default(),
             pos_buf: Default::default(),
+            driven: Default::default(),
+            seen: Default::default(),
             det_buf: vec![None; NUM_DET],
             null: Vec::new(),
             data_buffer: Vec::new(),
@@ -1609,6 +1620,8 @@ impl SscanRecord {
         self.pa = std::array::from_fn(|_| vec![0.0; n]);
         self.valid = 0;
         self.pos_buf = std::array::from_fn(|_| [vec![0.0; n], vec![0.0; n]]);
+        self.driven = std::array::from_fn(|_| vec![0.0; n]);
+        self.seen = std::array::from_fn(|_| vec![None; n]);
         self.null = vec![0.0; n];
         self.data_buffer = vec![0.0; n];
         for i in 0..NUM_DET {

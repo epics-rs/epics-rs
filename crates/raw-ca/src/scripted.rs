@@ -55,9 +55,11 @@ pub struct Circuit {
     denied: Vec<(&'static str, u32)>,
     /// [`Server::mute`].
     mute: Vec<&'static str>,
+    /// [`Server::array`].
+    arrays: Vec<(&'static str, u16)>,
 }
 
-/// A name server and its two IOCs, of DOUBLE scalars with names of one
+/// A name server and its two IOCs, of DOUBLE channels with names of one
 /// letter, the lower-case ones on the second IOC. It answers a channel's
 /// first monitor of a first connection with 0, or with its denial; any other
 /// event is the test's to send.
@@ -100,18 +102,20 @@ fn control_answer(mut request: CaHeader) -> Vec<u8> {
 }
 
 fn answer_with(request: &CaHeader, status: u32, value: f64) -> Vec<u8> {
+    let count = request.count.max(1);
     let mut body = vec![0; 12];
     match request.data_type {
-        DBR_TIME_FLOAT => body.extend_from_slice(&(value as f32).to_be_bytes()),
-        DBR_TIME_LONG => body.extend_from_slice(&(value as i32).to_be_bytes()),
+        DBR_TIME_FLOAT => body.extend((value as f32).to_be_bytes().repeat(count.into())),
+        DBR_TIME_LONG => body.extend((value as i32).to_be_bytes().repeat(count.into())),
         _ => {
             body.extend_from_slice(&[0; 4]);
-            body.extend_from_slice(&value.to_be_bytes());
+            body.extend(value.to_be_bytes().repeat(count.into()));
         }
     }
+    body.resize(body.len().next_multiple_of(8), 0);
     let mut head = *request;
     head.cid = status;
-    head.count = 1;
+    head.count = count;
     head.postsize = body.len() as u16;
     [&head.to_bytes()[..], &body].concat()
 }
@@ -222,7 +226,7 @@ impl Server {
                         .filter(|&(name, _)| ch.creates > 1 && ch.name != name);
                     frames.extend(rights(req.cid, circuit.leaves(req.cid)));
                     reply.data_type = DbFieldType::Double as u16;
-                    reply.count = 1;
+                    reply.count = circuit.elements(req.cid);
                     reply.cid = req.cid;
                     reply.available = req.cid;
                     frames.extend_from_slice(&reply.to_bytes());
@@ -340,6 +344,17 @@ impl Server {
         self.circuits[ioc].lock().unwrap().mute.push(name);
     }
 
+    /// The IOC of `name` makes it of `elements`, all with the value the test
+    /// sends, from now on. Any other is a scalar.
+    pub fn array(&self, name: &'static str, elements: u16) {
+        let ioc = ioc_of(name.chars().next().expect("a name"));
+        self.circuits[ioc]
+            .lock()
+            .unwrap()
+            .arrays
+            .push((name, elements));
+    }
+
     /// The circuit of `name` once it made `channels`, each as often as it was
     /// made again.
     pub async fn made(&self, name: char, channels: u32) -> MutexGuard<'_, Circuit> {
@@ -424,6 +439,12 @@ impl Circuit {
         let name = &self.channels[&sid].name;
         let set = self.denied.iter().rev().find(|(denied, _)| denied == name);
         set.map_or(3, |&(_, bits)| bits)
+    }
+
+    fn elements(&self, cid: u32) -> u16 {
+        let name = &self.channels[&cid].name;
+        let array = self.arrays.iter().find(|(array, _)| array == name);
+        array.map_or(1, |&(_, elements)| elements)
     }
 
     fn is_mute(&self, sid: u32) -> bool {

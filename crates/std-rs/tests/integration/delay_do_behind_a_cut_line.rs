@@ -236,6 +236,24 @@ async fn activity_in_standby_outlasts_a_cut() {
 }
 
 #[epics_base_rs::epics_test]
+async fn activity_that_begins_as_standby_ends_in_the_cut_is_followed() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start(ports, 0.0, "0").await;
+    far.put("standbyCalc", 1.0).await;
+    far.shows("standby").await;
+    far.line.late("T:dd:activeCalc", Duration::from_millis(50));
+    far.cut(async |far| {
+        far.put("standbyCalc", 0.0).await;
+        far.put("activeCalc", 1.0).await;
+    })
+    .await;
+    far.shows("active").await;
+    assert_eq!(far.runs(), 0.0);
+    far.put("activeCalc", 0.0).await;
+    far.ends_idle_after(1.0).await;
+}
+
+#[epics_base_rs::epics_test]
 async fn activity_that_ends_in_the_cut_is_followed() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::start(ports, 0.0, "0").await;
@@ -302,6 +320,17 @@ async fn a_disable_in_the_cut_drops_the_action() {
     far.shows("disable").await;
     far.put("enable", 1.0).await;
     far.ends_idle_after(0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn activity_in_the_cut_puts_the_action_off() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start(ports, 0.0, "0").await;
+    due_in_the_cut(&far, async |far| far.put("activeCalc", 1.0).await).await;
+    far.shows("active").await;
+    assert_eq!(far.runs(), 0.0);
+    far.put("activeCalc", 0.0).await;
+    far.ends_idle_after(1.0).await;
 }
 
 #[epics_base_rs::epics_test]

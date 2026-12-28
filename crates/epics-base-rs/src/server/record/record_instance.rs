@@ -12,6 +12,7 @@ use crate::server::database::LinkBacking;
 use crate::server::device_support::DeviceSlot;
 use crate::server::event_queue::{EventReader, EventUser, PostBurst};
 use crate::server::pv::{SubscribeRefused, Subscriber};
+use crate::server::rec_dyn_link::CaType;
 use crate::server::recgbl::EventMask;
 use crate::server::snapshot::{EnumStringForm, PropertySupport};
 use crate::types::c_parse::Converted;
@@ -5797,6 +5798,8 @@ pub(crate) struct RecordCold {
     /// [`crate::server::record::ProcessAction::DelayedCallbackAfter`] one, the
     /// re-entry and the monitor watchdog.
     delayed_callbacks: crate::server::database::DelayedCallbackTimers,
+    /// The bound device's, for a link opened while the device is lent.
+    link_event_types: &'static [(&'static str, CaType)],
 }
 
 impl RecordCold {
@@ -9075,8 +9078,23 @@ impl RecordInstance {
                 q_form: None,
                 alarm_reset: crate::server::recgbl::EventMask::NONE,
                 delayed_callbacks: Default::default(),
+                link_event_types: &[],
             }),
         }
+    }
+
+    pub(crate) fn bind_device(
+        &mut self,
+        dev: Box<dyn crate::server::device_support::DeviceSupport>,
+    ) {
+        self.cold.link_event_types = dev.link_event_types();
+        self.device = DeviceSlot::Here(dev);
+    }
+
+    /// The type the bound device takes the events of `field`'s link in.
+    pub(crate) fn link_event_type(&self, field: &str) -> Option<CaType> {
+        let mut types = self.cold.link_event_types.iter();
+        types.find(|(name, _)| *name == field).map(|(_, ty)| *ty)
     }
 
     /// The timers of this record's own `CALLBACK`s.
@@ -11272,7 +11290,7 @@ impl RecordInstance {
                     match dev.add_record(&mut *self.record) {
                         Ok(()) => {
                             prepared.retired = self.device.remove();
-                            self.device = DeviceSlot::Here(dev);
+                            self.bind_device(dev);
                             Ok(passed)
                         }
                         Err(refusal) => {

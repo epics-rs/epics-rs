@@ -49,8 +49,9 @@ use epics_base_rs::server::database::{
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::c_cast::{f64_to_i16, f64_to_i32};
 use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_TIME_DOUBLE, DBR_TIME_FLOAT};
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::types::{DBR_TIME_LONG, DBR_TIME_SHORT, DbFieldType, EpicsValue};
 
 /// iocsh `recDynLinkDebug`. Stored for an `st.cmd` that sets it; nothing
 /// here prints by level.
@@ -96,18 +97,21 @@ pub const FATAL_ERROR: i16 = 3;
 pub const ACCESS_READ: i32 = 1;
 pub const ACCESS_WRITE: i32 = 2;
 
-/// The `dbrType` a link carries, `DBR_FLOAT` or `DBR_DOUBLE`: the only two
-/// sscan asks for. A float link's values are rounded through `f32`, as
-/// libca's conversion to `DBR_FLOAT` rounds them.
+/// The `dbrType` a link carries. A float link's values are rounded through
+/// `f32`, as libca's conversion to `DBR_FLOAT` rounds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaType {
+    Short,
+    Long,
     Float,
     Double,
 }
 
 impl CaType {
-    fn dbf(self) -> DbFieldType {
+    pub(crate) fn dbf(self) -> DbFieldType {
         match self {
+            CaType::Short => DbFieldType::Short,
+            CaType::Long => DbFieldType::Long,
             CaType::Float => DbFieldType::Float,
             CaType::Double => DbFieldType::Double,
         }
@@ -115,6 +119,8 @@ impl CaType {
 
     fn time_dbr(self) -> u16 {
         match self {
+            CaType::Short => DBR_TIME_SHORT,
+            CaType::Long => DBR_TIME_LONG,
             CaType::Float => DBR_TIME_FLOAT,
             CaType::Double => DBR_TIME_DOUBLE,
         }
@@ -122,6 +128,8 @@ impl CaType {
 
     fn value(self, v: f64) -> EpicsValue {
         match self {
+            CaType::Short => EpicsValue::Short(f64_to_i16(v)),
+            CaType::Long => EpicsValue::Long(f64_to_i32(v)),
             CaType::Float => EpicsValue::Float(v as f32),
             CaType::Double => EpicsValue::Double(v),
         }
@@ -133,6 +141,8 @@ impl CaType {
         match value.into_type(self.dbf()) {
             EpicsValue::DoubleArray(a) => a.iter().copied().collect(),
             EpicsValue::FloatArray(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            EpicsValue::LongArray(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            EpicsValue::ShortArray(a) => a.iter().map(|&v| f64::from(v)).collect(),
             v => v.to_f64().into_iter().collect(),
         }
     }

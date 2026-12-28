@@ -2993,12 +2993,7 @@ impl PvDatabase {
                 let Some(link) = inst.stored_link_shared(field).cloned() else {
                     continue;
                 };
-                let holder = super::LinkHolder::new(
-                    rec_arc.rdes().record_type,
-                    rec_arc.name().as_bytes(),
-                    field,
-                );
-                if let Some(open) = self.open_link(holder, &link) {
+                if let Some(open) = self.open_field_link(&inst, field, &link) {
                     removed.push(self.bind_opened(&mut inst, field, open));
                 }
                 retired.push(link);
@@ -3117,9 +3112,8 @@ impl PvDatabase {
         if !instance.links_opened() {
             return Default::default();
         }
-        let holder = super::LinkHolder::new(record_type, instance.name.as_bytes(), field);
         self.open_db_link(link);
-        match self.open_link(holder, link) {
+        match self.open_field_link(instance, field, link) {
             Some(open) => self.bind_opened(instance, field, open),
             None => Default::default(),
         }
@@ -3456,6 +3450,24 @@ impl PvDatabase {
             posted._relink = self.link_fields_post(rec.name(), fields);
         }
         posted
+    }
+
+    /// [`Self::open_link`] of the `link` that `field` of `instance` holds, its
+    /// events asked for in the type its device takes them in.
+    fn open_field_link(
+        &self,
+        instance: &crate::server::record::RecordInstance,
+        field: &str,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<super::LinkOpen> {
+        if let Some(asked) = instance.link_event_type(field)
+            && let Some(external) = self.external_view(link)
+        {
+            external.open.events().ask_for(asked.dbf());
+        }
+        let record_type = instance.record.record_type();
+        let holder = super::LinkHolder::new(record_type, instance.name.as_bytes(), field);
+        self.open_link(holder, link)
     }
 
     /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.

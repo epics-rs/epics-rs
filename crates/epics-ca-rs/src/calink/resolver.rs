@@ -13,9 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::DbFieldType;
-use crate::client::{CaChannel, CaClient, CallbackMonitor, ConnState, EnumReadback};
+use crate::client::{
+    CaChannel, CaClient, CallbackMonitor, ConnState, DbrType, EnumReadback, SubscribeType,
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use epics_base_rs::error::{CaOp, CaResult};
+use epics_base_rs::error::eca::ECA_GETFAIL;
+use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
@@ -679,8 +682,14 @@ impl CaLinkGet for CaLink {
     fn monitor_native(&self) {
         self.connected.note_input_native();
         self.monitor.get_or_init(|| {
+            let asked = self.events.store.asked();
+            let kind = match asked.map(|dbf| DbrType::new(dbf.time_dbr_type())) {
+                Some(Ok(dbr_type)) => SubscribeType::Fixed { dbr_type, count: 0 },
+                _ => SubscribeType::derived(EnumReadback::Native, false, None),
+            };
             AbortOnDrop(self.reactor.spawn(run_monitor(
                 self.channel.clone(),
+                kind,
                 Arc::downgrade(&self.intake),
                 self.pv_name.clone(),
                 self.processes_holder,
@@ -1110,6 +1119,7 @@ fn good_event(event: CaResult<Snapshot>, pv_name: &RecordName) -> Option<Snapsho
 /// thread that reads it off the circuit.
 async fn run_monitor(
     channel: Arc<CaChannel>,
+    kind: SubscribeType,
     intake: Weak<LinkIntake>,
     pv_name: RecordName,
     processes_holder: bool,
@@ -1125,11 +1135,17 @@ async fn run_monitor(
     let monitor = channel
         .subscribe_direct(
             CALINK_EVENT_MASK,
-            EnumReadback::Native,
-            None,
+            kind,
             processes_holder,
             Box::new(move |event| {
-                if let (Some(intake), Some(event)) = (intake.upgrade(), good_event(event, &pv)) {
+                let Some(intake) = intake.upgrade() else {
+                    return;
+                };
+                if matches!(event, Err(CaError::ServerError(ECA_GETFAIL)))
+                    && intake.events.store.note_failed()
+                {
+                    intake.connected.request_process();
+                } else if let Some(event) = good_event(event, &pv) {
                     intake.value(event);
                 }
             }),
@@ -1152,8 +1168,7 @@ async fn run_string_monitor(
     let monitor = channel
         .subscribe_direct(
             CALINK_EVENT_MASK,
-            EnumReadback::Label,
-            Some(1),
+            SubscribeType::derived(EnumReadback::Label, false, Some(1)),
             processes_holder,
             Box::new(move |event| {
                 if let (Some(intake), Some(this)) = (intake.upgrade(), this.upgrade())

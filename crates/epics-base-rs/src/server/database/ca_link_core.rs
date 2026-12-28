@@ -1,7 +1,7 @@
 //! What dbCa's local and network halves (`ca_link`, `epics-ca-rs`'s
 //! `calink`) both keep for a link.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 
@@ -83,6 +83,7 @@ pub struct LinkEventStore {
     native: ArcSwapOption<NativeValue>,
     stamp: ArcSwapOption<LinkStamp>,
     listener: Listener,
+    asked: OnceLock<DbFieldType>,
 }
 
 /// `pca->monitor`, called as each event comes and so never to block.
@@ -107,6 +108,29 @@ impl LinkEventStore {
         let mut slot = self.listener.0.lock();
         self.with_native(|snapshot, _| listener(snapshot));
         *slot = Some(listener);
+    }
+
+    /// The native monitor, not open yet, is to ask for `dbf` in place of the
+    /// channel's own type: the server converts, which knows a `DBF_UCHAR` and a
+    /// `DBF_ULONG` where Channel Access does not.
+    pub fn ask_for(&self, dbf: DbFieldType) {
+        let _ = self.asked.set(dbf);
+    }
+
+    pub fn asked(&self) -> Option<DbFieldType> {
+        self.asked.get().copied()
+    }
+
+    /// An `ECA_GETFAIL` event. dbCa keeps the last value; for a type that was
+    /// [asked for](Self::ask_for) it is a value that does not convert, and
+    /// reads fail as they do when dbCa's own conversion does. Returns whether
+    /// it adds `CA_DBPROCESS`.
+    pub fn note_failed(&self) -> bool {
+        let asked = self.asked().is_some();
+        if asked {
+            self.forget_native();
+        }
+        asked
     }
 
     /// One native-monitor event. Returns whether it adds `CA_DBPROCESS`: a

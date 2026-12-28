@@ -1,4 +1,5 @@
 use crate::error::CaResult;
+use crate::server::rec_dyn_link::CaType;
 use crate::server::record::{
     AlarmSeverity, CommonFields, ProcessAction, Record, RecordInstance, ScanType,
 };
@@ -975,6 +976,13 @@ pub trait DeviceSupport: Send + Sync + 'static {
     /// a device out for a call of its own, when that ends.
     fn link_changed(&mut self, _field: &str) {}
 
+    /// The type the events of a link field come in when the device listens to
+    /// it ([`AsyncDbHandle::listen_link`]), and with them the record's reads of
+    /// the link; the PV's own for a field not named.
+    fn link_event_types(&self) -> &'static [(&'static str, CaType)] {
+        &[]
+    }
+
     /// Whether the C dset this ports leaves `prec->dpvt` set: this object
     /// then stands for it, and `dbpr` prints its address.
     fn holds_dpvt(&self) -> bool {
@@ -1520,7 +1528,7 @@ pub fn attach_device_to_record(instance: &mut RecordInstance, mut dev: Box<dyn D
     let name = instance.name.to_str_lossy().into_owned();
     dev.set_record_info(&name, instance.common.scan);
     dev.apply_record_info(instance.info());
-    instance.device = DeviceSlot::Here(dev);
+    instance.bind_device(dev);
     // `CycleFacts::device_posts` is the device's.
     instance.invalidate_plan();
 }

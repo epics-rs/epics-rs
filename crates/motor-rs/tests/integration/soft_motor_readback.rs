@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use epics_base_rs::async_trait;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::sync;
-use epics_base_rs::runtime::task::{CallbackPriority, background_arm, request_cell, timeout};
+use epics_base_rs::runtime::task::{
+    CallbackPriority, background_arm, request_cell, sleep, timeout,
+};
 use epics_base_rs::server::database::{
     CaClientService, CaLinkInit, ClientChannel, InProcessEvents, LinkEventStore, LinkRef, LinkSet,
     PvDatabase,
@@ -21,6 +23,8 @@ use epics_base_rs::server::rec_dyn_link::{CaType, Io, LinkHost, LinkSpec, RecDyn
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::EpicsValue;
+use epics_libcom_rs::runtime::time::deadline_from_now;
+use fact_budget::FACT_BUDGET;
 use motor_rs::devices::{device_support_factory, devices};
 
 use crate::common::wait_until;
@@ -714,6 +718,202 @@ async fn iocinit_waits_for_no_other_readback() {
             };
             took.push(from.elapsed());
             assert_eq!(read(&db, "S:here.RBV"), 7.0);
+        }
+    }
+}
+
+/// Sources in the types whose value depends on who converts it, and motors
+/// `<input>:<source>:<link>` on each, over a link read here and one over CA.
+async fn of_every_type() -> Arc<PvDatabase> {
+    let mut records = String::from(
+        r#"
+        record(ao, "T:byte") { field(DISP, "200") }
+        record(bi, "T:ulong") { field(RVAL, "3000000000") }
+        record(int64out, "T:int64") { field(VAL, "4294967297") field(UDF, "0") }
+        record(longout, "T:long") { field(VAL, "65536") field(UDF, "0") }
+        record(ao, "T:double") { field(VAL, "7.6") field(UDF, "0") }
+        record(bo, "T:enum") { field(VAL, "1") field(ZNAM, "moves") field(ONAM, "done") field(UDF, "0") }
+        record(stringout, "T:text") { field(VAL, "1.5") field(UDF, "0") }
+        record(ao, "T:moved") { field(UDF, "0") }
+        "#,
+    );
+    for source in [
+        "byte.DISP",
+        "ulong.RVAL",
+        "int64",
+        "long",
+        "double",
+        "enum",
+        "text",
+    ] {
+        for link in ["NPP", "CA", "CP"] {
+            for input in ["DINP", "RDBL", "RINP"] {
+                let urip = if input == "RDBL" { "Yes" } else { "No" };
+                let name = source.split('.').next().unwrap();
+                records += &format!(
+                    r#"record(motor, "{input}:{name}:{link}") {{
+                        field(DTYP, "Soft Channel") field({input}, "T:{source} {link} MS")
+                        field(OUT, "T:moved PP") field(RTRY, "0")
+                        field(MRES, "1") field(RRES, "1") field(URIP, "{urip}")
+                    }}
+                    "#
+                );
+            }
+        }
+    }
+    for scheme in ["ca", "pva"] {
+        for (input, others) in [
+            ("DINP", ""),
+            ("RDBL", r#"field(DINP, "T:enum NPP") field(URIP, "Yes")"#),
+            ("RINP", ""),
+        ] {
+            records += &format!(
+                r#"record(motor, "{input}:{scheme}") {{
+                    field(DTYP, "Soft Channel") field({input}, {{{scheme}:"T:byte.DISP"}})
+                    field(MRES, "1") field(RRES, "1") {others}
+                }}
+                "#
+            );
+        }
+    }
+    let (name, factory) = motor_rs::motor_record_factory();
+    let ioc = IocBuilder::new()
+        .register_record_type(name, factory)
+        .register_dynamic_device_support(&devices(), device_support_factory())
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", Arc::new(Pva)).await;
+            Vec::new()
+        })
+        .db_string(&records, &HashMap::new())
+        .unwrap();
+    let db = ioc.build().await.unwrap().0;
+    run_links(&db).await;
+    db
+}
+
+/// A `{pva:…}` link's PV is a byte of 200. It tells no event.
+struct Pva;
+
+#[async_trait]
+impl LinkSet for Pva {
+    fn is_connected(&self, _: LinkRef<'_>) -> bool {
+        true
+    }
+
+    async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+        self.get_cached_value(link)
+    }
+
+    fn get_cached_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+        Some(EpicsValue::UChar(200))
+    }
+}
+
+/// C monitors no JSON link, and we the one that names a CA channel.
+#[epics_base_rs::epics_test]
+async fn a_json_input_is_a_ca_link_or_read_at_a_pass() {
+    let db = of_every_type().await;
+    reach(&db, "RINP:ca.RMP", 200.0).await;
+    reach(&db, "RDBL:ca.RBV", 200.0).await;
+    reach(&db, "RDBL:pva.RBV", 200.0).await;
+    assert_eq!(read(&db, "RINP:pva.RMP"), 0.0);
+    for motor in ["DINP:ca", "DINP:pva"] {
+        assert_eq!(read(&db, &format!("{motor}.DMOV")), 1.0);
+    }
+}
+
+/// C's device asks for DBR_SHORT, DBR_DOUBLE and DBR_LONG, so the server
+/// converts (devSoftAux.cc:191, :207, :218). A client that does it itself
+/// takes a `DBF_UCHAR` for a `DBF_CHAR`.
+#[epics_base_rs::epics_test]
+async fn an_input_has_the_value_its_server_converts_to() {
+    let db = of_every_type().await;
+    for link in ["NPP", "CA"] {
+        for (motor, field, want) in [
+            ("RINP:byte", "RMP", 200.0),
+            ("RINP:ulong", "RMP", f64::from(3_000_000_000_u32 as i32)),
+            ("RINP:int64", "RMP", 1.0),
+            ("RINP:long", "RMP", 65536.0),
+            ("RINP:double", "RMP", 7.0),
+            ("RDBL:byte", "RBV", 200.0),
+            ("RDBL:double", "RBV", 8.0),
+            ("RDBL:enum", "RBV", 1.0),
+            ("RDBL:text", "RBV", 2.0),
+            ("DINP:byte", "DMOV", 1.0),
+            ("DINP:enum", "DMOV", 1.0),
+            ("DINP:int64", "DMOV", 1.0),
+            // The low half of 65536 is 0: the motor moves.
+            ("DINP:long", "DMOV", 0.0),
+        ] {
+            reach(&db, &format!("{motor}:{link}.{field}"), want).await;
+        }
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_readback_that_is_no_number_is_not_the_one_before_it() {
+    let db = of_every_type().await;
+    for link in ["NPP", "CA", "CP"] {
+        let motor = format!("RDBL:text:{link}");
+        let alarm = f64::from(alarm_status::LINK_ALARM);
+        let says = async |text: &str| {
+            let text = EpicsValue::String(text.into());
+            db.put_record_field_from_ca_no_notify("T:text", "VAL", text)
+                .await
+                .unwrap();
+        };
+        put(&db, "T:moved.VAL", 0.0).await;
+        says("1.5").await;
+        reach(&db, &format!("{motor}.RBV"), 2.0).await;
+        assert_eq!(read(&db, &format!("{motor}.STAT")), 0.0);
+        says("away").await;
+        let passes = async |want: f64| {
+            let stat = format!("{motor}.STAT");
+            let deadline = deadline_from_now(FACT_BUDGET);
+            while read(&db, &stat) != want {
+                assert!(Instant::now() < deadline, "{stat} never was {want}");
+                // Such an event processes the record of a CP link.
+                if link != "CP" {
+                    put(&db, &format!("{motor}.PROC"), 1.0).await;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        passes(alarm).await;
+        let val = read(&db, &format!("{motor}.VAL"));
+        put(&db, &format!("{motor}.VAL"), 5.0).await;
+        assert_eq!(read(&db, &format!("{motor}.STAT")), alarm);
+        assert_eq!(read(&db, &format!("{motor}.VAL")), val);
+        assert_eq!(read(&db, &format!("{motor}.RBV")), 2.0);
+        assert_eq!(read(&db, "T:moved"), 0.0);
+        says("3").await;
+        reach(&db, &format!("{motor}.RBV"), 3.0).await;
+        passes(0.0).await;
+        put(&db, &format!("{motor}.VAL"), 5.0).await;
+        assert_eq!(read(&db, "T:moved"), 5.0);
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn an_input_put_while_running_has_its_type_too() {
+    let db = of_every_type().await;
+    for link in ["NPP", "CA"] {
+        let motor = format!("RINP:long:{link}");
+        reach(&db, &format!("{motor}.RMP"), 65536.0).await;
+        let put_rinp = async |to: String| {
+            let to = EpicsValue::String(to.into());
+            db.put_record_field_from_ca_no_notify(&motor, "RINP", to)
+                .await
+                .unwrap();
+        };
+        for none in ["7", ""] {
+            put_rinp(none.into()).await;
+            heard().await;
+            assert_eq!(read(&db, &format!("{motor}.RMP")), 65536.0);
+            put_rinp(format!("T:byte.DISP {link} MS")).await;
+            reach(&db, &format!("{motor}.RMP"), 200.0).await;
+            put_rinp(format!("T:long {link} MS")).await;
+            reach(&db, &format!("{motor}.RMP"), 65536.0).await;
         }
     }
 }

@@ -51,12 +51,15 @@ enum Input {
 impl Input {
     const ALL: [Self; 3] = [Self::Dinp, Self::Rdbl, Self::Rinp];
 
+    /// The types of C's `ca_add_event`s, by `self as usize`.
+    const TYPES: [(&str, CaType); 3] = [
+        ("DINP", CaType::Short),
+        ("RDBL", CaType::Double),
+        ("RINP", CaType::Long),
+    ];
+
     fn field(self) -> &'static str {
-        match self {
-            Self::Dinp => "DINP",
-            Self::Rdbl => "RDBL",
-            Self::Rinp => "RINP",
-        }
+        Self::TYPES[self as usize].0
     }
 }
 
@@ -281,7 +284,7 @@ impl SoftMotor {
         };
         let spec = LinkSpec {
             io: Io::Input,
-            ca_type: CaType::Double,
+            ca_type: Input::TYPES[input as usize].1,
             scalar: true,
             search_callback: None,
             monitor_callback: Some(()),
@@ -435,6 +438,10 @@ impl DeviceSupport for SoftMotor {
                 EdgeDone::Inline
             });
         }
+    }
+
+    fn link_event_types(&self) -> &'static [(&'static str, CaType)] {
+        &Input::TYPES
     }
 
     /// `soft_process` calls `dbProcess` whatever SCAN is.

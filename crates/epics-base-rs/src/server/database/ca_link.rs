@@ -968,7 +968,11 @@ impl LocalLink {
     /// subscriptions it is.
     fn link_monitor(&self, feed: Feed) -> (Arc<LinkMonitor>, FilterChain, Slot) {
         let (dbr_type, slot) = match feed {
-            Feed::Native(_) => (self.channel.native_type().time_dbr_type(), Slot::Native),
+            Feed::Native(_) => {
+                let asked = self.state.store.asked();
+                let dbf = asked.unwrap_or_else(|| self.channel.native_type());
+                (dbf.time_dbr_type(), Slot::Native)
+            }
             Feed::String => (DBR_TIME_STRING, Slot::String),
         };
         let (pre_chain, notify) = self.channel.state_notify(dbr_type);
@@ -1311,7 +1315,7 @@ impl LinkMonitor {
                             state.process.request();
                         }
                     }
-                    // `ECA_GETFAIL`: dbCa keeps the last value.
+                    Some(Err(GetFailed)) if state.store.note_failed() => state.process.request(),
                     Some(Err(GetFailed)) | None => {
                         tracing::debug!("local CA link event not deliverable, keeping last value")
                     }

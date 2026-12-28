@@ -13,6 +13,7 @@ mod a_ca_link_is_asked_again_at_each_connect;
 mod a_ca_link_rides_the_db_link_priority;
 mod a_ca_link_waits_on_its_put_callback;
 mod a_ca_links_events_reach_its_listener;
+mod a_ca_links_requests;
 mod a_cancelled_subscribe_is_cancelled_on_the_server;
 mod a_char_put_into_a_long_string_val_stores_its_decimal;
 mod a_circuit_keeps_the_search_reply_minor_until_version;

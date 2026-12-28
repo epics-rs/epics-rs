@@ -1082,6 +1082,10 @@ struct ChannelEntry {
     target: ChannelTarget,
     /// This channel's asLib client; each of its monitors holds a clone.
     rights: Arc<ChannelRights>,
+    /// A put was refused while the client held the write right by the last
+    /// notice sent. Set by [`ClientState::put_access`], taken by
+    /// [`reeval_access_rights`].
+    put_refused: AtomicBool,
     cid: u32,
     /// PV name as the client originally requested it (with any
     /// `.FIELD` suffix). Retained so the `ChannelCleared` lifecycle
@@ -1320,7 +1324,7 @@ pub(crate) struct ClientState {
     /// Per SID, the rights the client was last sent in
     /// `CA_PROTO_ACCESS_RIGHTS`. [`reeval_access_rights`] compares against it
     /// to send a notice on a transition, and a channel's monitors are enabled
-    /// while it grants read ([`read_advertised`]); no check reads it.
+    /// while it grants read ([`read_advertised`]); no check decides by it.
     advertised_access: HashMap<u32, AccessLevel>,
     /// Each sid [`retire_destroyed_channels`] retired with
     /// `CA_PROTO_SERVER_DISCONN`, and its channel's element count. A request
@@ -1898,6 +1902,22 @@ impl ClientState {
             return CaAccessChecked::denied();
         };
         entry.rights.access()
+    }
+
+    /// [`Self::current_access`] for a put. A refusal the client could not
+    /// expect is marked in [`ChannelEntry::put_refused`].
+    fn put_access(
+        &self,
+        sid: u32,
+    ) -> Result<crate::server::access_token::WriteGranted, crate::server::access_token::AccessDenied>
+    {
+        self.current_access(sid).require_write().inspect_err(|_| {
+            if self.advertised_access.get(&sid) == Some(&AccessLevel::ReadWrite)
+                && let Some(entry) = self.channels.get(&sid)
+            {
+                entry.put_refused.store(true, Ordering::Relaxed);
+            }
+        })
     }
 
     /// The user a `cap:<token>` CLIENT_NAME stands for: the subject and issuer
@@ -4257,6 +4277,7 @@ pub(crate) async fn dispatch_message(
                     _counted: TableCount::channel(&state.stats),
                     target,
                     rights,
+                    put_refused: AtomicBool::new(false),
                     cid: client_cid,
                     pv_name: shared_name.clone(),
                     filter_suffix: filter_suffix.clone(),
@@ -5047,7 +5068,7 @@ pub(crate) async fn serve_write_head(
     };
 
     let write_grant = if is_notify {
-        let write_grant = match state.current_access(sid).require_write() {
+        let write_grant = match state.put_access(sid) {
             Ok(g) => g,
             Err(denied) => {
                 // route through the refinement helper so
@@ -5083,7 +5104,7 @@ pub(crate) async fn serve_write_head(
         // `cac::exception` never fired, so a `caput` from a read-only
         // peer looked like it had succeeded even though the value never
         // reached the DB.
-        match state.current_access(sid).require_write() {
+        match state.put_access(sid) {
             Ok(g) => g,
             Err(denied) => {
                 send_ca_error(
@@ -6526,8 +6547,8 @@ pub(crate) fn register_subscription(
     };
 
     let id = rx.id();
-    if !read_advertised(state, sid) {
-        set_monitor_active(&target, id, false);
+    if !read_advertised(state, sid) && !disable_monitor(&target, id) {
+        deliver_denied(&monitor, writer, state.client_minor_version());
     }
     // C `event_add_action` links the new `event_ext` onto `pciu->eventq`
     // (`camessage.c:1809`).
@@ -7171,21 +7192,49 @@ fn set_monitor_active(
     }
 }
 
+/// [`set_monitor_active`]`(target, id, false)` for a monitor just added:
+/// whether it has its first event, or a pending PV owes it.
+fn disable_monitor(
+    target: &ChannelTarget,
+    id: epics_base_rs::server::event_queue::AttachId,
+) -> bool {
+    match target {
+        ChannelTarget::SimplePv(pv) => pv.disable_event(id),
+        ChannelTarget::RecordField { .. } => {
+            set_monitor_active(target, id, false);
+            true
+        }
+    }
+}
+
 /// Re-evaluate the rights of every open channel after a change of the ACF,
 /// host or user, as C `casAccessRightsCB` (`rsrv/camessage.c:1039-1107`).
 ///
 /// The client is sent `CA_PROTO_ACCESS_RIGHTS` for a channel whose rights are
-/// not the last ones sent, and the channel's monitors follow its read right:
-/// a loss posts one event, which goes out as `no_read_access_event`, and
-/// disables them; a gain enables them and posts the current value.
+/// not the last ones sent, and each of the channel's monitors is posted one
+/// event, whichever right moved. Losing the read right disables them after
+/// it, and it goes out as `no_read_access_event`; gaining it enables them
+/// first.
 ///
 /// C runs on every change. This runs once for the changes since it last
-/// looked, so a right can be back where it was and compare equal, with a
-/// delivery in between that sent "no read access" for a channel that may be
-/// read now, or a value for one that may not. A monitor whose gate holds such
-/// a word ([`MonitorGate::take_owed`]) is therefore posted one event more,
-/// changed rights or not.
+/// looked, so a right can be back where it was and compare equal, with a word
+/// sent in between that no longer holds. The event is therefore posted for
+/// equal rights too when a put was refused under a write right the client had
+/// been told of ([`ChannelEntry::put_refused`]), and to a monitor whose gate
+/// sent "no read access" for a channel that may be read now, or a value for
+/// one that may not ([`MonitorGate::take_owed`]).
 ///
+/// Neither the write right nor a refused put posts an event of a relay
+/// ([`ProcessVariable::relaying`]): what it relays posts its own, and the
+/// client would be sent both. C's gateway sends the rights alone too (pcas
+/// `postAccessRightsEvent`). The read right gives a relay's monitor the stored
+/// value only if that is the source's of now ([`ProcessVariable::outdate`]);
+/// else the source's own event follows. For the same reason its loss is told
+/// by [`deliver_denied`], and not by a post of a value that could be read by
+/// the time it is sent.
+///
+/// [`ProcessVariable::relaying`]: epics_base_rs::server::pv::ProcessVariable::relaying
+/// [`ProcessVariable::outdate`]: epics_base_rs::server::pv::ProcessVariable::outdate
 /// [`MonitorGate::take_owed`]: crate::server::outbox::MonitorGate::take_owed
 fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     if state.channels.is_empty() {
@@ -7197,7 +7246,7 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
         .map(|(&sid, entry)| (sid, entry.cid, entry.rights.clone()))
         .collect();
 
-    // (sid, old_read, new_read) — old defaults to NoAccess for a
+    // (sid, old_level, new_level) — old defaults to NoAccess for a
     // sid the access cache has not seen before (parity with the
     // pre-fix `insert`-without-comparison behaviour for freshly
     // created channels).
@@ -7211,14 +7260,14 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     // channel, generating an O(N) burst per connection on routine
     // reloads (typo fix, new UAG that doesn't intersect, etc.).
     // Mirror C: only emit on actual transition.
-    let mut reads: Vec<(u32, bool, bool)> = Vec::with_capacity(chan_info.len());
+    let mut levels: Vec<(u32, AccessLevel, AccessLevel)> = Vec::with_capacity(chan_info.len());
     for (sid, cid, rights) in chan_info {
         let new_level = rights.access().level();
         let old_level = state
             .advertised_access
             .insert(sid, new_level)
             .unwrap_or(AccessLevel::NoAccess);
-        reads.push((sid, has_read(old_level), has_read(new_level)));
+        levels.push((sid, old_level, new_level));
         if old_level == new_level {
             continue;
         }
@@ -7230,21 +7279,37 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
         writer.push(ar.to_bytes().to_vec());
     }
 
-    for (sid, old_read, new_read) in reads {
+    let minor = state.client_minor_version();
+    for (sid, old_level, new_level) in levels {
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
-        // C `casAccessRightsCB` (`camessage.c:1083-1091`): a monitor losing
-        // read access posts a single event, which `read_reply` answers with
-        // `no_read_access_event`, and is then disabled; one regaining it is
-        // enabled and then posts the current value. Both posts take the
-        // monitor's pre-chain and ring like any update.
+        let (old_read, new_read) = (has_read(old_level), has_read(new_level));
+        let refused = entry.put_refused.swap(false, Ordering::Relaxed);
+        let relay = match &entry.target {
+            ChannelTarget::SimplePv(pv) if pv.is_relay() => Some(pv),
+            _ => None,
+        };
+        let moved = match relay {
+            Some(_) => old_read != new_read,
+            None => old_level != new_level || refused,
+        };
+        // The posts take the monitor's pre-chain and ring like any update.
         for sub in &entry.subscriptions {
             let owed = sub.monitor.gate.take_owed(new_read);
-            if old_read == new_read && !owed {
+            if !moved && !owed {
                 continue;
             }
             let id = sub.id();
+            if let Some(pv) = relay {
+                if new_read {
+                    pv.enable_event(id);
+                } else {
+                    pv.disable_event(id);
+                    deliver_denied(&sub.monitor, writer, minor);
+                }
+                continue;
+            }
             if new_read && !old_read {
                 set_monitor_active(&entry.target, id, true);
             }
@@ -20665,6 +20730,7 @@ mod access_change_walk_tests {
         Rights(u32),
         Value(f64),
         NoReadAccess,
+        PutRefused,
     }
 
     /// One monitor on `pv`, with the three steps of an access change taken one
@@ -20680,6 +20746,7 @@ mod access_change_walk_tests {
     }
 
     const PVS: [&str; 2] = ["AR:SIMPLE", "AR:REC"];
+    const RELAY: &str = "AR:RELAY";
     const RIGHTS_ACF: &str = "UAG(ops) { ops }\nUAG(readers) { ops, reader }\nASG(DEFAULT) {\n    RULE(1, READ) { UAG(readers) }\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
 
     impl OneMonitor {
@@ -20701,6 +20768,11 @@ mod access_change_walk_tests {
             db.add_record("AR:REC", Box::new(AiRecord::new(1.5)))
                 .await
                 .unwrap();
+            db.add_simple_pv(
+                epics_base_rs::server::pv::ProcessVariable::new(RELAY, EpicsValue::Double(1.5))
+                    .relaying(),
+            )
+            .unwrap();
             db.acf().store(Some(Arc::new(
                 epics_base_rs::server::access_security::parse_acf(RIGHTS_ACF).unwrap(),
             )));
@@ -20735,20 +20807,51 @@ mod access_change_walk_tests {
                 .await
                 .unwrap();
             }
+            m.subscribe(0xAB);
+            let _ = frames(&mut m.drain);
+            m
+        }
+
+        fn sid(&self) -> u32 {
+            *self.state.channels.keys().next().unwrap()
+        }
+
+        fn subscribe(&mut self, sub_id: u32) {
             let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
             add.data_type = epics_base_rs::types::DBR_DOUBLE;
             add.count = 1;
-            add.cid = *m.state.channels.keys().next().unwrap();
-            add.available = 0xAB;
+            add.cid = self.sid();
+            add.available = sub_id;
             let mut mon_info = vec![0u8; 16];
             mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
             let Ok(SubscriptionOutcome::Installed { .. }) =
-                register_subscription(&add, &mon_info, &mut m.state, &m.outbox)
+                register_subscription(&add, &mon_info, &mut self.state, &self.outbox)
             else {
                 panic!("EVENT_ADD refused");
             };
-            let _ = frames(&mut m.drain);
-            m
+        }
+
+        /// A put of 9.0 by this client, by `cmmd`.
+        async fn put(&mut self, cmmd: u16) -> Vec<Told> {
+            let mut put = CaHeader::new(cmmd);
+            put.data_type = epics_base_rs::types::DBR_DOUBLE;
+            put.count = 1;
+            put.cid = self.sid();
+            put.available = 7;
+            put.postsize = 8;
+            dispatch_message(
+                &put,
+                &9.0f64.to_be_bytes(),
+                &mut self.state,
+                &self.db,
+                &self.outbox,
+                "127.0.0.1:55993".parse().unwrap(),
+                None,
+                SubscriptionDelivery::HandOff,
+            )
+            .await
+            .unwrap();
+            self.told()
         }
 
         /// Puts `name`'s rights in force, which the circuit has yet to look at.
@@ -20772,6 +20875,8 @@ mod access_change_walk_tests {
                         Told::Value(f64::from_be_bytes(f[16..24].try_into().unwrap()))
                     }
                     CA_PROTO_EVENT_ADD if word(f, 8) == ECA_NORDACCESS => Told::NoReadAccess,
+                    CA_PROTO_WRITE_NOTIFY if word(f, 8) == ECA_NOWTACCESS => Told::PutRefused,
+                    CA_PROTO_ERROR if word(f, 12) == ECA_NOWTACCESS => Told::PutRefused,
                     _ => panic!("unexpected frame {f:?}"),
                 })
                 .collect()
@@ -20839,6 +20944,173 @@ mod access_change_walk_tests {
         [Driver::Async, Driver::Blocking]
             .into_iter()
             .flat_map(|driver| PVS.map(|pv| (driver, pv)))
+    }
+
+    /// C `asComputePvt` calls `casAccessRightsCB` on a change of the level
+    /// alone, and that posts one event to every monitor of the channel,
+    /// whichever right moved.
+    #[epics_macros_rs::epics_test]
+    async fn each_change_of_the_rights_posts_one_event_to_every_monitor() {
+        const LEVELS: [(&str, u32, Told); 3] = [
+            ("nobody", 0, Told::NoReadAccess),
+            ("reader", 1, Told::Value(1.5)),
+            ("ops", 3, Told::Value(1.5)),
+        ];
+        for (driver, pv) in drivers_and_pvs() {
+            for (from, had, _) in LEVELS {
+                for (to, rights, word) in LEVELS.into_iter().filter(|&(to, ..)| to != from) {
+                    let mut m = OneMonitor::opened_as(from, driver, pv).await;
+                    m.subscribe(0xAC);
+                    assert_eq!(m.deliver().await.len(), 2, "the first events");
+                    m.quiet().await;
+                    m.user(to);
+                    let what = format!("{had} to {rights}, {driver:?} {pv}");
+                    assert_eq!(m.look(), [Told::Rights(rights)], "{what}");
+                    assert_eq!(m.deliver().await, [word; 2], "{what}");
+                    m.quiet().await;
+                }
+            }
+        }
+    }
+
+    /// The write right goes and is back before the circuit looks. A put
+    /// refused in between leaves the client to be told what the record holds,
+    /// as the event of C's grant does; without one it noticed nothing.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_refused_in_a_loss_no_look_saw_is_followed_by_an_event() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.user("reader");
+            m.user("ops");
+            m.quiet().await;
+            for cmmd in [CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY] {
+                m.user("reader");
+                assert_eq!(m.put(cmmd).await, [Told::PutRefused], "{driver:?} {pv}");
+                m.user("ops");
+                assert_eq!(m.look(), [], "the rights last sent are in force");
+                assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+                m.quiet().await;
+            }
+        }
+    }
+
+    /// What the PV relays posts the event of a write right that moved.
+    #[epics_macros_rs::epics_test]
+    async fn a_relay_posts_no_event_for_the_write_right() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            let mut m = OneMonitor::on(driver, RELAY).await;
+            for (to, rights) in [("reader", 1), ("ops", 3)] {
+                m.user(to);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{driver:?}");
+                m.quiet().await;
+            }
+            m.user("reader");
+            assert_eq!(m.put(CA_PROTO_WRITE).await, [Told::PutRefused]);
+            m.user("ops");
+            m.quiet().await;
+        }
+    }
+
+    /// A read right that comes back gives a relay's monitor the stored value
+    /// where that is the source's of now, and nothing before the source's own
+    /// event where it is not.
+    #[epics_macros_rs::epics_test]
+    async fn a_relay_gives_an_outdated_value_to_no_monitor() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for (to, rights) in [("reader", 1), ("ops", 3)] {
+                let what = format!("{to}, {driver:?}");
+                let mut m = OneMonitor::on(driver, RELAY).await;
+                let pv = m.db.find_pv(RELAY).unwrap();
+                m.user("nobody");
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                m.quiet().await;
+                m.user(to);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{what}");
+                assert_eq!(m.deliver().await, [Told::Value(1.5)], "{what}");
+                m.quiet().await;
+
+                m.user("nobody");
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                pv.outdate();
+                m.user(to);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{what}");
+                m.quiet().await;
+                m.post(2.0).await;
+                assert_eq!(m.deliver().await, [Told::Value(2.0)], "{what}");
+                m.quiet().await;
+            }
+        }
+    }
+
+    /// The same where the circuit looks once, after the loss and the return,
+    /// and a delivery in between denied the client an update.
+    #[epics_macros_rs::epics_test]
+    async fn a_denied_update_of_an_outdated_relay_is_followed_by_the_sources_event() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for outdated in [false, true] {
+                let mut m = OneMonitor::told_no_access(driver, RELAY).await;
+                if outdated {
+                    m.db.find_pv(RELAY).unwrap().outdate();
+                }
+                m.user("ops");
+                assert_eq!(m.look(), [], "the rights last sent are in force");
+                let owed: &[Told] = if outdated { &[] } else { &[Told::Value(2.0)] };
+                assert_eq!(m.deliver().await, owed, "{driver:?}");
+                m.quiet().await;
+                m.post(3.0).await;
+                assert_eq!(m.deliver().await, [Told::Value(3.0)], "{driver:?}");
+            }
+        }
+    }
+
+    /// A monitor added without the read right is told so once, whether or not
+    /// the relay has a value to post.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_added_to_a_relay_without_the_read_right_is_told_so_once() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for outdated in [false, true] {
+                let what = format!("outdated: {outdated}, {driver:?}");
+                let mut m = OneMonitor::opened_as("nobody", driver, RELAY).await;
+                assert_eq!(m.deliver().await, [Told::NoReadAccess], "{what}");
+                if outdated {
+                    m.db.find_pv(RELAY).unwrap().outdate();
+                }
+                m.subscribe(0xAC);
+                let mut told = m.told();
+                told.extend(m.deliver().await);
+                assert_eq!(told, [Told::NoReadAccess], "{what}");
+                m.quiet().await;
+
+                m.user("ops");
+                assert_eq!(m.look(), [Told::Rights(3)], "{what}");
+                let given: &[Told] = if outdated {
+                    &[]
+                } else {
+                    &[Told::Value(1.5); 2]
+                };
+                assert_eq!(m.deliver().await, given, "{what}");
+                m.post(2.0).await;
+                assert_eq!(m.deliver().await, [Told::Value(2.0); 2], "{what}");
+            }
+        }
+    }
+
+    /// The events of the loss and of the return, and none for the refusal.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_refused_in_a_loss_a_look_saw_adds_no_event() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.user("reader");
+            assert_eq!(m.put(CA_PROTO_WRITE).await, [Told::PutRefused]);
+            assert_eq!(m.look(), [Told::Rights(1)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            assert_eq!(m.put(CA_PROTO_WRITE).await, [Told::PutRefused]);
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
     }
 
     /// C `casAccessRightsCB` runs on every change, so its grant posts the

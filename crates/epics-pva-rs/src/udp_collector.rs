@@ -3354,16 +3354,20 @@ pub(crate) mod tests {
 
         /// `s0` and `c0` made anew, `s0` under the index it has, and `more`.
         fn remake_dual_link(more: &str) {
-            let index = on(SERVER, "s0", 0).scope_id();
+            remake_dual(0, more);
+        }
+
+        fn remake_dual(n: usize, more: &str) {
+            let index = on(SERVER, &format!("s{n}"), 0).scope_id();
             test_netns::ip(&format!(
-                "link del s0\n\
-                 link add s0 index {index} type veth peer name c0\n\
-                 link set s0 addrgenmode none up\n\
-                 link set c0 addrgenmode none up\n\
-                 addr add {SERVER}/64 dev s0 nodad\n\
-                 addr add {CLIENT}/64 dev c0 nodad\n"
+                "link del s{n}\n\
+                 link add s{n} index {index} type veth peer name c{n}\n\
+                 link set s{n} addrgenmode none up\n\
+                 link set c{n} addrgenmode none up\n\
+                 addr add {SERVER}/64 dev s{n} nodad\n\
+                 addr add {CLIENT}/64 dev c{n} nodad\n"
             ));
-            dual(0, more);
+            dual(n, more);
         }
 
         /// Both groups' routes, by `s{n}` alone.
@@ -3462,6 +3466,107 @@ pub(crate) mod tests {
                 for (listener, (client, to)) in listeners.iter_mut().zip(&clients) {
                     answer_to(listener, client, *to, 1);
                 }
+            }
+        }
+
+        /// The same, for each way a membership names its interface, and where
+        /// the host allows no source filter.
+        #[test]
+        fn a_membership_is_in_use_until_its_interface_is_remade() {
+            if !test_netns::enter() {
+                return;
+            }
+            // Each of another group: an interface takes one for all its sockets.
+            let [by_route, by_index]: [Ipv6Addr; 2] =
+                ["ff02::4243", LINK_GROUP].map(|group| group.parse().expect("a group"));
+            let route = format!("route replace {by_route}/128 dev s0 table local metric 1\n");
+            dual_link(&route);
+            let index = on(SERVER, "s0", 0).scope_id();
+            let v4 = |n| Ipv4Addr::new(239, 255, 42, n);
+            let iface = Ipv4Addr::new(10, 1, 0, 2);
+            let held = [
+                Membership::V4OnIndex {
+                    group: v4(1),
+                    index,
+                },
+                Membership::V4OnAddr {
+                    group: v4(2),
+                    iface,
+                },
+                Membership::V6 {
+                    group: by_index,
+                    index,
+                },
+                Membership::V6 {
+                    group: by_route,
+                    index: 0,
+                },
+            ];
+            let held = held.map(|at| {
+                let socket = match at.group() {
+                    IpAddr::V4(_) => CollectorUdpSocket::bind_v4(0),
+                    IpAddr::V6(_) => CollectorUdpSocket::bind_v6(0),
+                };
+                (socket.expect("a collector binds"), at)
+            });
+            let joined = || {
+                held.each_ref()
+                    .map(|(s, at)| s.join(*at).map_err(|e| e.kind()))
+            };
+            let in_use = [Err(io::ErrorKind::AddrInUse); 4];
+            assert_eq!(joined(), [Ok(()); 4]);
+            for sources in ["10", "0"] {
+                std::fs::write("/proc/sys/net/ipv4/igmp_max_msf", sources).expect("igmp_max_msf");
+                assert_eq!(joined(), in_use, "a filter of {sources}");
+                remake_dual_link(&route);
+                assert_eq!(joined(), [Ok(()); 4], "a filter of {sources}");
+                assert_eq!(joined(), in_use, "a filter of {sources}");
+            }
+            let filters = std::fs::read_to_string("/proc/thread-self/net/mcfilter");
+            let filters = filters.expect("the kernel's table of filters");
+            assert_eq!(filters.lines().count(), 1, "from every source: {filters}");
+            test_netns::ip("link del s0\n");
+            let gone = joined();
+            assert!(gone.iter().all(|j| j.is_err()), "{gone:?}");
+            assert!(gone.iter().all(|j| *j != in_use[0]), "{gone:?}");
+        }
+
+        /// Of a group lost on two interfaces, a join that names none by its
+        /// index can find the other one lost first.
+        #[test]
+        fn a_group_lost_on_two_interfaces_is_joined_where_it_is_asked_for() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link("");
+            test_netns::link(1);
+            dual(1, &dual_route(1));
+            let by_address = |n: u8| Membership::V4OnAddr {
+                group: SITE_GROUP.parse().expect("a group"),
+                iface: Ipv4Addr::new(10, n + 1, 0, 2),
+            };
+            let v6 = |index| Membership::V6 {
+                group: LINK_GROUP.parse().expect("a group"),
+                index,
+            };
+            let on_s0 = v6(on(SERVER, "s0", 0).scope_id());
+            for asked in [
+                [by_address(0), by_address(1)],
+                [by_address(1), by_address(0)],
+                [v6(0), on_s0],
+            ] {
+                let socket = match asked[0].group() {
+                    IpAddr::V4(_) => CollectorUdpSocket::bind_v4(0),
+                    IpAddr::V6(_) => CollectorUdpSocket::bind_v6(0),
+                };
+                let socket = socket.expect("a collector binds");
+                let joined = || asked.map(|at| socket.join(at).map_err(|e| e.kind()));
+                assert_eq!(joined(), [Ok(()); 2], "{asked:?}");
+                remake_dual_link("");
+                remake_dual(1, &dual_route(1));
+                assert_eq!(joined(), [Ok(()); 2], "{asked:?}");
+                let in_use = [Err(io::ErrorKind::AddrInUse); 2];
+                assert_eq!(joined(), in_use, "{asked:?}");
             }
         }
 

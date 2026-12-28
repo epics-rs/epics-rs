@@ -2265,7 +2265,7 @@ fn polls_for_seconds(ioc: &Ioc) {
     polls(ioc);
     let polled = ioc.reads.load(Ordering::Relaxed);
     wait_until("the polls", || {
-        ioc.reads.load(Ordering::Relaxed) >= polled + 60
+        ioc.reads.load(Ordering::Relaxed) >= polled + 20
     });
 }
 

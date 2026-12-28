@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
+use epics_libcom_rs::runtime::time::deadline_from_now;
+use fact_budget::FACT_BUDGET;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
 use super::a_piece_of_many_lines::{RECORDS, S, piece, with_ioc};
@@ -339,6 +341,7 @@ fn loses_nothing_behind_a_line_cut_in_two() {
         return;
     }
     with_ioc(P, "", async |ioc| {
+        let end = deadline_from_now(FACT_BUDGET);
         loop {
             caught_up(ioc);
             ioc.db_put("JOIN", "VAL", "0");
@@ -359,6 +362,7 @@ fn loses_nothing_behind_a_line_cut_in_two() {
                 takes(ioc, "11121314");
                 return;
             }
+            assert!(Instant::now() < end, "no try was over within a second");
         }
     });
 }

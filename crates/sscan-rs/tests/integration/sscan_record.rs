@@ -401,6 +401,163 @@ async fn centre_of_mass_moves_each_positioner_to_its_own_centre() {
     wait_until("M2 at its centre", || near("M2", 30.0)).await;
 }
 
+const LINEAR: u16 = 0;
+const TABLE: u16 = 1;
+const FLY: u16 = 2;
+const PEAK: u16 = 3;
+const VALLEY: u16 = 4;
+const RISING_EDGE: u16 = 5;
+const FALLING_EDGE: u16 = 6;
+const CENTRE: u16 = 7;
+const FEATURES: [u16; 5] = [PEAK, VALLEY, RISING_EDGE, FALLING_EDGE, CENTRE];
+
+/// Where the detector data has its feature: at the middle point, since the
+/// smoothing pulls a centre of mass to the middle.
+const AT: usize = 6;
+const POINTS: usize = 13;
+
+/// The positioners of [`features`]: start and end, and where they stand
+/// before the scan. The second and the fourth are relative.
+const AXES: [(f64, f64, f64); 4] = [
+    (100.0, 112.0, 20.0),
+    (-6.0, 6.0, 50.0),
+    (0.0, 24.0, 30.0),
+    (12.0, -24.0, 70.0),
+];
+
+/// Positioner `i`'s place at point `j`, without the start of a relative one.
+fn planned(i: usize, j: usize, mode: u16) -> f64 {
+    let (first, last, _) = AXES[i];
+    let at = first + j as f64 * (last - first) / (POINTS - 1) as f64;
+    if mode == TABLE { 2.0 * at + 1.0 } else { at }
+}
+
+/// A scan `S` of [`AXES`].
+fn features(fields: &str) -> String {
+    let axes = AXES.iter().zip(1..).map(|((first, last, _), n)| {
+        let relative = if n % 2 == 0 { "RELATIVE" } else { "ABSOLUTE" };
+        format!(
+            r#"field(P{n}PV, "X{n}") field(P{n}SP, "{first}") field(P{n}EP, "{last}") field(P{n}AR, "{relative}")
+"#
+        )
+    });
+    let axes: String = axes.collect();
+    let motors: String = (1..=4)
+        .map(|n| format!("record(ao, \"X{n}\") {{}}\n"))
+        .collect();
+    format!(
+        r#"{motors}
+record(sscan, "S") {{
+  field(MPTS, "{POINTS}") field(NPTS, "{POINTS}") field(REFD, "1")
+  {axes} {fields}
+}}"#
+    )
+}
+
+/// Runs `S` from [`AXES`]'s places and has where each motor ends.
+async fn ends(db: &PvDatabase, mode: u16, feature: u16) -> [f64; 4] {
+    for (i, (_, _, stood)) in AXES.iter().enumerate() {
+        let n = i + 1;
+        put_field(db, &format!("X{n}"), "VAL", EpicsValue::Double(*stood)).await;
+        wait_until("the start place seen", || {
+            f64_of(db, &format!("S.P{n}CV")) == *stood
+        })
+        .await;
+        put(db, &format!("S.P{n}SM"), EpicsValue::Enum(mode)).await;
+        let table: Vec<f64> = (0..POINTS).map(|j| planned(i, j, TABLE)).collect();
+        put(
+            db,
+            &format!("S.P{n}PA"),
+            EpicsValue::DoubleArray(table.into()),
+        )
+        .await;
+    }
+    put(db, "S.PASM", EpicsValue::Enum(feature)).await;
+    start(db, "S").await;
+    finished(db, "S").await;
+    assert_eq!(f64_of(db, "S.CPT"), POINTS as f64);
+    ["X1", "X2", "X3", "X4"].map(|motor| f64_of(db, motor))
+}
+
+fn assert_near(ends: [f64; 4], places: [f64; 4], case: &str) {
+    let near = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-4;
+    let all = ends.iter().zip(&places).all(near);
+    assert!(all, "{case}: {ends:?}, not {places:?}");
+}
+
+/// The after-scan move goes to a place of the motor: where the feature was
+/// driven to, or where an encoder saw it, and never to the seconds of a
+/// `time` readback.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_goes_to_no_readback_of_the_time() {
+    const DETECTOR: &str = r#"
+record(calc, "K") { field(CALC, "VAL+1") field(FLNK, "ENCODER") }
+record(calc, "ENCODER") { field(INPA, "K") field(CALC, "300+3*A") field(FLNK, "G") }
+record(calc, "G") { field(INPA, "K") field(CALC, "EXP(-(A-6)*(A-6)/2)") field(FLNK, "E") }
+record(calc, "E") { field(INPA, "K") field(CALC, "1/(1+EXP(6-A))") field(FLNK, "FEATURE") }
+record(ao, "OF") {}
+record(calc, "FEATURE") {
+  field(INPA, "G") field(INPB, "E") field(INPC, "OF")
+  field(CALC, "C=4?-A:C=5?B:C=6?-B:A")
+}
+"#;
+    let scan = features(
+        r#"field(R1PV, "time") field(R3PV, "ENCODER") field(R4PV, "time")
+           field(D01PV, "FEATURE") field(T1PV, "K.PROC")"#,
+    );
+    let db = ioc(&format!("{DETECTOR}{scan}")).await;
+    connected(
+        &db,
+        "S",
+        &["P1NV", "P2NV", "P3NV", "P4NV", "R3NV", "D01NV", "T1NV"],
+    )
+    .await;
+    for mode in [LINEAR, TABLE, FLY] {
+        for feature in FEATURES {
+            for acquire in 0..3 {
+                put(&db, "S.ACQM", EpicsValue::Enum(acquire)).await;
+                put(&db, "K.VAL", EpicsValue::Double(-1.0)).await;
+                put(&db, "OF", EpicsValue::Double(f64::from(feature))).await;
+                let ends = ends(&db, mode, feature).await;
+                let place = |i| planned(i, AT, mode);
+                let encoder = |j: usize| 300.0 + 3.0 * j as f64;
+                let places = [place(0), 50.0 + place(1), encoder(AT), 70.0 + place(3)];
+                let case = format!("mode {mode}, feature {feature}, ACQM {acquire}");
+                assert_near(ends, places, &case);
+                // The plots stay on the axis they have.
+                for time in ["S.P1RA", "S.P4RA"] {
+                    let times = arr(&db, time, POINTS);
+                    assert!(times.iter().all(|t| (0.0..9.0).contains(t)), "{times:?}");
+                }
+                let relative: Vec<f64> = (0..POINTS).map(|j| 50.0 + planned(1, j, mode)).collect();
+                assert_eq!(arr(&db, "S.P2RA", POINTS), relative, "{case}");
+                let encoders: Vec<f64> = (0..POINTS).map(encoder).collect();
+                assert_eq!(arr(&db, "S.P3RA", POINTS), encoders, "{case}");
+            }
+        }
+    }
+}
+
+/// A readback that cannot be read names no place: the motor goes to where the
+/// feature was driven to, not to the reading of some point before it. A
+/// positioner without a PV shows its axis, the point number, as C's does.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_goes_to_no_reading_that_failed() {
+    let db = ioc(r#"record(stringin, "TEXT") { field(VAL, "none") }
+record(sscan, "S") {
+  field(MPTS, "10") field(NPTS, "9")
+  field(P2PV, "M") field(P2SP, "-1") field(P2EP, "7") field(R2PV, "TEXT")
+  field(D01PV, "PEAK") field(T1PV, "PEAK.PROC") field(PASM, "PEAK POS")
+}"#)
+    .await;
+    connected(&db, "S", &["P2NV", "R2NV", "D01NV", "T1NV"]).await;
+    start(&db, "S").await;
+    finished(&db, "S").await;
+    assert_eq!(arr(&db, "S.P2RA", 9), [0.0; 9]);
+    assert!((f64_of(&db, "M") - 3.0).abs() < 1e-9);
+    assert_eq!(f64_of(&db, "S.P1DV"), 4.0);
+}
+
 /// An array detector's data is read with a get the scan waits for. C counts
 /// the get only when queueing it fails, so the scan reads whatever the
 /// link's monitor last delivered.

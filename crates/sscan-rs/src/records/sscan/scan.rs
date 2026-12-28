@@ -530,8 +530,10 @@ impl SscanRecord {
         let cpt = self.cpt.max(0) as usize;
         let fill = self.fill();
         for i in 0..NUM_POS {
+            let mut seen = None;
             if self.nv[R1_IN + i] == PV_OK {
-                if let Some(v) = self.input_get1(own, R1_IN + i, DbFieldType::Double) {
+                seen = self.input_get1(own, R1_IN + i, DbFieldType::Double);
+                if let Some(v) = seen {
                     self.pos[i].r_cv = v;
                 }
             } else if self.lpvt[R1_IN + i].ts {
@@ -558,6 +560,15 @@ impl SscanRecord {
             }
             if let Some(slot) = self.pos_buf[i][fill].get_mut(cpt) {
                 *slot = self.pos[i].r_cv;
+            }
+            let q = &self.pos[i];
+            let place = seen.unwrap_or_else(|| match cpt.checked_sub(1) {
+                _ if !self.fly_mode(i) || !self.flying => q.dv,
+                Some(prev) => self.place[i][prev] + q.si,
+                None => q.driven_to(q.sp).unwrap_or(q.dv),
+            });
+            if let Some(slot) = self.place[i].get_mut(cpt) {
+                *slot = place;
             }
         }
 
@@ -690,7 +701,10 @@ impl SscanRecord {
                 for (j, x) in self.pos_buf[i][fill][..npts].iter_mut().enumerate() {
                     *x = sp + j as f64 * si;
                 }
+            } else {
+                continue;
             }
+            self.place[i][..npts].copy_from_slice(&self.pos_buf[i][fill][..npts]);
         }
 
         let add = self.acqm == ACQM_ADD || (self.acqm == ACQM_ACC && self.prev_acqm == ACQM_ACC);
@@ -853,7 +867,7 @@ impl SscanRecord {
         match self.pasm {
             pasm::RISING_EDGE | pasm::FALLING_EDGE | pasm::PEAK | pasm::VALLEY => {
                 if matches!(self.pasm, pasm::RISING_EDGE | pasm::FALLING_EDGE) {
-                    let pbuf = &self.pos_buf[first][fill];
+                    let pbuf = &self.place[first];
                     let mut deriv = ddata.clone();
                     let mut i = 1;
                     while i + 1 < cpt {
@@ -897,9 +911,16 @@ impl SscanRecord {
                 }
                 found = mark.is_some_and(|m| m < cpt);
                 for i in 0..self.val_pos {
+                    // A positioner without a PV is moved nowhere: its DV
+                    // shows its axis.
+                    let places = if self.nv[i] == NO_PV {
+                        &self.pos_buf[i][fill]
+                    } else {
+                        &self.place[i]
+                    };
                     let q = &mut self.pos[i];
                     q.dv = match mark {
-                        Some(m) if found => self.pos_buf[i][fill][m],
+                        Some(m) if found => places[m],
                         _ => q.start.unwrap_or(q.dv),
                     };
                 }
@@ -913,7 +934,7 @@ impl SscanRecord {
                     if self.nv[j] != PV_OK {
                         continue;
                     }
-                    let pbuf = &self.pos_buf[j][fill];
+                    let pbuf = &self.place[j];
                     let (mut sum1, mut sum2) = (0.0f64, 0.0f64);
                     for i in 1..cpt {
                         let mut d = pbuf[i] - pbuf[i - 1];

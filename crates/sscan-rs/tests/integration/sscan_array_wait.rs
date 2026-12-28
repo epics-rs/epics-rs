@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use epics_base_rs::error::CaResult;
+use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::task::{sleep, timeout};
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::database::{
@@ -29,6 +29,7 @@ struct Remote {
     /// The element counts of the gets not answered yet.
     out: Arc<Mutex<Vec<u32>>>,
     fails: Mutex<usize>,
+    puts: Mutex<usize>,
     connection: Mutex<Option<ConnectionHandler>>,
 }
 
@@ -39,6 +40,7 @@ impl Remote {
             open: watch::channel(true).0,
             out: Arc::default(),
             fails: Mutex::new(0),
+            puts: Mutex::new(0),
             connection: Mutex::new(None),
         }
     }
@@ -48,6 +50,32 @@ impl Remote {
         async move {
             let _ = open.wait_for(|open| *open).await;
         }
+    }
+
+    fn connects(&self) {
+        self.is(Connection::Connected(Connect {
+            native_type: DbFieldType::Double,
+            element_count: 3,
+            access: (true, true),
+        }));
+    }
+
+    /// What is out fails with it.
+    fn disconnects(&self, out: usize) {
+        *self.fails.lock().unwrap() = out;
+        self.is(Connection::Disconnected);
+        self.release();
+    }
+
+    fn is(&self, connection: Connection) {
+        self.connection.lock().unwrap().as_ref().unwrap()(connection);
+    }
+
+    fn fails(&self) -> bool {
+        let mut fails = self.fails.lock().unwrap();
+        let failed = *fails > 0;
+        *fails -= usize::from(failed);
+        failed
     }
 
     fn hold(&self) {
@@ -83,12 +111,8 @@ impl ClientChannel for Channel {
         &self,
         handler: ConnectionHandler,
     ) -> Result<ClientSubscription, String> {
-        handler(Connection::Connected(Connect {
-            native_type: DbFieldType::Double,
-            element_count: 3,
-            access: (true, true),
-        }));
         *self.0.connection.lock().unwrap() = Some(handler);
+        self.0.connects();
         Ok(ClientSubscription::new(()))
     }
 
@@ -104,9 +128,7 @@ impl ClientChannel for Channel {
         IssuedGet::Pending(Box::pin(async move {
             opened.await;
             remote.out.lock().unwrap().clear();
-            let mut fails = remote.fails.lock().unwrap();
-            if *fails > 0 {
-                *fails -= 1;
+            if remote.fails() {
                 return Err("ECA_GETFAIL".into());
             }
             let value = remote.value.lock().unwrap()[..count as usize].to_vec();
@@ -130,9 +152,14 @@ impl ClientChannel for Channel {
     }
 
     async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
-        let opened = self.0.opened();
+        let remote = self.0.clone();
+        *remote.puts.lock().unwrap() += 1;
+        let opened = remote.opened();
         Ok(Some(Box::pin(async move {
             opened.await;
+            if remote.fails() {
+                return Err(CaError::Disconnected.to_string());
+            }
             Ok(())
         })))
     }
@@ -187,8 +214,6 @@ const ARRAY_READ_WAIT: f64 = 2.0;
 const ARRAY_GET_CALLBACK_WAIT: f64 = 3.0;
 const SAVE_DATA_WAIT: f64 = 5.0;
 const RECORD_SCALAR_DATA: f64 = 15.0;
-/// What a lost detector's `NV` shows.
-const PV_NO_READ: f64 = 2.0;
 
 const W: [f64; 3] = [7.0, 6.0, 5.0];
 const NOTHING: [f64; 3] = [0.0; 3];
@@ -329,6 +354,11 @@ record(sscan, "S") {{
                 Process => self.db.process_record("S").await.unwrap(),
             }
         }
+    }
+
+    async fn waits_for(&self, link: &str) {
+        let waits = format!("Waiting for {link} to connect");
+        self.until(&waits, || self.message() == waits).await;
     }
 
     /// A client's put-callback of 1 to EXSC.
@@ -680,24 +710,109 @@ async fn a_renamed_detector_takes_no_late_answer() {
     }
 }
 
-/// A detector that disconnects while its array is out does not hold the scan,
-/// nor the other detectors' arrays.
+/// A detector that disconnects while its array is out and is not back in time
+/// does not hold the scan any longer, nor the other detectors' arrays.
 #[epics_base_rs::epics_test]
 async fn a_detector_lost_in_the_final_get_does_not_hold_the_scan() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
     for scan in SCANS {
-        println!("{scan:?}");
         let mut ioc = Ioc::new(scan).await;
         let client = ioc.scan_to_the_final_get().await;
-        *ioc.detector().fails.lock().unwrap() = 1;
-        ioc.detector().connection.lock().unwrap().as_ref().unwrap()(Connection::Disconnected);
-        ioc.reached(&format!("D0{}NV", ioc.detectors), PV_NO_READ)
-            .await;
-        ioc.detector().release();
+        ioc.detector().disconnects(1);
+        held.push((scan, ioc, client));
+    }
+    for (scan, mut ioc, client) in held {
+        println!("{scan:?}");
         ioc.ends(client).await;
+        assert_eq!(ioc.number("ALRT"), 1.0);
         for n in 1..ioc.detectors {
             assert_eq!(ioc.array(n), W);
         }
         assert_eq!(ioc.array(ioc.detectors), NOTHING);
+    }
+}
+
+/// An array detector lost in a point is waited for where its array is read.
+#[epics_base_rs::epics_test]
+async fn an_array_detector_lost_in_a_point_holds_only_its_array() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
+    for back in [true, false] {
+        for scan in SCANS {
+            let mut ioc = Ioc::new(scan).await;
+            let client = ioc.scan_to_the_first_get().await;
+            ioc.detector().disconnects(1);
+            ioc.waits_for(&format!("D0{}PV", ioc.detectors)).await;
+            assert_ne!(ioc.number("CPT"), 0.0);
+            if back {
+                ioc.detector().connects();
+            }
+            held.push((back, scan, ioc, client));
+        }
+    }
+    for (back, scan, mut ioc, client) in held {
+        println!("{scan:?} {back}");
+        ioc.ends(client).await;
+        assert_eq!(ioc.message(), "SCAN Complete");
+        assert_eq!(ioc.number("ALRT") == 0.0, back);
+        for n in 1..ioc.detectors {
+            assert_eq!(ioc.array(n), W);
+        }
+        let last = if back { W } else { NOTHING };
+        assert_eq!(ioc.array(ioc.detectors), last);
+        assert_eq!(*ioc.remote("A").puts.lock().unwrap(), 1);
+    }
+}
+
+/// The arrays are read behind a lost trigger too, which is put again when it
+/// is back.
+#[epics_base_rs::epics_test]
+async fn a_lost_array_trigger_leaves_the_arrays_to_be_read() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
+    for (put, back) in [(0, true), (0, false), (1, true), (1, false)] {
+        for scan in SCANS {
+            let mut ioc = Ioc::new(scan).await;
+            let client = if put == 0 {
+                let client = ioc.scan_to_the_first_get().await;
+                ioc.remote("A").disconnects(0);
+                ioc.detector().release();
+                client
+            } else {
+                ioc.remote("A").hold();
+                let client = ioc.scan().await;
+                ioc.reached("DSTATE", ARRAY_READ_WAIT).await;
+                ioc.remote("A").disconnects(1);
+                client
+            };
+            ioc.waits_for("A1PV").await;
+            if back {
+                ioc.remote("A").connects();
+            }
+            held.push((put, back, scan, ioc, client));
+        }
+    }
+    for (put, back, scan, mut ioc, client) in held {
+        println!("{scan:?} {put} {back}");
+        ioc.ends(client).await;
+        let end = if back {
+            ("SCAN Complete", 0.0)
+        } else {
+            ("Array trigger A1PV lost", 1.0)
+        };
+        assert_eq!((&*ioc.message(), ioc.number("ALRT")), end);
+        ioc.arrays_are(W);
+        assert_eq!(
+            *ioc.remote("A").puts.lock().unwrap(),
+            put + usize::from(back)
+        );
     }
 }
 

@@ -175,11 +175,16 @@ impl Reader {
                 None => more.push(command),
             }
         }
-        self.client.send(&echo(b"last"));
+        let last = echo(b"last");
+        self.client.send(&last);
         loop {
             let (command, body) = self.client.next();
-            if command == Command::Echo.code() && body == b"last" {
-                return more;
+            if command == Command::Echo.code() {
+                if body == b"last" {
+                    return more;
+                }
+                // While this answer waited, `last` got none.
+                self.client.send(&last);
             }
             more.push(command);
         }

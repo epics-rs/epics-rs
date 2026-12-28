@@ -889,9 +889,9 @@ async fn a_silent_wait_time_is_the_last_one() {
     )
     .await;
     let silent = Hold::of(&there, "F:f:WaitTime");
+    let since = std::time::Instant::now();
     put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
     assert!(once(async || string_of(&f.ioc, "F:o2").await == "in").await);
-    let since = std::time::Instant::now();
     assert!(once(async || string_of(&f.ioc, "F:o1").await == "out").await);
     // Ten seconds for the get, and the five.
     assert!(since.elapsed() > Duration::from_secs(14));

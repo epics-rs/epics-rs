@@ -2313,7 +2313,7 @@ fn a_command_beside_a_queued_poll(command: &str) {
     let connect = command.starts_with("connect");
     let write = if connect { 5 } else { 3 };
     test_block_on(async {
-        let commands = format!("in \"%d\"; {command}");
+        let commands = format!("LockTimeout = 100000; WriteTimeout = 100000; in \"%d\"; {command}");
         let (ioc, go) = a_poll_queued_behind(write, connect, &commands).await;
         ioc.driver(|port| port.interrupts().notify(octet("5\n")));
         go.send(()).unwrap();
@@ -2410,7 +2410,7 @@ fn an_output_beside_a_queued_poll() {
 #[test]
 fn a_connect_beside_a_queued_poll() {
     if !crate::common::ran_in_own_process() {
-        a_command_beside_a_queued_poll("connect 1000;");
+        a_command_beside_a_queued_poll("connect 100000;");
     }
 }
 

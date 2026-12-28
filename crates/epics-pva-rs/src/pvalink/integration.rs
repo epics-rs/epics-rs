@@ -273,6 +273,18 @@ impl PvaLinkResolver {
         }
     }
 
+    /// One whose links run on `client`.
+    #[cfg(test)]
+    pub(super) fn on_client(
+        reactor: epics_base_rs::runtime::task::Reactor,
+        client: crate::client_native::context::PvaClient,
+    ) -> Self {
+        let mut resolver = Self::new(reactor);
+        resolver.registry = Arc::new(PvaLinkRegistry::with_client(client));
+        resolver.opener.registry = resolver.registry.clone();
+        resolver
+    }
+
     /// Attach the database handle the B3 scan-on-update pass
     /// uses to process owning records. Called by
     /// [`install_pvalink_resolver`].

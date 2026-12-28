@@ -5,7 +5,8 @@ use super::tests::new_link;
 use super::*;
 
 use epics_base_rs::runtime::sync::mpsc;
-use epics_base_rs::server::database::LinkRef;
+use epics_base_rs::server::database::{LinkHolder, LinkPutOp, LinkRef, LinkSet};
+use epics_base_rs::types::EpicsValue;
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
@@ -19,7 +20,7 @@ use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
 };
-use crate::pvalink::LinkDirection;
+use crate::pvalink::{LinkDirection, PvaLinkResolver};
 use crate::pvdata::encode::encode_type_desc;
 use fact_budget::FACT_BUDGET;
 
@@ -2037,5 +2038,30 @@ async fn a_create_waits_for_an_older_put_of_another_channel_for_the_timeout() {
             let expected = [(A, Step::Init), (B, Step::Create)];
             bench.server.read_of(expected).await;
         }
+    }
+}
+
+/// The client's second sweep takes a channel that nobody holds. A link that
+/// only puts holds its own between its puts, however far apart they are.
+#[epics_macros_rs::epics_test]
+async fn a_link_keeps_its_channel_between_its_puts() {
+    let mut server = Server::start(true);
+    let client = PvaClient::builder().server_addr(server.addr);
+    let client = client.timeout(NEVER).build();
+    let links = PvaLinkResolver::on_client(crate::test_reactor(), client.clone());
+    let link = LinkRef::new(b"T0?retry=true", Box::leak(Box::default()));
+    links.ioc_building();
+    LinkSet::open_link(&links, LinkHolder::new("ao", b"SRC", "OUT"), link);
+    links.ioc_built();
+    let first = [(NO_PV, Step::Login), (A, Step::Create)];
+    for (value, opens) in [(1.0, &first[..]), (2.0, &[])] {
+        let put = links.put_value(link, EpicsValue::Double(value), LinkPutOp::Plain);
+        put.await.unwrap();
+        for step in opens.iter().copied().chain(STEPS.map(|step| (A, step))) {
+            let [request] = server.read_of([step]).await;
+            server.answer(&request);
+        }
+        server.read_of([(A, Step::Destroy)]).await;
+        client.cache_clear("").await;
     }
 }

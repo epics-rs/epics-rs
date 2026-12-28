@@ -41,6 +41,7 @@ pub(super) const LONG: usize = 96 << 20;
 
 /// A port that calls `HELLO` back inside an asynInt32 write of 1, by another
 /// thread inside the first of 2, and `4` by another thread inside each of 4;
+/// event 8 inside each new connection;
 /// `GOOD` inside every octet write of `?` but the first; event 4 inside each of
 /// `E` but the first; `HELLO;` inside the read of its reply to `A;`. In its
 /// write of `R` every callback thread is given `REC` to take, and the read
@@ -96,7 +97,11 @@ impl PortDriver for Dev {
         if std::mem::take(&mut self.refuses) {
             return Err(gone(AsynStatus::Error));
         }
+        let anew = !self.base.is_connected();
         self.base.set_addr_connected(user.addr, true);
+        if anew {
+            self.base.interrupts.notify(event(8));
+        }
         Ok(())
     }
     fn write_octet(&mut self, _: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {

@@ -1778,7 +1778,7 @@ fn an_init_that_disconnects() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "p { in \"%s\"; @init { out \"I\"; disconnect; wait 200; out \"J\"; } }";
+    let protocol = "p { in \"%s\"; @init { out \"I\"; disconnect; event(8) 100000; out \"J\"; } }";
     with_ioc(IO_INTR, protocol, async |ioc| {
         sent(ioc, "I J");
         ioc.driver(reconnect);
@@ -2104,11 +2104,12 @@ fn a_run_that_disconnects_before_the_init() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let run = "out \"G\"; event(4) 100000; disconnect; wait 300; out \"E\";";
+    let run = "out \"G\"; event(4) 100000; disconnect; event(8) 100000; out \"E\";";
     let protocol = format!("p {{ {run} @init {{ out \"I\"; }} }}");
     with_ioc(PASSIVE, &protocol, async |ioc| {
         ioc.put("REC", "PROC", "1");
         sent(ioc, "I G");
+        waits_for_the_event(ioc);
         ioc.driver(reconnect);
         go_on(ioc);
         sent(ioc, "I G E I");
@@ -2223,7 +2224,7 @@ fn an_init_that_resets_the_device() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "p { in \"%s\"; @init { out \"DROP\"; wait 300; out \"J\"; } }";
+    let protocol = "p { in \"%s\"; @init { out \"DROP\"; event(8) 100000; out \"J\"; } }";
     with_ioc(IO_INTR, protocol, async |ioc| {
         sent(ioc, "DROP J DROP J");
         polls(ioc);

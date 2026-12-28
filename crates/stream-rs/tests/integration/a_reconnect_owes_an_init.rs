@@ -3777,10 +3777,9 @@ fn hears_in_a_read_without_end(
     });
 }
 
-/// As one that was I/O Intr does.
+/// The end of its I/O Intr run processes the record.
 fn asks_as_it_hears(ioc: &Ioc) {
     ioc.db_put("REC", "SCAN", "Passive");
-    ioc.put("REC", "PROC", "1");
 }
 
 fn a_line_at_a_driver_that_never_times_out(ends: Ends) {

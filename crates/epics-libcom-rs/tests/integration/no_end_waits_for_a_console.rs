@@ -25,7 +25,7 @@ const PAGE: i32 = 4096;
 fn lines(held: &str) -> (usize, usize) {
     match held {
         "slow" | "late" | "flood" => (18, 99),
-        _ => (600, 999),
+        _ => (120, 4999),
     }
 }
 
@@ -325,15 +325,8 @@ fn a_read_console_has_every_line_before_the_end() {
     if own_process::is_child() {
         end_as_told();
     }
-    let ends: Vec<_> = (ENDS.iter())
-        .flat_map(|end| {
-            [
-                (*end, "", true),
-                (*end, "record", true),
-                (*end, "record", false),
-            ]
-        })
-        .map(|(end, held, pipe)| {
+    for end in ENDS {
+        let read = [("", true), ("record", true), ("record", false)].map(|(held, pipe)| {
             let (reader, (file, console)) = if pipe {
                 let (reader, console) = small_pipe();
                 (Some(reader), (None, console))
@@ -366,10 +359,10 @@ fn a_read_console_has_every_line_before_the_end() {
                     count(&text, record);
                 }
             })
-        })
-        .collect();
-    for end in ends {
-        end.join().unwrap();
+        });
+        for console in read {
+            console.join().unwrap();
+        }
     }
 }
 

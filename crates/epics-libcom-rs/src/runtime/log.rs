@@ -3805,6 +3805,75 @@ mod tests {
         assert!(find_file(file.as_raw_fd()) && !find_file(pipe.as_raw_fd()));
     }
 
+    /// Whether a wait goes on for a write to `fd` that has stood for `seconds`.
+    fn waits(fd: i32, seconds: u64, give_up: Option<Instant>, last: bool) -> bool {
+        let since = Instant::now().checked_sub(Duration::from_secs(seconds));
+        *errlog_pvt().write.lock() = Some(Write {
+            fd: Some(fd),
+            unread: unread(fd),
+            since: since.unwrap(),
+        });
+        errlog_pvt().patience(give_up, last).is_some()
+    }
+
+    /// Boundary: every kind of console, known from the worker's own write to it.
+    #[cfg(all(unix, not(target_os = "rtems")))]
+    #[test]
+    fn only_a_file_has_longer_once_the_worker_has_written_to_it() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::ptr::null_mut;
+        const CONSOLES: &str = "EPICS_RS_TEST_CONSOLES";
+        if !own_process::is_child() {
+            for consoles in ["file terminal", "pipe socket"] {
+                assert!(own_process::rerun_with_env(&[(CONSOLES, consoles)]));
+            }
+            return;
+        }
+        let consoles = std::env::var(CONSOLES).unwrap();
+        let streams = [(1, LogStream::Stdout), (2, LogStream::Stderr)];
+        for ((fd, to), kind) in streams.into_iter().zip(consoles.split(' ')) {
+            // The reader is dropped first: the last close of a terminal can wait
+            // for a reader to take what was written.
+            let (console, _reader): (OwnedFd, Option<OwnedFd>) = match kind {
+                "file" => (tempfile::tempfile().unwrap().into(), None),
+                "pipe" => {
+                    let (reader, writer) = std::io::pipe().unwrap();
+                    (writer.into(), Some(reader.into()))
+                }
+                "socket" => {
+                    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+                    (writer.into(), Some(reader.into()))
+                }
+                _ => {
+                    let (mut master, mut slave) = (0, 0);
+                    let (name, mode, size) = (null_mut(), null_mut(), null_mut());
+                    // SAFETY: openpty fills both descriptors, which are ours.
+                    unsafe {
+                        assert_eq!(libc::openpty(&mut master, &mut slave, name, mode, size), 0);
+                        (
+                            OwnedFd::from_raw_fd(slave),
+                            Some(OwnedFd::from_raw_fd(master)),
+                        )
+                    }
+                }
+            };
+            // SAFETY: plain calls on this process's own descriptors.
+            let harness = unsafe {
+                let harness = libc::dup(fd);
+                libc::dup2(console.as_raw_fd(), fd);
+                harness
+            };
+            let queued = log_line(to, "a line\n".into());
+            let written = errlog_pvt().flush(None);
+            let waited = [0, 1, 6].map(|seconds| waits(fd, seconds, None, false));
+            *errlog_pvt().write.lock() = None;
+            // SAFETY: as above.
+            unsafe { libc::dup2(harness, fd) };
+            assert!(queued && written, "{kind}");
+            assert_eq!(waited, [true, kind == "file", false], "{kind}");
+        }
+    }
+
     #[test]
     fn a_file_has_longer_than_a_console_with_a_reader() {
         if own_process::rerun_with_env::<&str>(&[]) {
@@ -3812,15 +3881,6 @@ mod tests {
         }
         FILES[0].set(true).unwrap();
         let errlog = errlog_pvt();
-        let waits = |fd, seconds, give_up, last| {
-            let since = Instant::now().checked_sub(Duration::from_secs(seconds));
-            *errlog.write.lock() = Some(Write {
-                fd: Some(fd),
-                unread: unread(fd),
-                since: since.unwrap(),
-            });
-            errlog.patience(give_up, last).is_some()
-        };
         assert!(waits(2, 1, None, false), "the file system still answers");
         FILES[1].set(false).unwrap();
         let soon = Some(deadline_from_now(LAST_LINES));
@@ -3832,12 +3892,15 @@ mod tests {
         assert!(!waits(1, 1, Some(Instant::now()), true));
 
         assert!(!waits(1, 6, None, false));
+        assert!(!errlog.flush(None));
+        let last = Some(deadline_from_now(fact_budget::FACT_BUDGET));
+        assert!(errlog.flush(last), "the last wait outlasts the write");
         let asked = Instant::now();
         assert!(!errlog.write_after_exit(LogStream::Stdout, Message::Bytes(&[b"late\n"])));
         assert!(asked.elapsed() < STALLED_AFTER, "{:?}", asked.elapsed());
 
         errlog_exit_handler();
-        assert!(*errlog.stopped.lock(), "the last wait outlasts the write");
+        assert!(*errlog.stopped.lock(), "so does the exit handler's");
     }
 
     /// Boundary: errlog's worker has ended, and writes nothing more for `std`.

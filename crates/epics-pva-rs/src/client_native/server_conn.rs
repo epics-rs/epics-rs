@@ -1924,6 +1924,12 @@ impl ServerConn {
         }
     }
 
+    /// How many requests have a place in its line.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> usize {
+        self.line().places().len()
+    }
+
     pub(super) fn line(&self) -> &Arc<Line> {
         &self.circuit.line
     }

@@ -949,8 +949,11 @@ async fn a_channel_the_server_ends_takes_the_request_that_waits() {
     for step in STEPS {
         let mut bench = up(2, NEVER).await;
         let (a, b) = bench.waiting_at(step).await;
+        let (server, _) = bench.channel(B).await.try_get_active().unwrap();
+        let places = server.places();
         bench.server.destroy(B);
-        b.woken().await;
+        // A wake may be a late one of the reply before.
+        until("end", || server.places() < places).await;
         let a = a.let_go();
         bench.finish(A, step).await;
         done(a).await;

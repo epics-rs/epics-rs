@@ -329,10 +329,9 @@ impl SscanRecord {
         let (faze, dstate) = (self.faze, self.dstate);
         match self.step()? {
             Step::Point => (faze != faze::MOVE_MOTORS).then_some((faze::MOVE_MOTORS, dstate)),
-            Step::Arrays if !cut => (dstate == dstate::ARRAY_GET_CALLBACK_WAIT)
-                .then_some((faze, dstate::ARRAY_READ_WAIT)),
+            Step::Arrays => (cut || dstate != dstate::TRIG_ARRAY_READ)
+                .then_some((faze, dstate::TRIG_ARRAY_READ)),
             _ if !cut => None,
-            Step::Arrays => Some((faze, dstate::TRIG_ARRAY_READ)),
             Step::Start => Some((faze::BEFORE_SCAN, dstate)),
             Step::Return => Some((faze::RETRACE_MOVE, dstate)),
             Step::AfterScan => Some((faze::AFTER_SCAN_DO, dstate)),

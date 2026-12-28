@@ -613,6 +613,47 @@ fn each_step_is_taken_anew_three_times() {
     });
 }
 
+/// The IOC of an array that was lost behind its trigger may have started anew
+/// since, without what that trigger brought.
+#[test]
+fn an_array_lost_behind_its_trigger_is_triggered_once_more() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "2") field(D01PV, "d") field(A1PV, "C") field(ACQT, "1D ARRAY")
+          field(FLNK, "RUNS")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    with_started(Server::start(None), async |server| {
+        server.array("d", 2);
+        let ioc = Ioc::new(server, RECORDS).await;
+        for nv in ["S.D01NV", "S.A1NV"] {
+            ioc.until(nv, |nv| nv == PV_OK).await;
+        }
+        for asked in [false, true] {
+            let runs = ioc.starts().await;
+            ioc.answers("d", 1.0).await;
+            drop(ioc.server.written("C").await);
+            if asked {
+                ioc.moves("C").await;
+                drop(ioc.server.read("d").await);
+            }
+            let stall = ioc.loses("d", "S.D01NV").await;
+            if !asked {
+                ioc.moves("C").await;
+            }
+            ioc.says("S", "Waiting for D01PV to connect").await;
+            drop(stall);
+            ioc.finds("d", "S.D01NV").await;
+            ioc.moves("C").await;
+            ioc.answers("d", 5.0).await;
+            ioc.until("RUNS", |n| n == runs).await;
+            assert_eq!(ioc.array("S.D01DA"), [5.0; 2], "asked: {asked}");
+            assert_eq!(ioc.get("S.ALRT"), 0.0);
+        }
+    });
+}
+
 /// The `WAIT` of a client that works on a point's trigger is not taken for
 /// the end of its work on the next one. A trigger that was cut off may have
 /// reached no client, and is not waited for.

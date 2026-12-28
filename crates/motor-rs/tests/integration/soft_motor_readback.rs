@@ -967,10 +967,11 @@ fn an_input_whose_server_sends_no_value_has_none() {
             circuit.segment(events.map(|(pv, value)| circuit.event(pv, value)));
         };
         let refuses = async |status: u32, behind: f64| {
-            let circuit = server.monitored("FDRB").await;
-            let events = INPUTS.map(|(_, pv)| circuit.refused_event(pv, status));
-            circuit.segment(events.into_iter().chain([circuit.event("B", behind)]));
-            drop(circuit);
+            {
+                let circuit = server.monitored("FDRB").await;
+                let events = INPUTS.map(|(_, pv)| circuit.refused_event(pv, status));
+                circuit.segment(events.into_iter().chain([circuit.event("B", behind)]));
+            }
             reach(&db, "behind", behind).await;
             heard().await;
         };

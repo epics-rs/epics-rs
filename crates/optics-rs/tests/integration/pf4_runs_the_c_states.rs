@@ -8,6 +8,7 @@ use crate::guarded_motor;
 use epics_base_rs::runtime::{select, task};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::server::event_queue::events_per_que;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
@@ -20,8 +21,9 @@ use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_SEARCH, CaHeader, ECA_N
 use epics_ca_rs::server::CaServer;
 use epics_seq_rs::c::CSrc;
 use epics_seq_rs::{
-    ChId, ChanCell, EfId, EventFn, ProgramVars, SeqChan, SeqProgram, SeqSs, SeqState, SeqThreadId,
-    SeqVar, SsFn, StateSet, VarModel, seq, seq_current_state, seq_stop,
+    ChId, ChanCell, EfId, EventFn, PrimType, ProgOptions, ProgramVars, SEQ_MAGIC, SeqChan,
+    SeqProgram, SeqSs, SeqState, SeqThreadId, SeqVar, SsFn, StateOptions, StateSet, VarModel,
+    nwords, seq, seq_current_state, seq_stop,
 };
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
@@ -76,11 +78,28 @@ fn seq_pf4(args: &str, ioc: &Arc<PvDatabase>) -> SeqThreadId {
     let prog = with_looks(
         &pf4,
         |env, trn, next| links_looks(state!("links").event_func, env, trn, next),
+        |env, trn, next| {
+            let mut chans = pf4.chan.iter();
+            let mono = chans.find(|ch| ch.var_name == "monoenergy").unwrap().ef_id;
+            let steps = env.ef_test(mono);
+            let fires = (state!("idle").event_func)(env, trn, next);
+            if steps && !env.ef_test(mono) {
+                FOLLOWS.comes();
+            }
+            fires
+        },
         |env| {
             let vars = env.var();
             let puts = vars.bankTo.get() != 0 || vars.energytimeout.get() > 0.0;
             idle_begins(env, puts || vars.bankctl.get() > 1);
-            look(|| state!("idle").entry_func.unwrap()(env))
+            let held = FOLLOWS.holds_one();
+            if held {
+                FOLLOWS.comes();
+            }
+            look(|| state!("idle").entry_func.unwrap()(env));
+            if held {
+                FOLLOWS.comes();
+            }
         },
         [
             told!("b1", takes_blade_1),
@@ -106,7 +125,8 @@ type CellOf<V> = fn(&V) -> &dyn ChanCell;
 fn with_looks<V>(
     prog: &'static SeqProgram<V>,
     links: EventFn<V>,
-    idle: SsFn<V>,
+    idle: EventFn<V>,
+    idle_begins: SsFn<V>,
     cells: [(&str, CellOf<V>); 3],
 ) -> &'static SeqProgram<V> {
     let chan = |ch: &'static SeqChan<V>| SeqChan {
@@ -119,10 +139,11 @@ fn with_looks<V>(
     let state = |st: &'static SeqState<V>| SeqState {
         event_func: match st.state_name {
             "links" => links,
+            "idle" => idle,
             _ => st.event_func,
         },
         entry_func: match st.state_name {
-            "idle" => Some(idle),
+            "idle" => Some(idle_begins),
             _ => st.entry_func,
         },
         ..*st
@@ -141,6 +162,112 @@ fn with_looks<V>(
         },
         ..*prog
     }))
+}
+
+/// A place where a thread waits while a test holds it there: how often it has
+/// come, and how many times it may go on.
+struct Stop(Mutex<(u32, u32)>, Condvar);
+
+/// The program before it follows the mono, and then before and after its look
+/// as `idle` begins again.
+static FOLLOWS: Stop = Stop::new();
+/// The events of all programs, at one of [`start_other`].
+static EVENTS: Stop = Stop::new();
+
+impl Stop {
+    const fn new() -> Self {
+        Stop(Mutex::new((0, u32::MAX)), Condvar::new())
+    }
+
+    fn comes(&self) {
+        let mut at = self.0.lock().unwrap();
+        at.0 += 1;
+        let n = at.0;
+        drop(self.1.wait_while(at, |at| n > at.1).unwrap());
+    }
+
+    fn holds(&self) {
+        *self.0.lock().unwrap() = (0, 0);
+    }
+
+    fn holds_one(&self) -> bool {
+        let at = self.0.lock().unwrap();
+        at.0 > 0 && at.1 < u32::MAX
+    }
+
+    fn lets(&self, times: u32) {
+        self.0.lock().unwrap().1 = times;
+        self.1.notify_all();
+    }
+
+    async fn has_come(&self, times: u32) {
+        let come = async || self.0.lock().unwrap().0 >= times;
+        assert!(once(come, true).await);
+    }
+}
+
+#[derive(Clone)]
+struct OtherVars(SeqVar<f64>);
+
+impl ProgramVars for OtherVars {
+    fn zeroed() -> Self {
+        OtherVars(SeqVar::new(0.0))
+    }
+}
+
+/// Another program of the IOC, once its monitors of `PF:other0` to the `n`th
+/// have come.
+async fn start_other(ioc: &Arc<PvDatabase>, n: u32) -> SeqThreadId {
+    static HEARD: Mutex<bool> = Mutex::new(false);
+    let chan = |i: u32| SeqChan::<OtherVars> {
+        ch_name: Some(format!("PF:other{i}").leak()),
+        var: |vars| {
+            EVENTS.comes();
+            &vars.0
+        },
+        var_name: "other",
+        var_type: PrimType::Double,
+        count: 1,
+        event_num: n + 1 + i,
+        ef_id: EfId(1 + i),
+        monitored: true,
+        queue_size: 0,
+        queue_index: 0,
+    };
+    let state = SeqState {
+        state_name: "watches",
+        action_func: |_, _, _| (),
+        event_func: |env, _, _| {
+            let mut flags = (1..=env.pv_channel_count()).map(EfId);
+            *HEARD.lock().unwrap() = flags.all(|ef| env.ef_test(ef));
+            false
+        },
+        entry_func: None,
+        exit_func: None,
+        event_mask: vec![!0; nwords(2 * n)].leak(),
+        options: StateOptions::new(0),
+    };
+    let ss = SeqSs {
+        ss_name: "other",
+        states: vec![state].leak(),
+    };
+    let prog = SeqProgram {
+        magic: SEQ_MAGIC,
+        prog_name: "other",
+        chan: (0..n).map(chan).collect::<Vec<_>>().leak(),
+        ss: vec![ss].leak(),
+        vars: VarModel::Reentrant,
+        params: "",
+        num_ev_flags: n,
+        options: ProgOptions::new(0),
+        init_func: |_| (),
+        entry_func: None,
+        exit_func: None,
+        num_queues: 0,
+    };
+    let tid = seq(Box::leak(Box::new(prog)), "", 0, ioc).expect("the other program starts");
+    assert!(once(async || *HEARD.lock().unwrap(), true).await);
+    tid
 }
 
 /// By the thread of `links`, the pvs that were connected as it last looked
@@ -1199,6 +1326,51 @@ async fn an_operators_energy_wins_while_the_mono_moves() {
 }
 
 const ROUNDS: u32 = 20;
+
+/// The other bank's program shows the next energy while this one has not
+/// heard its own `E:local` yet. The two PVs are in two event queues of the
+/// IOC, as with other programs before this one.
+#[epics_base_rs::epics_test]
+async fn use_mono_stays_on_with_the_energies_in_two_event_queues() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let mut monitored = pf4.chan.iter().filter(|ch| ch.monitored);
+    let shown = monitored.position(|ch| ch.var_name == "displayPosted");
+    // It has the last place of the first queue.
+    let others = events_per_que() - 2 - shown.unwrap();
+    let records = |i| format!("record(ao, \"PF:other{i}\") {{}}\n");
+    let extra = saved_on("A") + &(0..others).map(records).collect::<String>();
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, &extra).await;
+    let other = start_other(&ioc, others as u32).await;
+    let tid = start(&ioc, "A");
+    let label = async || string_of(&ioc, "PF:pf:fPosA.FFST").await;
+    assert_eq!(once(label, "9.263e-02".into()).await, "9.263e-02");
+    is_served(&ioc).await;
+
+    let kev = |pv, kev| (pv, EpicsValue::Double(kev));
+    FOLLOWS.holds();
+    EVENTS.holds();
+    put_all(&ioc, &[kev("PF:mono", 11.0)]).await;
+    FOLLOWS.has_come(1).await;
+    put_all(&ioc, &[kev("PF:other0", 1.0)]).await;
+    EVENTS.has_come(1).await;
+    FOLLOWS.lets(1);
+    FOLLOWS.has_come(2).await;
+    let next = ["PF:mono", "PF:pf:displayEnergy", "PF:pf:E:local"].map(|pv| kev(pv, 12.0));
+    put_all(&ioc, &next).await;
+    put_all(&ioc, &[kev("PF:other0", 2.0)]).await;
+    EVENTS.lets(1);
+    EVENTS.has_come(2).await;
+    FOLLOWS.lets(2);
+    FOLLOWS.has_come(3).await;
+    FOLLOWS.lets(u32::MAX);
+    EVENTS.lets(u32::MAX);
+    is_served(&ioc).await;
+    assert_eq!(energy(&ioc).await, (1.0, 12.0));
+    seq_stop(tid);
+    seq_stop(other);
+}
 
 /// One program's put of a mono step is held while the other comes with the
 /// next: the other's two puts do not fall between the one's.

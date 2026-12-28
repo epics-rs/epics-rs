@@ -22626,7 +22626,7 @@ mod access_change_tests {
 
     /// Rights that change during each walk of the channel table leave the
     /// event thread its queue between two walks.
-    // RTEMS-EXEC-MODEL-ALLOW(8): all eight run and pass under
+    // RTEMS-EXEC-MODEL-ALLOW(9): all nine run and pass under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
     #[tokio::test]
     async fn rights_that_keep_changing_leave_the_event_thread_its_queue() {
@@ -22737,14 +22737,105 @@ mod access_change_tests {
                 access_tx.send(()).unwrap();
             }
         });
-        // What one pass can take of a queue: its ring, renewed 16 times.
-        let pass = 17 * event_que_size();
+        // What one pass can take: both rings.
+        let pass = 2 * event_que_size();
         let sink = Posting(Shared(outbox.clone()), db.clone(), 6 * pass);
         let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
         let at = |cmd| sent.iter().rposition(|&c| c == cmd).expect("was sent");
         assert!(sent.len() > 6 * pass, "{} frames", sent.len());
-        assert!(at(CA_PROTO_ACCESS_RIGHTS) <= 2 * pass + 1);
-        assert!(at(CA_PROTO_SERVER_DISCONN) <= 4 * pass + 2);
+        assert!(at(CA_PROTO_ACCESS_RIGHTS) <= pass + 2);
+        assert!(at(CA_PROTO_SERVER_DISCONN) <= pass + 2);
+    }
+
+    /// With 400 monitors posted to at each frame, more than a slow client will
+    /// ever read, everything else has its turn within what the queues can hold:
+    /// a PV that went, a rights change, a put's answer, EVENTS_OFF and _ON.
+    #[tokio::test]
+    async fn four_hundred_full_monitors_leave_everything_else_its_turn() {
+        use epics_base_rs::server::event_queue::{EventUser, event_que_size, events_per_que};
+        use futures_util::FutureExt;
+        const MONITORS: usize = 400;
+        struct Crowded {
+            sink: Posting,
+            events: Arc<EventUser>,
+            access: broadcast::Sender<()>,
+            staged: usize,
+            most: usize,
+        }
+        impl EventSink for Crowded {
+            fn stage(&mut self, frame: PooledFrame) {
+                self.sink.stage(frame);
+                self.staged += 1;
+                if self.staged == 2 * self.most {
+                    let answer = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+                    PutAnswers {
+                        writer: &self.sink.0.0,
+                        events: &self.events,
+                    }
+                    .push(answer.to_bytes().to_vec());
+                }
+                if self.staged == 4 * self.most {
+                    self.events.flow_ctrl_on();
+                    self.access.send(()).unwrap();
+                }
+            }
+            fn send(&mut self) {
+                self.sink.send();
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:GONE").await;
+        for _ in 0..MONITORS {
+            monitor(&mut state, &outbox, sid);
+        }
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let (of, tell, events) = (db.clone(), access_tx.clone(), state.event_user());
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| match walk {
+            1 => {
+                of.remove_simple_pv("AR:GONE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+                tell.send(()).unwrap();
+            }
+            3 => events.flow_ctrl_off(),
+            _ => {}
+        });
+        let most = MONITORS.div_ceil(events_per_que() - 1) * event_que_size();
+        let sink = Crowded {
+            sink: Posting(Shared(outbox.clone()), db.clone(), 6 * most),
+            events: state.event_user(),
+            access: access_tx,
+            staged: 0,
+            most,
+        };
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        let all = |cmd| -> Vec<usize> { (0..sent.len()).filter(|&at| sent[at] == cmd).collect() };
+        let [first, second, third] = all(CA_PROTO_ACCESS_RIGHTS)[..] else {
+            panic!("three walks, {:?}", all(CA_PROTO_ACCESS_RIGHTS));
+        };
+        let [gone] = all(CA_PROTO_SERVER_DISCONN)[..] else {
+            panic!("one PV went, {:?}", all(CA_PROTO_SERVER_DISCONN));
+        };
+        let [answer] = all(CA_PROTO_WRITE_NOTIFY)[..] else {
+            panic!("one put, {:?}", all(CA_PROTO_WRITE_NOTIFY));
+        };
+        // Two rights notices and the PV's end are no staged frames.
+        assert_eq!(first, 0);
+        assert!(
+            second <= most + 2 && gone <= most + 2,
+            "{second} {gone} {most}"
+        );
+        assert!(
+            (2 * most..=3 * most + 3).contains(&answer),
+            "{answer} {most}"
+        );
+        assert!((4 * most..=5 * most + 3).contains(&third), "{third} {most}");
+        assert!(sent.len() > 6 * most, "{} {most}", sent.len());
     }
 
     /// EVENTS_OFF ends updates that come as fast as they are framed, and

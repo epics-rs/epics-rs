@@ -1951,6 +1951,22 @@ impl ProcessVariable {
     /// meanwhile gets it as its first event; [`Self::enable_event`] gives the
     /// others theirs. A PV that is not pending ignores it.
     pub fn make_ready(&self, snapshot: Snapshot, reactor: &crate::runtime::task::Reactor) {
+        self.end_pending(snapshot, true, reactor);
+    }
+
+    /// [`Self::make_ready`] with a `snapshot` its source's events do not
+    /// follow yet: the PV is outdated ([`Self::outdate`]) from the start, and
+    /// the post that makes it current is every monitor's first event.
+    pub fn make_ready_outdated(&self, snapshot: Snapshot, reactor: &crate::runtime::task::Reactor) {
+        self.end_pending(snapshot, false, reactor);
+    }
+
+    fn end_pending(
+        &self,
+        snapshot: Snapshot,
+        current: bool,
+        reactor: &crate::runtime::task::Reactor,
+    ) {
         let mut held = self.writes.held.lock();
         if !self.is_pending() {
             return;
@@ -1958,14 +1974,14 @@ impl ProcessVariable {
         // Set in the hold that ends `Serving::Nothing`, so a write that finds
         // the PV ready goes behind the held ones.
         let send = held.start_sending();
-        self.ready(held, snapshot);
+        self.ready(held, snapshot, current);
         if send {
             reactor.spawn(self.writes.clone().send_held());
         }
     }
 
-    /// [`Self::make_ready`]'s end, under the `held` lock.
-    fn ready(&self, held: parking_lot::MutexGuard<'_, Held>, snapshot: Snapshot) {
+    /// [`Self::end_pending`]'s end, under the `held` lock.
+    fn ready(&self, held: parking_lot::MutexGuard<'_, Held>, snapshot: Snapshot, current: bool) {
         let mut value = self.value.write();
         *self.posted_meta.write() = Some(PostedMeta {
             alarm: snapshot.alarm.clone(),
@@ -1973,14 +1989,16 @@ impl ProcessVariable {
             user_tag: snapshot.user_tag,
         });
         *value = snapshot.value;
-        self.current.store(true, Ordering::Release);
+        self.current.store(current, Ordering::Release);
         self.serve(Serving::Value);
         // One write hold to the last post: a monitor attached or enabled after
         // it finds the PV ready and takes its own first event.
-        let waiting = self.subscribers.load();
-        let first = Arc::new(self.snapshot_of(value.clone()));
-        for sub in waiting.of(0).filter(|sub| sub.is_active()) {
-            sub.post_single(first.clone());
+        if current {
+            let waiting = self.subscribers.load();
+            let first = Arc::new(self.snapshot_of(value.clone()));
+            for sub in waiting.of(0).filter(|sub| sub.is_active()) {
+                sub.post_single(first.clone());
+            }
         }
         drop(value);
         drop(held);
@@ -5474,6 +5492,33 @@ mod pending_tests {
             pv.make_ready(first(9.0), &reactor());
             assert!(pv.is_current(), "{outdated}");
             assert_eq!(values(&mut monitor), [EpicsValue::Double(9.0)]);
+        }
+    }
+
+    /// `make_ready_outdated` answers a parked GET and sends a held write as
+    /// `make_ready` does, and gives no monitor its value: the next post is the
+    /// first event of each, attached before it or after.
+    #[epics_macros_rs::epics_test]
+    async fn make_ready_outdated_leaves_the_first_event_to_the_next_post() {
+        let pv = pending();
+        let mut before = monitor_of(&pv, 1);
+        let mut get = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
+        assert!(poll_once(get.as_mut()).await.is_pending());
+        let sent = Sent::default();
+        forward_write_now(&pv, forward(&sent, 1, true), false).expect("held");
+        pv.make_ready_outdated(first(1.0), &reactor());
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(1, false)]);
+        let got = get.await.expect("answered");
+        assert_eq!(got.value, EpicsValue::Double(1.0));
+        assert!(!pv.is_pending() && !pv.is_current());
+        let mut after = monitor_of(&pv, 2);
+        assert_eq!((values(&mut before), values(&mut after)), (vec![], vec![]));
+
+        pv.set_snapshot(first(1.0)).expect("a double");
+        assert!(pv.is_current());
+        for monitor in [&mut before, &mut after] {
+            assert_eq!(values(monitor), [EpicsValue::Double(1.0)]);
         }
     }
 

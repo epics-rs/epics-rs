@@ -1146,6 +1146,176 @@ async fn a_newer_setpoint_replaces_a_move_cut_off() {
     a_move_cut_off_ends_at("FilterMaskSetpoint", all_out, None, [0.0, 0.0]).await;
 }
 
+/// `request` is asked of the blades `at` after the change `before`. Its move is
+/// cut off at the first put, once for each of `outages`: the changes made in
+/// it, those of a `Set` at the blade itself.
+async fn a_request_cut_off_ends_at(
+    at: [u8; 2],
+    before: Option<&str>,
+    (request, value): (&str, f64),
+    outages: &[&[(&str, f64)]],
+    want: [f64; 2],
+) {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(&(blade_there(1, at[0]) + &blade_there(2, at[1]))).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&["Transmission"], PASSES).await;
+    let change = async |name: &str, to| {
+        let ioc = if name.ends_with(":Set") {
+            &there
+        } else {
+            &f.ioc
+        };
+        put(ioc, &format!("F:f:{name}"), EpicsValue::Double(to)).await;
+    };
+    if let Some(before) = before {
+        fixes_the_second_blade(&f, before).await;
+    }
+    let first = f64_of(&f.ioc, "F:f:Fi1:Transmission").await;
+    let relative = request == "TransmissionSetpoint";
+    line.cut_at(CA_PROTO_WRITE, 1);
+    change(request, if relative { value * first } else { value }).await;
+    for (nth, changes) in outages.iter().enumerate() {
+        if nth > 0 {
+            let before = f64_of(&f.ioc, "F:tables").await;
+            line.mend();
+            line.cut_at(CA_PROTO_WRITE, 1);
+            assert!(once(async || f64_of(&f.ioc, "F:tables").await > before).await);
+        }
+        assert!(is_in(&f, "init").await);
+        for &(name, to) in *changes {
+            change(name, to).await;
+        }
+    }
+    line.mend();
+    is_made_with(&f, &there, want).await;
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// [`ends_at`] for a blade that the program need not show.
+async fn is_made_with(f: &Fd, there: &PvDatabase, want: [f64; 2]) {
+    let message = async || string_of(&f.ioc, "F:f:Message").await;
+    let made = once(async || message().await == "OK" && blades_there(there).await == want).await;
+    let blades = blades_there(there).await;
+    assert!(made, "{blades:?}, {}", message().await);
+    assert!(is_in(f, "waiting").await);
+    assert_eq!(blades_there(there).await, want);
+}
+
+/// The table has a pattern that lets more through than the present one.
+async fn steps_up(f: &Fd) -> bool {
+    let up = f64_of(&f.ioc, "F:f:TransmissionUp").await;
+    up != f64_of(&f.ioc, "F:f:Transmission").await
+}
+
+/// With the second blade out of the table by the change `by`, and the first
+/// out, no step up is left.
+async fn fixes_the_second_blade(f: &Fd, by: &str) {
+    assert!(steps_up(f).await);
+    let to = if by.ends_with("Lock") { 1.0 } else { 0.0 };
+    put(&f.ioc, &format!("F:f:{by}"), EpicsValue::Double(to)).await;
+    assert!(once(async || !steps_up(f).await).await);
+    assert!(is_in(f, "waiting").await);
+}
+
+const DISABLED: Option<&str> = Some("Fi2:Enable");
+const ENABLED: &[(&str, f64)] = &[("Fi2:Enable", 1.0)];
+
+/// A move is for the blades that were enabled and unlocked as it was chosen,
+/// also when it is made again.
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_in_the_outage_is_no_part_of_a_mask_cut_off() {
+    let mask = ("FilterMaskSetpoint", 1.0);
+    a_request_cut_off_ends_at([0, 1], DISABLED, mask, &[ENABLED], [1.0, 1.0]).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_in_the_outage_is_no_part_of_a_transmission_cut_off() {
+    let first_in = ("TransmissionSetpoint", 1.0001);
+    a_request_cut_off_ends_at([0, 1], DISABLED, first_in, &[ENABLED], [1.0, 1.0]).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_in_the_outage_is_no_part_of_a_step_cut_off() {
+    let down = ("TransmissionStepDown", 1.0);
+    a_request_cut_off_ends_at([0, 1], DISABLED, down, &[ENABLED], [1.0, 1.0]).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_and_moved_in_the_outage_stays_there() {
+    let mask = ("FilterMaskSetpoint", 1.0);
+    let moved: &[_] = &[("Fi2:Lock", 0.0), ("Fi2:Set", 0.0)];
+    a_request_cut_off_ends_at([0, 1], Some("Fi2:Lock"), mask, &[moved], [1.0, 0.0]).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_a_step_passed_over_as_locked_stays_where_it_was_moved() {
+    let down = ("TransmissionStepDown", 1.0);
+    let moved: &[_] = &[("Fi2:Lock", 0.0), ("Fi2:Set", 0.0)];
+    a_request_cut_off_ends_at([0, 1], Some("Fi2:Lock"), down, &[moved], [1.0, 0.0]).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_locked_in_the_outage_stays() {
+    let mask = ("FilterMaskSetpoint", 1.0);
+    let locked: &[_] = &[("Fi2:Lock", 1.0)];
+    a_request_cut_off_ends_at([0, 1], None, mask, &[locked], [1.0, 1.0]).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_in_the_outage_stays() {
+    let mask = ("FilterMaskSetpoint", 1.0);
+    let disabled: &[_] = &[("Fi2:Enable", 0.0)];
+    a_request_cut_off_ends_at([0, 1], None, mask, &[disabled], [1.0, 1.0]).await;
+}
+
+/// The try made without the blade does not change what the move wants of it.
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_for_one_outage_only_goes_where_it_was_to() {
+    let mask = ("FilterMaskSetpoint", 2.0);
+    let outages: &[&[_]] = &[&[("Fi2:Enable", 0.0)], ENABLED];
+    a_request_cut_off_ends_at([1, 0], None, mask, outages, [0.0, 1.0]).await;
+}
+
+/// The blades were chosen by the transmissions of then.
+#[epics_base_rs::epics_test]
+async fn new_transmissions_in_the_outage_choose_no_other_blades() {
+    let first_in = ("TransmissionSetpoint", 1.0001);
+    let changes: &[_] = &[("Fi1:Thickness", 20.0), ("Fi2:Material", 6.0)];
+    a_request_cut_off_ends_at([0, 1], None, first_in, &[changes], [1.0, 0.0]).await;
+}
+
+/// It needs no table, which 17 unlocked blades do not get.
+#[epics_base_rs::epics_test]
+async fn a_move_cut_off_is_made_with_17_blades_unlocked() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(WAIT_THERE).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let dbs = dbs_without(&["WaitTime"]);
+    let f = boot_on(guarded_motor::client(), &dbs, 17, "").await;
+    put(&f.ioc, "F:o2", EpicsValue::String("in".into())).await;
+    put(&f.ioc, "F:f:Fi17:Enable", EpicsValue::Double(0.0)).await;
+    let second_in = async || f64_of(&f.ioc, "F:f:FilterMask").await == 2.0;
+    assert!(once(async || second_in().await && steps_up(&f).await).await);
+    assert!(is_in(&f, "waiting").await);
+    line.cut_at(CA_PROTO_READ_NOTIFY, 1);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    assert!(is_in(&f, "init").await);
+    assert_eq!(blades_there(&f.ioc).await, [1.0, 1.0]);
+    put(&f.ioc, "F:f:Fi17:Enable", EpicsValue::Double(1.0)).await;
+    line.mend();
+    assert!(once(async || blades_there(&f.ioc).await == [1.0, 0.0]).await);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// The step counts from where the move was to end.
 #[epics_base_rs::epics_test]
 async fn a_step_behind_a_move_cut_off_is_a_step_more() {
@@ -1452,6 +1622,48 @@ async fn a_request_whose_table_misses_a_blade_is_served_after_the_outage() {
     ends_at(&f, &there, [1.0, 1.0], "after the outage").await;
     server.shutdown_background();
     seq_stop(f.tid);
+}
+
+/// With the first blade out and the second in, a mask of the first alone is
+/// taken, and the pass that makes its table is lost; before and in that outage
+/// `Enable` of the second is put. A mask is for the blades enabled as it is
+/// taken.
+async fn a_mask_waiting_for_a_table_leaves_the_second_in(before: Option<&str>, in_outage: f64) {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let up = r#"record(bo, "F:f:TransmissionStepUp") {}"#;
+    let there = load(&(blade_there(1, 0) + &blade_there(2, 1) + up)).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&["TransmissionStepUp"], "").await;
+    if let Some(before) = before {
+        fixes_the_second_blade(&f, before).await;
+    }
+    let up = Hold::of(&there, "F:f:TransmissionStepUp");
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    goes_on_in(&f, "request").await;
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    assert!(once(async || f64_of(&f.ioc, "F:f:Energy").await == 12.0).await);
+    // The second look at the button, then the four gets of the blades.
+    line.cut_at(CA_PROTO_READ_NOTIFY, 5);
+    up.release();
+    assert!(is_in(&f, "init").await);
+    put(&f.ioc, "F:f:Fi2:Enable", EpicsValue::Double(in_outage)).await;
+    line.mend();
+    is_made_with(&f, &there, [1.0, 1.0]).await;
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_while_a_mask_waits_for_its_table_stays() {
+    a_mask_waiting_for_a_table_leaves_the_second_in(DISABLED, 1.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_while_a_mask_waits_for_its_table_stays() {
+    a_mask_waiting_for_a_table_leaves_the_second_in(None, 0.0).await;
 }
 
 /// The same with a setpoint whose IOC starts anew: its record shows another

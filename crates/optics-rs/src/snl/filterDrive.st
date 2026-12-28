@@ -104,6 +104,11 @@ option +r;
 
 #define VALID(mask) ((mask >= 0) && (mask <= maxMask))
 
+/* fltrsSetpt for the blades it was chosen for. All others, also one enabled or
+** unlocked since, stay where they are. */
+#define WANTED \
+  (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & fltrsOf & fltrsEnbl & ~fltrsLock))
+
 #define PRESSED \
   (TRANSM_UP || TRANSM_DN || (asked[1] != 0.) || (asked[2] != 0.))
 
@@ -277,8 +282,9 @@ int      k;
 int      myAction;   /* the request to carry out; -1 for none, 4 for one whose
                      ** pattern is chosen: fltrsSetpt, 5 for one whose pattern
                      ** was put, until the blades are read */
-int      fltrsReq;
+int      fltrsReq;   /* where the pass puts the blades */
 int      fltrsSetpt;
+int      fltrsOf;    /* the blades fltrsSetpt was chosen for */
 double   transmSetpt;
 char     *transmName;
 char     *upName;
@@ -610,7 +616,13 @@ static double secs(epicsTimeStamp stamp)
             asked[myAction] = 0.;
             /* The records can show another value by the time of the move. */
             if(myAction == 0) transmSetpt = TRANSM_REQ;
-            if(myAction == 3) fltrsSetpt = MASK_REQ;
+            if(myAction == 3) {
+              fltrsSetpt = MASK_REQ;
+              fltrsOf = 0;
+              for(i = 0; i < nFltrs; i++) {
+                if(ENBL[i] && !LOCK[i]) fltrsOf |= (1 << i);
+              }
+            }
           } else {
             myAction = owed;
           }
@@ -894,7 +906,13 @@ static double secs(epicsTimeStamp stamp)
         }
         strcpy(MSGE, "");      
 
-        if(myAction == 0) {
+        if(myAction < 3) fltrsOf = fltrsEnbl & ~fltrsLock;
+
+        if(myAction == 4) {
+
+          strcpy(MSGE, "OK");
+
+        } else if(myAction == 0) {
 
           /* Set the transmission to the next lower or equal transmission as
           ** requested in the setpoint
@@ -980,7 +998,7 @@ static double secs(epicsTimeStamp stamp)
           /* Set filter according to the requested filtermask */
 
           /* Check validity of filterMask */
-          if( (myAction == 3) & ((fltrsSetpt < 0) | (fltrsSetpt > maxMask)) ){
+          if( (fltrsSetpt < 0) | (fltrsSetpt > maxMask) ){
             ind = indNow;
 	    strcpy(MSGE, "ERROR! Invalid mask.");
             pvPut(MSGE);
@@ -992,8 +1010,7 @@ static double secs(epicsTimeStamp stamp)
 	  } else {
 
             /* Adjust the requested filter mask to ignore locked filters */
-            fltrsReq = (fltrsSetpt & fltrsEnbl & ~fltrsLock)
-                       | (fltrsInNow & fltrsLock);
+            fltrsReq = WANTED;
             if(DEBUG & 0x1){
               printf("%s: Required filter mask: %x\n", name, fltrsSetpt);
               printf("%s: Adjusted filter mask: %x\n", name, fltrsReq);
@@ -1008,7 +1025,7 @@ static double secs(epicsTimeStamp stamp)
               strcpy(MSGE, "ERROR! Filter Mask not found.");
               pvPut(MSGE);
             } else {
-              strcpy(MSGE, "OK"); TELL;
+              strcpy(MSGE, "OK"); pvPut(MSGE);
             }
 	    
             /* C defect fixed: C printed fltrsIn[-1] for a mask not found. */
@@ -1018,11 +1035,14 @@ static double secs(epicsTimeStamp stamp)
             }
           }
         }
-        myAction = -1;
-        if(ind >= 0) {
-          myAction = 4;
-          fltrsSetpt = fltrsIn[ind];
+        if(myAction != 4) {
+          myAction = -1;
+          if(ind >= 0) {
+            myAction = 4;
+            fltrsSetpt = fltrsIn[ind];
+          }
         }
+        fltrsReq = WANTED;
 
       } state change_filters
     }
@@ -1031,13 +1051,13 @@ static double secs(epicsTimeStamp stamp)
     state change_filters {
       when() {
         lost = 0;
-        if(ind >=0){
+        if(myAction == 4){
 
           /* Start by putting in enabled filters */
           doWait = 0;
           for(j = 0; j < nFltrs; j++) {
             if(ENBL[j] && (fltrsEnbl & (1 << j))){
-              if(fltrsIn[ind] & (1 << j)) {
+              if(fltrsReq & (1 << j)) {
                 if(SET[j] == 0) doWait = 1;
                 SET[j] = 1; NEED(pvPut(SET[j]));
               }
@@ -1056,7 +1076,7 @@ static double secs(epicsTimeStamp stamp)
           doWait = 0;
           for(j = 0; (j < nFltrs) && !lost; j++) {
             if(ENBL[j] && (fltrsEnbl & (1 << j))){
-              if((fltrsIn[ind] & (1 << j)) == 0) {
+              if((fltrsReq & (1 << j)) == 0) {
                 if(SET[j] == 1) doWait = 1;
                 SET[j] = 0; NEED(pvPut(SET[j]));
               }

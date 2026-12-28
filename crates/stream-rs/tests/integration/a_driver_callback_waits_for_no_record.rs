@@ -340,6 +340,7 @@ pub(super) struct Ioc {
     /// How much of `LONG` has been read.
     pub(super) long: Arc<AtomicUsize>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    begun: Instant,
 }
 
 /// The time of a request is also how long it may wait for the port: none runs
@@ -449,6 +450,7 @@ pub(super) async fn ioc_on(
         reads,
         long,
         writes,
+        begun: Instant::now(),
     }
 }
 
@@ -525,6 +527,16 @@ impl Ioc {
             assert!(Instant::now() < deadline, "{pv} stays {}", self.get(pv));
             sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// The record has gone on at a newer line than `value`, as it may once
+    /// that has waited for a second.
+    pub(super) fn has_skipped(&self, value: &str) -> ! {
+        // not-a-wait: no line is older than the scene
+        if self.begun.elapsed() >= Duration::from_secs(1) {
+            panic!("{value} skipped: {}", crate::common::TOO_LATE);
+        }
+        panic!("{value} skipped");
     }
 }
 

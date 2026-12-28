@@ -279,6 +279,16 @@ async fn shows(ioc: &Ioc, value: &str, cycles: &str) {
     assert_eq!(ioc.get("REC"), value);
 }
 
+/// [`shows`] for the last line, the only one with this value. Records:
+/// [`SEEN`].
+async fn shows_last(ioc: &Ioc, value: &str, cycles: &str) {
+    ioc.until("SEEN", value).await;
+    if ioc.get("N").parse::<usize>().unwrap() < cycles.parse().unwrap() {
+        ioc.has_skipped("a line");
+    }
+    shows(ioc, value, cycles).await;
+}
+
 /// Each of the `lines` that `scene` brings, whose last is "4", has its own
 /// cycle. Those that wait for a second, less the time of the `@init`, may be
 /// skipped: the scene is made again when it took that long. Records: [`SEEN`].
@@ -325,12 +335,12 @@ fn listens(ioc: &Ioc) {
 fn a_line_in_the_cycle_behind_a_reconnect(protocol: &str, eos: &[u8]) {
     let protocol = format!("{TIMES} {protocol}");
     test_block_on(async {
-        let ioc = ioc(&protocol, CYCLE, true, |_| {}).await;
+        let ioc = ioc(&protocol, &[CYCLE, SEEN].concat(), true, |_| {}).await;
         ioc.driver(Ioc::port_idle);
         asks(&ioc, [RequestOp::SetInputEos { eos: eos.into() }]);
         listens(&ioc);
         keeps_and(&ioc, "1\n2\n", |port| comes(port, "3\n"));
-        shows(&ioc, "3", "3").await;
+        shows_last(&ioc, "3", "3").await;
         sent(&ioc, "I I");
         polls(&ioc);
     });
@@ -585,7 +595,7 @@ fn lines_around_the_output_of_the_init(ends: Ends) {
             at_the_event(ioc);
             piece(ioc, "6\n");
             go_on(ioc);
-            shows(ioc, "56", "5").await;
+            shows_last(ioc, "56", "5").await;
             assert_eq!(ioc.get("REC.SEVR"), "0");
         },
     );
@@ -617,7 +627,7 @@ fn a_line_during_an_init_and_a_reconnect(ends: Ends) {
         piece(ioc, "4\n");
         go_on(ioc);
         sent(ioc, "QHELLO S QHELLO S");
-        shows(ioc, "4", "4").await;
+        shows_last(ioc, "4", "4").await;
     });
 }
 
@@ -734,7 +744,7 @@ fn greeted(ends: Ends, run: &str, go: impl AsyncFnOnce(&Ioc)) {
 /// `run` with an `init` that hears the device first.
 fn hears(ends: Ends, run: &str, init: &str, go: impl AsyncFnOnce(&Ioc, Reload)) {
     let first = format!("p {{ {run} @init {{ out \"QHELLO\"; }} }}");
-    with_lines(ends, &first, async |ioc| {
+    with_lines_and(ends, &[CYCLE, SEEN].concat(), &first, async |ioc| {
         let protocol = ends.settings(&format!("p {{ {run} {init} }}"));
         go(ioc, ioc.reload("REC", &protocol, "")).await;
     });
@@ -876,7 +886,7 @@ fn lines_in_two_pieces_before_the_output_of_the_init(ends: Ends) {
             sent(ioc, "QHELLO S S");
             polls(ioc);
             piece(ioc, "6\n");
-            shows(ioc, "56", "5").await;
+            shows_last(ioc, "56", "5").await;
         },
     );
 }
@@ -892,9 +902,7 @@ fn lines_of_two_connections(ends: Ends) {
         piece(ioc, "1\n2");
         ioc.driver(reconnect);
         piece(ioc, "3\n");
-        ends_with(ioc, "0", "1").await;
-        ends_with(ioc, "1", "2").await;
-        ends_with(ioc, "3", "3").await;
+        shows_all(ioc, 1, &["0", "1", "3"]).await;
     });
 }
 
@@ -930,9 +938,22 @@ fn loses(ioc: &Ioc) {
 
 /// Cycle `n` and those behind it; "LOST" is one that a loss of input ends.
 async fn shows_all(ioc: &Ioc, n: usize, values: &[&str]) {
+    let mut before = "";
     for (i, value) in values.iter().enumerate() {
         if *value != "LOST" {
-            ioc.until("REC", value).await;
+            wait_until(value, || {
+                let now = &*ioc.get("REC");
+                let other = if before.is_empty() {
+                    !now.is_empty() && values.contains(&now)
+                } else {
+                    now != before
+                };
+                if now != *value && other {
+                    ioc.has_skipped(value);
+                }
+                now == *value
+            });
+            before = value;
             at_the_event(ioc);
             go_on(ioc);
         }
@@ -1217,9 +1238,7 @@ fn a_line_left_open_during_a_run() {
         at_the_event(ioc);
         piece(ioc, "2\n3");
         ioc.driver(reconnect);
-        ends_with(ioc, "1", "1").await;
-        ends_with(ioc, "2", "2").await;
-        ends_with(ioc, "3", "3").await;
+        shows_all(ioc, 1, &["1", "2", "3"]).await;
         sent(ioc, "I I");
     });
 }
@@ -1237,11 +1256,9 @@ fn a_line_left_open_during_a_run_and_a_new_one() {
         piece(ioc, "2\n3");
         ioc.driver(reconnect);
         in_the_cycle(|port| comes(port, "4\n5"));
-        ends_with(ioc, "1", "1").await;
-        ends_with(ioc, "2", "2").await;
+        shows_all(ioc, 1, &["1", "2"]).await;
         piece(ioc, "\n");
-        ends_with(ioc, "4", "3").await;
-        ends_with(ioc, "5", "4").await;
+        shows_all(ioc, 3, &["4", "5"]).await;
         sent(ioc, "I I");
     });
 }
@@ -1261,8 +1278,7 @@ fn a_greeting_behind_lines_the_in_waits_with() {
         piece(ioc, "HELLO\n");
         ends_with(ioc, "1", "1").await;
         sent(ioc, "QHELLO S S");
-        ends_with(ioc, "2", "2").await;
-        ends_with(ioc, "3", "3").await;
+        shows_all(ioc, 2, &["2", "3"]).await;
     });
 }
 

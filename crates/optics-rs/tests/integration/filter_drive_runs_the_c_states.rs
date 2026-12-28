@@ -1543,8 +1543,8 @@ async fn a_move_without_its_wait_time_is_shown_as_it_stands() {
     assert!(is_in(&f, "init").await);
     assert_eq!(f64_of(&f.ioc, "F:f:FilterMask").await, 3.0);
     line.mend();
+    assert!(once(async || string_of(&there, "F:f:Message").await == CUT_OFF).await);
     assert!(once(async || f64_of(&f.ioc, "F:f:Fi2:Set").await == 0.0).await);
-    assert_eq!(string_of(&there, "F:f:Message").await, CUT_OFF);
     assert!(once(async || string_of(&there, "F:f:Message").await == "OK").await);
     assert_eq!(blades_there(&f.ioc).await, [1.0, 0.0]);
     server.shutdown_background();

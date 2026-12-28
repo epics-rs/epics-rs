@@ -17,8 +17,8 @@ use std::sync::{Arc, LazyLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 use tracing::debug;
 
 #[cfg(target_os = "linux")]
@@ -4648,6 +4648,35 @@ pub(crate) mod tests {
             assert!(Instant::now() < until, "the reading listener took {got}");
         }
         assert_eq!(idle_rx.len(), 4);
+    }
+
+    /// A beacon queue ends when the last of its listeners is dropped, after
+    /// what was queued.
+    #[test]
+    fn a_beacon_queue_ends_with_its_last_listener() {
+        let manager = UdpManager::instance(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let lease = own_number();
+        let port = lease.port;
+        let [first, last] = [tx.clone(), tx].map(|tx| {
+            manager
+                .on_beacon(Family::V4, port, Dests::Any, &[], tx)
+                .expect("a collector binds")
+        });
+        drop(first);
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a sender");
+        sender
+            .send_to(&beacon_frame(), (Ipv4Addr::LOCALHOST, port))
+            .expect("send a BEACON");
+        let until = deadline();
+        while rx.is_empty() {
+            assert!(Instant::now() < until, "the BEACON never arrived");
+            std::thread::yield_now();
+        }
+        drop(last);
+        let got = rx.blocking_recv().expect("the queued BEACON");
+        assert_eq!(got.bytes[..], beacon_frame()[..]);
+        assert!(rx.blocking_recv().is_none(), "one listener was left");
     }
 
     /// The WARN messages logged on this thread while `f` runs.

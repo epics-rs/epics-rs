@@ -85,12 +85,12 @@ async fn ioc() -> Ioc {
     }
 }
 
-type Updates = tokio::sync::mpsc::UnboundedReceiver<()>;
+type Updates = epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<()>;
 type Monitor = tokio::task::JoinHandle<Result<(), PvaError>>;
 
 /// Opens a monitor of `pv` and waits for its first update.
 async fn open(ioc: &Ioc, pv: &'static str) -> (Updates, Monitor) {
-    let (seen, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut updates) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let client = ioc.client.clone();
     let monitor = tokio::spawn(async move {
         client
@@ -269,7 +269,7 @@ async fn ends_on_the_last_value(pv: &'static str, at: &'static str, member: &str
         .timeout(FACT_BUDGET)
         .pipeline_size(2)
         .build();
-    let (seen, mut values) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut values) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (go_on, held) = std::sync::mpsc::channel::<()>();
     let monitor = tokio::spawn(async move {
         client

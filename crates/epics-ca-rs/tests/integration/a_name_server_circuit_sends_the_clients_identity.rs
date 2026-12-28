@@ -48,7 +48,7 @@ async fn a_name_server_circuit_sends_the_clients_identity() {
         return;
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind the name server");
-    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (renamed, wait) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         loop {

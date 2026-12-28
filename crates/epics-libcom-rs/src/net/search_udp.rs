@@ -1477,6 +1477,7 @@ mod sys {
 #[cfg(exec_backend)]
 mod sys {
     use super::{Ipv4Addr, SearchDatagram, SocketAddr, dislodge_reader, io};
+    use crate::runtime::sync::mpsc;
     use crate::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
     use std::net::UdpSocket;
     use std::sync::Arc;
@@ -1557,7 +1558,7 @@ mod sys {
         /// a libbsd socket fails `ENXIO` on `armv7-rtems-eabihf`.
         socket: Arc<UdpSocket>,
         /// Datagrams the pump has read, awaiting the engine.
-        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Pumped>>,
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Pumped>>,
         /// Set by `Drop`; the pump observes it between `recv_from` calls.
         stop: Arc<AtomicBool>,
         /// The pump thread, joined by `Drop`. `Option` only so `Drop` can
@@ -1625,7 +1626,7 @@ mod sys {
             crate::net::udp_rx::enable(&socket, socket.local_addr()?.is_ipv6())?;
             let socket = Arc::new(socket);
 
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::unbounded_channel();
             let stop = Arc::new(AtomicBool::new(false));
             let pump_socket = Arc::clone(&socket);
             let pump_stop = Arc::clone(&stop);
@@ -1718,12 +1719,10 @@ mod sys {
                     };
                     match rx.try_recv() {
                         Ok(pumped) => Ok(copied(pumped, buf)),
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        Err(mpsc::error::TryRecvError::Empty) => {
                             Err(io::ErrorKind::WouldBlock.into())
                         }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                            Err(pump_stopped())
-                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => Err(pump_stopped()),
                     }
                 }
                 #[cfg(unix)]
@@ -1973,6 +1972,25 @@ mod sys {
         }
     }
 
+    #[cfg(test)]
+    impl Sock {
+        /// End the pump once it has queued `after` datagrams.
+        pub(super) fn end_pump(&self, after: usize) {
+            let Self::Pump(p) = self else {
+                panic!("a Ready-arm socket has no pump");
+            };
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while p.rx.try_lock().expect("no reader").len() < after {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the pump never queued {after}"
+                );
+                std::thread::yield_now();
+            }
+            p.stop.store(true, Ordering::Release);
+        }
+    }
+
     fn pump_stopped() -> io::Error {
         io::Error::new(io::ErrorKind::BrokenPipe, "SEARCH receive pump stopped")
     }
@@ -2052,11 +2070,7 @@ mod sys {
 
     /// Read datagrams until asked to stop or the receiver is gone; a recv
     /// error is reported and the loop goes on, as libca's does.
-    fn pump(
-        socket: &UdpSocket,
-        stop: &AtomicBool,
-        tx: &tokio::sync::mpsc::UnboundedSender<Pumped>,
-    ) {
+    fn pump(socket: &UdpSocket, stop: &AtomicBool, tx: &mpsc::UnboundedSender<Pumped>) {
         let mut buf = vec![0u8; RECV_BUF];
         while !stop.load(Ordering::Acquire) {
             let received = recv_with_pktinfo(socket, &mut buf);
@@ -2692,6 +2706,29 @@ mod tests {
             .await
             .expect_err("the send buffer is full");
         assert_eq!(send.kind(), io::ErrorKind::BrokenPipe, "{send}");
+    }
+
+    /// What the pump queued before it ended is read in order, and then both
+    /// reads say that it ended.
+    #[cfg(exec_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_pump_that_ended_is_reported_after_what_it_queued() {
+        let sock = bind();
+        let port = sock.local_addrs()[0].port();
+        let tx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+        for n in 0..3u8 {
+            tx.send_to(&[n], (Ipv4Addr::LOCALHOST, port)).expect("send");
+        }
+        sock.0.end_pump(3);
+        let mut buf = [0u8; 4];
+        for n in 0..3u8 {
+            let d = sock.recv(&mut buf).await.expect("a queued datagram");
+            assert_eq!(buf[..d.n], [n]);
+        }
+        let awaited = sock.recv(&mut buf).await.expect_err("the pump ended");
+        assert_eq!(awaited.kind(), io::ErrorKind::BrokenPipe, "{awaited}");
+        let polled = sock.try_recv(&mut buf).expect_err("the pump ended");
+        assert_eq!(polled.kind(), io::ErrorKind::BrokenPipe, "{polled}");
     }
 
     /// The search socket sets no reuse option, as pvxs `searchTx4` and libca

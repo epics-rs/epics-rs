@@ -4873,7 +4873,7 @@ struct DoneItem {
 /// Gives a frame back to the data loop when dropped, `None` for one lost to a
 /// panic, so that every frame dispatched comes back once.
 struct GiveBack<'a> {
-    done: &'a tokio::sync::mpsc::UnboundedSender<Option<DoneItem>>,
+    done: &'a epics_libcom_rs::runtime::sync::mpsc::UnboundedSender<Option<DoneItem>>,
     item: Option<DoneItem>,
 }
 
@@ -4884,7 +4884,7 @@ impl Drop for GiveBack<'_> {
 }
 
 /// The port of C's `pToThreadMsgQ_` (NDPluginDriver.cpp:985): one queue, N
-/// blocking receivers. `tokio::sync::mpsc` is single-consumer and
+/// blocking receivers. `epics_libcom_rs::runtime::sync::mpsc` is single-consumer and
 /// `crossbeam-channel` is not a dependency of this crate, so this is a plain
 /// mutex plus condvar. It is unbounded because the real bound is the plugin's
 /// input channel: the data loop dispatches at most `numThreads` frames before
@@ -4950,7 +4950,7 @@ struct WorkerPool {
     /// Frames dispatched and not [`Self::back`] yet.
     out: usize,
     /// What each [`GiveBack`] sent.
-    reports: tokio::sync::mpsc::UnboundedReceiver<Option<DoneItem>>,
+    reports: epics_libcom_rs::runtime::sync::mpsc::UnboundedReceiver<Option<DoneItem>>,
 }
 
 impl WorkerPool {
@@ -5009,7 +5009,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
     num_threads: usize,
 ) -> WorkerPool {
     let queue = Arc::new(WorkQueue::new());
-    let (done_tx, reports) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, reports) = epics_libcom_rs::runtime::sync::mpsc::unbounded_channel();
     let size = num_threads.max(1);
     let (plugin_threads, port) = {
         let shared = shared.lock();
@@ -15098,22 +15098,23 @@ mod tests {
     fn queue_free_follows_each_enqueue_behind_a_busy_thread() {
         const DEPTH: i32 = 3;
         let (processor, entered, gated) = GatedProcessor::new();
-        let (handle, _jh) = create_plugin_runtime(
-            &asyn_rs::asyn_record::claim_port("QFREE_ENQ").unwrap(),
-            processor,
-            1_000_000,
-            DEPTH,
-            0,
-            "",
-            test_wiring(),
-            DEFAULT_PLUGIN_THREADS,
-        );
+        let handle = posting_plugin("QFREE_ENQ", processor);
         let port = handle.port_runtime().port_handle();
-        let free = || {
-            port.read_int32_blocking(handle.plugin_params.queue_use, 0)
-                .unwrap()
-        };
-        enable_callbacks(&handle);
+        let p = &handle.plugin_params;
+        let read = |reason| port.read_int32_blocking(reason, 0).unwrap();
+        let free = || read(p.queue_use);
+        let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let posted = posts.clone();
+        let _binding = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(p.queue_use),
+                    ..Default::default()
+                },
+                move |post| posted.lock().push(post.value.as_int32().unwrap()),
+            )
+            .unwrap();
 
         send_array(handle.array_sender(), make_test_array(0));
         wait_until("the callback thread to hold frame 0", || {
@@ -15132,19 +15133,23 @@ mod tests {
         }
         wait_until("QueueFree on a full queue", || free() == 0);
         send_array(handle.array_sender(), make_test_array(DEPTH + 1));
-        param_fifo_drained(&handle);
+        wait_until("the refused frame to be counted", || {
+            read(p.dropped_arrays) == 1
+        });
         assert_eq!(free(), 0);
-        assert_eq!(
-            port.read_int32_blocking(handle.plugin_params.dropped_arrays, 0)
-                .unwrap(),
-            1
-        );
 
         gated.release();
         wait_until("the backlog to drain", || {
             gated.processed().len() == DEPTH as usize + 1
         });
-        wait_until("QueueFree on the drained queue", || free() == DEPTH);
+        wait_until("QueueFree on the drained queue", || {
+            posts.lock().last() == Some(&DEPTH)
+        });
+        assert_eq!(free(), DEPTH);
+        let posts = posts.lock();
+        let full = posts.iter().position(|free| *free == 0).unwrap();
+        assert!(posts[..=full].is_sorted_by(|a, b| a > b), "{posts:?}");
+        assert!(posts[full..].iter().copied().eq(0..=DEPTH), "{posts:?}");
     }
 
     /// MinCallbackTime exists to relieve queue pressure, so a frame it gates

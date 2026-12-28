@@ -9,8 +9,10 @@
 use epics_seq_rs::c::*;
 
 use crate::snl::kohzu_ctl::{self, Spacing};
+use crate::snl::mono_move::monoMove_seconds;
 
 macro_rules! seqg_escaped {
+    (r#"static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
     (r#"short kohzuCtl_soft_LS_TEST = 0;"#) => {};
     (r#"#include <string.h>"#) => {};
     (r#"#include <math.h>"#) => {};
@@ -195,7 +197,7 @@ macro_rules! seqg_escaped {
 
 epics_seq_rs::include_program!("kohzuCtl_soft");
 
-/// `kohzuCtl_soft_calc2dSpacing` (`kohzuCtl_soft.st:1414-1438`), by the name
+/// `kohzuCtl_soft_calc2dSpacing` (`kohzuCtl_soft.st:1628-1652`), by the name
 /// the SNL code calls, on the `-r` block.
 #[allow(non_snake_case)]
 fn kohzuCtl_soft_calc2dSpacing() -> f64 {

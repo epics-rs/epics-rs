@@ -195,11 +195,11 @@ async fn read(ch: &epics_ca_rs::client::CaChannel) -> EpicsValue {
         .1
 }
 
-type Raised = tokio::sync::mpsc::UnboundedReceiver<()>;
+type Raised = epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<()>;
 
 /// One message for each exception `client` raises from here on.
 fn exceptions_of(client: &CaClient) -> Raised {
-    let (raised_tx, raised) = tokio::sync::mpsc::unbounded_channel();
+    let (raised_tx, raised) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     client.set_exception_handler(move |_| {
         let _ = raised_tx.send(());
     });

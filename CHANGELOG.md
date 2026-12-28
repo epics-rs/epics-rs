@@ -63,6 +63,9 @@ Start and stop
 - optics `xiahsc`: after a stop the targets of a slit that was not at rest show their value 0.000000001 off until its next position is read, and a put of the stopped value that comes before the program has written them, a few ms after the stop, is lost, as in C.
 - optics `xia_slit`, `xiahsc`: a slit whose origin or limits were not read does not move and shows error 18; it was moved by default ones. With one module and a dummy `vID`, `xia_slit` shows error 18 all the time, and H still moves.
 - optics `xia_slit`, `xiahsc`: a controller whose origin is at or above its outer limit is refused with error 18 and a message with both numbers; its slit moved before, but could not open. Set the right one in the controller, then put 1 to `init`.
+- optics mono programs (`kohzuCtl`, `kohzuCtl_soft`, `ml_monoCtl`, `hrCtl`): an energy, wavelength or angle put during a move is carried out behind it, in Auto by itself and in Manual with `Put`; it was thrown away, as in C. Of several the last one counts. A script that puts one while the mono moves now moves it again. `kohzuCtl_soft` can still lose one that comes as a move ends.
+- optics mono programs: what waits when a move is stopped, meets a limit or has a motor refuse it is not carried out. It stays shown until `Put` or a new value; after a stop the message reads `Move stopped, new request not done`. A `Put` and a stop less than 1 ms apart can count as one, and then the `Put` drives.
+- optics mono programs: a move that would take one motor past its soft limit is sent to none of them, with a message that names the motor, the alert and Manual.
 
 Autosave
 
@@ -136,6 +139,8 @@ Command lines
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
 - Motor: `PollCommand::Post` is removed. A driver whose own thread reads the status posts it with `MotorAxis::status_reporter`: `StatusReporter::report` reads under the controller's lock and the axis's, so call it with neither held. `SimMotor::start_task` takes that `StatusReporter`.
 - libcom, Database, asyn and motor: `runtime::sync::mpsc` is a module of our own, no longer tokio's. Make the channel that `DeviceSupport::io_intr_receiver`, `QueuedSubscription::new`, `MotorAxis::new`, `MotorDeviceSupport::new` or `AxisSubscribers::attach` takes or gives by `epics_base_rs::runtime::sync::mpsc`, not by tokio's name. `Permit::send` returns the message when the receiver has gone, and `recv_many`, `send_timeout`, `reserve_many`, `reserve_owned`, `same_channel` and `weak_count` are not there. For `sender_strong_count` ask a weak sender's `strong_count`.
+- libcom, CA, PVA, mqtt, std, optics and procserv: these take or give the channel of `epics_base_rs::runtime::sync::mpsc` (in mqtt `epics_libcom_rs::runtime::sync::mpsc`, the same module), no longer tokio's: `runtime::blocking_io::ChannelReader::new`, CA's `discovery::Backend::subscribe`, PVA's `RemoteLogger::new` and `util::{mpmc_fifo, MpmcSender, MpmcReceiver}`, `MqttDriver::new` and `mqtt_event_loop`, `EpidFastDeviceSupport::start_callback_loop` and `start_callback_loop_with_port`, `HscPollLoop::new` and `QxbpmPollLoop::new`, and procserv's `ChildHandle::spawn`, `PreboundListener::accept` and `spawn_client`. Make the channel by that module's `channel` or `unbounded_channel`.
+- PVA: `udp_collector::UdpManager::on_beacon` takes a `Sender` of `epics_base_rs::runtime::sync::mpsc`, no longer tokio's. Make the channel by that module's `channel`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA data: a field `timestamp` or `time_stamp` of a `#[derive(NTScalar)]` struct is the member `timeStamp`, and `value_alarm` is `valueAlarm`, where they went out under their Rust names. A client built with this version reads time 0, without an error, from a server of an older one with such a field: rebuild the server too. A field that is no member of NTScalar needs `#[nt(meta, rename = "...")]`; an unknown `#[nt(...)]` argument, or an NTTable column that is no `Vec<T>`, does not compile.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
@@ -334,6 +339,21 @@ Command lines
 - optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
+- std `delayDo`: an action put while the line to its records was cut is done when it is back; it was lost, as in C. A line that comes back in standby is no activity.
+- optics mono programs (`kohzuCtl`, `kohzuCtl_soft`, `ml_monoCtl`, `hrCtl`): `Moving` stays 1 until the motors rest, also when their IOC answers late or its line is cut in the move; it could read 0 before they ran, as in C.
+- optics mono programs: a motor that ends on its limit switch no longer keeps `Moving` at 1 for good with a stop every second. The message stays until it is acknowledged, and the motor can be driven off the switch.
+- optics mono programs: a move that a motor refuses or never gets ends with `A motor refused the move`, the alert and Manual, and the motors already sent are stopped; it read as done.
+- optics mono programs: a stop also ends a setpoint that is still on its way to the motor or waits in it, which started the motor again behind the stop, and one that a broken line swallowed is sent again while the motor moves.
+- optics mono programs: a typed energy, wavelength or angle is no longer overwritten by the program's own copy of another one, an encoder count or a new limit.
+- optics mono programs: `Put` takes along everything typed before it and drives to what is shown, also after a value that a limit refused, a limit that drew a setpoint in, or in `hrCtl` a change of mode or geometry.
+- optics mono programs: a new lattice no longer leaves `Moving` at 1 until the next move, and in `hrCtl` and `ml_monoCtl` neither does a setpoint put with the value it has.
+- optics mono programs: what a cut line lost of a program's puts is put again when it is back, and a reconnect asks for no move. A value typed while the line was cut is shown with `Line was lost, request not done` and waits for `Put`.
+- optics mono programs: in Manual the energy and angle shown no longer stay at an old place when the encoder moves on as a move ends.
+- optics `kohzuCtl`, `kohzuCtl_soft`: speed control switched during a move no longer leaves the motors at that move's speeds or overwrites a `VELO` typed meanwhile.
+- optics `ml_monoCtl`: Theta2 is driven at its own speed, not at Theta's, and the motors arrive together.
+- optics `hrCtl`: in `Theta1 only` the second crystal's limits no longer bound the energy, and its limit switch no longer stops the first crystal. The same value put again keeps a detuned second crystal where it is.
+- optics `kohzuCtl_soft`: Auto, Set or `Put` switched on while the IOC starts no longer drives the angle the records came up with, nor makes it the motor's position, and an energy typed at its limit is driven.
+- optics `ml_monoCtl`: an energy and a `Put` typed while the IOC starts are carried out; the energy was only shown and `Moving` stayed 1.
 - optics `xia_slit`, `xiahsc`: a put made while the slit moves, is read or was just stopped is no longer lost, and in `xiahsc` two axes put together both move.
 - optics `xia_slit`, `xiahsc`: a late or doubled reply of the controller no longer gives an axis a wrong origin or limit, with every later move off by it and `error` 0.
 - optics `xia_slit`: the busy records end when a move is stopped or refused.
@@ -426,7 +446,7 @@ Command lines
 - A record processed while its device support is initialized no longer stays active (`PACT` 1) until a restart. The process is refused with an error, a value put stays in the field, and the next process reaches the device.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
 - IOC with `callbackParallelThreads` of 3 or more, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. With one thread per priority, the default, or with two it does not happen; 0.38.2 has the fault.
-- IOC with real-time priorities, which every one on RTEMS has: an I/O Intr record no longer stops for good, and the callback thread with it, when the thread that wakes it is interrupted half-way on the same CPU. A PVA connection, a gateway and saveData could stop the same way.
+- IOC with real-time priorities, which every one on RTEMS has: an I/O Intr record no longer stops for good, and the callback thread with it, when the thread that wakes it is interrupted half-way on the same CPU. A CA or PVA connection, the searches of a client, a PVA server's answers to searches, a gateway, saveData, a state program's puts, a fast epid and the poll loops of hsc and qxbpm could stop the same way.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
@@ -526,6 +546,8 @@ Command lines
 - scaler on a soft port: a put to an input takes 38 % fewer instructions, and a pass of a counting record about 800 more for each input it reads.
 - sscan: a readback or detector value from a record of the same IOC is read with about 4,300 instructions fewer, and stream's format of another record's field with about 2,400 fewer.
 - asyn: a put to a port or a set of its parameters takes 1.4 to 2.9 % more instructions, and an areaDetector frame about 2 % more. A put to `ProcessPlugin` without `BlockingCallbacks` takes 13 % more, as it waits for its frame.
+- std: a sample that a driver hands to a fast epid with `blocking_send` takes about 20 % fewer instructions.
+- Sequencer programs: in a burst of 100 puts each takes 2 to 3 % more instructions in the program's put queue; a single put is level.
 
 ### Records
 

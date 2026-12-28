@@ -98,7 +98,7 @@ fn the_remaining_budget_shrinks_across_reads() {
 #[tokio::test]
 #[should_panic(expected = "\"DENIED\" arrived before the barrier")]
 async fn the_async_twin_fails_on_a_denied_event_too() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<&str>();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel::<&str>();
     for f in ["hello", "DENIED", "PROBE"] {
         tx.send(f).unwrap();
     }

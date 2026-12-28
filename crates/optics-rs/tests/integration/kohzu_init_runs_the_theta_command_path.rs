@@ -1,5 +1,5 @@
 //! kohzuCtl's boot ends where C's does. initSequence's two theta passes
-//! (`kohzuCtl.st:645-646`, `:658-667`) clamp against C's unset thetaHi/thetaLo
+//! (`kohzuCtl.st:770-771`, `:754-763`) clamp against C's unset thetaHi/thetaLo
 //! and are rolled back. The first waitForCmnd then takes the connect-time
 //! monitors its waitForCmndEnter leaves set, in its order: thetaLimits, the
 //! theta readback (thetaMotStopped `!causedMove`), then yOffset. A zero
@@ -28,7 +28,7 @@ use std::time::Duration;
 const KOHZU_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq.db");
 /// GEOM is left to the program's own `GEOM=1` (`kohzuCtl.st:1`).
 const SEQ_MACROS: &str = "P=K:,M_THETA=th,M_Y=y,M_Z=z";
-/// initSequence's radConv (`kohzuCtl.st:585`).
+/// initSequence's radConv (`kohzuCtl.st:716`).
 const RAD_CONV: f64 = 57.2958;
 const MOTORS: &str = r#"
 record(motor, "K:th") { field(HLM, "90") field(LLM, "-10") }
@@ -227,11 +227,11 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
     .await;
 }
 
-/// initSeq=3's pass clamps theta to the unset limits while the echo of its
-/// own theta put is in flight, and moves ThetaSet to the clamped theta,
-/// which it already reads: only the readback pass posts ThetaSet.
+/// The first limits draw theta up to 1 deg, and ThetaSet shows it, as Put
+/// would drive it; the readback pass then shows where the motor is. In C
+/// ThetaSet stood at 0 beside a theta of 1.
 #[epics_base_rs::epics_test]
-async fn the_init_theta_pass_moves_theta_set_to_its_clamped_theta() {
+async fn theta_set_shows_the_theta_the_first_limits_drew_in() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -245,11 +245,13 @@ async fn the_init_theta_pass_moves_theta_set_to_its_clamped_theta() {
     while let Ok(event) = set.try_recv_event() {
         seen.push(event.value().as_value().and_then(EpicsValue::to_f64));
     }
-    assert_eq!(seen, [Some(10.0)], "ThetaSet posts");
+    assert_eq!(seen, [Some(1.0), Some(10.0)], "ThetaSet posts");
 }
 
 /// Below thetaLo the readback pass is clamped to 1 deg and Z exceeds its
-/// limit; the yOffset pass is rolled back the same way.
+/// limit; the yOffset pass is rolled back the same way, to what the first
+/// limits left. In C that was E at its own low limit and every motor's
+/// target at 0, where Put would have driven them.
 #[epics_base_rs::epics_test]
 async fn a_readback_below_theta_lo_is_rolled_back_to_the_drive_limits() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -267,12 +269,12 @@ async fn a_readback_below_theta_lo_is_rolled_back_to_the_drive_limits() {
             ("K:BraggThetaAO", 1.0),
             ("K:BraggThetaAO.DRVL", 1.0),
             ("K:BraggThetaAO.DRVH", 89.0),
-            ("K:BraggEAO", 1.97734),
+            ("K:BraggEAO", 113.282),
             ("K:BraggEAO.DRVL", 1.97734),
             ("K:BraggLambdaAO", 0.109448),
-            ("K:KohzuThetaSetAO", 0.0),
-            ("K:KohzuYSetAO", 0.0),
-            ("K:KohzuZSetAO", 0.0),
+            ("K:KohzuThetaSetAO", 1.0),
+            ("K:KohzuYSetAO", -17.5027),
+            ("K:KohzuZSetAO", 1002.73),
             ("K:BraggThetaRdbkAO", 0.5),
         ],
     )
@@ -492,7 +494,7 @@ async fn use_set_and_motor_sets(ioc: &PvDatabase) -> [f64; 4] {
     ]
 }
 
-/// updateSet (kohzuCtl.st:1491-1556) runs on the connect-time monitors with UseSet first,
+/// updateSet (kohzuCtl.st:1692-1756) runs on the connect-time monitors with UseSet first,
 /// so UseSet's value wins: a preset motor .SET is put back (C kohzuIoc
 /// oracle: th.SET=Set before seq gives all Use).
 #[epics_base_rs::epics_test]
@@ -545,7 +547,7 @@ async fn a_motor_set_put_drives_use_set_and_the_other_motors() {
 }
 
 /// A tweak past its limit leaves the setpoint but still runs C's
-/// eChanged/lChanged/thChanged chain (kohzuCtl.st:827-888), so in auto
+/// eChanged/lChanged/thChanged chain (kohzuCtl.st:986-1044), so in auto
 /// mode it moves Y back from where it was driven (C kohzuIoc oracle: y=5,
 /// E tweak 1000 → y.VAL -17.77; the same for lambda and theta). One case
 /// per test process: kohzuCtl is not reentrant, so a second instance would
@@ -654,7 +656,7 @@ async fn idle(db: &PvDatabase, ack: &str, msg1: &str) {
 }
 
 /// Run `posts` once the sequencer waits for a command again: `ack` sends it
-/// through waitForCmndReady (kohzuCtl.st:695-746), whose `opAck = 0` is
+/// through waitForCmndReady (kohzuCtl.st:819-865), whose `opAck = 0` is
 /// near its end. Its puts are queued, so no record lock can hold it inside.
 async fn post_after_enter(db: &PvDatabase, ack: &str, posts: impl FnOnce(&PvDatabase)) {
     idle(db, ack, "K:KohzuSeqMsg1SI").await;
@@ -700,13 +702,12 @@ async fn an_e_put_queued_after_auto_mode_moves() {
     eventually_near(&ioc, "K:y.VAL", -17.77).await;
 }
 
-/// updateRdbk takes no command while the motors move: the next
-/// waitForCmndEnter drops the theta setpoint raised meanwhile, and a theta
-/// HLM put waits for the move (C kohzuIoc oracle: theta 20 and th.HLM 85
-/// put during the move to 30 leave DRVH 89 until it stops, then th.VAL 30,
-/// BraggThetaAO 20, DRVH 85, "Theta Motor Soft Limits Changed", Done).
+/// updateRdbk takes no command while the motors move: a theta setpoint and a
+/// theta HLM put then wait for the end of the move (C kohzuIoc oracle: theta
+/// 20 and th.HLM 85 put during the move to 30 leave DRVH 89 until it stops,
+/// then DRVH 85; C shows theta 20 there with th.VAL left at 30).
 #[epics_base_rs::epics_test]
-async fn a_setpoint_put_during_a_move_is_dropped() {
+async fn a_setpoint_put_during_a_move_waits_for_its_end() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -722,21 +723,9 @@ async fn a_setpoint_put_during_a_move_is_dropped() {
                 .unwrap();
         }
     };
-    // The test motors have no driver, so the test owns DMOV for all three,
-    // posting it as the record would: kohzuCtl reads its monitor.
-    let set_dmov = |done: bool| {
-        for motor in ["K:th", "K:y", "K:z"] {
-            let rec = db.get_record(motor).unwrap();
-            let mut inst = rec.write();
-            inst.record
-                .put_field("DMOV", EpicsValue::Short(i16::from(done)))
-                .unwrap();
-            inst.notify_field("DMOV", EventMask::VALUE | EventMask::LOG);
-        }
-    };
     let drvh = f64_of(&ioc, "K:BraggThetaAO.DRVH").await;
     put("K:KohzuModeBO", 1.0).await;
-    set_dmov(false);
+    post_dmov(&ioc, false);
     put("K:BraggThetaAO", 30.0).await;
     eventually_near(&ioc, "K:th.VAL", 30.0).await;
     put("K:BraggThetaAO", 20.0).await;
@@ -745,25 +734,18 @@ async fn a_setpoint_put_during_a_move_is_dropped() {
     task::sleep(Duration::from_millis(300)).await;
     assert_near(&ioc, "K:th.VAL", 30.0).await;
     assert_near(&ioc, "K:BraggThetaAO.DRVH", drvh).await;
-    set_dmov(true);
-    eventually(|| async {
-        let msg1 = string_of(&ioc, "K:KohzuSeqMsg1SI").await;
-        if msg1 == "Theta Motor Soft Limits Changed" {
-            Ok(())
-        } else {
-            Err(format!("SeqMsg1 {msg1:?}"))
-        }
-    })
-    .await;
+    motors_done(&ioc).await;
+    eventually_near(&ioc, "K:th.VAL", 20.0).await;
     eventually_near(&ioc, "K:BraggThetaAO.DRVH", 85.0).await;
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:KohzuMoving", 0.0).await;
-    assert_near(&ioc, "K:th.VAL", 30.0).await;
+    assert_near(&ioc, "K:th.VAL", 20.0).await;
     assert_near(&ioc, "K:BraggThetaAO", 20.0).await;
 }
 
 /// Readbacks at the yOffset pass's own Y and Z for theta 10 leave every
 /// motor nothing to do, so thTime is 0: Move keeps each speed, where C put
-/// 0/0, a NaN, into Y's and Z's VELO (`kohzuCtl.st:1113-1123`). th.VELO
+/// 0/0, a NaN, into Y's and Z's VELO (`kohzuCtl.st:1259-1269`). th.VELO
 /// stays only if the pass took that thTime = 0 branch.
 #[epics_base_rs::epics_test]
 async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
@@ -786,7 +768,7 @@ async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
 }
 
 /// Theta at VELO 0, as speed control leaves it after a move without theta
-/// travel, takes zero time (`kohzuCtl.st:1089-1099`): Z is the slowest to
+/// travel, takes zero time (`kohzuCtl.st:1235-1245`): Z is the slowest to
 /// theta 20, so it keeps its speed and theta and Y get their travel over
 /// Z's time. C took an infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
@@ -842,12 +824,20 @@ fn post_dmov(db: &PvDatabase, done: bool) {
     }
 }
 
+/// The pass that ends a motor's move: it posts DMOV 1 and completes the put.
+async fn motors_done(db: &PvDatabase) {
+    post_dmov(db, true);
+    for motor in ["K:th", "K:y", "K:z"] {
+        db.process_record(motor).await.unwrap();
+    }
+}
+
 /// The motors done, once a move to `theta` has driven them: Z's VAL is its
 /// last motor put, and each put sets its motor's DMOV back to 0.
 async fn end_drive(ioc: &PvDatabase, theta: f64) {
     eventually_near(ioc, "K:th.VAL", theta).await;
     eventually_near(ioc, "K:z.VAL", 17.5 / (theta / RAD_CONV).sin()).await;
-    post_dmov(ioc, true);
+    motors_done(ioc).await;
 }
 
 const SPEEDS: [(&str, f64); 3] = [("K:th.VELO", 1.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
@@ -871,7 +861,7 @@ async fn boot_speeds() -> Kohzu {
 }
 
 /// The motors done before the echo of Move's th.VELO put is in get their
-/// old speeds back (C defect, kohzuCtl.st:410-420).
+/// old speeds back (C defect, kohzuCtl.st:442-452).
 #[epics_base_rs::epics_test]
 async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -881,14 +871,14 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
 }
 
 /// A move started before the echo of the previous move's speed restore is
-/// in gets its own speeds (C defect, kohzuCtl.st:410-420).
+/// in gets its own speeds (C defect, kohzuCtl.st:442-452).
 #[epics_base_rs::epics_test]
 async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -924,7 +914,7 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
 }
 
 /// The next move puts back the speeds VELO holds, though this move's speed
-/// echo is in only after its restore (C defect, kohzuCtl.st:1082-1088).
+/// echo is in only after its restore (C defect, kohzuCtl.st:1228-1234).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -938,7 +928,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // The next move starts once the speed echo is in.
     shows(&mut vel, th_speed(20.0)).await;
@@ -949,7 +939,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     .await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (30.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
@@ -957,7 +947,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
 
 /// UseSet put twice leaves every motor .SET at the second value, though
 /// the first pass's .SET echo is in only during the second pass's put
-/// (C defect, kohzuCtl.st:470-484).
+/// (C defect, kohzuCtl.st:502-516).
 #[epics_base_rs::epics_test]
 async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -976,7 +966,7 @@ async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
 }
 
 /// The same for a motor .SET put twice and the UseSet echo
-/// (C defect, kohzuCtl.st:470-484).
+/// (C defect, kohzuCtl.st:502-516).
 #[epics_base_rs::epics_test]
 async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -993,7 +983,7 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 }
 
 /// UseSet off again before the first pass's .SET echoes are in stays off:
-/// the late echoes are not mirrored back (C defect, kohzuCtl.st:1501-1505).
+/// the late echoes are not mirrored back (C defect, kohzuCtl.st:1702-1706).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1013,7 +1003,7 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 }
 
 /// The same for th.SET off again before the UseSet echo is in
-/// (C defect, kohzuCtl.st:1501-1505).
+/// (C defect, kohzuCtl.st:1702-1706).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1044,7 +1034,7 @@ async fn stays(sub: &mut DbSubscription, want: f64) {
 }
 
 /// Move goes where the last pass calculated, though the previous pass's
-/// Desired echoes are in only after it (C defect, kohzuCtl.st:307-311).
+/// Desired echoes are in only after it (C defect, kohzuCtl.st:333-337).
 #[epics_base_rs::epics_test]
 async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1063,7 +1053,7 @@ async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
 }
 
 /// A Desired edit before Move is dropped: Move goes where the pass
-/// calculated, where C took the edit (C defect, kohzuCtl.st:307-311).
+/// calculated, where C took the edit (C defect, kohzuCtl.st:333-337).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_before_move_is_dropped() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1098,14 +1088,25 @@ async fn moves_to(ioc: &PvDatabase, theta: f64) {
     }
 }
 
+/// Z's VAL once a move has put it elsewhere than `z`.
+async fn sent_from(ioc: &PvDatabase, z: f64) -> f64 {
+    eventually(|| async {
+        match f64_of(ioc, "K:z.VAL").await {
+            v if (v - z).abs() > 1e-3 => Ok(()),
+            v => Err(format!("K:z.VAL {v}")),
+        }
+    })
+    .await;
+    f64_of(ioc, "K:z.VAL").await
+}
+
 /// A `req` request landing while the move to `to` holds the program in
-/// updateRdbk is taken at waitForCmndEnter's clears, as C's monitored var
-/// kept it, so the next tweak by `step` starts from `dropped`
-/// (`kohzuCtl.st:677-683`).
-async fn a_request_dropped_during_a_move_is_the_tweak_base(
+/// updateRdbk is carried out after it, and the next tweak by `step` starts
+/// from it.
+async fn a_request_during_a_move_is_the_tweak_base(
     req: &str,
     to: f64,
-    dropped: f64,
+    then: f64,
     [tweak, inc]: [&str; 2],
     step: f64,
 ) {
@@ -1116,28 +1117,24 @@ async fn a_request_dropped_during_a_move_is_the_tweak_base(
     put_process(&ioc, "K:KohzuModeBO", 1.0).await;
     put_process(&ioc, req, to).await;
     // Z's VAL is the move's last motor put.
-    eventually(|| async {
-        match f64_of(&ioc, "K:z.VAL").await {
-            v if (v - z).abs() > 1e-3 => Ok(()),
-            v => Err(format!("K:z.VAL {v}")),
-        }
-    })
-    .await;
-    put_process(&ioc, req, dropped).await;
+    let z = sent_from(&ioc, z).await;
+    put_process(&ioc, req, then).await;
     task::sleep(Duration::from_millis(300)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
+    sent_from(&ioc, z).await;
+    motors_done(&ioc).await;
     idle(&ioc, "K:KohzuOperAckBO", "K:KohzuSeqMsg1SI").await;
     put_process(&ioc, tweak, step).await;
     put_process(&ioc, inc, 1.0).await;
-    eventually_near(&ioc, req, dropped + step).await;
+    eventually_near(&ioc, req, then + step).await;
 }
 
 #[epics_base_rs::epics_test]
-async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
+async fn a_theta_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    a_request_dropped_during_a_move_is_the_tweak_base(
+    a_request_during_a_move_is_the_tweak_base(
         "K:BraggThetaAO",
         30.0,
         20.0,
@@ -1148,11 +1145,11 @@ async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
 }
 
 #[epics_base_rs::epics_test]
-async fn an_e_request_dropped_during_a_move_is_the_tweak_base() {
+async fn an_e_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    a_request_dropped_during_a_move_is_the_tweak_base(
+    a_request_during_a_move_is_the_tweak_base(
         "K:BraggEAO",
         11.955,
         12.524,
@@ -1163,11 +1160,11 @@ async fn an_e_request_dropped_during_a_move_is_the_tweak_base() {
 }
 
 #[epics_base_rs::epics_test]
-async fn a_lambda_request_dropped_during_a_move_is_the_tweak_base() {
+async fn a_lambda_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    a_request_dropped_during_a_move_is_the_tweak_base(
+    a_request_during_a_move_is_the_tweak_base(
         "K:BraggLambdaAO",
         1.2,
         1.0,
@@ -1240,24 +1237,24 @@ fn trace_of() -> Vec<String> {
     String::from_utf8(out.stdout)
         .unwrap()
         .lines()
-        // busyChanged's printfs end without a newline (kohzuCtl.st:949-967).
+        // busyChanged's printfs end without a newline (kohzuCtl.st:1113-1123).
         .filter_map(|l| l.find("kohzuCtl:").map(|i| l[i..].to_string()))
         .collect()
 }
 
 /// With kohzuCtlDebug set at boot, the boot passes print C's lines; the
-/// rolled-back moveKohzu arm prints none (kohzuCtl.st:1148-1154).
+/// rolled-back moveKohzu arm prints none (kohzuCtl.st:1291-1294).
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
     if !own_process::is_child() {
         let trace = trace_of();
         // C's Linux run races the monitor of the program's own Done put,
-        // pvPut(kohzuMoving) (kohzuCtl.st:735), against waitForCmnd's whens.
+        // pvPut(kohzuMoving) (kohzuCtl.st:859), against waitForCmnd's whens.
         // This follows C's delivery on CAC-event above the state set
         // (dbContext.cpp), RTEMS's outcome: it has landed, so kMbusy (:791)
         // wins over the pending yOffset_mon (:803). busyChanged's Done arm
         // then skips waitForCmndEnter, whose initSeqDone line C prints there
-        // (C defect).
+        // (C defect). Done reads 1 at rest, where C cleared it.
         assert_eq!(
             trace,
             [
@@ -1282,7 +1279,7 @@ async fn debug_prints_c_lines() {
                 "kohzuCtl:waitForCmndEnter: kohzuMoving=1; kohzuDone=1",
                 "kohzuCtl:waitForCmndEnter: asserting 'done'.",
                 "kohzuCtl:waitForCmnd:thetaMotRdbk_mon",
-                "kohzuCtl:updateRdbk:*Dmov (done=0,moving=0)",
+                "kohzuCtl:updateRdbk:*Dmov (done=1,moving=0)",
                 "kohzuCtl:updateRdbk: done",
                 "kohzuCtl:thetaMotStopped:!causedMove (done=1,moving=0)",
                 "kohzuCtl:thChanged",
@@ -1293,12 +1290,12 @@ async fn debug_prints_c_lines() {
                 "kohzuCtl:waitForCmndEnter: asserting 'done'.",
                 "kohzuCtl:waitForCmnd:kMbusy",
                 "kohzuCtl:busyChanged",
-                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=0",
+                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=1",
                 "kohzuCtl:waitForCmnd:yOffset_mon",
                 "kohzuCtl:calcMovements",
                 "kohzuCtl:moveKohzu",
                 "kohzuCtl:waitForCmndEnter:initSeqDone",
-                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=0",
+                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=1",
             ]
         );
         return;
@@ -1308,7 +1305,7 @@ async fn debug_prints_c_lines() {
 }
 
 /// initSequence's escaped block names each motor `{P}{M_x}`
-/// (`kohzuCtl.st:598-616`) and publishes the names.
+/// (`kohzuCtl.st:723-741`) and publishes the names.
 #[epics_base_rs::epics_test]
 async fn init_names_the_motors_from_p_and_their_macros() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1331,7 +1328,7 @@ async fn init_names_the_motors_from_p_and_their_macros() {
 
 /// Wait for the Y drive limits initSequence puts for the geometry `seq`
 /// was given in `macro_def`: 0/-35 for geom 1, 60/0 for geom 2
-/// (`kohzuCtl.st:617-641`).
+/// (`kohzuCtl.st:742-766`).
 async fn y_drive_limits(macro_def: &str, geom: i16, rbv: [f64; 3]) -> Kohzu {
     let ioc = boot_seq(rbv, &[], macro_def).await;
     let want = if geom == 2 { [60.0, 0.0] } else { [0.0, -35.0] };
@@ -1380,7 +1377,7 @@ async fn an_empty_geom_is_geometry_1() {
 
 /// Geometry 2 keeps the db's yOffset (`Kohzu_yOffsetAO` DOL 1) and puts
 /// Y = yOffset/(2 cos theta), Z = yOffset/(2 sin theta)
-/// (`kohzuCtl.st:1040-1041`; values from that formula, not a C IOC run).
+/// (`kohzuCtl.st:666-667`; values from that formula, not a C IOC run).
 #[epics_base_rs::epics_test]
 async fn geom_2_0_moves_y_and_z_by_geometry_2() {
     if own_process::rerun_with_env::<&str>(&[]) {

@@ -43,7 +43,7 @@ struct GateLset {
     /// Signalled after each push to `completed` (`notify_one` keeps the
     /// permit, so a waiter that checks first and waits second misses none).
     settled: Arc<tokio::sync::Notify>,
-    entered: tokio::sync::mpsc::UnboundedSender<f64>,
+    entered: epics_base_rs::runtime::sync::mpsc::UnboundedSender<f64>,
     release: Arc<tokio::sync::Semaphore>,
 }
 
@@ -175,7 +175,7 @@ async fn alarm_of(db: &PvDatabase, name: &str) -> (u16, AlarmSeverity) {
 async fn plain_put_returns_before_the_wire_write_completes() {
     let completed = Arc::new(Mutex::new(Vec::new()));
     let settled = Arc::new(tokio::sync::Notify::new());
-    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (entered, mut entered_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
 
     let db = PvDatabase::new();
@@ -319,7 +319,7 @@ async fn an_opening_link_stages_the_put_and_alarms() {
 async fn pending_put_is_overwritten_latest_wins() {
     let completed = Arc::new(Mutex::new(Vec::new()));
     let settled = Arc::new(tokio::sync::Notify::new());
-    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (entered, mut entered_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
 
     let db = PvDatabase::new();
@@ -413,7 +413,7 @@ async fn per_link_put_ordering_is_preserved() {
 async fn async_put_completion_is_reported_to_its_writer() {
     let completed = Arc::new(Mutex::new(Vec::new()));
     let settled = Arc::new(tokio::sync::Notify::new());
-    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (entered, mut entered_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
 
     let db = PvDatabase::new();
@@ -533,7 +533,7 @@ async fn async_put_wire_failure_settles_the_writer_without_alarming() {
 async fn a_blocked_link_does_not_stall_other_links() {
     let completed = Arc::new(Mutex::new(Vec::new()));
     let settled = Arc::new(tokio::sync::Notify::new());
-    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (entered, mut entered_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
 
     let db = PvDatabase::new();

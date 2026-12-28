@@ -2855,11 +2855,18 @@ async fn a_calibration_asked_when_the_port_is_back_is_sent() {
     settled(&rig, &[("stop", 0.0), ("calib", 0.0), ("error", 18.0)]).await;
     let from = rig.hsc.seen().len();
     rig.hsc.power_on();
-    assert!(eventually(|| rig.hsc.connected()).await);
+    // The mock has the connection before the port does, and a calibration on a
+    // dead port is dropped.
+    let connected = || rig.db.get_pv("T:asyn.CNCT").unwrap().to_f64() == Some(1.0);
+    assert!(eventually(connected).await);
     put_hsc(&rig, "calib", "1").await;
     settled(&rig, &[("calib", 0.0)]).await;
-    assert!(eventually(|| rig.hsc.seen().len() >= from + 2).await);
-    assert_eq!(rig.hsc.seen()[from..from + 2], ["!ALL K", "!ALL 0 I"]);
+    let calibrated = || rig.hsc.seen()[from..].iter().any(|c| c == "!ALL 0 I");
+    assert!(eventually(calibrated).await, "{:?}", rig.hsc.seen());
+    // The program also tries the port by itself, and then reads in between.
+    let mut seen = rig.hsc.seen().split_off(from);
+    seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
+    assert_eq!(seen, ["!ALL K", "!ALL 0 I"]);
 }
 
 /// A calibration dropped on a dead port keeps none back that the port takes.

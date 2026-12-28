@@ -1037,7 +1037,7 @@ fn spawn_half(
     body: HalfBody,
     stop: Stop,
     alive: std::sync::mpsc::Sender<Infallible>,
-    ended: tokio::sync::mpsc::UnboundedSender<(&'static str, HalfEnd)>,
+    ended: epics_base_rs::runtime::sync::mpsc::UnboundedSender<(&'static str, HalfEnd)>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name(format!("{}-gateway", name.to_ascii_lowercase()))
@@ -1116,7 +1116,7 @@ fn serve(
         runtimes().map_err(|e| setup_failed(format!("failed to build tokio runtime: {e}")))?;
 
     let (stop_tx, raised) = tokio::sync::watch::channel(false);
-    let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let (ended_tx, mut ended) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let mut verdict = Verdict::default();
     let mut running = Vec::new();
     for (name, side) in [("CA", ca), ("PVA", pva)] {

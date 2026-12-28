@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::{
     CaLinkInit, LinkHolder, LinkOpen, LinkPutDone, LinkPutOp, LinkRef, LinkSet, PutAdmission,
     PvDatabase,
@@ -22,7 +23,7 @@ use epics_base_rs::server::record::ParsedLink;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::server::CaServer;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 /// The resolver, with its puts held at the lset's door until the test
 /// closes `gate`: the window between `dbCaPutLink` staging a value and

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::background::{CallbackPriority, QueueBody};
 use epics_base_rs::runtime::task::request_cell;
@@ -21,6 +21,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 use crate::rec_dyn_link::{
     ACCESS_READ, ACCESS_WRITE, CaType, Deliver, FATAL_ERROR, Io, LinkEvent, LinkHost, LinkSpec,
+    Metadata, silence_limit,
 };
 
 /// Link events in arrival order. A `recDynLink` thread records an event here without
@@ -107,8 +108,19 @@ impl SscanRecord {
         let Some(((li, generation, event), more)) = self.inbox.pop() else {
             return false;
         };
-        if let Some(cb) = self.links[li].apply(generation, event) {
-            self.dispatch(own, li, cb);
+        let found = match &event {
+            LinkEvent::Ctrl(meta) => Some(meta.clone()),
+            _ => None,
+        };
+        let value = event.monitored();
+        let first = !self.links[li].is_valued();
+        match self.links[li].apply(generation, event) {
+            Some(Cb::Search) => self.pv_search_callback(own, li, found),
+            Some(Cb::PosMon) => self.pos_mon_callback(li, value, first),
+            Some(Cb::PosMonGet) => self.pos_mon_get_cb(li),
+            Some(Cb::Notify) => self.notify_callback(li),
+            Some(Cb::UserGet) => self.user_get_callback(li),
+            None => {}
         }
         more
     }
@@ -157,21 +169,12 @@ impl SscanRecord {
         ));
     }
 
-    fn dispatch(&mut self, own: OwnFrame<'_>, li: usize, cb: Cb) {
-        match cb {
-            Cb::Search => self.pv_search_callback(own, li),
-            Cb::PosMon => self.pos_mon_callback(li),
-            Cb::PosMonGet => self.pos_mon_get_cb(li),
-            Cb::Notify => self.notify_callback(li),
-            Cb::UserGet => self.user_get_callback(li),
-        }
-    }
-
     /// `recDynLinkAddInput` / `recDynLinkAddOutput` on link `li`.
     fn add_link(&mut self, li: usize, pv: &str, io: Io, ca_type: CaType, scalar: bool) {
         let (Some(handle), Some(deliver)) = (self.handle.clone(), self.deliver(li)) else {
             return;
         };
+        self.keep_position(li);
         let spec = LinkSpec {
             io,
             ca_type,
@@ -185,12 +188,28 @@ impl SscanRecord {
         };
         self.links[li].add(host, pv, spec, deliver);
         self.lpvt[li].get = UserGet::None;
+        self.lpvt[li].shown = None;
+        self.lpvt[li].announced_at = None;
+    }
+
+    /// Before link `li` forgets it: PxCV stays at the last value.
+    fn keep_position(&mut self, li: usize) {
+        if li < NUM_POS
+            && let Some(v) = self.links[li].last_monitored()
+            && v != self.pos[li].cv
+        {
+            self.pos[li].cv = v;
+            self.post(pf(li, p::CV));
+        }
     }
 
     /// `recDynLinkClear` on link `li`.
     pub(crate) fn clear_link(&mut self, li: usize) {
+        self.keep_position(li);
         self.links[li].clear();
         self.lpvt[li].get = UserGet::None;
+        self.lpvt[li].shown = None;
+        self.lpvt[li].announced_at = None;
     }
 
     /// C `dbNameToAddr(pvn[i], pAddr)` for read-back or detector `i`: when
@@ -215,7 +234,7 @@ impl SscanRecord {
         if self.links[i].is_added() {
             self.clear_link(i);
         }
-        self.pv_search_callback(own, i);
+        self.pv_search_callback(own, i, None);
         true
     }
 
@@ -302,8 +321,13 @@ impl SscanRecord {
             }
             LinkType::Readback => {
                 if pv.starts_with("TIME") || pv.starts_with("time") {
+                    // C leaves the link of an earlier PV open: its next connect
+                    // makes that PV the read-back again.
+                    if self.links[i].is_added() {
+                        self.clear_link(i);
+                    }
                     self.lpvt[i].ts = true;
-                    self.nv[i] = NO_PV;
+                    self.set_nv(i, NO_PV);
                     self.post(NV0 + i);
                     return;
                 }
@@ -327,8 +351,10 @@ impl SscanRecord {
         }
     }
 
-    /// C `pvSearchCallback`: a link (dis)connected.
-    fn pv_search_callback(&mut self, own: OwnFrame<'_>, li: usize) {
+    /// C `pvSearchCallback`: a link (dis)connected, and may have changed
+    /// again since. Its rights changing calls it too, where C's record keeps
+    /// what they were at the connect.
+    fn pv_search_callback(&mut self, own: OwnFrame<'_>, li: usize, found: Option<Metadata>) {
         let pv = li % NUM_PVS;
         let lt = link_type(li);
         let input = matches!(
@@ -337,14 +363,18 @@ impl SscanRecord {
         );
         let mut st = self.nv[pv];
         self.lpvt[li].connect_in_progress = false;
-        if self.lpvt[li].local.is_some() {
+        let local = self.lpvt[li].local.is_some();
+        if local {
             st = PV_OK;
-        } else if self.links[li].connection_status() != 0 {
+        } else if found.is_none() {
             st |= if input { PV_NO_READ } else { PV_NO_WRITE };
         } else {
+            self.lpvt[li].announced_at = Some(Instant::now());
             let access = self.links[li].check_access();
             if input {
-                if access & ACCESS_READ != 0 {
+                if access & ACCESS_READ == 0 {
+                    st |= PV_NO_READ;
+                } else {
                     st &= if lt == LinkType::PositionerIn {
                         !PV_NO_READ
                     } else {
@@ -355,14 +385,20 @@ impl SscanRecord {
                 if access & ACCESS_READ != 0 {
                     st &= !PV_NO_READ;
                 }
-                if access & ACCESS_WRITE != 0 {
+                if access & ACCESS_WRITE == 0 {
+                    st |= PV_NO_WRITE;
+                } else {
                     st &= !PV_NO_WRITE;
                 }
             }
         }
 
+        // What the operator wrote over it stays through a change of rights.
+        let filled = !local && found == self.lpvt[li].shown;
         match lt {
+            _ if filled => {}
             LinkType::PositionerIn if st & PV_NO_READ == 0 => {
+                self.lpvt[li].shown = found.clone();
                 let link = &self.links[li];
                 let (units, precision, limits) =
                     (link.units(8), link.precision(), link.control_limits());
@@ -381,6 +417,7 @@ impl SscanRecord {
                 }
             }
             LinkType::Readback if st & PV_NO_READ == 0 => {
+                self.lpvt[li].shown = found.clone();
                 let nelem = self.nelem(li);
                 if nelem > 1 {
                     self.set_smsg("Array-valued positioner read-back");
@@ -388,6 +425,7 @@ impl SscanRecord {
                 self.lpvt[li].nelem = nelem;
             }
             LinkType::Detector if st == PV_OK => {
+                self.lpvt[li].shown = found.clone();
                 let di = pv - D1_IN;
                 let (units, precision, limits) = if self.lpvt[li].local.is_some() {
                     // C's `dbGet` fills an absent property with zeros.
@@ -442,42 +480,113 @@ impl SscanRecord {
             _ => {}
         }
 
-        if self.nv[pv] != st {
-            self.nv[pv] = st;
+        let old = self.nv[pv];
+        if found.is_some() {
+            self.rights_are(pv, st);
+        } else {
+            self.lpvt[li].shown = None;
+            self.lpvt[li].announced_at = None;
+            self.set_nv(pv, st);
+        }
+        if st != old {
             self.post(NV0 + pv);
         }
-        if st != PV_OK || self.faze != faze::SCAN_PENDING {
-            return;
+        if self.ask_refused(li..li + 1) {
+            self.get_settled();
         }
-        self.check_connections();
-        if self.bad_output || self.bad_input {
-            return;
+        // C asks only at a link that is PV_OK, which an output that may not be
+        // read never is.
+        if local || found.is_some() || self.faze != faze::SCAN_PENDING {
+            self.go_on(called_by::PVSEARCH);
         }
-        if self.xsc == 0 {
-            self.set_faze(faze::IDLE);
-            self.set_smsg("Scan aborted");
-            return;
+    }
+
+    /// A link changed, a positioner brought the first value of its connection
+    /// or the wait for that is over: a scan that waits looks whether it may
+    /// start.
+    fn go_on(&mut self, called_by: u16) {
+        match self.faze {
+            faze::SCAN_PENDING => {
+                if !self.links_up() || self.awaits_position() {
+                    return;
+                }
+                self.scan_by_search = true;
+            }
+            // The timer stays set, which holds the scan.
+            faze::BEFORE_SCAN_WAIT if self.timer == Some(Timer::Position) => {
+                if self.missing_links() != (false, false) {
+                    self.set_smsg("Waiting for PV's to connect");
+                    return;
+                }
+            }
+            _ => return,
         }
-        if (0..NUM_POS).any(|i| self.nv[i] == PV_OK && self.lpvt[i].waiting_for_pos_mon) {
-            return;
-        }
-        self.scan_by_search = true;
-        self.called_by = called_by::PVSEARCH;
+        self.cancel_delay();
+        self.called_by = called_by;
         self.scan_once();
     }
 
-    /// C `posMonCallback`: positioner `li`'s value changed.
-    fn pos_mon_callback(&mut self, li: usize) {
-        // A monitor of the PV the link was retargeted from, before the new
-        // PV's search callback.
-        if self.nv[li] & PV_NO_READ != 0 {
-            self.errlog(&format!(
-                "{}:posMonCallback: ignoring obsolete monitor callback (link state: 'PV_NoRead')",
-                self.name
-            ));
-            return;
+    /// Whether a scan in `SCAN_PENDING` has its links. One aborted meanwhile
+    /// is over then.
+    pub(crate) fn links_up(&mut self) -> bool {
+        self.check_connections();
+        if self.bad_output || self.bad_input {
+            self.cancel_delay();
+            return false;
         }
-        match self.link_get1(li) {
+        if self.xsc == 0 {
+            self.cancel_delay();
+            self.set_faze(faze::IDLE);
+            self.set_smsg("Scan aborted");
+            return false;
+        }
+        true
+    }
+
+    /// Whether what link `li` reads came on the connection it has now. Until
+    /// that has brought a value, it is an earlier one's.
+    pub(crate) fn is_current(&self, li: usize) -> bool {
+        self.links[li].is_valued() && self.links[li].is_announced()
+    }
+
+    /// The positioner a scan waits for before it takes where it stands, and
+    /// how long that has brought no value since its connect was announced: at
+    /// most as long as its link waits for the metadata.
+    pub(crate) fn awaited_position(&self) -> Option<(usize, Duration)> {
+        (0..NUM_POS).find_map(|i| {
+            let l = &self.lpvt[i];
+            if !self.in_use(i) || (self.is_current(i) && !l.waiting_for_pos_mon) {
+                return None;
+            }
+            // The events of one that is not announced are on their way.
+            let announced_at = l.announced_at.filter(|_| self.links[i].is_announced());
+            let silent = announced_at.map_or(Duration::ZERO, |at| at.elapsed());
+            (silent < silence_limit()).then_some((i, silent))
+        })
+    }
+
+    /// Whether the scan waits for where a positioner stands. It says so when
+    /// the value does not come with the connection.
+    pub(crate) fn awaits_position(&mut self) -> bool {
+        let Some((i, silent)) = self.awaited_position() else {
+            return false;
+        };
+        const NAMED_AFTER: Duration = Duration::from_secs(1);
+        let until = if silent < NAMED_AFTER {
+            NAMED_AFTER
+        } else {
+            self.set_smsg(&format!("Waiting for P{}'s position", i + 1));
+            silence_limit()
+        };
+        self.request_delay(Timer::Position, (until - silent).as_secs_f32());
+        true
+    }
+
+    /// C `posMonCallback`: positioner `li`'s value changed to `value`, which
+    /// is posted whatever the link has learned since; the `first` of its
+    /// connection may be what the scan waits for.
+    fn pos_mon_callback(&mut self, li: usize, value: Option<f64>, first: bool) {
+        match value {
             Some(v) => self.pos[li].cv = v,
             None => self.errlog(&format!(
                 "{}:posMonCallback: recDynLinkGet returned -1, pvIndex={li}, cv={:.6}",
@@ -488,9 +597,15 @@ impl SscanRecord {
         self.post(pf(li, p::CV));
         // The first monitor may be stale: a get confirms it.
         if self.lpvt[li].waiting_for_pos_mon {
-            let mut n = 1;
-            self.links[li].get_callback(&mut n, Cb::PosMonGet);
+            self.confirm_position(li);
+        } else if first {
+            self.go_on(called_by::POSMON);
         }
+    }
+
+    fn confirm_position(&mut self, li: usize) {
+        let mut n = 1;
+        self.links[li].get_callback(&mut n, Cb::PosMonGet);
     }
 
     /// C `posMonCallbackGetCB`.
@@ -501,30 +616,7 @@ impl SscanRecord {
                 self.pos[li].cv = v;
             }
         }
-        if self.faze != faze::SCAN_PENDING {
-            return;
-        }
-        self.check_connections();
-        if self.bad_output || self.bad_input {
-            return;
-        }
-        if self.xsc == 0 {
-            self.set_faze(faze::IDLE);
-            self.set_smsg("Scan aborted");
-            return;
-        }
-        let pending = (0..NUM_POS).any(|i| {
-            self.nv[i] == PV_OK
-                && (self.lpvt[i].waiting_for_pos_mon
-                    || self.lpvt[i].connect_in_progress
-                    || self.lpvt[i + NUM_PVS].connect_in_progress)
-        });
-        if pending {
-            return;
-        }
-        self.scan_by_search = true;
-        self.called_by = called_by::POSMON;
-        self.scan_once();
+        self.go_on(called_by::POSMON);
     }
 
     /// C `notifyCallback`: a put-callback on link `li` completed.
@@ -597,23 +689,95 @@ impl SscanRecord {
     /// C `userGetCallback`: a get the scan queued completed.
     fn user_get_callback(&mut self, li: usize) {
         let status = self.links[li].status;
-        match self.lpvt[li].get {
-            UserGet::Out(n) if status != 0 => {
-                self.errlog(&format!(
-                    "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
-                    self.name,
-                    link_name(li)
-                ));
-                self.send_get(li, n);
+        let get = self.lpvt[li].get;
+        match get {
+            UserGet::Out(n) | UserGet::Refused { n, asked: true } if status != 0 => {
+                if !get.is_refused() {
+                    self.errlog(&format!(
+                        "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
+                        self.name,
+                        link_name(li)
+                    ));
+                }
+                // C asks again at once, for as long as it is refused.
+                if !self.links[li].is_found() {
+                    self.send_get(li, n, get);
+                } else if self.xsc == 0 {
+                    self.set_get(li, UserGet::None);
+                } else {
+                    self.set_get(li, UserGet::Refused { n, asked: false });
+                    if let Some(cell) = &self.retry {
+                        self.start_cell(cell, ASK_AGAIN);
+                    }
+                }
             }
-            UserGet::Out(n) => self.lpvt[li].get = UserGet::Answered(n),
-            UserGet::Again(n) => self.send_get(li, n),
+            UserGet::Out(n) | UserGet::Refused { n, asked: true } => {
+                self.set_get(li, UserGet::Answered(n));
+            }
+            UserGet::Again(n) => self.send_get(li, n, UserGet::Out(n)),
             UserGet::Abandoned => {
-                self.lpvt[li].get = UserGet::None;
+                self.set_get(li, UserGet::None);
                 return;
             }
-            UserGet::None | UserGet::Answered(_) => return,
+            UserGet::None | UserGet::Refused { asked: false, .. } | UserGet::Answered(_) => return,
         }
+        self.get_settled();
+    }
+
+    /// Every step of the scan's get on input `li`. `SMSG` names the link a
+    /// scan holds for.
+    pub(crate) fn set_get(&mut self, li: usize, get: UserGet) {
+        let was = std::mem::replace(&mut self.lpvt[li].get, get);
+        if was.is_refused() != get.is_refused()
+            && self.xsc != 0
+            && !self.held()
+            && !self.say_refused()
+        {
+            self.set_smsg("Scanning ...");
+        }
+    }
+
+    /// Whether the scan holds for a refused get.
+    pub(crate) fn say_refused(&mut self) -> bool {
+        let first = INPUTS
+            .into_iter()
+            .find(|&li| self.lpvt[li].get.is_refused());
+        if let Some(li) = first {
+            self.set_smsg(&format!("Waiting for {}'s value", link_name(li)));
+        }
+        first.is_some()
+    }
+
+    /// Sends the refused gets of `links` once more: at the link's change,
+    /// [`ASK_AGAIN`] after the last refusal and at the end of a pause. The
+    /// client itself refuses that of a link that may not be read. `true` when
+    /// one is given up, its link being lost.
+    pub(crate) fn ask_refused(&mut self, links: std::ops::Range<usize>) -> bool {
+        let mut given_up = false;
+        if self.held() {
+            return given_up;
+        }
+        for li in links {
+            let UserGet::Refused { n, asked: false } = self.lpvt[li].get else {
+                continue;
+            };
+            self.send_get(li, n, UserGet::Refused { n, asked: true });
+            given_up |= !self.lpvt[li].get.is_refused();
+        }
+        given_up
+    }
+
+    /// An abort waits for no get that is not out.
+    pub(crate) fn drop_refused(&mut self) {
+        for li in INPUTS {
+            if let UserGet::Refused { asked: false, .. } = self.lpvt[li].get {
+                self.set_get(li, UserGet::None);
+            }
+        }
+    }
+
+    /// The scan goes on once none of its gets is waited for.
+    pub(crate) fn get_settled(&mut self) {
         if self.gets_waiting() != 0 {
             return;
         }
@@ -625,10 +789,15 @@ impl SscanRecord {
         self.scan_once();
     }
 
-    /// C `delayCallback`: a `DDLY`/`PDLY`/`RDLY` wait ran out.
+    /// C `delayCallback`: a `DDLY`/`PDLY`/`RDLY` wait ran out, or the one for
+    /// a position.
     pub(crate) fn delay_callback(&mut self) {
         self.called_by |= called_by::DELAY;
-        let resumed = matches!(self.timer.take(), Some(Timer::Resume));
+        if self.timer == Some(Timer::Position) {
+            self.go_on(self.called_by);
+            return;
+        }
+        let resumed = self.timer.take() == Some(Timer::Resume);
         match self.settling.and_then(|after| self.own_delay(after)) {
             Some(secs) if resumed => self.request_delay(Timer::Settle, secs),
             _ => self.wait_for_client(),
@@ -636,33 +805,43 @@ impl SscanRecord {
     }
 
     /// C `checkLink`: whether link `li` is unusable for `need`; updates PV
-    /// state `pv` from what the link says.
+    /// state `pv` from what the link says. One whose connect is still to be
+    /// announced is waited for: C counts it as usable, and its scan starts
+    /// and leaves it out.
     fn check_link(&mut self, li: usize, need: i32, pv: usize) -> bool {
-        if self.lpvt[li].connect_in_progress || self.lpvt[li].waiting_for_pos_mon {
+        if self.lpvt[li].connect_in_progress {
             return true;
         }
         let old = self.nv[pv];
         let mut bad = false;
         // A local PV has no link to check.
         if self.lpvt[li].local.is_none() {
-            if self.links[li].connection_status() == 0 {
+            if self.links[li].is_announced() {
                 if self.links[li].check_access() & need == 0 {
-                    self.nv[pv] |= if need == ACCESS_READ {
+                    let missing = if need == ACCESS_READ {
                         PV_NO_READ
                     } else {
                         PV_NO_WRITE
                     };
+                    self.rights_are(pv, old | missing);
+                    bad = true;
+                } else if link_type(li) == LinkType::Detector && self.lpvt[li].shown.is_none() {
+                    // Granted since: its announcement brings its buffers.
                     bad = true;
                 } else {
-                    // Write access implies read.
-                    self.nv[pv] &= if need == ACCESS_READ {
-                        !PV_NO_READ
-                    } else {
-                        !PV_NC
+                    // A positioner's state is that of two links.
+                    let had = match link_type(li) {
+                        LinkType::PositionerIn => PV_NO_READ,
+                        LinkType::PositionerOut => PV_NO_WRITE,
+                        _ => PV_NC,
                     };
+                    self.rights_are(pv, old & !had);
                 }
             } else {
-                self.nv[pv] = PV_NC;
+                // One that is told of new rights keeps its state till then.
+                if !self.links[li].is_found() {
+                    self.set_nv(pv, PV_NC);
+                }
                 bad = true;
             }
         }
@@ -672,8 +851,32 @@ impl SscanRecord {
         bad
     }
 
+    /// PV `k` is a new one, or none, or lost its connection.
+    pub(crate) fn set_nv(&mut self, k: usize, st: u16) {
+        self.nv[k] = st;
+        self.lpvt[k].in_use = st == PV_OK;
+    }
+
+    /// The state of PV `k` by the rights its links have now.
+    fn rights_are(&mut self, k: usize, st: u16) {
+        self.nv[k] = st;
+        self.lpvt[k].in_use |= st == PV_OK;
+    }
+
+    /// Whether the scan reads or writes PV `k`: it has been `PV_OK` since it
+    /// connected. A right taken away since makes the request fail, which is
+    /// dealt with; leaving the PV out would lose its values unsaid.
+    pub(crate) fn in_use(&self, k: usize) -> bool {
+        self.lpvt[k].in_use
+    }
+
     /// C `checkConnections`: recompute `badOutputPv` / `badInputPv`.
     pub(crate) fn check_connections(&mut self) {
+        (self.bad_output, self.bad_input) = self.missing_links();
+    }
+
+    /// Whether an output and whether an input is missing.
+    fn missing_links(&mut self) -> (bool, bool) {
         let (mut bad_out, mut bad_in) = (false, false);
         for j in 0..NUM_PVS {
             if self.nv[j] == NO_PV {
@@ -690,8 +893,7 @@ impl SscanRecord {
                 _ => bad_out |= self.check_link(j, ACCESS_WRITE, j),
             }
         }
-        self.bad_output = bad_out;
-        self.bad_input = bad_in;
+        (bad_out, bad_in)
     }
 }
 
@@ -700,7 +902,10 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use epics_base_rs::runtime::task::timeout;
+    use epics_base_rs::server::database::db_access::DbSubscription;
     use epics_base_rs::server::ioc_builder::IocBuilder;
+    use epics_base_rs::server::record::Record;
     use epics_base_rs::types::{DbFieldType, EpicsValue};
 
     use super::super::{D1_IN, PvString, R1_IN, SscanRecord, T1_OUT, with_sscan};
@@ -761,6 +966,56 @@ mod tests {
         assert_eq!(db.get_pv("S.T1NV").unwrap().to_f64(), Some(0.0));
     }
 
+    /// A value whose callback still waits stays PxCV when its link is cleared
+    /// or gets another PV.
+    #[epics_base_rs::epics_test]
+    async fn a_position_outlives_its_link() {
+        let (name, factory) = crate::sscan_record_factory();
+        let (db, _) = IocBuilder::new()
+            .register_record_type(name, factory)
+            .db_string(
+                "record(ao, \"M\") {}\nrecord(sscan, \"S\") {}\n",
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let monitor = DbSubscription::subscribe(&db, "S.P1CV").await;
+        let mut monitor = monitor.unwrap();
+        // A PV that is there may have brought its own value by the read.
+        for (last, next) in [(5.0, "NOWHERE"), (6.0, "")] {
+            db.put_pv("M", EpicsValue::Double(last)).await.unwrap();
+            let h = db.async_handle();
+            let (done, changed) = tokio::sync::oneshot::channel();
+            // Off this runtime, which may be the one a network link runs on.
+            std::thread::spawn(move || {
+                with_sscan(&h, "S", |s: &mut SscanRecord, own| {
+                    s.pvn[0] = PvString::from_bytes(b"M");
+                    s.lookup_pv(own, 0);
+                    {
+                        let events = s.inbox.events.lock().unwrap();
+                        let waits = |_: &mut _| s.links[0].last_monitored() != Some(last);
+                        drop(s.inbox.arrived.wait_while(events, waits).unwrap());
+                    }
+                    if next.is_empty() {
+                        s.clear_link(0);
+                    } else {
+                        s.pvn[0] = PvString::from_bytes(next.as_bytes());
+                        s.lookup_pv(own, 0);
+                    }
+                    let _ = done.send(s.get_field("P1CV"));
+                });
+            });
+            let position = changed.await.unwrap().unwrap();
+            assert_eq!(position.to_f64(), Some(last), "to {next:?}");
+            let posted = async { while monitor.recv_f64().await != Some(last) {} };
+            timeout(fact_budget::FACT_BUDGET, posted)
+                .await
+                .expect("not posted");
+        }
+    }
+
     #[epics_base_rs::epics_test]
     async fn a_run_applies_all_the_link_events_waiting() {
         use epics_base_rs::runtime::task::{request_cell, spawn_background};
@@ -819,7 +1074,7 @@ mod tests {
             with_sscan(&h, "SNAN", |s: &mut SscanRecord, _| {
                 for cv in [f64::NAN, -f64::NAN] {
                     s.pos[0].cv = cv;
-                    s.pos_mon_callback(0);
+                    s.pos_mon_callback(0, None, true);
                 }
             });
         })

@@ -424,7 +424,7 @@ fn a_request_without_the_right_is_refused_as_denied() {
 #[test]
 fn a_monitor_denied_read_starts_the_program_and_gets_the_value_with_the_right() {
     with_circuit(async |circuit| {
-        circuit.server.deny("D");
+        circuit.server.leave("D", 2);
         let table = table(VarModel::Reentrant, 0, 1);
         let prog = program_over(table, circuit.prog.pv_sys.clone(), &circuit.prog.db);
         let s = ss(&prog, 0);

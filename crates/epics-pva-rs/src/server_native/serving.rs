@@ -26,7 +26,7 @@ use super::source::DynSource;
 use crate::config::Endpoint;
 use crate::error::{PvaError, PvaResult};
 use crate::udp_collector::{SearchListener, UdpManager};
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 /// Why [`BoundPva::bind`] or [`BoundPva::serve`] did not come up. A search
 /// port that cannot be bound is not here: the server stays reachable over

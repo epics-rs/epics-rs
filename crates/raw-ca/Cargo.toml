@@ -2,7 +2,7 @@
 name = "raw-ca"
 version.workspace = true
 edition.workspace = true
-description = "Test-only: a raw-socket CA client and a scripted CA server"
+description = "Test-only: a raw-socket CA client, a scripted CA server and a CA line that can be cut"
 license-file = "LICENSE"
 authors.workspace = true
 repository.workspace = true
@@ -15,3 +15,4 @@ epics-base-rs = { workspace = true }
 epics-ca-rs = { workspace = true }
 fact-budget = { path = "../fact-budget" }
 named-port = { path = "../named-port" }
+own-process = { path = "../own-process" }

@@ -2334,7 +2334,7 @@ mod while_the_exit_callbacks_run {
             slow_at_exit();
             let server = CaServer::builder().port(0).tcp_port(0).build().await;
             let server = server.unwrap();
-            let (stop, mut stopped) = tokio::sync::mpsc::channel::<Infallible>(1);
+            let (stop, mut stopped) = epics_base_rs::runtime::sync::mpsc::channel::<Infallible>(1);
             exit::at_exit("program", move || drop(stop));
             let serve = async {
                 tokio::select! {

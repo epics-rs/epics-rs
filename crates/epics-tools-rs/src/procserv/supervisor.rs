@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -1585,7 +1585,10 @@ mod tests {
             .unwrap();
         // All the queue is free again once the loop has taken the event.
         let taken = async move {
-            let _ = inbound.reserve_many(inbound.max_capacity()).await;
+            let mut all = Vec::new();
+            for _ in 0..inbound.max_capacity() {
+                all.push(inbound.reserve().await);
+            }
         };
 
         let ended = state.run_until(Box::pin(taken));

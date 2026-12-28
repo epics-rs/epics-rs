@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use crate::runtime::sync::mpsc;
+use tokio::sync::{oneshot, watch};
 
 use crate::error::CaResult;
 use crate::runtime::background::Turn;

@@ -17,9 +17,9 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT, DBR_TIME_LONG};
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::protocol::{
-    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
-    CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CA_PROTO_VERSION,
-    CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL,
+    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO,
+    CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN,
+    CA_PROTO_VERSION, CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL,
 };
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
@@ -35,7 +35,12 @@ struct Channel {
     reads: VecDeque<CaHeader>,
     /// The puts with a callback, which the test answers.
     writes: VecDeque<CaHeader>,
+    /// The control gets since [`Server::mute`].
+    controls: VecDeque<CaHeader>,
+    /// The answer that waits for [`Server::behind_reconnect`]'s own monitor.
+    behind_monitor: Vec<u8>,
     creates: u32,
+    cleared: bool,
 }
 
 #[derive(Default)]
@@ -47,11 +52,15 @@ pub struct Circuit {
     channels: BTreeMap<u32, Channel>,
     /// Its IOC takes no request.
     stalled: bool,
-    /// The names its IOC denies READ.
-    denied: Vec<&'static str>,
+    /// The [`Circuit::rights`] of the names its IOC denies one.
+    denied: Vec<(&'static str, u32)>,
+    /// [`Server::mute`].
+    mute: Vec<&'static str>,
+    /// [`Server::array`].
+    arrays: Vec<(&'static str, u16)>,
 }
 
-/// A name server and its two IOCs, of DOUBLE scalars with names of one
+/// A name server and its two IOCs, of DOUBLE channels with names of one
 /// letter, the lower-case ones on the second IOC. It answers a channel's
 /// first monitor of a first connection with 0, or with its denial; any other
 /// event is the test's to send.
@@ -60,7 +69,8 @@ pub struct Server {
     changed: Notify,
     /// A [`Stall`] of the IOC ended.
     resumed: [Condvar; 2],
-    /// The event sent behind a channel's reconnect, in one segment.
+    /// The event sent behind a channel's reconnect, in one segment. The
+    /// channel's own answers its monitor, ahead of any other read of it.
     behind_reconnect: Option<(&'static str, f64)>,
 }
 
@@ -85,19 +95,28 @@ fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
     answer_with(request, ECA_NORMAL, value)
 }
 
+/// No metadata to `request`, a control get.
+fn control_answer(mut request: CaHeader) -> Vec<u8> {
+    request.postsize = 0;
+    request.cid = ECA_GETFAIL;
+    request.to_bytes().to_vec()
+}
+
 fn answer_with(request: &CaHeader, status: u32, value: f64) -> Vec<u8> {
+    let count = request.count.max(1);
     let mut body = vec![0; 12];
     match request.data_type {
-        DBR_TIME_FLOAT => body.extend_from_slice(&(value as f32).to_be_bytes()),
-        DBR_TIME_LONG => body.extend_from_slice(&(value as i32).to_be_bytes()),
+        DBR_TIME_FLOAT => body.extend((value as f32).to_be_bytes().repeat(count.into())),
+        DBR_TIME_LONG => body.extend((value as i32).to_be_bytes().repeat(count.into())),
         _ => {
             body.extend_from_slice(&[0; 4]);
-            body.extend_from_slice(&value.to_be_bytes());
+            body.extend(value.to_be_bytes().repeat(count.into()));
         }
     }
+    body.resize(body.len().next_multiple_of(8), 0);
     let mut head = *request;
     head.cid = status;
-    head.count = 1;
+    head.count = count;
     head.postsize = body.len() as u16;
     [&head.to_bytes()[..], &body].concat()
 }
@@ -184,10 +203,19 @@ impl Server {
                     self.changed.notify_one();
                     continue;
                 }
+                CA_PROTO_READ_NOTIFY if circuit.is_mute(req.cid) => {
+                    circuit.of(req.cid).controls.push_back(req);
+                    self.changed.notify_one();
+                    continue;
+                }
                 CA_PROTO_READ_NOTIFY => {
-                    reply = req;
-                    reply.postsize = 0;
-                    reply.cid = ECA_GETFAIL;
+                    let answer = control_answer(req);
+                    let ch = circuit.of(req.cid);
+                    if self.own(ch).is_some() && ch.subs.is_empty() {
+                        ch.behind_monitor.extend(answer);
+                        continue;
+                    }
+                    frames.extend(answer);
                 }
                 CA_PROTO_CREATE_CHAN => {
                     let name = String::from_utf8(body).expect("a channel name");
@@ -195,32 +223,40 @@ impl Server {
                     ch.name = name.trim_end_matches('\0').to_string();
                     ch.end();
                     ch.creates += 1;
-                    let again = ch.creates > 1;
-                    frames.extend(rights(req.cid, if circuit.denies(req.cid) { 2 } else { 3 }));
+                    let behind = (self.behind_reconnect)
+                        .filter(|&(name, _)| ch.creates > 1 && ch.name != name);
+                    frames.extend(rights(req.cid, circuit.leaves(req.cid)));
                     reply.data_type = DbFieldType::Double as u16;
-                    reply.count = 1;
+                    reply.count = circuit.elements(req.cid);
                     reply.cid = req.cid;
                     reply.available = req.cid;
                     frames.extend_from_slice(&reply.to_bytes());
-                    if again && let Some((name, value)) = self.behind_reconnect {
+                    if let Some((name, value)) = behind {
                         frames.extend(circuit.event(name, value));
                     }
                     circuit.socket = Some(socket.try_clone().expect("the circuit"));
                     nth = Some(circuit.ended);
                 }
+                CA_PROTO_CLEAR_CHANNEL => circuit.of(req.cid).cleared = true,
                 CA_PROTO_EVENT_ADD => {
                     assert!(is_time(req.data_type));
                     let ch = circuit.of(req.cid);
                     ch.subs.push(req);
-                    if ch.creates > 1 {
-                        self.changed.notify_one();
-                        continue;
-                    }
-                    frames.extend(if circuit.denies(req.cid) {
+                    let first = match self.own(ch) {
+                        Some(value) => value,
+                        None if ch.creates == 1 => 0.0,
+                        None => {
+                            self.changed.notify_one();
+                            continue;
+                        }
+                    };
+                    let behind = std::mem::take(&mut ch.behind_monitor);
+                    frames.extend(if circuit.leaves(req.cid) & 1 == 0 {
                         refusal(&req, ECA_NORDACCESS)
                     } else {
-                        answer(&req, 0.0)
+                        answer(&req, first)
                     });
+                    frames.extend(behind);
                 }
                 _ => continue,
             }
@@ -233,6 +269,12 @@ impl Server {
             }
             self.changed.notify_one();
         }
+    }
+
+    /// What [`Self::behind_reconnect`] has for `ch` itself, come back.
+    fn own(&self, ch: &Channel) -> Option<f64> {
+        let (name, value) = self.behind_reconnect?;
+        (ch.creates > 1 && ch.name == name).then_some(value)
     }
 
     /// The circuit once every one of `names` is monitored.
@@ -252,6 +294,13 @@ impl Server {
     /// The circuit once a read of `name` waits on it.
     pub async fn read(&self, name: &str) -> MutexGuard<'_, Circuit> {
         self.once("read", name, |ch| !ch.reads.is_empty()).await
+    }
+
+    /// The circuit once a control get of each of `names`, all
+    /// [`Self::mute`], waits on it.
+    pub async fn asked(&self, names: &str) -> MutexGuard<'_, Circuit> {
+        self.once("asked", names, |ch| !ch.controls.is_empty())
+            .await
     }
 
     /// The circuit once a put with a callback to `name` waits on it.
@@ -282,12 +331,50 @@ impl Server {
         Stall { server: self, ioc }
     }
 
-    /// The IOC of `name` denies READ to each of its channels made from now on,
-    /// one made again after a disconnect too. Other [`Circuit::rights`] hold
-    /// for the channel they are sent to.
-    pub fn deny(&self, name: &'static str) {
+    /// The IOC of `name` leaves each of its channels made from now on the
+    /// [`Circuit::rights`] `bits`, one made again after a disconnect too.
+    /// Others sent hold for the channel they are sent to.
+    pub fn leave(&self, name: &'static str, bits: u32) {
         let ioc = ioc_of(name.chars().next().expect("a name"));
-        self.circuits[ioc].lock().unwrap().denied.push(name);
+        self.circuits[ioc].lock().unwrap().denied.push((name, bits));
+    }
+
+    /// The IOC of `name` answers no control get of it from now on; see
+    /// [`Circuit::control`].
+    pub fn mute(&self, name: &'static str) {
+        let ioc = ioc_of(name.chars().next().expect("a name"));
+        self.circuits[ioc].lock().unwrap().mute.push(name);
+    }
+
+    /// The IOC of `name` makes it of `elements`, all with the value the test
+    /// sends, from now on. Any other is a scalar.
+    pub fn array(&self, name: &'static str, elements: u16) {
+        let ioc = ioc_of(name.chars().next().expect("a name"));
+        self.circuits[ioc]
+            .lock()
+            .unwrap()
+            .arrays
+            .push((name, elements));
+    }
+
+    /// The circuit of `name` once it made `channels`, each as often as it was
+    /// made again.
+    pub async fn made(&self, name: char, channels: u32) -> MutexGuard<'_, Circuit> {
+        self.when("made", name, |circuit| {
+            let made = circuit.channels.values().map(|ch| ch.creates).sum::<u32>();
+            (made < channels).then(|| format!("{channels} channels, but {made}"))
+        })
+        .await
+    }
+
+    /// The circuit of `name` once its client gave back every channel to it.
+    pub async fn cleared(&self, name: &str) -> MutexGuard<'_, Circuit> {
+        let first = name.chars().next().expect("a name");
+        self.when("cleared", first, |circuit| {
+            let open = circuit.named(name).filter(|ch| !ch.cleared).count();
+            (open > 0).then(|| format!("{open} of {name}"))
+        })
+        .await
     }
 
     /// The circuit of `names` once `ready` holds for a channel of each.
@@ -297,19 +384,31 @@ impl Server {
         names: &str,
         ready: impl Fn(&Channel) -> bool,
     ) -> MutexGuard<'_, Circuit> {
-        let circuit = &self.circuits[ioc_of(names.chars().next().expect("a name"))];
-        let missing = || {
-            let circuit = circuit.lock().unwrap();
+        let first = names.chars().next().expect("a name");
+        self.when(what, first, |circuit| {
             let is_ready = |n: &char| circuit.named(n.encode_utf8(&mut [0; 4])).any(&ready);
-            names.chars().filter(|n| !is_ready(n)).collect::<String>()
-        };
+            let missing: String = names.chars().filter(|n| !is_ready(n)).collect();
+            (!missing.is_empty()).then_some(missing)
+        })
+        .await
+    }
+
+    /// The circuit of `name` once `missing` finds nothing.
+    async fn when(
+        &self,
+        what: &str,
+        name: char,
+        missing: impl Fn(&Circuit) -> Option<String>,
+    ) -> MutexGuard<'_, Circuit> {
+        let circuit = &self.circuits[ioc_of(name)];
+        let missing = || missing(&circuit.lock().unwrap());
         timeout(FACT_BUDGET, async {
-            while !missing().is_empty() {
+            while missing().is_some() {
                 self.changed.notified().await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("never {what}: {}", missing()));
+        .unwrap_or_else(|_| panic!("never {what}: {}", missing().unwrap_or_default()));
         circuit.lock().unwrap()
     }
 }
@@ -338,6 +437,8 @@ impl Channel {
         self.subs.clear();
         self.reads.clear();
         self.writes.clear();
+        self.controls.clear();
+        self.behind_monitor.clear();
     }
 }
 
@@ -346,8 +447,20 @@ impl Circuit {
         self.channels.get_mut(&sid).expect("a channel")
     }
 
-    fn denies(&self, sid: u32) -> bool {
-        self.denied.contains(&self.channels[&sid].name.as_str())
+    fn leaves(&self, sid: u32) -> u32 {
+        let name = &self.channels[&sid].name;
+        let set = self.denied.iter().rev().find(|(denied, _)| denied == name);
+        set.map_or(3, |&(_, bits)| bits)
+    }
+
+    fn elements(&self, cid: u32) -> u16 {
+        let name = &self.channels[&cid].name;
+        let array = self.arrays.iter().find(|(array, _)| array == name);
+        array.map_or(1, |&(_, elements)| elements)
+    }
+
+    fn is_mute(&self, sid: u32) -> bool {
+        self.mute.contains(&self.channels[&sid].name.as_str())
     }
 
     fn named(&self, name: &str) -> impl Iterator<Item = &Channel> {
@@ -396,6 +509,11 @@ impl Circuit {
         refusal(&self.oldest(name, |ch| &mut ch.reads), status)
     }
 
+    /// What another channel's control get has at once, to the oldest of `name`.
+    pub fn control(&mut self, name: &str) -> Vec<u8> {
+        control_answer(self.oldest(name, |ch| &mut ch.controls))
+    }
+
     /// `status` to the oldest put with a callback to `name`.
     pub fn written(&mut self, name: &str, status: u32) -> Vec<u8> {
         let mut frame = self.oldest(name, |ch| &mut ch.writes);
@@ -404,6 +522,7 @@ impl Circuit {
         frame.to_bytes().to_vec()
     }
 
+    /// `bits`: 1 to read, 2 to write.
     pub fn rights(&self, name: &str, bits: u32) -> Vec<u8> {
         self.cids(name).flat_map(|cid| rights(cid, bits)).collect()
     }

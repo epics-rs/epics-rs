@@ -27,7 +27,9 @@ use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Behind, Hsc1};
 use optics_rs::snl::xiahsc::xiahsc;
-use rig::{Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, settled, v};
+use rig::{
+    Held, Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, settled, v,
+};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -1046,13 +1048,24 @@ async fn a_put_while_a_position_is_shown_is_taken() {
     }
 }
 
-/// The program is inside a pass of 100 ms when this returns.
-async fn in_a_pass(rig: &Rig) {
-    let n = rig.hsc.seen().len();
+/// The program is inside a pass, and stays there while this is held.
+async fn in_a_pass(rig: &Rig) -> Held {
     let t = if v(rig, "t") == 0.0 { "1" } else { "0" };
+    let pass = rig.hold_at("!V-1 M ");
     put_hsc(rig, "t", t).await;
-    let sent = || rig.hsc.seen()[n..].iter().any(|c| c.starts_with("!V-1 M "));
-    assert!(eventually(sent).await);
+    pass.arrived().await;
+    pass
+}
+
+/// The program is stopped with the left blade at `a`, and does not know so
+/// while this is held.
+async fn stopped_at(rig: &Rig, a: i32) -> Held {
+    let kill = rig.hold_at("!ALL K");
+    put_hsc(rig, "stop", "1").await;
+    kill.arrived().await;
+    rig.hsc
+        .set("H-1", |m| (m.a, m.busy_polls, m.busy_left) = (a, 0, 0));
+    rig.hold_at("!H-1 P")
 }
 
 /// A center and a blade that one pass takes are obeyed in the order of their
@@ -1070,10 +1083,11 @@ async fn puts_of_one_pass_keep_their_order() {
         ([("r", "1"), ("width", "4")], 2.0, 2.0),
     ] {
         epics_base_rs::stderr_println!("{puts:?}");
-        in_a_pass(&rig).await;
+        let pass = in_a_pass(&rig).await;
         for (pv, target) in puts {
             put_hsc(&rig, pv, target).await;
         }
+        drop(pass);
         h_axis(&rig, l, r).await;
         put_hsc(&rig, "l", "1").await;
         h_axis(&rig, 1.0, r).await;
@@ -1090,10 +1104,11 @@ async fn a_stop_released_at_once_is_taken() {
         return;
     }
     let rig = boot(|_| {}).await;
-    in_a_pass(&rig).await;
+    let pass = in_a_pass(&rig).await;
     let n = rig.hsc.seen().len();
     put_hsc(&rig, "stop", "1").await;
     put_hsc(&rig, "stop", "0").await;
+    drop(pass);
     let killed = || rig.hsc.seen()[n..].contains(&"!ALL K".into());
     assert!(eventually(killed).await);
 }
@@ -1110,9 +1125,10 @@ async fn a_put_right_after_a_stop_is_taken() {
         for (n, gap) in [0, 1, 5, 25, 100, 250].into_iter().enumerate() {
             let r = [2.5, 2.0][n % 2];
             let from = rig.hsc.seen().len();
-            in_a_pass(&rig).await;
+            let pass = in_a_pass(&rig).await;
             put_hsc(&rig, "l", "1.5").await;
             put_hsc(&rig, stop, "1").await;
+            drop(pass);
             ms(gap).await;
             put_hsc(&rig, "r", &r.to_string()).await;
             epics_base_rs::stderr_println!("{stop} {gap} ms");
@@ -1134,12 +1150,13 @@ async fn a_put_between_two_stops_is_not_sent() {
     for (stop, l, r) in [("stop", 1.0, 2.0), ("calib", 0.0, 0.0)] {
         epics_base_rs::stderr_println!("{stop}");
         let from = rig.hsc.seen().len();
-        in_a_pass(&rig).await;
+        let pass = in_a_pass(&rig).await;
         put_hsc(&rig, stop, "1").await;
         ms(5).await;
         put_hsc(&rig, "l", "1.5").await;
         ms(5).await;
         put_hsc(&rig, stop, "1").await;
+        drop(pass);
         quiet().await;
         h_axis(&rig, l, r).await;
         assert!(!orders(&rig, from).iter().any(|c| c.starts_with("!H-1 M")));
@@ -1171,16 +1188,19 @@ async fn a_put_soon_after_a_stop_is_taken() {
         put_hsc(&rig, "r", "2").await;
         h_axis(&rig, 1.0, 2.0).await;
         let from = rig.hsc.seen().len();
-        if on_the_way {
+        let pass = if on_the_way {
             rig.hsc.set("H-1", |m| m.busy_polls = 1000);
             put_hsc(&rig, "l", "1.5").await;
             assert!(eventually(|| rig.hsc.module("H-1").a == 1400).await);
             rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+            None
         } else {
-            in_a_pass(&rig).await;
+            let pass = in_a_pass(&rig).await;
             put_hsc(&rig, "l", "1.5").await;
-        }
+            Some(pass)
+        };
         put_hsc(&rig, stop, "1").await;
+        drop(pass);
         let stops = |c: &String| c.starts_with("!ALL ") && c != "!ALL P";
         assert!(eventually(|| rig.hsc.seen()[from..].iter().any(stops)).await);
         ms(wait).await;
@@ -1215,10 +1235,11 @@ async fn a_put_carried_out_before_a_stop_is_not_sent_again() {
     put_hsc(&rig, "l", "1.5").await;
     h_axis(&rig, 1.5, 2.0).await;
     settled(&rig, &[("l", 1.5), ("l.SEVR", 1.0)]).await;
-    in_a_pass(&rig).await;
+    let pass = in_a_pass(&rig).await;
     let from = rig.hsc.seen().len();
     rig.hsc.set("H-1", |m| m.a = by_hand);
     put_hsc(&rig, stop, "1").await;
+    drop(pass);
     h_axis(&rig, l, r).await;
     settled(&rig, &[("l", l), ("l.SEVR", 0.0)]).await;
     quiet().await;
@@ -1236,13 +1257,14 @@ async fn a_put_repeated_after_a_second_stop_is_taken() {
     let rig = boot(|_| {}).await;
     for (stop, r) in [("stop", 2.0), ("calib", 0.0)] {
         epics_base_rs::stderr_println!("{stop}");
-        in_a_pass(&rig).await;
-        let n = rig.hsc.seen().len();
+        let pass = in_a_pass(&rig).await;
         put_hsc(&rig, "stop", "1").await;
         put_hsc(&rig, "l", "1.5").await;
-        let killed = || rig.hsc.seen()[n..].contains(&"!ALL K".into());
-        assert!(eventually(killed).await);
+        let kill = rig.hold_at("!ALL K");
+        drop(pass);
+        kill.arrived().await;
         put_hsc(&rig, stop, "1").await;
+        drop(kill);
         off_the_void_target(&rig, 1.5).await;
         put_hsc(&rig, "l", "1.5").await;
         h_axis(&rig, 1.5, r).await;
@@ -1347,17 +1369,15 @@ async fn what_a_target_showed_after_a_stop_can_be_put() {
     if rig::rerun() {
         return;
     }
-    let mut rig = boot(|_| {}).await;
+    let rig = boot(|_| {}).await;
     let from = rig.hsc.seen().len();
     rig.hsc.set("H-1", |m| m.busy_polls = 1000);
     put_hsc(&rig, "l", "1.5").await;
     assert!(eventually(|| orders(&rig, from).len() == 1).await);
-    rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
-    rig.silence();
-    put_hsc(&rig, "stop", "1").await;
+    let unread = stopped_at(&rig, 1320).await;
     off_the_void_target(&rig, 1.5).await;
     let showed = v(&rig, "l").to_string();
-    rig.answer().await;
+    drop(unread);
     settled(&rig, &[("l", 1.3), ("lRB", 1.3), ("error", 0.0)]).await;
     put_hsc(&rig, "l", &showed).await;
     settled(&rig, &[("lRB", 1.5), ("hBusy", 0.0)]).await;
@@ -1428,20 +1448,18 @@ async fn a_processing_behind_the_stopped_position_moves_nothing() {
         return;
     }
     let site = r#"record(seq, "T:after") { field(DO1, "1") field(LNK1, "T:hsc1:l.PROC PP") }"#;
-    let mut rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
+    let rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
     booted(&rig).await;
-    put_hsc(&rig, "l.DRVL", "-5").await;
     put_hsc(&rig, "l.DRVH", "1.2").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
     rig.hsc.set("H-1", |m| m.busy_polls = 1000);
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "l", "0.5").await;
     assert!(eventually(|| orders(&rig, from).len() == 1).await);
-    rig.silence();
-    rig.hsc.set("H-1", |m| (m.a, m.busy_left) = (1320, 0));
-    put_hsc(&rig, "stop", "1").await;
+    let unread = stopped_at(&rig, 1320).await;
     off_the_void_target(&rig, 0.5).await;
     put_hsc(&rig, "l.FLNK", "T:after").await;
-    rig.answer().await;
+    drop(unread);
     settled(&rig, &[("l", 1.2), ("lRB", 1.3), ("width", 3.3)]).await;
     quiet().await;
     assert_eq!(orders(&rig, from), ["!H-1 M 1000 1600", "!ALL K"]);
@@ -1450,11 +1468,7 @@ async fn a_processing_behind_the_stopped_position_moves_nothing() {
     rig.hsc.set("H-1", |m| m.a = 1160);
     put_hsc(&rig, "locate", "1").await;
     settled(&rig, &[("l", 0.9), ("lRB", 0.9), ("width", 2.9)]).await;
-    rig.silence();
-    rig.hsc.set("H-1", |m| m.a = 1320);
-    put_hsc(&rig, "stop", "1").await;
-    assert!(eventually(|| orders(&rig, from).len() == 3).await);
-    rig.answer().await;
+    drop(stopped_at(&rig, 1320).await);
     settled(&rig, &[("l", 1.2), ("lRB", 1.3), ("width", 3.3)]).await;
     quiet().await;
     assert_eq!(orders(&rig, from)[2..], ["!ALL K"]);
@@ -1491,21 +1505,19 @@ async fn a_stop_that_posts_nothing_leaves_the_next_one_whole() {
     if rig::rerun() {
         return;
     }
-    let mut rig = boot(|_| {}).await;
+    let rig = boot(|_| {}).await;
     for mdel in ["0.01", "0"] {
         put_hsc(&rig, "l.MDEL", mdel).await;
         let from = rig.hsc.seen().len();
         rig.hsc.set("H-1", |m| m.busy_polls = 1000);
         put_hsc(&rig, "l", "1.5").await;
         assert!(eventually(|| orders(&rig, from).len() == 1).await);
-        rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
-        rig.silence();
-        put_hsc(&rig, "stop", "1").await;
+        let unread = stopped_at(&rig, 1320).await;
         off_the_void_target(&rig, 1.5).await;
         if mdel == "0" {
             put_hsc(&rig, "l", "1.5").await;
         }
-        rig.answer().await;
+        drop(unread);
         let l = if mdel == "0" { 1.5 } else { 1.3 };
         settled(&rig, &[("l", l), ("lRB", l), ("hBusy", 0.0)]).await;
     }
@@ -1524,11 +1536,12 @@ async fn a_put_before_the_clock_was_set_back_is_void() {
     for (stop, l, r) in [("stop", 1.0, 2.0), ("calib", 0.0, 0.0)] {
         epics_base_rs::stderr_println!("{stop}");
         let from = rig.hsc.seen().len();
-        in_a_pass(&rig).await;
+        let pass = in_a_pass(&rig).await;
         put_hsc(&rig, "l.TSE", "1").await;
         put_hsc(&rig, "l", "1.5").await;
         put_hsc(&rig, "l.TSE", "0").await;
         put_hsc(&rig, stop, "1").await;
+        drop(pass);
         quiet().await;
         h_axis(&rig, l, r).await;
         assert!(!orders(&rig, from).iter().any(|c| c.starts_with("!H-1 M")));
@@ -1544,12 +1557,13 @@ async fn a_put_between_two_calibrations_is_not_sent() {
     }
     let rig = boot(|_| {}).await;
     let n = rig.hsc.seen().len();
+    let zero = rig.hold_at("!ALL 0 I");
     put_hsc(&rig, "calib", "1").await;
-    let zeroed = || rig.hsc.seen()[n..].contains(&"!ALL 0 I".into());
-    assert!(eventually(zeroed).await);
+    zero.arrived().await;
     put_hsc(&rig, "l", "1.5").await;
     ms(5).await;
     put_hsc(&rig, "calib", "1").await;
+    drop(zero);
     quiet().await;
     h_axis(&rig, 0.0, 0.0).await;
     assert_eq!(orders(&rig, n), Vec::<String>::new());
@@ -1588,11 +1602,12 @@ async fn a_put_between_press_and_release_of_stop_is_taken() {
         return;
     }
     let rig = boot(|_| {}).await;
-    in_a_pass(&rig).await;
+    let pass = in_a_pass(&rig).await;
     put_hsc(&rig, "r", "2.5").await;
     put_hsc(&rig, "stop", "1").await;
     put_hsc(&rig, "l", "1.5").await;
     put_hsc(&rig, "stop", "0").await;
+    drop(pass);
     h_axis(&rig, 1.5, 2.0).await;
 }
 
@@ -2264,8 +2279,12 @@ async fn a_command_that_was_not_written_is_sent_later() {
     rig.hsc.refuse(refused);
     match refused {
         "!H-1 M" => {
+            let pass = rig.hold_at("!H-1 P");
+            put_hsc(&rig, "locate", "1").await;
+            pass.arrived().await;
             put_hsc(&rig, "l", "1.5").await;
             put_hsc(&rig, "t", "1").await;
+            drop(pass);
         }
         "!H-1 K" => put_hsc(&rig, "l", "1").await,
         "!ALL K" => put_hsc(&rig, "stop", "1").await,
@@ -2497,7 +2516,8 @@ async fn a_late_outer_limit_is_not_the_origin() {
 
 /// While neither axis is read the program starts again and again. Only its
 /// first start sends the kill, which stops each slit on the line, and one that
-/// a client asks for.
+/// a client asks for. A start reads stop from the record, and kills once more if
+/// the event of that stop comes later.
 #[epics_base_rs::epics_test]
 async fn a_start_that_is_tried_again_kills_nothing() {
     let Some(&(first, pv, state, kills)) = rig::case_of(&[
@@ -2547,8 +2567,42 @@ async fn a_start_that_is_tried_again_kills_nothing() {
         assert!(eventually(|| asked() > before).await);
     }
     let seen = rig.hsc.seen();
-    assert_eq!(orders(&rig, 0), vec!["!ALL K"; kills], "{seen:?}");
+    let sent = orders(&rig, 0);
+    let late = usize::from((pv, state) == ("stop", "init") && sent.len() > kills);
+    assert_eq!(sent, vec!["!ALL K"; kills + late], "{seen:?}");
     assert_eq!(seen[0], "!ALL K", "{seen:?}");
+}
+
+/// A stop meets a start, and a position is put right behind it. The kill for the
+/// event of that stop, too, goes out before the move.
+#[epics_base_rs::epics_test]
+async fn a_move_put_behind_a_stop_during_a_start_is_not_killed() {
+    let Some(&again) = rig::case_of(&[false, true]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.set_silent(again);
+    };
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    if again {
+        rig.expect_missed_reply();
+        in_comm_error(&rig).await;
+        rig.hsc.set_silent(false);
+    } else {
+        booted(&rig).await;
+    }
+    let from = rig.hsc.seen().len();
+    // In comm_error the program looks at the time when an event comes.
+    let start = if again { "debug" } else { "init" };
+    if again {
+        let later = Duration::from_secs(31);
+        general_time::register_current_provider("later", 1, move || Some(WallTime::now() + later));
+    }
+    rig::put_behind_a_stop(&rig, start, from).await;
+    h_axis(&rig, 1.5, 2.0).await;
+    quiet().await;
+    rig::assert_killed_before_the_move(&orders(&rig, from));
 }
 
 /// The network cuts the connection, and the port has not noticed when a stop is

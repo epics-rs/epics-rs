@@ -639,7 +639,7 @@ pub enum HscPollCommand {
 /// the loop holds a `PortHandle` and writes [`HscParams::poll`] rather than
 /// locking the driver behind the actor's back.
 pub struct HscPollLoop {
-    cmd_rx: tokio::sync::mpsc::Receiver<HscPollCommand>,
+    cmd_rx: epics_base_rs::runtime::sync::mpsc::Receiver<HscPollCommand>,
     port: PortHandle,
     params: HscParams,
     poll_interval: Duration,
@@ -647,7 +647,7 @@ pub struct HscPollLoop {
 
 impl HscPollLoop {
     pub fn new(
-        cmd_rx: tokio::sync::mpsc::Receiver<HscPollCommand>,
+        cmd_rx: epics_base_rs::runtime::sync::mpsc::Receiver<HscPollCommand>,
         port: PortHandle,
         params: HscParams,
         poll_interval: Duration,
@@ -756,7 +756,7 @@ async fn follow_limit(db: Arc<PvDatabase>, pv: String, port: PortHandle, param: 
 /// Holds the ports created by startup commands.
 pub struct HscHolder {
     ports: Mutex<HashMap<String, asyn_rs::port_handle::PortHandle>>,
-    poll_senders: Mutex<Vec<tokio::sync::mpsc::Sender<HscPollCommand>>>,
+    poll_senders: Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<HscPollCommand>>>,
 }
 
 impl HscHolder {
@@ -852,7 +852,7 @@ impl HscHolder {
             return Err(format!("failed to register HSC port: {e}"));
         }
 
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = epics_base_rs::runtime::sync::mpsc::channel(16);
         let poll_loop = HscPollLoop::new(
             cmd_rx,
             port_handle.clone(),

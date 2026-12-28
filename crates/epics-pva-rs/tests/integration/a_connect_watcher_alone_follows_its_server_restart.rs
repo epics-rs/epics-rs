@@ -79,7 +79,7 @@ async fn watch_across_a_restart(
         .server_addr(std::net::SocketAddr::from(([127, 0, 0, 1], tcp.port)))
         .build();
 
-    let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut edges) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let down = tx.clone();
     let _watch = client
         .connect(PV)

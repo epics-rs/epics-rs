@@ -71,9 +71,9 @@ async fn subscribe(
     ch: &dyn ClientChannel,
 ) -> (
     ClientSubscription,
-    tokio::sync::mpsc::UnboundedReceiver<Snapshot>,
+    epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Snapshot>,
 ) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let callback = Box::new(move |event: CaResult<Snapshot>| {
         if let Ok(s) = event {
             let _ = tx.send(s);
@@ -183,7 +183,7 @@ async fn an_unserved_name_goes_to_the_network_context() {
             .create_channel("CCNET:AI")
             .await
             .expect("a network half is registered");
-        let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        let (changes, mut changed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handler = ai
             .subscribe_connection(Box::new(move |c| {
                 let _ = changes.send(c);
@@ -253,7 +253,7 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
             .await
             .expect("a network half is registered");
         assert!(within("never connected", bi.connected()).await.is_some());
-        let (tx, mut monitor) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut monitor) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let callback = Box::new(move |event: CaResult<Snapshot>| {
             if let Ok(s) = event {
                 let _ = tx.send(s.value);

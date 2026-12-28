@@ -26,6 +26,21 @@ PV(int, active, "{P}{R}:activeCalc", EvFlag);
 PV(double, delayPeriod, "{P}{R}:delay", Monitor);
 PV(int, doSeq, "{P}{R}:doSeq.PROC", NoMon);
 PV(string, seqState, "{P}{R}:state", NoMon);
+PV(int, doSeqRuns, "{P}{R}:doSeq.PACT", NoMon);
+
+/* Clear from a cut of the line to the records until ss activeLine has seen active told again. */
+evflag told;
+int wasActive;
+#define LINE_UP	(efTest(told) && pvConnectCount() == pvAssignCount())
+
+/* An action whose put did not come through, and what is known of the last one. */
+int owed;
+int answered;
+int said;
+#define HEARD	(said != pvStatDISCONN && said != pvStatTIMEOUT)
+double ranBefore;
+%%static double delayDo_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }
+#define LAST_RUN	delayDo_seconds(pvTimeStamp(doSeqRuns))
 
 ss delayDoMain
 {
@@ -43,7 +58,7 @@ ss delayDoMain
 
   state disable
   {
-    when ( (efTestAndClear(enable_mon) && enable) )
+    when ( efTest(told) && efTestAndClear(enable_mon) && enable )
     {
       /* Clear active monitors. Only events that occur after reenabling should result in action */
       efClear(active_mon);
@@ -92,7 +107,7 @@ ss delayDoMain
       PVPUTSTR(seqState, "standby");
     } state standby
   
-    when ( (efTestAndClear(active_mon) && active) )
+    when ( efTest(told) && efTestAndClear(active_mon) && active )
     {
       DEBUG_PRINT(3, "idle -> active\n");
       PVPUTSTR(seqState, "active");
@@ -120,7 +135,7 @@ ss delayDoMain
   state maybeWait
   {
     /* active calc is currently high */
-    when ( active )
+    when ( efTest(told) && active )
     {
       DEBUG_PRINT(3, "maybeWait -> active\n");
       PVPUTSTR(seqState, "active");
@@ -129,15 +144,17 @@ ss delayDoMain
     /* active calc was high at some point during standby, but it isn't now 
        -OR- 
        standby was enabled while waiting was in progress */
-    when ( efTest(active_mon) || resumeWaiting )
+    when ( efTest(told) && (efTest(active_mon) || resumeWaiting) )
     {
       efClear(active_mon);
+      /* C defect: waited past an activity that began since the first when. */
+      if (active) efSet(active_mon);
       DEBUG_PRINT(3, "maybeWait -> waiting\n");
       PVPUTSTR(seqState, "waiting");
     } state waiting
 
-    /* active calc wasn't high during standby */
-    when ( ! efTest(active_mon) )
+    /* active calc wasn't high during standby. told may be new since the when above. */
+    when ( efTest(told) && !resumeWaiting && ! efTest(active_mon) )
     {
       DEBUG_PRINT(3, "maybeWait -> idle\n");
       PVPUTSTR(seqState, "idle");
@@ -159,7 +176,7 @@ ss delayDoMain
       PVPUTSTR(seqState, "standby");
     } state standby
   
-    when ( (efTestAndClear(active_mon) && !active) )
+    when ( efTest(told) && efTestAndClear(active_mon) && !active )
     {
       DEBUG_PRINT(3, "active -> waiting\n");
       PVPUTSTR(seqState, "waiting");
@@ -182,19 +199,25 @@ ss delayDoMain
       PVPUTSTR(seqState, "standby");
     } state standby
 
-    when ( (efTestAndClear(active_mon) && active) )
+    when ( efTest(told) && efTestAndClear(active_mon) && active )
     {
       DEBUG_PRINT(3, "waiting -> active\n");
       PVPUTSTR(seqState, "active");
     } state active
 
-    when ( delay( delayPeriod ) )
+    /* LINE_UP first: activeLine reads all three inputs before it sets told. */
+    when ( delay( owed ? 0. : delayPeriod ) && LINE_UP
+        && !efTest(enable_mon) && !efTest(standby_mon) && !efTest(active_mon) )
     {
       resumeWaiting = 0;
       DEBUG_PRINT(3, "waiting -> action\n");
       PVPUTSTR(seqState, "action");
     } state action
 
+    exit
+    {
+      owed = 0;
+    }
   }
 
   state action
@@ -203,10 +226,75 @@ ss delayDoMain
     when ()
     {
       DEBUG_PRINT(3, "Processing doSeq\n");
-      PVPUT(doSeq, 1);
+      /* C defect: on to idle whatever became of the put, so one on a line that is cut was lost. */
+      said = pvGet(doSeqRuns, SYNC);
+      owed = !HEARD;
+      if (!owed) {
+        ranBefore = LAST_RUN;
+        doSeq = 1;
+        said = pvPut(doSeq, SYNC);
+        answered = HEARD;
+      }
+    } state actionOver
+  }
+
+  state actionOver
+  {
+    /* enable, standby and active may have changed in the cut: they come first. */
+    when ( owed )
+    {
+      DEBUG_PRINT(3, "action -> waiting\n");
+    } state waiting
+
+    when ( answered && pvConnected(seqState) )
+    {
       DEBUG_PRINT(3, "action -> idle\n");
       PVPUTSTR(seqState, "idle");
     } state idle
+
+    /* No answer. A put that came through runs doSeq, or has run it since. */
+    when ( !answered && LINE_UP )
+    {
+      said = pvGet(doSeqRuns, SYNC);
+      if (HEARD) {
+        answered = doSeqRuns || LAST_RUN > ranBefore;
+        owed = !answered;
+      }
+    } state actionOver
   }
 
+}
+
+/* A line that comes back tells active anew. In standby that counted as activity (C defect). */
+ss activeLine
+{
+  state start
+  {
+    /* As in C, what is told first counts as activity. */
+    when ( pvConnectCount() == pvAssignCount() && efTest(active_mon) )
+    {
+      efSet(told);
+    } state there
+  }
+
+  state gone
+  {
+    when ( pvConnectCount() == pvAssignCount() && efTestAndClear(active_mon) )
+    {
+      /* Each sets its event flag: delayDoMain sees all three in its first look. */
+      pvGet(enable, SYNC);
+      pvGet(standby, SYNC);
+      if (wasActive || active) efSet(active_mon);
+      efSet(told);
+    } state there
+  }
+
+  state there
+  {
+    when ( !pvConnected(active) )
+    {
+      efClear(told);
+      wasActive = efTestAndClear(active_mon) || active;
+    } state gone
+  }
 }

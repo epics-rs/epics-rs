@@ -7,12 +7,11 @@
 
 #![cfg(all(feature = "client", tokio_backend))]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use epics_pva_rs::client_native::context::PvaClient;
-use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::nt::NTScalar;
 use epics_pva_rs::pvdata::{PvField, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
@@ -21,10 +20,6 @@ use fact_budget::FACT_BUDGET;
 const PV: &str = "FLOOD:PV";
 const POST_PERIOD: Duration = Duration::from_micros(10);
 const POSTS: u64 = 100_000;
-/// A monitor that sends only once its source falls idle gets a few updates
-/// out per producer stall; one that sends every pass gets several times this
-/// on a loaded runner.
-const FLOOR: u64 = POSTS / 20;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
@@ -65,40 +60,43 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
         },
     )
     .expect("the server starts");
-    let client = Arc::new(
-        PvaClient::builder()
-            .timeout(FACT_BUDGET)
-            .server_addr(std::net::SocketAddr::from((
-                [127, 0, 0, 1],
-                server.report().tcp_port,
-            )))
-            .build(),
-    );
+    let client = PvaClient::builder()
+        .timeout(FACT_BUDGET)
+        .server_addr(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            server.report().tcp_port,
+        )))
+        .build();
 
-    let delivered = Arc::new(AtomicU64::new(0));
-    let monitor = tokio::spawn({
-        let client = client.clone();
-        let delivered = delivered.clone();
-        async move {
-            client
-                .pvmonitor_events(PV, None, MonitorEventMask::default(), move |event| {
-                    if let MonitorEvent::Data { .. } = event {
-                        delivered.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-                .await
-        }
-    });
-    tokio::time::timeout(FACT_BUDGET, async {
-        while delivered.load(Ordering::Relaxed) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the monitor's first update");
-
-    let before = delivered.load(Ordering::Relaxed);
     let posted = Arc::new(AtomicU64::new(0));
+    // Each update by its value, with the posts done as it came, and when.
+    let seen: Arc<Mutex<Vec<(u64, u64, Instant)>>> = Arc::default();
+    let monitor = client
+        .pvmonitor_handle(
+            PV,
+            {
+                let (posted, seen) = (posted.clone(), seen.clone());
+                move |_, value| {
+                    let posts = posted.load(Ordering::Relaxed);
+                    let update = (number(value), posts, Instant::now());
+                    seen.lock().unwrap().push(update);
+                }
+            },
+            |_| {},
+        )
+        .await
+        .expect("the monitor opens");
+    let reaches = async |n| {
+        tokio::time::timeout(FACT_BUDGET, async {
+            while seen.lock().unwrap().last().is_none_or(|u| u.0 < n) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor's first and last value")
+    };
+    reaches(0).await;
+
     let producer = tokio::task::spawn_blocking({
         let posted = posted.clone();
         let marks = {
@@ -137,7 +135,7 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
         .await
         .expect("the flood ends")
         .expect("the producer");
-    let during = delivered.load(Ordering::Relaxed) - before;
+    reaches(POSTS).await;
     let squashed: u64 = server
         .report()
         .peers
@@ -147,21 +145,48 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
         .flat_map(|c| &c.monitors)
         .map(|m| m.n_squash)
         .sum();
-    monitor.abort();
+    let merged = monitor.stats(false).n_cli_squash;
+    monitor.stop();
     server.stop();
+    let seen = seen.lock().unwrap();
+    let updates = seen.len() as u64 - 1;
+    let mut tenths = [0; 10];
+    for &(_, posts, _) in &seen[1..] {
+        if posts < POSTS {
+            tenths[(posts * 10 / POSTS) as usize] += 1;
+        }
+    }
+    let gap = seen.windows(2).map(|w| w[1].2 - w[0].2).max();
+    let longest = gap.expect("the last value is an update of its own");
 
     assert!(
         answered_at < POSTS,
         "the GET must answer while the flood runs, not after its {POSTS} posts"
     );
     assert!(
-        during >= FLOOR,
-        "the monitor must keep delivering through {POSTS} posts: {during} delivered"
+        !tenths.contains(&0),
+        "the monitor must deliver in every tenth of the flood: {tenths:?} \
+         updates, the longest gap {longest:?}"
     );
-    assert!(
-        squashed > 0,
-        "the overload squashes in the source's queue, and the op reports it"
+    assert!(squashed > 0, "the flood is an overload");
+    assert_eq!(
+        updates + squashed + merged,
+        POSTS,
+        "a post goes out or is squashed in the source's queue, where the op \
+         counts it: {updates} updates, {squashed} squashed there, {merged} in \
+         the client's queue; {tenths:?} in the flood's tenths, the longest gap \
+         {longest:?}"
     );
+}
+
+fn number(value: &PvField) -> u64 {
+    let PvField::Structure(s) = value else {
+        panic!("an NTScalar is a structure")
+    };
+    match s.get_field("value") {
+        Some(PvField::Scalar(ScalarValue::Double(n))) => *n as u64,
+        other => panic!("a double, not {other:?}"),
+    }
 }
 
 fn text_value(s: &str) -> ScalarValue {

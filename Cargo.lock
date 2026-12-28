@@ -1558,7 +1558,9 @@ name = "fact-budget"
 version = "0.38.2"
 dependencies = [
  "ctor",
+ "libc",
  "own-process",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3008,6 +3010,7 @@ dependencies = [
  "own-process",
  "raw-ca",
  "record-seam-gate",
+ "tempfile",
  "tokio",
 ]
 
@@ -3573,6 +3576,7 @@ dependencies = [
  "epics-ca-rs",
  "fact-budget",
  "named-port",
+ "own-process",
 ]
 
 [[package]]
@@ -4340,6 +4344,7 @@ dependencies = [
  "epics-seq-rs",
  "fact-budget",
  "own-process",
+ "raw-ca",
  "record-seam-gate",
  "scaler-rs",
  "tempfile",

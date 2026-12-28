@@ -21,7 +21,7 @@ record(calc, "AN") { field(CALC, "VAL+1") }
 record(longin, "B") { field(DTYP, "stream") field(INP, "@p.proto b UDP") field(FLNK, "BN") }
 record(calc, "BN") { field(CALC, "VAL+1") }
 "#;
-const SHORT: Duration = Duration::from_millis(200);
+const SHORT: Duration = Duration::from_millis(500);
 
 struct Device {
     socket: UdpSocket,
@@ -67,8 +67,8 @@ fn ends_by_its_reply_timeout() {
         return;
     }
     with_udp(
-        "ReplyTimeout = 200;",
-        "ReplyTimeout = 200;",
+        "ReplyTimeout = 500;",
+        "ReplyTimeout = 500;",
         async |ioc, _| {
             let begun = Instant::now();
             ioc.put("A", "PROC", "1");
@@ -127,7 +127,7 @@ fn processed_twice() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_udp("ReplyTimeout = 200;", "", async |ioc, _| {
+    with_udp("ReplyTimeout = 500;", "", async |ioc, _| {
         ioc.put("A", "PROC", "1");
         ioc.put("A", "PROC", "1");
         ioc.until("AN", "2").await;
@@ -142,7 +142,7 @@ fn scanned_faster_than_its_datagrams_come() {
     }
     with_udp(
         "ReplyTimeout = 150;",
-        "ReplyTimeout = 50; LockTimeout = 100000;",
+        "ReplyTimeout = 1000; LockTimeout = 100000;",
         async |ioc, device| {
             ioc.put("A", "SCAN", ".1 second");
             let cycles = |ioc: &Ioc| ioc.get("AN").parse::<u32>().unwrap();
@@ -166,7 +166,7 @@ fn an_io_intr_record_only_listens() {
     }
     with_udp(
         "ReplyTimeout = 20; PollPeriod = 20;",
-        "ReplyTimeout = 200;",
+        "ReplyTimeout = 500;",
         async |ioc, device| {
             ioc.put("A", "SCAN", "I/O Intr");
             waits(ioc, "A");

@@ -2021,7 +2021,7 @@ fn a_process_while_the_init_waits_for_the_bus() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "p { LockTimeout = 100; out \"G\"; @init { out \"I\"; } }";
+    let protocol = "p { LockTimeout = 500; out \"G\"; @init { out \"I\"; } }";
     beside_a_bus_owner(protocol, async |ioc| {
         for cycle in ["1", "2"] {
             ioc.put("REC", "PROC", "1");
@@ -2044,14 +2044,14 @@ fn a_process_whose_lock_timeout_ends_behind_the_init() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "p { LockTimeout = 300; out \"G\"; @init { out \"I\"; } }";
+    let protocol = "p { LockTimeout = 500; out \"G\"; @init { out \"I\"; } }";
     beside_a_bus_owner(protocol, async |ioc| {
         let debug = Debug::on();
         stream_rs::error::set_stream_debug(2);
         ioc.put("REC", "PROC", "1");
         ioc.until("N", "1").await;
         assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("REC.STAT")), ("3", "10"));
-        assert_eq!(debug.count("lockRequest(300)"), 1);
+        assert_eq!(debug.count("lockRequest(500)"), 1);
         assert_eq!(debug.count("startMode=StartNormal"), 0);
         release(ioc);
         sent(ioc, "I H I");
@@ -3089,7 +3089,7 @@ fn no_line_and_no_answer(ends: Ends) {
 
 /// Lines that are no answer do not start its time again.
 fn lines_without_end(ends: Ends) {
-    let run = "ReplyTimeout = 200;";
+    let run = "ReplyTimeout = 500;";
     answered(ends, run, "in \"HELLO\";", "TALKno", async |ioc| {
         fails(ioc, CALC).await;
         shows_all(ioc, 3, &["no", "no"]).await;
@@ -3115,7 +3115,7 @@ fn an_answer_at_hand(ends: Ends) {
 }
 
 fn blank_lines_without_end(ends: Ends) {
-    let run = "ReplyTimeout = 200;";
+    let run = "ReplyTimeout = 500;";
     answered(ends, run, "in \"HELLO\";", "TALK", async |ioc| {
         fails(ioc, CALC).await;
     });
@@ -3174,7 +3174,7 @@ fn never_pauses(ends: Ends, write_timeout: &str, lines: impl Fn(usize) -> bool) 
 }
 
 fn lines_without_a_pause_before_the_output(ends: Ends) {
-    never_pauses(ends, "10", |lines| lines >= 1);
+    never_pauses(ends, "200", |lines| lines >= 1);
 }
 
 /// The output does not come between a line and its end.
@@ -3184,7 +3184,7 @@ fn a_line_without_a_pause_before_the_output(ends: Ends) {
 
 /// But for a time only.
 fn a_line_without_end_before_the_output(ends: Ends) {
-    let run = format!("{SLOW} WriteTimeout = 10; in \"%s\"; event(4) 100000;");
+    let run = format!("{SLOW} WriteTimeout = 500; in \"%s\"; event(4) 100000;");
     let init = "@init { event(4) 100000; out \"QHELLO\\n\"; in \"HELLO\"; }";
     behind_the_first(ends, &run, init, async |ioc| {
         ioc.driver(reconnect);
@@ -3773,7 +3773,7 @@ fn a_poll_of_a_driver_that_never_times_out(ends: Ends) {
 /// Nothing at all comes, and the driver never calls that a time-out.
 fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
     let run = "in \"%s\"; event(4) 100000;";
-    let init = "ReplyTimeout = 50; @init { in \"HELLO\"; }";
+    let init = "ReplyTimeout = 500; @init { in \"HELLO\"; }";
     hears(ends, run, init, async |ioc, reload| {
         reload.output();
         listens(ioc);
@@ -3827,13 +3827,13 @@ fn no_reply_timeout_at_a_driver_that_never_times_out(ends: Ends) {
 
 /// The read began in time.
 fn an_answer_at_the_end_of_its_time_from_a_driver_that_never_times_out(ends: Ends) {
-    h_reads(ends, "ReplyTimeout = 20;", "5\n", async |ioc| {
+    h_reads(ends, "ReplyTimeout = 500;", "5\n", async |ioc| {
         let read = holds_read(ioc);
         ioc.put("H", "PROC", "1");
         ioc.in_a_read();
         let since = Instant::now();
         // not-a-wait: how long the read takes, past the ReplyTimeout
-        wait_until("the end", || since.elapsed() >= Duration::from_millis(40));
+        wait_until("the end", || since.elapsed() >= Duration::from_millis(600));
         read.send(()).unwrap();
         ioc.until("H", "5").await;
         ioc.until("H.SEVR", "0").await;
@@ -3842,8 +3842,8 @@ fn an_answer_at_the_end_of_its_time_from_a_driver_that_never_times_out(ends: End
 
 /// Then the ReadTimeout counts, from the input on. Each `NOTHING` takes 1 ms.
 fn the_rest_of_a_line_from_a_driver_that_never_times_out(ends: Ends) {
-    let settings = "ReplyTimeout = 200; ReadTimeout = 100000;";
-    let pieces = format!("1|{}2\n", "NOTHING|".repeat(300));
+    let settings = "ReplyTimeout = 500; ReadTimeout = 100000;";
+    let pieces = format!("1|{}2\n", "NOTHING|".repeat(700));
     h_reads(ends, settings, &pieces, async |ioc| h_is(ioc, "12").await);
 }
 

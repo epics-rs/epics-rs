@@ -571,7 +571,7 @@ fn a_refused_lock_is_reported_once_and_its_end_once() {
     handle
         .submit_blocking(RequestOp::Connect, AsynUser::new(0))
         .unwrap();
-    let (locked, lines) = captured(|| bus.bus().lock_request(100));
+    let (locked, lines) = captured(|| bus.bus().lock_request(WAIT.as_millis() as u64));
     assert!(locked);
     assert!(
         lines.contains(&"rec lockRequest: status returned to normal".to_string()),

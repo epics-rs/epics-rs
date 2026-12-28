@@ -1869,13 +1869,16 @@ fn an_init_stopped_by_a_scan_change() {
         ioc.driver(reconnect);
         sent(ioc, "F S F F S F");
         // lost while the record is set aside: its process waits for nothing
+        let low = LowBand::all(1);
         ioc.db_put("REC", "SCAN", "Passive");
         asks(ioc, [RequestOp::Disconnect]);
-        ioc.until("REC.PACT", "0").await;
+        drop(low);
+        // the cycle the change asks for, a run of its own
+        drop(LowBand::all(1));
         ioc.db_put("N", "VAL", "0");
         ioc.put("REC", "PROC", "1");
-        ioc.until("N", "1").await;
-        assert_eq!(ioc.get("REC.SEVR"), "3");
+        drop(LowBand::all(1));
+        assert_eq!((&*ioc.get("N"), &*ioc.get("REC.SEVR")), ("1", "3"));
     });
 }
 

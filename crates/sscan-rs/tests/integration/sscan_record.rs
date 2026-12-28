@@ -488,12 +488,8 @@ fn assert_near(ends: [f64; 4], places: [f64; 4], case: &str) {
     assert!(all, "{case}: {ends:?}, not {places:?}");
 }
 
-/// The after-scan move goes to a place of the motor: where the feature was
-/// driven to, or where an encoder saw it, and never to the seconds of a
-/// `time` readback.
-#[epics_base_rs::epics_test]
-async fn the_move_to_a_feature_goes_to_no_readback_of_the_time() {
-    const DETECTOR: &str = r#"
+/// Has the feature `OF`, a PASM, at point [`AT`] of a scan that triggers `K`.
+const DETECTOR: &str = r#"
 record(calc, "K") { field(CALC, "VAL+1") field(FLNK, "ENCODER") }
 record(calc, "ENCODER") { field(INPA, "K") field(CALC, "300+3*A") field(FLNK, "G") }
 record(calc, "G") { field(INPA, "K") field(CALC, "EXP(-(A-6)*(A-6)/2)") field(FLNK, "E") }
@@ -504,6 +500,12 @@ record(calc, "FEATURE") {
   field(CALC, "C=4?-A:C=5?B:C=6?-B:A")
 }
 "#;
+
+/// The after-scan move goes to a place of the motor: where the feature was
+/// driven to, or where an encoder saw it, and never to the seconds of a
+/// `time` readback.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_goes_to_no_readback_of_the_time() {
     let scan = features(
         r#"field(R1PV, "time") field(R3PV, "ENCODER") field(R4PV, "time")
            field(D01PV, "FEATURE") field(T1PV, "K.PROC")"#,
@@ -598,6 +600,72 @@ record(sscan, "S") {
         finished(&db, "S").await;
         assert_eq!(arr(&db, "S.D01DA", 5), sums, "ACQM {mode}, steps {steps:?}");
         assert_eq!(f64_of(&db, "S.D01CV"), sums[4]);
+    }
+}
+
+/// Where an encoder could not be read the feature's place is told from its other
+/// readings: they need not have the drive's zero, sign or scale.
+#[epics_base_rs::epics_test]
+async fn a_failed_encoder_read_moves_no_feature() {
+    const STATES: [&str; POINTS] = [
+        "ZR", "ON", "TW", "TH", "FR", "FV", "SX", "SV", "EI", "NI", "TE", "EL", "TV",
+    ];
+    const TEXTS: &str = r#"
+record(mbbo, "TEXTS") { field(DOL, "K") field(OMSL, "closed_loop") field(FLNK, "ENCODED") }
+record(stringin, "ENCODED") { field(INP, "TEXTS") }
+"#;
+    let detector = DETECTOR.replace(
+        "300+3*A\") field(FLNK, \"G\")",
+        "A\") field(FLNK, \"ENCODING\")",
+    );
+    let detector = format!(
+        r#"{detector}{TEXTS}
+record(fanout, "ENCODING") {{ field(LNK1, "TEXTS") field(LNK2, "G") }}"#
+    );
+    let scan = features(r#"field(R3PV, "ENCODED") field(D01PV, "FEATURE") field(T1PV, "K.PROC")"#);
+    let db = ioc(&format!("{detector}{scan}")).await;
+    let links = ["P1NV", "P2NV", "P3NV", "P4NV", "R3NV", "D01NV", "T1NV"];
+    connected(&db, "S", &links).await;
+    let driven = |j: usize| planned(2, j, LINEAR);
+    // Point `j` behind the drive, against it, and in units of its own.
+    let encoders: [fn(f64) -> f64; 3] = [|at| at - 4.0, |at| -at, |at| 300.0 + 3.0 * at];
+    let one_only: Vec<usize> = (0..POINTS).filter(|j| *j != 4).collect();
+    let unread: [&[usize]; 6] = [
+        &[0],
+        &[AT - 1],
+        &[AT, AT + 1],
+        &[12],
+        &[0, 1, 11, 12],
+        &one_only,
+    ];
+    for (n, encoder) in encoders.iter().enumerate() {
+        for unread in unread {
+            for (j, state) in STATES.iter().enumerate() {
+                let text = if unread.contains(&j) {
+                    "none".into()
+                } else {
+                    encoder(driven(j)).to_string()
+                };
+                put(
+                    &db,
+                    &format!("TEXTS.{state}ST"),
+                    EpicsValue::String(text.into()),
+                )
+                .await;
+            }
+            for feature in FEATURES {
+                put(&db, "K.VAL", EpicsValue::Double(-1.0)).await;
+                put(&db, "OF", EpicsValue::Double(f64::from(feature))).await;
+                let [_, _, end, _] = ends(&db, LINEAR, feature).await;
+                let place = if unread.len() < POINTS - 1 {
+                    encoder(driven(AT))
+                } else {
+                    encoder(driven(4)) + driven(AT) - driven(4)
+                };
+                let case = format!("encoder {n}, feature {feature}, unread {unread:?}");
+                assert!((end - place).abs() < 1e-4, "{case}: {end}, not {place}");
+            }
+        }
     }
 }
 

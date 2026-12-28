@@ -22,6 +22,30 @@ fn secs_since(t: Option<Instant>, now: Instant) -> f64 {
     t.map_or(f64::INFINITY, |t| now.duration_since(t).as_secs_f64())
 }
 
+/// Where a positioner was at each point of a scan. A readback need not have the
+/// drive's zero, sign or scale, so a point it did not see lies on the line of
+/// those it saw.
+fn places(driven: &[f64], seen: &[Option<f64>]) -> Vec<f64> {
+    let points = 0..seen.len();
+    let read = points.clone().filter_map(|j| Some((j, seen[j]?)));
+    let read: Vec<(usize, f64)> = read.collect();
+    let unseen = |j: usize| match read[..] {
+        [] => driven[j],
+        [(only, at)] => at + driven[j] - driven[only],
+        [first, .., last] => {
+            let next = read.partition_point(|(k, _)| *k < j);
+            let ((a, from), (b, to)) = match next.checked_sub(1) {
+                Some(prev) if next < read.len() => (read[prev], read[next]),
+                _ => (first, last),
+            };
+            from + (to - from) * (j as f64 - a as f64) / (b - a) as f64
+        }
+    };
+    points
+        .map(|j| seen[j].unwrap_or_else(|| unseen(j)))
+        .collect()
+}
+
 impl SscanRecord {
     pub(crate) fn any_callbacks(&self) -> bool {
         self.num_pos_cb != 0
@@ -562,13 +586,14 @@ impl SscanRecord {
                 *slot = self.pos[i].r_cv;
             }
             let q = &self.pos[i];
-            let place = seen.unwrap_or_else(|| match cpt.checked_sub(1) {
+            let driven = match cpt.checked_sub(1) {
                 _ if !self.fly_mode(i) || !self.flying => q.dv,
-                Some(prev) => self.place[i][prev] + q.si,
+                Some(prev) => self.driven[i][prev] + q.si,
                 None => q.driven_to(q.sp).unwrap_or(q.dv),
-            });
-            if let Some(slot) = self.place[i].get_mut(cpt) {
-                *slot = place;
+            };
+            if let Some(slot) = self.driven[i].get_mut(cpt) {
+                *slot = driven;
+                self.seen[i][cpt] = seen;
             }
         }
 
@@ -708,15 +733,13 @@ impl SscanRecord {
                 continue;
             }
             let q = &self.pos[i];
-            for (j, place) in self.place[i][..npts].iter_mut().enumerate() {
+            for (j, driven) in self.driven[i][..npts].iter_mut().enumerate() {
                 let at = match q.sm {
                     SM_TABLE => self.pa[i][j],
                     _ => sp + j as f64 * si,
                 };
-                *place = match seen.get(j) {
-                    Some(v) => *v,
-                    None => q.driven_to(at).unwrap_or(at),
-                };
+                *driven = q.driven_to(at).unwrap_or(at);
+                self.seen[i][j] = seen.get(j).copied();
             }
         }
 
@@ -875,12 +898,14 @@ impl SscanRecord {
             self.test_fit_write(1, &pf);
         }
 
+        let places: [Vec<f64>; NUM_POS] =
+            std::array::from_fn(|i| places(&self.driven[i][..cpt], &self.seen[i][..cpt]));
         let mut found = false;
         let mut ddata = pf;
         match self.pasm {
             pasm::RISING_EDGE | pasm::FALLING_EDGE | pasm::PEAK | pasm::VALLEY => {
                 if matches!(self.pasm, pasm::RISING_EDGE | pasm::FALLING_EDGE) {
-                    let pbuf = &self.place[first];
+                    let pbuf = &places[first];
                     let mut deriv = ddata.clone();
                     let mut i = 1;
                     while i + 1 < cpt {
@@ -929,7 +954,7 @@ impl SscanRecord {
                     let places = if self.nv[i] == NO_PV {
                         &self.pos_buf[i][fill]
                     } else {
-                        &self.place[i]
+                        &places[i]
                     };
                     let q = &mut self.pos[i];
                     q.dv = match mark {
@@ -943,11 +968,10 @@ impl SscanRecord {
                 // positioner the outer loop has run off its end and `pPos`
                 // is advanced past the positioner whose readbacks it used;
                 // each valid positioner gets its own centre of mass instead.
-                for j in 0..NUM_POS {
+                for (j, pbuf) in places.iter().enumerate() {
                     if self.nv[j] != PV_OK {
                         continue;
                     }
-                    let pbuf = &self.place[j];
                     let (mut sum1, mut sum2) = (0.0f64, 0.0f64);
                     for i in 1..cpt {
                         let mut d = pbuf[i] - pbuf[i - 1];

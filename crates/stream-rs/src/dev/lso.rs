@@ -125,6 +125,10 @@ impl StreamRecordType for Lso {
         }
     }
 
+    fn takes_input(&self, io: &StreamIo<'_>, record: &mut dyn Record, format: &Format<'_>) -> bool {
+        io.skip_values(format, 1, lso(record).sizv as usize)
+    }
+
     fn is_output(&self) -> bool {
         true
     }

@@ -14,8 +14,8 @@ use epics_pva_rs::client_native::ops_v2::MonitorEventMask;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::proto::{

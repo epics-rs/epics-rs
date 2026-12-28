@@ -289,7 +289,7 @@ fn push_kv(s: &mut String, k: &str, v: &str) {
 /// skip work when no logger is configured.
 #[derive(Clone)]
 pub struct AuditLogger {
-    tx: tokio::sync::mpsc::Sender<Queued>,
+    tx: epics_base_rs::runtime::sync::mpsc::Sender<Queued>,
     /// Lines the full queue refused that errlog has not been told of.
     refused: Arc<AtomicU64>,
     format: AuditFormat,
@@ -321,14 +321,13 @@ impl AuditLogger {
         sink: AuditSink,
         format: AuditFormat,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(AUDIT_QUEUE_CAPACITY);
+        let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let refused = Arc::new(AtomicU64::new(0));
         let to_say = Arc::clone(&refused);
         // Takes the reactor rather than reading one off the calling thread:
         // this is the one task that ever touches the sink, so a logger built
         // where no reactor is reachable is a logger that silently writes
-        // nothing. `tokio::sync::mpsc` stays — it suspends on a
-        // runtime-agnostic primitive and needs no reactor.
+        // nothing. The queue itself needs no reactor.
         reactor.spawn(async move {
             while let Some(queued) = rx.recv().await {
                 match queued {

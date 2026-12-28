@@ -38,6 +38,7 @@ pub struct MockConfig {
     pub async_read: bool,
     /// The request refused, "" for none.
     pub refused: &'static str,
+    pub input_terminator: &'static str,
 }
 
 impl MockConfig {
@@ -50,6 +51,7 @@ pub static MOCK: Mutex<MockConfig> = Mutex::new(MockConfig {
     events: false,
     async_read: false,
     refused: "",
+    input_terminator: "",
 });
 
 /// The bus "P": it takes every request but the one configured (event and
@@ -80,6 +82,9 @@ impl StreamBusInterface for MockBus {
     }
     fn supports_async_read(&self) -> bool {
         MOCK.lock().async_read
+    }
+    fn input_terminator(&self) -> Arc<[u8]> {
+        MOCK.lock().input_terminator.as_bytes().into()
     }
     fn accept_event(&self, _: u64, _: u64) -> bool {
         MOCK.lock().takes("event")

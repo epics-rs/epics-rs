@@ -180,6 +180,7 @@ fn run_case(case: &str, rtype: &str, val: &str, opts: &str) -> Result<(), String
         } else {
             ""
         },
+        input_terminator: "",
     };
     let core: Core = StreamCoreLock::new("rec", |_| TestHooks {
         value,

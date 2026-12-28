@@ -376,7 +376,9 @@ fn a_released_console_gets_every_line_in_order() {
 /// in order, and the rest are counted where they are missing.
 #[test]
 fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
-    const PUTS: u32 = 8000;
+    // Over twice what the queue holds: the worker may take a full queue in
+    // hand before it meets the stalled console.
+    const PUTS: u32 = 16_000;
     for kind in [Console::Terminal, Console::Pipe] {
         let stalled = stalled(kind, &[("EPICS_CAS_AUDIT", "stderr")]);
         let mut client = Circuit::open(stalled.ioc.port);
@@ -387,25 +389,23 @@ fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
         released.says(" messages");
         client.puts(sid, 1);
         let said = released.end(End::Signal(libc::SIGTERM));
-        let mut next = 0;
-        let mut lost = None;
+        let (mut next, mut lost) = (0, 0);
         for line in said.lines() {
             if let Some(n) = line.strip_prefix("errlog: lost ") {
-                assert_eq!(lost, None, "{kind:?}: {line}");
                 let n: u32 = n.strip_suffix(" messages").unwrap().parse().unwrap();
-                lost = Some(n);
-                assert_eq!(next + n, PUTS, "{kind:?}");
-                next = 0;
+                next += n;
+                lost += n;
             } else if line.contains(r#""ev":"caput""#) {
+                let value = next % PUTS;
                 assert!(
-                    line.contains(&format!(r#""value":"{next}""#)),
+                    line.contains(&format!(r#""value":"{value}""#)),
                     "{kind:?}: not put {next}: {line}"
                 );
                 next += 1;
             }
         }
-        assert!(lost.is_some_and(|n| n < PUTS), "{kind:?}: lost {lost:?}");
-        assert_eq!(next, 1, "{kind:?}: the put after the loss");
+        assert!((1..PUTS).contains(&lost), "{kind:?}: lost {lost}");
+        assert_eq!(next, PUTS + 1, "{kind:?}: the put after the loss");
     }
 }
 

@@ -76,7 +76,7 @@ fn operations(client: &PvaClient) -> Vec<(&'static str, JoinHandle<Result<(), Pv
         (
             "MONITOR",
             tokio::spawn(async move {
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
                 let run =
                     monitor.pvmonitor_events(PV, None, MonitorEventMask::default(), move |event| {
                         if let MonitorEvent::Data { .. } = event {

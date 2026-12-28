@@ -20,8 +20,9 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::client_native::ops_v2::SubscriptionHandle;

@@ -8,7 +8,7 @@
 
 use crate::buffer::StreamBuffer;
 use crate::cmsg;
-use crate::converter::{ESC, StreamFormatConverter};
+use crate::converter::{ESC, StreamFormatConverter, Wants};
 use crate::cstr::{CPtr, c_strchr};
 use crate::debug;
 use crate::error::{Ch, stream_error};
@@ -18,10 +18,14 @@ use crate::format::*;
 mod pcre {
     use std::ops::Range;
 
+    use crate::converter::Wants;
     use crate::pcre::compile::pcre_compile2;
     use crate::pcre::exec::pcre_exec;
     use crate::pcre::fullinfo::{InfoValue, fullinfo};
-    use crate::pcre::internal::{PCRE_INFO_CAPTURECOUNT, Pcre};
+    use crate::pcre::internal::{
+        PCRE_ANCHORED, PCRE_ERROR_NOMATCH, PCRE_ERROR_PARTIAL, PCRE_INFO_CAPTURECOUNT,
+        PCRE_PARTIAL_HARD, PCRE_PARTIAL_SOFT, Pcre,
+    };
 
     /// A compiled pattern; never freed.
     pub(super) type Code = &'static Pcre;
@@ -71,8 +75,42 @@ mod pcre {
         }
     }
 
+    /// What `code` wants behind a `subject` without a match, or with one that
+    /// is no value; no more is behind one that `ends`.
+    pub(super) fn wants(code: Code, subject: &[u8], ends: bool) -> Wants {
+        let found = exec(code, subject);
+        if found.rc != PCRE_ERROR_NOMATCH {
+            return Wants::Nothing(found.range(0).unwrap_or(0..0));
+        }
+        let begin = (PCRE_ANCHORED | PCRE_PARTIAL_SOFT) as i32;
+        let begun = exec_with(code, subject, begin).rc == PCRE_ERROR_PARTIAL;
+        if ends {
+            Wants::Nothing(0..if begun { subject.len() } else { 0 })
+        } else if code.options & PCRE_ANCHORED == 0 {
+            Wants::Match { begun }
+        } else if begun {
+            Wants::Rest
+        } else {
+            Wants::Nothing(0..0)
+        }
+    }
+
+    /// Whether `code` may match with the zero bytes behind `subject` that
+    /// make it `length` bytes. It reads as many as a look back tells apart.
+    pub(super) fn reads_on(code: Code, subject: &[u8], length: usize) -> bool {
+        let mut begun = subject.to_vec();
+        // `^` looks back as well, and no try begins at the end
+        let zeros = usize::from(code.max_lookbehind) + 2;
+        begun.resize(length.min(subject.len() + zeros), 0);
+        exec_with(code, &begun, PCRE_PARTIAL_HARD as i32).rc != PCRE_ERROR_NOMATCH
+    }
+
     /// `pcre_exec(code, NULL, subject, length, 0, 0, ovector, 30)`
     pub(super) fn exec(code: Code, subject: &[u8]) -> Match {
+        exec_with(code, subject, 0)
+    }
+
+    fn exec_with(code: Code, subject: &[u8], options: i32) -> Match {
         let length = i32::try_from(subject.len()).expect("subject cut to INT_MAX");
         let mut ovector = [0; 30];
         let rc = pcre_exec(
@@ -80,7 +118,7 @@ mod pcre {
             Some(subject),
             length,
             0,
-            0,
+            options,
             Some(&mut ovector[..]),
             30,
         );
@@ -253,7 +291,7 @@ impl StreamFormatConverter for RegexpConverter {
         let subject = subject(input, length);
         let mut found = exec(subject);
         if fmt.flags & SKIP_FLAG != 0 {
-            if found.is_none() && subject.len() < length {
+            if found.is_none() && subject.len() < length && pcre::reads_on(code, subject, length) {
                 let mut padded = subject.to_vec();
                 padded.resize(length, 0);
                 found = exec(&padded);
@@ -295,6 +333,16 @@ impl StreamFormatConverter for RegexpConverter {
         value[l] = 0;
         *size = l + 1; // update number of bytes written to value
         consumed // consume input until end of match
+    }
+
+    fn wants(&self, fmt: &StreamFormat, input: CPtr<'_>) -> Wants {
+        let length = match fmt.width {
+            0 => input.strlen(),
+            width => width as usize,
+        };
+        let subject = subject(input, length.min(i32::MAX as usize));
+        let ends = subject.len() < input.rest().len() || subject.len() == fmt.width as usize;
+        pcre::wants(code(fmt.info), subject, ends)
     }
 
     fn scan_pseudo(

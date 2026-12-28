@@ -489,7 +489,7 @@ pub enum QxbpmPollCommand {
 /// the loop holds a `PortHandle` and writes [`QxbpmParams::poll`] rather than
 /// locking the driver behind the actor's back.
 pub struct QxbpmPollLoop {
-    cmd_rx: tokio::sync::mpsc::Receiver<QxbpmPollCommand>,
+    cmd_rx: epics_base_rs::runtime::sync::mpsc::Receiver<QxbpmPollCommand>,
     port: asyn_rs::port_handle::PortHandle,
     poll_reason: usize,
     poll_interval: Duration,
@@ -497,7 +497,7 @@ pub struct QxbpmPollLoop {
 
 impl QxbpmPollLoop {
     pub fn new(
-        cmd_rx: tokio::sync::mpsc::Receiver<QxbpmPollCommand>,
+        cmd_rx: epics_base_rs::runtime::sync::mpsc::Receiver<QxbpmPollCommand>,
         port: asyn_rs::port_handle::PortHandle,
         poll_reason: usize,
         poll_interval: Duration,
@@ -549,7 +549,7 @@ impl QxbpmPollLoop {
 /// Holds the ports created by startup commands.
 pub struct QxbpmHolder {
     ports: Mutex<HashMap<String, asyn_rs::port_handle::PortHandle>>,
-    poll_senders: Mutex<Vec<tokio::sync::mpsc::Sender<QxbpmPollCommand>>>,
+    poll_senders: Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<QxbpmPollCommand>>>,
 }
 
 impl QxbpmHolder {
@@ -646,7 +646,7 @@ impl QxbpmHolder {
                     return Err(format!("failed to register QXBPM port: {e}"));
                 }
 
-                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+                let (cmd_tx, cmd_rx) = epics_base_rs::runtime::sync::mpsc::channel(16);
                 let poll_loop = QxbpmPollLoop::new(
                     cmd_rx,
                     port_handle.clone(),

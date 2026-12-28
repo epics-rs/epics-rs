@@ -67,6 +67,7 @@ mod a_shutdown_ends_a_waiting_wait_connected;
 mod a_signal_does_not_end_a_blocking_circuit;
 mod a_string_put_to_an_enum_link_goes_as_dbr_string;
 mod a_write_outlives_its_client_on_the_blocking_server;
+mod a_write_right_change_posts_an_event;
 mod absence_barrier;
 mod access_rights_spc_nomod;
 mod acf_host_identity;

@@ -1861,17 +1861,17 @@ impl MaskTaken {
     }
 }
 
-async fn enable_the_second(f: &Fd, to: f64) {
-    put(&f.ioc, "F:f:Fi2:Enable", EpicsValue::Double(to)).await;
+async fn enable_the_second(f: &Fd) {
+    put(&f.ioc, "F:f:Fi2:Enable", EpicsValue::Double(1.0)).await;
 }
 
 /// The pass that makes the table of `mask`, which has the first blade in, is
-/// lost, and the put of each move but the last; in each outage `Enable` of the
-/// second is put. A mask is for the blades enabled as it is taken.
+/// lost, and the put of each move but the last; in each outage a record of
+/// the second is put. A mask is for the blades free as it is taken.
 async fn a_mask_waiting_for_a_table_leaves_the_second_in(
     before: Option<&str>,
     mask: f64,
-    in_outages: &[f64],
+    in_outages: &[(&str, f64)],
 ) {
     let Some(ports) = cut_line::rerun() else {
         return;
@@ -1886,7 +1886,7 @@ async fn a_mask_waiting_for_a_table_leaves_the_second_in(
     // The second look at the button, then the four gets of the blades.
     line.cut_at(CA_PROTO_READ_NOTIFY, 5);
     up.release();
-    for (nth, &enable) in in_outages.iter().enumerate() {
+    for (nth, &(record, to)) in in_outages.iter().enumerate() {
         if nth > 0 {
             let before = f64_of(&f.ioc, "F:tables").await;
             line.mend();
@@ -1894,7 +1894,7 @@ async fn a_mask_waiting_for_a_table_leaves_the_second_in(
             assert!(once(async || f64_of(&f.ioc, "F:tables").await > before).await);
         }
         assert!(is_in(&f, "init").await);
-        enable_the_second(&f, enable).await;
+        put(&f.ioc, &format!("F:f:{record}"), EpicsValue::Double(to)).await;
     }
     line.mend();
     is_made_with(&f, &there, [1.0, 1.0]).await;
@@ -1904,22 +1904,29 @@ async fn a_mask_waiting_for_a_table_leaves_the_second_in(
 
 #[epics_base_rs::epics_test]
 async fn a_blade_enabled_while_a_mask_waits_for_its_table_stays() {
-    a_mask_waiting_for_a_table_leaves_the_second_in(DISABLED, 1.0, &[1.0]).await;
+    a_mask_waiting_for_a_table_leaves_the_second_in(DISABLED, 1.0, ENABLED).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_while_a_mask_waits_for_its_table_stays() {
+    let unlocked = [("Fi2:Lock", 0.0)];
+    a_mask_waiting_for_a_table_leaves_the_second_in(Some("Fi2:Lock"), 1.0, &unlocked).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_blade_disabled_while_a_mask_waits_for_its_table_stays() {
-    a_mask_waiting_for_a_table_leaves_the_second_in(None, 1.0, &[0.0]).await;
+    a_mask_waiting_for_a_table_leaves_the_second_in(None, 1.0, &[("Fi2:Enable", 0.0)]).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_mask_moves_the_others_when_a_blade_is_disabled_before_its_table() {
-    a_mask_waiting_for_a_table_leaves_the_second_in(None, 3.0, &[0.0]).await;
+    a_mask_waiting_for_a_table_leaves_the_second_in(None, 3.0, &[("Fi2:Enable", 0.0)]).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_blade_of_a_mask_disabled_before_its_table_and_enabled_again_stays_in() {
-    a_mask_waiting_for_a_table_leaves_the_second_in(None, 3.0, &[0.0, 1.0]).await;
+    let outages = [0.0, 1.0].map(|to| ("Fi2:Enable", to));
+    a_mask_waiting_for_a_table_leaves_the_second_in(None, 3.0, &outages).await;
 }
 
 /// An invalid mask is still refused after the outage.
@@ -1947,7 +1954,8 @@ async fn an_invalid_mask_cut_off_before_its_table_moves_no_blade() {
     seq_stop(f.tid);
 }
 
-/// The same with the blades read and the line lost before the move.
+/// A mask whose pass read all blades and lost the line before the move is for
+/// the blades free as it was taken, too.
 #[epics_base_rs::epics_test]
 async fn a_blade_enabled_after_an_outage_during_the_table_of_a_mask_stays() {
     let Some(ports) = cut_line::rerun() else {
@@ -1967,7 +1975,7 @@ async fn a_blade_enabled_after_an_outage_during_the_table_of_a_mask_stays() {
     assert!(once(async || misses_a_channel()).await);
     table.release();
     assert!(is_in(&f, "init").await);
-    enable_the_second(&f, 1.0).await;
+    enable_the_second(&f).await;
     line.mend();
     is_made_with(&f, &there, [1.0, 1.0]).await;
     server.shutdown_background();
@@ -1991,7 +1999,7 @@ async fn a_mask_is_for_a_blade_whose_enable_comes_with_its_table() {
     let blade = Hold::of(&there, "F:f:Fi1:OutGet");
     up.release();
     goes_on_in(&f, "update_filters").await;
-    enable_the_second(&f, 1.0).await;
+    enable_the_second(&f).await;
     // not-a-wait: the event reaches the program, which waits for the lock
     task::sleep(Duration::from_millis(100)).await;
     blade.release();

@@ -519,6 +519,48 @@ fn a_relative_scan_after_an_outage_starts_from_the_positions_of_the_new_connecti
     });
 }
 
+/// What is put while a point's detector is read moves the points after it,
+/// from the place at hand, or from one put.
+#[test]
+fn a_put_as_a_point_is_read_moves_the_later_points() {
+    const RECORDS: &str = r#"
+        record(ao, "X") {}
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "5") field(P1PV, "X") field(D01PV, "D")
+        }
+    "#;
+    const RECORD_SCALAR_DATA: f64 = 15.0;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.D01NV", |nv| nv == PV_OK).await;
+        for (field, value, later) in [
+            ("P1DV", 110.25, [111.25, 112.25]),
+            ("P1DV", 117.0, [118.0, 119.0]),
+            ("P1SI", 0.25, [115.25, 115.5]),
+            ("P1SI", 3.0, [118.0, 121.0]),
+            ("P1SP", 101.0, [119.0, 123.0]),
+            ("P1EP", 113.5, [115.125, 115.25]),
+        ] {
+            for (field, value) in [("P1SP", 113.0), ("P1EP", 117.0)] {
+                ioc.write("S", field, EpicsValue::Double(value)).await;
+            }
+            let mut moved = ioc.monitor("X").await;
+            ioc.put("S", "EXSC").await;
+            ioc.answers("D", 1.0).await;
+            ioc.until("S.CPT", |cpt| cpt == 1.0).await;
+            ioc.answers("D", 1.0).await;
+            ioc.until("S.CPT", |cpt| cpt == 2.0).await;
+            ioc.until("S.FAZE", |faze| faze == RECORD_SCALAR_DATA).await;
+            ioc.write("S", field, EpicsValue::Double(value)).await;
+            for _ in 2..5 {
+                ioc.answers("D", 1.0).await;
+            }
+            ioc.until("S.FAZE", |faze| faze == IDLE).await;
+            assert_eq!(next(&mut moved).await, [113.0, 114.0, 115.0]);
+            assert_eq!(next(&mut moved).await, later, "{field} {value}");
+        }
+    });
+}
+
 /// PxCV is the new connection's value once that has come, though it is ahead of
 /// the answers to the connects of the positioner's input and of its output,
 /// which has none here.

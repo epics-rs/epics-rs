@@ -11,8 +11,8 @@
 
 #[cfg(tokio_backend)]
 mod scripted {
+    use epics_base_rs::runtime::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::mpsc;
 
     use epics_pva_rs::proto::{
         BitSet, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
@@ -192,7 +192,7 @@ mod scripted {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn monitor_stats_reset_sticks() {
-    use tokio::sync::mpsc;
+    use epics_base_rs::runtime::sync::mpsc;
 
     use epics_pva_rs::client_native::context::PvaClient;
     use epics_pva_rs::pv_request::PvRequestExpr;

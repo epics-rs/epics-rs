@@ -3170,6 +3170,15 @@ impl CaChannel {
             .map_or(AccessRights::from_u32(0), |s| s.access_rights)
     }
 
+    /// Where the connected channel's last time without the read right, lost
+    /// or absent from the connect, began among its monitors' updates and its
+    /// gets' answers: one with a lower [`Arrival`] was read off the circuit
+    /// before it. `None` when it always had the right; an outage does not
+    /// count.
+    pub fn read_lost(&self) -> Option<Arrival> {
+        self.conn_tx.lane().read_lost().map(Arrival)
+    }
+
     /// The channel's native field type, known once connected. Mirrors
     /// libca `ca_field_type(chid)` — the CLI tools read it after connect
     /// to decide the readback DBR type (e.g. ENUM → STRING by default,

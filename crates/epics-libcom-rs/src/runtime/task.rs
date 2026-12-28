@@ -5330,7 +5330,7 @@ mod tests {
             move || {
                 // A runtime-agnostic await, the only kind a parking thread may
                 // use — and the exact shape both blocking-io pumps run.
-                let (ctx, crx) = tokio::sync::mpsc::channel::<u32>(1);
+                let (ctx, crx) = crate::runtime::sync::mpsc::channel::<u32>(1);
                 let outcome = block_on_sync(async move {
                     ctx.send(9u32).await.expect("send into a depth-1 channel");
                     let mut crx = crx;
@@ -5406,7 +5406,7 @@ mod tests {
         let pool = CallbackPool::new();
         // Held by the test: `recv()` never completes until we send, so a gate
         // that does not refuse leaves the worker parked here.
-        let (release, mut park_here) = tokio::sync::mpsc::channel::<()>(1);
+        let (release, mut park_here) = crate::runtime::sync::mpsc::channel::<()>(1);
         let (report, outcome) = std::sync::mpsc::channel();
 
         let _handle = spawn_future(&pool.handle(), DEFAULT_SPAWN_PRIORITY, async move {
@@ -5442,7 +5442,7 @@ mod tests {
         use crate::runtime::background::future_exec::{DEFAULT_SPAWN_PRIORITY, spawn_blocking_on};
 
         let pool = CallbackPool::new();
-        let (release, mut park_here) = tokio::sync::mpsc::channel::<()>(1);
+        let (release, mut park_here) = crate::runtime::sync::mpsc::channel::<()>(1);
         let (report, outcome) = std::sync::mpsc::channel();
 
         let _handle = spawn_blocking_on(&pool.handle(), DEFAULT_SPAWN_PRIORITY, move |_| {

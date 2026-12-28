@@ -202,7 +202,7 @@ async fn ends(driver: Driver, end: End, channel: &str, gap: bool) {
     let first = ScalarValue::Double(1.0);
     let second = ScalarValue::String(NEW.into());
 
-    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = client.pvmonitor_events(
         channel,
         None,
@@ -314,7 +314,7 @@ async fn an_alias_s_end_leaves_the_channels_by_the_record_s_name() {
             .server_addr(server.addr)
             .timeout(FACT_BUDGET)
             .build();
-        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let monitor = client.pvmonitor_events(
             PV,
             None,

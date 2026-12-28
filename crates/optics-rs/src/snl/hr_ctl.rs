@@ -7,6 +7,8 @@ use std::ffi::c_int;
 
 use epics_seq_rs::c::*;
 
+use crate::snl::mono_move::monoMove_seconds;
+
 /// `%%  static short  hrCtl_LS_TEST = 0;`: the real limit switches.
 const LS_TEST: i16 = 0;
 
@@ -85,6 +87,7 @@ fn calc_readback(v: &seqg::seqg_vars) {
 }
 
 macro_rules! seqg_escaped {
+    (r#"static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
     (r#"static short hrCtl_LS_TEST = 0;"#) => {};
     (r#"#include <string.h>"#) => {};
     (r#"#include <math.h>"#) => {};

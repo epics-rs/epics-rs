@@ -18,7 +18,7 @@
 //! responsibility. These types are provided for source authors who
 //! want pvxs-shape APIs and for code that translates pvxs sources to
 //! Rust. Attaching an [`ExecOp`] to the actual wire dispatch is opt-in:
-//! callers wire the underlying [`tokio::sync::mpsc::Sender`] /
+//! callers wire the underlying [`epics_base_rs::runtime::sync::mpsc::Sender`] /
 //! [`tokio::sync::oneshot::Sender`] themselves.
 //!
 //! That includes [`RemoteLogger`]: it is the pvxs-shaped *ergonomic*
@@ -79,7 +79,7 @@ pub struct OpMessage {
 /// outbound queue).
 #[derive(Clone)]
 pub struct RemoteLogger {
-    sender: Option<tokio::sync::mpsc::Sender<OpMessage>>,
+    sender: Option<epics_base_rs::runtime::sync::mpsc::Sender<OpMessage>>,
     /// ioid stamped on every [`OpMessage`] this logger emits — the
     /// operation the messages pertain to. One logger per op.
     ioid: u32,
@@ -93,7 +93,7 @@ impl RemoteLogger {
     /// shipped as PVA `CMD_MESSAGE` frames by the runtime drain task,
     /// each stamped with `ioid` (the operation they belong to).
     pub fn new(
-        sender: tokio::sync::mpsc::Sender<OpMessage>,
+        sender: epics_base_rs::runtime::sync::mpsc::Sender<OpMessage>,
         ioid: u32,
         tag: impl Into<Arc<str>>,
     ) -> Self {
@@ -386,7 +386,7 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn remote_logger_with_sender_delivers_to_channel() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<OpMessage>(8);
+        let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel::<OpMessage>(8);
         let logger = RemoteLogger::new(tx, 77, "TEST:PV");
         logger.info("a");
         logger.warn("b");
@@ -409,7 +409,7 @@ mod tests {
         // ExecOp::error resolves the op via its reply (Status), and must
         // NOT also push a CMD_MESSAGE — pvxs sends only the op-error
         // reply. The wired logger's channel therefore stays empty.
-        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<OpMessage>(8);
+        let (msg_tx, mut msg_rx) = epics_base_rs::runtime::sync::mpsc::channel::<OpMessage>(8);
         let logger = RemoteLogger::new(msg_tx, 5, "TEST:PV");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let base = OpBase::new("TEST:PV", dummy_creds(), logger);

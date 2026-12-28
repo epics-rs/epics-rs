@@ -12,8 +12,8 @@
 
 #[cfg(tokio_backend)]
 mod scripted {
+    use epics_base_rs::runtime::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::mpsc;
 
     use epics_pva_rs::proto::{
         BitSet, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
@@ -162,7 +162,7 @@ mod scripted {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_monitor_paused_before_its_start_sends_no_stop() {
-    use tokio::sync::mpsc;
+    use epics_base_rs::runtime::sync::mpsc;
 
     use epics_pva_rs::client_native::context::PvaClient;
     use fact_budget::FACT_BUDGET;

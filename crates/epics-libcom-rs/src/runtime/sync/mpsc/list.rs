@@ -192,6 +192,11 @@ impl<T, B, A> List<T, B, A> {
         self.newest.load(Ordering::Acquire) & CLOSED != 0
     }
 
+    #[cfg(test)]
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.newest.load(Ordering::Acquire) & WAITS != 0
+    }
+
     fn swap(&self, word: usize, to: usize) -> Result<(), usize> {
         self.newest
             .compare_exchange_weak(word, to, Ordering::AcqRel, Ordering::Acquire)

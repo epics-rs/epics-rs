@@ -4,11 +4,12 @@
 //! of its own through `own_process::rerun_with_env`. Helpers several modules
 //! share are declared once below.
 
-#[cfg(tokio_backend)]
 mod guarded_motor;
 mod hsc1_mock;
 #[path = "hsc1_mock/rig.rs"]
 mod hsc1_mock_rig;
+#[cfg(tokio_backend)]
+mod slow_line;
 
 mod a_removed_drive_link_writes_nothing;
 mod dbaddr_fields_serve_their_arrays;
@@ -22,6 +23,7 @@ mod io_runs_on_io_db;
 mod kohzu_init_runs_the_theta_command_path;
 mod kohzu_soft_init_runs_the_connect_time_passes;
 mod ml_mono_reads_monitor_vars;
+mod mono_moves;
 mod nomod_fields_refused_by_the_gate;
 mod one_declaration_per_record_type;
 mod orient_reads_monitor_vars;

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use asyn_rs::request::{AnswerHold, SectionScope};
 use epics_libcom_rs::runtime::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
+use epics_libcom_rs::runtime::sync::mpsc::error::TrySendError;
 
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::PublishedArray;
@@ -1465,7 +1465,7 @@ mod tests {
         assert_eq!(second.array.unique_id, 2);
         assert_eq!(
             old.rx.try_recv().err(),
-            Some(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            Some(epics_libcom_rs::runtime::sync::mpsc::error::TryRecvError::Disconnected),
             "the old queue closes while frame 2 is still held"
         );
         drop(second);

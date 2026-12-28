@@ -8,6 +8,8 @@
 
 use epics_seq_rs::c::*;
 
+use crate::snl::mono_move::monoMove_seconds;
+
 /// `ml_monoCtl_calc2dSpacing`, by the name the SNL code calls.
 #[allow(non_snake_case)]
 fn ml_monoCtl_calc2dSpacing() -> f64 {
@@ -26,6 +28,7 @@ fn ml_monoCtl_calc2dSpacing() -> f64 {
 }
 
 macro_rules! seqg_escaped {
+    (r#"static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
     (r#"#include <string.h>"#) => {};
     (r#"#include <math.h>"#) => {};
     (r#"#include <stdlib.h>"#) => {};
@@ -112,6 +115,9 @@ macro_rules! seqg_escaped {
     };
     ($env:ident, r#"printf("ml_monoCtl:waitForCmnd:theta_mon\n");"#) => {
         printf("ml_monoCtl:waitForCmnd:theta_mon\n", &[])
+    };
+    ($env:ident, r#"printf("ml_monoCtl:waitForCmnd:ml_monoMoving_mon\n");"#) => {
+        printf("ml_monoCtl:waitForCmnd:ml_monoMoving_mon\n", &[])
     };
     ($env:ident, r#"printf("ml_monoCtl:waitForCmnd:putVals\n");"#) => {
         printf("ml_monoCtl:waitForCmnd:putVals\n", &[])

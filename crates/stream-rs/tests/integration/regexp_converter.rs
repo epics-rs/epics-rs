@@ -255,6 +255,49 @@ fn regexp_scan_string_width_past_the_input_ends_with_it() {
     }
 }
 
+/// C reads `width` bytes, which are zero behind the input.
+#[test]
+fn regexp_scan_string_skipped_width_past_the_input_reads_zeros() {
+    let parts = [
+        "a",
+        "a*",
+        "[^b]",
+        r"\x00",
+        r"\x00{3}",
+        "$",
+        r"\b",
+        "(?<=a)",
+        r"(?<=\x00\x00)",
+        r"(?=\x00)",
+        "(?!a)",
+        "(?m)^",
+        "(?m)(?!^)",
+    ];
+    let of_two = parts.iter().flat_map(|a| parts.map(|b| format!("{a}{b}")));
+    let regexes = of_two.flat_map(|a| parts.map(|b| format!("{a}{b}")));
+    let mut read_zeros = 0;
+    for regex in regexes {
+        for input in ["", "a", "ab", "ba\n"] {
+            for width in 1..=6 {
+                let scan = |skip: &str, input: &[u8]| {
+                    let format = format!("%{skip}{width}/{regex}/");
+                    scan_one(format.as_bytes(), input, &mut [0; 8], &mut 8)
+                };
+                let input = input.as_bytes();
+                let mut zeros = input.to_vec();
+                zeros.resize(width.max(input.len()), 0);
+                let mut expected = scan("", input);
+                if expected < 0 {
+                    expected = scan("", &zeros);
+                    read_zeros += u32::from(expected >= 0);
+                }
+                assert_eq!(scan("*", input), expected, "{width}/{regex}/ {input:?}");
+            }
+        }
+    }
+    assert!(read_zeros > 1000, "{read_zeros}");
+}
+
 /// C's `size-1` wraps with the + flag and no buffer and copies past it;
 /// the port writes nothing and still consumes the match.
 #[test]

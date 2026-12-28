@@ -6,13 +6,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Instant, Reactor, TaskHandle, deadline_from_now, sleep_until};
 #[cfg(feature = "pva-gateway")]
 use epics_base_rs::server::access_security::InpReading;
 use epics_base_rs::server::access_security::{AccessSecurityConfig, InpEvent};
 #[cfg(feature = "pva-gateway")]
 use epics_base_rs::server::record::AlarmSeverity;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 /// How long a new load waits for its inputs' first updates: `gateAsCa.cc`
 /// waits `while(count>0 && (cur_time-start_time)<4)`.
@@ -626,7 +627,7 @@ mod tests {
     use super::recording::Recording;
     use super::*;
 
-    // RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the
+    // RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the
     // exec-backend suite (`EPICS_RS_BUILD_EXEC_BACKEND=thread`).
 
     fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
@@ -723,6 +724,35 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn posts_queued_when_the_last_sink_goes_are_delivered_in_order() {
+        let cfg = parse_acf(r#"ASG(G) { INPA(x) INPB(y) RULE(1,READ) }"#).unwrap();
+        let client = Recording::new();
+        let mut served = Some(Served::attach(Arc::new(cfg), client.as_ref()).await);
+        let posts = [("x", 0, 1.0), ("y", 1, 2.0), ("x", 0, 3.0)];
+        for (name, _, value) in posts {
+            client
+                .sink(name)
+                .post(reading(value, AlarmSeverity::NoAlarm));
+        }
+        drop(client);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            std::pin::pin!(updates(&mut served)).poll(&mut cx),
+            std::task::Poll::Ready(
+                posts
+                    .map(|(_, channel, value)| (channel, reading(value, AlarmSeverity::NoAlarm)))
+                    .to_vec()
+            )
+        );
+        assert!(
+            std::pin::pin!(updates(&mut served))
+                .poll(&mut cx)
+                .is_pending(),
+            "no sink left is no update"
+        );
     }
 
     #[tokio::test]

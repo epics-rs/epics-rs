@@ -1204,6 +1204,17 @@ impl SscanRecord {
         }
     }
 
+    /// PxCV as C's `posMonCallback` leaves it the moment the value arrives;
+    /// the callback that posts it here may still be waiting for its turn.
+    fn position(&self, o: usize) -> Option<EpicsValue> {
+        let at = o.checked_sub(POS0)?;
+        if at >= NUM_POS * POS_SIZE || at % POS_SIZE != p::CV {
+            return None;
+        }
+        let value = self.links[at / POS_SIZE].last_monitored()?;
+        Some(EpicsValue::Double(value))
+    }
+
     pub(crate) fn fill(&self) -> usize {
         1 - self.valid
     }
@@ -1443,7 +1454,8 @@ impl Record for SscanRecord {
     }
 
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        self.get_own(own_index(name)?)
+        let o = own_index(name)?;
+        self.position(o).or_else(|| self.get_own(o))
     }
 
     fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {

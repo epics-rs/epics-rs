@@ -12,6 +12,7 @@ use asyn_rs::param::ParamValue;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::ParamSetValue;
 use asyn_rs::trace::TraceMask;
+use epics_libcom_rs::runtime::sync::mpsc;
 use epics_libcom_rs::runtime::task::{Instant, deadline_after, sleep_until};
 use rumqttc::{
     AsyncClient, ClientError, ConnectionError, Event, Incoming, MqttOptions, Outgoing, Packet,
@@ -20,7 +21,7 @@ use rumqttc::{
 };
 use socket2::{Domain, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 use crate::address::{PayloadFormat, TopicAddress, ValueType};
 use crate::config::MqttConfig;
@@ -1872,7 +1873,7 @@ mod tests {
         use asyn_rs::port::{DrvUserRequest, PortDriver};
         use std::sync::atomic::AtomicBool;
 
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::sync::mpsc::unbounded_channel();
         let mut driver = MqttDriver::new(
             "MQARRAY",
             &crate::config::MqttConfig::default(),
@@ -1946,7 +1947,7 @@ mod tests {
         use asyn_rs::runtime::port::create_port_runtime_unclaimed;
         use std::sync::atomic::AtomicBool;
 
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::sync::mpsc::unbounded_channel();
         let mut driver = MqttDriver::new(
             "MQ38",
             &crate::config::MqttConfig::default(),

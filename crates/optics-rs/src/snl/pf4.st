@@ -24,6 +24,8 @@ option -w;
 %%#include <stdio.h>
 %%#include <math.h>
 %%#include <string.h>
+%%#include <epicsTime.h>
+%%#include <dbAccess.h>
 #include "seqPVmacros.h"
 
 %%#include "chantler.h"
@@ -89,6 +91,7 @@ PV(short,bitsts,"{P}{H}status{B}",NoMon);
 PV(short,bankctl,"{P}{H}bank{B}",EvFlag);
 
 PV(short,filpos,"{P}{H}fPos{B}",EvQueue);
+PV(short,posNow,"{P}{H}fPos{B}",NoMon);
 PV(string,a00,"{P}{H}fPos{B}.ZRST",NoMon);
 PV(string,a01,"{P}{H}fPos{B}.ONST",NoMon);
 PV(string,a02,"{P}{H}fPos{B}.TWST",NoMon);
@@ -158,8 +161,11 @@ short pos;
 **   an alarm came or went, or the IOC was gone too shortly for ss links to see
 **   it. One that brings something else is an operator's; after such a gap that
 **   can be wrong.
-** - The last one counts: a position or the blades, an energy or the mono. Of
-**   two at once it is the blades, and the mono.
+** - The last one counts: a position or the blades, an energy or the mono. The
+**   events of two PVs can come in the wrong order, so it is the one whose record
+**   has the later time. Where the times are equal, or do not tell, it is the one
+**   of the later look, and in one look the blades, and the mono. They do not tell
+**   if one is from another clock than this IOC's, or not known to be that put's.
 ** What is asked waits for the bank and for the first calculation: until then
 ** bits is all 0, and C drove a position with a blade put in by then. */
 #define FPOS   16               /* beside the blades' bits */
@@ -181,6 +187,10 @@ short pos;
 	(pvConnected(b4)<<3)|(pvConnected(b3)<<2)|(pvConnected(b2)<<1)| \
 	pvConnected(b1))
 int   linked;                   /* those that have come, and are connected */
+short knownBank;                /* the bank is on, as last heard */
+double posAt, bladesAt;         /* when each was last put, */
+double typedAt, monoAt;
+double bankAt, bankWasAt;       /* and the bank last and before; 0: not known */
 short known;                    /* the blades as last heard or put */
 short knownPos;                 /* and fPos */
 short owed;                     /* blades the last position did not reach */
@@ -195,6 +205,10 @@ evflag energyHeard;             /* E:local has come */
 evflag switched;                /* useMono has been changed */
 evflag bankAsked;
 %%static epicsMutex meeting;
+%% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
+%% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+char *timedName;                /* for isTimed() */
+short timedHere;
 
 #define SHOW_BITS { \
 	PVPUT(displayBit1, b1); \
@@ -253,7 +267,8 @@ double energytimeout;
 #define SAME(a,b) ((a) == (b) || ((a) != (a) && (b) != (b)))
 
 short  heard;                   /* there were E:locals to judge, */
-short  typed;                   /* an operator's among them; */
+short  typed;                   /* an operator's among them, */
+short  typedAgain;              /* the same as before; */
 double typedEnergy;             /* the last of these */
 double keV;                     /* what the bank is calculated for */
 short  missed;                  /* a queue may have lost an event */
@@ -264,6 +279,7 @@ int    nShown;                  /* and those since */
 ** for each shown energy passed over between two pairs. */
 int    cost[ENERGY_QUEUE];
 double left[ENERGY_QUEUE];
+double leftAt[ENERGY_QUEUE];    /* and when it was put */
 #define NOT_PAIRED 1000
 #define NO_WAY     (ENERGY_QUEUE * NOT_PAIRED)
 
@@ -280,10 +296,19 @@ void takeShown(void)
 	}
 }
 
+/* Whether the times of a PV are from the clock of this IOC */
+int isTimed(char *name)
+{
+	timedName = name;
+	%{{ DBADDR at; timedHere = !dbNameToAddr(timedName, &at) && !at.precord->tse && dbLinkIsConstant(&at.precord->tsel); }}%
+	return timedHere;
+}
+#define AT(_VAR_) putTime(pvTimeStamp(_VAR_))
+
 void judgeLocal(void)
 {
 	int    i, best, n;
-	double bestLeft, last, was;
+	double bestLeft, bestAt, last, lastAt, was;
 
 	n = 0;
 	missed = 0;
@@ -293,19 +318,22 @@ void judgeLocal(void)
 	takeShown();
 	for (was = localPosted; pvGetQ(localPosted); was = localPosted) {
 		takeShown();
-		if ((!n++ && AWAY(LOCAL)) || SAME(localPosted,was)) continue;
+		if ((!n++ && !heard && AWAY(LOCAL)) || SAME(localPosted,was)) continue;
 		best = NO_WAY;
 		for (i = 0; i < nShown; i++) {
 			if (cost[i] <= best) {
 				best = cost[i];
 				bestLeft = left[i];
+				bestAt = leftAt[i];
 			} else if (SAME(localPosted,shown[i])) {
 				cost[i] = best++;
 				left[i] = bestLeft;
+				leftAt[i] = bestAt;
 			} else best++;
 			if (!SAME(localPosted,shown[i])) {
 				cost[i] += NOT_PAIRED;
 				left[i] = localPosted;
+				leftAt[i] = AT(localPosted);
 			}
 		}
 	}
@@ -314,11 +342,16 @@ void judgeLocal(void)
 		if (cost[i] <= best) {
 			best = cost[i];
 			last = left[i];
+			lastAt = leftAt[i];
 		} else if (i < nShown-1) best++;
 	}
-	heard = n > 0;
-	typed = best >= NOT_PAIRED && !missed && n < ENERGY_QUEUE;
-	if (typed) typedEnergy = last;
+	if (n) heard = 1;
+	if (best >= NOT_PAIRED && !missed && n < ENERGY_QUEUE) {
+		typed = 1;
+		typedAgain = SAME(last,typedEnergy);
+		typedEnergy = last;
+		typedAt = lastAt;
+	}
 	/* All but the last have had their E:local. */
 	shown[0] = shown[nShown-1];
 	nShown = 1;
@@ -344,12 +377,16 @@ void posIs(int at)
 	knownPos = at;
 }
 
-/* later: not the first event since the connect, and something else than _WAS_ */
-#define HEAR(_VAR_,_BIT_,_WAS_) { \
+/* later: not the first event since the connect, and something else than _WAS_;
+** _AT_ is when that was put */
+#define HEAR(_VAR_,_BIT_,_WAS_,_AT_) { \
 	efClear(_VAR_##_mon); \
-	was = _WAS_; \
+	was = (event & (_BIT_)) ? _VAR_ : _WAS_; \
 	while (pvGetQ(_VAR_)) { \
-		if (((linked | event) & (_BIT_)) && _VAR_ != was) later |= (_BIT_); \
+		if (((linked | event) & (_BIT_)) && _VAR_ != was) { \
+			later |= (_BIT_); \
+			_AT_ = AT(_VAR_); \
+		} \
 		was = _VAR_; \
 		event |= (_BIT_); \
 	} \
@@ -361,27 +398,59 @@ void posIs(int at)
 	owed = 0; \
 }
 
+/* Whether the times of fPos and the blades tell. Of several puts of fPos before
+** its event is taken, that has the value of the last and the time of the first. */
+int posTimed(int isNew)
+{
+	if (!isTimed(pvName(filpos)) || !isTimed(pvName(b1)) || !isTimed(pvName(b2)) ||
+			!isTimed(pvName(b3)) || !isTimed(pvName(b4))) return 0;
+	return !isNew || (pvGet(posNow,SYNC) == pvStatOK && AT(posNow) == posAt);
+}
+
 /* last ends the time before the first calculation. */
 void asked(int last)
 {
 	%{epicsGuard<epicsMutex> look(meeting);}%
-	int up, event, first, later, differ, was;
+	int up, event, first, later, byHand, differ, i, was;
+	int asksPos, posLast, bankIsOn, asksEnergy, energyLast;
+	double now, posNew, bladeAt[4];
 
 	up = CONNECTED;
-	judgeLocal();
-	event = heard<<5;
+	event = 0;
 	later = 0;
-	HEAR(filpos,FPOS,knownPos)
-	HEAR(b1,1,known & 1)
-	HEAR(b2,2,known>>1 & 1)
-	HEAR(b3,4,known>>2 & 1)
-	HEAR(b4,8,known>>3 & 1)
-	HEAR(monoPosted,SWITCH,monoPosted)
-	event |= efTestAndClear(bankctl_mon)<<7;
+	heard = 0;
+	typed = 0;
+	typedAgain = 0;
+	/* Until nothing is left that came before something taken here */
+	while (EVENT) {
+		judgeLocal();
+		HEAR(filpos,FPOS,filpos,posNew)
+		HEAR(b1,1,known & 1,bladeAt[0])
+		HEAR(b2,2,known>>1 & 1,bladeAt[1])
+		HEAR(b3,4,known>>2 & 1,bladeAt[2])
+		HEAR(b4,8,known>>3 & 1,bladeAt[3])
+		HEAR(monoPosted,SWITCH,monoPosted,monoAt)
+		while (efTestAndClear(bankctl_mon)) {
+			was = knownBank;
+			knownBank = bankctl != 0;
+			if (((linked | event) & BANK) && knownBank != was) {
+				later |= BANK;
+				bankWasAt = bankAt;
+				bankAt = AT(bankctl);
+			}
+			event |= BANK;
+		}
+	}
+	event |= heard<<5;
 	first = event & ~linked;
 	if (up & ~linked & SHOWS) efSet(moved);
 	linked = ((linked & up) | event | (up & SHOWS)) & CONNECTED;
 
+	/* A time still to come is from before the clock was set back. */
+	now = timeNow();
+
+	differ = event & (BLADES ^ known);
+	byHand = later & (calculated ? differ : FPOS-1);
 	if (first & FPOS) {
 		/* A restarted IOC shows what it has saved, or nothing; one asked for
 		** and shown again still is. */
@@ -391,37 +460,62 @@ void asked(int last)
 		}
 		knownPos = -1;
 	}
-	if (calculated && (event & FPOS) && filpos == knownPos) {
-		efSet(posted);
-	} else if ((later & FPOS) && LEGAL_POS(filpos)) {
-		efClear(bladesAsked);
-		efSet(posAsked);
-	}
+	asksPos = 0;
+	if (calculated && (event & FPOS) && filpos == knownPos) efSet(posted);
+	else asksPos = (later & FPOS) && LEGAL_POS(filpos);
+	if (asksPos) posAt = posNew;
+	else if ((event & FPOS) && filpos != knownPos) posAt = 0;
 	if (event & FPOS) knownPos = filpos;
-	differ = event & (BLADES ^ known);
-	if (later & (calculated ? differ : FPOS-1)) {
-		DROP_POS
-		efSet(bladesAsked);
+	if (asksPos || byHand) {
+		for (i = 0; i < 4; i++)
+			if ((byHand>>i & 1) && bladeAt[i] > bladesAt) bladesAt = bladeAt[i];
+		if (posAt > now || bladesAt > now) posAt = bladesAt = 0;
+		posLast = !byHand;
+		if ((posLast ? posAt < bladesAt : posAt > bladesAt) && posTimed(posLast))
+			posLast = !posLast;
+		if (posLast) {
+			efClear(bladesAsked);
+			efSet(posAsked);
+		} else {
+			DROP_POS
+			efSet(bladesAsked);
+		}
 	}
 	if (differ) {
 		known ^= differ;
 		efSet(moved);
 		if (differ & owed) efSet(posAsked);
-		if (calculated) efSet(bladesAsked);
+		if (calculated && (differ & ~byHand)) efSet(bladesAsked);
 	}
 	owed &= ~event;
 
-	/* With the bank off useMono stays, as in C. */
-	if (typed && monoPosted && (bankctl || AWAY(BANK))) {
+	/* With the bank off useMono stays, as in C. An energy may have come before
+	** the bank was heard to be on. */
+	bankIsOn = knownBank || AWAY(BANK);
+	asksEnergy = typed && !(later & SWITCH) && bankIsOn;
+	/* The same energy again may be a program's put. */
+	if (typedAgain || typedAt > now || monoAt > now || bankAt > now)
+		typedAt = monoAt = bankAt = 0;
+	/* An energy of an earlier look may still be the last. */
+	energyLast = (typed || ((later & SWITCH) && typedAt > monoAt) ||
+			((later & BANK) && typedAt > bankAt)) &&
+		(typedAt == monoAt ? !(later & SWITCH) : typedAt > monoAt) &&
+		(bankWasAt <= typedAt && typedAt < bankAt ? !knownBank : bankIsOn);
+	if (monoPosted && energyLast != asksEnergy && !(isTimed(pvName(localPosted)) &&
+			isTimed(pvName(monoPosted)) && isTimed(pvName(bankctl))))
+		energyLast = asksEnergy;
+	if (monoPosted && energyLast) {
 		efClear(switched);
 		efSet(energyAsked);
-	} else if (heard) efSet(energyHeard);
-	if (later & SWITCH) {
-		if (monoPosted) efClear(energyAsked);
-		efSet(switched);
+	} else {
+		if (heard) efSet(energyHeard);
+		if ((later & SWITCH) && monoPosted) efClear(energyAsked);
+		if (later & SWITCH) efSet(switched);
 	}
-	/* The mono's goes over what a restarted IOC has saved. */
-	if ((first & (LOCAL|SWITCH)) && monoenergy != 0.0) efSet(monoenergy_mon);
+	/* The mono's goes over what a restarted IOC has saved, and over an energy
+	** typed with the bank off. */
+	if (((first & (LOCAL|SWITCH)) || ((later & BANK) && knownBank)) &&
+			monoenergy != 0.0) efSet(monoenergy_mon);
 
 	/* init starts with the bank as it is then. */
 	if ((event & BANK) && efTest(gathered)) efSet(bankAsked);
@@ -701,14 +795,15 @@ ss pf4
         /* Energy select (local/monochromator) change */
         when( efTestAndClear(switched) )
         {
-            if( selectenergy )
+            /* The event of selectenergy may be still to come. */
+            if( monoPosted )
             {
                 SHOW_MONO
 
                 PUT_BANK(3)
             }
 
-            sprintf(msg,"using energy local/monochromator changed to %d",selectenergy);
+            sprintf(msg,"using energy local/monochromator changed to %d",monoPosted);
             DEBUG_PRINT(2,msg);
         } state idle
 
@@ -818,7 +913,10 @@ ss links
     state start
     {
         /* The saved position is carried out, unless blades are asked for. */
-        when() { efSet(posAsked); } state links
+        when()
+        {
+            efSet(posAsked);
+        } state links
     }
 
     /* C defect fixed: C waited in gets of the blades and fPos, and forgot what

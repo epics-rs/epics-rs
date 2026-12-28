@@ -2,6 +2,7 @@
 //! goes on beyond is lost up to its end: the run ends with one alarm, which
 //! gives the port back, and the line behind it is read. C keeps all of it.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use asyn_rs::request::RequestOp;
@@ -14,7 +15,7 @@ use stream_rs::core::StartMode::{self, StartAsync, StartNormal};
 use stream_rs::error::{capture_stderr, take_captured};
 use stream_rs::protocol;
 
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, LONG, ioc, wait_until};
 use super::a_piece_of_many_lines::{RECORDS, piece, with_ioc};
 use super::common::{self, Core, MOCK};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, event, input, polls};
@@ -434,6 +435,11 @@ record(longin, "NEXT") { field(DTYP, "stream") field(INP, "@p.proto next DEV 0")
         ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
         ioc.put("REC", "PROC", "1");
         ioc.put("NEXT", "PROC", "1");
+        for read in (MIB..=LONG).step_by(MIB) {
+            wait_until("the next MiB of the answer", || {
+                ioc.long.load(Ordering::Relaxed) >= read
+            });
+        }
         ioc.until("NEXT", "12").await;
         ioc.until("NEXT.SEVR", "0").await;
         // UDF_ALARM, not that of the value

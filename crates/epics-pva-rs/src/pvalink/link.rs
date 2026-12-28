@@ -4,26 +4,32 @@
 // suite.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use crate::client::PvaClient;
+use crate::client_native::channel::OwedPut;
 use crate::client_native::context::ConnectHandle;
+use crate::client_native::monitor_queue::FencePoint;
 use crate::client_native::ops_v2::{
-    MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutEnd, PutLeaf, PutOp, PutSent,
-    effective_typed_put_path, field_desc_at_path,
+    CircuitFault, MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutAnswered, PutClaim, PutEnd,
+    PutHold, PutLeaf, PutOp, PutReply, effective_typed_put_path, field_desc_at_path,
 };
+use crate::client_native::turns::next_order;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::BitSet;
 use crate::pv_request::PvRequestExpr;
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, is_empty_array};
 use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
@@ -210,12 +216,34 @@ struct OutboxCell {
 }
 
 impl OutboxCell {
+    /// Every reply that has come is taken in first ([`Outbox::take_in`]): what
+    /// is done with the outbox knows it, whether or not its op's task ran. That
+    /// task, which the reply woke, wakes the ops waiting ([`Connection::land`]).
     fn lock(&self) -> OutboxGuard<'_> {
+        let mut out = self.outbox.lock();
+        out.take_in();
         OutboxGuard {
-            out: self.outbox.lock(),
+            out,
             changed: &self.changed,
             touched: false,
         }
+    }
+
+    /// The end of `op`'s DATA `data`, for its task alone, which is woken by it.
+    fn poll_reply(&self, op: &ChannelPut, data: &Data, cx: &mut Context<'_>) -> Poll<Replied> {
+        let mut out = self.lock();
+        let owed = (out.out.unanswered.iter_mut()).find(|u| u.data.at == data.at);
+        let Some(owed) = owed else {
+            return Poll::Ready(match op.answer.get() {
+                Some(_) => Replied::Answered,
+                None => Replied::Replaced,
+            });
+        };
+        let Some(answered) = std::task::ready!(owed.reply.poll(Some(cx))) else {
+            return Poll::Ready(Replied::Lost);
+        };
+        out.answered(data.at, answered);
+        Poll::Ready(Replied::Answered)
     }
 
     fn changes(&self) -> watch::Receiver<()> {
@@ -258,6 +286,10 @@ impl Connection {
     /// pvxs's `run()` re-creates its cache
     /// (`pvxs/ioc/pvalink_channel.cpp:342-353`).
     pub(crate) fn up(&self) -> bool {
+        // Most values: the outbox and its replies are left to who uses them.
+        if self.is_up() {
+            return false;
+        }
         let _out = self.outbox.lock();
         let connects = !self.see(Seen::Up);
         if connects {
@@ -320,10 +352,13 @@ impl Connection {
     /// the loss ([`Self::down`]).
     fn lost(self: &Arc<Self>, data: &Data, pv_name: &str) -> Option<Sending> {
         let mut out = self.outbox.lock();
-        out.unanswered.retain(|u| u.data.at != data.at);
         out.drop_writes(pv_name, |w, taken| {
             !w.goes_again() && taken.is_some_and(|t| t.sent_in(data.at))
         });
+        if let Some(lost) = out.retire(data.at, Fate::Unknown) {
+            lower(&mut out.behind, lost.oldest);
+        }
+        out.settle();
         if out.put.is_some() && !out.owes() {
             return self.left(&mut out);
         }
@@ -332,6 +367,7 @@ impl Connection {
 
     fn resend_from(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
         if let Some(slot) = &out.put {
+            out.renumber();
             slot.op.state.send_replace(PutState::Sending);
             return None;
         }
@@ -393,7 +429,9 @@ impl Connection {
     /// successful landing hands them (`linkPutDone` then `put()`,
     /// `pvxs/ioc/pvalink_channel.cpp:205-208`).
     fn left(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
-        if out.put.is_none() || out.owes() {
+        out.put.as_ref()?;
+        if out.owes() {
+            out.renumber();
             return None;
         }
         out.end_put();
@@ -407,37 +445,34 @@ impl Connection {
     /// its op here and the op waits for its own channel (`:266-279`). A
     /// forward link's force is its write, with no value.
     fn start(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
-        if out.staged().next().is_none() && out.going().next().is_none() {
-            return None;
-        }
         out.queue_staged();
-        Some(self.replace_put(out))
-    }
-
-    fn replace_put(self: &Arc<Self>, out: &mut Outbox) -> Sending {
-        let op = Arc::new(ChannelPut::default());
+        let op = Arc::new(ChannelPut {
+            state: watch::Sender::default(),
+            answer: OnceLock::new(),
+            owed: OwedPut::new(out.order()?),
+        });
+        if let Some(was) = &out.put {
+            op.owed.replace(&was.op.owed);
+        }
         out.end_put();
-        out.put = Some(Slot { op: op.clone() });
-        Sending {
+        out.put = Some(Slot {
+            op: op.clone(),
+            answered: Vec::new(),
+        });
+        Some(Sending {
             channel: self.clone(),
             op,
-        }
+        })
     }
 
-    /// [`Outbox::build`], and once its DATA is out the put for the writes it
-    /// held back, which wait for another's reply, not for that DATA's.
-    fn build<P: PutWire>(
-        self: &Arc<Self>,
-        op: &Arc<ChannelPut>,
-        asked: Asked,
-        put: P,
-        pv_name: &str,
-    ) -> (Build<P::Sent>, Option<Sending>) {
+    /// `op` asks for its readback, which has what every reply before it told
+    /// of. Nothing that waits for the outbox to change waits for this.
+    fn reads(&self, op: &Arc<ChannelPut>) {
         let mut out = self.outbox.lock();
-        let built = out.build(op, asked, put, pv_name);
-        let held = matches!(built, Build::Sent(..)) && out.going().next().is_some();
-        let next = held.then(|| self.replace_put(&mut out));
-        (built, next)
+        let put = &mut out.out.put;
+        if let Some(slot) = put.as_mut().filter(|slot| Arc::ptr_eq(&slot.op, op)) {
+            slot.answered.clear();
+        }
     }
 
     /// pvxs `linkPutDone` (`pvxs/ioc/pvalink_channel.cpp:186-217`): the
@@ -447,11 +482,12 @@ impl Connection {
     /// that were not in it. A put no longer the channel's, which pvxs cancels
     /// (`:267`), still answers its DATA with its reply and prints its own
     /// failure, and its result is not the channel's put's: that one goes by
-    /// what the reply left it ([`Self::left`]).
+    /// what the reply left it ([`Self::left`]). What a reply says of the writes
+    /// is told already ([`Outbox::take_in`]).
     fn land(
         self: &Arc<Self>,
         op: &Arc<ChannelPut>,
-        landing: Landing,
+        landing: Landing<'_>,
         pv_name: &str,
     ) -> Option<Sending> {
         let mut out = self.outbox.lock();
@@ -468,21 +504,21 @@ impl Connection {
                 answer.print(pv_name, &e, ended);
                 out.going().next().is_some()
             }
-            Landing::Answered(data, Ok(())) => {
-                out.answered(&data, &Ok(()));
-                true
-            }
-            Landing::Answered(data, Err(answer)) => {
-                let failed = Err(answer.error());
-                let ended = out.answered(&data, &failed);
-                if let Err(e) = &failed {
-                    answer.print(pv_name, e, ended);
-                }
+            Landing::Answered(Answer { reply: Ok(()), .. }) => true,
+            Landing::Answered(Answer {
+                reply: Err(answer),
+                ended,
+                ..
+            }) => {
+                answer.print(pv_name, &answer.error(), *ended);
                 out.going().next().is_some()
             }
         };
         if !holds {
-            return self.left(&mut out);
+            return match out.put {
+                Some(_) => self.left(&mut out),
+                None => self.resend_from(&mut out),
+            };
         }
         out.end_put();
         if restarts { self.start(&mut out) } else { None }
@@ -534,20 +570,28 @@ pub(crate) struct Outbox {
     /// Each link's writes, pvxs's per-link `put_scratch` and `put_queue`
     /// (`pvxs/ioc/pvalink.h:231-233`).
     writes: HashMap<LinkSerial, LinkWrites>,
-    /// Writes staged so far.
-    written: u64,
+    /// The order of the oldest value a put took that is not out, a newer one
+    /// having superseded it, or was in a DATA lost with its circuit.
+    behind: Option<u64>,
     /// DATAs built so far.
     built: u64,
-    /// Replies to DATAs so far.
-    replies: u64,
     /// The DATAs no reply has answered, each until its reply
-    /// ([`Self::answered`]), a DATA replacing it ([`Self::build`]) or the end
+    /// ([`Self::take_in`]), a DATA replacing it ([`Self::build`]) or the end
     /// of its op ([`Connection::lost`]).
     unanswered: Vec<Unanswered>,
+    /// The last reply's: no writer is told how its write ended ahead of the
+    /// monitor frames that came before.
+    after: FencePoint,
+    /// By bit, the newest write in a DATA no longer out that no server
+    /// refused ([`Self::retire`]): a lost older one goes out over none.
+    went: BTreeMap<usize, Newest>,
     /// The channel's one put, pvxs's `op_put`.
     put: Option<Slot>,
-    /// The type the last DATA that wrote a field went to.
+    /// The type the channel's last INIT gave: every bit kept of its DATAs is
+    /// one of it, or past its last the place in `lacks` of what only a type
+    /// before it had ([`Self::number_by`]).
     target: Option<Arc<TargetType>>,
+    lacks: Vec<Member>,
 }
 
 #[derive(Default)]
@@ -578,24 +622,39 @@ struct Written {
     /// The put it started.
     sending: Option<Sending>,
     /// A `block` write's wait.
-    waited: Option<oneshot::Receiver<PvaResult<()>>>,
+    waited: Option<oneshot::Receiver<Told>>,
 }
+
+/// How a `block` write ended, and what its writer waits for first
+/// ([`Outbox::after`]).
+type Told = (PvaResult<()>, FencePoint);
 
 /// The op a build sends its DATA on: [`PutOp`], or a test's.
 trait PutWire {
     type Sent;
+    /// [`PutClient::Claim`].
+    type Claim;
     fn intro(&self) -> &Arc<FieldDesc>;
     fn life(&self) -> OpLife;
     /// [`PutOp::present_marks`].
     fn present_marks(&self) -> BitSet;
     /// [`PutOp::assign`].
     fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet>;
+    /// [`PutOp::holds`].
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool;
     /// [`PutOp::send_present_now`].
-    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<Self::Sent>;
+    fn send(
+        self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<(Box<dyn DataReply>, Self::Sent)>;
+    /// [`PutOp::again`].
+    fn again(self) -> Self::Claim;
 }
 
 impl PutWire for PutOp {
-    type Sent = PutSent;
+    type Sent = PutHold;
+    type Claim = PutClaim;
 
     fn intro(&self) -> &Arc<FieldDesc> {
         self.introspection()
@@ -613,19 +672,38 @@ impl PutWire for PutOp {
         PutOp::assign(self, path, leaf)
     }
 
-    fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<PutSent> {
-        self.send_present_now(changed, superseded)
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+        PutOp::holds(self, path, leaf)
+    }
+
+    fn send(
+        self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<(Box<dyn DataReply>, PutHold)> {
+        let (reply, hold) = self.send_present_now(changed, superseded)?.split();
+        Ok((Box::new(reply), hold))
+    }
+
+    fn again(self) -> PutClaim {
+        PutOp::again(self)
     }
 }
 
 /// The client a put is sent with: [`PvaClient`], or a test's.
 trait PutClient: Clone + Send + Sync + 'static {
-    type Op: PutWire<Sent: PutWait> + Send;
-    /// INIT an op that asks `asked`, and read the target back.
+    type Op: PutWire<Sent: PutWait, Claim = Self::Claim> + Send;
+    /// [`PvaClient::pvput_claim`]'s.
+    type Claim: Send;
+    /// INIT an op that asks `asked`, the one `claimed` if there is one, and
+    /// read the target back, `reads` called right before that is asked for.
     fn begin(
         &self,
         pv: &str,
         asked: Asked,
+        owed: &OwedPut,
+        claimed: Option<Self::Claim>,
+        reads: impl FnOnce() + Send,
     ) -> impl Future<Output = Result<Self::Op, PutEnd>> + Send;
     /// [`send_put`] of `next`, in a task of its own.
     fn spawn_next(&self, pv: &str, next: Sending);
@@ -633,10 +711,18 @@ trait PutClient: Clone + Send + Sync + 'static {
 
 impl PutClient for PvaClient {
     type Op = PutOp;
+    type Claim = PutClaim;
 
-    async fn begin(&self, pv: &str, asked: Asked) -> Result<PutOp, PutEnd> {
+    async fn begin(
+        &self,
+        pv: &str,
+        asked: Asked,
+        owed: &OwedPut,
+        claimed: Option<PutClaim>,
+        reads: impl FnOnce() + Send,
+    ) -> Result<PutOp, PutEnd> {
         let request = build_put_request(asked.proc, asked.block);
-        self.pvput_begin_or_end(pv, Some(&request), true).await
+        (self.pvput_begin_claimed(pv, &request, owed, claimed, reads)).await
     }
 
     fn spawn_next(&self, pv: &str, next: Sending) {
@@ -646,14 +732,33 @@ impl PutClient for PvaClient {
     }
 }
 
-/// A sent DATA's reply: [`PutSent`]'s, or a test's.
+/// The op of a sent DATA: [`PutHold`], or a test's.
 trait PutWait: Send {
-    fn wait(self) -> impl Future<Output = Result<(), PutEnd>> + Send;
+    /// [`PutHold::waits`].
+    fn waits(&mut self) -> impl Future<Output = Infallible> + Send;
+    /// [`PutHold::fault`].
+    fn fault(&self, why: &CircuitFault);
 }
 
-impl PutWait for PutSent {
-    fn wait(self) -> impl Future<Output = Result<(), PutEnd>> + Send {
-        self.answer()
+impl PutWait for PutHold {
+    fn waits(&mut self) -> impl Future<Output = Infallible> + Send {
+        PutHold::waits(self)
+    }
+
+    fn fault(&self, why: &CircuitFault) {
+        PutHold::fault(self, why)
+    }
+}
+
+/// A sent DATA's reply: [`PutReply`], or a test's.
+trait DataReply: Send {
+    /// [`PutReply::poll`].
+    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>>;
+}
+
+impl DataReply for PutReply {
+    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>> {
+        PutReply::poll(self, cx)
     }
 }
 
@@ -703,9 +808,10 @@ impl Writer<'_> {
 struct Wrote {
     field: String,
     put: StagedPut,
-    /// Its place in write order: of two links' writes to one field, the
-    /// later one's value goes out. pvxs assigns them in `links` order
-    /// instead (`pvxs/ioc/pvalink_channel.cpp:133`).
+    /// Its place among the writes of all channels ([`next_order`]): of two
+    /// links' writes to one field, the later one's value goes out. pvxs
+    /// assigns them in `links` order instead
+    /// (`pvxs/ioc/pvalink_channel.cpp:133`).
     order: u64,
 }
 
@@ -717,7 +823,7 @@ struct Write {
     /// them: the reply answering it ends their waits, and so do a put
     /// failing before it sends it and a value of it that the target cannot
     /// take. Dropping it ends them disconnected.
-    waiters: Vec<oneshot::Sender<PvaResult<()>>>,
+    waiters: Vec<oneshot::Sender<Told>>,
 }
 
 impl std::ops::Deref for Write {
@@ -740,11 +846,120 @@ impl Wrote {
         (!self.is_forward()).then(|| Place::of(intro, &self.field))?
     }
 
-    /// Assign it to `put` at its [`Self::place`] there: the bits assigned,
-    /// or `None` where its record puts nothing to a target of that type.
-    fn assign(&self, at: &Place, put: &mut impl PutWire) -> Option<PvaResult<BitSet>> {
-        let leaf = self.put.value.leaf(put.intro(), &at.path)?;
+    /// Assign it to `put` at its [`Self::place`] there, but for `over`: the
+    /// bits assigned, or `None` where its record puts nothing to a target of
+    /// that type.
+    fn assign(
+        &self,
+        at: &Place,
+        over: &BitSet,
+        put: &mut impl PutWire,
+    ) -> Option<PvaResult<BitSet>> {
+        let leaf = match &self.put.value {
+            _ if over.get(at.bits.start) => return Some(Ok(BitSet::new())),
+            QueuedPut::Field(PvField::Structure(s)) if !over.is_empty() => {
+                PutLeaf::Typed(PvField::Structure(without(s, &at.path, put.intro(), over)))
+            }
+            value => value.leaf(put.intro(), &at.path)?,
+        };
         Some(put.assign(&at.path, &leaf))
+    }
+
+    /// Whether [`Self::assign`] has nothing to assign but for `over`, in a
+    /// target of type `intro`: a member that lacks is not over.
+    fn is_over(&self, over: &BitSet, intro: &FieldDesc) -> bool {
+        self.place(intro).is_some_and(|at| {
+            over.get(at.bits.start)
+                || match &self.put.value {
+                    QueuedPut::Field(PvField::Structure(s)) => {
+                        without(s, &at.path, intro, over).fields.is_empty()
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    /// The bits [`Self::assign`] gives in a target of type `intro`, if it
+    /// converts.
+    fn names(&self, intro: &FieldDesc) -> BitSet {
+        let mut bits = BitSet::new();
+        let Some(at) = self.place(intro) else {
+            return bits;
+        };
+        let start = at.bits.start;
+        let mut value = |path: &str, empty, bit| {
+            if !(empty && is_scalar(intro, path)) {
+                bits.set(bit);
+            }
+        };
+        match &self.put.value {
+            QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
+                members(s, &at.path, intro, &mut |path, member, bit| {
+                    value(path, is_empty_array(member), bit)
+                });
+            }
+            QueuedPut::Field(field) => value(&at.path, is_empty_array(field), start),
+            QueuedPut::Forms(forms) => {
+                if let Some(form) = forms.for_target(Some(target_shape(intro, &at.path))) {
+                    value(&at.path, form.count() == 0, start);
+                }
+            }
+            QueuedPut::Str(_) => at.bits.for_each(|bit| bits.set(bit)),
+            QueuedPut::Forward => {}
+        }
+        bits
+    }
+}
+
+/// Whether `path` is a scalar field, which an empty array assigns nothing.
+fn is_scalar(intro: &FieldDesc, path: &str) -> bool {
+    let names: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    matches!(
+        field_desc_at_path(intro, &names),
+        Some(FieldDesc::Scalar(_))
+    )
+}
+
+/// Gives `f` each member of `s`, at path `at` in a target of type `intro`,
+/// that the target has as one value: its path there, and its bit.
+fn members(
+    s: &PvStructure,
+    at: &str,
+    intro: &FieldDesc,
+    f: &mut impl FnMut(&str, &PvField, usize),
+) {
+    for (name, member) in &s.fields {
+        let path = member_path(at, name);
+        match (intro.bit_span_for_path(&path), member) {
+            (Some((bit, end)), _) if end == bit + 1 => f(&path, member, bit),
+            (Some(_), PvField::Structure(s)) => members(s, &path, intro, f),
+            _ => {}
+        }
+    }
+}
+
+/// `s`, at path `at` in a target of type `intro`, without what it has of
+/// `over`.
+fn without(s: &PvStructure, at: &str, intro: &FieldDesc, over: &BitSet) -> PvStructure {
+    let mut left = s.clone();
+    left.fields.retain_mut(|(name, member)| {
+        let path = member_path(at, name);
+        match (intro.bit_span_for_path(&path), member) {
+            (Some((bit, end)), _) if end == bit + 1 => !over.get(bit),
+            (Some(_), PvField::Structure(s)) => {
+                *s = without(s, &path, intro, over);
+                !s.fields.is_empty()
+            }
+            _ => true,
+        }
+    });
+    left
+}
+
+fn member_path(at: &str, name: &str) -> String {
+    match at {
+        "" => name.to_owned(),
+        _ => format!("{at}.{name}"),
     }
 }
 
@@ -774,9 +989,9 @@ impl Write {
         self.put.retry && !self.is_forward()
     }
 
-    fn end(&mut self, result: &PvaResult<()>) {
+    fn end(&mut self, result: &PvaResult<()>, after: &FencePoint) {
         for waiter in self.waiters.drain(..) {
-            let _ = waiter.send(result.as_ref().copied().map_err(retell));
+            let _ = waiter.send((result.as_ref().copied().map_err(retell), after.clone()));
         }
     }
 }
@@ -789,27 +1004,50 @@ enum Taken {
     Queued,
     /// In a DATA, unanswered: neither a put replacing its own nor a
     /// disconnect its binding outlived knows whether the server applied it.
-    /// One that [`Write::goes_again`] does with the next build once that
-    /// binding or its op has ended. pvxs's `linkBuildPut` has used up its
-    /// `put_queue`.
+    /// One that [`Write::goes_again`] does once that DATA's op has ended,
+    /// where no newer write went out ([`Outbox::written_over`]). pvxs's
+    /// `linkBuildPut` has used up its `put_queue`.
     Sent(Data),
 }
 
 impl Taken {
-    fn goes_out(&self, write: &Write, unanswered: &[Unanswered]) -> bool {
-        match self {
-            Taken::Queued => true,
-            Taken::Sent(data) => {
-                let to_come = |u: &Unanswered| u.data.at == data.at && u.data.on.is_alive();
-                write.goes_again() && !unanswered.iter().any(to_come)
-            }
-        }
-    }
-
     /// Whether it is in the DATA `at`, whose reply alone answers it.
     fn sent_in(&self, at: u64) -> bool {
         matches!(self, Taken::Sent(data) if data.at == at)
     }
+}
+
+/// A write the next build is for.
+struct Going<'a> {
+    link: LinkSerial,
+    write: &'a Write,
+    /// The bits a newer write went out to since it was lost: they go back as
+    /// they were read if its record asks for processing.
+    over: BitSet,
+}
+
+impl Going<'_> {
+    /// The bits it is to assign in a target of type `intro`.
+    fn names(&self, intro: &FieldDesc) -> BitSet {
+        let mut names = self.write.names(intro);
+        self.over.iter().for_each(|bit| names.clear(bit));
+        names
+    }
+}
+
+/// What is known of a DATA no longer out.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Stored,
+    Refused,
+    Unknown,
+}
+
+/// A write by its order, and whether a reply says the server had it.
+#[derive(Clone, Copy, Default)]
+struct Newest {
+    order: u64,
+    stored: bool,
 }
 
 /// A DATA a build queued: its op, and its place in build order, which is
@@ -824,30 +1062,32 @@ struct Data {
 /// the writes still in it: the server may have stored it, whoever left.
 struct Unanswered {
     data: Data,
-    /// The type its INIT gave.
-    target: Arc<TargetType>,
-    marks: BitSet,
-    /// What it writes, in write order: its own values and those of the DATAs
-    /// it replaced, but for those newer ones cover.
+    op: Arc<ChannelPut>,
+    reply: Box<dyn DataReply>,
+    /// [`Outbox::oldest`] as it went out.
+    oldest: u64,
+    /// The values it writes, each bit the newest's.
     carries: Vec<Carried>,
     /// The values of others then unanswered that it sends back, over a
-    /// readback that may be older.
+    /// readback that may be older, each bit the newest's.
     returns: Vec<Carried>,
-    /// It is a forward's.
-    forward: bool,
-    /// What the INIT of one that takes over its values is to ask for them.
+    /// All it sends, what goes back as it was read among it.
+    sends: BitSet,
+    /// What it has the server process ([`Next::processes`]), as `proc` asks.
+    processes: BitSet,
     proc: ProcMode,
-    /// Its INIT asked `block`: a server answers it once the target is done,
-    /// which may take the very write that replaces this, a `busy` record's 0.
+    /// Its INIT asked `block`: a server that has the record busy holds it
+    /// back, and stores all it sends over what a newer DATA wrote meanwhile
+    /// (`dbNotify.c:213-231`).
     block: bool,
 }
 
 impl Unanswered {
-    /// The server has what `done` put there.
+    /// The server has what `done` put there, or newer than ours.
     fn stored_in(&mut self, done: &Unanswered) {
         for told in done.carries.iter().chain(&done.returns) {
             (self.carries.iter_mut().chain(&mut self.returns))
-                .filter(|c| c.wrote.order == told.wrote.order)
+                .filter(|c| c.wrote.order <= told.wrote.order)
                 .for_each(|c| c.stored.union_with(&told.bits));
         }
     }
@@ -859,7 +1099,7 @@ struct Carried {
     wrote: Arc<Wrote>,
     bits: BitSet,
     /// Those a reply says the server has: a readback is as new, and may be
-    /// newer, so they go again as it has them ([`Outbox::answered`]).
+    /// newer, so they go back as it has them ([`Outbox::answered`]).
     stored: BitSet,
 }
 
@@ -872,6 +1112,13 @@ impl Carried {
         }
     }
 
+    /// Drops its bits but those to `stay`: whether any does.
+    fn keep(&mut self, stay: impl Fn(usize) -> bool) -> bool {
+        let bits = std::mem::take(&mut self.bits);
+        (bits.iter().filter(|&bit| stay(bit))).for_each(|bit| self.bits.set(bit));
+        !self.bits.is_empty()
+    }
+
     /// The bits no reply says the server has.
     fn unsure(&self) -> BitSet {
         let mut bits = self.bits.clone();
@@ -879,37 +1126,36 @@ impl Carried {
         bits
     }
 
-    /// Assign it to `put` again: of a structure in one of the target's, the
-    /// members in [`Self::unsure`] alone.
-    fn lay(&self, put: &mut impl PutWire) {
-        fn members(s: &PvStructure, at: &str, bits: &BitSet, put: &mut impl PutWire) {
-            for (name, member) in &s.fields {
-                let path = match at {
-                    "" => name.clone(),
-                    _ => format!("{at}.{name}"),
-                };
-                if let PvField::Structure(s) = member {
-                    members(s, &path, bits, put);
-                } else if (put.intro().bit_for_path(&path)).is_some_and(|bit| bits.get(bit)) {
-                    let _ = put.assign(&path, &PutLeaf::Typed(member.clone()));
-                }
-            }
-        }
-        let bits = self.unsure();
-        if bits.is_empty() {
-            return;
-        }
-        let Some(at) = self.wrote.place(put.intro()) else {
+    /// Gives `f` what it wrote of `bits` to a target of type `intro`, with
+    /// the path: of a structure in one of the target's, each member alone.
+    fn each(&self, intro: &FieldDesc, bits: &BitSet, f: &mut impl FnMut(&str, &PutLeaf)) {
+        let Some(at) = self.wrote.place(intro) else {
             return;
         };
         match &self.wrote.put.value {
             QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
-                members(s, &at.path, &bits, put);
+                members(s, &at.path, intro, &mut |path, member, bit| {
+                    if bits.get(bit) {
+                        f(path, &PutLeaf::Typed(member.clone()));
+                    }
+                });
             }
-            _ => {
-                self.wrote.assign(&at, put);
+            value => {
+                if let Some(leaf) = value.leaf(intro, &at.path) {
+                    f(&at.path, &leaf);
+                }
             }
         }
+    }
+
+    /// Assign it to `put`, of type `intro`, again: the bits it assigned, not
+    /// all of its own where another type had its field.
+    fn lay(&self, intro: &FieldDesc, put: &mut impl PutWire) -> BitSet {
+        let mut laid = BitSet::new();
+        self.each(intro, &self.bits, &mut |path, leaf| {
+            laid.union_with(&put.assign(path, leaf).unwrap_or_default());
+        });
+        laid
     }
 }
 
@@ -917,94 +1163,173 @@ fn meet(a: &BitSet, b: &BitSet) -> bool {
     a.iter().any(|bit| b.get(bit))
 }
 
-/// What a put's INIT asks, and the replies the [`Outbox`] had by then.
+/// What a put's INIT asks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Asked {
     proc: ProcMode,
     block: bool,
-    replies: u64,
+}
+
+/// The bits of `wrote` a newer write went out to.
+fn gone_over(went: &BTreeMap<usize, Newest>, wrote: &Wrote, intro: &FieldDesc) -> BitSet {
+    let mut over = BitSet::new();
+    (wrote.names(intro).iter())
+        .filter(|bit| went.get(bit).is_some_and(|n| n.order > wrote.order))
+        .for_each(|bit| over.set(bit));
+    over
 }
 
 /// The next DATA of the channel's put.
 struct Next<'a> {
     asks: Asked,
-    /// What it asks for its values, a forward's own aside.
-    proc: ProcMode,
     /// The writes it goes out for, in write order.
-    going: Vec<(LinkSerial, &'a Write)>,
-    /// The DATAs it replaces, whose values it sends again beneath those.
-    superseded: Vec<&'a Unanswered>,
-    /// Those it goes out beside.
-    beside: Vec<&'a Unanswered>,
-    /// The links its reply answers: those of `going` and of the writes in
-    /// `superseded`.
-    links: Vec<LinkSerial>,
+    going: Vec<Going<'a>>,
+    /// The DATAs it ends with their values taken along, by
+    /// [`Self::take_over`].
+    over: Vec<&'a Unanswered>,
+    /// The others out on a live binding, in build order.
+    live: Vec<&'a Unanswered>,
+    /// [`Outbox::went`].
+    went: &'a BTreeMap<usize, Newest>,
 }
 
 /// A [`Next`] in the put it goes out in.
 struct Filled {
     marks: BitSet,
+    /// What of those its writes assigned, `carries`' bits.
+    writes: BitSet,
+    /// What of those goes back as the readback has it.
+    read: BitSet,
     carries: Vec<Carried>,
     returns: Vec<Carried>,
-    forward: bool,
-    /// A value goes back as the readback or another DATA has it.
-    goes_back: bool,
-    /// The links with no value for the target: theirs did not convert, or
-    /// `Ok` where the record puts none.
-    unput: Vec<(LinkSerial, PvaResult<()>)>,
+    /// Those of the values taken along it has not.
+    unput: Vec<Unput>,
 }
+
+/// The order of a write with no value for the target: it did not convert, or
+/// `Ok` where its record puts none.
+type Unput = (u64, PvaResult<()>);
 
 /// An INIT sent for a [`Next`].
 struct Init {
     asks: Asked,
     going: Vec<LinkSerial>,
-    links: Vec<LinkSerial>,
 }
 
-impl Next<'_> {
+impl<'a> Next<'a> {
     fn init(self) -> Init {
         Init {
             asks: self.asks,
-            going: self.going.into_iter().map(|(link, _)| link).collect(),
-            links: self.links,
+            going: self.links().collect(),
         }
     }
 
-    /// Whether it is a forward's. One in a DATA it takes over has gone out and
-    /// does not go again.
+    fn links(&self) -> impl Iterator<Item = LinkSerial> {
+        self.going.iter().map(|g| g.link)
+    }
+
     fn is_forward(&self) -> bool {
-        self.going.iter().any(|(_, w)| w.is_forward())
+        self.going.iter().any(|g| g.write.is_forward())
+    }
+
+    /// What a DATA that writes `writes` sends, as far as the readback has it.
+    fn sends(&self, target: &TargetType, writes: &BitSet) -> BitSet {
+        if self.is_forward() {
+            return BitSet::all_set(target.intro.total_bits());
+        }
+        let mut touched = writes.clone();
+        (self.going.iter())
+            .filter(|g| g.write.put.proc != ProcMode::Npp)
+            .for_each(|g| touched.union_with(&g.over));
+        let mut sends = target.put_values(&touched);
+        sends.union_with(&touched);
+        sends
+    }
+
+    /// What such a DATA has the server process: a record is once anything of
+    /// it is marked, so this goes by the type and not by the readback.
+    fn processes(&self, target: &TargetType, writes: &BitSet) -> BitSet {
+        match self.asks.proc {
+            ProcMode::Npp => BitSet::new(),
+            _ => self.sends(target, writes),
+        }
+    }
+
+    /// Moves to `over` each `block` DATA that sends a leaf this one is to
+    /// write, for itself or for one it takes over: left out, it might be stored
+    /// last, whole ([`Unanswered::block`]). So no leaf a DATA writes is in an
+    /// older `block` one still out. Those of its values not written over go out
+    /// again with this one, processed as it asked. A forward of it does not, as
+    /// it has no value. What this one may then write is returned. A write of its
+    /// own is newer than any out to the same leaf ([`Outbox::written_over`]).
+    fn take_over(&mut self, intro: &FieldDesc) -> BitSet {
+        let mut own = BitSet::new();
+        (self.going.iter()).for_each(|g| own.union_with(&g.names(intro)));
+        let mut writes = own.clone();
+        while let Some(at) = (self.live.iter()).position(|u| u.block && meet(&u.sends, &writes)) {
+            let u = self.live.remove(at);
+            if !u.carries.iter().all(|c| own.covers(&c.bits)) {
+                self.asks.proc = as_much(self.asks.proc, u.proc);
+            }
+            u.carries.iter().for_each(|c| writes.union_with(&c.bits));
+            self.over.push(u);
+        }
+        writes
+    }
+
+    /// The DATAs one that writes `writes` ends besides those it takes over:
+    /// those it replaces altogether, itself or with the unanswered ones behind
+    /// them that stay, each value written over and at least the same processed.
+    /// pvxs's put cancels the one before whatever it was for
+    /// (`pvxs/ioc/pvalink_channel.cpp:267`), and a server may drop what it had
+    /// not begun; and nothing goes again for the sake of one that does not
+    /// wait, for its record would process once more than asked.
+    fn ended(&self, target: &TargetType, writes: &BitSet) -> Vec<&'a Unanswered> {
+        let mut ended = Vec::new();
+        if self.live.is_empty() {
+            return ended;
+        }
+        let mut written = writes.clone();
+        let own = self.processes(target, writes);
+        let mut processed = vec![(self.asks.proc, &own)];
+        for &u in self.live.iter().rev() {
+            let mut again = BitSet::new();
+            (processed.iter())
+                .filter(|(proc, _)| *proc == ProcMode::Pp || u.proc != ProcMode::Pp)
+                .for_each(|(_, of)| again.union_with(of));
+            if u.carries.iter().all(|c| written.covers(&c.bits)) && again.covers(&u.processes) {
+                ended.push(u);
+                continue;
+            }
+            u.carries.iter().for_each(|c| written.union_with(&c.bits));
+            processed.push((u.proc, &u.processes));
+        }
+        ended
     }
 
     /// Assign to `put`, of type `target`, what the DATA writes, over what it
-    /// sends back.
-    fn fill(&self, target: &TargetType, put: &mut impl PutWire) -> Filled {
+    /// sends back: or those of `going` with no value for it.
+    fn fill(&self, target: &TargetType, put: &mut impl PutWire) -> Result<Filled, Vec<Unput>> {
         let intro = &*target.intro;
-        let forward = self.is_forward();
-        let going_back = |marks: &BitSet| {
-            if forward {
-                BitSet::all_set(intro.total_bits())
-            } else {
-                target.put_values(marks)
-            }
-        };
-        let again = || self.superseded.iter().flat_map(|u| &u.carries);
-        let going: Vec<_> = (self.going.iter())
-            .filter_map(|&(link, w)| Some((link, w, w.place(intro)?)))
+        let mut going: Vec<_> = (self.going.iter())
+            .filter_map(|g| Assign::of(&g.write.wrote, g.over.clone(), intro))
+            .collect();
+        let along: Vec<_> = (self.over.iter())
+            .flat_map(|u| &u.carries)
+            .filter_map(|c| Assign::of(&c.wrote, gone_over(self.went, &c.wrote, intro), intro))
             .collect();
         let mut fields = BitSet::new();
-        (going.iter())
-            .flat_map(|(_, _, at)| at.bits.clone())
+        (going.iter().chain(&along))
+            .flat_map(|a| a.at.bits.clone())
             .for_each(|bit| fields.set(bit));
-        again().for_each(|c| fields.union_with(&c.bits));
-        let may_go_back = going_back(&fields);
+        let may_go_back = self.sends(target, &fields);
         let mut present = put.present_marks();
         mark_members(intro, 0, &mut present);
         // The readback may be older than those on their way to what may go
-        // back.
-        let beside = self.beside.iter().flat_map(|u| &u.carries);
-        let live = self.beside.iter().chain(&self.superseded);
-        let mut returns: Vec<Carried> = (beside.chain(live.flat_map(|u| &u.returns)))
+        // back. One that a target of this type does not take it cannot come to
+        // hold: what was read goes back there.
+        let mut returns: Vec<Carried> = (self.over.iter().chain(&self.live))
+            .flat_map(|u| u.carries.iter().chain(&u.returns))
             .map(|c| Carried::new(c.wrote.clone(), c.unsure()))
             .filter(|c| meet(&c.bits, &may_go_back))
             .collect();
@@ -1016,54 +1341,40 @@ impl Next<'_> {
             }
             one
         });
-        for c in &returns {
-            c.lay(put);
+        for c in &mut returns {
+            let laid = c.lay(intro, put);
+            c.keep(|bit| laid.get(bit));
             present.union_with(&c.bits);
         }
-        let (carries, unput) = assign_writes(&going, again(), put);
-        let (mut writes, mut marks) = (BitSet::new(), BitSet::new());
-        for c in &carries {
-            writes.union_with(&c.bits);
-            marks.union_with(&c.unsure());
+        let (mut carries, mut writes, mut unput) = assign_writes(&going, put);
+        if !unput.is_empty() {
+            return Err(unput);
         }
-        let mut sends = going_back(&writes);
-        sends.union_with(&writes);
-        let mut back = BitSet::new();
-        (sends.iter())
-            .filter(|&bit| present.get(bit) && !marks.get(bit))
+        if !along.is_empty() {
+            going.extend(along);
+            going.sort_by_key(|a| a.wrote.order);
+            (carries, writes, unput) = assign_writes(&going, put);
+        }
+        let (mut marks, mut back) = (writes.clone(), BitSet::new());
+        (self.sends(target, &writes).iter())
+            .filter(|&bit| present.get(bit) && !writes.get(bit))
             .for_each(|bit| back.set(bit));
-        returns.retain_mut(|c| {
-            let kept = c.bits.clone();
-            (kept.iter().filter(|&bit| !back.get(bit))).for_each(|bit| c.bits.clear(bit));
-            !c.bits.is_empty()
-        });
         marks.union_with(&back);
-        Filled {
+        let mut read = back;
+        returns.reverse();
+        returns.retain_mut(|c| {
+            let any = c.keep(|bit| read.get(bit));
+            c.bits.iter().for_each(|bit| read.clear(bit));
+            any
+        });
+        Ok(Filled {
             marks,
+            writes,
+            read,
             carries,
             returns,
-            forward,
-            goes_back: !back.is_empty(),
             unput,
-        }
-    }
-}
-
-/// Writes that go out together or wait together ([`Outbox::parts`]).
-#[derive(Default)]
-struct Part<'a> {
-    of: Vec<(LinkSerial, &'a Write)>,
-    /// What they write.
-    writes: BitSet,
-    /// What a DATA of them sends, [`TargetType::put_values`] and a forward's all with it,
-    /// and what the unanswered ones they meet do.
-    sends: BitSet,
-}
-
-impl Part<'_> {
-    /// Whether one sends a field the other writes.
-    fn meets(&self, other: &Part<'_>) -> bool {
-        meet(&self.writes, &other.sends) || meet(&self.sends, &other.writes)
+        })
     }
 }
 
@@ -1074,14 +1385,13 @@ impl Outbox {
         link: LinkSerial,
         field: &str,
         put: StagedPut,
-        waiter: Option<oneshot::Sender<PvaResult<()>>>,
+        waiter: Option<oneshot::Sender<Told>>,
     ) {
-        self.written += 1;
         self.writes.entry(link).or_default().staged = Some(Write {
             wrote: Arc::new(Wrote {
                 field: field.to_owned(),
                 put,
-                order: self.written,
+                order: next_order(),
             }),
             waiters: waiter.into_iter().collect(),
         });
@@ -1094,13 +1404,42 @@ impl Outbox {
     /// pvxs `put()` moving each link's `put_scratch` to its `put_queue`
     /// (`pvxs/ioc/pvalink_channel.cpp:231-235`).
     fn queue_staged(&mut self) {
+        if self.going().next().is_none() {
+            self.behind = None;
+        }
         for w in self.writes.values_mut() {
             if let Some(mut staged) = w.staged.take() {
-                if let Some((old, _)) = w.taken.take() {
+                if let Some((old, taken)) = w.taken.take() {
+                    if matches!(taken, Taken::Queued) {
+                        lower(&mut self.behind, old.order);
+                    }
                     staged.waiters.extend(old.waiters);
                 }
                 w.taken = Some((staged, Taken::Queued));
             }
+        }
+    }
+
+    /// The order the next DATA goes out in, among all channels' to its server:
+    /// what it has processed must have every value written before, so its
+    /// newest write's, and what it only stores must be there for what is
+    /// processed after, so the oldest's.
+    fn order(&self) -> Option<u64> {
+        match combine_proc(self.going().map(|g| g.write.put.proc)) {
+            ProcMode::Npp => self.oldest(),
+            _ => self.going().map(|g| g.write.order).max(),
+        }
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        let oldest = self.going().map(|g| g.write.order).min()?;
+        Some(self.behind.map_or(oldest, |behind| behind.min(oldest)))
+    }
+
+    /// The channel's put goes by what it owes now.
+    fn renumber(&self) {
+        if let (Some(slot), Some(order)) = (&self.put, self.order()) {
+            slot.op.owed.renumber(order);
         }
     }
 
@@ -1110,160 +1449,119 @@ impl Outbox {
     }
 
     /// The writes the next build is for.
-    fn going(&self) -> impl Iterator<Item = (LinkSerial, &Write)> {
-        self.taken()
-            .filter(|(_, w, taken)| taken.goes_out(w, &self.unanswered))
-            .map(|(link, w, _)| (link, w))
-    }
-
-    /// The next DATA of `op`, if `op` is the channel's put and has a write it
-    /// may send now: those of each of [`Self::parts`] that need not wait.
-    ///
-    /// Its INIT asks `if((reqProcess&2) || force) proc = "true"` over what it
-    /// sends, a forward asking PP, and `block` if a writer waits for one of
-    /// those, pvxs's `!after_put.empty()`, whose put sends every link's
-    /// (`pvxs/ioc/pvalink_channel.cpp:222-260`).
-    fn next(&self, op: &Arc<ChannelPut>) -> Option<Next<'_>> {
-        self.put.as_ref().filter(|slot| Arc::ptr_eq(&slot.op, op))?;
-        let mut beside: Vec<_> = (self.unanswered.iter())
-            .filter(|u| u.data.on.is_alive())
-            .collect();
-        let mut parts = self.parts(&beside);
-        let (mut going, mut superseded) = (Vec::new(), Vec::new());
-        // One may take over the DATA another waits for.
-        while let Some((i, older)) = (parts.iter().enumerate())
-            .find_map(|(i, part)| Some((i, self.take_over(part, &mut beside)?)))
-        {
-            going.extend(parts.swap_remove(i).of);
-            superseded.extend(older);
-        }
-        if going.is_empty() {
-            return None;
-        }
-        going.sort_unstable_by_key(|(_, w)| w.order);
-        let left = superseded.iter().flat_map(|u| self.sent_in(u.data.at));
-        let answers: Vec<_> = going.iter().copied().chain(left).collect();
-        let procs = |forwards: bool| {
-            let of = going
-                .iter()
-                .filter(move |(_, w)| w.is_forward() == forwards);
-            of.map(|(_, w)| w.put.proc)
-        };
-        let proc = combine_proc(procs(false).chain(superseded.iter().map(|u| u.proc)));
-        let asks = Asked {
-            proc: combine_proc(procs(true).chain([proc])),
-            block: answers.iter().any(|(_, w)| !w.waiters.is_empty()),
-            replies: self.replies,
-        };
-        Some(Next {
-            asks,
-            proc,
-            links: answers.into_iter().map(|(link, _)| link).collect(),
-            going,
-            superseded,
-            beside,
+    fn going(&self) -> impl Iterator<Item = Going<'_>> {
+        self.taken().filter_map(|(link, write, taken)| {
+            let over = match taken {
+                Taken::Queued => BitSet::new(),
+                Taken::Sent(data) => self.written_over(write, data)?,
+            };
+            Some(Going { link, write, over })
         })
     }
 
-    /// The writes to send in parts, each going out or waiting on its own: a
-    /// write is with those to a field its DATA sends, so none goes out with
-    /// a value older than a waiting one, and with those that meet the same
-    /// one of `live`. None waits for a write to a field it does not send.
-    fn parts(&self, live: &[&Unanswered]) -> Vec<Part<'_>> {
-        let Some(target) = live.first().map(|u| &u.target) else {
-            return vec![Part {
-                of: self.going().collect(),
-                ..Part::default()
-            }];
-        };
-        let datas = live.iter().map(|u| {
-            let mut sends = target.put_values(&u.marks);
-            sends.union_with(&u.marks);
-            Part {
-                sends,
-                ..Part::default()
-            }
-        });
-        let going = self.going().map(|(link, w)| {
-            let mut writes = BitSet::new();
-            (w.place(&target.intro).into_iter())
-                .flat_map(|at| at.bits)
-                .for_each(|bit| writes.set(bit));
-            let mut sends = if w.is_forward() {
-                BitSet::all_set(target.intro.total_bits())
-            } else {
-                target.put_values(&writes)
-            };
-            sends.union_with(&writes);
-            Part {
-                of: vec![(link, w)],
-                writes,
-                sends,
-            }
-        });
-        let mut parts: Vec<Part<'_>> = Vec::new();
-        for mut part in datas.chain(going) {
-            // No two of `parts` meet, so one pass finds all this one does.
-            parts.retain_mut(|other| {
-                let meets = part.meets(other);
-                if meets {
-                    part.of.append(&mut other.of);
-                    part.writes.union_with(&other.writes);
-                    part.sends.union_with(&other.sends);
-                }
-                !meets
-            });
-            parts.push(part);
+    /// The bits of `w`, sent in `data`, that a newer write went out to, if `w`
+    /// is to go again: `data`'s op has ended without its reply, and no DATA is
+    /// out with a newer write to the rest of it. One of those may be refused,
+    /// and then `w` is the newest there.
+    fn written_over(&self, w: &Write, data: &Data) -> Option<BitSet> {
+        if self.owed(data) {
+            return None;
         }
-        parts.retain(|part| !part.of.is_empty());
-        parts
+        let intro = &self.target.as_ref()?.intro;
+        let over = gone_over(&self.went, w, intro);
+        let mut left = w.names(intro);
+        over.iter().for_each(|bit| left.clear(bit));
+        let to_come = (self.unanswered.iter())
+            .flat_map(|u| u.carries.iter().chain(&u.returns))
+            .any(|c| c.wrote.order > w.order && meet(&c.bits, &left));
+        (!to_come).then_some(over)
     }
 
-    /// The DATAs one of `part` replaces, taken out of `live`, or `None` if it
-    /// is to wait. A server may finish two puts in any order, so a DATA never
-    /// goes out beside an unanswered one to a field it writes. It replaces
-    /// that one if it writes over every value in it, and is itself a forward's
-    /// if that one is, or if that one asked `block`: the
-    /// older op ends first, and what it carries goes again beneath the newer
-    /// values, [`Carried::stored`] as the readback has it, its writers waiting
-    /// for the new reply. Of another, a forward or a write to another field
-    /// would go twice: it waits for that one's reply, which needs no other
-    /// write.
-    ///
-    /// Nor does one no writer hears of stay beside it with nothing in it that
-    /// goes missing, so there are never more ops than fields and links.
-    fn take_over<'a>(
-        &self,
-        part: &Part<'_>,
-        live: &mut Vec<&'a Unanswered>,
-    ) -> Option<Vec<&'a Unanswered>> {
-        let (mut writes, mut left) = (part.writes.clone(), live.clone());
-        let forward = part.of.iter().any(|(_, w)| w.is_forward());
-        let mut superseded = Vec::new();
-        loop {
-            let overlaps = |u: &Unanswered| meet(&u.marks, &writes);
-            let replaces = |u: &Unanswered| {
-                (forward || !u.forward) && u.carries.iter().all(|c| meet(&c.bits, &writes))
-            };
-            let heard = |u: &Unanswered| self.sent_in(u.data.at).next().is_some();
-            let older = (left.iter()).position(|u| match overlaps(u) {
-                true => u.block || replaces(u),
-                false => !heard(u) && replaces(u),
-            });
-            let Some(older) = older else {
-                if left.iter().any(|u| overlaps(u)) {
-                    return None;
+    /// The DATA `at` is out no longer, with what is known of what it sent.
+    fn retire(&mut self, at: u64, fate: Fate) -> Option<Unanswered> {
+        let i = self.unanswered.iter().position(|u| u.data.at == at)?;
+        let u = self.unanswered.remove(i);
+        if fate != Fate::Refused {
+            let stored = fate == Fate::Stored;
+            for c in u.carries.iter().chain(&u.returns) {
+                for bit in c.bits.iter() {
+                    let newest = self.went.entry(bit).or_default();
+                    let order = c.wrote.order;
+                    if order >= newest.order {
+                        let stored = stored || order == newest.order && newest.stored;
+                        *newest = Newest { order, stored };
+                    }
                 }
-                *live = left;
-                return Some(superseded);
-            };
-            let older = left.swap_remove(older);
-            older
-                .carries
-                .iter()
-                .for_each(|c| writes.union_with(&c.bits));
-            superseded.push(older);
+            }
         }
+        Some(u)
+    }
+
+    /// Whether a reply says the server had the newest write that went out to
+    /// `bit`.
+    fn has_newest(&self, bit: usize) -> bool {
+        self.went.get(&bit).is_some_and(|newest| newest.stored)
+    }
+
+    /// Each write lost with its circuit that has no value left to send and asks
+    /// for no processing leaves: done, where a reply says the server had the
+    /// newer ones.
+    fn settle(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let over: Vec<_> = (self.going())
+            .filter(|g| g.write.put.proc == ProcMode::Npp && !g.over.is_empty())
+            .filter(|g| g.write.is_over(&g.over, &target.intro))
+            .map(|g| (g.link, g.over.iter().all(|bit| self.has_newest(bit))))
+            .collect();
+        for (link, stored) in over {
+            let result = if stored {
+                Ok(())
+            } else {
+                Err(PvaError::Disconnected)
+            };
+            self.end_taken(&[link], result);
+        }
+    }
+
+    /// The next DATA of `op`, if `op` is the channel's put and has a write to
+    /// send. It never waits for the reply to another: a server carries out a
+    /// circuit's puts in the order it gets them.
+    ///
+    /// Its INIT asks `if((reqProcess&2) || force) proc = "true"` over what it
+    /// sends, a forward asking PP, and `block` if a writer waits for it,
+    /// pvxs's `!after_put.empty()` (`pvxs/ioc/pvalink_channel.cpp:222-260`):
+    /// for one of those, or for one in a DATA this may end, as far as the
+    /// fields they name tell.
+    fn next(&self, op: &Arc<ChannelPut>) -> Option<Next<'_>> {
+        self.put.as_ref().filter(|slot| Arc::ptr_eq(&slot.op, op))?;
+        let mut going: Vec<_> = self.going().collect();
+        if going.is_empty() {
+            return None;
+        }
+        going.sort_unstable_by_key(|g| g.write.order);
+        let waits = |w: &Write| !w.waiters.is_empty();
+        let mut next = Next {
+            asks: Asked {
+                proc: combine_proc(going.iter().map(|g| g.write.put.proc)),
+                block: going.iter().any(|g| waits(g.write)),
+            },
+            going,
+            over: Vec::new(),
+            live: (self.unanswered.iter())
+                .filter(|u| u.data.on.is_alive())
+                .collect(),
+            went: &self.went,
+        };
+        if let Some(target) = self.target.as_ref().filter(|_| !next.live.is_empty()) {
+            let writes = next.take_over(&target.intro);
+            next.asks.block |= (next.over.iter().copied())
+                .chain(next.ended(target, &writes))
+                .flat_map(|u| self.sent_in(u.data.at))
+                .any(|(_, w)| waits(w));
+        }
+        Some(next)
     }
 
     /// The writes the DATA `at` is to answer.
@@ -1275,47 +1573,40 @@ impl Outbox {
 
     /// `op` ended with no answer, its circuit not lost: a `retry` write it was
     /// to send stays for the put a reconnect starts, any other leaves with
-    /// `why`, held back by it or not.
+    /// `why`.
     fn unsent(&mut self, op: &Arc<ChannelPut>, why: &PvaError) {
-        if !self.holds(op) {
-            return;
+        if self.holds(op) {
+            let going: Vec<_> = self.going().map(|g| g.link).collect();
+            self.fail(&going, why, |w| !w.put.retry);
         }
-        let held = self.going().map(|(link, _)| link);
-        let links: Vec<_> = (self.next(op).into_iter())
-            .flat_map(|n| n.links)
-            .chain(held)
-            .collect();
-        self.fail(&links, why, |_, w| !w.put.retry);
     }
 
     /// `op` was answered with `why` before its DATA: whether a write left with
     /// it. That answers the writes `init` was for; one that became `op`'s to
     /// send since, its own DATA's circuit lost, stays.
     fn refused(&mut self, op: &Arc<ChannelPut>, init: &Init, why: &PvaError) -> bool {
-        self.holds(op) && self.fail(&init.links, why, |link, _| init.going.contains(&link))
+        self.holds(op) && self.fail(&init.going, why, |_| true)
     }
 
-    /// A put failing before it sent the writes of `links` ends their writers'
-    /// waits with its failure, and those `over` picks leave, but for the ones
-    /// of a DATA it did not come to replace, which wait for that one's reply.
+    /// A put failed with `why` before it sent the writes of `links`: those
+    /// `over` picks leave with it, and nobody waits for the others any more.
     fn fail(
         &mut self,
         links: &[LinkSerial],
         why: &PvaError,
-        over: impl Fn(LinkSerial, &Write) -> bool,
+        over: impl Fn(&Write) -> bool,
     ) -> bool {
         let mut left = false;
         for link in links {
             let Some(w) = self.writes.get_mut(link) else {
                 continue;
             };
-            if let Some((write, _)) = &mut w.taken {
-                write.end(&Err(retell(why)));
+            if let Some((mut write, _)) = w.taken.take_if(|(w, _)| over(w)) {
+                write.end(&Err(retell(why)), &self.after);
+                left = true;
+            } else if let Some((write, _)) = &mut w.taken {
+                write.waiters.clear();
             }
-            let goes = |(w, taken): &mut (Write, Taken)| {
-                taken.goes_out(w, &self.unanswered) && over(*link, w)
-            };
-            left |= w.taken.take_if(goes).is_some();
         }
         self.writes.retain(|_, w| !w.is_empty());
         left
@@ -1328,14 +1619,13 @@ impl Outbox {
     /// selection. The readback's own leaves are not sent, as pvput's are not
     /// (`tools/put.cpp:124-125`): pvxs's link sends them, its TODO, and so
     /// writes a value older than the DATA over another put's. Only a forward's,
-    /// which writes no field and has a group process the ones it marks,
-    /// [`TargetType::put_values`] and the [`Carried::stored`] of a DATA it replaces go
-    /// back. The DATA is queued under this lock, so the channel's DATAs reach
-    /// the wire in build order.
+    /// which writes no field and has a group process the ones it marks, and
+    /// [`TargetType::put_values`] go back. The DATA is queued under this lock,
+    /// so the channel's DATAs reach the wire in build order.
     ///
     /// Each write is converted alone, and one whose own value the target
     /// cannot take leaves with its own error: what goes out, what that
-    /// replaces and what it asks are the rest's. A DATA that does not encode
+    /// ends and what it asks are the rest's. A DATA that does not encode
     /// ends every write new in it with the error, as they would fail each
     /// later DATA too. A build that leaves none to send ends the put. pvxs's
     /// builder throwing for one link has used up every link's `put_queue`.
@@ -1345,121 +1635,253 @@ impl Outbox {
         asked: Asked,
         mut put: P,
         pv_name: &str,
-    ) -> Build<P::Sent> {
-        // Read once: a binding that ends meanwhile adds writes this DATA
-        // has not.
+    ) -> Build<P::Sent, P::Claim> {
+        let target = self.number_by(put.intro());
         let Some(mut next) = self.next(op) else {
             return Build::Ended;
         };
-        let target = match &self.target {
-            Some(kept) if !next.is_forward() && *kept.intro == **put.intro() => kept.clone(),
-            _ => Arc::new(TargetType::new(put.intro().clone())),
-        };
+        let waited = next.asks.block;
         let filled = loop {
-            let filled = next.fill(&target, &mut put);
-            if filled.unput.is_empty() {
-                break filled;
+            match next.fill(&target, &mut put) {
+                Ok(filled) => break filled,
+                Err(unput) => self.end_unput(unput, pv_name),
             }
-            for (link, end) in filled.unput {
-                if let Err(why) = &end {
-                    put_error(pv_name, why);
-                }
-                self.end_taken(&[link], end);
-            }
+            self.renumber();
             next = match self.next(op) {
                 Some(next) => next,
-                None => return self.sent_none(),
+                None => {
+                    self.end_put();
+                    return Build::Ended;
+                }
             };
         };
-        if (next.asks.proc, next.asks.block) != (asked.proc, asked.block)
-            // A write answered since may be newer than the readback.
-            || filled.goes_back && next.asks.replies != asked.replies
+        // A `block` whose writer has its answer meanwhile goes out as pvxs's
+        // does; one of a write that did not convert is asked for nothing.
+        if next.asks.proc != asked.proc
+            || next.asks.block != asked.block && (next.asks.block || waited)
+            || self.reads_older(&filled.read, &target.intro, &put)
         {
-            return Build::Asked;
+            return Build::Asked(put.again());
         }
-        let going: Vec<LinkSerial> = next.going.iter().map(|&(link, _)| link).collect();
-        let superseded: Vec<Data> = next.superseded.iter().map(|u| u.data.clone()).collect();
-        let (links, proc) = (next.links, next.proc);
+        let going: Vec<LinkSerial> = next.links().collect();
+        let mut oldest = self.oldest().unwrap_or(u64::MAX);
+        let ending: Vec<Data> = (next.over.iter().copied())
+            .chain(next.ended(&target, &filled.writes))
+            .inspect(|u| oldest = oldest.min(u.oldest))
+            .map(|u| u.data.clone())
+            .collect();
+        let left = (ending.iter()).flat_map(|data| self.sent_in(data.at));
+        let links: Vec<LinkSerial> = (going.iter().copied())
+            .chain(left.map(|(link, _)| link))
+            .collect();
+        let processes = next.processes(&target, &filled.writes);
+        // What it asks to have processed goes, but no reply will tell of a value
+        // of its own.
+        let untold: Vec<LinkSerial> = (next.going.iter())
+            .filter(|g| {
+                let has = |bit| filled.writes.get(bit) || self.has_newest(bit);
+                !g.over.iter().all(has)
+            })
+            .map(|g| g.link)
+            .collect();
         let data = Data {
             on: put.life(),
             at: self.built + 1,
         };
-        if !filled.forward {
-            self.target = Some(target.clone());
-        }
-        let ending: Vec<OpLife> = superseded.iter().map(|s| s.on.clone()).collect();
-        match put.send(&filled.marks, &ending) {
-            Ok(sent) => {
+        let ops: Vec<OpLife> = ending.iter().map(|data| data.on.clone()).collect();
+        match put.send(&filled.marks, &ops) {
+            Ok((reply, sent)) => {
                 self.built = data.at;
+                self.behind = None;
+                self.end_unput(filled.unput, pv_name);
                 for link in links {
-                    if let Some((_, taken)) =
+                    if let Some((write, taken)) =
                         self.writes.get_mut(&link).and_then(|w| w.taken.as_mut())
                     {
                         *taken = Taken::Sent(data.clone());
+                        if untold.contains(&link) {
+                            write.end(&Err(PvaError::Disconnected), &self.after);
+                        }
                     }
                 }
-                (self.unanswered).retain(|u| superseded.iter().all(|s| s.at != u.data.at));
                 self.unanswered.push(Unanswered {
                     data: data.clone(),
-                    target,
-                    marks: filled.marks,
+                    op: op.clone(),
+                    reply,
+                    oldest,
                     carries: filled.carries,
                     returns: filled.returns,
-                    forward: filled.forward,
-                    proc,
+                    sends: filled.marks,
+                    processes,
+                    proc: asked.proc,
                     block: asked.block,
                 });
+                for ended in &ending {
+                    self.retire(ended.at, Fate::Unknown);
+                }
+                self.settle();
                 Build::Sent(sent, data)
             }
             Err(e) if is_disconnect(&e) => Build::Unsent(e),
             Err(e) => {
                 put_error(pv_name, &e);
                 self.end_taken(&going, Err(e));
-                self.sent_none()
+                self.end_put();
+                Build::Ended
             }
         }
     }
 
-    /// None of a DATA's writes is left to send: its put ends, unless it held
-    /// others back.
-    fn sent_none<S>(&mut self) -> Build<S> {
-        if self.going().next().is_some() {
-            return Build::Asked;
+    /// The target of type `intro`, by whose bits the outbox keeps what it
+    /// knows of the DATAs out and answered from now on.
+    fn number_by(&mut self, intro: &Arc<FieldDesc>) -> Arc<TargetType> {
+        if let Some(kept) = &self.target
+            && *kept.intro == **intro
+        {
+            return kept.clone();
         }
-        self.end_put();
-        Build::Ended
+        let target = Arc::new(TargetType::new(intro.clone()));
+        let Some(was) = self.target.replace(target.clone()) else {
+            return target;
+        };
+        let mut stood = Member::all(&was.intro);
+        stood.append(&mut self.lacks);
+        let has: HashMap<_, _> = Member::all(intro).into_iter().zip(0..).collect();
+        let mut number = |bit: usize| {
+            let member = &stood[bit];
+            has.get(member).copied().unwrap_or_else(|| {
+                let known = self.lacks.iter().position(|lacked| lacked == member);
+                intro.total_bits()
+                    + known.unwrap_or_else(|| {
+                        self.lacks.push(member.clone());
+                        self.lacks.len() - 1
+                    })
+            })
+        };
+        self.went = (std::mem::take(&mut self.went).into_iter())
+            .map(|(bit, newest)| (number(bit), newest))
+            .collect();
+        let mut renumber = |bits: &mut BitSet| {
+            for bit in std::mem::take(bits).iter() {
+                bits.set(number(bit));
+            }
+        };
+        let answered = (self.put.iter_mut()).flat_map(|slot| &mut slot.answered);
+        let mut carried: Vec<_> = answered.map(|a| &mut a.carried).collect();
+        for u in &mut self.unanswered {
+            renumber(&mut u.sends);
+            renumber(&mut u.processes);
+            carried.extend(u.carries.iter_mut().chain(&mut u.returns));
+        }
+        for c in carried {
+            renumber(&mut c.bits);
+            renumber(&mut c.stored);
+        }
+        // A newer write may have had all of one to a member it has again.
+        self.settle();
+        target
+    }
+
+    /// Whether `put`'s readback, of type `intro`, may be older than a write to
+    /// what of it goes back, `read`: it has another value there than the newest
+    /// a reply told of since it was asked for, or, as a refused one may be
+    /// stored or not, than that or the newest accepted one. That may as well be
+    /// what the target made of that value: no reply says so.
+    fn reads_older(&self, read: &BitSet, intro: &FieldDesc, put: &impl PutWire) -> bool {
+        let mut answered: Vec<_> = (self.put.iter()).flat_map(|slot| &slot.answered).collect();
+        answered.sort_unstable_by_key(|a| std::cmp::Reverse(a.carried.wrote.order));
+        let mut read = read.clone();
+        answered.iter().any(|Answered { carried, refused }| {
+            let mut newest = BitSet::new();
+            for bit in (carried.unsure().iter()).filter(|&bit| read.get(bit)) {
+                newest.set(bit);
+            }
+            if !refused {
+                newest.iter().for_each(|bit| read.clear(bit));
+            }
+            let mut holds = true;
+            if !newest.is_empty() {
+                carried.each(intro, &newest, &mut |path, leaf| {
+                    holds &= put.holds(path, leaf);
+                });
+            }
+            !holds
+        })
+    }
+
+    /// The writes `unput` names leave with their own results.
+    fn end_unput(&mut self, unput: Vec<Unput>, pv_name: &str) {
+        for (order, end) in unput {
+            if let Err(why) = &end {
+                put_error(pv_name, why);
+            }
+            let link = (self.taken()).find_map(|(link, w, _)| (w.order == order).then_some(link));
+            self.end_taken(link.as_slice(), end);
+        }
     }
 
     /// The writes a put took of `links` leave with `result`.
     fn end_taken(&mut self, links: &[LinkSerial], result: PvaResult<()>) {
         for link in links {
             if let Some((mut write, _)) = self.writes.get_mut(link).and_then(|w| w.taken.take()) {
-                write.end(&result);
+                write.end(&result, &self.after);
             }
         }
         self.writes.retain(|_, w| !w.is_empty());
     }
 
-    /// The reply to `answered`, with `result`, completes every write in it:
-    /// whether it had one.
-    fn answered(&mut self, answered: &Data, result: &PvaResult<()>) -> bool {
-        self.replies += 1;
-        if let Some(i) = (self.unanswered.iter()).position(|u| u.data.at == answered.at) {
-            let done = self.unanswered.remove(i);
-            // The next binding may be to another server, or a restarted one.
-            if result.is_ok() && done.data.on.is_alive() {
-                (self.unanswered.iter_mut()).for_each(|u| u.stored_in(&done));
-            }
+    /// The one way a reply is told: every one that has come. A circuit's reader
+    /// delivers them in the order they came, and the last look finds none, so
+    /// whoever acts on one, an INIT's or a readback's too, does so after every
+    /// reply before it was told here.
+    fn take_in(&mut self) {
+        while let Some((at, answered)) = self.come() {
+            self.answered(at, answered);
+        }
+    }
+
+    fn come(&mut self) -> Option<(u64, PutAnswered)> {
+        (self.unanswered.iter_mut()).find_map(|u| match u.reply.poll(None) {
+            Poll::Ready(answered) => Some((u.data.at, answered?)),
+            Poll::Pending => None,
+        })
+    }
+
+    /// The reply to the DATA `at` completes every write in it.
+    fn answered(&mut self, at: u64, (reply, after): PutAnswered) {
+        let fate = match reply {
+            Ok(()) => Fate::Stored,
+            Err(PutAnswer::Refused(_)) => Fate::Refused,
+            Err(PutAnswer::Unreadable(_)) => Fate::Unknown,
+        };
+        let Some(done) = self.retire(at, fate) else {
+            return;
+        };
+        self.after = std::mem::take(&mut self.after).later(after.clone());
+        let result = reply.as_ref().copied().map_err(PutAnswer::error);
+        // The next binding may be to another server, or a restarted one.
+        if result.is_ok() && done.data.on.is_alive() {
+            (self.unanswered.iter_mut()).for_each(|u| u.stored_in(&done));
+        }
+        if let Some(slot) = &mut self.put {
+            let refused = result.is_err();
+            let carried = done.carries.into_iter().chain(done.returns);
+            (slot.answered).extend(carried.map(|carried| Answered { carried, refused }));
         }
         let mut ended = false;
         for w in self.writes.values_mut() {
-            if let Some((mut write, _)) = w.taken.take_if(|(_, t)| t.sent_in(answered.at)) {
-                write.end(result);
+            if let Some((mut write, _)) = w.taken.take_if(|(_, t)| t.sent_in(at)) {
+                write.end(&result, &self.after);
                 ended = true;
             }
         }
         self.writes.retain(|_, w| !w.is_empty());
-        ended
+        let _ = done.op.answer.set(Answer {
+            reply,
+            ended,
+            after,
+        });
+        self.settle();
     }
 
     /// Whether the put has anything left to send or to hear back.
@@ -1476,6 +1898,7 @@ impl Outbox {
     /// it ends once.
     fn end_put(&mut self) -> Option<Slot> {
         let slot = self.put.take()?;
+        slot.op.owed.end();
         slot.op.state.send_replace(PutState::Ended);
         Some(slot)
     }
@@ -1489,9 +1912,10 @@ impl Outbox {
     /// The monitor saw the channel's connection lost: the one transition
     /// that keeps its put. A `retry` link's writes stay, a forward that has
     /// gone out until its op ends ([`Connection::lost`]), and a put owing one
-    /// goes out again on the next circuit ([`PutState::Kept`]); any other write is dropped, its writer's wait
-    /// with it, and [`Connection::left`] ends a put left owing nothing,
-    /// pvxs's `onDisconnect` and `op_put.reset()`
+    /// goes out again on the next circuit ([`PutState::Kept`]); any other
+    /// write is dropped, its writer's wait with it, and [`Connection::left`]
+    /// ends a put left owing nothing, pvxs's `onDisconnect` and
+    /// `op_put.reset()`
     /// (`pvxs/ioc/pvalink_link.cpp:75-81`, `pvalink_channel.cpp:368`). pvxs
     /// drops a retry link's too, its TODO at `pvalink_link.cpp:78`; we keep
     /// it, as `retry` is documented to (`pvalink.rst:99-100`).
@@ -1591,6 +2015,43 @@ impl TargetType {
     }
 }
 
+/// What a bit stands for in every type a target may have.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Member {
+    Structure(String),
+    /// By the shortest path a link may name it by
+    /// ([`effective_typed_put_path`]): an NTEnum has its value at another than
+    /// an NTScalar.
+    Value(String),
+}
+
+impl Member {
+    /// Those of a target of type `intro`, by bit.
+    fn all(intro: &FieldDesc) -> Vec<Self> {
+        fn walk(desc: &FieldDesc, path: String, value: String, out: &mut Vec<Member>) {
+            let FieldDesc::Structure { struct_id, fields } = desc else {
+                return out.push(Member::Value(value));
+            };
+            out.push(Member::Structure(path.clone()));
+            for (name, member) in fields {
+                let at = match &*path {
+                    "" => name.clone(),
+                    _ => format!("{path}.{name}"),
+                };
+                let value = match &**name {
+                    "value" => value.clone(),
+                    "index" if struct_id == "enum_t" => value.clone(),
+                    _ => at.clone(),
+                };
+                walk(member, at, value, out);
+            }
+        }
+        let mut members = Vec::new();
+        walk(intro, String::new(), String::new(), &mut members);
+        members
+    }
+}
+
 /// Whether `desc` is a record as QSRV serves it (`pvxs/src/nt.cpp:37-150`).
 /// A group may map more fields into a record's structure `in_group`, and may
 /// give an NT `+id` to itself, which has a `record`, or to a structure of
@@ -1642,68 +2103,75 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
     }
 }
 
-/// Assign `going`, in write order, and beneath them what of `again` they
-/// leave to `put`: a newer one goes over what it has in common with an
-/// older. The values assigned, and the links of `going` without one
-/// ([`Filled::unput`]), but for one whose field a newer one took.
-fn assign_writes<'a>(
-    going: &[(LinkSerial, &Write, Place)],
-    again: impl Iterator<Item = &'a Carried>,
+/// A write to assign, but for `over` of it.
+struct Assign<'a> {
+    wrote: &'a Arc<Wrote>,
+    at: Place,
+    over: BitSet,
+}
+
+impl<'a> Assign<'a> {
+    fn of(wrote: &'a Arc<Wrote>, over: BitSet, intro: &FieldDesc) -> Option<Self> {
+        let at = wrote.place(intro)?;
+        Some(Self { wrote, at, over })
+    }
+}
+
+/// Assign `going` to `put`, in write order: the values, each bit the newest's,
+/// the bits they assigned, and the writes without one, but for one whose field
+/// a newer one took.
+fn assign_writes(
+    going: &[Assign<'_>],
     put: &mut impl PutWire,
-) -> (Vec<Carried>, Vec<(LinkSerial, PvaResult<()>)>) {
-    let mut laid: Vec<(Carried, bool)> = Vec::new();
-    let mut unput: Vec<(usize, LinkSerial, PvaResult<()>)> = Vec::new();
-    for (link, w, at) in going {
-        match w.wrote.assign(at, put) {
+) -> (Vec<Carried>, BitSet, Vec<Unput>) {
+    let mut carries: Vec<Carried> = Vec::new();
+    let mut unput: Vec<(usize, Unput)> = Vec::new();
+    for Assign { wrote, at, over } in going {
+        match wrote.assign(at, over, put) {
             Some(Ok(bits)) if !bits.is_empty() => {
-                unput.retain(|(bit, ..)| *bit != at.bits.start);
-                laid.push((Carried::new(w.wrote.clone(), bits), true));
+                unput.retain(|(bit, _)| *bit != at.bits.start);
+                carries.push(Carried::new(Arc::clone(wrote), bits));
             }
             Some(Ok(_)) => {}
-            Some(Err(e)) => unput.push((at.bits.start, *link, Err(e))),
-            None => unput.push((at.bits.start, *link, Ok(()))),
+            Some(Err(e)) => unput.push((at.bits.start, (wrote.order, Err(e)))),
+            None => unput.push((at.bits.start, (wrote.order, Ok(())))),
         }
     }
-    laid.extend(again.map(|c| (c.clone(), false)));
-    laid.sort_unstable_by_key(|(c, _)| std::cmp::Reverse(c.wrote.order));
-    let mut newer = BitSet::new();
-    laid.retain(|(c, _)| {
-        let uncovered = c.bits.iter().any(|bit| !newer.get(bit));
-        newer.union_with(&c.bits);
-        uncovered
+    let mut writes = BitSet::new();
+    carries.reverse();
+    carries.retain_mut(|c| {
+        let any = c.keep(|bit| !writes.get(bit));
+        writes.union_with(&c.bits);
+        any
     });
-    laid.reverse();
-    // One that goes again is assigned after the newer ones it is beneath,
-    // which are assigned once more.
-    let mut over = BitSet::new();
-    for (c, assigned) in &laid {
-        if !assigned || meet(&c.bits, &over) {
-            c.lay(put);
-            over.union_with(&c.bits);
-        }
-    }
-    let carries = laid.into_iter().map(|(c, _)| c).collect();
-    let unput = unput
-        .into_iter()
-        .map(|(_, link, end)| (link, end))
-        .collect();
-    (carries, unput)
+    let unput = unput.into_iter().map(|(_, unput)| unput).collect();
+    (carries, writes, unput)
 }
 
 struct Slot {
     op: Arc<ChannelPut>,
+    /// What the DATAs answered since `op` asked for its readback had
+    /// written, which that may be older than.
+    answered: Vec<Answered>,
+}
+
+struct Answered {
+    carried: Carried,
+    /// The server may have stored some of it.
+    refused: bool,
 }
 
 /// What [`Outbox::build`] did with an attempt.
-enum Build<S> {
+enum Build<S, C> {
     /// Its DATA is queued.
     Sent(S, Data),
-    /// Its put is to ask again: what it asks changed since its INIT, or a
-    /// reply came to what its DATA sends back, or it is left with the writes
-    /// it held.
-    Asked,
-    /// Its put has ended, or has no write to send now: the build itself ends
-    /// one none of whose writes converted or whose DATA does not encode.
+    /// Its put is to ask again, on the op claimed here: its INIT does not ask
+    /// what it now needs, or its readback may be older than a write answered
+    /// since ([`Outbox::reads_older`]).
+    Asked(C),
+    /// Its put has ended, or has no write to send ([`Connection::left`]): the
+    /// build itself ends one none of whose writes converted or whose DATA does
+    /// not encode.
     Ended,
     /// The circuit was lost before the DATA went out: its writes stay.
     Unsent(PvaError),
@@ -1718,19 +2186,40 @@ enum Attempt<S> {
 
 /// A put's end by its own result, never a lost circuit, after which
 /// [`send_put`] sends it again.
-enum Landing {
+enum Landing<'a> {
     /// It failed before it sent a DATA, and no server answered it.
     Unsent(PvaError),
     /// Its INIT was answered so.
     Refused(PutAnswer, Init),
     /// The server's reply to its DATA.
-    Answered(Data, Result<(), PutAnswer>),
+    Answered(&'a Answer),
+}
+
+/// How a sent DATA ended.
+enum Replied {
+    /// By its reply, which [`ChannelPut::answer`] has.
+    Answered,
+    /// Its op ended without one.
+    Lost,
+    /// Its put is no longer the channel's, and another DATA replaced it or
+    /// the channel closed.
+    Replaced,
+}
+
+struct Answer {
+    reply: Result<(), PutAnswer>,
+    /// It ended a write.
+    ended: bool,
+    after: FencePoint,
 }
 
 /// One channel put.
-#[derive(Default)]
 struct ChannelPut {
     state: watch::Sender<PutState>,
+    /// The reply to its DATA, once told ([`Outbox::take_in`]).
+    answer: OnceLock<Answer>,
+    /// Its place at the server among the other channels' puts.
+    owed: OwedPut,
 }
 
 #[derive(Default)]
@@ -1799,14 +2288,19 @@ impl Drop for Sending {
 ///
 /// No deadline: the put lasts until its result, the put replacing it, or a
 /// disconnect that keeps nothing of it, as pvxs's.
-async fn send_put<C: PutClient>(client: &C, pv_name: &str, sending: Sending) {
+async fn send_put<C: PutClient>(
+    client: &C,
+    pv_name: &str,
+    sending: Sending,
+    mut claimed: Option<C::Claim>,
+) {
     let landing = loop {
         // The replacing put, or a disconnect that keeps nothing of it, drops
         // the attempt, which destroys its op on the wire.
         let attempt = tokio::select! {
             biased;
             () = sending.op.ended() => return,
-            attempt = put_once(client, pv_name, &sending) => attempt,
+            attempt = put_once(client, pv_name, &sending, &mut claimed) => attempt,
         };
         match attempt {
             Attempt::Unsent(PvaError::Disconnected) => {}
@@ -1814,20 +2308,19 @@ async fn send_put<C: PutClient>(client: &C, pv_name: &str, sending: Sending) {
             Attempt::Refused(answer, init) => break Landing::Refused(answer, init),
             // Its reply answers writes whatever ended the put since, and
             // tells whether the server is done with its values, so the op
-            // lives until it or until another DATA replaces its own
-            // ([`Outbox::owed`]). pvxs's replacing put cancels the op at
-            // once (`:267`).
+            // lives until it or until another DATA replaces its own. pvxs's
+            // replacing put cancels the op at once (`:267`).
             Attempt::Sent(sent, data) => match reply(&sending, sent, &data).await {
-                Some(Err(PutEnd::NoReply(_))) => {
+                Replied::Answered => {
+                    let answer = sending.op.answer.get();
+                    break Landing::Answered(answer.expect("its DATA was answered"));
+                }
+                Replied::Lost => {
                     if let Some(next) = sending.channel.lost(&data, pv_name) {
                         client.spawn_next(pv_name, next);
                     }
                 }
-                Some(Err(PutEnd::Answered(answer))) => {
-                    break Landing::Answered(data, Err(answer));
-                }
-                Some(Ok(())) => break Landing::Answered(data, Ok(())),
-                None => return,
+                Replied::Replaced => return,
             },
         }
         task::yield_now().await;
@@ -1837,35 +2330,41 @@ async fn send_put<C: PutClient>(client: &C, pv_name: &str, sending: Sending) {
     }
 }
 
-/// The reply to `data`, or `None` once its put is no longer the channel's
-/// and another DATA replaced it ([`Outbox::owed`]).
-async fn reply<S: PutWait>(sending: &Sending, sent: S, data: &Data) -> Option<Result<(), PutEnd>> {
-    let mut changes = sending.channel.outbox.changes();
-    let mut reply = std::pin::pin!(sent.wait());
-    loop {
-        changes.borrow_and_update();
-        {
-            let out = sending.channel.outbox.lock();
-            if !out.holds(&sending.op) && !out.owed(data) {
-                return None;
+/// Waits for the end of `data`, whose op lasts as long as this. Its put's own
+/// result comes behind the monitor frames read before the reply.
+async fn reply<S: PutWait>(sending: &Sending, mut sent: S, data: &Data) -> Replied {
+    let outbox = &sending.channel.outbox;
+    let mut changes = outbox.changes();
+    let replied = {
+        let mut waits = std::pin::pin!(sent.waits());
+        loop {
+            changes.borrow_and_update();
+            tokio::select! {
+                biased;
+                replied = poll_fn(|cx| outbox.poll_reply(&sending.op, data, cx)) => break replied,
+                _ = changes.changed() => {}
+                never = &mut waits => match never {},
             }
         }
-        tokio::select! {
-            biased;
-            result = &mut reply => return Some(result),
-            _ = changes.changed() => {}
+    };
+    if let Some(Answer { reply, after, .. }) = sending.op.answer.get() {
+        if let Err(PutAnswer::Unreadable(why)) = reply {
+            sent.fault(why);
         }
+        after.clone().reached().await;
     }
+    replied
 }
 
 /// One attempt of [`send_put`]: pvxs's op, its INIT asking what its put
-/// asks, built by [`Outbox::build`]. A put with no write to send now makes no
+/// asks, built by [`Outbox::build`]. A put with no write to send makes no
 /// attempt until its state or the outbox changes: the op whose DATA lost its
-/// circuit wakes it ([`Connection::lost`]), or the reply it waits for.
+/// circuit wakes it ([`Connection::lost`]).
 async fn put_once<C: PutClient>(
     client: &C,
     pv_name: &str,
     sending: &Sending,
+    claimed: &mut Option<C::Claim>,
 ) -> Attempt<<C::Op as PutWire>::Sent> {
     let mut state = sending.op.state.subscribe();
     let mut changes = sending.channel.outbox.changes();
@@ -1876,6 +2375,8 @@ async fn put_once<C: PutClient>(
             .next(&sending.op)
             .map(Next::init);
         let Some(init) = init else {
+            // Its place would hold the circuit's other puts back.
+            *claimed = None;
             // An end resolves `ended`.
             tokio::select! {
                 _ = state.changed() => {}
@@ -1883,21 +2384,31 @@ async fn put_once<C: PutClient>(
             }
             continue;
         };
-        let put = match client.begin(pv_name, init.asks).await {
+        let reads = || sending.channel.reads(&sending.op);
+        let began = client.begin(pv_name, init.asks, &sending.op.owed, claimed.take(), reads);
+        let put = match began.await {
             Ok(put) => put,
             Err(PutEnd::Answered(answer)) => return Attempt::Refused(answer, init),
             Err(PutEnd::NoReply(e)) => return Attempt::Unsent(e),
         };
-        let (built, held) = (sending.channel).build(&sending.op, init.asks, put, pv_name);
-        if let Some(held) = held {
-            client.spawn_next(pv_name, held);
-        }
+        let built = (sending.channel.outbox.lock()).build(&sending.op, init.asks, put, pv_name);
         match built {
             Build::Sent(sent, data) => return Attempt::Sent(sent, data),
-            Build::Asked | Build::Ended => {}
+            Build::Asked(again) => *claimed = Some(again),
+            // [`Outbox::number_by`] may have ended its last write.
+            Build::Ended => {
+                let next = sending.channel.left(&mut sending.channel.outbox.lock());
+                if let Some(next) = next {
+                    client.spawn_next(pv_name, next);
+                }
+            }
             Build::Unsent(e) => return Attempt::Unsent(e),
         }
     }
+}
+
+fn lower(oldest: &mut Option<u64>, order: u64) {
+    *oldest = Some(oldest.map_or(order, |oldest| oldest.min(order)));
 }
 
 /// pvxs's errlog line for a failed put (`pvxs/ioc/pvalink_channel.cpp:192-193`).
@@ -1925,8 +2436,19 @@ fn spawn_put(
     pv_name: &str,
     sending: Sending,
 ) {
+    reactor.spawn(put_task(client, pv_name, sending));
+}
+
+/// The task of [`spawn_put`], its op claimed when this returns: the puts of a
+/// circuit's channels reach the server in the order they are started in.
+fn put_task(
+    client: &PvaClient,
+    pv_name: &str,
+    sending: Sending,
+) -> impl Future<Output = ()> + Send + 'static {
+    let claimed = client.pvput_claim(pv_name, &sending.op.owed);
     let (client, pv_name) = (client.clone(), pv_name.to_owned());
-    reactor.spawn(async move { send_put(&client, &pv_name, sending).await });
+    async move { send_put(&client, &pv_name, sending, claimed).await }
 }
 
 /// The channel's monitor saw a value: the first since it was down connects
@@ -2722,14 +3244,16 @@ impl PvaLink {
         let Some(waited) = written.waited else {
             return Ok(1);
         };
-        match waited.await.unwrap_or(Err(PvaError::Disconnected)) {
-            Ok(()) => Ok(1),
-            // A disconnect keeps a retry write ([`Outbox::lose_put`]): only
-            // its link's leaving and the loss of a forward sent end its wait
-            // so, and only a non-retry link's record alarms for it.
-            Err(e) if is_disconnect(&e) && retry => Ok(0),
-            Err(e) => Err(PvaLinkError::Pva(e)),
-        }
+        let Ok((result, after)) = waited.await else {
+            // Dropped with no result: a retry write is kept for the next
+            // circuit ([`Outbox::fail`]), or its link left.
+            return match retry {
+                true => Ok(0),
+                false => Err(PvaLinkError::Pva(PvaError::Disconnected)),
+            };
+        };
+        after.reached().await;
+        result.map(|()| 1).map_err(PvaLinkError::Pva)
     }
 
     /// [`Connection::write`] on this link's channel.
@@ -3576,6 +4100,17 @@ fn combine_proc(modes: impl Iterator<Item = ProcMode>) -> ProcMode {
     }
 }
 
+/// The kind of processing that has as much processed as each of two DATAs
+/// asked, where [`combine_proc`] has the links of one speak for it: `NPP` over
+/// `passive`.
+fn as_much(a: ProcMode, b: ProcMode) -> ProcMode {
+    match (a, b) {
+        (ProcMode::Npp, other) | (other, ProcMode::Npp) => other,
+        (ProcMode::Default, other) | (other, ProcMode::Default) => other,
+        _ => ProcMode::Pp,
+    }
+}
+
 /// build the pvRequest for a pvalink channel's monitor (pvxs
 /// `makeRequest()`, whichever links attach to the channel).
 ///
@@ -3891,6 +4426,10 @@ fn string_field(root: &PvField, path: &str) -> Option<String> {
 mod outbox_model;
 #[cfg(test)]
 mod overlapping_puts;
+#[cfg(test)]
+mod put_turns;
+#[cfg(test)]
+mod type_changes;
 
 #[cfg(test)]
 mod tests {
@@ -5615,8 +6154,9 @@ mod tests {
         assert_eq!(writes, ["2", "9"]);
     }
 
-    /// A put dropped before its result ends its block writers' waits
-    /// disconnected, and its writes stay for the next put.
+    /// A put dropped before its result ends its block writers' waits: a write
+    /// that is over with it is told Disconnected, a retry write that stays for
+    /// the next put is told nothing.
     #[test]
     fn a_put_dropped_before_its_result_ends_its_writers_waits() {
         for retry in [false, true] {
@@ -5638,7 +6178,12 @@ mod tests {
                 channel.start(&mut out).expect("a put starts")
             };
             drop(sending);
-            assert!(matches!(waited.try_recv(), Ok(Err(PvaError::Disconnected))));
+            let told = waited.try_recv();
+            if retry {
+                assert!(matches!(told, Err(oneshot::error::TryRecvError::Closed)));
+            } else {
+                assert!(matches!(told, Ok((Err(PvaError::Disconnected), _))));
+            }
             let left = channel.outbox.lock().going().count();
             assert_eq!(left, usize::from(retry), "retry {retry}");
         }
@@ -5717,7 +6262,9 @@ mod tests {
         assert!(channel.detach(gone).is_none());
         let refused = PvaError::RemoteError(crate::proto::Status::error("INIT refused"));
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        let answered = Landing::Answered(data, Ok(()));
+        let reply = (Ok(()), FencePoint::default());
+        channel.outbox.lock().answered(data.at, reply);
+        let answered = Landing::Answered(first.op.answer.get().expect("its reply"));
         assert!(channel.land(&first.op, answered, "LAND:OTHER").is_none());
         assert!(!channel.outbox.lock().holds(&second.op));
         assert!(
@@ -5782,10 +6329,127 @@ mod tests {
                 )
                 .is_none()
         );
-        let answered = Landing::Answered(data, Ok(()));
+        let reply = (Ok(()), FencePoint::default());
+        channel.outbox.lock().answered(data.at, reply);
+        let answered = Landing::Answered(newer.op.answer.get().expect("its reply"));
         assert!(channel.land(&newer.op, answered, "LATE:REPLY").is_none());
         assert!(channel.down("DOWN").is_some_and(|put| put.is_none()));
         assert!(channel.connect().is_none(), "a done write goes out again");
+    }
+
+    /// A lost write ended by the reply to a newer one: its writer goes on after
+    /// the updates before that reply, though one that came earlier is told last.
+    #[test]
+    fn a_lost_write_is_told_after_the_updates_before_the_newer_ones_reply() {
+        use crate::client_native::monitor_queue::{Deliver, DeliveryFence, MonitorSink};
+        use crate::proto::{ByteOrder, Command, PvaHeader};
+        struct Updates;
+        impl Deliver for Updates {
+            fn deliver(&mut self, _: &crate::decode::Frame) -> bool {
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let fence = DeliveryFence::new();
+        let (sink, monitor) = MonitorSink::new(4, false, &fence);
+        monitor.attach_unrun(Box::new(Updates));
+        let behind_an_update = || {
+            let payload = vec![1, 0, 0, 0, 0];
+            let order = ByteOrder::Little;
+            let header = PvaHeader::application(true, order, Command::Monitor.code(), 5);
+            sink.push(crate::decode::Frame {
+                header,
+                payload: payload.into(),
+            });
+            fence.point()
+        };
+        let channel = Arc::new(Connection::default());
+        channel.up();
+        let send = |circuit: &Arc<std::sync::atomic::AtomicBool>, field, value: &str, waits| {
+            let staged = StagedPut {
+                value: QueuedPut::Str(value.into()),
+                proc: ProcMode::Npp,
+                block: waits,
+                retry: waits,
+            };
+            let link = Writer::Own(new_link().serial());
+            let written = channel.write(link, field, staged, false, || false);
+            let Ok(Written { sending, waited }) = written else {
+                panic!("the write is taken");
+            };
+            let put = sending.expect("the write starts a put");
+            let mut out = channel.outbox.lock();
+            let asked = (out.next(&put.op).map(|n| n.asks)).expect("the put has a write to send");
+            let mut op = outbox_model::FakeOp::on(OpLife::for_test(circuit.clone()));
+            let Build::Sent((), data) = out.build(&put.op, asked, &mut op, "TOLD:AFTER") else {
+                panic!("the put sends its DATA");
+            };
+            (put, data, waited)
+        };
+        let circuit = || Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (first, second) = (circuit(), circuit());
+        let (_older, lost, waited) = send(&first, "value", "1", true);
+        first.store(false, Ordering::SeqCst);
+        let (_newer, newer, _) = send(&second, "value", "2", false);
+        let (_other, other, _) = send(&second, "control", "3", false);
+        let earlier = behind_an_update();
+        fence.hand_on_ready();
+        let later = behind_an_update();
+        {
+            let mut out = channel.outbox.lock();
+            out.answered(newer.at, (Ok(()), later));
+            out.answered(other.at, (Ok(()), earlier));
+        }
+        assert!(channel.lost(&lost, "TOLD:AFTER").is_none());
+        let told = waited.expect("its writer waits").try_recv();
+        let (result, after) = told.expect("the newer one's reply ends it");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!after.is_reached(), "told ahead of an update before it");
+        fence.hand_on_ready();
+        assert!(after.is_reached());
+    }
+
+    /// Its INIT gave another type, and it comes to its build once the put that
+    /// replaced it has sent its DATA.
+    #[test]
+    fn a_replaced_put_makes_no_later_one_send_an_older_value_back() {
+        let channel = Arc::new(Connection::default());
+        channel.up();
+        let life = || OpLife::for_test(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let write = |field: &str, value: QueuedPut, proc: ProcMode| {
+            let staged = StagedPut {
+                value,
+                proc,
+                block: false,
+                retry: false,
+            };
+            let link = Writer::Own(new_link().serial());
+            let written = channel.write(link, field, staged, false, || false);
+            (written.ok().and_then(|w| w.sending)).expect("the write starts a put")
+        };
+        let build = |put: &Sending, op: &mut outbox_model::FakeOp| {
+            let asked = Asked {
+                proc: ProcMode::Pp,
+                block: false,
+            };
+            (channel.outbox.lock()).build(&put.op, asked, op, "REPLACED:LATE")
+        };
+        let older = write("value", QueuedPut::Str("1".into()), ProcMode::Pp);
+        let newer = write("control", QueuedPut::Str("2".into()), ProcMode::Pp);
+        let built = build(&newer, &mut outbox_model::FakeOp::on(life()));
+        assert!(matches!(built, Build::Sent(..)));
+        let value = ("value".into(), FieldDesc::Scalar(ScalarType::Double));
+        let less = Arc::new(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![value].into(),
+        });
+        let built = build(&older, &mut outbox_model::FakeOp::of(less, life()));
+        assert!(matches!(built, Build::Ended));
+        let forward = write("", QueuedPut::Forward, ProcMode::Pp);
+        let mut op = outbox_model::FakeOp::on(life());
+        assert!(matches!(build(&forward, &mut op), Build::Sent(..)));
+        assert_eq!(op.sent("control"), Some("2"));
     }
 
     /// A put's refusal answers the writes its INIT was asked for, not a `retry`
@@ -5840,7 +6504,7 @@ mod tests {
             let again = started.into_iter().flatten().next().unwrap();
             let out = channel.outbox.lock();
             assert!(out.next(&again.op).is_some_and(|n| n.asks.block));
-            let sends: Vec<_> = out.going().map(|(_, w)| w.field.clone()).collect();
+            let sends: Vec<_> = out.going().map(|g| g.write.field.clone()).collect();
             assert_eq!(sends, ["value"], "{lost_first}");
             drop(out);
             assert!(
@@ -6688,6 +7352,82 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
+    /// The record waiting for a `retry` write alarms once the write is given
+    /// up: lost with its circuit, and a newer one, lost too, went out over it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_retry_write_given_up_fails() {
+        for proc in [ProcMode::Npp, ProcMode::Pp] {
+            let (link, obs) = link_to_script(
+                ConnSwitchObs {
+                    unanswered_datas: 1,
+                    close_at_data: 2,
+                    ..ConnSwitchObs::default()
+                },
+                true,
+            )
+            .await;
+            let link = Arc::new(link);
+            let kept = PvaLinkConfig {
+                proc,
+                ..link.config().clone()
+            };
+            let newer = PvaLinkConfig {
+                retry: false,
+                ..kept.clone()
+            };
+            let waiter = tokio::spawn({
+                let link = link.clone();
+                async move { link.put_out_str(own_link(), &kept, "3", true).await }
+            });
+            until_server_saw(&obs, |o| o.put_datas == 1).await;
+            link.put_out_str(new_link(), &newer, "5", false)
+                .await
+                .unwrap();
+            let told = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+                .await
+                .expect("the wait ends")
+                .unwrap();
+            assert!(told.is_err(), "{proc:?}: the server may have neither");
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// The record waiting for a `retry` write goes on without an alarm once its
+    /// put ends unsent: the write stays for the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_retry_write_that_stays_is_no_failure() {
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                hold_init_replies: 1,
+                release: Some(Arc::new(tokio::sync::Notify::new())),
+                ..ConnSwitchObs::default()
+            },
+            true,
+        )
+        .await;
+        let link = Arc::new(link);
+        let waiter = tokio::spawn({
+            let link = link.clone();
+            async move {
+                let cfg = link.config().clone();
+                link.put_out_str(own_link(), &cfg, "3", true).await
+            }
+        });
+        until_server_saw(&obs, |o| o.put_inits == 1).await;
+        let op = link.channel.outbox.lock().put.as_ref().unwrap().op.clone();
+        let next = link
+            .channel
+            .land(&op, Landing::Unsent(PvaError::Timeout), "T");
+        assert!(next.is_none());
+        let told = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+            .await
+            .expect("the wait ends")
+            .unwrap();
+        assert!(told.is_ok(), "{told:?}");
+        assert_eq!(taken(&link), ["3"]);
+    }
+
+    #[cfg(tokio_backend)]
     /// A write ends with the reply to its own DATA: the forward after it sends
     /// the readback, and the loss of their circuit sends nothing again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7330,26 +8070,16 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// A put replacing a waited one's DATA answers for that writer too, by a
-    /// refusal and a lost circuit as by a reply. A refused one has replaced
-    /// nothing yet: the older DATA stands, and the next put replaces it.
+    /// refusal and a lost circuit as by a reply.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_replacing_put_that_fails_ends_both_writers_waits() {
-        for (script, why, left) in [
+        for (script, why) in [
             (
                 ConnSwitchObs {
                     refuse_data: 2,
                     ..ConnSwitchObs::default()
                 },
                 "DATA refused",
-                &[][..],
-            ),
-            (
-                ConnSwitchObs {
-                    refuse_inits_from: 2,
-                    ..ConnSwitchObs::default()
-                },
-                "PUT refused",
-                &["3"],
             ),
             (
                 ConnSwitchObs {
@@ -7357,7 +8087,6 @@ mod tests {
                     ..ConnSwitchObs::default()
                 },
                 "",
-                &[],
             ),
         ] {
             let script = ConnSwitchObs {
@@ -7393,18 +8122,46 @@ mod tests {
                     e => assert!(why.is_empty() && is_disconnect(e), "{why}: {e:?}"),
                 }
             }
-            assert_eq!(taken(&link), left, "{why}");
-            if why == "PUT refused" {
-                obs.lock().unwrap().refuse_inits_from = 0;
-                let cfg = link.config().clone();
-                let next = link.put_out_str(own_link(), &cfg, "2", false).await;
-                next.unwrap();
-                link.put_landed().await;
-                let seen = obs.lock().unwrap();
-                assert_eq!((seen.put_datas, data_value(&seen)), (2, 2.0));
-                assert!(taken(&link).is_empty());
-            }
+            assert!(taken(&link).is_empty(), "{why}");
         }
+    }
+
+    #[cfg(tokio_backend)]
+    /// A put refused before its DATA has replaced nothing: the older DATA
+    /// stands, its writer still waiting, and the next put replaces it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_put_leaves_the_data_it_was_to_replace() {
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                unanswered_datas: 1,
+                refuse_inits_from: 2,
+                ..ConnSwitchObs::default()
+            },
+            false,
+        )
+        .await;
+        link.channel.up();
+        let link = Arc::new(link);
+        let cfg = link.config().clone();
+        let older = tokio::spawn({
+            let (link, cfg) = (link.clone(), cfg.clone());
+            async move { link.put_out_str(new_link(), &cfg, "3", true).await }
+        });
+        until_server_saw(&obs, |o| o.put_datas == 1).await;
+        let refused = link.put_out_str(new_link(), &cfg, "1", true).await;
+        assert!(matches!(
+            &refused,
+            Err(PvaLinkError::Pva(PvaError::RemoteError(s))) if s.message() == Some("PUT refused")
+        ));
+        assert!(!older.is_finished());
+        assert_eq!(taken(&link), ["3"]);
+        obs.lock().unwrap().refuse_inits_from = 0;
+        let next = link.put_out_str(own_link(), &cfg, "2", true).await;
+        next.unwrap();
+        older.await.unwrap().unwrap();
+        let seen = obs.lock().unwrap();
+        assert_eq!((seen.put_datas, data_value(&seen)), (2, 2.0));
+        assert!(taken(&link).is_empty());
     }
 
     #[cfg(tokio_backend)]
@@ -7855,16 +8612,13 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// A write replacing an unanswered forward's put goes out after its
-    /// reply, with its own process option: the target processes once for the
-    /// forward.
+    /// A write goes out beside an unanswered forward, with its own process
+    /// option: the target processes once for the forward.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_forward_is_not_repeated_by_the_put_replacing_it() {
-        let release = Arc::new(tokio::sync::Notify::new());
+    async fn a_forward_is_not_repeated_by_the_put_beside_it() {
         let (link, obs) = link_to_script(
             ConnSwitchObs {
-                hold_data_replies: 1,
-                release: Some(release.clone()),
+                unanswered_datas: 1,
                 ..ConnSwitchObs::default()
             },
             true,
@@ -7876,12 +8630,8 @@ mod tests {
             proc: ProcMode::Npp,
             ..link.config().clone()
         };
-        link.put_out_str(new_link(), &npp, "4", false)
-            .await
-            .unwrap();
-        assert_eq!(request(&link), None);
-        release.notify_one();
-        link.put_landed().await;
+        link.put_out_str(new_link(), &npp, "4", true).await.unwrap();
+        assert_eq!(taken(&link), ["forward"]);
         let seen = obs.lock().unwrap();
         assert_eq!((seen.put_inits, seen.put_datas), (2, 2));
         assert_eq!(asked_process(&seen), "false");
@@ -7889,10 +8639,10 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// A write waiting for a forward's reply goes out alone once the circuit
+    /// A write beside an unanswered forward goes out alone once the circuit
     /// is lost, and asks its own NPP: the forward has gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_write_waiting_for_a_forward_goes_alone_once_its_circuit_is_lost() {
+    async fn a_write_beside_a_forward_goes_alone_once_its_circuit_is_lost() {
         let release = Arc::new(tokio::sync::Notify::new());
         let (link, obs) = link_to_script(
             ConnSwitchObs {
@@ -7912,7 +8662,7 @@ mod tests {
         link.put_out_str(new_link(), &npp, "4", false)
             .await
             .unwrap();
-        assert_eq!(request(&link), None);
+        assert_eq!(request(&link), Some((ProcMode::Npp, false)));
         release.notify_one();
         link.put_landed().await;
         assert!(taken(&link).is_empty());
@@ -8167,8 +8917,7 @@ mod tests {
     fn queued(link: &PvaLink) -> Vec<String> {
         let out = link.channel.outbox.lock();
         out.going()
-            .map(|(_, w)| w)
-            .map(|w| match &w.put.value {
+            .map(|g| match &g.write.put.value {
                 QueuedPut::Str(s) => s.clone(),
                 QueuedPut::Field(f) => format!("{f:?}"),
                 QueuedPut::Forward => "forward".into(),

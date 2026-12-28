@@ -801,7 +801,12 @@ impl LocalLink {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
             store: LinkEventStore::default(),
-            process: ExternalCpProcess::awaiting_first_event(link),
+            process: ExternalCpProcess::awaiting_first_event(link).with_source(
+                match &channel.chan.target {
+                    ChannelTarget::RecordField { record, .. } => Some(record),
+                    ChannelTarget::SimplePv(_) => None,
+                },
+            ),
             taken: AtomicU64::new(0),
             string: ArcSwapOption::empty(),
             input_string: AtomicBool::new(false),

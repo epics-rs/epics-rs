@@ -1,5 +1,6 @@
-//! Puts of one channel, on a server whose handler awaits: the test picks the
-//! order they finish in, and holds a readback while something else writes.
+//! Puts of one channel, on a server that stores them in the order it read
+//! them, as an IOC's does: the test picks the order it answers them in, and
+//! holds a readback while something else writes.
 
 #![cfg(tokio_backend)]
 
@@ -31,10 +32,12 @@ struct Target {
     blocks: BTreeSet<usize>,
     /// What each put's INIT asked of `process`.
     process: Vec<PvField>,
-    /// The puts whose handler may store its DATA and return.
-    let_go: BTreeSet<usize>,
-    /// Those whose handler may store its DATA, and returns once let go.
+    /// The puts whose handler may store its DATA, those before it over with.
     stores: BTreeSet<usize>,
+    /// Those stored at once, whatever is before them.
+    jumps: BTreeSet<usize>,
+    /// Those whose handler may return then.
+    let_go: BTreeSet<usize>,
     /// Those whose DATA is stored.
     kept: BTreeSet<usize>,
     /// The puts whose handler stores nothing and fails.
@@ -117,7 +120,13 @@ impl ChannelSource for Source {
         });
         let _over = Handler(&self.target, nth);
         let mut target = self.target.subscribe();
-        let stores = |t: &Target| t.stores.contains(&nth) || t.let_go.contains(&nth);
+        let stores = |t: &Target| {
+            let mut before = 0..nth;
+            t.refuses.contains(&nth)
+                || t.jumps.contains(&nth)
+                || t.stores.contains(&nth)
+                    && before.all(|n| t.kept.contains(&n) || t.over.contains(&n))
+        };
         let _ = target.wait_for(stores).await;
         if self.target.borrow().refuses.contains(&nth) {
             return Err(OpError::failed("refused"));
@@ -159,6 +168,7 @@ impl Puts {
             process: Vec::new(),
             let_go: BTreeSet::new(),
             stores: BTreeSet::new(),
+            jumps: BTreeSet::new(),
             kept: BTreeSet::new(),
             refuses: BTreeSet::new(),
             over: BTreeSet::new(),
@@ -266,20 +276,20 @@ impl Puts {
             .await;
     }
 
+    /// The server answers the `nth` put, its DATA and those before it stored.
     async fn finish(&self, nth: usize) {
         self.target.send_modify(|t| {
+            t.stores.extend(0..=nth);
             t.let_go.insert(nth);
         });
         self.until("the put is over", |t| t.over.contains(&nth))
             .await;
     }
 
-    /// The server stores the `nth` put's DATA, `value` at `path`, and does
-    /// not answer it.
+    /// The server stores the `nth` put's DATA, `value` at `path`, those
+    /// before it stored, and does not answer it.
     async fn store(&self, nth: usize, path: &str, value: f64) {
-        self.target.send_modify(|t| {
-            t.stores.insert(nth);
-        });
+        self.target.send_modify(|t| t.stores.extend(0..=nth));
         let stored =
             |t: &Target| t.kept.contains(&nth) && *extract_field(&t.stored, path) == double(value);
         self.until("the server stores the put", stored).await;
@@ -290,7 +300,8 @@ impl Puts {
         self.target.send_modify(|t| {
             t.refuses.insert(nth);
         });
-        self.finish(nth).await;
+        self.until("the put is over", |t| t.over.contains(&nth))
+            .await;
     }
 
     /// Another client's put of `value` to `path`.
@@ -304,34 +315,6 @@ impl Puts {
             });
             *field = double(value);
         });
-    }
-
-    /// The channel built `datas` DATAs, or its put waits for one's reply.
-    async fn until_built_or_waiting(&self, datas: u64) {
-        let outbox = &self.link.channel.outbox;
-        let mut changes = outbox.changes();
-        let waits =
-            |out: &Outbox| (out.put.as_ref()).is_some_and(|put| out.next(&put.op).is_none());
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            loop {
-                let out = outbox.lock();
-                if out.built == datas || waits(&out) {
-                    return;
-                }
-                drop(out);
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("neither built {datas} DATAs nor waits"));
-    }
-
-    /// The put has writes to send, and sends them no INIT.
-    fn assert_waiting(&self, case: &str) {
-        let out = self.link.channel.outbox.lock();
-        let put = &out.put.as_ref().expect("a put has the write").op;
-        assert!(out.going().next().is_some(), "{case}");
-        assert!(out.next(put).is_none(), "{case}");
     }
 
     /// The newest DATA marked `paths` and nothing else.
@@ -397,7 +380,7 @@ async fn ended(wait: tokio::task::JoinHandle<PvaLinkResult<()>>) -> PvaLinkResul
         .unwrap()
 }
 
-/// Both writes' puts are on the server before either finishes, a replaced
+/// Both writes' puts are on the server before it answers either, a replaced
 /// one being over by its DESTROY_REQUEST.
 async fn both_orders(id: &str, writes: [(&str, f64); 2], want: [f64; 4]) {
     for marks_all in [false, true] {
@@ -491,8 +474,7 @@ async fn writes_to_two_fields_land_in_any_order() {
 }
 
 /// A newer write to the field an unanswered one writes, to a part of it or
-/// to the whole it is part of ends the older put before its own DATA, which
-/// carries what the newer leaves of the older.
+/// to the whole it is part of goes on top of it, whichever reply comes first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_newer_write_outlives_an_older_one_finishing_last() {
     for (writes, want) in [
@@ -544,10 +526,11 @@ async fn a_forward_undoes_no_structure_put_into_an_any() {
 }
 
 /// A write to a field of an unanswered DATA that also holds a forward or
-/// another field's write waits for its reply: ending that put would send
-/// those again, and the target process twice.
+/// another field's write goes out beside it at once: ending that put would
+/// have to send those again, and the target process twice, and one may wait
+/// for its reply for minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_waits_for_a_put_it_replaces_only_in_part() {
+async fn a_write_goes_out_beside_a_put_it_replaces_in_part() {
     for (id, together, newer, want) in [
         (GROUP, &[(">", 0.0)][..], ("value", 7.0), [7., 0., 0., 0.]),
         (
@@ -582,32 +565,37 @@ async fn a_write_waits_for_a_put_it_replaces_only_in_part() {
             [7., 3., 0., 0.],
         ),
     ] {
-        let case = format!("{id:?} {together:?} then {newer:?}");
-        let puts = one_data(id, together).await;
-        let reads = puts.target.borrow().reads;
-        let (field, value) = newer;
-        puts.write(field, doubles(field, value)).await;
-        puts.assert_waiting(&case);
-        puts.finish(0).await;
-        puts.until_read(2).await;
-        puts.assert_marked(&[field], &case);
-        assert_eq!(puts.target.borrow().reads, reads + 1, "{case}");
-        puts.finish(1).await;
-        puts.until_unanswered(0).await;
-        assert_eq!(puts.doubles(), want, "{case}");
-        assert_eq!(puts.target.borrow().puts.len(), 2, "{case}");
+        for order in [[0, 1], [1, 0]] {
+            let case = format!("{id:?} {together:?} then {newer:?}, finishing {order:?}");
+            let puts = one_data(id, together).await;
+            let (field, value) = newer;
+            puts.write(field, doubles(field, value)).await;
+            puts.until_read(2).await;
+            puts.assert_marked(&[field], &case);
+            assert!(puts.target.borrow().over.is_empty(), "{case}");
+            for nth in order {
+                puts.finish(nth).await;
+            }
+            puts.until_unanswered(0).await;
+            assert_eq!(puts.doubles(), want, "{case}");
+            assert_eq!(puts.target.borrow().puts.len(), 2, "{case}");
+        }
     }
 }
 
-/// It waits no longer once the put's writes replace that whole DATA.
+/// Writes that replace a DATA only together end it with the last of them, the
+/// DATAs of the others still out: no more stay than there are fields.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_write_goes_out_once_its_put_replaces_all_of_the_older() {
-    for order in [[0, 1], [1, 0]] {
+async fn the_last_of_the_writes_that_replace_a_put_ends_it() {
+    for order in [[1, 2], [2, 1]] {
         let puts = one_data(GROUP, &[("value", 3.0), ("control.minStep", 5.0)]).await;
         puts.write("value", double(7.0)).await;
-        puts.assert_waiting("half of it");
-        puts.write("control.minStep", double(8.0)).await;
         puts.until_read(2).await;
+        assert!(puts.target.borrow().over.is_empty());
+        puts.write("control.minStep", double(8.0)).await;
+        puts.until_read(3).await;
+        puts.assert_marked(&["control.minStep"], "its own");
+        assert_eq!(puts.target.borrow().over, [0].into());
         for nth in order {
             puts.finish(nth).await;
         }
@@ -616,92 +604,21 @@ async fn a_waiting_write_goes_out_once_its_put_replaces_all_of_the_older() {
     }
 }
 
-/// It holds back no write to another field, and once its own wait is over
-/// goes out beside that one's DATA.
+/// A DATA that sends the field back sends the newest of the unanswered
+/// writes to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_write_holds_back_no_write_to_another_field() {
-    for order in [[1, 2], [2, 1]] {
-        let puts = one_data(GROUP, &[("value", 3.0), ("control.minStep", 5.0)]).await;
-        puts.write("value", double(7.0)).await;
-        puts.assert_waiting("alone");
-        puts.write("display.limitHigh", double(9.0)).await;
-        puts.until_read(2).await;
-        puts.assert_marked(&["display.limitHigh"], "the other field's");
-        puts.assert_waiting("beside the other field's");
-        puts.finish(0).await;
-        puts.until_read(3).await;
-        puts.assert_marked(&["value"], "the one that waited");
-        for nth in order {
-            puts.finish(nth).await;
-        }
-        puts.until_unanswered(0).await;
-        assert_eq!(puts.doubles(), [7., 5., 0., 9.], "finishing {order:?}");
-        assert_eq!(puts.target.borrow().puts.len(), 3, "finishing {order:?}");
-    }
-}
-
-/// But one whose DATA sends the field back, which would put the value from
-/// before the DATA it waits for over that one's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_value_holds_back_a_write_that_sends_the_present_one() {
-    let puts = Puts::to_doubles(NT_SCALAR, true);
-    puts.target.send_modify(|t| t.held_from = 0);
-    let link = new_link();
-    puts.write_by(link, "value", double(3.0)).await;
-    puts.write("control.minStep", double(5.0)).await;
-    puts.target.send_modify(|t| t.held_from = usize::MAX);
-    puts.until_read(1).await;
-    puts.write_by(link, "value", double(7.0)).await;
-    puts.assert_waiting("alone");
-    puts.write("display.limitLow", double(9.0)).await;
-    puts.assert_waiting("beside the one that sends it back");
-    puts.finish(0).await;
+async fn a_put_sends_back_the_newest_of_two_unanswered_values() {
+    let puts = one_data(NT_SCALAR, &[("value", 3.0), ("control.minStep", 5.0)]).await;
+    puts.write("value", double(7.0)).await;
     puts.until_read(2).await;
-    puts.assert_marked(&["value", "display.limitLow"], "both");
-    puts.finish(1).await;
+    puts.write("display.limitLow", double(9.0)).await;
+    puts.until_read(3).await;
+    puts.assert_marked(&["value", "display.limitLow"], "with the present value");
+    for nth in 0..3 {
+        puts.finish(nth).await;
+    }
     puts.until_unanswered(0).await;
     assert_eq!(puts.doubles(), [7., 5., 9., 0.]);
-    assert_eq!(puts.target.borrow().puts.len(), 2);
-}
-
-/// Nor does it leave with a write to another field that does not convert.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_write_outlasts_one_that_does_not_convert() {
-    let puts = one_data(GROUP, &[("value", 3.0), ("control.minStep", 5.0)]).await;
-    puts.write("value", double(7.0)).await;
-    let text = ScalarValue::String("no number".into());
-    puts.write("display.limitHigh", PvField::Scalar(text)).await;
-    puts.until_unanswered(3).await;
-    puts.assert_waiting("alone again");
-    puts.finish(0).await;
-    puts.until_read(2).await;
-    puts.finish(1).await;
-    puts.until_unanswered(0).await;
-    assert_eq!(puts.doubles(), [7., 5., 0., 0.]);
-    assert_eq!(puts.target.borrow().puts.len(), 2);
-}
-
-/// Nor is it lost with the put it shares with a write to another field, one
-/// refused before its DATA: that failure ends the other, and the reply the
-/// waiting one is held for sends it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_write_outlasts_a_refused_put() {
-    let puts = one_data(GROUP, &[("value", 3.0), ("control.minStep", 5.0)]).await;
-    puts.target.send_modify(|t| t.refused_from = 1);
-    let waiting = puts.waited(new_link(), "value", double(7.0));
-    puts.until_unanswered(3).await;
-    let refused = puts.waited(new_link(), "display.limitLow", double(9.0));
-    ended(refused).await.expect_err("refused");
-    assert_eq!(puts.target.borrow().puts.len(), 1);
-    assert!(!waiting.is_finished());
-    puts.target.send_modify(|t| t.refused_from = usize::MAX);
-    puts.finish(0).await;
-    puts.until_read(2).await;
-    puts.finish(1).await;
-    ended(waiting).await.expect("written");
-    puts.until_unanswered(0).await;
-    assert_eq!(puts.doubles(), [7., 5., 0., 0.]);
-    assert_eq!(puts.target.borrow().puts.len(), 2);
 }
 
 /// A refusal is the write's answer: no reply to another field's put sends it,
@@ -1123,53 +1040,142 @@ async fn a_waited_write_and_a_write_beside_it_land_in_any_order() {
 }
 
 /// A server may hold a `block` put until a newer write comes, a `busy`
-/// record's 0: another link's write to its field ends it and goes at once in
-/// a `block` put of its own, with what it does not cover of the other's, and
-/// that one's reply answers both.
+/// record's 0: another link's write over all it writes ends it and goes at
+/// once in a `block` put of its own, whose reply answers both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_to_a_waited_field_replaces_its_put() {
-    for (id, waited, newer, marks, want) in [
-        (GROUP, "value", "value", &["value"][..], [7., 5., 0., 0.]),
-        (NT_SCALAR, "value", "value", &["value"], [7., 5., 0., 0.]),
+    for (id, waited, newer, want) in [
+        (GROUP, "value", "value", [7., 0., 0., 0.]),
+        (NT_SCALAR, "value", "value", [7., 0., 0., 0.]),
+        (GROUP, "display.limitHigh", "display", [0., 0., 7., 7.]),
+    ] {
+        let case = format!("{id:?} {waited} then {newer}");
+        let puts = Puts::to_doubles(id, true);
+        let older = puts.waited(new_link(), waited, double(3.0));
+        puts.until_read(1).await;
+        puts.write(newer, doubles(newer, 7.0)).await;
+        puts.until_read(2).await;
+        assert!(puts.target.borrow().over.contains(&0), "{case}");
+        assert_eq!(puts.target.borrow().blocks, [0, 1].into(), "{case}");
+        assert_eq!(puts.doubles(), [0.; 4], "{case}");
+        assert!(!older.is_finished(), "{case}");
+        puts.finish(1).await;
+        ended(older).await.expect("the reply to both");
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.doubles(), want, "{case}");
+        assert_eq!(puts.target.borrow().puts.len(), 2, "{case}");
+    }
+}
+
+/// One over a part of it does so too, and takes the rest of it along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_a_part_of_a_waited_put_takes_the_rest_along() {
+    let puts = Puts::to_doubles(GROUP, true);
+    let older = puts.waited(new_link(), "display", doubles("display", 3.0));
+    puts.until_read(1).await;
+    puts.write("display.limitHigh", double(7.0)).await;
+    puts.until_read(2).await;
+    assert!(puts.target.borrow().over.contains(&0));
+    assert_eq!(puts.target.borrow().blocks, [0, 1].into());
+    puts.assert_marked(&["display.limitLow", "display.limitHigh"], "both");
+    assert!(!older.is_finished());
+    puts.finish(1).await;
+    ended(older).await.expect("the reply to both");
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [0., 0., 3., 7.]);
+}
+
+/// A server holds a waited put while the record is busy and carries out at
+/// once one that waits for nothing: left out beside a newer one over a part of
+/// what it wrote, or sent back, it would store its older value last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waited_put_written_over_in_part_does_not_land_last() {
+    for (id, beside, waited, newer, want) in [
         (
             GROUP,
-            "display",
-            "display.limitHigh",
-            &["display.limitLow", "display.limitHigh"],
-            [0., 5., 3., 7.],
+            Some(("control.minStep", 5.0)),
+            ("value", 3.0),
+            ("value", 4.0),
+            [4.0, 5.0],
+        ),
+        (
+            GROUP,
+            Some((">", 0.0)),
+            ("value", 3.0),
+            ("control.minStep", 7.0),
+            [3.0, 7.0],
+        ),
+        (
+            NT_SCALAR,
+            None,
+            ("control.minStep", 5.0),
+            ("value", 4.0),
+            [4.0, 5.0],
         ),
     ] {
-        for alone in [true, false] {
-            let case = format!("{id:?} {waited} then {newer}, alone={alone}");
-            let puts = Puts::to_doubles(id, true);
-            puts.target.send_modify(|t| t.held_from = 0);
-            if !alone {
-                // Another link's, in the same DATA.
-                puts.write("control.minStep", double(5.0)).await;
-            }
-            let older = puts.waited(new_link(), waited, doubles(waited, 3.0));
-            puts.until_unanswered(2 - usize::from(alone)).await;
-            puts.target.send_modify(|t| t.held_from = usize::MAX);
-            puts.until_read(1).await;
-            puts.write(newer, double(7.0)).await;
-            puts.until_read(2).await;
-            assert!(puts.target.borrow().over.contains(&0), "{case}");
-            assert_eq!(puts.target.borrow().blocks, [0, 1].into(), "{case}");
-            assert_eq!(puts.doubles(), [0.; 4], "{case}");
-            let mut marks = marks.to_vec();
-            if !alone {
-                marks.insert(usize::from(marks[0] == "value"), "control.minStep");
-            }
-            puts.assert_marked(&marks, &case);
-            assert!(!older.is_finished(), "{case}");
-            puts.finish(1).await;
-            ended(older).await.expect("the reply to both");
-            puts.until_unanswered(0).await;
-            let mut want = want;
-            want[1] = if alone { 0.0 } else { want[1] };
-            assert_eq!(puts.doubles(), want, "{case}");
-            assert_eq!(puts.target.borrow().puts.len(), 2, "{case}");
+        let case = format!("{id:?} {beside:?} {waited:?} then {newer:?}");
+        let puts = Puts::to_doubles(id, true);
+        puts.target.send_modify(|t| t.held_from = 0);
+        if let Some((field, value)) = beside {
+            puts.write(field, double(value)).await;
         }
+        let waits = puts.waited(new_link(), waited.0, double(waited.1));
+        puts.until_unanswered(1 + beside.is_some() as usize).await;
+        puts.target.send_modify(|t| {
+            t.held_from = usize::MAX;
+            t.jumps.insert(1);
+            t.let_go.insert(1);
+        });
+        puts.until_read(1).await;
+        puts.write(newer.0, double(newer.1)).await;
+        puts.until_read(2).await;
+        puts.until("the newer is stored", |t| t.kept.contains(&1))
+            .await;
+        puts.finish(0).await;
+        ended(waits).await.expect(&case);
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.doubles()[..2], want, "{case}");
+    }
+}
+
+/// DATA 0 {value 3, minStep 5 waited}, 1 {minStep 7}, 2 {value 8}, 3 {minStep
+/// 9}: the reply to 2 says nothing of `minStep`, which 3's writer may never
+/// store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waited_write_is_told_by_the_reply_to_its_own_field() {
+    for stored in [true, false] {
+        let puts = Puts::to_doubles(GROUP, true);
+        puts.target.send_modify(|t| t.held_from = 0);
+        puts.write("value", double(3.0)).await;
+        let five = puts.waited(new_link(), "control.minStep", double(5.0));
+        puts.until_unanswered(2).await;
+        puts.target.send_modify(|t| t.held_from = usize::MAX);
+        puts.until_read(1).await;
+        for (nth, (field, value)) in [
+            ("control.minStep", 7.0),
+            ("value", 8.0),
+            ("control.minStep", 9.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            puts.write(field, double(value)).await;
+            puts.until_read(nth + 2).await;
+        }
+        puts.finish(2).await;
+        if stored {
+            puts.finish(3).await;
+        } else {
+            puts.refuse(3).await;
+        }
+        let told = ended(five).await;
+        puts.until_unanswered(0).await;
+        let has = puts.doubles()[1];
+        assert_eq!(
+            (told.is_ok(), has >= 5.0),
+            (stored, stored),
+            "{told:?} {has}"
+        );
     }
 }
 
@@ -1178,22 +1184,18 @@ async fn a_write_to_a_waited_field_replaces_its_put() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_replaces_the_put_of_a_writer_that_left() {
     let puts = Puts::to_doubles(GROUP, true);
-    puts.target.send_modify(|t| t.held_from = 0);
-    puts.write("control.minStep", double(5.0)).await;
     let leaving = new_link();
     let older = puts.waited(leaving, "value", double(3.0));
-    puts.until_unanswered(2).await;
-    puts.target.send_modify(|t| t.held_from = usize::MAX);
     puts.until_read(1).await;
     puts.link.detach(leaving.serial(), &crate::test_reactor());
     ended(older).await.expect_err("its link left");
     puts.write("value", double(7.0)).await;
     puts.until_read(2).await;
-    puts.assert_marked(&["value", "control.minStep"], "the other link's with it");
+    assert!(puts.target.borrow().over.contains(&0));
     assert_eq!(puts.target.borrow().blocks, [0].into());
     puts.finish(1).await;
     puts.until_unanswered(0).await;
-    assert_eq!(puts.doubles(), [7., 5., 0., 0.]);
+    assert_eq!(puts.doubles(), [7., 0., 0., 0.]);
 }
 
 /// A write on a `defer` link ends no put: it goes with the next one, which
@@ -1318,18 +1320,39 @@ enum Leaves {
 }
 
 /// A DATA keeps the value of a write that left it, which the server may have
-/// stored: the next is no way back to the older one beneath that. One that
-/// replaces the DATA, its INIT having asked `block`, sends the value again;
-/// another waits for its reply.
+/// stored: the next, beside it, puts none older over it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replacing_put_carries_the_value_of_a_write_that_left() {
-    for (waits, leaves) in [
-        (false, Leaves::Detached),
-        (true, Leaves::Detached),
-        (false, Leaves::Unconverted),
-        (true, Leaves::Unconverted),
+async fn a_put_leaves_the_value_of_a_write_that_left() {
+    for (waits, leaves, newer, want) in [
+        (
+            false,
+            Leaves::Detached,
+            "display.limitHigh",
+            [0., 0., 9., 7.],
+        ),
+        (
+            true,
+            Leaves::Detached,
+            "display.limitHigh",
+            [0., 0., 9., 7.],
+        ),
+        (false, Leaves::Detached, ">", [0., 0., 9., 5.]),
+        (true, Leaves::Detached, ">", [0., 0., 9., 5.]),
+        (
+            false,
+            Leaves::Unconverted,
+            "display.limitHigh",
+            [0., 0., 9., 7.],
+        ),
+        (
+            true,
+            Leaves::Unconverted,
+            "display.limitHigh",
+            [0., 0., 9., 7.],
+        ),
+        (false, Leaves::Unconverted, ">", [0., 0., 9., 5.]),
     ] {
-        let case = format!("waits={waits} {leaves:?}");
+        let case = format!("waits={waits} {leaves:?} {newer}");
         let puts = Puts::to_doubles(GROUP, true);
         puts.target.send_modify(|t| t.held_from = 0);
         puts.write("display", doubles("display", 5.0)).await;
@@ -1343,7 +1366,6 @@ async fn a_replacing_put_carries_the_value_of_a_write_that_left() {
         puts.until_unanswered(2).await;
         puts.target.send_modify(|t| t.held_from = usize::MAX);
         puts.until_read(1).await;
-        puts.store(0, "display.limitLow", 9.0).await;
         match leaves {
             Leaves::Detached => puts.link.detach(link.serial(), &crate::test_reactor()),
             Leaves::Unconverted => {
@@ -1353,15 +1375,13 @@ async fn a_replacing_put_carries_the_value_of_a_write_that_left() {
                     .await;
             }
         }
-        puts.write("display.limitHigh", double(7.0)).await;
+        puts.write(newer, double(7.0)).await;
         puts.target.send_modify(|t| t.held_from = usize::MAX);
-        puts.until_built_or_waiting(2).await;
-        assert!(!waits || puts.link.channel.outbox.lock().built == 2);
-        puts.finish(0).await;
         puts.until_read(2).await;
+        puts.finish(0).await;
         puts.finish(1).await;
         puts.until_unanswered(0).await;
-        assert_eq!(puts.doubles(), [0., 0., 9., 7.], "{case}");
+        assert_eq!(puts.doubles(), want, "{case}");
     }
 }
 
@@ -1433,9 +1453,9 @@ async fn a_put_asks_nothing_for_a_write_that_does_not_convert() {
 
 /// `value` is written, `second` sends it back, and the first of `replied` is
 /// stored and answered while the other is stored and is not; another client's
-/// put comes, then `third`. After `rounds` such puts and third writes the PV
-/// ends on the last put.
-async fn after_a_reply(id: &str, [second, third]: [&str; 2], replied: [usize; 2], rounds: usize) {
+/// put comes, then the first of `newer`, and so on with that one as the other.
+/// The PV ends on that client's last put.
+async fn after_a_reply(id: &str, second: &str, replied: [usize; 2], newer: &[&str]) {
     let puts = Puts::to_doubles(id, true);
     puts.write("value", double(5.0)).await;
     puts.until_read(1).await;
@@ -1446,12 +1466,13 @@ async fn after_a_reply(id: &str, [second, third]: [&str; 2], replied: [usize; 2]
     puts.finish(answered).await;
     puts.until_unanswered(1).await;
     let mut theirs = 5.0;
-    for nth in 2..2 + rounds {
+    for (nth, field) in (2..).zip(newer) {
         puts.store(unanswered, "value", theirs).await;
         theirs = 5.0 + nth as f64;
         puts.put_theirs("value", theirs);
-        puts.write(third, double(2.0)).await;
+        puts.write(field, double(2.0)).await;
         puts.until_read(nth + 1).await;
+        assert!(!puts.target.borrow().over.contains(&unanswered));
         puts.finish(unanswered).await;
         puts.until_unanswered(1).await;
         unanswered = nth;
@@ -1465,42 +1486,55 @@ async fn after_a_reply(id: &str, [second, third]: [&str; 2], replied: [usize; 2]
 /// beside a DATA that still sends it back sends what it read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forward_sends_back_no_value_a_reply_said_is_stored() {
-    after_a_reply(GROUP, [">", ">"], [0, 1], 1).await;
+    after_a_reply(NT_SCALAR, "control.minStep", [0, 1], &[">"]).await;
 }
 
-/// Nor do later ones take it from each other.
+/// Nor does a write beside a record's value, nor later ones take it from
+/// each other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_chain_of_forwards_sends_back_a_value_a_reply_said_is_stored() {
-    after_a_reply(GROUP, [">", ">"], [0, 1], 6).await;
-}
-
-/// Nor does a write beside a record's value.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_beside_a_records_value_sends_back_none_a_reply_said_is_stored() {
-    let writes = ["control.minStep", "display.limitLow"];
-    after_a_reply(NT_SCALAR, writes, [0, 1], 1).await;
+async fn no_chain_of_writes_sends_back_a_value_a_reply_said_is_stored() {
+    let newer = ["display.limitLow", "control.minStep"].repeat(3);
+    after_a_reply(NT_SCALAR, "control.minStep", [0, 1], &newer).await;
 }
 
 /// Whichever DATA the reply is to: the one that wrote it may be the one still
 /// unanswered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_value_sent_back_and_stored_is_not_sent_back_from_its_own_data() {
-    after_a_reply(GROUP, [">", ">"], [1, 0], 1).await;
-    let writes = ["control.minStep", "display.limitLow"];
-    after_a_reply(NT_SCALAR, writes, [1, 0], 1).await;
+    after_a_reply(GROUP, ">", [1, 0], &[">"]).await;
+    after_a_reply(NT_SCALAR, "control.minStep", [1, 0], &["display.limitLow"]).await;
+}
+
+/// The reply to a newer value of a part of what an unanswered DATA writes says
+/// that part is stored too: a forward sends back what it read of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_to_a_newer_value_leaves_none_older_to_send_back() {
+    let puts = Puts::to_doubles(GROUP, true);
+    puts.write("display", doubles("display", 3.0)).await;
+    puts.until_read(1).await;
+    puts.write("display.limitLow", double(7.0)).await;
+    puts.until_read(2).await;
+    puts.finish(1).await;
+    puts.until_unanswered(1).await;
+    puts.put_theirs("display.limitLow", 9.0);
+    puts.write(">", double(0.0)).await;
+    puts.until_read(3).await;
+    puts.finish(0).await;
+    puts.finish(2).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [0., 0., 9., 3.]);
 }
 
 /// A refused DATA stored nothing, but one that sends its value back may: the
 /// value goes back until that one's reply, and no longer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_value_goes_back_until_the_data_that_sent_it_is_answered() {
-    let puts = Puts::to_doubles(GROUP, true);
-    puts.write("value", double(5.0)).await;
-    for nth in 1..3 {
-        puts.until_read(nth).await;
-        puts.write(">", double(0.0)).await;
+    let puts = Puts::to_doubles(NT_SCALAR, true);
+    let fields = ["value", "control.minStep", "display.limitLow"];
+    for (nth, field) in fields.into_iter().enumerate() {
+        puts.write(field, double(5.0)).await;
+        puts.until_read(nth + 1).await;
     }
-    puts.until_read(3).await;
     puts.refuse(0).await;
     puts.until_unanswered(2).await;
     puts.finish(1).await;
@@ -1566,30 +1600,10 @@ async fn a_readback_from_before_the_reply_does_not_go_back() {
     }
 }
 
-/// A DATA that replaces another sends what a reply said that one stored as the
-/// readback has it: marked, so the older one's process and wait are its own.
+/// So does the value of a record in a target, beside the DATA of the whole
+/// record that wrote it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replacing_put_sends_a_stored_value_as_the_readback_has_it() {
-    let limits = |value| doubles("display", value);
-    let puts = Puts::to_doubles(GROUP, true);
-    let older = puts.waited(new_link(), "display", limits(5.0));
-    puts.until_read(1).await;
-    puts.write(">", double(0.0)).await;
-    puts.until_read(2).await;
-    puts.store(0, "display.limitHigh", 5.0).await;
-    puts.finish(1).await;
-    puts.until_unanswered(1).await;
-    puts.put_theirs("display.limitHigh", 7.0);
-    puts.write("display.limitLow", double(9.0)).await;
-    puts.until_read(3).await;
-    puts.assert_marked(&["display.limitLow", "display.limitHigh"], "both");
-    assert_eq!(puts.target.borrow().blocks, [0, 2].into());
-    assert!(!older.is_finished());
-    puts.finish(2).await;
-    ended(older).await.expect("the reply to both");
-    puts.until_unanswered(0).await;
-    assert_eq!(puts.doubles(), [0., 0., 9., 7.]);
-
+async fn a_put_sends_a_stored_value_as_the_readback_has_it() {
     let record = Puts::to_doubles(NT_SCALAR, true).desc;
     let desc = structure(
         GROUP,
@@ -1606,7 +1620,10 @@ async fn a_replacing_put_sends_a_stored_value_as_the_readback_has_it() {
         ("value", [9., 1., 5., 5.]),
     ] {
         let puts = Puts::to(desc.clone(), default_value_for(&desc), true);
-        let written = part(vec![("value", double(5.0)), ("display", limits(5.0))]);
+        let written = part(vec![
+            ("value", double(5.0)),
+            ("display", doubles("display", 5.0)),
+        ]);
         puts.write("sub", part(vec![("record", written)])).await;
         puts.until_read(1).await;
         puts.write("sub.record.control.minStep", double(1.0)).await;
@@ -1618,7 +1635,8 @@ async fn a_replacing_put_sends_a_stored_value_as_the_readback_has_it() {
         puts.write(&format!("sub.record.{newer}"), double(9.0))
             .await;
         puts.until_read(3).await;
-        assert!(puts.target.borrow().over.contains(&0), "{newer}");
+        assert!(!puts.target.borrow().over.contains(&0), "{newer}");
+        puts.finish(0).await;
         puts.finish(2).await;
         puts.until_unanswered(0).await;
         let fields = [

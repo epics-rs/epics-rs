@@ -94,6 +94,7 @@ mod a_put_may_be_answered_with_the_next;
 mod a_put_s_answer_follows_the_low_band;
 mod a_put_to_an_unopened_ca_link_is_refused;
 mod a_pva_link_is_not_a_ca_link;
+mod a_pva_put_leaves_behind_its_chains_ca_puts;
 mod a_read_time_warning_prints_at_its_line;
 mod a_readback_leaves_udf_to_its_device;
 mod a_readback_pass_follows_its_arm;

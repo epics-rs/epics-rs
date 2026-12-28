@@ -487,6 +487,9 @@ impl Pos {
 pub(crate) struct Det {
     pub hr: f64,
     pub lr: f64,
+    /// The last reading; `cv` is the last point's value, a sum in an adding
+    /// scan.
+    pub reading: f32,
     pub cv: f32,
     pub lv: f32,
     pub ne: u32,

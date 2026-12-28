@@ -413,6 +413,9 @@ const FEATURES: [u16; 5] = [PEAK, VALLEY, RISING_EDGE, FALLING_EDGE, CENTRE];
 
 /// Where the detector data has its feature: at the middle point, since the
 /// smoothing pulls a centre of mass to the middle.
+const ACQM_NORMAL: u16 = 0;
+const ACQM_ACC: u16 = 1;
+const ACQM_ADD: u16 = 2;
 const AT: usize = 6;
 const POINTS: usize = 13;
 
@@ -556,6 +559,46 @@ record(sscan, "S") {
     assert_eq!(arr(&db, "S.P2RA", 9), [0.0; 9]);
     assert!((f64_of(&db, "M") - 3.0).abs() < 1e-9);
     assert_eq!(f64_of(&db, "S.P1DV"), 4.0);
+}
+
+/// A point whose detector could not be read takes the last reading, whatever
+/// is added to it: never the sum of the point before.
+#[epics_base_rs::epics_test]
+async fn a_failed_read_adds_the_last_reading() {
+    let db = ioc(r#"record(mbbo, "STEP") {
+  field(ZRST, "3") field(ONST, "none") field(TWST, "5") field(THST, "none")
+  field(FRST, "7") field(FVST, "none") field(FLNK, "TEXT")
+}
+record(stringin, "TEXT") { field(INP, "STEP") }
+record(sscan, "S") {
+  field(MPTS, "10") field(NPTS, "5") field(P1PV, "STEP.VAL") field(D01PV, "TEXT")
+  field(P1SM, "TABLE")
+}"#)
+    .await;
+    connected(&db, "S", &["P1NV", "D01NV"]).await;
+    let (first_read, first_failed) = ([0.0, 1.0, 2.0, 3.0, 4.0], [5.0, 1.0, 2.0, 3.0, 4.0]);
+    for (mode, steps, sums) in [
+        (ACQM_ADD, first_read, [3.0, 3.0, 5.0, 5.0, 7.0]),
+        (ACQM_ADD, first_read, [6.0, 6.0, 10.0, 10.0, 14.0]),
+        (ACQM_ADD, first_failed, [13.0, 13.0, 15.0, 15.0, 21.0]),
+        (ACQM_NORMAL, first_failed, [7.0, 7.0, 5.0, 5.0, 7.0]),
+        (ACQM_ACC, first_failed, [7.0, 7.0, 5.0, 5.0, 7.0]),
+        (ACQM_ACC, first_failed, [14.0, 14.0, 10.0, 10.0, 14.0]),
+    ] {
+        if f64_of(&db, "S.ACQM") != f64::from(mode) {
+            put(&db, "S.ACQM", EpicsValue::Enum(mode)).await;
+        }
+        put(
+            &db,
+            "S.P1PA",
+            EpicsValue::DoubleArray(steps.to_vec().into()),
+        )
+        .await;
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        assert_eq!(arr(&db, "S.D01DA", 5), sums, "ACQM {mode}, steps {steps:?}");
+        assert_eq!(f64_of(&db, "S.D01CV"), sums[4]);
+    }
 }
 
 /// In a 1D ARRAY scan the places are those of the scan itself, from the start

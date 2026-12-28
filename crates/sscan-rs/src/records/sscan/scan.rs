@@ -578,12 +578,14 @@ impl SscanRecord {
             if !self.acq[i] || self.det_buf[i].is_none() {
                 continue;
             }
-            let mut cv = if self.nv[D1_IN + i] == PV_OK {
+            let reading = if self.nv[D1_IN + i] == PV_OK {
                 self.input_get1(own, D1_IN + i, DbFieldType::Float)
-                    .map_or(self.det[i].cv, |v| v as f32)
+                    .map_or(self.det[i].reading, |v| v as f32)
             } else {
                 0.0
             };
+            self.det[i].reading = reading;
+            let mut cv = reading;
             let valid = self.valid;
             let buf = self.det_buf[i].as_mut().expect("checked above");
             if add {

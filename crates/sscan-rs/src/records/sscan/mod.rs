@@ -482,6 +482,21 @@ impl Pos {
             self.start.map(|start| start + at)
         }
     }
+
+    /// The place `steps` on from `at` in a linear scan of `npts` points: the
+    /// end, where only the rounding of its steps goes past that.
+    pub(crate) fn stepped(&self, at: f64, steps: f64, npts: i32) -> f64 {
+        let at = at + steps * self.si;
+        let ends = self.driven_to(self.sp).zip(self.driven_to(self.ep));
+        let Some((first, end)) = ends else { return at };
+        let past = (at - end) * self.si.signum();
+        let rounding = f64::from(npts) * f64::EPSILON * first.abs().max(end.abs());
+        if past > 0.0 && past <= rounding {
+            end
+        } else {
+            at
+        }
+    }
 }
 
 /// C `detFields`.

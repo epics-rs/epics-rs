@@ -15812,9 +15812,16 @@ ASG(NewGroup) {
                 read_right_comes_to(&mut rights, false).await;
                 drop(busy);
 
-                for client in [&mut client, &mut property] {
-                    while client.told().await != Told::NoReadAccess {}
+                while property.told().await != Told::NoReadAccess {}
+                // The loss can overtake its 2.0 in the server.
+                let mut told = Vec::new();
+                while told.len() < 2 {
+                    match client.told().await {
+                        Told::Rights(_) => {}
+                        event => told.push(event),
+                    }
                 }
+                assert_eq!(told[1], Told::NoReadAccess, "{told:?}");
                 source.outdate();
                 change(&source, 4.0);
                 rig.grant("A", true, true);

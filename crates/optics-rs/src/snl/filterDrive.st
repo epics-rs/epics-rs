@@ -109,6 +109,10 @@ option +r;
 #define WANTED \
   (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & fltrsOf & fltrsEnbl & ~fltrsLock))
 
+/* A mask whose pass ends before its action stays as it was taken: it is a
+** pattern already, for the blades of that time. */
+#define KEEP if((myAction == 3) && VALID(fltrsSetpt)) myAction = 4
+
 /* Only an answer of the blade itself, behind the put, says that it arrived. */
 #define ARRIVED(blades) \
   for(j = 0; (j < nFltrs) && !lost; j++) { \
@@ -691,6 +695,7 @@ static double secs(epicsTimeStamp stamp)
           sprintf(MSGE, "ERROR: Filter %d does not answer", i);
           pvPut(MSGE);
           efSet(needRecalc);
+          KEEP;
           if(myAction == 5) myAction = 4;
         } else {
           /* The clear above also takes the event of a blade already read. */
@@ -881,6 +886,7 @@ static double secs(epicsTimeStamp stamp)
 
       when(pvConnectCount() != pvAssignCount()) {
         printf ("%s: channel connection lost.\n", name);
+        KEEP;
       } state init
 
       /* A move cut off: only what replaces it goes first, else an energy
@@ -912,7 +918,7 @@ static double secs(epicsTimeStamp stamp)
         }
         strcpy(MSGE, "");      
 
-        if(myAction < 3) fltrsOf = fltrsEnbl & ~fltrsLock;
+        if(myAction != 4) fltrsOf = fltrsEnbl & ~fltrsLock;
 
         if(myAction == 4) {
 

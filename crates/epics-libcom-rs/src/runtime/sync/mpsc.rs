@@ -265,6 +265,9 @@ impl<T> UnboundedReceiver<T> {
 impl<T> Drop for UnboundedReceiver<T> {
     fn drop(&mut self) {
         self.close();
+        if let Some(room) = &self.taker.list().beside.room {
+            (0..self.len()).for_each(|_| room.give());
+        }
     }
 }
 
@@ -413,8 +416,12 @@ pub struct Permit<'a, T> {
 impl<T> Permit<'_, T> {
     /// The message comes back once the receiver has ended.
     pub fn send(self, message: T) -> Result<(), SendError<T>> {
-        // The receiver gives the room back as it takes the message.
-        ManuallyDrop::new(self).sender.tx.send(message)
+        let sender = ManuallyDrop::new(self).sender;
+        // The receiver gives the room of what it took or left in the queue.
+        sender
+            .tx
+            .send(message)
+            .inspect_err(|_| sender.room().give())
     }
 }
 
@@ -909,6 +916,7 @@ mod tests {
         assert_eq!(poll(without), Poll::Ready(Err(SendError(3))));
         assert_eq!(poll(pin!(tx.send(4))), Poll::Ready(Err(SendError(4))));
         assert_eq!(tx.try_send(5), Err(TrySendError::Closed(5)));
+        assert_eq!(tx.capacity(), 1);
     }
 
     #[test]
@@ -951,10 +959,45 @@ mod tests {
         assert!(tx.is_closed());
         assert_eq!(tx.try_reserve().err(), Some(TrySendError::Closed(())));
         assert_eq!(late.unwrap().send(2), Err(SendError(2)));
+        assert_eq!(tx.capacity(), 1, "the refused one's");
         assert_eq!(rx.blocking_recv(), Some(1));
         assert_eq!(rx.blocking_recv(), None);
         drop(rx);
         assert_eq!(dropped.unwrap().send(3), Err(SendError(3)));
+        assert_eq!(tx.capacity(), 3);
+    }
+
+    #[test]
+    fn what_the_receiver_leaves_in_the_queue_takes_no_room() {
+        for (queued, closes_first) in (0..=3).flat_map(|n| [(n, false), (n, true)]) {
+            let (tx, mut rx) = channel(3);
+            (0..queued).for_each(|n| tx.try_send(n).unwrap());
+            if closes_first {
+                rx.close();
+                assert_eq!(tx.capacity(), 3 - queued, "it may still take them");
+            }
+            drop(rx);
+            assert_eq!(tx.capacity(), 3);
+        }
+    }
+
+    /// Given up before it has room, with it, and after the end; or refused.
+    #[test]
+    fn a_send_that_waits_at_the_receivers_end_takes_no_room() {
+        let (tx, mut rx) = channel(2);
+        (0..2).for_each(|n| tx.try_send(n).unwrap());
+        let mut sends: Vec<_> = (2..7).map(|n| Box::pin(tx.send(n))).collect();
+        for send in &mut sends {
+            assert!(poll(send.as_mut()).is_pending());
+        }
+        drop(sends.remove(3));
+        (0..2).for_each(|n| assert_eq!(rx.try_recv(), Ok(n)));
+        drop(sends.remove(0));
+        drop(rx);
+        drop(sends.remove(0));
+        assert_eq!(poll(sends[0].as_mut()), Poll::Ready(Err(SendError(4))));
+        drop(sends);
+        assert_eq!(tx.capacity(), 2);
     }
 
     #[test]

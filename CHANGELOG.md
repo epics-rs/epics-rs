@@ -127,6 +127,7 @@ Command lines
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Database: `ProcessAction` gains `WriteDbLinkCallback` and `WriteDbLinkByTarget`, and `PutAdmission` gains `Opening`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
+- Database: `CaType` gains `Short` and `Long`.
 - Database: `InProcessEvents::network_callback` and `NetworkCalls` replace `subscribe_network`, `subscribe_network_ordered`, `subscribe_network_connection` and `NetworkValues`. `InProcessChannel::subscribe` hands its callback a `CaResult<Snapshot>`: an error is an event whose value could not be read.
 - seq: a request of the `pv` module that would have to wait for its server is refused in a task of a current-thread runtime or on a background worker: use a multi-thread runtime or a thread of your own.
 - Database: `connected` is a method of the trait `ClientChannel`, not of `dyn ClientChannel`: import the trait to call it.
@@ -327,6 +328,7 @@ Command lines
 - snc-rs: `char s[4] = "abcd"` keeps its last character, `unsigned char` arrays take a text, and a flat brace list fills nested arrays as in C.
 - snc-rs: programs that C's snc takes and rustc refused build: names that are Rust keywords (`type`, `match`, `self`), a local or parameter named like an event flag or the program, a `?:` between two kinds of text or in front of a longer expression, `NULL` without a definition of its own, and a companion's text or pointer where C wants a pointer.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
+- motor: a soft motor reads `DINP`, `RDBL` and `RINP` by the links of its record, no longer by channels of its own. After a restart of the IOC behind `RDBL` it could keep the old `RBV` with LINK and INVALID until the axis moved again, and a move under way was stopped; without a restart `RBV` could stay one value behind with no alarm. A put to one of the three links is followed at once. The server converts what they bring to C's types (`DINP` short, `RDBL` double, `RINP` long). Where it has no value to give, as for a text that is no number, the old number no longer counts as read: with `RDBL` the motor shows LINK and INVALID. C's IOC ends there with a segmentation fault. 0.38.2 has no device for a soft motor.
 - optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
 - optics `pf4`: a mono step, a blade or an operator's energy that comes at the start, or as a bank is switched on, while the program writes its own values counts; it was forgotten until the next change, as in C.
 - optics `xia_slit`, `xiahsc`: an ID or `enable` put while the program waits for a PV of an IOC that is away or slow counts; the program undid it.
@@ -529,6 +531,7 @@ Command lines
 - asyn: `PortHandle::check_enabled`, and `submit_blocking_or_refuse`, which returns an error where `submit_blocking` waits for a disabled address to be enabled.
 - asyn: `PortDriver::calls_back_octets` and `PortCalls::calls_back_octets`: whether what a read gives also comes by the octet callback. A driver of your own that calls back octets by itself, without `octet_interrupt_process`, must say so by returning true from `PortDriver::calls_back_octets`; else a stream record on I/O Intr may take a line twice after a reconnect.
 - Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
+- Database: `DeviceSupport::link_event_types`, with which a device support of your own names the types in which it wants the events of the links it listens to.
 - Database: `Snapshot::place`, which tells of two values of one record or PV the newer.
 - `epics_base_rs::server::rec_dyn_link::silence_limit` is public: how long a silent circuit can go unnoticed.
 - `epics_base_rs::server::rec_dyn_link::RecDynLink::is_valued` is public: whether the present connection has brought the record a value.
@@ -555,6 +558,7 @@ Command lines
 - asyn: a put to a port or a set of its parameters takes 1.4 to 2.9 % more instructions, and an areaDetector frame about 2 % more. A put to `ProcessPlugin` without `BlockingCallbacks` takes 13 % more, as it waits for its frame.
 - swait and sscan: a value that a link brings from another IOC over CA takes about 480 instructions more, 6 % with the record's pass, and one from a record of the same IOC 3 % more, to tell it apart from a value of an earlier connection.
 - std: a sample that a driver hands to a fast epid with `blocking_send` takes about 20 % fewer instructions.
+- motor: a value that a soft motor's link brings from another IOC over CA takes about 20 % fewer instructions, and one of any other record's CA link up to 5 % more.
 - Sequencer programs: in a burst of 100 puts each takes 2 to 3 % more instructions in the program's put queue; a single put is level.
 
 ### Records

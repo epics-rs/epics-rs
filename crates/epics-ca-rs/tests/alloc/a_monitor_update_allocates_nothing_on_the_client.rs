@@ -2,10 +2,10 @@
 //! queues it on its subscription and takes it from there: a taken entry's
 //! box holds the next arrival. The client runs on one current-thread
 //! runtime, so its circuit's reader, its coordinator and the consumer are
-//! the one thread counted, after a warm-up, in three windows of 200 updates.
+//! the one thread counted, after a warm-up, in seven windows of 200 updates.
 //! One of them must count nothing, not all: the client also allocates by the
 //! clock, the host's interface list once, 1 s after its start if no repeater
-//! has answered, and its search engine's idle wait every 5 s. The server
+//! has answered, and its search engine's timers every 10 s. The server
 //! posts each value on its own runtime once the client took the one before.
 //! The client's repeater port is one nobody beacons to: a beacon from a
 //! server new to the client allocates, and other IOCs on the host beacon.
@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::Thread;
 
 use alloc_count::thread;
 use epics_base_rs::server::database::PvDatabase;
@@ -27,7 +28,9 @@ use fact_budget::FACT_BUDGET;
 const PV: &str = "ALLOC:AO";
 const WARM: u64 = 20;
 const COUNTED: u64 = 200;
-const WINDOWS: usize = 3;
+/// One more than the client's clocks can reach within [`FACT_BUDGET`]: the
+/// interface list at 1 s, the search engine's timers at 10, 20, 30, 40, 50 s.
+const WINDOWS: usize = 7;
 
 async fn serve(port: u16) -> Arc<PvDatabase> {
     let (db, _) = IocBuilder::new()
@@ -90,7 +93,7 @@ fn a_monitor_update_allocates_nothing_on_the_client() {
         std::thread::spawn(move || {
             for value in 1..=WARM + WINDOWS as u64 * COUNTED {
                 while taken.load(Ordering::Acquire) != value - 1 {
-                    std::thread::yield_now();
+                    std::thread::park();
                 }
                 handle
                     .block_on(db.put_pv_and_post(PV, EpicsValue::Double(value as f64)))
@@ -100,12 +103,14 @@ fn a_monitor_update_allocates_nothing_on_the_client() {
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
+    let waiting = poster.thread().clone();
     std::thread::spawn(move || {
         let client = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        tx.send(client.block_on(take_counted(&taken))).unwrap();
+        tx.send(client.block_on(take_counted(&taken, &waiting)))
+            .unwrap();
     });
     let allocs = rx.recv_timeout(FACT_BUDGET).expect("the client wedged");
     poster.join().expect("the poster");
@@ -117,7 +122,7 @@ fn a_monitor_update_allocates_nothing_on_the_client() {
 
 /// Take [`WARM`] updates, then [`COUNTED`] more in each window on this
 /// thread, each after the one before was taken; what each window counted.
-async fn take_counted(taken: &AtomicU64) -> [u64; WINDOWS] {
+async fn take_counted(taken: &AtomicU64, poster: &Thread) -> [u64; WINDOWS] {
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
         .expect("CA client");
@@ -126,9 +131,11 @@ async fn take_counted(taken: &AtomicU64) -> [u64; WINDOWS] {
     let mut monitor = channel.subscribe().await.expect("subscribe");
     take_until(&mut monitor, 0).await;
     taken.store(0, Ordering::Release);
+    poster.unpark();
     for value in 1..=WARM {
         take_until(&mut monitor, value).await;
         taken.store(value, Ordering::Release);
+        poster.unpark();
     }
     let mut value = WARM;
     let mut allocs = [0; WINDOWS];
@@ -138,6 +145,7 @@ async fn take_counted(taken: &AtomicU64) -> [u64; WINDOWS] {
             value += 1;
             take_until(&mut monitor, value).await;
             taken.store(value, Ordering::Release);
+            poster.unpark();
         }
         *allocs = window.close().allocs;
     }

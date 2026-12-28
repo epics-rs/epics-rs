@@ -11,6 +11,7 @@ use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::PutCallback;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
@@ -32,6 +33,8 @@ struct Prog {
     put: &'static str,
     e: &'static str,
     e_rdbk: &'static str,
+    /// Where the program shows DMOV of its last motor.
+    last_dmov: &'static str,
     lambda: &'static str,
     theta: &'static str,
     lattice: &'static str,
@@ -59,6 +62,7 @@ static KOHZU: Prog = Prog {
     put: "M:KohzuPutBO",
     e: "M:BraggEAO",
     e_rdbk: "M:BraggERdbkAO",
+    last_dmov: "M:KohzuZDmovBI",
     lambda: "M:BraggLambdaAO",
     theta: "M:BraggThetaAO",
     lattice: "M:BraggAAO",
@@ -93,6 +97,7 @@ static SOFT: Prog = Prog {
     put: "M:m:Put",
     e: "M:m:E.VAL",
     e_rdbk: "M:m:ERdbk",
+    last_dmov: "M:m:ZDmov",
     lambda: "M:m:Lambda.VAL",
     theta: "M:m:Theta.VAL",
     lattice: "M:m:A",
@@ -120,6 +125,7 @@ static ML: Prog = Prog {
     put: "M:ml_monoPut",
     e: "M:ml_monoE",
     e_rdbk: "M:ml_monoERdbk",
+    last_dmov: "M:ml_monoZDmov",
     lambda: "M:ml_monoLambda",
     theta: "M:ml_monoTheta",
     lattice: "M:ml_monoD",
@@ -147,6 +153,7 @@ static HR: Prog = Prog {
     put: "M:HR1_PutBO",
     e: "M:HR1_EAO",
     e_rdbk: "M:HR1_ERdbkAO",
+    last_dmov: "M:HR1_phi2DmovBI",
     lambda: "M:HR1_LambdaAO",
     theta: "M:HR1_Theta1AO",
     lattice: "M:HR1_A1AO",
@@ -331,12 +338,24 @@ impl Server {
 /// `prog` started on motors in an IOC of their own.
 #[cfg(tokio_backend)]
 async fn remote(prog: &'static Prog, axes: &[Axis], port: u16) -> (Rig, Server) {
+    remote_on(super::guarded_motor::client(), prog, axes, "", port).await
+}
+
+#[cfg(tokio_backend)]
+async fn remote_on(
+    client: IocBuilder,
+    prog: &'static Prog,
+    axes: &[Axis],
+    records: &str,
+    port: u16,
+) -> (Rig, Server) {
     let (builder, sims) = with_motors(IocBuilder::new(), axes);
     let motors = builder.build_served().await.unwrap().0;
     let motors_scan = ScanOwner::start(motors.clone());
     motors.wait_for_pini().await;
     let server = Server::of(&motors, port).await;
-    let (client, _) = with_motors(super::guarded_motor::client(), &[]);
+    let (client, _) = with_motors(client, &[]);
+    let client = client.db_string(records, &HashMap::new()).unwrap();
     let (ioc, tid, scan) = start(prog, client).await;
     let rig = Rig {
         prog,
@@ -448,7 +467,7 @@ impl Rig {
                 "never: {what}; {}",
                 self.shown()
             );
-            task::sleep(Duration::from_millis(1)).await;
+            task::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -511,6 +530,20 @@ impl Rig {
         let mut at = MotorStatus::default();
         sim.poll(&user, &mut at).unwrap();
         sim.set_position(&user, at.position() + counts).unwrap();
+    }
+
+    /// The program has the events of all that was put before: it shows anew that
+    /// its last motor rests, which it is told behind them. Three times, as an older
+    /// event may answer the first and one of another event queue the second.
+    async fn told(&self) {
+        let motor = self.motors.get_record(self.prog.motors.last().unwrap());
+        for _ in 0..3 {
+            self.put(self.prog.last_dmov, 0.0).await;
+            let motor = motor.as_ref().unwrap();
+            motor.write().notify_field("DMOV", EventMask::VALUE);
+            self.until("DMOV told", |r| r.f(r.prog.last_dmov) == 1.0)
+                .await;
+        }
     }
 
     /// The first moment Moving reads 0 again.
@@ -788,11 +821,20 @@ impl Scene {
         assert!(self.on_switch(&r), "{}", r.shown());
     }
 
-    /// The same by the motor's own record.
+    /// The same by the motor's own record. C defect kept: all but hrCtl look
+    /// whether the motors rest for 10 ms before they look at the switches, so a
+    /// program that gets no CPU for as long there tells of a move.
     async fn a_switch_met_by_its_own_record_stops_all_once(self) {
         let (r, mut stops) = self.start().await;
         self.drive(&r, 14.0).await;
-        self.hit_shown(&r, &[self.hit]).await;
+        let moved = |r: &Rig| r.s(r.prog.msg1) == self.moved && !std::ptr::eq(r.prog, &HR);
+        r.until("the limit's message", |r| {
+            r.s(r.prog.msg1) == self.hit || moved(r)
+        })
+        .await;
+        if moved(&r) {
+            another_round(4);
+        }
         r.rests().await;
         self.assert_ended_by_switch(&r, &[self.hit]);
         assert_eq!(stops.so_far(), vec![1; r.prog.motors.len()]);
@@ -841,7 +883,7 @@ impl Scene {
     /// The motor refuses, and has its setpoint back before the program looks at
     /// it: that ends as the first did too, and so does the next.
     async fn a_new_energy_further_in_refused_at_once(self) {
-        let (r, hold) = self.start_held_by(&self.put1()).await;
+        let (r, hold) = self.start_held_by(self.prog.put).await;
         self.onto_the_switch(&r).await;
         r.ready(1.0).await;
         let (val, rbv) = (self.first("VAL"), self.first("RBV"));
@@ -1106,10 +1148,10 @@ impl Scene {
         self
     }
 
-    /// The last motor, slow enough to be found under way.
+    /// The last motor, `times` as slow, to be found under way.
     #[cfg(tokio_backend)]
-    fn slow_last(mut self) -> Self {
-        self.axes.last_mut().unwrap().velo /= 8.0;
+    fn slow_last(mut self, times: f64) -> Self {
+        self.axes.last_mut().unwrap().velo /= times;
         self
     }
 
@@ -1555,29 +1597,36 @@ impl Scene {
         assert!(gone.abs() < 2.0, "it went on alone; {}", r.shown());
     }
 
-    /// Theirs is a put with completion: ours must not wait behind it and start
-    /// the motor after a STOP.
-    async fn stopped_in_somebody_else_s_motion(self, r: Rig) {
+    /// Theirs is a put with completion, and comes as the program is about to drive:
+    /// ours must not wait behind it and start the motor after a STOP.
+    async fn stopped_in_somebody_else_s_motion(self, r: Rig, hold: Arc<Mutex<Option<Hold>>>) {
         let (m, velo) = (self.prog.motors[1], self.axes[1].velo);
-        let theirs = EpicsValue::Double(r.f(&format!("{m}.VAL")) - 4.0 * velo);
-        let put = r.motors.put_record_field_from_ca(m, "VAL", theirs);
+        let [val, rbv, dmov] = ["VAL", "RBV", "DMOV"].map(|field| format!("{m}.{field}"));
+        let go = self.held_before_the_drive(&r, &hold, 11.0).await;
+        let there = r.f(&val) + 15.0 * velo;
+        let put = r
+            .motors
+            .put_record_field_from_ca(m, "VAL", EpicsValue::Double(there));
         let _theirs = put.await.unwrap().into_handle();
-        r.until("their motion", |r| r.f(&format!("{m}.DMOV")) == 0.0)
-            .await;
-        self.request(&r, 11.0).await;
+        r.until("their motion", |r| r.f(&dmov) == 0.0).await;
+        drop(go);
+        r.until("ours taken", |r| r.f(&val) != there).await;
+        let left = there - r.f(&rbv);
+        assert!(left > velo, "behind theirs: {}", r.shown());
         self.under_way(&r).await;
+        let mut starts = Stops::starts(&r).await;
         for m in r.prog.motors {
             r.put(&format!("{m}.STOP"), 1.0).await;
         }
-        let at = r.f(&format!("{m}.RBV"));
-        r.idle().await;
-        let off = (r.f(&format!("{m}.RBV")) - at).abs();
-        assert!(off < 0.3 * velo, "{off} after the STOP: {}", r.shown());
+        let before = starts.so_far()[1];
+        r.rests().await;
+        self.stays(&r).await;
+        assert_eq!(starts.so_far()[1], before, "behind the STOP: {}", r.shown());
     }
 
-    async fn a_stop_in_somebody_else_s_motion(self) {
-        let (r, _) = self.start().await;
-        self.stopped_in_somebody_else_s_motion(r).await;
+    async fn a_stop_in_somebody_else_s_motion(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        self.stopped_in_somebody_else_s_motion(r, hold).await;
     }
 
     /// Their put with completion comes in our move: it must not wait for the end
@@ -1598,11 +1647,12 @@ impl Scene {
 
     /// Their motion begins just before, and *Dmov does not tell of it yet.
     #[cfg(tokio_backend)]
-    async fn a_stop_in_a_motion_not_yet_told(self, ports: [u16; 2]) {
+    async fn a_stop_in_a_motion_not_yet_told(self, target: &str, ports: [u16; 2]) {
         let _line = SlowLine::lay(ports).await;
-        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        let (client, records, hold) = self.holding(super::guarded_motor::client(), &[target]);
+        let (r, _server) = remote_on(client, self.prog, &self.axes, &records, ports[1]).await;
         self.auto(&r).await;
-        self.stopped_in_somebody_else_s_motion(r).await;
+        self.stopped_in_somebody_else_s_motion(r, hold).await;
     }
 
     #[cfg(tokio_backend)]
@@ -1627,6 +1677,23 @@ impl Scene {
             a.switches = (-1e9, 1e9);
             a.accl = 0.01;
         }
+        if std::ptr::eq(self.prog, &HR) {
+            // Phi 2 stands 19 degrees short of where 10 degrees put it.
+            self.axes[1].velo = 40.0 * self.degree;
+        }
+        self
+    }
+
+    /// Phi 2 is the last to arrive, and long under way.
+    fn slow_phi_2(mut self) -> Self {
+        self.axes[1].velo = 3e4;
+        self
+    }
+
+    /// Phi 2 takes as long to 14 degrees as the first motor.
+    #[cfg(tokio_backend)]
+    fn both_run_for_seconds(mut self) -> Self {
+        self.axes[1].velo = 8.0 * self.degree;
         self
     }
 
@@ -1634,6 +1701,20 @@ impl Scene {
     /// finds it short of 10.9.
     fn goes_slowly(&mut self) {
         self.axes[0].velo /= 5.0;
+    }
+
+    /// `way` at ten times the speed: nothing is asked of the program on it.
+    async fn quickly<T>(&self, r: &Rig, way: impl Future<Output = T>) -> T {
+        let speeds = r.speeds();
+        let times = async |n: f64| {
+            for (m, velo) in self.prog.motors.iter().zip(&speeds) {
+                r.put(&format!("{m}.VELO"), n * velo).await;
+            }
+        };
+        times(10.0).await;
+        let gone = way.await;
+        times(1.0).await;
+        gone
     }
 }
 
@@ -1677,7 +1758,9 @@ impl Scene {
     }
 
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
-        self.rests_with(r, ("E", e)).await;
+        r.rests().await;
+        assert!(self.at(r) < 10.9, "{}", r.shown());
+        self.unless_lost(r, ("E", e)).await;
         self.assert_told_of_the_stop(r, mode);
         self.stays(r).await;
         assert!(self.at(r) < 10.9, "{}", r.shown());
@@ -1723,8 +1806,7 @@ impl Scene {
         })
         .await;
         if self.lost(r, waits) {
-            tell(LOST);
-            std::process::exit(0);
+            another_round(8);
         }
     }
 
@@ -1862,7 +1944,7 @@ impl Scene {
             Ok(0)
         });
         let rtyp = |target: &str| {
-            if target == self.put1() {
+            if target == self.prog.put {
                 "bo"
             } else if target == self.prog.msg1 {
                 "stringin"
@@ -1875,7 +1957,11 @@ impl Scene {
         let mut records = String::from("record(sub, \"M:hold\") { field(SNAM, \"hold\") }\n");
         for target in targets {
             let rtyp = rtyp(target);
-            records += &format!("record({rtyp}, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n");
+            // The program monitors Put: an event of it would wait for the held
+            // put, and all events with it. In SDIS, Put has told none yet.
+            let link = if rtyp == "bo" { "SDIS" } else { "FLNK" };
+            records +=
+                &format!("record({rtyp}, \"{target}\") {{ field({link}, \"M:hold PP\") }}\n");
         }
         (builder, records, hold)
     }
@@ -3057,7 +3143,9 @@ impl Scene {
         let put = self.put_callback(&r, 10.6).await;
         self.stop(&r).await;
         self.completes(&r, put).await;
-        self.rests_with(&r, ("E", e)).await;
+        r.rests().await;
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
+        self.unless_lost(&r, ("E", e)).await;
         self.assert_told_of_the_stop(&r, 1.0);
         self.assert_not_sent_on(&r, 10.6);
         self.stays(&r).await;
@@ -3189,13 +3277,15 @@ impl Scene {
         self.goes_slowly();
         let site = format!(
             r#"record(calc, "T:reads") {{
-                field(INPA, "{} PP NMS") field(CALC, "A") field(SCAN, ".1 second")
+                field(INPA, "{} PP NMS") field(CALC, "A")
             }}"#,
             self.prog.e.trim_end_matches(".VAL")
         );
         let r = local(self.prog, &self.axes, &site).await;
         self.auto(&r).await;
-        let _moving = self.sent_to(&r, 11.0).await;
+        const TENTH_SECOND: f64 = 9.0;
+        r.put("T:reads.SCAN", TENTH_SECOND).await;
+        self.request(&r, 11.0).await;
         self.under_way(&r).await;
         self.stop(&r).await;
         r.rests().await;
@@ -3207,6 +3297,7 @@ impl Scene {
             while moving.recv_f64().await != Some(0.0) {}
         }
         r.put("T:reads.SCAN", 0.0).await;
+        r.told().await;
         self.stays_and_put_drives(&r).await;
     }
 
@@ -3634,8 +3725,11 @@ impl Scene {
     async fn sent_by(&self, r: &Rig, auto: bool) {
         r.ready(1.0).await;
         if (self.at(r) - 10.0).abs() > 1e-3 {
-            let moving = self.sent_to(r, 10.0).await;
-            self.at_when_done(r, moving, 10.0).await;
+            self.quickly(r, async {
+                let moving = self.sent_to(r, 10.0).await;
+                self.at_when_done(r, moving, 10.0).await;
+            })
+            .await;
         }
         r.ready(f64::from(auto)).await;
         self.request(r, 11.0).await;
@@ -4004,12 +4098,15 @@ impl Scene {
             self.stop(&r).await;
             self.held(&r, older[0].1).await;
             self.shows(&r, &older);
-            r.put(typed[1].0, typed[1].1).await;
-            r.until(&format!("the last of {kinds}"), |r| {
-                (self.at(r) - 10.6).abs() < 1e-3
+            self.quickly(&r, async {
+                r.put(typed[1].0, typed[1].1).await;
+                r.until(&format!("the last of {kinds}"), |r| {
+                    (self.at(r) - 10.6).abs() < 1e-3
+                })
+                .await;
+                self.ends_at(&r, shown[0].1, 10.6).await;
             })
             .await;
-            self.ends_at(&r, shown[0].1, 10.6).await;
             self.shows(&r, &shown);
         }
     }
@@ -4027,7 +4124,7 @@ impl Scene {
             self.stop(&r).await;
             self.held(&r, shown[0].1).await;
             self.shows(&r, &shown);
-            self.put_to(&r, 10.6).await;
+            self.quickly(&r, self.put_to(&r, 10.6)).await;
             tell(PASSED);
         }
     }
@@ -4175,9 +4272,16 @@ impl Scene {
         let from = self.energy(&r, 10.0);
         let hlm = r.f("M:p1.HLM");
         let mut start = Vec::new();
+        // Ten times as fast, except when the last of these are typed in a move.
+        let times = async |n: f64| {
+            for a in &self.axes {
+                r.put(&format!("M:{}.VELO", a.name), n * a.velo).await;
+            }
+        };
         for kinds in orders {
             let mut ended = Vec::new();
             for in_a_move in [false, true] {
+                times(10.0).await;
                 for (pv, v) in [
                     ("M:p1.HLM", hlm),
                     ("M:HR1_Mode2MO", 1.0),
@@ -4208,6 +4312,9 @@ impl Scene {
                 for (pv, v) in [("M:HR1_Mode2MO", crystals), (self.prog.e, e)] {
                     r.put(pv, v).await;
                     r.idle().await;
+                }
+                if in_a_move {
+                    times(1.0).await;
                 }
                 put(&r).await;
                 if !in_a_move {
@@ -4367,6 +4474,7 @@ impl Scene {
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
+        r.told().await;
         drop(go);
         self.held(&r, e).await;
         self.settled(&r).await;
@@ -4429,11 +4537,13 @@ impl Scene {
         r.put(&format!("{first}.STOP"), 1.0).await;
         self.type_untold(&r, e).await;
         let in_the_look = self.hold(&r, &hold, "waitForCmndReady");
+        r.told().await;
         drop(behind_the_move);
         r.until("the first STOP told", |_| hold.lock().unwrap().is_none())
             .await;
         r.put(&format!("{last}.STOP"), 1.0).await;
         self.tell(&r).await;
+        r.told().await;
         drop(in_the_look);
         self.reached(&r, e).await;
         let told = std::iter::from_fn(|| told.try_recv_event().ok());
@@ -4482,6 +4592,7 @@ impl Scene {
         let go = self.found_untold(&r, &hold, e).await;
         self.tell(&r).await;
         self.stop(&r).await;
+        r.told().await;
         drop(go);
         self.held(&r, e).await;
     }
@@ -4546,6 +4657,7 @@ impl Scene {
         self.stop(&r).await;
         r.put(self.prog.mode, 1.0).await;
         self.tell(&r).await;
+        r.told().await;
         drop(behind_the_look);
         self.reached(&r, e).await;
         assert_eq!(r.f(self.prog.alert), 0.0, "{}", r.shown());
@@ -4561,6 +4673,7 @@ impl Scene {
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
+        r.told().await;
         drop(go);
         self.held(&r, e).await;
         self.settled(&r).await;
@@ -4588,6 +4701,7 @@ impl Scene {
             r.put(self.prog.put, 1.0).await;
         }
         self.stop(&r).await;
+        r.told().await;
         drop(go);
         self.held_in(&r, e, f64::from(auto)).await;
         assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
@@ -4600,13 +4714,19 @@ impl Scene {
         }
     }
 
-    /// STOP ends nothing here, and what comes at once behind it is done.
+    /// STOP ends nothing here, and what comes at once behind it is done. If the
+    /// program read the request before it was told of either, it cannot tell which
+    /// was first, and holds the request.
     async fn a_request_behind_a_stop_at_rest(self) {
         let (r, _) = self.start().await;
         for degrees in [10.3, 10.5, 10.2] {
             self.stop_all(&r).await;
-            let moving = self.sent_to(&r, degrees).await;
-            self.at_when_done(&r, moving, degrees).await;
+            let mut moving = self.sent_to(&r, degrees).await;
+            while moving.recv_f64().await != Some(0.0) {}
+            if r.s(r.prog.msg1) == "Move stopped, new request not done" {
+                another_round(3);
+            }
+            self.there(&r, degrees);
         }
         r.ready(0.0).await;
         self.request(&r, 10.4).await;
@@ -4624,6 +4744,7 @@ impl Scene {
         self.stop_all(&r).await;
         let e = self.energy(&r, 10.5);
         r.put(self.prog.e, e).await;
+        r.told().await;
         drop(go);
         r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
             .await;
@@ -4640,6 +4761,7 @@ impl Scene {
             .await;
         self.stop(&r).await;
         let mut behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
+        r.told().await;
         drop(behind_the_move);
         loop {
             r.until("held behind a pass", |r| {
@@ -4657,6 +4779,7 @@ impl Scene {
         }
         self.stop_all(&r).await;
         r.put(self.prog.e, e).await;
+        r.told().await;
         drop(behind_the_pass);
         r.until("10.5 degrees", |r| {
             (self.at(r) - 10.5).abs() < 1e-3 || self.lost(r, ("E", e))
@@ -4701,6 +4824,7 @@ impl Scene {
             .await
             .unwrap();
         self.stop(&r).await;
+        r.told().await;
         *waits.lock().unwrap() = Some(r.tid);
         drop(behind_the_move);
         r.until("the new one typed", |r| {
@@ -4747,8 +4871,8 @@ impl Scene {
             r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             r.rests().await;
         }
-        self.unless_lost(&r, ("Theta", 11.0)).await;
         assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+        self.unless_lost(&r, ("Theta", 11.0)).await;
         let told = r.s(r.prog.msg1);
         assert_eq!(told, "Move stopped, new request not done", "{}", r.shown());
         self.stays(&r).await;
@@ -4763,9 +4887,10 @@ impl Scene {
         self.request(&r, 11.8).await;
         r.put(self.prog.put, 1.0).await;
         self.stop(&r).await;
-        self.rests_with(&r, ("Theta", 11.8)).await;
-        assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
+        r.rests().await;
         assert!(self.at(&r) < 11.7, "{}", r.shown());
+        self.unless_lost(&r, ("Theta", 11.8)).await;
+        assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
         self.stays(&r).await;
         self.put_to(&r, 11.8).await;
     }
@@ -4775,7 +4900,7 @@ impl Scene {
         let go = async |degrees: f64| {
             self.request(r, degrees).await;
             r.idle().await;
-            self.put_to(r, degrees).await;
+            self.quickly(r, self.put_to(r, degrees)).await;
             r.of_motors("VAL")
         };
         let there = go(11.0).await;
@@ -4806,46 +4931,37 @@ impl Scene {
     }
 
     /// Put, and STOP of the last motor while the program is held in the drive,
-    /// longer each time until it has heard of it there. The STOPs of each motor.
+    /// which hears of it there. The STOPs of each motor.
     async fn pressed_in_the_drive(
         &self,
         r: &Rig,
         hold: &Mutex<Option<Hold>>,
         degrees: f64,
     ) -> Vec<usize> {
-        let mut hearing = Duration::from_millis(40);
-        loop {
-            assert!(hearing < Duration::from_secs(4), "{}", r.shown());
-            self.request(r, 10.0).await;
-            r.idle().await;
-            self.put_to(r, 10.0).await;
-            self.request(r, degrees).await;
-            r.idle().await;
-            let last = self.prog.motors.len() - 1;
-            self.starts_in(r, last, SLOWLY).await;
-            let mut stops = Stops::of(r).await;
-            let go = self.hold(r, hold, "move");
-            r.put(self.prog.put, 1.0).await;
-            r.until("the motors sent", |_| hold.lock().unwrap().is_none())
-                .await;
-            r.put(&format!("{}.STOP", self.prog.motors.last().unwrap()), 1.0)
-                .await;
-            // not-a-wait: the way of the event to the program, longer each time.
-            task::sleep(hearing).await;
-            hearing *= 4;
-            drop(go);
-            self.rests_with(r, ("Theta", degrees)).await;
-            self.starts_in(r, last, AT_ONCE).await;
-            if r.s(self.prog.msg1) == "Move stopped, new request not done" {
-                return stops.so_far();
-            }
-        }
+        self.request(r, degrees).await;
+        r.idle().await;
+        let last = self.prog.motors.len() - 1;
+        self.starts_in(r, last, SLOWLY).await;
+        let mut stops = Stops::of(r).await;
+        let go = self.hold(r, hold, "move");
+        r.put(self.prog.put, 1.0).await;
+        r.until("the motors sent", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.put(&format!("{}.STOP", self.prog.motors[last]), 1.0)
+            .await;
+        r.told().await;
+        drop(go);
+        self.rests_with(r, ("Theta", degrees)).await;
+        self.starts_in(r, last, AT_ONCE).await;
+        let told = r.s(self.prog.msg1);
+        assert_eq!(told, "Move stopped, new request not done", "{}", r.shown());
+        stops.so_far()
     }
 
     /// Pressed on a motor that has taken its setpoint: it stops by that, and the
     /// others go on, as in C.
     async fn a_stop_in_the_drive(self) {
-        let (r, hold) = self.start_held_by(&self.put1()).await;
+        let (r, hold) = self.start_held_by(self.prog.put).await;
         r.ready(0.0).await;
         let there = self.crawls(&r).await;
         let told = self.pressed_in_the_drive(&r, &hold, 11.0).await;
@@ -4860,13 +4976,13 @@ impl Scene {
         self.assert_only_this_one_stopped(&r, there.len() - 1, &there);
         self.stays(&r).await;
         self.assert_shown(&r, self.energy(&r, 11.0));
-        self.put_to(&r, 11.0).await;
+        self.quickly(&r, self.put_to(&r, 11.0)).await;
     }
 
     /// The motors are sent where they stand: no STOP hits the next move, and the
     /// others get none.
     async fn a_stop_in_a_drive_to_where_it_stands(self) {
-        let (r, hold) = self.start_held_by(&self.put1()).await;
+        let (r, hold) = self.start_held_by(self.prog.put).await;
         r.ready(0.0).await;
         self.crawls(&r).await;
         let told = self.pressed_in_the_drive(&r, &hold, 10.0).await;
@@ -4900,7 +5016,7 @@ impl Scene {
         let here = r.of_motors("RBV");
         self.request(r, 11.0).await;
         r.idle().await;
-        self.put_to(r, 11.0).await;
+        self.quickly(r, self.put_to(r, 11.0)).await;
         let there = r.of_motors("VAL");
         self.put_to(r, 11.0).await;
         assert_eq!(r.of_motors("VAL"), there, "sent elsewhere; {}", r.shown());
@@ -4995,12 +5111,15 @@ impl Scene {
         r.rests().await;
         self.starts_in(&r, last, AT_ONCE).await;
         self.assert_stopped_where_it_slipped(&r, &there, &mut stops);
-        if next == 11.0 {
-            self.put_to(&r, next).await;
-        } else {
-            let moving = self.sent_to(&r, next).await;
-            self.at_when_done(&r, moving, next).await;
-        }
+        self.quickly(&r, async {
+            if next == 11.0 {
+                self.put_to(&r, next).await;
+            } else {
+                let moving = self.sent_to(&r, next).await;
+                self.at_when_done(&r, moving, next).await;
+            }
+        })
+        .await;
     }
 
     #[cfg(tokio_backend)]
@@ -5053,16 +5172,17 @@ impl Scene {
         task::sleep(hearing).await;
         line.pass_on();
         let shown = typed_behind.unwrap_or(11.0);
-        self.rests_with(&r, ("Theta", shown)).await;
+        r.rests().await;
+        self.assert_only_this_one_stopped(&r, last, &there);
+        self.unless_lost(&r, ("Theta", shown)).await;
         self.starts_in(&r, last, AT_ONCE).await;
         self.assert_told_of_the_stop(&r, 1.0);
-        self.assert_only_this_one_stopped(&r, last, &there);
         let mut told = vec![0; self.prog.motors.len()];
         told[last] = 2;
         assert_eq!(stops.so_far(), told, "{}", r.shown());
         self.stays(&r).await;
         self.assert_shown(&r, self.energy(&r, shown));
-        self.put_to(&r, shown).await;
+        self.quickly(&r, self.put_to(&r, shown)).await;
         assert_eq!(stops.so_far(), told, "{}", r.shown());
     }
 
@@ -5121,16 +5241,17 @@ impl Scene {
         // not-a-wait: STOP and the VAL it set back are told before ours arrives.
         task::sleep(EVENT_LAG).await;
         line.pass_on();
-        self.rests_with(&r, ("Theta", 11.0)).await;
+        r.rests().await;
+        self.assert_only_this_one_stopped(&r, last, &there);
+        self.unless_lost(&r, ("Theta", 11.0)).await;
         self.starts_in(&r, last, AT_ONCE).await;
         self.assert_told_of_the_stop(&r, 1.0);
-        self.assert_only_this_one_stopped(&r, last, &there);
         let mut told = vec![0; self.prog.motors.len()];
         told[last] = 2;
         assert_eq!(stops.so_far(), told, "{}", r.shown());
         self.stays(&r).await;
         self.assert_shown(&r, self.energy(&r, 11.0));
-        self.put_to(&r, 11.0).await;
+        self.quickly(&r, self.put_to(&r, 11.0)).await;
     }
 
     /// The motor has taken its setpoint and stops by the press itself: it gets
@@ -5160,7 +5281,7 @@ impl Scene {
         told[last] = 1;
         assert_eq!(stops.so_far(), told, "{}", r.shown());
         assert_eq!(r.s(self.prog.msg1), said, "{}", r.shown());
-        self.put_to(&r, 11.0).await;
+        self.quickly(&r, self.put_to(&r, 11.0)).await;
         assert_eq!(stops.so_far(), told, "{}", r.shown());
     }
 
@@ -5184,8 +5305,11 @@ impl Scene {
             .await;
         line.pass_on();
         r.rests().await;
-        let moving = self.sent_to(&r, 11.0).await;
-        self.at_when_done(&r, moving, 11.0).await;
+        self.quickly(&r, async {
+            let moving = self.sent_to(&r, 11.0).await;
+            self.at_when_done(&r, moving, 11.0).await;
+        })
+        .await;
         let mut others = stops.so_far();
         others.remove(last);
         assert_eq!(others, vec![0; others.len()], "{}", r.shown());
@@ -5225,7 +5349,7 @@ impl Scene {
 
     /// STOP is pressed on another motor than the one that refuses, which is told.
     async fn a_refusal_and_a_stop_in_the_drive(self) {
-        let (r, hold) = self.start_held_by(&self.put1()).await;
+        let (r, hold) = self.start_held_by(self.prog.put).await;
         let [first, .., last] = self.prog.motors else {
             unreachable!()
         };
@@ -5238,8 +5362,7 @@ impl Scene {
         r.until("the motors sent", |_| hold.lock().unwrap().is_none())
             .await;
         r.put(&format!("{last}.STOP"), 1.0).await;
-        // not-a-wait: the way of the event to the program, which is held.
-        task::sleep(Duration::from_millis(300)).await;
+        r.told().await;
         drop(go);
         self.refused(&r, 11.0).await;
         r.put(&format!("{first}.DISP"), 0.0).await;
@@ -5329,6 +5452,8 @@ impl Scene {
 
 /// Names the file in which a case tells [`rounds`] how it went.
 const ROUNDS: &str = "MONO_MOVES_ROUNDS";
+/// Names the program whose case a process runs.
+const PROGRAM: &str = "MONO_MOVES_PROGRAM";
 const LOST: &str = "lost ";
 const PASSED: &str = "passed ";
 
@@ -5344,56 +5469,88 @@ fn left<'a>(orders: &'a [&'a str]) -> &'a [&'a str] {
     &orders[told.matches(PASSED).count()..]
 }
 
-/// A case in a process of its own, for a program without option `r` runs once
-/// in a process, and in another while [`Scene::unless_lost`] ends it. What is
-/// lost 5 times at a stretch is not lost by chance.
-fn rounds<T>(rerun: impl Fn((&'static str, String)) -> Option<T>) -> Option<T> {
+type Told = Vec<(&'static str, String)>;
+
+/// Each program's case in a process of its own, for a program without option
+/// `r` runs once in a process, and all of them at the same time: they mostly
+/// wait. In its process, the program's name and what `rerun` gives.
+fn side_by_side<T: Send>(
+    programs: &[&'static str],
+    rerun: fn(Told) -> Option<T>,
+) -> Option<(String, T)> {
+    if let Ok(program) = std::env::var(PROGRAM) {
+        return rerun(Vec::new()).map(|given| (program, given));
+    }
+    // A child is told its test by the name of the thread that starts it.
+    let test = std::thread::current().name().unwrap().to_owned();
+    std::thread::scope(|s| {
+        let case = |&program| {
+            let thread = std::thread::Builder::new().name(test.clone());
+            let run = thread.spawn_scoped(s, move || rounds(program, rerun));
+            (program, run.unwrap())
+        };
+        let runs: Vec<_> = programs.iter().map(case).collect();
+        let ended = runs.into_iter().map(|(program, run)| (program, run.join()));
+        let failed: Vec<_> = ended.filter_map(|(p, end)| end.err().map(|_| p)).collect();
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    });
+    None
+}
+
+/// Ends the case, and [`rounds`] makes another. What happens `at_most` times at a
+/// stretch does not happen by chance.
+fn another_round(at_most: usize) -> ! {
+    let told = std::fs::read_to_string(std::env::var_os(ROUNDS).unwrap()).unwrap();
+    assert!(!told.ends_with(&LOST.repeat(at_most - 1)), "{told}");
+    tell(LOST);
+    std::process::exit(0);
+}
+
+/// Another round in another process while the case ends in [`another_round`].
+fn rounds<T>(program: &str, rerun: fn(Told) -> Option<T>) {
     let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     let told = || std::fs::read_to_string(&file).unwrap();
     loop {
         let before = told();
-        let child = rerun((ROUNDS, file.to_str().unwrap().to_owned()));
+        let vars = [(PROGRAM, program), (ROUNDS, file.to_str().unwrap())];
+        rerun(vars.map(|(name, value)| (name, value.to_owned())).into());
         let now = told();
         if now == before || !now.ends_with(LOST) {
-            return child;
+            return;
         }
-        assert!(!now.ends_with(&LOST.repeat(5)), "{now}");
     }
 }
 
-/// Each case in [`rounds`].
-macro_rules! cases {
-    ($($(#[$attr:meta])* $name:ident: $case:expr;)*) => {$(
+/// `$name { [$program ..] scene => case; }`: a test of the programs' cases.
+macro_rules! scenes {
+    ($rerun:expr, $ports:tt; $($name:ident {
+        $([$($program:ident)+] $scene:ident => $case:expr;)+
+    })*) => {$(
         #[epics_base_rs::epics_test]
-        $(#[$attr])*
         async fn $name() {
-            let rerun = |told| (!own_process::rerun_holding(|| ((), vec![told]))).then_some(());
-            if rounds(rerun).is_some() {
-                $case.await;
+            let programs = [$($(stringify!($program),)+)+];
+            if let Some((program, $ports)) = side_by_side(&programs, $rerun) {
+                match program.as_str() {
+                    $($(stringify!($program) => {
+                        let $scene = $program();
+                        $case.await;
+                    })+)+
+                    _ => unreachable!("{program}"),
+                }
             }
         }
     )*};
 }
 
-/// The same for a case with the motors in an IOC of their own, on the ports
-/// that `rerun` holds.
-macro_rules! remote_cases {
-    ($rerun:expr; $($name:ident: $scene:expr, $case:ident;)*) => {$(
-        #[epics_base_rs::epics_test]
-        async fn $name() {
-            if let Some(ports) = rounds($rerun) {
-                $scene.$case(ports).await;
-            }
-        }
-    )*};
+fn alone(told: Told) -> Option<()> {
+    (!own_process::rerun_holding(|| ((), told))).then_some(())
 }
 
-/// Two ports for servers, the first `N` of which a client searches.
-fn on_two_ports<const N: usize>(told: (&'static str, String)) -> Option<[u16; 2]> {
+fn on_two_ports<const N: usize>(told: Told) -> Option<[u16; 2]> {
     let port = named_port::HeldPort::tcp_and_udp;
     named_port::rerun_holding_ports([port, port], |ports| {
         let mut vars = own_process::ca_search(*ports.first_chunk::<N>().unwrap());
-        vars.push(told);
+        vars.extend(told);
         vars
     })
 }
@@ -5416,686 +5573,562 @@ fn hr() -> Scene {
     scene(&HR, hr_axes())
 }
 
-cases! {
-    kohzu_a_switch_met_stops_all_once: kohzu().a_switch_met_stops_all_once();
-    kohzu_a_switch_met_by_its_own_record: kohzu().a_switch_met_by_its_own_record_stops_all_once();
-    kohzu_its_own_record_leaves_the_switch: kohzu().its_own_record_drives_it_off();
-    kohzu_a_new_energy_leaves_the_switch: kohzu().a_new_energy_drives_it_off();
-    kohzu_a_new_energy_further_in: kohzu().a_new_energy_further_in_ends_the_same_way();
-    kohzu_a_new_energy_refused_at_the_switch: kohzu().a_new_energy_further_in_refused_at_once();
-    kohzu_a_bouncing_switch: kohzu().a_bouncing_switch_stops_all_once();
-    kohzu_two_switches: kohzu().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
-    kohzu_a_switch_left_and_met_again: kohzu().a_switch_left_and_met_again_counts();
+scenes! {
+    alone, ();
+    a_switch_met_stops_all_once { [kohzu kohzu_soft ml_mono hr] s => s.a_switch_met_stops_all_once(); }
+    a_switch_met_by_its_own_record { [kohzu kohzu_soft ml_mono hr] s => s.a_switch_met_by_its_own_record_stops_all_once(); }
+    its_own_record_leaves_the_switch { [kohzu kohzu_soft ml_mono hr] s => s.its_own_record_drives_it_off(); }
+    a_new_energy_leaves_the_switch { [kohzu kohzu_soft ml_mono hr] s => s.a_new_energy_drives_it_off(); }
+    a_new_energy_further_in { [kohzu kohzu_soft ml_mono hr] s => s.a_new_energy_further_in_ends_the_same_way(); }
+    a_new_energy_refused_at_the_switch { [kohzu kohzu_soft ml_mono hr] s => s.a_new_energy_further_in_refused_at_once(); }
+    a_bouncing_switch { [kohzu kohzu_soft ml_mono hr] s => s.a_bouncing_switch_stops_all_once(); }
+    two_switches {
+        [kohzu kohzu_soft ml_mono] s => s.two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
+        [hr] s => s.two_switches_stop_all_once("Theta 2 motor hit a limit switch !", 210_000.0, 220_000.0);
+    }
+    a_switch_left_and_met_again { [kohzu kohzu_soft ml_mono hr] s => s.a_switch_left_and_met_again_counts(); }
 
-    kohzu_soft_a_switch_met_stops_all_once: kohzu_soft().a_switch_met_stops_all_once();
-    kohzu_soft_a_switch_met_by_its_own_record: kohzu_soft().a_switch_met_by_its_own_record_stops_all_once();
-    kohzu_soft_its_own_record_leaves_the_switch: kohzu_soft().its_own_record_drives_it_off();
-    kohzu_soft_a_new_energy_leaves_the_switch: kohzu_soft().a_new_energy_drives_it_off();
-    kohzu_soft_a_new_energy_further_in: kohzu_soft().a_new_energy_further_in_ends_the_same_way();
-    kohzu_soft_a_new_energy_refused_at_the_switch: kohzu_soft().a_new_energy_further_in_refused_at_once();
-    kohzu_soft_a_bouncing_switch: kohzu_soft().a_bouncing_switch_stops_all_once();
-    kohzu_soft_two_switches: kohzu_soft().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
-    kohzu_soft_a_switch_left_and_met_again: kohzu_soft().a_switch_left_and_met_again_counts();
+    a_motor_that_settles { [hr] s => s.free().a_motor_that_settles(); }
 
-    ml_mono_a_switch_met_stops_all_once: ml_mono().a_switch_met_stops_all_once();
-    ml_mono_a_switch_met_by_its_own_record: ml_mono().a_switch_met_by_its_own_record_stops_all_once();
-    ml_mono_its_own_record_leaves_the_switch: ml_mono().its_own_record_drives_it_off();
-    ml_mono_a_new_energy_leaves_the_switch: ml_mono().a_new_energy_drives_it_off();
-    ml_mono_a_new_energy_further_in: ml_mono().a_new_energy_further_in_ends_the_same_way();
-    ml_mono_a_new_energy_refused_at_the_switch: ml_mono().a_new_energy_further_in_refused_at_once();
-    ml_mono_a_bouncing_switch: ml_mono().a_bouncing_switch_stops_all_once();
-    ml_mono_two_switches: ml_mono().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
-    ml_mono_a_switch_left_and_met_again: ml_mono().a_switch_left_and_met_again_counts();
+    the_first_motor_ends_last {
+        [kohzu kohzu_soft ml_mono] s => s.free().motors_that_end_one_by_one("M:z", "M:th");
+        [hr] s => s.free().slow_phi_2().motors_that_end_one_by_one("M:p1", "M:p2");
+    }
+    the_first_motor_ends_first {
+        [kohzu kohzu_soft ml_mono] s => s.free().motors_that_end_one_by_one("M:th", "M:z");
+        [hr] s => s.free().slow_phi_2().motors_that_end_one_by_one("M:p2", "M:p1");
+    }
 
-    hr_a_switch_met_stops_all_once: hr().a_switch_met_stops_all_once();
-    hr_a_switch_met_by_its_own_record: hr().a_switch_met_by_its_own_record_stops_all_once();
-    hr_its_own_record_leaves_the_switch: hr().its_own_record_drives_it_off();
-    hr_a_new_energy_leaves_the_switch: hr().a_new_energy_drives_it_off();
-    hr_a_new_energy_further_in: hr().a_new_energy_further_in_ends_the_same_way();
-    hr_a_new_energy_refused_at_the_switch: hr().a_new_energy_further_in_refused_at_once();
-    hr_a_bouncing_switch: hr().a_bouncing_switch_stops_all_once();
-    hr_two_switches: hr().two_switches_stop_all_once("Theta 2 motor hit a limit switch !", 210_000.0, 220_000.0);
-    hr_a_switch_left_and_met_again: hr().a_switch_left_and_met_again_counts();
+    a_put_where_two_stand { [kohzu kohzu_soft ml_mono] s => s.free().a_put_where_others_stand(); }
+    a_put_where_one_stands { [hr] s => s.free().a_put_where_others_stand(); }
 
-    hr_a_motor_that_settles: hr().free().a_motor_that_settles();
+    a_limit_the_motor_alone_sees { [kohzu kohzu_soft ml_mono hr] s => s.free().a_limit_the_motor_alone_sees(); }
 
-    kohzu_the_first_motor_ends_last: kohzu().free().motors_that_end_one_by_one("M:z", "M:th");
-    kohzu_the_first_motor_ends_first: kohzu().free().motors_that_end_one_by_one("M:th", "M:z");
-    kohzu_soft_the_first_motor_ends_last: kohzu_soft().free().motors_that_end_one_by_one("M:z", "M:th");
-    kohzu_soft_the_first_motor_ends_first: kohzu_soft().free().motors_that_end_one_by_one("M:th", "M:z");
-    ml_mono_the_first_motor_ends_last: ml_mono().free().motors_that_end_one_by_one("M:z", "M:th");
-    ml_mono_the_first_motor_ends_first: ml_mono().free().motors_that_end_one_by_one("M:th", "M:z");
-    hr_the_first_motor_ends_last: hr().free().motors_that_end_one_by_one("M:p1", "M:p2");
-    hr_the_first_motor_ends_first: hr().free().motors_that_end_one_by_one("M:p2", "M:p1");
+    the_first_motor_refuses {
+        [kohzu kohzu_soft ml_mono] s => s.free().a_disabled_motor("M:th");
+        [hr] s => s.free().a_disabled_motor("M:p2");
+    }
+    the_last_motor_refuses {
+        [kohzu kohzu_soft ml_mono] s => s.free().a_disabled_motor("M:z");
+        [hr] s => s.free().a_disabled_motor("M:p1");
+    }
 
-    kohzu_a_put_where_two_stand: kohzu().free().a_put_where_others_stand();
-    kohzu_soft_a_put_where_two_stand: kohzu_soft().free().a_put_where_others_stand();
-    ml_mono_a_put_where_two_stand: ml_mono().free().a_put_where_others_stand();
-    hr_a_put_where_one_stands: hr().free().a_put_where_others_stand();
+    a_typed_energy_drawn_in {
+        [kohzu ml_mono] s => s.free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
+        [hr] s => s.free().a_typed_energy_drawn_in(&[("M:HR1_thetaMax", 12.0)]);
+    }
+    a_typed_energy_past_a_new_limit { [kohzu_soft] s => s.free().a_typed_energy_past_a_new_limit(); }
+    a_typed_energy_drawn_in_by_theta2 { [ml_mono] s => s.free().a_typed_energy_drawn_in(&[("M:th2.HLM", 12.0)]); }
+    a_typed_energy_drawn_in_by_phi1 { [hr] s => s.free().a_typed_energy_drawn_in(&[("M:p1.HLM", 210_000.0)]); }
+    a_typed_energy_drawn_in_to_a_rounded_limit { [hr] s => s.free().a_typed_energy_drawn_in(&[("M:HR1_phi1OffAO", 0.1), ("M:HR1_worldOffAO", 1_000.0), ("M:p1.HLM", 206_500.0)]); }
+    a_typed_energy_drawn_in_by_the_world { [hr] s => s.free().limits("p1", 10_000.0, 250_000.0).a_typed_energy_drawn_in(&[("M:HR1_worldOffAO", -10_000.0)]); }
+    a_typed_energy_drawn_in_by_a_world_tweak { [hr] s => s.free().limits("p1", 10_000.0, 250_000.0).a_typed_energy_drawn_in(&[("M:HR1_worldTweakAI", 10_000.0), ("M:HR1_worldDecBO", 1.0)]); }
+    a_typed_theta1_drawn_in { [hr] s => s.free().a_typed_angle_drawn_in(0); }
+    a_typed_theta2_drawn_in { [hr] s => s.free().a_typed_angle_drawn_in(1); }
+    a_pair_drawn_in_stays_tuned { [hr] s => s.free().a_pair_drawn_in_stays_tuned(); }
+    a_new_geometry_draws_in { [hr] s => s.free().a_new_geometry_draws_in(); }
+    a_new_crystal_mode_draws_in { [hr] s => s.free().a_new_crystal_mode_draws_in(); }
+    theta_1_and_2_after_theta_1_only { [hr] s => s.free().a_crystal_mode_with_both_again(1.0); }
+    rock_theta_2_after_theta_1_only { [hr] s => s.free().a_crystal_mode_with_both_again(2.0); }
+    theta_1_and_2_after_theta_1_only_in_set_mode { [hr] s => s.free().a_crystal_mode_in_set_mode(); }
+    a_new_geometry_with_nothing_drawn_in { [hr] s => s.free().a_new_geometry_with_nothing_drawn_in(); }
 
-    kohzu_a_limit_the_motor_alone_sees: kohzu().free().a_limit_the_motor_alone_sees();
-    kohzu_soft_a_limit_the_motor_alone_sees: kohzu_soft().free().a_limit_the_motor_alone_sees();
-    ml_mono_a_limit_the_motor_alone_sees: ml_mono().free().a_limit_the_motor_alone_sees();
-    hr_a_limit_the_motor_alone_sees: hr().free().a_limit_the_motor_alone_sees();
+    a_z_limit_drawn_in { [kohzu kohzu_soft ml_mono] s => s.free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits"); }
+    a_y_limit_drawn_in { [kohzu kohzu_soft] s => s.free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits"); }
+    an_energy_at_its_highest { [kohzu_soft] s => s.free().an_energy_at_its_limit("LLM", 8.7548); }
+    an_energy_at_its_lowest { [kohzu_soft] s => s.free().an_energy_at_its_limit("HLM", 17.2134); }
+    an_energy_at_its_highest_after_a_stop { [kohzu_soft] s => s.free().an_energy_at_its_limit_after_a_stop("LLM", 9.1); }
+    an_energy_at_its_lowest_after_a_stop { [kohzu_soft] s => s.free().an_energy_at_its_limit_after_a_stop("HLM", 12.1); }
+    a_refused_energy_at_a_limit { [kohzu_soft] s => s.free().a_refused_energy_goes_back_to_a_limit(17.2134, 17.2134); }
+    a_refused_energy_past_a_limit { [kohzu_soft] s => s.free().a_refused_energy_goes_back_to_a_limit(17.2134, 16.0); }
+    a_limit_drawn_in { [hr] s => s.free().a_limit_drawn_in("M:p2.HLM", 210_000.0, "Phi 2 will exceed soft limits"); }
+    a_z_out_of_its_limits { [ml_mono] s => s.free().limits("z", -500.0, 110.0).a_z_out_of_its_limits(); }
+    a_frozen_z_out_of_its_limits { [ml_mono] s => s.free().limits("z", -500.0, 110.0).a_frozen_z_out_of_its_limits(); }
+    a_theta2_that_ends_at_8 { [ml_mono] s => s.free().limits("th2", 8.0, 90.0).a_theta2_that_ends_at_8(); }
+    motors_without_limits { [ml_mono] s => s.free().motors_without_limits(); }
 
-    kohzu_the_first_motor_refuses: kohzu().free().a_disabled_motor("M:th");
-    kohzu_the_last_motor_refuses: kohzu().free().a_disabled_motor("M:z");
-    kohzu_soft_the_first_motor_refuses: kohzu_soft().free().a_disabled_motor("M:th");
-    kohzu_soft_the_last_motor_refuses: kohzu_soft().free().a_disabled_motor("M:z");
-    ml_mono_the_first_motor_refuses: ml_mono().free().a_disabled_motor("M:th");
-    ml_mono_the_last_motor_refuses: ml_mono().free().a_disabled_motor("M:z");
-    hr_the_first_motor_refuses: hr().free().a_disabled_motor("M:p2");
-    hr_the_last_motor_refuses: hr().free().a_disabled_motor("M:p1");
+    a_request_in_a_move { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_in_a_move(); }
+    a_request_after_a_lattice_change { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_after_a_lattice_change(); }
+    a_request_in_a_manual_move { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_in_a_manual_move(false); }
+    a_put_in_the_move_for_its_request { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_in_a_manual_move(true); }
+    put_goes_back_behind_the_motors { [kohzu kohzu_soft ml_mono hr] s => s.free().put_goes_back_behind_the_motors(); }
+    an_energy_then_put {
+        [kohzu] s => s.free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put"]);
+        [kohzu_soft] s => s.free().one_put_for_all("M:m:ThetaSet", &["energy", "Put"]);
+        [ml_mono] s => s.free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put"]);
+        [hr] s => s.free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put"]);
+    }
+    put_then_an_energy {
+        [kohzu] s => s.free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "energy"]);
+        [kohzu_soft] s => s.free().one_put_for_all("M:m:ThetaSet", &["Put", "energy"]);
+        [ml_mono] s => s.free().one_put_for_all("M:ml_monoThetaSet", &["Put", "energy"]);
+        [hr] s => s.free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "energy"]);
+    }
+    a_lattice_an_energy_then_put {
+        [kohzu] s => s.free().one_put_for_all("M:KohzuThetaSetAO", &["lattice", "energy", "Put"]);
+        [kohzu_soft] s => s.free().one_put_for_all("M:m:ThetaSet", &["lattice", "energy", "Put"]);
+        [ml_mono] s => s.free().one_put_for_all("M:ml_monoThetaSet", &["lattice", "energy", "Put"]);
+        [hr] s => s.free().one_put_for_all("M:HR1_phi1SetAO", &["lattice", "energy", "Put"]);
+    }
+    an_energy_behind_an_energy {
+        [kohzu] s => s.free().an_energy_behind_an_energy("M:KohzuPutMoving");
+        [kohzu_soft] s => s.free().an_energy_behind_an_energy("M:m:PutMoving");
+        [ml_mono] s => s.free().an_energy_behind_an_energy("M:ml_monoPutMoving");
+        [hr] s => s.free().an_energy_behind_an_energy("M:HR1_PutMoving");
+    }
+    an_energy_put_then_auto {
+        [kohzu] s => s.free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put", "Auto"]);
+        [kohzu_soft] s => s.free().one_put_for_all("M:m:ThetaSet", &["energy", "Put", "Auto"]);
+        [ml_mono] s => s.free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put", "Auto"]);
+        [hr] s => s.free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put", "Auto"]);
+    }
+    put_auto_then_an_energy {
+        [kohzu] s => s.free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "Auto", "energy"]);
+        [kohzu_soft] s => s.free().one_put_for_all("M:m:ThetaSet", &["Put", "Auto", "energy"]);
+        [ml_mono] s => s.free().one_put_for_all("M:ml_monoThetaSet", &["Put", "Auto", "energy"]);
+        [hr] s => s.free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "Auto", "energy"]);
+    }
+    an_energy_while_put_waits { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_while_put_waits(); }
+    a_put_with_a_dithering_encoder {
+        [kohzu] s => s.free().a_put_with_a_dithering_encoder("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().a_put_with_a_dithering_encoder("M:m:ThetaSet");
+        [ml_mono] s => s.free().a_put_with_a_dithering_encoder("M:ml_monoThetaSet");
+        [hr] s => s.free().a_put_with_a_dithering_encoder("M:HR1_phi1SetAO");
+    }
+    a_put_behind_theta_with_a_dithering_encoder { [kohzu kohzu_soft ml_mono] s => s.free().a_put_behind_theta_with_a_dithering_encoder(); }
+    a_put_in_a_stream_of_energies { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_in_a_stream_of_energies(); }
+    a_tweak_then_put {
+        [kohzu] s => s.free().a_tweak_then_put("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+        [ml_mono] s => s.free().a_tweak_then_put("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+        [hr] s => s.free().a_tweak_then_put("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    }
+    an_offset_then_put {
+        [kohzu] s => s.free().an_offset_then_put("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
+        [kohzu_soft] s => s.free().an_offset_then_put("M:m:ThetaSet", "M:m:yOffset");
+        [ml_mono] s => s.free().an_offset_then_put("M:ml_monoThetaSet", "M:ml_mono_yOffset");
+    }
+    an_energy_typed_in_a_refused_pass {
+        [kohzu] s => s.free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:KohzuThetaSetAO", false);
+        [kohzu_soft] s => s.free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:m:ThetaSet", false);
+    }
+    an_energy_typed_in_a_refused_pass_in_auto {
+        [kohzu] s => s.free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:KohzuThetaSetAO", true);
+        [kohzu_soft] s => s.free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:m:ThetaSet", true);
+    }
+    a_refused_energy_behind_a_good_one {
+        [kohzu] s => s.free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:m:ThetaSet");
+    }
+    the_speeds_after_a_refusal {
+        [kohzu] s => s.free().limits("z", -500.0, 110.0).the_speeds_after_a_refusal("M:KohzuThetaSetAO", "M:KohzuSpeedCtrl");
+        [kohzu_soft] s => s.free().limits("z", -500.0, 110.0).the_speeds_after_a_refusal("M:m:ThetaSet", "M:m:SpeedCtrl");
+    }
+    a_put_in_a_stream_of_tweaks {
+        [kohzu] s => s.free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:BraggEIncBO", [1.0, 1.0]);
+        [ml_mono] s => s.free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_monoEInc", [1.0, 1.0]);
+        [hr] s => s.free().a_put_in_a_stream_of("M:HR1_phi1SetAO", "M:HR1_EIncBO", [1.0, 1.0]);
+    }
+    a_put_in_a_stream_of_offsets {
+        [kohzu] s => s.free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO", [17.4999999, 17.5]);
+        [kohzu_soft] s => s.free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
+        [ml_mono] s => s.free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_mono_yOffset", [34.9, 35.0]);
+    }
+    a_put_in_the_start { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_in_the_start(); }
+    a_put_and_a_stop_in_the_start {
+        [kohzu] s => s.free().a_stop_in_the_start(KOHZU.msg2, KOHZU.put, 1.0);
+        [ml_mono] s => s.free().a_stop_in_the_start("M:ml_monoThetaSet", ML.put, 0.95);
+    }
+    a_put_and_a_stop_before_the_first_look {
+        [kohzu] s => s.free().a_stop_in_the_start(KOHZU.ack, KOHZU.put, 1.0);
+        [kohzu_soft] s => s.free().a_stop_in_the_start(SOFT.ack, SOFT.put, 1.0);
+        [ml_mono] s => s.free().a_stop_in_the_start(ML.ack, ML.put, 0.95);
+        [hr] s => s.free().a_stop_in_the_start(HR.ack, HR.put, 0.95);
+    }
+    a_stop_while_the_start_waits {
+        [kohzu kohzu_soft] s => s.free().a_stop_while_the_start_waits(None, false);
+        [ml_mono] s => s.free().a_stop_while_the_start_waits(Some(0.95), false);
+        [hr] s => s.free().a_stop_while_the_start_waits(Some(1.05), false);
+    }
+    a_put_and_a_stop_while_the_start_waits {
+        [kohzu kohzu_soft] s => s.free().a_stop_while_the_start_waits(None, true);
+        [ml_mono] s => s.free().a_stop_while_the_start_waits(Some(0.95), true);
+        [hr] s => s.free().a_stop_while_the_start_waits(Some(1.05), true);
+    }
+    a_tweak_in_a_stream_of_energies {
+        [kohzu] s => s.free().a_tweak_in_a_stream_of_energies("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+        [ml_mono] s => s.free().a_tweak_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+        [hr] s => s.free().a_tweak_in_a_stream_of_energies("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    }
+    an_offset_in_a_stream_of_energies {
+        [kohzu] s => s.free().an_offset_in_a_stream_of_energies("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
+        [kohzu_soft] s => s.free().an_offset_in_a_stream_of_energies("M:m:ThetaSet", "M:m:yOffset");
+        [ml_mono] s => s.free().an_offset_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_mono_yOffset");
+    }
+    a_count_in_a_refused_pass {
+        [kohzu] s => s.free().limits("z", -500.0, 110.0).a_count_in_a_refused_pass("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().limits("z", -500.0, 110.0).a_count_in_a_refused_pass("M:m:ThetaSet");
+    }
+    a_put_in_a_move_with_a_dithering_encoder { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_in_a_move_with_a_dithering_encoder(); }
+    a_stop_with_a_manual_put_waiting { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_with_a_manual_put_waiting(); }
+    a_lattice_change_in_a_move { [kohzu kohzu_soft ml_mono hr] s => s.free().a_lattice_change_in_a_move(); }
+    a_lattice_change_alone { [kohzu kohzu_soft ml_mono hr] s => s.free().a_lattice_change_alone(); }
+    a_typed_energy_waits_for_put { [kohzu kohzu_soft ml_mono hr] s => s.free().a_typed_energy_waits_for_put(); }
+    speed_control_off_in_a_move {
+        [kohzu] s => s.free().speed_control_off_in_a_move("M:KohzuSpeedCtrl");
+        [kohzu_soft] s => s.free().speed_control_off_in_a_move("M:m:SpeedCtrl");
+    }
+    speed_control_on_in_a_move {
+        [kohzu] s => s.free().speed_control_on_in_a_move("M:KohzuSpeedCtrl");
+        [kohzu_soft] s => s.free().speed_control_on_in_a_move("M:m:SpeedCtrl");
+    }
+    a_stop_with_a_request_waiting { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_with_a_request_waiting(); }
+    a_new_request_after_the_held_one { [kohzu kohzu_soft ml_mono hr] s => s.free().a_new_request_after_the_held_one(); }
+    a_stop_with_no_request { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_with_no_request(); }
+    a_request_after_the_stop { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_after_the_stop(); }
+    a_put_before_the_stop { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_before_the_stop(); }
+    a_tweak_in_a_move {
+        [kohzu] s => s.free().a_tweak_in_a_move("M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+        [ml_mono] s => s.free().a_tweak_in_a_move("M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+        [hr] s => s.free().a_tweak_in_a_move("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    }
+    a_stop_with_a_tweak_waiting {
+        [kohzu] s => s.free().a_stop_with_a_tweak_waiting(11.0, "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+        [ml_mono] s => s.free().a_stop_with_a_tweak_waiting(11.0, "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+        [hr] s => s.free().a_stop_with_a_tweak_waiting(11.0, "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    }
+    a_stop_with_a_tweak_on_a_new_energy {
+        [kohzu] s => s.free().a_stop_with_a_tweak_waiting(10.8, "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+        [ml_mono] s => s.free().a_stop_with_a_tweak_waiting(10.8, "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+        [hr] s => s.free().a_stop_with_a_tweak_waiting(10.8, "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    }
+    a_stop_with_an_offset_waiting {
+        [kohzu] s => s.free().a_stop_with_a_setting_waiting("M:Kohzu_yOffsetAO", 0.1);
+        [kohzu_soft] s => s.free().a_stop_with_a_setting_waiting("M:m:yOffset", 0.1);
+        [ml_mono] s => s.free().a_stop_with_a_setting_waiting("M:ml_mono_yOffset", 0.1);
+    }
+    a_stop_with_a_lattice_waiting {
+        [kohzu] s => s.free().a_stop_with_a_setting_waiting("M:BraggAAO", 0.01);
+        [kohzu_soft] s => s.free().a_stop_with_a_setting_waiting("M:m:A", 0.01);
+        [ml_mono] s => s.free().a_stop_with_a_setting_waiting("M:ml_monoD", 0.1);
+        [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_A1AO", 0.01);
+    }
+    a_stop_with_a_soft_limit_waiting {
+        [kohzu kohzu_soft ml_mono] s => s.free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
+        [hr] s => s.free().a_stop_with_a_setting_waiting("M:p1.HLM", -1_000.0);
+    }
+    a_put_callback_in_a_move { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_callback_in_a_move(); }
+    a_put_callback_over_a_stop { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_callback_over_a_stop(); }
+    a_switch_met_with_a_request_waiting { [kohzu kohzu_soft ml_mono hr] s => s.a_switch_met_with_a_request_waiting(); }
+    a_refusal_with_a_request_waiting {
+        [kohzu] s => s.free().a_refusal_at_the_drive_with_a_request_waiting("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().a_refusal_at_the_drive_with_a_request_waiting("M:m:ThetaSet");
+        [ml_mono] s => s.free().a_refusal_at_the_drive_with_a_request_waiting("M:ml_monoThetaSet");
+        [hr] s => s.free().a_refusal_with_a_request_waiting();
+    }
+    a_same_value_again { [kohzu ml_mono hr] s => s.free().a_same_value_again(); }
+    a_stop_after_put_went_on { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_after_put_went_on(); }
+    a_same_value_after_a_stop {
+        [kohzu] s => s.free().a_same_value_after_a_stop_drives();
+        [ml_mono hr] s => s.free().a_same_value_after_a_stop();
+    }
+    a_new_soft_limit_after_a_stop { [kohzu kohzu_soft ml_mono hr] s => s.free().a_new_soft_limit_after_a_stop(); }
+    a_same_value_in_manual {
+        [kohzu] s => s.free().a_same_value_in_manual_waits_for_put();
+        [ml_mono hr] s => s.free().a_same_value_in_manual();
+    }
+    a_same_value_in_set_mode {
+        [kohzu] s => s.free().a_same_value_in_set_mode("M:KohzuUseSetBO");
+        [ml_mono] s => s.free().a_same_value_in_set_mode("M:ml_monoUseSet");
+        [hr] s => s.free().a_same_value_in_set_mode("M:HR1_UseSetBO");
+    }
+    a_scan { [kohzu kohzu_soft ml_mono hr] s => s.free().a_scan(); }
+    a_limit_under_theta { [kohzu kohzu_soft ml_mono] s => s.free().a_limit_under_the_motor_in_auto("M:th.HLM"); }
 
-    kohzu_a_typed_energy_drawn_in: kohzu().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
-    kohzu_soft_a_typed_energy_past_a_new_limit: kohzu_soft().free().a_typed_energy_past_a_new_limit();
-    ml_mono_a_typed_energy_drawn_in: ml_mono().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
-    ml_mono_a_typed_energy_drawn_in_by_theta2: ml_mono().free().a_typed_energy_drawn_in(&[("M:th2.HLM", 12.0)]);
-    hr_a_typed_energy_drawn_in: hr().free().a_typed_energy_drawn_in(&[("M:HR1_thetaMax", 12.0)]);
-    hr_a_typed_energy_drawn_in_by_phi1: hr().free().a_typed_energy_drawn_in(&[("M:p1.HLM", 210_000.0)]);
-    hr_a_typed_energy_drawn_in_to_a_rounded_limit: hr().free().a_typed_energy_drawn_in(&[("M:HR1_phi1OffAO", 0.1), ("M:HR1_worldOffAO", 1_000.0), ("M:p1.HLM", 206_500.0)]);
-    hr_a_typed_energy_drawn_in_by_the_world: hr().free().limits("p1", 10_000.0, 250_000.0).a_typed_energy_drawn_in(&[("M:HR1_worldOffAO", -10_000.0)]);
-    hr_a_typed_energy_drawn_in_by_a_world_tweak: hr().free().limits("p1", 10_000.0, 250_000.0).a_typed_energy_drawn_in(&[("M:HR1_worldTweakAI", 10_000.0), ("M:HR1_worldDecBO", 1.0)]);
-    hr_a_typed_theta1_drawn_in: hr().free().a_typed_angle_drawn_in(0);
-    hr_a_typed_theta2_drawn_in: hr().free().a_typed_angle_drawn_in(1);
-    hr_a_pair_drawn_in_stays_tuned: hr().free().a_pair_drawn_in_stays_tuned();
-    hr_a_new_geometry_draws_in: hr().free().a_new_geometry_draws_in();
-    hr_a_new_crystal_mode_draws_in: hr().free().a_new_crystal_mode_draws_in();
-    hr_theta_1_and_2_after_theta_1_only: hr().free().a_crystal_mode_with_both_again(1.0);
-    hr_rock_theta_2_after_theta_1_only: hr().free().a_crystal_mode_with_both_again(2.0);
-    hr_theta_1_and_2_after_theta_1_only_in_set_mode: hr().free().a_crystal_mode_in_set_mode();
-    hr_a_new_geometry_with_nothing_drawn_in: hr().free().a_new_geometry_with_nothing_drawn_in();
+    a_stop_with_a_negative_step { [kohzu_soft] s => s.free().a_stop_with_a_negative_step(); }
+    set_in_the_start { [kohzu_soft] s => s.free().set_in_the_start("M:m:UseSet"); }
+    auto_in_the_start { [kohzu_soft] s => s.free().auto_in_the_start("M:m:ThetaSet"); }
+    a_waited_wavelength_in_manual { [kohzu_soft] s => s.free().a_waited_wavelength_in_manual(0.8); }
+    a_wavelength_a_step_beside { [kohzu_soft] s => s.free().a_wavelength_a_step_beside(0.82); }
+    a_setpoint_processed_after_a_stop {
+        [kohzu_soft] s => s.free().a_setpoint_processed_after_a_stop(&["M:m:E", "M:m:Lambda", "M:m:Theta"]);
+        [ml_mono] s => s.free().a_setpoint_processed_after_a_stop(&["M:ml_monoE", "M:ml_monoLambda", "M:ml_monoTheta"]);
+        [hr] s => s.free().a_setpoint_processed_after_a_stop(&["M:HR1_EAO", "M:HR1_LambdaAO", "M:HR1_Theta1AO", "M:HR1_Theta2AO"]);
+    }
+    a_soft_motor_starts_again { [kohzu_soft] s => s.free().a_soft_motor_starts_again(); }
 
-    kohzu_a_z_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
-    kohzu_a_y_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
-    kohzu_soft_an_energy_at_its_highest: kohzu_soft().free().an_energy_at_its_limit("LLM", 8.7548);
-    kohzu_soft_an_energy_at_its_lowest: kohzu_soft().free().an_energy_at_its_limit("HLM", 17.2134);
-    kohzu_soft_an_energy_at_its_highest_after_a_stop: kohzu_soft().free().an_energy_at_its_limit_after_a_stop("LLM", 9.1);
-    kohzu_soft_an_energy_at_its_lowest_after_a_stop: kohzu_soft().free().an_energy_at_its_limit_after_a_stop("HLM", 12.1);
-    kohzu_soft_a_refused_energy_at_a_limit: kohzu_soft().free().a_refused_energy_goes_back_to_a_limit(17.2134, 17.2134);
-    kohzu_soft_a_refused_energy_past_a_limit: kohzu_soft().free().a_refused_energy_goes_back_to_a_limit(17.2134, 16.0);
-    kohzu_soft_a_z_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
-    kohzu_soft_a_y_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
-    ml_mono_a_z_limit_drawn_in: ml_mono().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
-    hr_a_limit_drawn_in: hr().free().a_limit_drawn_in("M:p2.HLM", 210_000.0, "Phi 2 will exceed soft limits");
-    ml_mono_a_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_z_out_of_its_limits();
-    ml_mono_a_frozen_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_frozen_z_out_of_its_limits();
-    ml_mono_a_theta2_that_ends_at_8: ml_mono().free().limits("th2", 8.0, 90.0).a_theta2_that_ends_at_8();
-    ml_mono_motors_without_limits: ml_mono().free().motors_without_limits();
+    a_request_and_put_in_the_start { [ml_mono] s => s.free().a_request_and_put_in_the_start("M:ml_monoThetaSet"); }
+    auto_and_a_stop_before_the_first_look {
+        [ml_mono] s => s.free().a_stop_in_the_start(ML.ack, ML.mode, 0.95);
+        [hr] s => s.free().a_stop_in_the_start(HR.ack, HR.mode, 0.95);
+    }
+    drawn_in_motors_arrive_together {
+        [kohzu] s => s.free().drawn_in_motors_arrive_together(Some("M:KohzuSpeedCtrl"));
+        [ml_mono] s => s.free().drawn_in_motors_arrive_together(None);
+    }
+    a_slow_theta2 { [ml_mono] s => s.free().motors_that_arrive_together(10.0, 0.5); }
+    a_fast_theta2 { [ml_mono] s => s.free().motors_that_arrive_together(10.0, 2.0); }
+    theta2_elsewhere { [ml_mono] s => s.free().motors_that_arrive_together(9.0, 1.0); }
+    a_stop_with_a_soft_limit_of_theta2_waiting { [ml_mono] s => s.free().a_stop_with_a_setting_waiting("M:th2.HLM", -5.0); }
+    a_site_that_reads_the_energy { [ml_mono hr] s => s.free().a_site_that_reads_the_energy(); }
+    a_limit_under_theta2 { [ml_mono] s => s.free().a_limit_under_the_motor_in_auto("M:th2.HLM"); }
 
-    kohzu_a_request_in_a_move: kohzu().free().a_request_in_a_move();
-    kohzu_a_request_after_a_lattice_change: kohzu().free().a_request_after_a_lattice_change();
-    kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move(false);
-    kohzu_a_put_in_the_move_for_its_request: kohzu().free().a_request_in_a_manual_move(true);
-    kohzu_put_goes_back_behind_the_motors: kohzu().free().put_goes_back_behind_the_motors();
-    kohzu_an_energy_then_put: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put"]);
-    kohzu_put_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "energy"]);
-    kohzu_a_lattice_an_energy_then_put: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["lattice", "energy", "Put"]);
-    kohzu_an_energy_behind_an_energy: kohzu().free().an_energy_behind_an_energy("M:KohzuPutMoving");
-    kohzu_an_energy_put_then_auto: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put", "Auto"]);
-    kohzu_put_auto_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "Auto", "energy"]);
-    kohzu_an_energy_while_put_waits: kohzu().free().an_energy_while_put_waits();
-    kohzu_a_put_with_a_dithering_encoder: kohzu().free().a_put_with_a_dithering_encoder("M:KohzuThetaSetAO");
-    kohzu_a_put_behind_theta_with_a_dithering_encoder: kohzu().free().a_put_behind_theta_with_a_dithering_encoder();
-    kohzu_a_put_in_a_stream_of_energies: kohzu().free().a_put_in_a_stream_of_energies();
-    kohzu_a_tweak_then_put: kohzu().free().a_tweak_then_put("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
-    kohzu_an_offset_then_put: kohzu().free().an_offset_then_put("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
-    kohzu_an_energy_typed_in_a_refused_pass: kohzu().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:KohzuThetaSetAO", false);
-    kohzu_an_energy_typed_in_a_refused_pass_in_auto: kohzu().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:KohzuThetaSetAO", true);
-    kohzu_a_refused_energy_behind_a_good_one: kohzu().free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:KohzuThetaSetAO");
-    kohzu_the_speeds_after_a_refusal: kohzu().free().limits("z", -500.0, 110.0).the_speeds_after_a_refusal("M:KohzuThetaSetAO", "M:KohzuSpeedCtrl");
-    kohzu_a_put_in_a_stream_of_tweaks: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:BraggEIncBO", [1.0, 1.0]);
-    kohzu_a_put_in_a_stream_of_offsets: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO", [17.4999999, 17.5]);
-    kohzu_a_put_in_the_start: kohzu().free().a_put_in_the_start();
-    kohzu_a_put_and_a_stop_in_the_start: kohzu().free().a_stop_in_the_start(KOHZU.msg2, KOHZU.put, 1.0);
-    kohzu_a_put_and_a_stop_before_the_first_look: kohzu().free().a_stop_in_the_start(KOHZU.ack, KOHZU.put, 1.0);
-    kohzu_a_stop_while_the_start_waits: kohzu().free().a_stop_while_the_start_waits(None, false);
-    kohzu_a_put_and_a_stop_while_the_start_waits: kohzu().free().a_stop_while_the_start_waits(None, true);
-    kohzu_a_tweak_in_a_stream_of_energies: kohzu().free().a_tweak_in_a_stream_of_energies("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
-    kohzu_an_offset_in_a_stream_of_energies: kohzu().free().an_offset_in_a_stream_of_energies("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
-    kohzu_a_count_in_a_refused_pass: kohzu().free().limits("z", -500.0, 110.0).a_count_in_a_refused_pass("M:KohzuThetaSetAO");
-    kohzu_a_put_in_a_move_with_a_dithering_encoder: kohzu().free().a_put_in_a_move_with_a_dithering_encoder();
-    kohzu_a_stop_with_a_manual_put_waiting: kohzu().free().a_stop_with_a_manual_put_waiting();
-    kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
-    kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
-    kohzu_a_typed_energy_waits_for_put: kohzu().free().a_typed_energy_waits_for_put();
-    kohzu_speed_control_off_in_a_move: kohzu().free().speed_control_off_in_a_move("M:KohzuSpeedCtrl");
-    kohzu_speed_control_on_in_a_move: kohzu().free().speed_control_on_in_a_move("M:KohzuSpeedCtrl");
-    kohzu_a_stop_with_a_request_waiting: kohzu().free().a_stop_with_a_request_waiting();
-    kohzu_a_new_request_after_the_held_one: kohzu().free().a_new_request_after_the_held_one();
-    kohzu_a_stop_with_no_request: kohzu().free().a_stop_with_no_request();
-    kohzu_a_request_after_the_stop: kohzu().free().a_request_after_the_stop();
-    kohzu_a_put_before_the_stop: kohzu().free().a_put_before_the_stop();
-    kohzu_a_tweak_in_a_move: kohzu().free().a_tweak_in_a_move("M:BraggETweakAI", 1.0, "M:BraggEIncBO");
-    kohzu_a_stop_with_a_tweak_waiting: kohzu().free().a_stop_with_a_tweak_waiting(11.0, "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
-    kohzu_a_stop_with_a_tweak_on_a_new_energy: kohzu().free().a_stop_with_a_tweak_waiting(10.8, "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
-    kohzu_a_stop_with_an_offset_waiting: kohzu().free().a_stop_with_a_setting_waiting("M:Kohzu_yOffsetAO", 0.1);
-    kohzu_a_stop_with_a_lattice_waiting: kohzu().free().a_stop_with_a_setting_waiting("M:BraggAAO", 0.01);
-    kohzu_a_stop_with_a_soft_limit_waiting: kohzu().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
-    kohzu_a_put_callback_in_a_move: kohzu().free().a_put_callback_in_a_move();
-    kohzu_a_put_callback_over_a_stop: kohzu().free().a_put_callback_over_a_stop();
-    kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
-    kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_at_the_drive_with_a_request_waiting("M:KohzuThetaSetAO");
-    kohzu_a_same_value_again: kohzu().free().a_same_value_again();
-    kohzu_a_stop_after_put_went_on: kohzu().free().a_stop_after_put_went_on();
-    kohzu_a_same_value_after_a_stop: kohzu().free().a_same_value_after_a_stop_drives();
-    kohzu_a_new_soft_limit_after_a_stop: kohzu().free().a_new_soft_limit_after_a_stop();
-    kohzu_a_same_value_in_manual: kohzu().free().a_same_value_in_manual_waits_for_put();
-    kohzu_a_same_value_in_set_mode: kohzu().free().a_same_value_in_set_mode("M:KohzuUseSetBO");
-    kohzu_a_scan: kohzu().free().a_scan();
-    kohzu_a_limit_under_theta: kohzu().free().a_limit_under_the_motor_in_auto("M:th.HLM");
+    set_then_put { [hr] s => s.free().set_then_put("M:HR1_phi1SetAO", "M:HR1_UseSetBO"); }
+    a_stop_with_a_world_tweak_waiting { [hr] s => s.free().a_stop_with_a_world_tweak_waiting(); }
+    a_stop_with_a_phi_offset_waiting { [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_phi1OffAO", 0.01); }
+    a_stop_with_a_world_offset_waiting { [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_worldOffAO", 2_000.0); }
+    a_stop_with_a_theta_limit_waiting { [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_thetaMax", -5.0); }
+    a_stop_with_a_geometry_waiting { [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_GeomMO", 1.0); }
+    a_stop_with_a_crystal_mode_waiting { [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_Mode2MO", 1.0); }
+    a_stop_with_set_waiting { [hr] s => s.free().a_stop_with_a_setting_waiting("M:HR1_UseSetBO", 1.0); }
+    a_detuned_crystal_2_put_again { [hr] s => s.free().a_detuned_crystal_2_put_again(0.0); }
+    a_detuned_crystal_2_put_again_in_set_mode { [hr] s => s.free().a_detuned_crystal_2_put_again(1.0); }
+    new_indices_then_auto_then_an_energy { [hr] s => s.free().new_indices_then_auto_then_an_energy(); }
+    a_limit_under_phi1 { [hr] s => s.free().a_limit_under_the_motor_in_auto("M:p1.HLM"); }
+    a_limit_under_phi2 { [hr] s => s.free().a_limit_under_the_motor_in_auto("M:p2.HLM"); }
+    the_other_crystal_bounds_nothing { [hr] s => s.free().the_other_crystal_bounds_nothing(); }
+    the_other_crystals_switch_in_a_move { [hr] s => s.free().slow_phi_2().the_other_crystals_switch_in_a_move(); }
+    the_other_crystal_parked_on_its_switch { [hr] s => s.free().slow_phi_2().the_other_crystal_parked_on_its_switch(); }
+    a_start_with_the_other_crystal_on_its_switch { [hr] s => s.free().slow_phi_2().a_start_with_the_other_crystal_on_its_switch(); }
+    a_tweak_after_a_lattice_change { [hr] s => s.free().a_tweak_after_a_lattice_change(); }
+    the_limits_follow_what_they_are_made_of { [hr] s => s.free().the_limits_follow_what_they_are_made_of(); }
+    a_lattice_change_in_set_mode { [hr] s => s.free().a_lattice_change_in_set_mode(); }
 
-    kohzu_soft_a_request_in_a_move: kohzu_soft().free().a_request_in_a_move();
-    kohzu_soft_a_request_after_a_lattice_change: kohzu_soft().free().a_request_after_a_lattice_change();
-    kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move(false);
-    kohzu_soft_a_put_in_the_move_for_its_request: kohzu_soft().free().a_request_in_a_manual_move(true);
-    kohzu_soft_put_goes_back_behind_the_motors: kohzu_soft().free().put_goes_back_behind_the_motors();
-    kohzu_soft_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put"]);
-    kohzu_soft_put_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "energy"]);
-    kohzu_soft_a_lattice_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["lattice", "energy", "Put"]);
-    kohzu_soft_an_energy_behind_an_energy: kohzu_soft().free().an_energy_behind_an_energy("M:m:PutMoving");
-    kohzu_soft_an_energy_put_then_auto: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put", "Auto"]);
-    kohzu_soft_put_auto_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "Auto", "energy"]);
-    kohzu_soft_an_energy_while_put_waits: kohzu_soft().free().an_energy_while_put_waits();
-    kohzu_soft_a_put_with_a_dithering_encoder: kohzu_soft().free().a_put_with_a_dithering_encoder("M:m:ThetaSet");
-    kohzu_soft_a_put_behind_theta_with_a_dithering_encoder: kohzu_soft().free().a_put_behind_theta_with_a_dithering_encoder();
-    kohzu_soft_a_put_in_a_stream_of_energies: kohzu_soft().free().a_put_in_a_stream_of_energies();
-    kohzu_soft_an_offset_then_put: kohzu_soft().free().an_offset_then_put("M:m:ThetaSet", "M:m:yOffset");
-    kohzu_soft_an_energy_typed_in_a_refused_pass: kohzu_soft().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:m:ThetaSet", false);
-    kohzu_soft_an_energy_typed_in_a_refused_pass_in_auto: kohzu_soft().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:m:ThetaSet", true);
-    kohzu_soft_a_refused_energy_behind_a_good_one: kohzu_soft().free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:m:ThetaSet");
-    kohzu_soft_the_speeds_after_a_refusal: kohzu_soft().free().limits("z", -500.0, 110.0).the_speeds_after_a_refusal("M:m:ThetaSet", "M:m:SpeedCtrl");
-    kohzu_soft_a_put_in_a_stream_of_offsets: kohzu_soft().free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
-    kohzu_soft_a_stop_after_put_went_on: kohzu_soft().free().a_stop_after_put_went_on();
-    kohzu_soft_a_stop_with_a_negative_step: kohzu_soft().free().a_stop_with_a_negative_step();
-    kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
-    kohzu_soft_a_put_and_a_stop_before_the_first_look: kohzu_soft().free().a_stop_in_the_start(SOFT.ack, SOFT.put, 1.0);
-    kohzu_soft_a_stop_while_the_start_waits: kohzu_soft().free().a_stop_while_the_start_waits(None, false);
-    kohzu_soft_a_put_and_a_stop_while_the_start_waits: kohzu_soft().free().a_stop_while_the_start_waits(None, true);
-    kohzu_soft_set_in_the_start: kohzu_soft().free().set_in_the_start("M:m:UseSet");
-    kohzu_soft_auto_in_the_start: kohzu_soft().free().auto_in_the_start("M:m:ThetaSet");
-    kohzu_soft_an_offset_in_a_stream_of_energies: kohzu_soft().free().an_offset_in_a_stream_of_energies("M:m:ThetaSet", "M:m:yOffset");
-    kohzu_soft_a_count_in_a_refused_pass: kohzu_soft().free().limits("z", -500.0, 110.0).a_count_in_a_refused_pass("M:m:ThetaSet");
-    kohzu_soft_a_put_in_a_move_with_a_dithering_encoder: kohzu_soft().free().a_put_in_a_move_with_a_dithering_encoder();
-    kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
-    kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
-    kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
-    kohzu_soft_a_typed_energy_waits_for_put: kohzu_soft().free().a_typed_energy_waits_for_put();
-    kohzu_soft_speed_control_off_in_a_move: kohzu_soft().free().speed_control_off_in_a_move("M:m:SpeedCtrl");
-    kohzu_soft_speed_control_on_in_a_move: kohzu_soft().free().speed_control_on_in_a_move("M:m:SpeedCtrl");
-    kohzu_soft_a_stop_with_a_request_waiting: kohzu_soft().free().a_stop_with_a_request_waiting();
-    kohzu_soft_a_new_request_after_the_held_one: kohzu_soft().free().a_new_request_after_the_held_one();
-    kohzu_soft_a_stop_with_no_request: kohzu_soft().free().a_stop_with_no_request();
-    kohzu_soft_a_request_after_the_stop: kohzu_soft().free().a_request_after_the_stop();
-    kohzu_soft_a_put_before_the_stop: kohzu_soft().free().a_put_before_the_stop();
-    kohzu_soft_a_stop_with_an_offset_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:yOffset", 0.1);
-    kohzu_soft_a_stop_with_a_lattice_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:A", 0.01);
-    kohzu_soft_a_stop_with_a_soft_limit_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
-    kohzu_soft_a_put_callback_in_a_move: kohzu_soft().free().a_put_callback_in_a_move();
-    kohzu_soft_a_waited_wavelength_in_manual: kohzu_soft().free().a_waited_wavelength_in_manual(0.8);
-    kohzu_soft_a_wavelength_a_step_beside: kohzu_soft().free().a_wavelength_a_step_beside(0.82);
-    kohzu_soft_a_put_callback_over_a_stop: kohzu_soft().free().a_put_callback_over_a_stop();
-    kohzu_soft_a_switch_met_with_a_request_waiting: kohzu_soft().a_switch_met_with_a_request_waiting();
-    kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_at_the_drive_with_a_request_waiting("M:m:ThetaSet");
-    kohzu_soft_a_setpoint_processed_after_a_stop: kohzu_soft().free().a_setpoint_processed_after_a_stop(&["M:m:E", "M:m:Lambda", "M:m:Theta"]);
-    kohzu_soft_a_new_soft_limit_after_a_stop: kohzu_soft().free().a_new_soft_limit_after_a_stop();
-    kohzu_soft_a_scan: kohzu_soft().free().a_scan();
-    kohzu_soft_a_limit_under_theta: kohzu_soft().free().a_limit_under_the_motor_in_auto("M:th.HLM");
-    kohzu_soft_a_soft_motor_starts_again: kohzu_soft().free().a_soft_motor_starts_again();
+    the_last_of_two { [kohzu kohzu_soft ml_mono hr] s => s.free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true); }
+    the_last_of_two_with_put { [kohzu kohzu_soft ml_mono hr] s => s.free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false); }
+    the_last_of_three { [kohzu kohzu_soft ml_mono hr] s => s.free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true); }
+    the_last_of_two_before_the_drive {
+        [kohzu] s => s.free().the_last_before_the_drive_counts("M:KohzuThetaSetAO", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+        [kohzu_soft] s => s.free().the_last_before_the_drive_counts("M:m:ThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+        [ml_mono] s => s.free().the_last_before_the_drive_counts("M:ml_monoThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+        [hr] s => s.free().the_last_before_the_drive_counts("M:HR1_phi1SetAO", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+    }
+    a_theta_behind_an_energy {
+        [kohzu] s => s.free().one_behind_another("M:KohzuPutMoving", "eChanged", "ET");
+        [kohzu_soft] s => s.free().one_behind_another("M:m:PutMoving", "eChanged", "ET");
+        [ml_mono] s => s.free().one_behind_another("M:ml_monoPutMoving", "eChanged", "ET");
+        [hr] s => s.free().one_behind_another("M:HR1_PutMoving", "eChanged", "ET");
+    }
+    an_energy_behind_a_lambda {
+        [kohzu] s => s.free().one_behind_another("M:KohzuPutMoving", "lChanged", "LE");
+        [kohzu_soft] s => s.free().one_behind_another("M:m:PutMoving", "lChanged", "LE");
+        [ml_mono] s => s.free().one_behind_another("M:ml_monoPutMoving", "lChanged", "LE");
+        [hr] s => s.free().one_behind_another("M:HR1_PutMoving", "lChanged", "LE");
+    }
+    an_older_one_processed { [kohzu kohzu_soft ml_mono hr] s => s.free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]); }
+    a_stop_between_two { [kohzu ml_mono hr] s => s.free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]); }
+    a_stop_behind_two { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]); }
+    a_tweak_between_two {
+        [kohzu] s => s.free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+        [ml_mono] s => s.free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+        [hr] s => s.free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    }
+    an_offset_between_two {
+        [kohzu] s => s.free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:Kohzu_yOffsetAO");
+        [kohzu_soft] s => s.free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:m:yOffset");
+        [ml_mono] s => s.free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:ml_mono_yOffset");
+    }
+    the_last_of_two_refused { [kohzu kohzu_soft ml_mono hr] s => s.free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]); }
+    the_last_of_two_beyond_a_limit {
+        [kohzu] s => s.free().the_last_typed_is_beyond_a_limit(&["EL", "LE", "ET", "TE", "LT", "TL"], 1.0);
+        [ml_mono] s => s.free().the_last_typed_is_beyond_a_limit(&["EL", "LE", "ET", "TE", "LT", "TL"], 0.0);
+    }
+    a_start_with_old_setpoints_then_an_energy { [kohzu kohzu_soft ml_mono hr] s => s.free().a_start_with_old_setpoints('E'); }
+    a_start_with_old_setpoints_then_a_lambda { [kohzu kohzu_soft ml_mono hr] s => s.free().a_start_with_old_setpoints('L'); }
+    a_start_with_old_setpoints_then_a_theta { [kohzu kohzu_soft ml_mono hr] s => s.free().a_start_with_old_setpoints('T'); }
 
-    ml_mono_a_request_in_a_move: ml_mono().free().a_request_in_a_move();
-    ml_mono_a_request_after_a_lattice_change: ml_mono().free().a_request_after_a_lattice_change();
-    ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move(false);
-    ml_mono_a_put_in_the_move_for_its_request: ml_mono().free().a_request_in_a_manual_move(true);
-    ml_mono_put_goes_back_behind_the_motors: ml_mono().free().put_goes_back_behind_the_motors();
-    ml_mono_an_energy_then_put: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put"]);
-    ml_mono_put_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "energy"]);
-    ml_mono_a_lattice_an_energy_then_put: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["lattice", "energy", "Put"]);
-    ml_mono_an_energy_behind_an_energy: ml_mono().free().an_energy_behind_an_energy("M:ml_monoPutMoving");
-    ml_mono_an_energy_put_then_auto: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put", "Auto"]);
-    ml_mono_put_auto_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "Auto", "energy"]);
-    ml_mono_an_energy_while_put_waits: ml_mono().free().an_energy_while_put_waits();
-    ml_mono_a_put_with_a_dithering_encoder: ml_mono().free().a_put_with_a_dithering_encoder("M:ml_monoThetaSet");
-    ml_mono_a_put_behind_theta_with_a_dithering_encoder: ml_mono().free().a_put_behind_theta_with_a_dithering_encoder();
-    ml_mono_a_put_in_a_stream_of_energies: ml_mono().free().a_put_in_a_stream_of_energies();
-    ml_mono_a_tweak_then_put: ml_mono().free().a_tweak_then_put("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
-    ml_mono_an_offset_then_put: ml_mono().free().an_offset_then_put("M:ml_monoThetaSet", "M:ml_mono_yOffset");
-    ml_mono_a_put_in_a_stream_of_tweaks: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_monoEInc", [1.0, 1.0]);
-    ml_mono_a_put_in_a_stream_of_offsets: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_mono_yOffset", [34.9, 35.0]);
-    ml_mono_a_put_in_the_start: ml_mono().free().a_put_in_the_start();
-    ml_mono_a_request_and_put_in_the_start: ml_mono().free().a_request_and_put_in_the_start("M:ml_monoThetaSet");
-    ml_mono_a_put_and_a_stop_in_the_start: ml_mono().free().a_stop_in_the_start("M:ml_monoThetaSet", ML.put, 0.95);
-    ml_mono_a_put_and_a_stop_before_the_first_look: ml_mono().free().a_stop_in_the_start(ML.ack, ML.put, 0.95);
-    ml_mono_auto_and_a_stop_before_the_first_look: ml_mono().free().a_stop_in_the_start(ML.ack, ML.mode, 0.95);
-    ml_mono_a_stop_while_the_start_waits: ml_mono().free().a_stop_while_the_start_waits(Some(0.95), false);
-    ml_mono_a_put_and_a_stop_while_the_start_waits: ml_mono().free().a_stop_while_the_start_waits(Some(0.95), true);
-    ml_mono_a_tweak_in_a_stream_of_energies: ml_mono().free().a_tweak_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
-    ml_mono_an_offset_in_a_stream_of_energies: ml_mono().free().an_offset_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_mono_yOffset");
-    ml_mono_a_put_in_a_move_with_a_dithering_encoder: ml_mono().free().a_put_in_a_move_with_a_dithering_encoder();
-    ml_mono_a_stop_with_a_manual_put_waiting: ml_mono().free().a_stop_with_a_manual_put_waiting();
-    ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
-    ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
-    ml_mono_a_typed_energy_waits_for_put: ml_mono().free().a_typed_energy_waits_for_put();
-    kohzu_drawn_in_motors_arrive_together: kohzu().free().drawn_in_motors_arrive_together(Some("M:KohzuSpeedCtrl"));
-    ml_mono_drawn_in_motors_arrive_together: ml_mono().free().drawn_in_motors_arrive_together(None);
-    ml_mono_a_slow_theta2: ml_mono().free().motors_that_arrive_together(10.0, 0.5);
-    ml_mono_a_fast_theta2: ml_mono().free().motors_that_arrive_together(10.0, 2.0);
-    ml_mono_theta2_elsewhere: ml_mono().free().motors_that_arrive_together(9.0, 1.0);
-    ml_mono_a_stop_with_a_request_waiting: ml_mono().free().a_stop_with_a_request_waiting();
-    ml_mono_a_new_request_after_the_held_one: ml_mono().free().a_new_request_after_the_held_one();
-    ml_mono_a_stop_with_no_request: ml_mono().free().a_stop_with_no_request();
-    ml_mono_a_request_after_the_stop: ml_mono().free().a_request_after_the_stop();
-    ml_mono_a_put_before_the_stop: ml_mono().free().a_put_before_the_stop();
-    ml_mono_a_tweak_in_a_move: ml_mono().free().a_tweak_in_a_move("M:ml_monoETweak", 1.0, "M:ml_monoEInc");
-    ml_mono_a_stop_with_a_tweak_waiting: ml_mono().free().a_stop_with_a_tweak_waiting(11.0, "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
-    ml_mono_a_stop_with_a_tweak_on_a_new_energy: ml_mono().free().a_stop_with_a_tweak_waiting(10.8, "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
-    ml_mono_a_stop_with_an_offset_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:ml_mono_yOffset", 0.1);
-    ml_mono_a_stop_with_a_lattice_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:ml_monoD", 0.1);
-    ml_mono_a_stop_with_a_soft_limit_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
-    ml_mono_a_stop_with_a_soft_limit_of_theta2_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:th2.HLM", -5.0);
-    ml_mono_a_put_callback_in_a_move: ml_mono().free().a_put_callback_in_a_move();
-    ml_mono_a_put_callback_over_a_stop: ml_mono().free().a_put_callback_over_a_stop();
-    ml_mono_a_switch_met_with_a_request_waiting: ml_mono().a_switch_met_with_a_request_waiting();
-    ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_at_the_drive_with_a_request_waiting("M:ml_monoThetaSet");
-    ml_mono_a_same_value_again: ml_mono().free().a_same_value_again();
-    ml_mono_a_stop_after_put_went_on: ml_mono().free().a_stop_after_put_went_on();
-    ml_mono_a_same_value_after_a_stop: ml_mono().free().a_same_value_after_a_stop();
-    ml_mono_a_setpoint_processed_after_a_stop: ml_mono().free().a_setpoint_processed_after_a_stop(&["M:ml_monoE", "M:ml_monoLambda", "M:ml_monoTheta"]);
-    ml_mono_a_site_that_reads_the_energy: ml_mono().free().a_site_that_reads_the_energy();
-    ml_mono_a_new_soft_limit_after_a_stop: ml_mono().free().a_new_soft_limit_after_a_stop();
-    ml_mono_a_same_value_in_manual: ml_mono().free().a_same_value_in_manual();
-    ml_mono_a_same_value_in_set_mode: ml_mono().free().a_same_value_in_set_mode("M:ml_monoUseSet");
-    ml_mono_a_scan: ml_mono().free().a_scan();
-    ml_mono_a_limit_under_theta: ml_mono().free().a_limit_under_the_motor_in_auto("M:th.HLM");
-    ml_mono_a_limit_under_theta2: ml_mono().free().a_limit_under_the_motor_in_auto("M:th2.HLM");
+    a_theta_that_falls_in_the_pass { [kohzu_soft] s => s.free().one_that_falls_in_the_pass("M:m:PutMoving", "eChanged", "ET"); }
+    an_energy_that_falls_in_the_pass { [kohzu_soft] s => s.free().one_that_falls_in_the_pass("M:m:PutMoving", "lChanged", "LE"); }
+    a_lambda_that_falls_behind_an_energy { [kohzu_soft] s => s.free().a_lambda_that_falls_behind_an_energy(); }
+    setpoints_that_fall { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(false, None); }
+    back_on_the_way { [kohzu_soft] s => s.free().back_on_the_way(); }
+    setpoints_that_fall_in_a_short_move { [kohzu_soft] s => s.free().setpoints_that_fall_in_a_short_move(); }
+    a_readback_typed_where_theta_stands { [kohzu_soft] s => s.free().a_readback_typed_where_theta_stands(); }
+    setpoints_that_fall_late { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(true, None); }
+    a_typed_energy_that_falls { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(false, Some('E')); }
+    a_typed_lambda_that_falls_late { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(true, Some('L')); }
+    a_typed_theta_that_falls { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(false, Some('T')); }
+    a_scan_behind_puts { [kohzu_soft] s => s.free().a_scan_behind_puts(); }
 
-    hr_a_request_in_a_move: hr().free().a_request_in_a_move();
-    hr_a_request_after_a_lattice_change: hr().free().a_request_after_a_lattice_change();
-    hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move(false);
-    hr_a_put_in_the_move_for_its_request: hr().free().a_request_in_a_manual_move(true);
-    hr_put_goes_back_behind_the_motors: hr().free().put_goes_back_behind_the_motors();
-    hr_an_energy_then_put: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put"]);
-    hr_put_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "energy"]);
-    hr_a_lattice_an_energy_then_put: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["lattice", "energy", "Put"]);
-    hr_an_energy_behind_an_energy: hr().free().an_energy_behind_an_energy("M:HR1_PutMoving");
-    hr_an_energy_put_then_auto: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put", "Auto"]);
-    hr_put_auto_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "Auto", "energy"]);
-    hr_an_energy_while_put_waits: hr().free().an_energy_while_put_waits();
-    hr_a_put_with_a_dithering_encoder: hr().free().a_put_with_a_dithering_encoder("M:HR1_phi1SetAO");
-    hr_a_put_in_a_stream_of_energies: hr().free().a_put_in_a_stream_of_energies();
-    hr_a_tweak_then_put: hr().free().a_tweak_then_put("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
-    hr_a_put_in_a_stream_of_tweaks: hr().free().a_put_in_a_stream_of("M:HR1_phi1SetAO", "M:HR1_EIncBO", [1.0, 1.0]);
-    hr_a_put_in_the_start: hr().free().a_put_in_the_start();
-    hr_a_put_and_a_stop_before_the_first_look: hr().free().a_stop_in_the_start(HR.ack, HR.put, 0.95);
-    hr_auto_and_a_stop_before_the_first_look: hr().free().a_stop_in_the_start(HR.ack, HR.mode, 0.95);
-    hr_a_stop_while_the_start_waits: hr().free().a_stop_while_the_start_waits(Some(1.05), false);
-    hr_a_put_and_a_stop_while_the_start_waits: hr().free().a_stop_while_the_start_waits(Some(1.05), true);
-    hr_a_tweak_in_a_stream_of_energies: hr().free().a_tweak_in_a_stream_of_energies("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
-    hr_a_put_in_a_move_with_a_dithering_encoder: hr().free().a_put_in_a_move_with_a_dithering_encoder();
-    hr_set_then_put: hr().free().set_then_put("M:HR1_phi1SetAO", "M:HR1_UseSetBO");
-    hr_a_stop_with_a_manual_put_waiting: hr().free().a_stop_with_a_manual_put_waiting();
-    hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();
-    hr_a_lattice_change_alone: hr().free().a_lattice_change_alone();
-    hr_a_typed_energy_waits_for_put: hr().free().a_typed_energy_waits_for_put();
-    hr_a_stop_with_a_request_waiting: hr().free().a_stop_with_a_request_waiting();
-    hr_a_new_request_after_the_held_one: hr().free().a_new_request_after_the_held_one();
-    hr_a_stop_with_no_request: hr().free().a_stop_with_no_request();
-    hr_a_request_after_the_stop: hr().free().a_request_after_the_stop();
-    hr_a_put_before_the_stop: hr().free().a_put_before_the_stop();
-    hr_a_tweak_in_a_move: hr().free().a_tweak_in_a_move("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
-    hr_a_stop_with_a_tweak_waiting: hr().free().a_stop_with_a_tweak_waiting(11.0, "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
-    hr_a_stop_with_a_tweak_on_a_new_energy: hr().free().a_stop_with_a_tweak_waiting(10.8, "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
-    hr_a_stop_with_a_world_tweak_waiting: hr().free().a_stop_with_a_world_tweak_waiting();
-    hr_a_stop_with_a_phi_offset_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_phi1OffAO", 0.01);
-    hr_a_stop_with_a_world_offset_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_worldOffAO", 2_000.0);
-    hr_a_stop_with_a_lattice_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_A1AO", 0.01);
-    hr_a_stop_with_a_soft_limit_waiting: hr().free().a_stop_with_a_setting_waiting("M:p1.HLM", -1_000.0);
-    hr_a_stop_with_a_theta_limit_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_thetaMax", -5.0);
-    hr_a_stop_with_a_geometry_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_GeomMO", 1.0);
-    hr_a_stop_with_a_crystal_mode_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_Mode2MO", 1.0);
-    hr_a_stop_with_set_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_UseSetBO", 1.0);
-    hr_a_put_callback_in_a_move: hr().free().a_put_callback_in_a_move();
-    hr_a_put_callback_over_a_stop: hr().free().a_put_callback_over_a_stop();
-    hr_a_switch_met_with_a_request_waiting: hr().a_switch_met_with_a_request_waiting();
-    hr_a_refusal_with_a_request_waiting: hr().free().a_refusal_with_a_request_waiting();
-    hr_a_same_value_again: hr().free().a_same_value_again();
-    hr_a_stop_after_put_went_on: hr().free().a_stop_after_put_went_on();
-    hr_a_same_value_after_a_stop: hr().free().a_same_value_after_a_stop();
-    hr_a_setpoint_processed_after_a_stop: hr().free().a_setpoint_processed_after_a_stop(&["M:HR1_EAO", "M:HR1_LambdaAO", "M:HR1_Theta1AO", "M:HR1_Theta2AO"]);
-    hr_a_site_that_reads_the_energy: hr().free().a_site_that_reads_the_energy();
-    hr_a_new_soft_limit_after_a_stop: hr().free().a_new_soft_limit_after_a_stop();
-    hr_a_same_value_in_manual: hr().free().a_same_value_in_manual();
-    hr_a_same_value_in_set_mode: hr().free().a_same_value_in_set_mode("M:HR1_UseSetBO");
-    hr_a_detuned_crystal_2_put_again: hr().free().a_detuned_crystal_2_put_again(0.0);
-    hr_a_detuned_crystal_2_put_again_in_set_mode: hr().free().a_detuned_crystal_2_put_again(1.0);
-    hr_new_indices_then_auto_then_an_energy: hr().free().new_indices_then_auto_then_an_energy();
-    hr_a_scan: hr().free().a_scan();
-    hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
-    hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");
-    hr_the_other_crystal_bounds_nothing: hr().free().the_other_crystal_bounds_nothing();
-    hr_the_other_crystals_switch_in_a_move: hr().free().the_other_crystals_switch_in_a_move();
-    hr_the_other_crystal_parked_on_its_switch: hr().free().the_other_crystal_parked_on_its_switch();
-    hr_a_start_with_the_other_crystal_on_its_switch: hr().free().a_start_with_the_other_crystal_on_its_switch();
-    hr_a_tweak_after_a_lattice_change: hr().free().a_tweak_after_a_lattice_change();
-    hr_the_limits_follow_what_they_are_made_of: hr().free().the_limits_follow_what_they_are_made_of();
-    hr_a_lattice_change_in_set_mode: hr().free().a_lattice_change_in_set_mode();
+    two_as_typed_at_rest { [hr] s => s.free().slow_phi_2().orders_typed_at_rest(1.0, &["ET", "TE", "T2", "2T", "E2", "2E", "L2", "2L"]); }
+    the_world_as_typed_at_rest { [hr] s => s.free().slow_phi_2().orders_typed_at_rest(1.0, &["EW", "WE", "TW", "WT", "2W", "W2"]); }
+    more_as_typed_at_rest { [hr] s => s.free().slow_phi_2().orders_typed_at_rest(1.0, &["ETW2", "2TE", "TE2", "E2T", "W2ET", "T2L"]); }
+    crystal_1_as_typed_at_rest { [hr] s => s.free().slow_phi_2().orders_typed_at_rest(0.0, &["ET", "TE", "E2", "2E", "T2", "2T"]); }
+    one_the_world_draws_in_as_typed_at_rest { [hr] s => s.free().slow_phi_2().limits("p1", 10_000.0, 250_000.0).orders_typed_at_rest(1.0, &["weT", "wlT", "wTe"]); }
+    one_a_limit_draws_in_as_typed_at_rest { [hr] s => s.free().slow_phi_2().limits("p1", 10_000.0, 250_000.0).orders_typed_at_rest(1.0, &["ehT", "heT", "we2"]); }
+    an_energy_typed_again_as_it_is_drawn_in { [hr] s => s.free().slow_phi_2().limits("p1", 10_000.0, 250_000.0).an_energy_typed_again_as_it_is_drawn_in(); }
+    crystal_2_as_typed_at_rest { [hr] s => s.free().slow_phi_2().orders_typed_at_rest(2.0, &["ET", "TE", "E2", "2E", "T2", "2T"]); }
 
-    kohzu_the_last_of_two: kohzu().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
-    kohzu_the_last_of_two_with_put: kohzu().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
-    kohzu_the_last_of_three: kohzu().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
-    kohzu_the_last_of_two_before_the_drive: kohzu().free().the_last_before_the_drive_counts("M:KohzuThetaSetAO", &["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_a_theta_behind_an_energy: kohzu().free().one_behind_another("M:KohzuPutMoving", "eChanged", "ET");
-    kohzu_an_energy_behind_a_lambda: kohzu().free().one_behind_another("M:KohzuPutMoving", "lChanged", "LE");
-    kohzu_an_older_one_processed: kohzu().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_a_stop_between_two: kohzu().free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_a_stop_behind_two: kohzu().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_a_tweak_between_two: kohzu().free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
-    kohzu_an_offset_between_two: kohzu().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:Kohzu_yOffsetAO");
-    kohzu_the_last_of_two_refused: kohzu().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_the_last_of_two_beyond_a_limit: kohzu().free().the_last_typed_is_beyond_a_limit(&["EL", "LE", "ET", "TE", "LT", "TL"], 1.0);
-    kohzu_a_start_with_old_setpoints_then_an_energy: kohzu().free().a_start_with_old_setpoints('E');
-    kohzu_a_start_with_old_setpoints_then_a_lambda: kohzu().free().a_start_with_old_setpoints('L');
-    kohzu_a_start_with_old_setpoints_then_a_theta: kohzu().free().a_start_with_old_setpoints('T');
-
-    kohzu_soft_the_last_of_two: kohzu_soft().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
-    kohzu_soft_the_last_of_two_with_put: kohzu_soft().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
-    kohzu_soft_the_last_of_three: kohzu_soft().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
-    kohzu_soft_the_last_of_two_before_the_drive: kohzu_soft().free().the_last_before_the_drive_counts("M:m:ThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_soft_a_theta_behind_an_energy: kohzu_soft().free().one_behind_another("M:m:PutMoving", "eChanged", "ET");
-    kohzu_soft_an_energy_behind_a_lambda: kohzu_soft().free().one_behind_another("M:m:PutMoving", "lChanged", "LE");
-    kohzu_soft_a_theta_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "eChanged", "ET");
-    kohzu_soft_an_energy_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "lChanged", "LE");
-    kohzu_soft_a_lambda_that_falls_behind_an_energy: kohzu_soft().free().a_lambda_that_falls_behind_an_energy();
-    kohzu_soft_setpoints_that_fall: kohzu_soft().free().setpoints_that_fall_on_the_way(false, None);
-    kohzu_soft_back_on_the_way: kohzu_soft().free().back_on_the_way();
-    kohzu_soft_setpoints_that_fall_in_a_short_move: kohzu_soft().free().setpoints_that_fall_in_a_short_move();
-    kohzu_soft_a_readback_typed_where_theta_stands: kohzu_soft().free().a_readback_typed_where_theta_stands();
-    kohzu_soft_setpoints_that_fall_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, None);
-    kohzu_soft_a_typed_energy_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('E'));
-    kohzu_soft_a_typed_lambda_that_falls_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, Some('L'));
-    kohzu_soft_a_typed_theta_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('T'));
-    kohzu_soft_a_scan_behind_puts: kohzu_soft().free().a_scan_behind_puts();
-    kohzu_soft_a_stop_behind_two: kohzu_soft().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_soft_an_offset_between_two: kohzu_soft().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:m:yOffset");
-    kohzu_soft_an_older_one_processed: kohzu_soft().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_soft_the_last_of_two_refused: kohzu_soft().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    kohzu_soft_a_start_with_old_setpoints_then_an_energy: kohzu_soft().free().a_start_with_old_setpoints('E');
-    kohzu_soft_a_start_with_old_setpoints_then_a_lambda: kohzu_soft().free().a_start_with_old_setpoints('L');
-    kohzu_soft_a_start_with_old_setpoints_then_a_theta: kohzu_soft().free().a_start_with_old_setpoints('T');
-
-    ml_mono_the_last_of_two: ml_mono().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
-    ml_mono_the_last_of_two_with_put: ml_mono().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
-    ml_mono_the_last_of_three: ml_mono().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
-    ml_mono_the_last_of_two_before_the_drive: ml_mono().free().the_last_before_the_drive_counts("M:ml_monoThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
-    ml_mono_a_theta_behind_an_energy: ml_mono().free().one_behind_another("M:ml_monoPutMoving", "eChanged", "ET");
-    ml_mono_an_energy_behind_a_lambda: ml_mono().free().one_behind_another("M:ml_monoPutMoving", "lChanged", "LE");
-    ml_mono_an_older_one_processed: ml_mono().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    ml_mono_a_stop_between_two: ml_mono().free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    ml_mono_a_stop_behind_two: ml_mono().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    ml_mono_a_tweak_between_two: ml_mono().free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
-    ml_mono_an_offset_between_two: ml_mono().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:ml_mono_yOffset");
-    ml_mono_the_last_of_two_refused: ml_mono().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    ml_mono_the_last_of_two_beyond_a_limit: ml_mono().free().the_last_typed_is_beyond_a_limit(&["EL", "LE", "ET", "TE", "LT", "TL"], 0.0);
-    ml_mono_a_start_with_old_setpoints_then_an_energy: ml_mono().free().a_start_with_old_setpoints('E');
-    ml_mono_a_start_with_old_setpoints_then_a_lambda: ml_mono().free().a_start_with_old_setpoints('L');
-    ml_mono_a_start_with_old_setpoints_then_a_theta: ml_mono().free().a_start_with_old_setpoints('T');
-
-    hr_the_last_of_two: hr().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
-    hr_the_last_of_two_with_put: hr().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
-    hr_the_last_of_three: hr().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
-    hr_the_last_of_two_before_the_drive: hr().free().the_last_before_the_drive_counts("M:HR1_phi1SetAO", &["EL", "LE", "ET", "TE", "LT", "TL"]);
-    hr_a_theta_behind_an_energy: hr().free().one_behind_another("M:HR1_PutMoving", "eChanged", "ET");
-    hr_an_energy_behind_a_lambda: hr().free().one_behind_another("M:HR1_PutMoving", "lChanged", "LE");
-    hr_an_older_one_processed: hr().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    hr_a_stop_between_two: hr().free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    hr_a_stop_behind_two: hr().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    hr_a_tweak_between_two: hr().free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
-    hr_the_last_of_two_refused: hr().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    hr_a_start_with_old_setpoints_then_an_energy: hr().free().a_start_with_old_setpoints('E');
-    hr_a_start_with_old_setpoints_then_a_lambda: hr().free().a_start_with_old_setpoints('L');
-    hr_a_start_with_old_setpoints_then_a_theta: hr().free().a_start_with_old_setpoints('T');
-    hr_two_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["ET", "TE", "T2", "2T", "E2", "2E", "L2", "2L"]);
-    hr_the_world_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["EW", "WE", "TW", "WT", "2W", "W2"]);
-    hr_more_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["ETW2", "2TE", "TE2", "E2T", "W2ET", "T2L"]);
-    hr_crystal_1_as_typed_at_rest: hr().free().orders_typed_at_rest(0.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
-    hr_one_the_world_draws_in_as_typed_at_rest: hr().free().limits("p1", 10_000.0, 250_000.0).orders_typed_at_rest(1.0, &["weT", "wlT", "wTe"]);
-    hr_one_a_limit_draws_in_as_typed_at_rest: hr().free().limits("p1", 10_000.0, 250_000.0).orders_typed_at_rest(1.0, &["ehT", "heT", "we2"]);
-    hr_an_energy_typed_again_as_it_is_drawn_in: hr().free().limits("p1", 10_000.0, 250_000.0).an_energy_typed_again_as_it_is_drawn_in();
-    hr_crystal_2_as_typed_at_rest: hr().free().orders_typed_at_rest(2.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
-
-    kohzu_a_stop_in_somebody_else_s_motion: kohzu().free().a_stop_in_somebody_else_s_motion();
-    kohzu_soft_a_stop_in_somebody_else_s_motion: kohzu_soft().free().a_stop_in_somebody_else_s_motion();
-    ml_mono_a_stop_in_somebody_else_s_motion: ml_mono().free().a_stop_in_somebody_else_s_motion();
-    hr_a_stop_in_somebody_else_s_motion: hr().free().a_stop_in_somebody_else_s_motion();
-    kohzu_a_stop_with_somebody_else_behind: kohzu().free().a_stop_with_somebody_else_behind();
-    kohzu_soft_a_stop_with_somebody_else_behind: kohzu_soft().free().a_stop_with_somebody_else_behind();
-    ml_mono_a_stop_with_somebody_else_behind: ml_mono().free().a_stop_with_somebody_else_behind();
+    a_stop_in_somebody_else_s_motion {
+        [kohzu] s => s.free().a_stop_in_somebody_else_s_motion("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().a_stop_in_somebody_else_s_motion("M:m:ThetaSet");
+        [ml_mono] s => s.free().a_stop_in_somebody_else_s_motion("M:ml_monoThetaSet");
+        [hr] s => s.free().slow_phi_2().a_stop_in_somebody_else_s_motion("M:HR1_phi1SetAO");
+    }
+    a_stop_with_somebody_else_behind { [kohzu kohzu_soft ml_mono] s => s.free().a_stop_with_somebody_else_behind(); }
 }
 
-cases! {
-    kohzu_a_stop_while_it_settles: kohzu().free().a_stop_while_it_settles('E');
-    kohzu_a_stop_while_it_settles_with_a_lambda: kohzu().free().a_stop_while_it_settles('L');
-    kohzu_a_stop_while_it_settles_with_a_theta: kohzu().free().a_stop_while_it_settles('T');
-    kohzu_a_stop_while_it_settles_with_put_waiting: kohzu().free().a_stop_while_it_settles_with_put_waiting();
-    kohzu_a_stop_behind_the_move: kohzu().free().a_stop_behind_the_move("M:KohzuThetaCmdAO");
-    kohzu_a_stop_before_the_drive: kohzu().free().a_stop_before_the_drive("M:KohzuThetaSetAO", true);
-    kohzu_a_stop_before_the_drive_by_put: kohzu().free().a_stop_before_the_drive("M:KohzuThetaSetAO", false);
-    kohzu_a_request_behind_a_stop_at_rest: kohzu().free().a_request_behind_a_stop_at_rest();
-    kohzu_a_request_behind_a_stop_behind_the_move: kohzu().free().a_request_behind_a_stop_behind_the_move("M:KohzuThetaCmdAO");
-    kohzu_a_request_behind_a_stop_behind_a_held_one: kohzu().free().a_request_behind_a_stop_behind_a_held_one("M:KohzuThetaCmdAO");
-    kohzu_a_request_in_the_pass_of_a_held_one: kohzu().free().a_request_in_the_pass_of_a_held_one("M:KohzuThetaCmdAO", "M:KohzuPutMoving");
-    kohzu_a_request_behind_a_stop_told_late: kohzu().free().a_request_behind_a_stop_told_late("M:KohzuThetaCmdAO", ("M:KohzuPutBO", 1.0));
-    kohzu_a_drive_behind_a_stop_told_late: kohzu().free().a_drive_behind_a_stop_told_late("M:KohzuThetaSetAO");
-    kohzu_a_request_behind_a_stop_seen_before_it: kohzu().free().a_request_behind_a_stop_seen_before_it("M:KohzuThetaSetAO", "M:KohzuThetaCmdAO");
-    kohzu_a_stop_behind_a_request_told_late: kohzu().free().a_stop_behind_a_request_told_late("M:KohzuThetaSetAO");
-    kohzu_a_tweak_and_a_stop_ahead_of_a_drive: kohzu().free().a_tweak_and_a_stop_ahead_of_a_drive("M:KohzuThetaSetAO", ("M:BraggETweakAI", 1.0, "M:BraggEIncBO"));
-    kohzu_a_stop_behind_a_request_never_told: kohzu().free().a_stop_behind_a_request_never_told("M:KohzuThetaCmdAO");
-    kohzu_a_stop_in_the_move_of_a_request_never_told: kohzu().free().a_stop_in_the_move_of_a_request_never_told();
-    kohzu_a_stop_in_the_drive: kohzu().free().a_stop_in_the_drive();
-    kohzu_a_stop_in_a_drive_to_where_it_stands: kohzu().free().a_stop_in_a_drive_to_where_it_stands();
-    kohzu_a_refusal_and_a_stop_in_the_drive: kohzu().free().a_refusal_and_a_stop_in_the_drive();
-    kohzu_a_stop_behind_a_put: kohzu().free().a_stop_behind_a_put();
-    kohzu_a_put_in_somebody_else_s_motion_then_a_stop: kohzu().free().a_put_in_somebody_else_s_motion_then_a_stop();
-    kohzu_a_stop_put_to_0: kohzu().free().a_stop_put_to_0();
-    kohzu_a_stop_ahead_of_the_val_it_has: kohzu().free().a_stop_ahead_of_the_val_it_has();
+scenes! {
+    alone, ();
+    a_stop_while_it_settles { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_while_it_settles('E'); }
+    a_stop_while_it_settles_with_a_lambda { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_while_it_settles('L'); }
+    a_stop_while_it_settles_with_a_theta { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_while_it_settles('T'); }
+    a_stop_while_it_settles_with_put_waiting { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_while_it_settles_with_put_waiting(); }
+    a_stop_behind_the_move {
+        [kohzu] s => s.free().a_stop_behind_the_move("M:KohzuThetaCmdAO");
+        [kohzu_soft] s => s.free().a_stop_behind_the_move("M:m:ThetaCmd");
+        [ml_mono] s => s.free().a_stop_behind_the_move("M:ml_monoThetaCmd");
+        [hr] s => s.free().slow_phi_2().a_stop_behind_the_move("M:HR1_phi1CmdAO");
+    }
+    a_stop_before_the_drive {
+        [kohzu] s => s.free().a_stop_before_the_drive("M:KohzuThetaSetAO", true);
+        [kohzu_soft] s => s.free().a_stop_before_the_drive("M:m:ThetaSet", true);
+        [ml_mono] s => s.free().a_stop_before_the_drive("M:ml_monoThetaSet", true);
+        [hr] s => s.free().a_stop_before_the_drive("M:HR1_phi1SetAO", true);
+    }
+    a_stop_before_the_drive_by_put {
+        [kohzu] s => s.free().a_stop_before_the_drive("M:KohzuThetaSetAO", false);
+        [kohzu_soft] s => s.free().a_stop_before_the_drive("M:m:ThetaSet", false);
+        [ml_mono] s => s.free().a_stop_before_the_drive("M:ml_monoThetaSet", false);
+        [hr] s => s.free().a_stop_before_the_drive("M:HR1_phi1SetAO", false);
+    }
+    a_request_behind_a_stop_at_rest { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_behind_a_stop_at_rest(); }
+    a_request_behind_a_stop_behind_the_move {
+        [kohzu] s => s.free().a_request_behind_a_stop_behind_the_move("M:KohzuThetaCmdAO");
+        [kohzu_soft] s => s.free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
+        [ml_mono] s => s.free().a_request_behind_a_stop_behind_the_move("M:ml_monoThetaCmd");
+        [hr] s => s.free().a_request_behind_a_stop_behind_the_move("M:HR1_phi1CmdAO");
+    }
+    a_request_behind_a_stop_behind_a_held_one {
+        [kohzu] s => s.free().a_request_behind_a_stop_behind_a_held_one("M:KohzuThetaCmdAO");
+        [kohzu_soft] s => s.free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
+        [ml_mono] s => s.free().a_request_behind_a_stop_behind_a_held_one("M:ml_monoThetaCmd");
+        [hr] s => s.free().slow_phi_2().a_request_behind_a_stop_behind_a_held_one("M:HR1_phi1CmdAO");
+    }
+    a_request_in_the_pass_of_a_held_one {
+        [kohzu] s => s.free().a_request_in_the_pass_of_a_held_one("M:KohzuThetaCmdAO", "M:KohzuPutMoving");
+        [kohzu_soft] s => s.free().a_request_in_the_pass_of_a_held_one("M:m:ThetaCmd", "M:m:PutMoving");
+        [ml_mono] s => s.free().a_request_in_the_pass_of_a_held_one("M:ml_monoThetaCmd", "M:ml_monoPutMoving");
+        [hr] s => s.free().slow_phi_2().a_request_in_the_pass_of_a_held_one("M:HR1_phi1CmdAO", "M:HR1_PutMoving");
+    }
+    a_request_behind_a_stop_told_late {
+        [kohzu] s => s.free().a_request_behind_a_stop_told_late("M:KohzuThetaCmdAO", ("M:KohzuPutBO", 1.0));
+        [kohzu_soft] s => s.free().a_request_behind_a_stop_told_late("M:m:ThetaCmd", ("M:m:Put", 1.0));
+        [ml_mono] s => s.free().a_request_behind_a_stop_told_late("M:ml_monoThetaCmd", ("M:ml_monoPut", 1.0));
+        [hr] s => s.free().slow_phi_2().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_PutBO", 1.0));
+    }
+    a_drive_behind_a_stop_told_late {
+        [kohzu] s => s.free().a_drive_behind_a_stop_told_late("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().a_drive_behind_a_stop_told_late("M:m:ThetaSet");
+        [ml_mono] s => s.free().a_drive_behind_a_stop_told_late("M:ml_monoThetaSet");
+        [hr] s => s.free().a_drive_behind_a_stop_told_late("M:HR1_phi1SetAO");
+    }
+    a_request_behind_a_stop_seen_before_it {
+        [kohzu] s => s.free().a_request_behind_a_stop_seen_before_it("M:KohzuThetaSetAO", "M:KohzuThetaCmdAO");
+        [kohzu_soft] s => s.free().a_request_behind_a_stop_seen_before_it("M:m:ThetaSet", "M:m:ThetaCmd");
+        [ml_mono] s => s.free().a_request_behind_a_stop_seen_before_it("M:ml_monoThetaSet", "M:ml_monoThetaCmd");
+        [hr] s => s.free().a_request_behind_a_stop_seen_before_it("M:HR1_phi1SetAO", "M:HR1_phi1CmdAO");
+    }
+    a_stop_behind_a_request_told_late {
+        [kohzu] s => s.free().a_stop_behind_a_request_told_late("M:KohzuThetaSetAO");
+        [kohzu_soft] s => s.free().a_stop_behind_a_request_told_late("M:m:ThetaSet");
+        [ml_mono] s => s.free().a_stop_behind_a_request_told_late("M:ml_monoThetaSet");
+        [hr] s => s.free().a_stop_behind_a_request_told_late("M:HR1_phi1SetAO");
+    }
+    a_tweak_and_a_stop_ahead_of_a_drive {
+        [kohzu] s => s.free().a_tweak_and_a_stop_ahead_of_a_drive("M:KohzuThetaSetAO", ("M:BraggETweakAI", 1.0, "M:BraggEIncBO"));
+        [ml_mono] s => s.free().a_tweak_and_a_stop_ahead_of_a_drive("M:ml_monoThetaSet", ("M:ml_monoETweak", 1.0, "M:ml_monoEInc"));
+        [hr] s => s.free().a_tweak_and_a_stop_ahead_of_a_drive("M:HR1_phi1SetAO", ("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO"));
+    }
+    a_stop_behind_a_request_never_told {
+        [kohzu] s => s.free().a_stop_behind_a_request_never_told("M:KohzuThetaCmdAO");
+        [kohzu_soft] s => s.free().a_stop_behind_a_request_never_told("M:m:ThetaCmd");
+        [ml_mono] s => s.free().a_stop_behind_a_request_never_told("M:ml_monoThetaCmd");
+        [hr] s => s.free().slow_phi_2().a_stop_behind_a_request_never_told("M:HR1_phi1CmdAO");
+    }
+    a_stop_in_the_move_of_a_request_never_told { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_in_the_move_of_a_request_never_told(); }
+    a_stop_in_the_drive { [kohzu kohzu_soft ml_mono] s => s.free().a_stop_in_the_drive(); }
+    a_stop_in_a_drive_to_where_it_stands { [kohzu kohzu_soft ml_mono] s => s.free().a_stop_in_a_drive_to_where_it_stands(); }
+    a_refusal_and_a_stop_in_the_drive { [kohzu kohzu_soft ml_mono] s => s.free().a_refusal_and_a_stop_in_the_drive(); }
+    a_stop_behind_a_put { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_behind_a_put(); }
+    a_put_in_somebody_else_s_motion_then_a_stop { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_in_somebody_else_s_motion_then_a_stop(); }
+    a_stop_put_to_0 { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_put_to_0(); }
+    a_stop_ahead_of_the_val_it_has { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_of_the_val_it_has(); }
 
-    kohzu_soft_a_stop_while_it_settles: kohzu_soft().free().a_stop_while_it_settles('E');
-    kohzu_soft_a_stop_while_it_settles_with_a_lambda: kohzu_soft().free().a_stop_while_it_settles('L');
-    kohzu_soft_a_stop_while_it_settles_with_a_theta: kohzu_soft().free().a_stop_while_it_settles('T');
-    kohzu_soft_a_stop_while_it_settles_with_put_waiting: kohzu_soft().free().a_stop_while_it_settles_with_put_waiting();
-    kohzu_soft_a_stop_behind_the_move: kohzu_soft().free().a_stop_behind_the_move("M:m:ThetaCmd");
-    kohzu_soft_a_stop_before_the_drive: kohzu_soft().free().a_stop_before_the_drive("M:m:ThetaSet", true);
-    kohzu_soft_a_stop_before_the_drive_by_put: kohzu_soft().free().a_stop_before_the_drive("M:m:ThetaSet", false);
-    kohzu_soft_a_request_behind_a_stop_at_rest: kohzu_soft().free().a_request_behind_a_stop_at_rest();
-    kohzu_soft_a_request_behind_a_stop_behind_the_move: kohzu_soft().free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
-    kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
-    kohzu_soft_a_request_in_the_pass_of_a_held_one: kohzu_soft().free().a_request_in_the_pass_of_a_held_one("M:m:ThetaCmd", "M:m:PutMoving");
-    kohzu_soft_a_request_behind_a_stop_told_late: kohzu_soft().free().a_request_behind_a_stop_told_late("M:m:ThetaCmd", ("M:m:Put", 1.0));
-    kohzu_soft_a_drive_behind_a_stop_told_late: kohzu_soft().free().a_drive_behind_a_stop_told_late("M:m:ThetaSet");
-    kohzu_soft_a_request_behind_a_stop_seen_before_it: kohzu_soft().free().a_request_behind_a_stop_seen_before_it("M:m:ThetaSet", "M:m:ThetaCmd");
-    kohzu_soft_a_stop_behind_a_request_told_late: kohzu_soft().free().a_stop_behind_a_request_told_late("M:m:ThetaSet");
-    kohzu_soft_a_stop_behind_a_request_never_told: kohzu_soft().free().a_stop_behind_a_request_never_told("M:m:ThetaCmd");
-    kohzu_soft_a_stop_in_the_move_of_a_request_never_told: kohzu_soft().free().a_stop_in_the_move_of_a_request_never_told();
-    kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
-    kohzu_soft_a_stop_in_a_drive_to_where_it_stands: kohzu_soft().free().a_stop_in_a_drive_to_where_it_stands();
-    kohzu_soft_a_refusal_and_a_stop_in_the_drive: kohzu_soft().free().a_refusal_and_a_stop_in_the_drive();
-    kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
-    kohzu_soft_a_put_in_somebody_else_s_motion_then_a_stop: kohzu_soft().free().a_put_in_somebody_else_s_motion_then_a_stop();
-    kohzu_soft_a_stop_put_to_0: kohzu_soft().free().a_stop_put_to_0();
-    kohzu_soft_a_stop_ahead_of_the_val_it_has: kohzu_soft().free().a_stop_ahead_of_the_val_it_has();
+    a_stop_in_the_start_of_a_request_never_told { [ml_mono hr] s => s.free().a_stop_in_the_start_of_a_request_never_told(0.95); }
 
-    ml_mono_a_stop_while_it_settles: ml_mono().free().a_stop_while_it_settles('E');
-    ml_mono_a_stop_while_it_settles_with_a_lambda: ml_mono().free().a_stop_while_it_settles('L');
-    ml_mono_a_stop_while_it_settles_with_a_theta: ml_mono().free().a_stop_while_it_settles('T');
-    ml_mono_a_stop_while_it_settles_with_put_waiting: ml_mono().free().a_stop_while_it_settles_with_put_waiting();
-    ml_mono_a_stop_behind_the_move: ml_mono().free().a_stop_behind_the_move("M:ml_monoThetaCmd");
-    ml_mono_a_stop_before_the_drive: ml_mono().free().a_stop_before_the_drive("M:ml_monoThetaSet", true);
-    ml_mono_a_stop_before_the_drive_by_put: ml_mono().free().a_stop_before_the_drive("M:ml_monoThetaSet", false);
-    ml_mono_a_request_behind_a_stop_at_rest: ml_mono().free().a_request_behind_a_stop_at_rest();
-    ml_mono_a_request_behind_a_stop_behind_the_move: ml_mono().free().a_request_behind_a_stop_behind_the_move("M:ml_monoThetaCmd");
-    ml_mono_a_request_behind_a_stop_behind_a_held_one: ml_mono().free().a_request_behind_a_stop_behind_a_held_one("M:ml_monoThetaCmd");
-    ml_mono_a_request_in_the_pass_of_a_held_one: ml_mono().free().a_request_in_the_pass_of_a_held_one("M:ml_monoThetaCmd", "M:ml_monoPutMoving");
-    ml_mono_a_request_behind_a_stop_told_late: ml_mono().free().a_request_behind_a_stop_told_late("M:ml_monoThetaCmd", ("M:ml_monoPut", 1.0));
-    ml_mono_a_drive_behind_a_stop_told_late: ml_mono().free().a_drive_behind_a_stop_told_late("M:ml_monoThetaSet");
-    ml_mono_a_request_behind_a_stop_seen_before_it: ml_mono().free().a_request_behind_a_stop_seen_before_it("M:ml_monoThetaSet", "M:ml_monoThetaCmd");
-    ml_mono_a_stop_behind_a_request_told_late: ml_mono().free().a_stop_behind_a_request_told_late("M:ml_monoThetaSet");
-    ml_mono_a_tweak_and_a_stop_ahead_of_a_drive: ml_mono().free().a_tweak_and_a_stop_ahead_of_a_drive("M:ml_monoThetaSet", ("M:ml_monoETweak", 1.0, "M:ml_monoEInc"));
-    ml_mono_a_stop_in_the_start_of_a_request_never_told: ml_mono().free().a_stop_in_the_start_of_a_request_never_told(0.95);
-    ml_mono_a_stop_behind_a_request_never_told: ml_mono().free().a_stop_behind_a_request_never_told("M:ml_monoThetaCmd");
-    ml_mono_a_stop_in_the_move_of_a_request_never_told: ml_mono().free().a_stop_in_the_move_of_a_request_never_told();
-    ml_mono_a_stop_in_the_drive: ml_mono().free().a_stop_in_the_drive();
-    ml_mono_a_stop_in_a_drive_to_where_it_stands: ml_mono().free().a_stop_in_a_drive_to_where_it_stands();
-    ml_mono_a_refusal_and_a_stop_in_the_drive: ml_mono().free().a_refusal_and_a_stop_in_the_drive();
-    ml_mono_a_stop_behind_a_put: ml_mono().free().a_stop_behind_a_put();
-    ml_mono_a_put_in_somebody_else_s_motion_then_a_stop: ml_mono().free().a_put_in_somebody_else_s_motion_then_a_stop();
-    ml_mono_a_stop_put_to_0: ml_mono().free().a_stop_put_to_0();
-    ml_mono_a_stop_ahead_of_the_val_it_has: ml_mono().free().a_stop_ahead_of_the_val_it_has();
-
-    hr_a_stop_while_it_settles: hr().free().a_stop_while_it_settles('E');
-    hr_a_stop_while_it_settles_with_a_lambda: hr().free().a_stop_while_it_settles('L');
-    hr_a_stop_while_it_settles_with_a_theta: hr().free().a_stop_while_it_settles('T');
-    hr_a_stop_while_it_settles_with_put_waiting: hr().free().a_stop_while_it_settles_with_put_waiting();
-    hr_a_stop_behind_the_move: hr().free().a_stop_behind_the_move("M:HR1_phi1CmdAO");
-    hr_a_stop_before_the_drive: hr().free().a_stop_before_the_drive("M:HR1_phi1SetAO", true);
-    hr_a_stop_before_the_drive_by_put: hr().free().a_stop_before_the_drive("M:HR1_phi1SetAO", false);
-    hr_a_request_behind_a_stop_at_rest: hr().free().a_request_behind_a_stop_at_rest();
-    hr_a_request_behind_a_stop_behind_the_move: hr().free().a_request_behind_a_stop_behind_the_move("M:HR1_phi1CmdAO");
-    hr_a_request_behind_a_stop_behind_a_held_one: hr().free().a_request_behind_a_stop_behind_a_held_one("M:HR1_phi1CmdAO");
-    hr_a_request_in_the_pass_of_a_held_one: hr().free().a_request_in_the_pass_of_a_held_one("M:HR1_phi1CmdAO", "M:HR1_PutMoving");
-    hr_a_request_behind_a_stop_told_late: hr().free().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_PutBO", 1.0));
-    hr_a_request_behind_a_stop_that_holds_the_world: hr().free().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_worldOffAO", 2_000.0));
-    hr_a_drive_behind_a_stop_told_late: hr().free().a_drive_behind_a_stop_told_late("M:HR1_phi1SetAO");
-    hr_a_request_behind_a_stop_seen_before_it: hr().free().a_request_behind_a_stop_seen_before_it("M:HR1_phi1SetAO", "M:HR1_phi1CmdAO");
-    hr_a_stop_behind_a_request_told_late: hr().free().a_stop_behind_a_request_told_late("M:HR1_phi1SetAO");
-    hr_a_tweak_and_a_stop_ahead_of_a_drive: hr().free().a_tweak_and_a_stop_ahead_of_a_drive("M:HR1_phi1SetAO", ("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO"));
-    hr_a_stop_in_the_start_of_a_request_never_told: hr().free().a_stop_in_the_start_of_a_request_never_told(0.95);
-    hr_a_stop_behind_a_request_never_told: hr().free().a_stop_behind_a_request_never_told("M:HR1_phi1CmdAO");
-    hr_a_stop_in_the_move_of_a_request_never_told: hr().free().a_stop_in_the_move_of_a_request_never_told();
-    hr_a_stop_behind_a_put: hr().free().a_stop_behind_a_put();
-    hr_a_put_in_somebody_else_s_motion_then_a_stop: hr().free().a_put_in_somebody_else_s_motion_then_a_stop();
-    hr_a_stop_put_to_0: hr().free().a_stop_put_to_0();
-    hr_a_stop_ahead_of_the_val_it_has: hr().free().a_stop_ahead_of_the_val_it_has();
-    hr_a_refusal_and_a_stop_on_the_way: hr().free().a_refusal_and_a_stop_on_the_way();
-    kohzu_a_readback_in_the_showing: kohzu().free().a_readback_in_the_showing("M:KohzuZRdbkAI");
-    kohzu_soft_a_readback_in_the_showing: kohzu_soft().free().a_readback_in_the_showing("M:m:ZRdbk");
-    ml_mono_a_readback_in_the_showing: ml_mono().free().a_readback_in_the_showing("M:ml_monoZRdbk");
-    hr_a_target_in_the_showing: hr().free().a_target_in_the_showing("M:HR1_phi1CmdAO", "M:p1", "M:HR1_phi1RdbkAO");
-    hr_a_target_of_phi2_in_the_showing: hr().free().a_target_in_the_showing("M:HR1_phi2CmdAO", "M:p2", "M:HR1_phi2RdbkAO");
+    a_request_behind_a_stop_that_holds_the_world { [hr] s => s.free().slow_phi_2().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_worldOffAO", 2_000.0)); }
+    a_refusal_and_a_stop_on_the_way { [hr] s => s.free().slow_phi_2().a_refusal_and_a_stop_on_the_way(); }
+    a_readback_in_the_showing {
+        [kohzu] s => s.free().a_readback_in_the_showing("M:KohzuZRdbkAI");
+        [kohzu_soft] s => s.free().a_readback_in_the_showing("M:m:ZRdbk");
+        [ml_mono] s => s.free().a_readback_in_the_showing("M:ml_monoZRdbk");
+    }
+    a_target_in_the_showing { [hr] s => s.free().a_target_in_the_showing("M:HR1_phi1CmdAO", "M:p1", "M:HR1_phi1RdbkAO"); }
+    a_target_of_phi2_in_the_showing { [hr] s => s.free().slow_phi_2().a_target_in_the_showing("M:HR1_phi2CmdAO", "M:p2", "M:HR1_phi2RdbkAO"); }
 }
 
 #[cfg(tokio_backend)]
-remote_cases! {
-    on_two_ports::<2>;
-    kohzu_energies_and_put_over_the_wire: kohzu().free(), energies_and_put_over_the_wire;
-    kohzu_soft_energies_and_put_over_the_wire: kohzu_soft().free(), energies_and_put_over_the_wire;
-    ml_mono_energies_and_put_over_the_wire: ml_mono().free(), energies_and_put_over_the_wire;
-    hr_energies_and_put_over_the_wire: hr().free(), energies_and_put_over_the_wire;
+scenes! {
+    on_two_ports::<2>, ports;
+    energies_and_put_over_the_wire { [kohzu kohzu_soft ml_mono hr] s => s.free().energies_and_put_over_the_wire(ports); }
 }
 
 #[cfg(tokio_backend)]
-remote_cases! {
-    on_two_ports::<1>;
-    kohzu_a_move_over_a_slow_line: kohzu().free(), a_move_over_a_slow_line;
-    kohzu_soft_a_move_over_a_slow_line: kohzu_soft().free(), a_move_over_a_slow_line;
-    ml_mono_a_move_over_a_slow_line: ml_mono().free(), a_move_over_a_slow_line;
-    hr_a_move_over_a_slow_line: hr().free(), a_move_over_a_slow_line;
-    kohzu_motors_told_of_late: kohzu().free(), motors_told_of_late;
-    kohzu_soft_motors_told_of_late: kohzu_soft().free(), motors_told_of_late;
-    ml_mono_motors_told_of_late: ml_mono().free(), motors_told_of_late;
-    hr_motors_told_of_late: hr().free(), motors_told_of_late;
-    kohzu_a_line_lost_in_the_move: kohzu().free(), a_line_lost_in_the_move;
-    kohzu_soft_a_line_lost_in_the_move: kohzu_soft().free(), a_line_lost_in_the_move;
-    ml_mono_a_line_lost_in_the_move: ml_mono().free(), a_line_lost_in_the_move;
-    hr_a_line_lost_in_the_move: hr().free(), a_line_lost_in_the_move;
-    kohzu_motors_that_cannot_be_read: kohzu().free(), motors_that_cannot_be_read;
-    kohzu_soft_motors_that_cannot_be_read: kohzu_soft().free(), motors_that_cannot_be_read;
-    ml_mono_motors_that_cannot_be_read: ml_mono().free(), motors_that_cannot_be_read;
-    hr_motors_that_cannot_be_read: hr().free(), motors_that_cannot_be_read;
+scenes! {
+    on_two_ports::<1>, ports;
+    a_move_over_a_slow_line { [kohzu kohzu_soft ml_mono hr] s => s.free().a_move_over_a_slow_line(ports); }
+    motors_told_of_late { [kohzu kohzu_soft ml_mono hr] s => s.free().motors_told_of_late(ports); }
+    a_line_lost_in_the_move {
+        [kohzu kohzu_soft ml_mono] s => s.free().a_line_lost_in_the_move(ports);
+        [hr] s => s.free().both_run_for_seconds().a_line_lost_in_the_move(ports);
+    }
+    motors_that_cannot_be_read {
+        [kohzu kohzu_soft ml_mono] s => s.free().motors_that_cannot_be_read(ports);
+        [hr] s => s.free().both_run_for_seconds().motors_that_cannot_be_read(ports);
+    }
 
-    kohzu_a_motor_its_server_refuses: kohzu().free(), a_motor_its_server_refuses;
-    kohzu_soft_a_motor_its_server_refuses: kohzu_soft().free(), a_motor_its_server_refuses;
-    ml_mono_a_motor_its_server_refuses: ml_mono().free(), a_motor_its_server_refuses;
-    hr_a_motor_its_server_refuses: hr().free(), a_motor_its_server_refuses;
-    kohzu_a_motor_to_read_only: kohzu().free(), a_motor_to_read_only;
-    kohzu_soft_a_motor_to_read_only: kohzu_soft().free(), a_motor_to_read_only;
-    ml_mono_a_motor_to_read_only: ml_mono().free(), a_motor_to_read_only;
-    hr_a_motor_to_read_only: hr().free(), a_motor_to_read_only;
-    kohzu_motors_that_are_gone: kohzu().free(), motors_that_are_gone;
-    kohzu_soft_motors_that_are_gone: kohzu_soft().free(), motors_that_are_gone;
-    ml_mono_motors_that_are_gone: ml_mono().free(), motors_that_are_gone;
-    hr_motors_that_are_gone: hr().free(), motors_that_are_gone;
-    kohzu_a_stop_in_a_motion_not_yet_told: kohzu().free(), a_stop_in_a_motion_not_yet_told;
-    kohzu_soft_a_stop_in_a_motion_not_yet_told: kohzu_soft().free(), a_stop_in_a_motion_not_yet_told;
-    ml_mono_a_stop_in_a_motion_not_yet_told: ml_mono().free(), a_stop_in_a_motion_not_yet_told;
-    hr_a_stop_in_a_motion_not_yet_told: hr().free(), a_stop_in_a_motion_not_yet_told;
-    kohzu_a_stop_while_it_settles_elsewhere: kohzu().free(), a_stop_while_it_settles_elsewhere;
-    kohzu_soft_a_stop_while_it_settles_elsewhere: kohzu_soft().free(), a_stop_while_it_settles_elsewhere;
-    ml_mono_a_stop_while_it_settles_elsewhere: ml_mono().free(), a_stop_while_it_settles_elsewhere;
-    hr_a_stop_while_it_settles_elsewhere: hr().free(), a_stop_while_it_settles_elsewhere;
-    hr_a_stop_in_the_drive: hr().free(), a_stop_in_hr_s_drive;
-    kohzu_two_stops_in_the_drive: kohzu().free(), two_stops_in_the_drive;
-    kohzu_soft_two_stops_in_the_drive: kohzu_soft().free(), two_stops_in_the_drive;
-    ml_mono_two_stops_in_the_drive: ml_mono().free(), two_stops_in_the_drive;
+    a_motor_its_server_refuses { [kohzu kohzu_soft ml_mono hr] s => s.free().a_motor_its_server_refuses(ports); }
+    a_motor_to_read_only {
+        [kohzu kohzu_soft ml_mono] s => s.free().a_motor_to_read_only(ports);
+        [hr] s => s.free().slow_phi_2().a_motor_to_read_only(ports);
+    }
+    motors_that_are_gone { [kohzu kohzu_soft ml_mono hr] s => s.free().motors_that_are_gone(ports); }
+    a_stop_in_a_motion_not_yet_told {
+        [kohzu] s => s.free().a_stop_in_a_motion_not_yet_told("M:KohzuThetaSetAO", ports);
+        [kohzu_soft] s => s.free().a_stop_in_a_motion_not_yet_told("M:m:ThetaSet", ports);
+        [ml_mono] s => s.free().a_stop_in_a_motion_not_yet_told("M:ml_monoThetaSet", ports);
+        [hr] s => s.free().slow_phi_2().a_stop_in_a_motion_not_yet_told("M:HR1_phi1SetAO", ports);
+    }
+    a_stop_while_it_settles_elsewhere { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_while_it_settles_elsewhere(ports); }
+    a_stop_in_hr_s_drive { [hr] s => s.free().a_stop_in_hr_s_drive(ports); }
+    two_stops_in_the_drive { [kohzu kohzu_soft ml_mono] s => s.free().two_stops_in_the_drive(ports); }
 
-    kohzu_a_stop_ahead_in_the_drive: kohzu().free(), a_stop_ahead_in_the_drive;
-    kohzu_a_stop_ahead_told_behind_the_drive: kohzu().free(), a_stop_ahead_told_behind_the_drive;
-    kohzu_a_stop_ahead_on_a_far_line: kohzu().free(), a_stop_ahead_on_a_far_line;
-    kohzu_a_request_behind_a_stop_ahead: kohzu().free(), a_request_behind_a_stop_ahead;
-    kohzu_a_stop_ahead_of_ours_ends_theirs: kohzu().free(), a_stop_ahead_of_ours_ends_theirs;
-    kohzu_a_stop_behind_its_setpoint: kohzu().free(), a_stop_behind_its_setpoint;
-    kohzu_a_stop_ahead_to_where_it_stands: kohzu().free(), a_stop_ahead_to_where_it_stands;
-    kohzu_a_stop_ahead_of_the_val_in_the_drive: kohzu().free(), a_stop_ahead_of_the_val_in_the_drive;
-    kohzu_a_stop_ahead_of_the_val_told_late: kohzu().free(), a_stop_ahead_of_the_val_told_late;
-    kohzu_a_stop_ahead_of_the_val_then_another: kohzu().free(), a_stop_ahead_of_the_val_then_another;
-    kohzu_a_stop_told_in_the_next_move: kohzu().free(), a_stop_told_in_the_next_move;
-    kohzu_soft_a_stop_ahead_in_the_drive: kohzu_soft().free(), a_stop_ahead_in_the_drive;
-    kohzu_soft_a_stop_ahead_told_behind_the_drive: kohzu_soft().free(), a_stop_ahead_told_behind_the_drive;
-    kohzu_soft_a_stop_ahead_on_a_far_line: kohzu_soft().free(), a_stop_ahead_on_a_far_line;
-    kohzu_soft_a_request_behind_a_stop_ahead: kohzu_soft().free(), a_request_behind_a_stop_ahead;
-    kohzu_soft_a_stop_ahead_of_ours_ends_theirs: kohzu_soft().free(), a_stop_ahead_of_ours_ends_theirs;
-    kohzu_soft_a_stop_behind_its_setpoint: kohzu_soft().free(), a_stop_behind_its_setpoint;
-    kohzu_soft_a_stop_ahead_to_where_it_stands: kohzu_soft().free(), a_stop_ahead_to_where_it_stands;
-    kohzu_soft_a_stop_ahead_of_the_val_in_the_drive: kohzu_soft().free(), a_stop_ahead_of_the_val_in_the_drive;
-    kohzu_soft_a_stop_ahead_of_the_val_told_late: kohzu_soft().free(), a_stop_ahead_of_the_val_told_late;
-    kohzu_soft_a_stop_ahead_of_the_val_then_another: kohzu_soft().free(), a_stop_ahead_of_the_val_then_another;
-    kohzu_soft_a_stop_told_in_the_next_move: kohzu_soft().free(), a_stop_told_in_the_next_move;
-    ml_mono_a_stop_ahead_in_the_drive: ml_mono().free(), a_stop_ahead_in_the_drive;
-    ml_mono_a_stop_ahead_told_behind_the_drive: ml_mono().free(), a_stop_ahead_told_behind_the_drive;
-    ml_mono_a_stop_ahead_on_a_far_line: ml_mono().free(), a_stop_ahead_on_a_far_line;
-    ml_mono_a_request_behind_a_stop_ahead: ml_mono().free(), a_request_behind_a_stop_ahead;
-    ml_mono_a_stop_ahead_of_ours_ends_theirs: ml_mono().free(), a_stop_ahead_of_ours_ends_theirs;
-    ml_mono_a_stop_behind_its_setpoint: ml_mono().free(), a_stop_behind_its_setpoint;
-    ml_mono_a_stop_ahead_to_where_it_stands: ml_mono().free(), a_stop_ahead_to_where_it_stands;
-    ml_mono_a_stop_ahead_of_the_val_in_the_drive: ml_mono().free(), a_stop_ahead_of_the_val_in_the_drive;
-    ml_mono_a_stop_ahead_of_the_val_told_late: ml_mono().free(), a_stop_ahead_of_the_val_told_late;
-    ml_mono_a_stop_ahead_of_the_val_then_another: ml_mono().free(), a_stop_ahead_of_the_val_then_another;
-    ml_mono_a_stop_told_in_the_next_move: ml_mono().free(), a_stop_told_in_the_next_move;
-    hr_a_stop_ahead_in_the_drive: hr().free(), a_stop_ahead_in_the_drive;
-    hr_a_stop_ahead_told_behind_the_drive: hr().free(), a_stop_ahead_told_behind_the_drive;
-    hr_a_stop_ahead_on_a_far_line: hr().free(), a_stop_ahead_on_a_far_line;
-    hr_a_request_behind_a_stop_ahead: hr().free(), a_request_behind_a_stop_ahead;
-    hr_a_stop_ahead_of_ours_ends_theirs: hr().free(), a_stop_ahead_of_ours_ends_theirs;
-    hr_a_stop_behind_its_setpoint: hr().free(), a_stop_behind_its_setpoint;
-    hr_a_stop_ahead_to_where_it_stands: hr().free(), a_stop_ahead_to_where_it_stands;
-    hr_a_stop_ahead_of_the_val_in_the_drive: hr().free(), a_stop_ahead_of_the_val_in_the_drive;
-    hr_a_stop_ahead_of_the_val_told_late: hr().free(), a_stop_ahead_of_the_val_told_late;
-    hr_a_stop_ahead_of_the_val_then_another: hr().free(), a_stop_ahead_of_the_val_then_another;
-    hr_a_stop_told_in_the_next_move: hr().free(), a_stop_told_in_the_next_move;
+    a_stop_ahead_in_the_drive { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_in_the_drive(ports); }
+    a_stop_ahead_told_behind_the_drive { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_told_behind_the_drive(ports); }
+    a_stop_ahead_on_a_far_line { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_on_a_far_line(ports); }
+    a_request_behind_a_stop_ahead { [kohzu kohzu_soft ml_mono hr] s => s.free().a_request_behind_a_stop_ahead(ports); }
+    a_stop_ahead_of_ours_ends_theirs { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_of_ours_ends_theirs(ports); }
+    a_stop_behind_its_setpoint { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_behind_its_setpoint(ports); }
+    a_stop_ahead_to_where_it_stands { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_to_where_it_stands(ports); }
+    a_stop_ahead_of_the_val_in_the_drive { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_of_the_val_in_the_drive(ports); }
+    a_stop_ahead_of_the_val_told_late { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_of_the_val_told_late(ports); }
+    a_stop_ahead_of_the_val_then_another { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_ahead_of_the_val_then_another(ports); }
+    a_stop_told_in_the_next_move { [kohzu kohzu_soft ml_mono hr] s => s.free().a_stop_told_in_the_next_move(ports); }
 
-    kohzu_a_stop_that_finds_no_line: kohzu().slow_last(), a_stop_that_finds_no_line;
-    kohzu_a_stop_too_late: kohzu().slow_last(), a_stop_too_late;
-    kohzu_a_stop_lost_on_the_way: kohzu().slow_last(), a_stop_lost_on_the_way;
-    kohzu_a_recall_that_finds_no_line: kohzu().free().slow_first(), a_recall_that_finds_no_line;
-    kohzu_soft_a_stop_that_finds_no_line: kohzu_soft().slow_last(), a_stop_that_finds_no_line;
-    kohzu_soft_a_stop_too_late: kohzu_soft().slow_last(), a_stop_too_late;
-    kohzu_soft_a_stop_lost_on_the_way: kohzu_soft().slow_last(), a_stop_lost_on_the_way;
-    kohzu_soft_a_recall_that_finds_no_line: kohzu_soft().free().slow_first(), a_recall_that_finds_no_line;
-    ml_mono_a_stop_that_finds_no_line: ml_mono().slow_last(), a_stop_that_finds_no_line;
-    ml_mono_a_stop_too_late: ml_mono().slow_last(), a_stop_too_late;
-    ml_mono_a_stop_lost_on_the_way: ml_mono().slow_last(), a_stop_lost_on_the_way;
-    ml_mono_a_recall_that_finds_no_line: ml_mono().free().slow_first(), a_recall_that_finds_no_line;
-    hr_a_stop_that_finds_no_line: hr(), a_stop_that_finds_no_line;
-    hr_a_stop_too_late: hr(), a_stop_too_late;
-    hr_a_stop_lost_on_the_way: hr(), a_stop_lost_on_the_way;
-    hr_a_recall_that_finds_no_line: hr().free(), a_recall_that_finds_no_line;
+    a_stop_that_finds_no_line {
+        [kohzu kohzu_soft ml_mono] s => s.slow_last(32.0).a_stop_that_finds_no_line(ports);
+        [hr] s => s.a_stop_that_finds_no_line(ports);
+    }
+    a_stop_too_late {
+        [kohzu kohzu_soft ml_mono] s => s.slow_last(8.0).a_stop_too_late(ports);
+        [hr] s => s.a_stop_too_late(ports);
+    }
+    a_stop_lost_on_the_way {
+        [kohzu kohzu_soft ml_mono] s => s.slow_last(32.0).a_stop_lost_on_the_way(ports);
+        [hr] s => s.a_stop_lost_on_the_way(ports);
+    }
+    a_recall_that_finds_no_line {
+        [kohzu kohzu_soft ml_mono] s => s.free().slow_first().a_recall_that_finds_no_line(ports);
+        [hr] s => s.free().slow_phi_2().a_recall_that_finds_no_line(ports);
+    }
 }

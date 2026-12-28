@@ -248,8 +248,9 @@ impl Scene {
         r.put(r.prog.put, 1.0).await;
         far.back(async |r| self.request(r, 10.7).await).await;
         r.until("Put taken back", |r| r.f(r.prog.put) == 0.0).await;
-        self.rests_with(r, ("Theta", 10.7)).await;
+        r.rests().await;
         assert!(self.at(r) < 10.601, "{}", r.shown());
+        self.unless_lost(r, ("Theta", 10.7)).await;
         r.put(r.prog.put, 1.0).await;
         self.ends_there(r, 10.7).await;
     }
@@ -442,50 +443,29 @@ impl Rig {
 /// What the operator reads when a request was in the line's cut.
 const LOST_LINE: &str = "Line was lost, request not done";
 
-macro_rules! far_cases {
-    ($($case:ident: $kohzu:ident $soft:ident $ml:ident $hr:ident;)*) => {
-        remote_cases! {
-            on_two_ports::<1>;
-            $($kohzu: kohzu().free(), $case;
-            $soft: kohzu_soft().free(), $case;
-            $ml: ml_mono().free(), $case;
-            $hr: hr().free(), $case;)*
-        }
-    };
+scenes! {
+    on_two_ports::<1>, ports;
+    an_energy_after_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_after_the_cut(ports); }
+    a_cut_at_rest { [kohzu kohzu_soft ml_mono hr] s => s.free().a_cut_at_rest(ports); }
+    an_energy_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_in_the_cut(ports); }
+    a_lattice_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().a_lattice_in_the_cut(ports); }
+    a_motor_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().a_motor_in_the_cut(ports); }
+    a_motor_moved_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().a_motor_moved_in_the_cut(ports); }
+    a_put_not_taken_back { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_not_taken_back(ports); }
+    a_moving_not_ended { [kohzu kohzu_soft ml_mono hr] s => s.free().a_moving_not_ended(ports); }
+    a_manual_not_told { [kohzu kohzu_soft ml_mono hr] s => s.free().a_manual_not_told(ports); }
+    a_setpoint_not_taken { [kohzu kohzu_soft ml_mono hr] s => s.free().a_setpoint_not_taken(ports); }
+    a_wavelength_not_taken { [kohzu kohzu_soft ml_mono hr] s => s.free().a_wavelength_not_taken(ports); }
+    a_readback_not_shown { [kohzu kohzu_soft ml_mono hr] s => s.free().a_readback_not_shown(ports); }
+    an_energy_not_read { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_not_read(ports); }
 }
 
-far_cases! {
-    an_energy_after_the_cut: kohzu_an_energy_after_the_cut kohzu_soft_an_energy_after_the_cut ml_mono_an_energy_after_the_cut hr_an_energy_after_the_cut;
-    a_cut_at_rest: kohzu_a_cut_at_rest kohzu_soft_a_cut_at_rest ml_mono_a_cut_at_rest hr_a_cut_at_rest;
-    an_energy_in_the_cut: kohzu_an_energy_in_the_cut kohzu_soft_an_energy_in_the_cut ml_mono_an_energy_in_the_cut hr_an_energy_in_the_cut;
-    a_lattice_in_the_cut: kohzu_a_lattice_in_the_cut kohzu_soft_a_lattice_in_the_cut ml_mono_a_lattice_in_the_cut hr_a_lattice_in_the_cut;
-    a_motor_in_the_cut: kohzu_a_motor_in_the_cut kohzu_soft_a_motor_in_the_cut ml_mono_a_motor_in_the_cut hr_a_motor_in_the_cut;
-    a_motor_moved_in_the_cut: kohzu_a_motor_moved_in_the_cut kohzu_soft_a_motor_moved_in_the_cut ml_mono_a_motor_moved_in_the_cut hr_a_motor_moved_in_the_cut;
-    a_put_not_taken_back: kohzu_a_put_not_taken_back kohzu_soft_a_put_not_taken_back ml_mono_a_put_not_taken_back hr_a_put_not_taken_back;
-    a_moving_not_ended: kohzu_a_moving_not_ended kohzu_soft_a_moving_not_ended ml_mono_a_moving_not_ended hr_a_moving_not_ended;
-    a_manual_not_told: kohzu_a_manual_not_told kohzu_soft_a_manual_not_told ml_mono_a_manual_not_told hr_a_manual_not_told;
-    a_setpoint_not_taken: kohzu_a_setpoint_not_taken kohzu_soft_a_setpoint_not_taken ml_mono_a_setpoint_not_taken hr_a_setpoint_not_taken;
-    a_wavelength_not_taken: kohzu_a_wavelength_not_taken kohzu_soft_a_wavelength_not_taken ml_mono_a_wavelength_not_taken hr_a_wavelength_not_taken;
-    a_readback_not_shown: kohzu_a_readback_not_shown kohzu_soft_a_readback_not_shown ml_mono_a_readback_not_shown hr_a_readback_not_shown;
-    an_energy_not_read: kohzu_an_energy_not_read kohzu_soft_an_energy_not_read ml_mono_an_energy_not_read hr_an_energy_not_read;
-}
-
-remote_cases! {
-    on_two_ports::<1>;
-    kohzu_a_tweak_not_taken_back: kohzu().free(), a_tweak_not_taken_back;
-    ml_mono_a_tweak_not_taken_back: ml_mono().free(), a_tweak_not_taken_back;
-    hr_a_tweak_not_taken_back: hr().free(), a_tweak_not_taken_back;
-    hr_an_offset_not_taken: hr().free(), an_offset_not_taken;
-    kohzu_a_set_in_the_cut: kohzu().free(), a_set_in_the_cut;
-    kohzu_soft_a_set_in_the_cut: kohzu_soft().free(), a_set_in_the_cut;
-    ml_mono_a_set_in_the_cut: ml_mono().free(), a_set_in_the_cut;
-    kohzu_speeds_not_read: kohzu().free(), speeds_not_read;
-    kohzu_soft_speeds_not_read: kohzu_soft().free(), speeds_not_read;
-    ml_mono_speeds_not_read: ml_mono().free(), speeds_not_read;
-    kohzu_speeds_not_put_back: kohzu().free(), speeds_not_put_back;
-    kohzu_soft_speeds_not_put_back: kohzu_soft().free(), speeds_not_put_back;
-    ml_mono_speeds_not_put_back: ml_mono().free(), speeds_not_put_back;
-    kohzu_a_set_not_read: kohzu().free(), a_set_not_read;
-    kohzu_soft_a_set_not_read: kohzu_soft().free(), a_set_not_read;
-    ml_mono_a_set_not_read: ml_mono().free(), a_set_not_read;
+scenes! {
+    on_two_ports::<1>, ports;
+    a_tweak_not_taken_back { [kohzu ml_mono hr] s => s.free().a_tweak_not_taken_back(ports); }
+    an_offset_not_taken { [hr] s => s.free().an_offset_not_taken(ports); }
+    a_set_in_the_cut { [kohzu kohzu_soft ml_mono] s => s.free().a_set_in_the_cut(ports); }
+    speeds_not_read { [kohzu kohzu_soft ml_mono] s => s.free().speeds_not_read(ports); }
+    speeds_not_put_back { [kohzu kohzu_soft ml_mono] s => s.free().speeds_not_put_back(ports); }
+    a_set_not_read { [kohzu kohzu_soft ml_mono] s => s.free().a_set_not_read(ports); }
 }

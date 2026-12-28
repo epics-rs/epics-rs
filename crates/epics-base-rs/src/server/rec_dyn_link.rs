@@ -679,8 +679,8 @@ struct Pvt<K> {
     /// An input added while the gate was closed whose first value has not
     /// been announced.
     first_due: bool,
-    /// Nor read by [`RecDynLink::get`].
-    unread: bool,
+    /// The connection the record has been told of has brought it a value.
+    valued: bool,
     /// The announced value is that input's first, and whether it is one of a
     /// record of this IOC.
     first: Option<bool>,
@@ -798,7 +798,7 @@ impl<K: Copy> RecDynLink<K> {
             told: Told::Down,
             connects: 0,
             first_due,
-            unread: first_due,
+            valued: false,
             first: None,
             read: Vec::new(),
             notify_in_progress: false,
@@ -856,12 +856,6 @@ impl<K: Copy> RecDynLink<K> {
         chan.added.and(chan.searched.get().copied())
     }
 
-    /// An input added before the `iocRun` none of whose values the record has
-    /// got, by its callback or by [`Self::get`].
-    pub(crate) fn unread(&self) -> bool {
-        self.pvt.as_ref().is_some_and(|p| p.unread)
-    }
-
     pub fn is_added(&self) -> bool {
         self.pvt.is_some()
     }
@@ -887,6 +881,13 @@ impl<K: Copy> RecDynLink<K> {
             let learned = p.chan.learned.lock();
             p.told == Told::Found && learned.is_ready() && learned.connects == p.connects
         })
+    }
+
+    /// Whether what the record has been told of the link's value came on the
+    /// connection it was told of last. Until that has brought one, by the
+    /// monitor or a get, [`Self::get`] still reads an earlier connection's.
+    pub fn is_valued(&self) -> bool {
+        self.pvt.as_ref().is_some_and(|p| p.valued)
     }
 
     /// Whether the channel is one C's search callback calls `PV_OK`.
@@ -941,7 +942,8 @@ impl<K: Copy> RecDynLink<K> {
     }
 
     /// `recDynLinkGet`: the latest value, at most `n_request` elements and at
-    /// most what the link holds. `None` while not connected.
+    /// most what the link holds. `None` while not connected; the connection
+    /// need not be the one that brought the value.
     pub fn get(&mut self, n_request: usize) -> Option<&[f64]> {
         self.status = 0;
         let p = self.pvt.as_mut()?;
@@ -952,8 +954,16 @@ impl<K: Copy> RecDynLink<K> {
         let n = n_request.min(learned.n_request).min(learned.buffer.len());
         p.read.clear();
         p.read.extend_from_slice(&learned.buffer[..n]);
-        p.unread &= learned.monitored.is_none();
         Some(&p.read)
+    }
+
+    /// The first element of the latest value the monitor has brought on the
+    /// connection the channel has now, which the record may not be told of yet.
+    pub(crate) fn current(&self) -> Option<f64> {
+        self.learned(|l| {
+            let last = l.monitored.as_ref()?;
+            (l.is_ready() && last.since_connect).then(|| l.buffer.first().copied())?
+        })
     }
 
     /// The first element of the latest value any monitor of this link brought,
@@ -1042,9 +1052,13 @@ impl<K: Copy> RecDynLink<K> {
             LinkEvent::Up { .. } => {
                 p.told = Told::Up;
                 p.connects = p.connects.wrapping_add(1);
+                p.valued = false;
                 None
             }
-            LinkEvent::Read(_) => None,
+            LinkEvent::Read(_) => {
+                p.valued = true;
+                None
+            }
             LinkEvent::Ctrl(_) => {
                 if p.io == Io::Output {
                     p.chan.started();
@@ -1061,7 +1075,7 @@ impl<K: Copy> RecDynLink<K> {
                 p.search_callback
             }
             LinkEvent::Monitor(_) => {
-                p.unread = false;
+                p.valued = true;
                 p.first = std::mem::take(&mut p.first_due).then(|| p.chan.started());
                 p.monitor_callback
             }
@@ -2225,6 +2239,46 @@ mod tests {
             with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
             Some(vec![12.3])
         );
+    }
+
+    /// After a reconnect a link still lends the value of the connection
+    /// before, which counts for none: nor does the answer to the control get,
+    /// or its refusal, bring one. The monitor does, ahead of that answer too,
+    /// and a get.
+    #[epics_macros_rs::epics_test]
+    async fn a_value_counts_on_the_connection_that_brought_it() {
+        let (db, chan, handler, monitor, _called) = scripted_link().await;
+        let counts = || with_t(&db, |t| (t.links[0].is_valued(), t.links[0].current()));
+        assert_eq!(counts(), (false, None));
+        monitor(value(5.0));
+        assert_eq!(counts(), (true, Some(5.0)));
+
+        chan.restart(&handler);
+        chan.answer();
+        assert_eq!(counts(), (false, None));
+        assert_eq!(holds(&db), Some(5.0));
+        monitor(value(7.0));
+        assert_eq!(counts(), (true, Some(7.0)));
+
+        chan.restart(&handler);
+        let refused = chan.ctrl.lock().unwrap().take().unwrap();
+        refused(Err("refused".into()));
+        assert_eq!(counts(), (false, None));
+
+        chan.restart(&handler);
+        monitor(value(9.0));
+        assert_eq!(counts(), (true, None), "not ready");
+        chan.answer();
+        assert_eq!(counts(), (true, Some(9.0)));
+
+        chan.restart(&handler);
+        chan.answer();
+        chan.asked().await(Err("ECA_GETFAIL".into()));
+        assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+        let answer = chan.asked().await;
+        assert_eq!(counts(), (false, None));
+        answer(Ok(read(3.0)));
+        assert_eq!(counts(), (true, None), "the monitor brought none");
     }
 
     /// A link is announced when the record's own events have come to the

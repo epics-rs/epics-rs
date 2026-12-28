@@ -503,9 +503,6 @@ pub(crate) struct LinkPvt {
     pub lookup_time: Option<Instant>,
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
-    /// Of a positioner or its readback: a value has come since the link last
-    /// connected.
-    pub valued: bool,
     /// When the search callback last found the link.
     pub announced_at: Option<Instant>,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
@@ -548,7 +545,6 @@ pub(crate) enum Cb {
     Search,
     PosMon,
     PosMonGet,
-    Readback,
     Notify,
     UserGet,
 }

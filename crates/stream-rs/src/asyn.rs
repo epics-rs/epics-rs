@@ -79,6 +79,10 @@ fn status_str(status: AsynStatus) -> &'static str {
 /// `ASYN_REASON_SIGNAL` (asynDriver.h:113), C's -1 as asyn-rs's reason.
 const ASYN_REASON_SIGNAL: usize = -1i32 as usize;
 
+/// How long an output waits for the end of a line that a device without a
+/// pause is sending.
+const LINE_ENDS: Duration = Duration::from_secs(1);
+
 /// `eomReasonToStr(eomReason)`
 fn eom_reason_str(eom: EomReason) -> &'static str {
     [
@@ -137,6 +141,19 @@ enum Wait {
     Open(Option<Instant>),
     /// The `timer` is, which goes off then.
     Timed(Instant),
+    /// As well, for the rest of a line that came in a read the run did not
+    /// ask for: its next may be the first to find that rest.
+    Unread(Instant),
+}
+
+/// What a wait's asynchronous read has seen of the port.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// It is in the queue yet.
+    No,
+    First,
+    /// The first one found nothing.
+    Empty,
 }
 
 /// Whether [`Inner::write_output`] is at the port. The connection it makes is
@@ -162,6 +179,8 @@ struct State {
     lock_timeout_ms: u64,
     /// `writeTimeout`, in msec.
     write_timeout_ms: u64,
+    /// What comes was sent before the device could have the output.
+    unsent: bool,
     /// `outputBuffer`/`outputSize`: what is still to be written.
     output: Vec<u8>,
     /// `replyTimeout`, `readTimeout`, in msec.
@@ -172,11 +191,14 @@ struct State {
     input_buffer: StreamBuffer,
     /// [`Input::port_ends`] of the last one the client took.
     port_ends: bool,
+    /// The last [`Input::port_eos`] the client took.
+    port_eos: Arc<[u8]>,
     event_mask: u64,
     received_event: u64,
     /// The waits so far, of every run, and how the last one stands.
     waits: u64,
     wait: Wait,
+    look: Look,
     /// Shared by every [`Input`] the record is not done with, which C's
     /// driver's thread waits for.
     landing: Arc<()>,
@@ -233,6 +255,7 @@ impl State {
     fn open(&mut self, action: IoAction) -> u64 {
         self.io_action = action;
         self.wait = Wait::Open(None);
+        self.look = Look::No;
         self.waits += 1;
         self.waits
     }
@@ -344,6 +367,8 @@ struct Input {
     end: bool,
     /// The port has a terminator of its own, and the client none.
     port_ends: bool,
+    /// The port's own terminator as the input came, where it was asked.
+    port_eos: Option<Vec<u8>>,
     /// The terminator the port cut off, which the stream looks for: the
     /// input's next, once `buffer` is taken.
     terminator: Option<Vec<u8>>,
@@ -399,16 +424,19 @@ impl Inner {
                 previous_asyn_status: AsynStatus::Success,
                 lock_timeout_ms: 0,
                 write_timeout_ms: 0,
+                unsent: false,
                 output: Vec::new(),
                 reply_timeout_ms: 0,
                 read_timeout_ms: 0,
                 expected_length: 0,
                 input_buffer: StreamBuffer::new(),
                 port_ends: false,
+                port_eos: Arc::default(),
                 event_mask: 0,
                 received_event: 0,
                 waits: 0,
                 wait: Wait::Closed,
+                look: Look::No,
                 landing: Arc::default(),
                 run: 0,
                 closed_by: None,
@@ -657,7 +685,7 @@ impl Inner {
                 IoAction::AsyncRead => {
                     // silently try again later
                     let reply_timeout = secs(state.reply_timeout_ms);
-                    self.start_timer(&mut state, reply_timeout);
+                    self.start_timer(&mut state, reply_timeout, Wait::Timed);
                 }
                 IoAction::AsyncReadMore => self.poll_later(&mut state),
                 _ => {
@@ -878,6 +906,7 @@ impl Inner {
             let mut state = self.state.lock();
             state.io_action = IoAction::None;
             state.wait = Wait::Closed;
+            state.unsent = false;
             state.run += 1;
             state.run
         };
@@ -928,6 +957,7 @@ impl Inner {
             state.output.clear();
             state.output.extend_from_slice(output);
             state.write_timeout_ms = write_timeout_ms;
+            state.unsent = true;
         });
         self.report_asyn_status(&status, "writeRequest");
         status.is_ok()
@@ -952,20 +982,34 @@ impl Inner {
             // records thus do not use pasynOctet->flush()
             // unfortunately we cannot do this with GPIB because addressing a
             // device as talker when it has nothing to say is an error.
+            let kept = self.client().filter(|client| client.keeps_old_input());
+            let kept = kept.map(|client| {
+                let own = client.get_in_terminator();
+                // a larger read may end in the midst of a line
+                let size = if own.is_some() { 1 } else { 256 };
+                let end = own.unwrap_or_else(|| self.state.lock().port_eos.to_vec());
+                (Instant::now(), size, end)
+            });
+            let mut tail = Vec::new();
             loop {
                 debug!(format!(
                     "AsynDriverInterface::writeHandler({}): reading old input\n",
                     self.client_name
                 ));
-                let (received, read) = port
-                    .octet_read(
-                        OctetReadOp::Read { buf_size: 256 },
-                        self.user_timed(Duration::ZERO),
-                    )
-                    .into_parts();
+                let last = kept
+                    .as_ref()
+                    .filter(|(began, ..)| began.elapsed() >= write_timeout);
+                let buf_size = last.map_or(256, |(_, size, _)| *size);
+                let read = port.octet_read(
+                    OctetReadOp::Read { buf_size },
+                    self.user_timed(Duration::ZERO),
+                );
+                // an empty line, not an empty port
+                let ended = read.eom().contains(EomReason::EOS);
+                let (received, read) = read.into_parts();
                 let received = &received[..];
                 let status = read.map_or_else(|e| e.status(), |()| AsynStatus::Success);
-                if status == AsynStatus::Error || received.is_empty() {
+                if status == AsynStatus::Error || received.is_empty() && !ended {
                     break;
                 }
                 debug!(
@@ -980,6 +1024,14 @@ impl Inner {
                 if status != AsynStatus::Success {
                     break;
                 }
+                tail.extend_from_slice(received);
+                if last.is_some_and(|(began, _, end)| {
+                    ended || tail.ends_with(end) || began.elapsed() >= write_timeout + LINE_ENDS
+                }) {
+                    break;
+                }
+                let end = kept.as_ref().map_or(0, |(.., end)| end.len());
+                tail.drain(..tail.len().saturating_sub(end));
             }
         } else {
             debug!(format!(
@@ -992,6 +1044,7 @@ impl Inner {
         // discard any early events, and with them a mask whose wait timed out:
         // it would take the event this output brings
         self.waiting(wait, |state| {
+            state.unsent = false;
             state.received_event = 0;
             state.event_mask = 0;
         })?;
@@ -1192,18 +1245,23 @@ impl Inner {
     ///
     /// An interface no `iocBuild` ran for arms bands still in `cbInit`, or
     /// the expiry would be refused.
-    fn start_timer(&self, state: &mut State, timeout: f64) {
+    fn start_timer(&self, state: &mut State, timeout: f64, wait: fn(Instant) -> Wait) {
         let delay = duration_from_secs(timeout + thread_sleep_quantum() * 0.5);
-        state.wait = Wait::Timed(deadline_from_now(delay));
+        self.start_timer_at(state, deadline_from_now(delay), wait);
+    }
+
+    fn start_timer_at(&self, state: &mut State, due: Instant, wait: fn(Instant) -> Wait) {
+        state.wait = wait(due);
+        let delay = due.saturating_duration_since(Instant::now());
         background_arm();
         start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
 
     /// The rest of a line is to come within `ReadTimeout`, whatever the port
     /// does in that time.
-    fn line_begun(&self, state: &mut State) {
+    fn line_begun(&self, state: &mut State, wait: fn(Instant) -> Wait) {
         state.io_action = IoAction::AsyncReadMore;
-        self.start_timer(state, secs(state.read_timeout_ms));
+        self.start_timer(state, secs(state.read_timeout_ms), wait);
     }
 
     /// `cancelTimer()`, `wanted` still so: held by the client, so an expiry
@@ -1288,6 +1346,9 @@ impl Inner {
         };
         let Some((mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, stands, poll)) =
             self.waiting(wait, |state| {
+                if state.look == Look::No {
+                    state.look = Look::First;
+                }
                 let mut bytes_to_read = state.peeksize;
                 let buffersize = if state.expected_length > 0 {
                     if state.peeksize > 1 {
@@ -1365,10 +1426,16 @@ impl Inner {
             bytes_to_read = buffersize;
         }
         let mut timeout = match stands {
-            Wait::Open(Some(due)) | Wait::Timed(due) => secs_until(due),
+            Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due) => secs_until(due),
             _ if poll => 0.0,
             _ => secs(reply_timeout_ms),
         };
+        // An I/O Intr record has its input by callback alone. Where the port
+        // calls back what it reads, a read of the `@init` gives a copy, or
+        // what the read of another left above the driver, and waits on for the
+        // answer until this.
+        let copied = (!poll && client.keeps_old_input() && port.calls_back_octets())
+            .then(|| deadline_from_now(duration_from_secs(timeout)));
         let mut wait_for_reply = true;
         let mut drains = false;
         loop {
@@ -1400,6 +1467,20 @@ impl Inner {
                     state.run == run && state.io_action == IoAction::None,
                 )
             };
+            let awaited = io_action == IoAction::Read && !superseded;
+            let own = awaited && !heard;
+            // Some drivers, as the UDP server port's, never time out: a read
+            // of nothing is a success there. It ends a read that no `in` waits
+            // for or whose `in` has input to take first, and the `@init`'s
+            // behind a copy once its time is over. Any other `in` waits on, as
+            // in C.
+            if status == AsynStatus::Success
+                && buffer.is_empty()
+                && eom_reason.is_empty()
+                && (!awaited || drains || copied.is_some() && timeout == 0.0)
+            {
+                status = AsynStatus::Timeout;
+            }
             let received = buffer.len() as isize - taken_back as isize;
             let drained = drains && status == AsynStatus::Timeout;
             if !(status == AsynStatus::Timeout && timeout == 0.0 && received == 0) {
@@ -1434,9 +1515,13 @@ impl Inner {
                 status = AsynStatus::Success;
                 silent = timeout;
             }
+            if copied.is_some() && status != AsynStatus::Success {
+                buffer.clear();
+            }
+            let copy = copied.filter(|_| own && status == AsynStatus::Success);
             match status {
                 AsynStatus::Success => {
-                    if io_action != IoAction::Read || heard || superseded {
+                    if !own || copy.is_some() {
                         debug!(
                             format!(
                                 "AsynDriverInterface::readHandler({}): AsyncRead poll: \
@@ -1501,33 +1586,37 @@ impl Inner {
                     ignored = true;
                 }
                 AsynStatus::Timeout if superseded => {}
+                AsynStatus::Timeout if poll => {
+                    // Not the end of a line: what the poll read and ignored
+                    // the record has had, and a line begun is the timer's.
+                    debug2!(format!(
+                        "AsynDriverInterface::readHandler({}): \
+                         no async input, retry in in {} seconds\n",
+                        self.client_name,
+                        CFloat(secs(reply_timeout_ms)).g()
+                    ));
+                    // start next poll after timer expires
+                    self.waiting(wait, |state| {
+                        state.look = Look::Empty;
+                        self.poll_later(state);
+                    });
+                    // continues with:
+                    //    timerExpired() -> queueRequest() ->
+                    //                 handleRequest() -> readHandler()
+                    // or intrCallbackOctet() -> asynReadHandler()
+                }
                 AsynStatus::Timeout if buffer.is_empty() && wait_for_reply => {
                     // reply timeout
-                    if poll {
-                        debug2!(format!(
-                            "AsynDriverInterface::readHandler({}): \
-                             no async input, retry in in {} seconds\n",
-                            self.client_name,
-                            CFloat(secs(reply_timeout_ms)).g()
-                        ));
-                        // start next poll after timer expires
-                        self.waiting(wait, |state| self.poll_later(state));
-                        // continues with:
-                        //    timerExpired() -> queueRequest() ->
-                        //                 handleRequest() -> readHandler()
-                        // or intrCallbackOctet() -> asynReadHandler()
-                    } else {
-                        debug!(format!(
-                            "AsynDriverInterface::readHandler({}): no reply\n",
-                            self.client_name
-                        ));
-                        self.fail_read(
-                            wait,
-                            |stands| matches!(stands, Wait::Open(_)),
-                            StreamIoStatus::StreamIoNoReply,
-                            buffer,
-                        );
-                    }
+                    debug!(format!(
+                        "AsynDriverInterface::readHandler({}): no reply\n",
+                        self.client_name
+                    ));
+                    self.fail_read(
+                        wait,
+                        |stands| matches!(stands, Wait::Open(_)),
+                        StreamIoStatus::StreamIoNoReply,
+                        buffer,
+                    );
                 }
                 AsynStatus::Timeout => {
                     // read timeout
@@ -1543,7 +1632,7 @@ impl Inner {
                         StreamBuffer::from_bytes(&buffer).expand(),
                         "\"\n"
                     );
-                    if heard || io_action != IoAction::Read {
+                    if heard {
                         // we already got the data from asynReadHandler()
                         buffer.clear();
                     }
@@ -1653,13 +1742,16 @@ impl Inner {
                  bytesToRead={bytes_to_read}\n",
                 self.client_name
             ));
-            timeout = if drains {
-                0.0
-            } else {
-                secs(read_timeout_ms) - silent
+            let left = secs(read_timeout_ms) - silent;
+            timeout = match (copy, self.state.lock().stands(wait)) {
+                _ if drains => 0.0,
+                (Some(due), _) => secs_until(due),
+                (None, Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due)) => {
+                    left.min(secs_until(due))
+                }
+                _ => left,
             };
-            // a poll that finds the connection gone has no input yet
-            wait_for_reply &= poll && received == 0;
+            wait_for_reply = false;
         }
 
         // restore original EOS. C restores only when the old terminator
@@ -1791,9 +1883,9 @@ impl Inner {
         if !client.interrupt_accept() {
             return; // too early to process records
         }
-        let (io_action, landing) = {
+        let (io_action, landing, unsent) = {
             let state = self.state.lock();
-            (state.io_action, state.landing.clone())
+            (state.io_action, state.landing.clone(), state.unsent)
         };
         debug!(
             format!(
@@ -1817,6 +1909,7 @@ impl Inner {
             received: data.len(),
             end: value.eom_reason.contains(EomReason::END),
             port_ends: false,
+            port_eos: None,
             terminator: None,
             awaited: None,
             _landing: landing,
@@ -1839,20 +1932,21 @@ impl Inner {
                 if cut_off {
                     // Just handle eos as normal end condition.
                     input.end = true;
-                } else if let (Some(deveos), Some(own)) = (deveos(), own)
-                    && let Some(rest) = before_eos(data, &deveos, &own)
+                } else if let (Some(deveos), Some(own)) = (deveos(), &own)
+                    && let Some(rest) = before_eos(data, &deveos, own)
                 {
                     // Terminator neither cut off nor set by stream: cut it
                     // off now.
                     input.received = rest.len();
                     input.end = true;
                 }
+                input.port_eos = own;
             }
         }
         let input = DriverCallback::input(
             self.unless_released(move |me, client| me.asyn_read_handler(client, &mut input)),
         );
-        client.driver_callback(input.holding(data.len()));
+        client.driver_callback(input.holding(data.len()).unsent(unsent));
     }
 
     /// `call` with the interface and its client, nothing once either is gone
@@ -1882,6 +1976,11 @@ impl Inner {
             // else the run queued is not, though C forgets that too.
             let mut state = self.state.lock();
             state.port_ends = input.port_ends;
+            if let Some(eos) = input.port_eos.take()
+                && *state.port_eos != *eos
+            {
+                state.port_eos = eos.into();
+            }
             let awaited = state.wait != Wait::Closed && state.io_action.is_read();
             if awaited {
                 state.io_action = IoAction::None;
@@ -1912,7 +2011,7 @@ impl Inner {
         };
         if read_more != 0 {
             // wait for more input
-            self.line_begun(&mut self.state.lock());
+            self.line_begun(&mut self.state.lock(), Wait::Unread);
         }
         debug!(format!(
             "AsynDriverInterface::asynReadHandler({}) readMore={read_more}, ioAction={} \n",
@@ -1930,7 +2029,7 @@ impl Inner {
                 state.event_mask = mask;
                 state.open(IoAction::ReceiveEvent);
                 if replytimeout_ms != 0 {
-                    self.start_timer(&mut state, secs(replytimeout_ms));
+                    self.start_timer(&mut state, secs(replytimeout_ms), Wait::Timed);
                 }
                 return true;
             }
@@ -1986,7 +2085,21 @@ impl Inner {
     fn timer_expired(self: &Arc<Self>) {
         let (io_action, connected) = {
             let mut state = self.state.lock();
-            if !matches!(state.wait, Wait::Timed(_)) {
+            if let Wait::Unread(due) = state.wait
+                && state.connected
+            {
+                state.wait = Wait::Open(Some(due));
+                let queue_timeout = Duration::from_millis(state.read_timeout_ms.max(1));
+                drop(state);
+                if self
+                    .queue_request(QueuePriority::High, queue_timeout)
+                    .is_err()
+                {
+                    self.poll_later(&mut self.state.lock());
+                }
+                return;
+            }
+            if !matches!(state.wait, Wait::Timed(_) | Wait::Unread(_)) {
                 // Timeout of async poll crossed with parasitic input
                 return;
             }
@@ -2135,14 +2248,15 @@ impl Inner {
     /// The next poll is the timer's, and so is the end of a line begun, unless
     /// the wait has become another.
     fn poll_later(&self, state: &mut State) {
-        let timeout = match (state.wait, state.io_action) {
+        match (state.wait, state.io_action) {
             (Wait::Open(_), IoAction::AsyncRead) if state.reply_timeout_ms != 0 => {
-                secs(state.reply_timeout_ms)
+                self.start_timer(state, secs(state.reply_timeout_ms), Wait::Timed);
             }
-            (Wait::Open(Some(due)), IoAction::AsyncReadMore) => secs_until(due),
-            _ => return,
-        };
-        self.start_timer(state, timeout);
+            (Wait::Open(Some(due)), IoAction::AsyncReadMore) => {
+                self.start_timer_at(state, due, Wait::Timed);
+            }
+            _ => {}
+        }
     }
 
     /// The port does not run the read the `wait`th wait asked for: an
@@ -2405,7 +2519,7 @@ impl StreamBusInterface for AsynDriverInterface {
             IoAction::AsyncReadMore,
             |state| {
                 if timeout_ends && !state.port_ends {
-                    self.0.line_begun(state);
+                    self.0.line_begun(state, Wait::Timed);
                 } else {
                     let due = deadline_from_now(Duration::from_millis(readtimeout_ms));
                     state.wait = Wait::Open(Some(due));
@@ -2418,6 +2532,12 @@ impl StreamBusInterface for AsynDriverInterface {
     }
     fn supports_async_read(&self) -> bool {
         self.0.supports_async_read()
+    }
+    fn input_terminator(&self) -> Arc<[u8]> {
+        self.0.state.lock().port_eos.clone()
+    }
+    fn found_at_once(&self) -> bool {
+        self.0.state.lock().look == Look::First
     }
     fn accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.0.accept_event(mask, replytimeout_ms)
@@ -2724,12 +2844,41 @@ mod tests {
         }
     }
 
+    /// A device without input, which it says as a success. It tells of each
+    /// read, and ends it once let go.
+    struct Nothing(PortDriverBase, mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+
+    impl PortDriver for Nothing {
+        fn base(&self) -> &PortDriverBase {
+            &self.0
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.0
+        }
+        fn read_octet(&mut self, _: &AsynUser, _: &mut [u8]) -> OctetReadResult {
+            let _ = self.1.send(());
+            let _ = self.2.lock().recv();
+            OctetReadResult::ok(0, EomReason::empty())
+        }
+    }
+
     /// Keeps its port until let go.
     struct Keeps(Mutex<mpsc::Receiver<()>>);
 
     impl CellBody for Keeps {
         fn process(&self, _: &mut dyn PortCalls) {
             let _ = self.0.lock().recv();
+        }
+        fn unrun(&self, _: Unrun) {}
+        fn done(self: Arc<Self>) {}
+    }
+
+    /// Tells when its port has come to it.
+    struct Tells(Mutex<mpsc::Sender<()>>);
+
+    impl CellBody for Tells {
+        fn process(&self, _: &mut dyn PortCalls) {
+            let _ = self.0.lock().send(());
         }
         fn unrun(&self, _: Unrun) {}
         fn done(self: Arc<Self>) {}
@@ -2748,6 +2897,20 @@ mod tests {
     struct Reads {
         ends: Mutex<mpsc::Sender<StreamIoStatus>>,
         behind: Mutex<Vec<DriverCallback>>,
+        /// Runs once as a driver's callback asks for the terminator.
+        asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Reads {
+        fn new() -> (Arc<Self>, mpsc::Receiver<StreamIoStatus>) {
+            let (ends, ended) = mpsc::channel();
+            let reads = Self {
+                ends: Mutex::new(ends),
+                behind: Mutex::default(),
+                asked: Mutex::default(),
+            };
+            (Arc::new(reads), ended)
+        }
     }
 
     impl Client for Reads {
@@ -2760,6 +2923,11 @@ mod tests {
         fn read_callback(&self, status: StreamIoStatus, _: ReadInput<'_>) -> isize {
             let _ = self.ends.lock().send(status);
             0
+        }
+        fn in_terminator_defined(&self) -> bool {
+            let asked = self.asked.lock().take();
+            asked.into_iter().for_each(|asked| asked());
+            false
         }
         fn lock_callback(&self, _: StreamIoStatus) {}
         fn interrupt_accept(&self) -> bool {
@@ -2776,8 +2944,11 @@ mod tests {
         }
     }
 
-    /// `port` with a device that replies `reply`, connected.
-    fn connected_port(port: &'static str, reply: &'static [u8]) -> PortHandle {
+    /// `port` with `device`, connected.
+    fn connected_port<D: PortDriver>(
+        port: &'static str,
+        device: impl FnOnce(PortDriverBase) -> D,
+    ) -> PortHandle {
         let interfaces = InterfaceMask::OCTET_TRANSPORT;
         let flags = PortFlags {
             can_block: true,
@@ -2789,7 +2960,7 @@ mod tests {
         let db = PvDatabase::new();
         let gate = db.scan_control().interrupt_gate();
         manager
-            .register_port(claim_port_driver(port).unwrap(), Replies(base, reply), gate)
+            .register_port(claim_port_driver(port).unwrap(), device(base), gate)
             .unwrap();
         let handle = manager.find_port_handle(port).unwrap();
         for addr in [-1, 0] {
@@ -2803,17 +2974,13 @@ mod tests {
     /// A read waits in the queue of `port` while `other` is called back for
     /// an older request: the read's own answer ends its wait.
     fn beside_a_queued_read(port: &'static str, other: impl FnOnce(&Arc<Inner>)) {
-        let handle = connected_port(port, b"7");
+        let handle = connected_port(port, |base| Replies(base, b"7"));
         let (go, gate) = mpsc::channel();
         let keeps = handle.new_cell(Arc::new(Keeps(Mutex::new(gate))));
         let first = AsynUser::new(0).with_priority(QueuePriority::High);
         handle.queue_request(&keeps, &first).unwrap();
 
-        let (ends, ended) = mpsc::channel();
-        let reads = Arc::new(Reads {
-            ends: Mutex::new(ends),
-            behind: Mutex::default(),
-        });
+        let (reads, ended) = Reads::new();
         let client: Arc<dyn Client> = reads.clone();
         let inner = Arc::new_cyclic(|me| {
             Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
@@ -2829,6 +2996,54 @@ mod tests {
         // refused, but behind the read
         let last = AsynUser::new(0).with_priority(QueuePriority::Low);
         let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+        let ends: Vec<_> = ended.try_iter().collect();
+        assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
+    }
+
+    /// A driver's callback begins during the read of an `in` and is on its
+    /// way to the record's queue as that read ends.
+    #[test]
+    fn a_read_of_nothing_beside_a_callback_under_way_ends_no_wait() {
+        const PORT: &str = "UNDER_WAY";
+        let (tells, in_a_read) = mpsc::channel();
+        let (go, gate) = mpsc::channel();
+        let handle = connected_port(PORT, |base| Nothing(base, tells, Mutex::new(gate)));
+        let (reads, ended) = Reads::new();
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), PORT.into())
+        });
+        assert!(inner.connect_to_bus(PORT, 0));
+        let goes_on = {
+            let reads = reads.clone();
+            move || {
+                let (tells, behind_the_read) = mpsc::channel();
+                let tells = handle.new_cell(Arc::new(Tells(Mutex::new(tells))));
+                let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+                handle.queue_request(&tells, &last).unwrap();
+                let told = behind_the_read.recv_timeout(fact_budget::FACT_BUDGET);
+                assert_eq!(told, Ok(()));
+                let behind = std::mem::take(&mut *reads.behind.lock());
+                for mut callback in behind {
+                    while callback.run() {}
+                }
+            }
+        };
+        assert!(inner.read_request(1_000_000, 1_000, 0, IoAction::Read, |_| ()));
+        in_a_read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        *reads.asked.lock() = Some(Box::new({
+            let goes_on = goes_on.clone();
+            move || {
+                drop(go);
+                goes_on();
+            }
+        }));
+        inner.intr_callback_octet(&InterruptValue {
+            value: ParamValue::Octet(b"5".as_slice().into()),
+            eom_reason: EomReason::END,
+            ..Default::default()
+        });
+        goes_on();
         let ends: Vec<_> = ended.try_iter().collect();
         assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
     }
@@ -2872,7 +3087,7 @@ mod tests {
     #[test]
     fn a_poll_taken_as_a_command_is_asked_for() {
         const PORT: &str = "POLL_TAKEN";
-        let handle = connected_port(PORT, b"");
+        let handle = connected_port(PORT, |base| Replies(base, b""));
         let (ends, ended) = mpsc::channel();
         let client: Arc<dyn Client> = Arc::new(Commands(Mutex::new(ends)));
         let inner = Arc::new_cyclic(|me| {

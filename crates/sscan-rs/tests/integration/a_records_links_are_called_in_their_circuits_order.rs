@@ -20,7 +20,13 @@ use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::protocol::ECA_NORMAL;
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
-use raw_ca::scripted::Server;
+use raw_ca::scripted::{Server, Stall};
+
+const PV_OK: f64 = 0.0;
+const NO_PV: f64 = 1.0;
+const IDLE: f64 = 0.0;
+const INIT_SCAN: f64 = 1.0;
+const SCAN_PENDING: f64 = 13.0;
 
 struct Ioc {
     server: Arc<Server>,
@@ -48,6 +54,11 @@ impl Ioc {
 
     async fn put(&self, record: &str, field: &str) {
         self.write(record, field, EpicsValue::Short(1)).await;
+    }
+
+    async fn name(&self, record: &str, field: &str, pv: &str) {
+        let value = EpicsValue::String(pv.into());
+        self.write(record, field, value).await;
     }
 
     async fn write(&self, record: &str, field: &str, value: EpicsValue) {
@@ -86,6 +97,68 @@ impl Ioc {
             let read = circuit.read(&name, value);
             circuit.segment([event, read]);
         }
+    }
+
+    /// Answers a read of each of `names`, which are of one letter.
+    async fn answers(&self, names: &str, value: f64) {
+        let mut circuit = self.server.read(names).await;
+        for name in names.chars().map(String::from) {
+            let read = circuit.read(&name, value);
+            circuit.segment([read]);
+        }
+    }
+
+    fn message(&self, record: &str) -> String {
+        let message = self.db.get_pv(format!("{record}.SMSG"));
+        let EpicsValue::String(message) = message.expect("a message") else {
+            panic!("no message");
+        };
+        message.to_string()
+    }
+
+    async fn says(&self, record: &str, message: &str) {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while self.message(record) != message {
+            assert!(Instant::now() < deadline, "{}", self.message(record));
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Answers a put to each of `names`, which are of one letter.
+    async fn moves(&self, names: &str) {
+        let mut circuit = self.server.written(names).await;
+        for name in names.chars().map(String::from) {
+            let put = circuit.written(&name, ECA_NORMAL);
+            circuit.segment([put]);
+        }
+    }
+
+    /// Each of `positions`, a scan's positioner and the PV of one letter it
+    /// moves, stood at 500 when their server went, which is away until the
+    /// [`Stall`] drops.
+    async fn positions_then_an_outage(&self, positions: &[(&str, &str)]) -> Stall<'_> {
+        let names: String = positions.iter().map(|(_, name)| *name).collect();
+        self.reads(&names, 500.0).await;
+        for (positioner, _) in positions {
+            let position = format!("{positioner}CV");
+            self.until(&position, |v| v == 500.0).await;
+        }
+        self.outage(positions).await
+    }
+
+    /// The server of `positions` goes, until the [`Stall`] drops.
+    async fn outage(&self, positions: &[(&str, &str)]) -> Stall<'_> {
+        let names: String = positions.iter().map(|(_, name)| *name).collect();
+        let stall = self.server.stall('A');
+        {
+            let circuit = self.server.monitored(&names).await;
+            circuit.segment(positions.iter().map(|(_, name)| circuit.disconnect(name)));
+        }
+        for (positioner, _) in positions {
+            let state = format!("{positioner}NV");
+            self.until(&state, |nv| nv != PV_OK).await;
+        }
+        stall
     }
 
     async fn until(&self, field: &str, is: impl Fn(f64) -> bool) {
@@ -382,6 +455,338 @@ fn a_scan_started_in_an_outage_waits_for_a_server_that_dies_at_once() {
     });
 }
 
+/// A relative scan starts, moves, flies and returns from where its positioners
+/// stand on the connection they have, not from where they stood before it.
+#[test]
+fn a_relative_scan_after_an_outage_starts_from_the_positions_of_the_new_connection() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "2") field(PASM, "PRIOR POS") field(FLNK, "RUNS")
+          field(P1PV, "A") field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "3")
+          field(P2PV, "B") field(P2AR, "RELATIVE") field(P2SM, "FLY") field(P2SP, "1") field(P2EP, "2")
+          field(P3PV, "D") field(P3AR, "RELATIVE") field(P3SM, "TABLE")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    const CHECK_LIMITS: i16 = 1;
+    const PREVIEW_SCAN: i16 = 2;
+    with_ioc(RECORDS, async |ioc| {
+        let table = EpicsValue::DoubleArray(vec![1.0, 4.0].into());
+        ioc.write("S", "P3PA", table).await;
+        let positions = [("S.P1", "A"), ("S.P2", "B"), ("S.P3", "D")];
+        let stall = ioc.positions_then_an_outage(&positions).await;
+        // One aborted in the outage.
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == SCAN_PENDING).await;
+        ioc.write("S", "EXSC", EpicsValue::Short(0)).await;
+        drop(stall);
+        ioc.until("S.FAZE", |faze| faze == IDLE).await;
+        for positioner in ["S.P1NV", "S.P2NV", "S.P3NV"] {
+            ioc.until(positioner, |nv| nv == PV_OK).await;
+        }
+
+        for command in [CHECK_LIMITS, PREVIEW_SCAN] {
+            ioc.write("S", "SMSG", EpicsValue::String("".into())).await;
+            ioc.write("S", "CMND", EpicsValue::Short(command)).await;
+            assert_eq!(ioc.message("S"), "P1's position is not known");
+        }
+
+        ioc.put("S", "EXSC").await;
+        assert_eq!(ioc.get("S.FAZE"), SCAN_PENDING);
+        // The reads of the reconnect bring no position, the monitors do.
+        ioc.answers("ABD", 30.0).await;
+        {
+            let circuit = ioc.server.reconnected("ABD").await;
+            circuit.segment(["A", "B"].map(|name| circuit.event(name, 30.0)));
+        }
+        ioc.until("S.P2CV", |v| v == 30.0).await;
+        assert_eq!(ioc.get("S.FAZE"), SCAN_PENDING);
+        {
+            let circuit = ioc.server.monitored("D").await;
+            circuit.segment([circuit.event("D", 30.0)]);
+        }
+        let first = ("ABD", [31.0, 31.0, 31.0]);
+        let last = ("AD", [33.0, 32.0, 34.0]);
+        let back = ("ABD", [30.0, 30.0, 30.0]);
+        for (moved, to) in [first, last, back] {
+            for name in moved.chars() {
+                drop(ioc.server.written(&name.to_string()).await);
+            }
+            assert_eq!(["S.P1DV", "S.P2DV", "S.P3DV"].map(|dv| ioc.get(dv)), to);
+            ioc.moves(moved).await;
+        }
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+    });
+}
+
+/// PxCV is the new connection's value once that has come, though it is ahead of
+/// the answers to the connects of the positioner's input and of its output,
+/// which has none here.
+#[test]
+fn a_position_ahead_of_its_links_connects_is_shown_and_posted() {
+    const RECORDS: &str = r#"record(sscan, "S") { field(P1PV, "A") }"#;
+    const PV_NO_WRITE: f64 = 4.0;
+    with_reconnect(Some(("A", 30.0)), async |server| {
+        let ioc = Ioc::new(server, RECORDS).await;
+        ioc.until("S.P1NV", |nv| nv == PV_OK).await;
+        let stall = ioc.positions_then_an_outage(&[("S.P1", "A")]).await;
+        let mut position = ioc.monitor("S.P1CV").await;
+        drop(stall);
+        drop(ioc.server.read("A").await);
+        ioc.until("S.P1CV", |v| v == 30.0).await;
+        ioc.answers("A", 30.0).await;
+        assert_eq!(next(&mut position).await, [30.0]);
+        assert_eq!(ioc.get("S.P1NV"), PV_NO_WRITE);
+    });
+}
+
+/// Once the wait for a position is over, no scan moves by it: a relative one
+/// stays busy with the message, as one its limits refuse, until it is
+/// aborted, and an absolute one runs and does not go back. A connect that is
+/// told of as late as that starts the wait.
+#[test]
+fn a_position_that_does_not_come_ends_a_relative_scan_and_holds_no_absolute_one() {
+    const RECORDS: &str = r#"
+        record(sscan, "R") {
+          field(MPTS, "10") field(NPTS, "1") field(PASM, "PRIOR POS") field(FLNK, "RUNS")
+          field(P1PV, "A") field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1")
+        }
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "1") field(PASM, "PRIOR POS") field(FLNK, "RUNS")
+          field(P1PV, "B") field(P1SP, "1") field(P1EP, "1")
+        }
+        record(sscan, "L") {
+          field(MPTS, "10") field(NPTS, "1") field(P1PV, "D") field(P1AR, "RELATIVE")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        server.mute("D");
+        let ioc = Ioc::new(server, RECORDS).await;
+        let positions = [("R.P1", "A"), ("S.P1", "B")];
+        let stall = ioc.positions_then_an_outage(&positions).await;
+        for scan in ["R", "S", "L"] {
+            ioc.put(scan, "EXSC").await;
+        }
+        let up = Instant::now();
+        drop(stall);
+        ioc.reads("D", 30.0).await;
+        ioc.moves("D").await;
+        assert_eq!(ioc.get("L.P1PP"), 30.0);
+
+        ioc.moves("B").await;
+        assert!(up.elapsed() > Duration::from_secs(6), "{:?}", up.elapsed());
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        ioc.says("R", "P1's position is not known").await;
+        for (field, relative, absolute) in [
+            ("ALRT", 1.0, 1.0),
+            ("EXSC", 0.0, 0.0),
+            ("FAZE", INIT_SCAN, IDLE),
+            ("BUSY", 1.0, 0.0),
+            ("CPT", 0.0, 1.0),
+            ("P1DV", 0.0, 1.0),
+        ] {
+            let of = |scan: &str| ioc.get(&format!("{scan}.{field}"));
+            assert_eq!((of("R"), of("S")), (relative, absolute), "{field}");
+        }
+
+        let mut position = ioc.monitor("R.P1CV").await;
+        ioc.reads("A", 30.0).await;
+        assert_eq!(next(&mut position).await, [30.0]);
+        ioc.write("R", "EXSC", EpicsValue::Short(0)).await;
+        ioc.until("RUNS", |runs| runs == 2.0).await;
+        assert_eq!(ioc.get("R.FAZE"), IDLE);
+        ioc.put("R", "EXSC").await;
+        for to in [31.0, 30.0] {
+            drop(ioc.server.written("A").await);
+            assert_eq!(ioc.get("R.P1DV"), to);
+            ioc.moves("A").await;
+        }
+        ioc.until("RUNS", |runs| runs == 3.0).await;
+    });
+}
+
+/// A relative scan whose positioner was away during the before-scan link's put
+/// moves it once it stands there again, though it goes a second time.
+#[test]
+fn a_relative_scan_waits_for_the_position_behind_its_before_scan_link() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "1") field(BSPV, "b") field(FLNK, "RUNS")
+          field(P1PV, "A") field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    const BEFORE_SCAN_WAIT: f64 = 3.0;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.BSNV", |nv| nv == PV_OK).await;
+        ioc.answers("A", 500.0).await;
+        ioc.until("S.P1NV", |nv| nv == PV_OK).await;
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.event("A", 500.0)]);
+        }
+        ioc.until("S.P1CV", |v| v == 500.0).await;
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == BEFORE_SCAN_WAIT).await;
+        let back = async |stall| {
+            drop(stall);
+            drop(ioc.server.reconnected("A").await);
+            ioc.answers("A", 30.0).await;
+            ioc.until("S.P1NV", |nv| nv == PV_OK).await;
+        };
+        back(ioc.outage(&[("S.P1", "A")]).await).await;
+        ioc.moves("b").await;
+        ioc.says("S", "Waiting for P1's position").await;
+        let stall = ioc.outage(&[("S.P1", "A")]).await;
+        ioc.says("S", "Waiting for PV's to connect").await;
+        back(stall).await;
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.event("A", 30.0)]);
+        }
+        ioc.moves("A").await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!((ioc.get("S.CPT"), ioc.get("S.P1DV")), (1.0, 31.0));
+    });
+}
+
+/// A readback set to `time` has no link whose loss holds a scan.
+#[test]
+fn a_readback_set_to_time_gives_its_link_up() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(R1PV, "b") field(FLNK, "RUNS") }
+        record(sscan, "WITNESS") { field(NPTS, "1") field(R1PV, "b") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        for field in ["S.R1NV", "WITNESS.R1NV"] {
+            ioc.until(field, |nv| nv == PV_OK).await;
+        }
+        ioc.name("S", "R1PV", "time").await;
+        drop(ioc.server.monitored("b").await);
+        let stall = ioc.server.stall('b');
+        {
+            let circuit = ioc.server.monitored("b").await;
+            circuit.segment([circuit.disconnect("b")]);
+        }
+        ioc.until("WITNESS.R1NV", |nv| nv != PV_OK).await;
+        ioc.put("S", "EXSC").await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("S.R1NV"), NO_PV);
+        drop(stall);
+    });
+}
+
+/// The names of a new scan, written over one that waits for a PV, start it
+/// once, with all of them. The clear before them starts nothing; `CMND` clears
+/// no names then.
+#[test]
+fn a_waiting_scan_takes_the_names_of_a_new_one() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(P1PV, "Q") field(P1SP, "5") field(P1EP, "5") field(FLNK, "RUNS")
+        }
+        record(sscan, "BEHIND") { field(NPTS, "1") field(FLNK, "PASSED") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+        record(calc, "PASSED") { field(CALC, "VAL+1") }
+    "#;
+    with_server(async |server| {
+        server.mute("Q");
+        let ioc = Ioc::new(server, RECORDS).await;
+        ioc.put("S", "EXSC").await;
+        ioc.says("S", "Waiting for PV's to connect").await;
+        let stall = ioc.server.stall('A');
+        ioc.name("S", "P1PV", "").await;
+        // A pass the clear asked for is over once a later one is.
+        ioc.put("BEHIND", "EXSC").await;
+        ioc.until("PASSED", |passed| passed == 1.0).await;
+        let names = [
+            ("P1PV", "A"),
+            ("R1PV", "time"),
+            ("D01PV", "D"),
+            ("T1PV", "T"),
+        ];
+        for (field, pv) in names {
+            ioc.name("S", field, pv).await;
+        }
+        assert_eq!(ioc.get("RUNS"), 0.0);
+        drop(stall);
+        ioc.answers("A", 30.0).await;
+        ioc.moves("A").await;
+        ioc.moves("T").await;
+        ioc.answers("D", 7.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!((ioc.get("S.P1DV"), ioc.get("S.D01CV")), (5.0, 7.0));
+    });
+}
+
+/// A scan that waits for a PV waits for the one its name is changed to.
+#[test]
+fn a_waiting_scan_waits_for_the_pv_of_its_new_name() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(NPTS, "1") field(P1PV, "A") field(R1PV, "B") field(FLNK, "RUNS")
+          field(P1SP, "5") field(P1EP, "5")
+        }
+        record(sscan, "WITNESS") { field(NPTS, "1") field(P1PV, "W") }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.R1NV", |nv| nv == PV_OK).await;
+        let new = ioc.server.stall('c');
+        let positions = [("S.P1", "A"), ("WITNESS.P1", "W")];
+        let old = ioc.positions_then_an_outage(&positions).await;
+        ioc.put("S", "EXSC").await;
+        ioc.says("S", "Waiting for PV's to connect").await;
+        ioc.name("S", "P1PV", "c").await;
+        ioc.name("S", "R1PV", "e").await;
+        drop(old);
+        ioc.until("WITNESS.P1NV", |nv| nv == PV_OK).await;
+        assert_eq!((ioc.get("S.FAZE"), ioc.get("RUNS")), (SCAN_PENDING, 0.0));
+        drop(new);
+        ioc.answers("c", 30.0).await;
+        ioc.moves("c").await;
+        ioc.answers("e", 31.0).await;
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!(ioc.get("S.R1CV"), 31.0);
+    });
+}
+
+/// A readback of before the outage says nothing of where the motor is now.
+#[test]
+fn a_readback_from_before_an_outage_ends_no_scan() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "1") field(FLNK, "RUNS")
+          field(P1PV, "A") field(P1SP, "1") field(P1EP, "1") field(R1PV, "b") field(R1DL, "0.5")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        ioc.until("S.R1NV", |nv| nv == PV_OK).await;
+        ioc.answers("A", 0.0).await;
+        drop(ioc.server.monitored("b").await);
+        let stall = ioc.server.stall('b');
+        {
+            let circuit = ioc.server.monitored("b").await;
+            circuit.segment([circuit.event("b", 500.0), circuit.disconnect("b")]);
+        }
+        ioc.until("S.R1NV", |nv| nv != PV_OK).await;
+        drop(stall);
+        drop(ioc.server.reconnected("b").await);
+        ioc.until("S.R1NV", |nv| nv == PV_OK).await;
+        ioc.put("S", "EXSC").await;
+        ioc.moves("A").await;
+        for _ in ["reconnected", "checked", "recorded"] {
+            ioc.answers("b", 1.0).await;
+        }
+        ioc.until("RUNS", |runs| runs == 1.0).await;
+        assert_eq!((ioc.get("S.CPT"), ioc.get("S.R1CV")), (1.0, 1.0));
+    });
+}
+
 /// Starts a scan while both servers are away, which come back as `back` makes
 /// them, and returns how long after that its trigger `P` came.
 async fn scan_from_an_outage(server: Arc<Server>, back: impl FnOnce(&Server)) -> Duration {
@@ -529,14 +934,16 @@ fn an_outage_shows_after_its_end() {
 /// A record its input scans reads the input again after a restart of its
 /// server, though the value is the old one and comes ahead of the connect's
 /// announcement: once told as it happens, once with every callback waiting.
+/// Each pass has a value: one without would count for four in `RUNS`.
 #[test]
 fn a_restarts_first_value_scans_the_record_behind_the_connect() {
     const RECORDS: &str = r#"
         record(swait, "SW") {
           field(CALC, "A") field(INAN, "A") field(INAP, "1") field(SCAN, "I/O Intr")
+          field(FLNK, "RUNS")
         }
+        record(calc, "RUNS") { field(CALC, "VAL+1+A") field(INPA, "SW.SEVR") }
     "#;
-    const INVALID: f64 = 3.0;
     with_reconnect(Some(("A", 5.0)), async |server| {
         let ioc = Ioc::new(server, &[RECORDS, LAST].concat()).await;
         {
@@ -544,8 +951,8 @@ fn a_restarts_first_value_scans_the_record_behind_the_connect() {
             circuit.segment([circuit.event("A", 5.0)]);
         }
         ioc.until("SW", |v| v == 5.0).await;
+        ioc.until("RUNS", |runs| runs == 2.0).await;
         ioc.until("LAST.INAV", |v| v == 0.0).await;
-        let mut severity = ioc.monitor("SW.SEVR").await;
         for (round, waiting) in [(1.0, false), (2.0, true)] {
             let held = waiting.then(hold_low_band);
             {
@@ -559,8 +966,8 @@ fn a_restarts_first_value_scans_the_record_behind_the_connect() {
             }
             ioc.until("LAST", |v| v == round).await;
             drop(held);
-            assert_eq!(next(&mut severity).await, [INVALID, 0.0]);
-            assert_eq!(ioc.get("SW"), 5.0);
+            ioc.until("RUNS", |runs| runs > round + 1.0).await;
+            assert_eq!([ioc.get("SW"), ioc.get("RUNS")], [5.0, round + 2.0]);
         }
     });
 }
@@ -662,5 +1069,408 @@ fn a_link_is_used_before_its_connection_is_announced() {
         }
         drop(ioc.server.written("Q").await);
         drop(held);
+    });
+}
+
+const INVALID: f64 = 3.0;
+
+/// A wait record for each of the inputs A to L. It puts the sum of the input,
+/// of a second one without a link, and of a third from the local `LOCAL`, and
+/// its forward link counts its passes.
+fn sums() -> String {
+    const LOCAL: &str = r#"record(ao, "LOCAL") { field(VAL, "1000") field(PINI, "YES") }"#;
+    let sums = ('A'..='L').map(|input| {
+        let [plain, local] = [1, 2].map(|by| letter_after(input, by));
+        format!(
+            r#"
+            record(swait, "W{input}") {{
+              field(CALC, "{input}+{plain}+{local}") field(IN{input}N, "{input}")
+              field(IN{local}N, "LOCAL") field(OUTN, "TO{input}") field(FLNK, "RUNS{input}")
+            }}
+            record(ao, "TO{input}") {{ }}
+            record(calc, "RUNS{input}") {{ field(CALC, "VAL+1") }}
+            "#
+        )
+    });
+    sums.chain([LOCAL.to_owned()]).collect()
+}
+
+fn letter_after(input: char, by: u8) -> char {
+    char::from(b'A' + (input as u8 - b'A' + by) % 12)
+}
+
+impl Ioc {
+    /// Each of [`sums`] after a pass with `plain` in its second input: the
+    /// put to its output, and its alarm.
+    async fn sums_with(&self, plain: f64) -> [(f64, f64); 12] {
+        let mut sums = [(0.0, 0.0); 12];
+        for (input, sum) in ('A'..='L').zip(&mut sums) {
+            let [record, runs] = ["W", "RUNS"].map(|name| format!("{name}{input}"));
+            let before = self.get(&runs);
+            let field = letter_after(input, 1).to_string();
+            self.write(&record, &field, EpicsValue::Double(plain)).await;
+            self.until(&runs, |runs| runs > before).await;
+            *sum = (
+                self.get(&format!("TO{input}")),
+                self.get(&format!("{record}.SEVR")),
+            );
+        }
+        sums
+    }
+
+    /// `value` to the monitors of `names`, which are of one letter, and the
+    /// client has it when this returns.
+    async fn brings(&self, names: &str, value: f64) {
+        let circuit = self.server.monitored(names).await;
+        let names = names.chars().map(String::from);
+        circuit.segment(names.map(|name| circuit.event(&name, value)));
+    }
+
+    /// Names `out` as `record`'s output, which had none: no pass before this
+    /// has a put open, behind which the next one's is plain and brings no
+    /// FLNK of its own.
+    async fn puts_to(&self, record: &str, out: &str) {
+        let name = EpicsValue::String(out.into());
+        self.write(record, "OUTN", name).await;
+        self.until(&format!("{record}.OUTV"), |v| v == PV_OK).await;
+    }
+
+    /// The server of `names` goes, `links` tell so, and comes back. No value
+    /// came since.
+    async fn restart(&self, names: &str, links: &[String]) {
+        drop(self.goes(names, links).await);
+        for link in links {
+            self.until(link, |v| v == PV_OK).await;
+        }
+    }
+
+    /// The server of `names` goes until the [`Stall`] drops; `links` tell so.
+    async fn goes(&self, names: &str, links: &[String]) -> Stall<'_> {
+        let stall = self.server.stall('A');
+        {
+            let circuit = self.server.monitored(names).await;
+            let names = names.chars().map(String::from);
+            circuit.segment(names.map(|name| circuit.disconnect(&name)));
+        }
+        for link in links {
+            self.until(link, |v| v != PV_OK).await;
+        }
+        stall
+    }
+
+    async fn passes(&self, sums: [(f64, f64); 12], plain: f64) {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while self.sums_with(plain).await != sums {
+            assert!(Instant::now() < deadline, "not {sums:?}");
+        }
+    }
+}
+
+const INPUTS: &str = "ABCDEFGHIJKL";
+
+/// The status of the link of each of [`INPUTS`].
+fn links() -> Vec<String> {
+    let link = |input| format!("W{input}.IN{input}V");
+    INPUTS.chars().map(link).collect()
+}
+
+/// [`sums`] with the 5 its server has before a restart.
+async fn with_fives(server: Arc<Server>) -> Ioc {
+    let ioc = Ioc::new(server, &sums()).await;
+    for link in links() {
+        ioc.until(&link, |v| v == PV_OK).await;
+    }
+    ioc.brings(INPUTS, 5.0).await;
+    ioc.passes([(1015.0, 0.0); 12], 10.0).await;
+    ioc
+}
+
+/// A pass between a link's reconnect and the connection's first value has no
+/// input: it puts what it put in the outage, in alarm, and not a sum with the
+/// value of the connection before.
+#[test]
+fn a_wait_record_computes_with_no_value_from_before_a_restart() {
+    with_server(async |server| {
+        let ioc = with_fives(server).await;
+        ioc.restart(INPUTS, &links()).await;
+        assert_eq!(ioc.sums_with(20.0).await, [(1015.0, INVALID); 12]);
+        drop(ioc.server.reconnected(INPUTS).await);
+        ioc.brings(INPUTS, 7.0).await;
+        ioc.passes([(1027.0, 0.0); 12], 20.0).await;
+    });
+}
+
+/// The same for as long as the server that came back denies READ.
+#[test]
+fn a_wait_record_computes_with_no_value_it_may_not_read_any_more() {
+    with_server(async |server| {
+        let ioc = with_fives(server).await;
+        for name in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"] {
+            ioc.server.deny(name);
+        }
+        ioc.restart(INPUTS, &links()).await;
+        drop(ioc.server.reconnected(INPUTS).await);
+        for plain in [20.0, 30.0] {
+            assert_eq!(ioc.sums_with(plain).await, [(1015.0, INVALID); 12]);
+        }
+        {
+            let circuit = ioc.server.monitored(INPUTS).await;
+            let names = INPUTS.chars().map(String::from);
+            circuit.segment(
+                names.flat_map(|name| [circuit.rights(&name, 3), circuit.event(&name, 7.0)]),
+            );
+        }
+        ioc.passes([(1027.0, 0.0); 12], 20.0).await;
+    });
+}
+
+/// Nor with a value of its first connection, which brought none.
+#[test]
+fn a_wait_record_computes_with_no_value_it_never_could_read() {
+    with_server(async |server| {
+        server.deny("A");
+        let ioc = Ioc::new(server, &sums()).await;
+        ioc.until("WA.INAV", |v| v == PV_OK).await;
+        assert_eq!(ioc.sums_with(20.0).await[0].1, INVALID);
+        {
+            let circuit = ioc.server.monitored("A").await;
+            circuit.segment([circuit.rights("A", 3), circuit.event("A", 7.0)]);
+        }
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while ioc.sums_with(20.0).await[0] != (1027.0, 0.0) {
+            assert!(Instant::now() < deadline, "no sum");
+        }
+    });
+}
+
+/// A value that comes ahead of its link's connect is the connection's.
+#[test]
+fn a_wait_record_computes_with_a_value_ahead_of_its_links_connect() {
+    with_reconnect(Some(("A", 30.0)), async |server| {
+        let ioc = with_fives(server).await;
+        ioc.restart("A", &links()[..1]).await;
+        assert_eq!(ioc.sums_with(20.0).await[0], (1050.0, 0.0));
+    });
+}
+
+/// A link whose server says nothing of its connect is given up on, and its
+/// value is as little the present connection's.
+#[test]
+fn a_wait_record_computes_with_no_old_value_on_a_connect_that_is_not_answered() {
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = with_fives(server).await;
+        ioc.server.mute("A");
+        ioc.restart("A", &links()[..1]).await;
+        assert_eq!(ioc.sums_with(20.0).await[0], (1015.0, INVALID));
+        drop(ioc.server.reconnected("A").await);
+        ioc.brings("A", 7.0).await;
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while ioc.sums_with(20.0).await[0] != (1027.0, 0.0) {
+            assert!(Instant::now() < deadline, "no sum");
+        }
+    });
+}
+
+/// Without a value of the connection DOL has, the output gets the one of the
+/// last pass, as in the outage.
+#[test]
+fn a_wait_record_puts_no_dol_value_from_before_a_restart() {
+    const RECORDS: &str = r#"
+        record(swait, "W") {
+          field(CALC, "1") field(DOPT, "Use DOL") field(DOLN, "A") field(OUTN, "TO")
+          field(FLNK, "RUNS")
+        }
+        record(ao, "TO") { }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    async fn pass(ioc: &Ioc) -> f64 {
+        let before = ioc.get("RUNS");
+        ioc.put("W", "PROC").await;
+        ioc.until("RUNS", |runs| runs > before).await;
+        ioc.get("TO")
+    }
+    async fn puts(ioc: &Ioc, value: f64) {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while pass(ioc).await != value {
+            assert!(Instant::now() < deadline, "not {value}");
+        }
+    }
+    with_ioc(&[RECORDS, LAST].concat(), async |ioc| {
+        for link in ["W.DOLV", "W.OUTV", "LAST.INAV"] {
+            ioc.until(link, |v| v == PV_OK).await;
+        }
+        ioc.brings("A", 3.0).await;
+        puts(ioc, 3.0).await;
+        {
+            let circuit = ioc.server.monitored("AL").await;
+            circuit.segment([circuit.event("A", 5.0), circuit.event("L", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        ioc.restart("A", &["W.DOLV".into()]).await;
+        assert_eq!(pass(ioc).await, 3.0);
+        drop(ioc.server.reconnected("A").await);
+        ioc.brings("A", 7.0).await;
+        puts(ioc, 7.0).await;
+    });
+}
+
+/// A pass by one input takes no value another one had before a restart.
+#[test]
+fn a_wait_record_scanned_by_an_input_has_no_other_from_before_a_restart() {
+    const RECORDS: &str = r#"
+        record(swait, "W") {
+          field(CALC, "A+B") field(INAN, "A") field(INAP, "1") field(INBN, "B") field(INBP, "1")
+          field(SCAN, "I/O Intr") field(FLNK, "RUNS")
+        }
+        record(ao, "TO") { }
+        record(calc, "RUNS") { field(CALC, "VAL+1") field(FLNK, "SEEN") }
+        record(calc, "SEEN") { field(CALC, "A") field(INPA, "TO") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        for link in ["W.INAV", "W.INBV"] {
+            ioc.until(link, |v| v == PV_OK).await;
+        }
+        ioc.brings("A", 5.0).await;
+        ioc.brings("B", 10.0).await;
+        ioc.until("W.VAL", |sum| sum == 15.0).await;
+        ioc.puts_to("W", "TO").await;
+        ioc.brings("B", 11.0).await;
+        ioc.until("SEEN", |sum| sum == 16.0).await;
+        ioc.restart("A", &["W.INAV".into()]).await;
+        let before = ioc.get("RUNS");
+        ioc.brings("B", 20.0).await;
+        ioc.until("RUNS", |runs| runs > before).await;
+        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (16.0, INVALID));
+        drop(ioc.server.reconnected("A").await);
+        ioc.brings("A", 7.0).await;
+        ioc.until("SEEN", |sum| sum == 27.0).await;
+        assert_eq!(ioc.get("W.SEVR"), 0.0);
+    });
+}
+
+/// An input that does not scan the record brings the pass it was missing in,
+/// and no other.
+#[test]
+fn a_wait_record_passes_again_with_the_value_it_was_missing() {
+    const RECORDS: &str = r#"
+        record(swait, "W") {
+          field(CALC, "A+B") field(INAN, "A") field(INAP, "1") field(INBN, "B") field(INBP, "0")
+          field(SCAN, "I/O Intr") field(FLNK, "RUNS")
+        }
+        record(ao, "TO") { }
+        record(calc, "RUNS") { field(CALC, "VAL+1") field(FLNK, "SEEN") }
+        record(calc, "SEEN") { field(CALC, "A") field(INPA, "TO") }
+    "#;
+    with_ioc(RECORDS, async |ioc| {
+        let runs = async |count: f64| ioc.until("RUNS", |runs| runs == count).await;
+        for link in ["W.INAV", "W.INBV"] {
+            ioc.until(link, |v| v == PV_OK).await;
+        }
+        ioc.brings("B", 10.0).await;
+        ioc.brings("A", 5.0).await;
+        ioc.until("W.VAL", |sum| sum == 15.0).await;
+        ioc.puts_to("W", "TO").await;
+        ioc.brings("A", 6.0).await;
+        ioc.until("SEEN", |sum| sum == 16.0).await;
+        ioc.restart("AB", &["W.INAV".into(), "W.INBV".into()]).await;
+        let before = ioc.get("RUNS");
+        ioc.brings("A", 7.0).await;
+        runs(before + 1.0).await;
+        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (16.0, INVALID));
+        ioc.brings("B", 20.0).await;
+        runs(before + 2.0).await;
+        assert_eq!((ioc.get("TO"), ioc.get("W.SEVR")), (27.0, 0.0));
+        ioc.brings("B", 30.0).await;
+        ioc.brings("A", 8.0).await;
+        ioc.until("SEEN", |sum| sum == 38.0).await;
+        assert_eq!(ioc.get("RUNS"), before + 3.0);
+    });
+}
+
+/// A value ahead of its link's connect passes the record behind it, and once:
+/// a pass ahead of it has no input, and puts what the last one put.
+#[test]
+fn a_wait_record_passes_once_with_a_value_ahead_of_its_links_connect() {
+    const CASES: [(u8, f32); 4] = [(0, 0.0), (0, 0.1), (1, 0.0), (1, 0.1)];
+    const MISSED: [&str; 4] = ["A", "B", "C", "D"];
+    const SCANNING: &str = "EFGH";
+    /// `SERVED` is 1 once each record had what came ahead of `L`.
+    const SERVED: &str = r#"
+        record(swait, "SERVED") {
+          field(CALC, "A") field(INAN, "L") field(INAP, "1") field(SCAN, "I/O Intr")
+        }
+    "#;
+    let mut records = SERVED.to_string();
+    for (((inap, _), a), b) in CASES.iter().zip(MISSED).zip(SCANNING.chars()) {
+        records += &format!(
+            r#"
+            record(swait, "W{a}") {{
+              field(CALC, "A+B") field(INAN, "{a}") field(INAP, "{inap}")
+              field(INBN, "{b}") field(INBP, "1") field(SCAN, "I/O Intr") field(FLNK, "RUNS{a}")
+            }}
+            record(ao, "TO{a}") {{ }}
+            record(calc, "RUNS{a}") {{ field(CALC, "VAL+1") field(FLNK, "SEEN{a}") }}
+            record(calc, "SEEN{a}") {{ field(CALC, "A") field(INPA, "TO{a}") }}
+            "#
+        );
+    }
+    with_ioc(&records, async |ioc| {
+        let missed = MISSED.concat();
+        let each = |field: &str| MISSED.map(|a| field.replace('*', a));
+        let all = async |field: &str, value: f64| {
+            for field in each(field) {
+                ioc.until(&field, |v| v == value).await;
+            }
+        };
+        let get = |field: &str| each(field).map(|field| ioc.get(&field));
+        for link in ["W*.INAV", "W*.INBV", "SERVED.INAV"] {
+            all(link, PV_OK).await;
+        }
+        ioc.brings(&missed, 5.0).await;
+        ioc.brings(SCANNING, 10.0).await;
+        all("W*.VAL", 15.0).await;
+        for ((_, odly), a) in CASES.iter().zip(MISSED) {
+            let record = format!("W{a}");
+            ioc.write(&record, "ODLY", EpicsValue::Float(*odly)).await;
+            ioc.puts_to(&record, &format!("TO{a}")).await;
+        }
+        ioc.brings(SCANNING, 11.0).await;
+        all("SEEN*", 16.0).await;
+        let before = get("RUNS*");
+        let passed = async |passes: f64, to: f64, severity: f64| {
+            let passed = before.map(|runs| runs + passes);
+            for (runs, count) in each("RUNS*").iter().zip(passed) {
+                ioc.until(runs, |runs| runs >= count).await;
+            }
+            assert_eq!(
+                (get("RUNS*"), get("TO*"), get("W*.SEVR")),
+                (passed, [to; 4], [severity; 4])
+            );
+        };
+
+        for name in MISSED {
+            ioc.server.mute(name);
+        }
+        drop(ioc.goes(&missed, &each("W*.INAV")).await);
+        drop(ioc.server.asked(&missed).await);
+        ioc.brings(SCANNING, 20.0).await;
+        passed(1.0, 16.0, INVALID).await;
+
+        {
+            let circuit = ioc.server.reconnected(&missed).await;
+            let ahead = MISSED.map(|name| circuit.event(name, 30.0));
+            circuit.segment(ahead.into_iter().chain([circuit.event("L", 1.0)]));
+        }
+        all("SERVED", 1.0).await;
+        {
+            let mut circuit = ioc.server.asked(&missed).await;
+            let connects = MISSED.map(|name| circuit.control(name));
+            circuit.segment(connects);
+        }
+        ioc.answers(&missed, 30.0).await;
+        passed(2.0, 50.0, 0.0).await;
+        ioc.brings(SCANNING, 21.0).await;
+        passed(3.0, 51.0, 0.0).await;
     });
 }

@@ -4,11 +4,11 @@
 #![cfg(all(tokio_backend, target_os = "linux"))]
 
 use crate::softioc_outlives_its_terminal::{Ioc, terminal};
-use crate::softioc_shows_its_warnings::BAD_VERSION;
+use crate::softioc_shows_its_warnings::{BAD_VERSION, refused};
 use epics_libcom_rs::runtime::exit::CALL_LIMIT;
 use fact_budget::FACT_BUDGET;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
@@ -141,10 +141,21 @@ struct Released {
 }
 
 impl Released {
-    fn says(&mut self, what: &str) {
-        while !self.said.contains(what) {
+    /// Wait until `count` of its lines, and the lines it counts as lost, are
+    /// `want`: told to end, it gives up what a slow reader leaves waiting.
+    fn accounts_for(&mut self, want: usize, count: impl Fn(&str) -> bool) {
+        let (mut at, mut seen) = (0, 0);
+        loop {
+            while let Some(end) = self.said[at..].find('\n') {
+                let line = self.said[at..at + end].trim_end();
+                seen += lost(line).unwrap_or(count(line).into());
+                at += end + 1;
+            }
+            if seen >= want {
+                return;
+            }
             let more = self.rest.recv_timeout(FACT_BUDGET);
-            let more = more.unwrap_or_else(|e| panic!("no {what:?}: {e}: {}", self.said));
+            let more = more.unwrap_or_else(|e| panic!("{seen} of {want}: {e}: {}", self.said));
             self.said.push_str(&String::from_utf8_lossy(&more));
         }
     }
@@ -158,6 +169,12 @@ impl Released {
         }
         self.said.replace("\r\n", "\n")
     }
+}
+
+/// How many lines this one counts as lost.
+fn lost(line: &str) -> Option<usize> {
+    let n = line.strip_prefix("errlog: lost ")?;
+    Some(n.strip_suffix(" messages").unwrap().parse().unwrap())
 }
 
 /// A CA circuit spoken by hand: `CaClient` would hide a late answer behind
@@ -251,23 +268,15 @@ impl Circuit {
     }
 }
 
-/// A client the server warns of and refuses: its address, in the warning.
-fn bad_client(port: u16) -> Result<String, std::io::Error> {
-    let mut bad = TcpStream::connect(("127.0.0.1", port))?;
-    let address = bad.local_addr()?.to_string();
-    bad.set_read_timeout(Some(fact_budget::FACT_BUDGET))?;
-    bad.write_all(&BAD_VERSION)?;
-    match bad.read_to_end(&mut Vec::new()) {
-        Err(e) if e.kind() != ErrorKind::ConnectionReset => Err(e),
-        _ => Ok(address),
-    }
-}
-
-/// [`BAD_CLIENTS`] of them, one at a time.
+/// The addresses of [`BAD_CLIENTS`] clients the server warns of and refuses.
 fn bad_clients(port: u16) -> Result<Vec<String>, String> {
-    (0..BAD_CLIENTS)
-        .map(|nth| bad_client(port).map_err(|e| format!("bad client {nth} is not refused: {e}")))
-        .collect()
+    let mut clients = Vec::new();
+    for nth in 0..BAD_CLIENTS {
+        let client = refused(port, &BAD_VERSION, &clients)
+            .map_err(|e| format!("bad client {nth} is not refused: {e}"))?;
+        clients.push(client);
+    }
+    Ok(clients)
 }
 
 fn its_clients_are_served(kind: Console) {
@@ -434,20 +443,19 @@ fn what_a_record_printed_before_the_end_is_on_the_console() {
 /// its lines stand among the others where they were raised, or are counted.
 #[test]
 fn a_released_console_gets_every_line_in_order() {
+    const FORCED: &str = "CAS: forcing disconnect from ";
     for kind in [Console::Terminal, Console::Pipe] {
         let stalled = stalled(kind, &[]);
         let clients = bad_clients(stalled.ioc.port).unwrap();
-        let said = stalled.released().end(End::Signal(libc::SIGTERM));
-        let (mut warned, mut forced, mut lost) = (Vec::new(), Vec::new(), 0);
+        let mut released = stalled.released();
+        released.accounts_for(BAD_CLIENTS, |line| line.contains(FORCED));
+        let said = released.end(End::Signal(libc::SIGTERM));
+        let (mut warned, mut forced, mut missing) = (Vec::new(), Vec::new(), 0);
         for line in said.lines() {
             let nth = clients.iter().position(|client| line.contains(client));
-            if let Some(n) = line.strip_prefix("errlog: lost ") {
-                lost += n
-                    .strip_suffix(" messages")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-            } else if line.contains("CAS: forcing disconnect from ") {
+            if let Some(n) = lost(line) {
+                missing += n;
+            } else if line.contains(FORCED) {
                 assert!(!warned.contains(&nth), "{kind:?}: {line:?} is late");
                 forced.push(nth);
             } else if line.contains("VERSION priority 100") && nth.is_some() {
@@ -458,7 +466,7 @@ fn a_released_console_gets_every_line_in_order() {
         assert!(warned.len() >= 200, "{kind:?}: {said}");
         assert!(warned.is_sorted(), "{kind:?}: {warned:?}");
         assert!(forced.is_sorted(), "{kind:?}: {forced:?}");
-        assert_eq!(forced.len() + lost, BAD_CLIENTS, "{kind:?}: {said}");
+        assert_eq!(forced.len() + missing, BAD_CLIENTS, "{kind:?}: {said}");
     }
 }
 
@@ -469,6 +477,7 @@ fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
     // Over twice what the queue holds: the worker may take a full queue in
     // hand before it meets the stalled console.
     const PUTS: u32 = 16_000;
+    const PUT: &str = r#""ev":"caput""#;
     for kind in [Console::Terminal, Console::Pipe] {
         let stalled = stalled(kind, &[("EPICS_CAS_AUDIT", "stderr")]);
         let mut client = Circuit::open(stalled.ioc.port);
@@ -476,16 +485,15 @@ fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
         client.puts(sid, PUTS);
 
         let mut released = stalled.released();
-        released.says(" messages");
+        released.accounts_for(PUTS as usize, |line| line.contains(PUT));
         client.puts(sid, 1);
         let said = released.end(End::Signal(libc::SIGTERM));
-        let (mut next, mut lost) = (0, 0);
+        let (mut next, mut missing) = (0, 0);
         for line in said.lines() {
-            if let Some(n) = line.strip_prefix("errlog: lost ") {
-                let n: u32 = n.strip_suffix(" messages").unwrap().parse().unwrap();
-                next += n;
-                lost += n;
-            } else if line.contains(r#""ev":"caput""#) {
+            if let Some(n) = lost(line) {
+                next += n as u32;
+                missing += n as u32;
+            } else if line.contains(PUT) {
                 let value = next % PUTS;
                 assert!(
                     line.contains(&format!(r#""value":"{value}""#)),
@@ -494,7 +502,7 @@ fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
                 next += 1;
             }
         }
-        assert!((1..PUTS).contains(&lost), "{kind:?}: lost {lost}");
+        assert!((1..PUTS).contains(&missing), "{kind:?}: lost {missing}");
         assert_eq!(next, PUTS + 1, "{kind:?}: the put after the loss");
     }
 }
@@ -504,7 +512,7 @@ fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
 fn a_warning_right_before_the_end_is_on_the_console() {
     for end in ENDS {
         let released = stalled(Console::Pipe, &[]).released();
-        let last = bad_client(released.ioc.port).unwrap();
+        let last = refused(released.ioc.port, &BAD_VERSION, &[]).unwrap();
         let said = released.end(end);
         assert!(
             said.contains(&last),

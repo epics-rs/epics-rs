@@ -77,6 +77,17 @@ impl Ioc {
         circuit.segment(values.chain([put]));
     }
 
+    /// Answers a read of each of `names`, which are of one letter, behind an
+    /// event with the value.
+    async fn reads(&self, names: &str, value: f64) {
+        let mut circuit = self.server.read(names).await;
+        for name in names.chars().map(String::from) {
+            let event = circuit.event(&name, value);
+            let read = circuit.read(&name, value);
+            circuit.segment([event, read]);
+        }
+    }
+
     async fn until(&self, field: &str, is: impl Fn(f64) -> bool) {
         let deadline = deadline_from_now(FACT_BUDGET);
         while !is(self.get(field)) {
@@ -122,7 +133,11 @@ fn with_server(body: impl AsyncFnOnce(Arc<Server>)) {
 
 /// [`with_server`], which sends `value` behind a channel's reconnect.
 fn with_reconnect(value: Option<(&'static str, f64)>, body: impl AsyncFnOnce(Arc<Server>)) {
-    let Some(server) = Server::start(value) else {
+    with_started(Server::start(value), body);
+}
+
+fn with_started(server: Option<Arc<Server>>, body: impl AsyncFnOnce(Arc<Server>)) {
+    let Some(server) = server else {
         return;
     };
     let runtime = ioc_runtime_builder().build().expect("the IOC's runtime");
@@ -262,6 +277,174 @@ fn a_put_before_the_disconnect_is_announced_ends_the_scan() {
         ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
         assert_eq!((ioc.get("S.ALRT"), ioc.get("S.CPT")), (1.0, 0.0));
     });
+}
+
+/// A scan started in an outage runs once each of its links has said that it
+/// is back, not at the first that says so, and has the value of each.
+#[test]
+fn a_scan_started_in_an_outage_waits_for_each_of_its_links() {
+    with_server(async |server| _ = scan_from_an_outage(server, |_| ()).await);
+}
+
+/// A trigger whose server leaves its connect's control get unanswered is
+/// waited for until its client would have given up a dead one, and no longer.
+#[test]
+fn a_scan_started_in_an_outage_runs_with_a_trigger_that_is_not_answered() {
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let waited = scan_from_an_outage(server, |server| server.mute("P")).await;
+        assert!(waited > Duration::from_secs(6), "{waited:?}");
+    });
+}
+
+/// The last link to say that it is back may be one that is never `PV_OK`.
+#[test]
+fn a_scan_started_in_an_outage_runs_with_a_last_trigger_it_may_only_write() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(D01PV, "A") field(T1PV, "p") }
+        record(swait, "UP") { field(INAN, "q") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const PV_NO_WRITE: f64 = 4.0;
+    const SCAN_PENDING: f64 = 13.0;
+    with_server(async |server| {
+        server.deny("p");
+        let ioc = Ioc::new(server, RECORDS).await;
+        ioc.until("S.D01NV", |v| v == PV_OK).await;
+        ioc.until("S.T1NV", |v| v < PV_NO_WRITE).await;
+        for name in ["A", "q"] {
+            drop(ioc.server.monitored(name).await);
+        }
+        let [first, second] = ['A', 'q'].map(|name| ioc.server.stall(name));
+        for (monitored, names) in [("A", ["A"].as_slice()), ("q", &["p", "q"])] {
+            let circuit = ioc.server.monitored(monitored).await;
+            circuit.segment(names.iter().map(|name| circuit.disconnect(name)));
+        }
+        ioc.until("S.D01NV", |v| v != PV_OK).await;
+        ioc.until("S.T1NV", |v| v >= PV_NO_WRITE).await;
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == SCAN_PENDING).await;
+
+        drop(first);
+        drop(ioc.server.reconnected("A").await);
+        ioc.reads("A", 5.0).await;
+        ioc.until("S.D01NV", |v| v == PV_OK).await;
+        assert_eq!(ioc.get("S.FAZE"), SCAN_PENDING);
+        drop(second);
+        let mut circuit = ioc.server.written("p").await;
+        let put = circuit.written("p", ECA_NORMAL);
+        circuit.segment([put]);
+    });
+}
+
+/// A server that dies behind its connects starts no scan.
+#[test]
+fn a_scan_started_in_an_outage_waits_for_a_server_that_dies_at_once() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") { field(NPTS, "1") field(D01PV, "a") field(T1PV, "P") }
+        record(swait, "UP") { field(INAN, "L") }
+    "#;
+    const PV_OK: f64 = 0.0;
+    const SCAN_PENDING: f64 = 13.0;
+    const UP: [&str; 3] = ["S.D01NV", "S.T1NV", "UP.INAV"];
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, RECORDS).await;
+        for link in UP {
+            ioc.until(link, |v| v == PV_OK).await;
+        }
+        for name in ["L", "a"] {
+            drop(ioc.server.monitored(name).await);
+        }
+        let stalls = ['L', 'a'].map(|name| ioc.server.stall(name));
+        for (monitored, names) in [("L", ["P", "L"].as_slice()), ("a", &["a"])] {
+            let circuit = ioc.server.monitored(monitored).await;
+            circuit.segment(names.iter().map(|name| circuit.disconnect(name)));
+        }
+        for link in UP {
+            ioc.until(link, |v| v != PV_OK).await;
+        }
+        ioc.put("S", "EXSC").await;
+        ioc.until("S.FAZE", |faze| faze == SCAN_PENDING).await;
+
+        ioc.server.mute("P");
+        drop(stalls);
+        for names in ["L", "a"] {
+            drop(ioc.server.reconnected(names).await);
+            ioc.reads(names, 5.0).await;
+        }
+        for link in ["UP.INAV", "S.D01NV"] {
+            ioc.until(link, |v| v == PV_OK).await;
+        }
+        let _dead = ioc.server.stall('P');
+        ioc.until("UP.INAV", |v| v != PV_OK).await;
+        assert_eq!(ioc.get("S.FAZE"), SCAN_PENDING);
+    });
+}
+
+/// Starts a scan while both servers are away, which come back as `back` makes
+/// them, and returns how long after that its trigger `P` came.
+async fn scan_from_an_outage(server: Arc<Server>, back: impl FnOnce(&Server)) -> Duration {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "1") field(T1PV, "P") field(FLNK, "RUNS")
+          field(D01PV, "A") field(D02PV, "B") field(D03PV, "D") field(D04PV, "a")
+        }
+        record(calc, "RUNS") { field(CALC, "VAL+1") }
+    "#;
+    const DETECTORS: [&str; 4] = ["S.D01NV", "S.D02NV", "S.D03NV", "S.D04NV"];
+    const PV_OK: f64 = 0.0;
+    const PV_NO_WRITE: f64 = 4.0;
+    const SCAN_PENDING: f64 = 13.0;
+    let ioc = Ioc::new(server, &[RECORDS, LAST].concat()).await;
+    for field in DETECTORS.iter().chain(&["LAST.INAV"]) {
+        ioc.until(field, |v| v == PV_OK).await;
+    }
+    ioc.until("S.T1NV", |v| v < PV_NO_WRITE).await;
+    for names in ["ABD", "a"] {
+        drop(ioc.server.monitored(names).await);
+    }
+    let stalls = ['A', 'a'].map(|name| ioc.server.stall(name));
+    for (monitored, names) in [("ABD", &["A", "B", "D", "P"][..]), ("a", &["a"])] {
+        let circuit = ioc.server.monitored(monitored).await;
+        circuit.segment(names.iter().map(|name| circuit.disconnect(name)));
+    }
+    for field in DETECTORS {
+        ioc.until(field, |v| v != PV_OK).await;
+    }
+    ioc.until("S.T1NV", |v| v >= PV_NO_WRITE).await;
+    ioc.put("S", "EXSC").await;
+    ioc.until("S.FAZE", |faze| faze == SCAN_PENDING).await;
+
+    let held = hold_low_band();
+    back(&ioc.server);
+    let up = Instant::now();
+    drop(stalls);
+    for names in ["a", "ABD"] {
+        drop(ioc.server.reconnected(names).await);
+        ioc.reads(names, 5.0).await;
+    }
+    {
+        let circuit = ioc.server.monitored("L").await;
+        circuit.segment([circuit.event("L", 1.0)]);
+    }
+    ioc.until("LAST", |last| last == 1.0).await;
+    drop(held);
+    let triggered = {
+        let mut circuit = ioc.server.written("P").await;
+        let put = circuit.written("P", ECA_NORMAL);
+        circuit.segment([put]);
+        up.elapsed()
+    };
+    for names in ["ABD", "a"] {
+        ioc.reads(names, 5.0).await;
+    }
+    ioc.until("RUNS", |runs| runs == 1.0).await;
+    assert_eq!(
+        ["S.D01CV", "S.D02CV", "S.D03CV", "S.D04CV"].map(|value| ioc.get(value)),
+        [5.0; 4]
+    );
+    triggered
 }
 
 /// Of a higher `PRIO` than the records under test: `LAST` is 1 once the

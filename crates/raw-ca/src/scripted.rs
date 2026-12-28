@@ -51,6 +51,8 @@ pub struct Circuit {
     stalled: bool,
     /// The names its IOC denies READ.
     denied: Vec<&'static str>,
+    /// [`Server::mute`].
+    mute: Vec<&'static str>,
 }
 
 /// A name server and its two IOCs, of DOUBLE scalars with names of one
@@ -187,6 +189,7 @@ impl Server {
                     self.changed.notify_one();
                     continue;
                 }
+                CA_PROTO_READ_NOTIFY if circuit.is_mute(req.cid) => continue,
                 CA_PROTO_READ_NOTIFY => {
                     reply = req;
                     reply.postsize = 0;
@@ -311,6 +314,12 @@ impl Server {
         self.circuits[ioc].lock().unwrap().denied.push(name);
     }
 
+    /// The IOC of `name` answers no control get of it from now on.
+    pub fn mute(&self, name: &'static str) {
+        let ioc = ioc_of(name.chars().next().expect("a name"));
+        self.circuits[ioc].lock().unwrap().mute.push(name);
+    }
+
     /// The circuit of `names` once `ready` holds for a channel of each.
     async fn once(
         &self,
@@ -370,6 +379,10 @@ impl Circuit {
 
     fn denies(&self, sid: u32) -> bool {
         self.denied.contains(&self.channels[&sid].name.as_str())
+    }
+
+    fn is_mute(&self, sid: u32) -> bool {
+        self.mute.contains(&self.channels[&sid].name.as_str())
     }
 
     fn named(&self, name: &str) -> impl Iterator<Item = &Channel> {

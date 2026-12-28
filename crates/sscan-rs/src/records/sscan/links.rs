@@ -457,7 +457,9 @@ impl SscanRecord {
             self.nv[pv] = st;
             self.post(NV0 + pv);
         }
-        if st != PV_OK || self.faze != faze::SCAN_PENDING {
+        // C asks only at a link that is PV_OK, which an output that may not be
+        // read never is.
+        if !found || self.faze != faze::SCAN_PENDING {
             return;
         }
         self.check_connections();
@@ -648,7 +650,9 @@ impl SscanRecord {
     }
 
     /// C `checkLink`: whether link `li` is unusable for `need`; updates PV
-    /// state `pv` from what the link says.
+    /// state `pv` from what the link says. One whose connect is still to be
+    /// announced is waited for: C counts it as usable, and its scan starts
+    /// and leaves it out.
     fn check_link(&mut self, li: usize, need: i32, pv: usize) -> bool {
         if self.lpvt[li].connect_in_progress || self.lpvt[li].waiting_for_pos_mon {
             return true;
@@ -657,7 +661,7 @@ impl SscanRecord {
         let mut bad = false;
         // A local PV has no link to check.
         if self.lpvt[li].local.is_none() {
-            if self.links[li].connection_status() == 0 {
+            if self.links[li].is_announced() {
                 if self.links[li].check_access() & need == 0 {
                     self.nv[pv] |= if need == ACCESS_READ {
                         PV_NO_READ
@@ -666,8 +670,9 @@ impl SscanRecord {
                     };
                     bad = true;
                 } else {
-                    // Write access implies read.
-                    self.nv[pv] &= if need == ACCESS_READ {
+                    // A positioner's state is its output's too; write access
+                    // implies read.
+                    self.nv[pv] &= if link_type(li) == LinkType::PositionerIn {
                         !PV_NO_READ
                     } else {
                         !PV_NC

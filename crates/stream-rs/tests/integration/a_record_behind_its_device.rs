@@ -23,39 +23,36 @@ const OLD: Duration = Duration::from_secs(1);
 /// Its run takes an input and lasts until the event.
 const P: &str = "p { in 'E%d'; event(4); }";
 
-fn waits(ioc: &Ioc) {
-    // not the wait that ends by an event under way
+/// The record has taken what the port has given it: an event or a piece under
+/// way ends the wait it still reports.
+fn handed_over(ioc: &Ioc) {
+    ioc.driver(Ioc::port_idle);
     drop(LowBand::all(1));
+}
+
+fn waits(ioc: &Ioc) {
+    handed_over(ioc);
     wait_until("the event's wait", || ioc.report("REC", WAITS));
 }
 
 /// The runs that take what is kept, and the one that waits for more.
 fn caught_up(ioc: &Ioc) {
-    loop {
-        let at_in = std::cell::Cell::new(false);
-        wait_until("the next wait", || {
-            at_in.set(polls(ioc));
-            at_in.get() || ioc.report("REC", WAITS)
-        });
-        if !at_in.get() {
+    wait_until("the wait for more", || {
+        handed_over(ioc);
+        if ioc.report("REC", WAITS) {
             ioc.driver(event);
-            drop(LowBand::all(1));
-            continue;
+            return false;
         }
-        ioc.driver(Ioc::port_idle);
-        if polls(ioc) {
-            return;
+        polls(ioc) && {
+            handed_over(ioc);
+            polls(ioc)
         }
-    }
+    });
 }
 
-/// The runs give `seen`. [`caught_up`] alone may be before a run that takes
-/// what a thread is still to hand over.
 fn takes(ioc: &Ioc, seen: &str) {
-    wait_until(seen, || {
-        caught_up(ioc);
-        ioc.get("SEEN") == seen
-    });
+    caught_up(ioc);
+    assert_eq!(ioc.get("SEEN"), seen);
 }
 
 /// The device's next read finds `text` there.

@@ -107,8 +107,15 @@ impl SscanRecord {
         let Some(((li, generation, event), more)) = self.inbox.pop() else {
             return false;
         };
-        if let Some(cb) = self.links[li].apply(generation, event) {
-            self.dispatch(own, li, cb);
+        let found = matches!(event, LinkEvent::Ctrl(_));
+        let value = event.monitored();
+        match self.links[li].apply(generation, event) {
+            Some(Cb::Search) => self.pv_search_callback(own, li, found),
+            Some(Cb::PosMon) => self.pos_mon_callback(li, value),
+            Some(Cb::PosMonGet) => self.pos_mon_get_cb(li),
+            Some(Cb::Notify) => self.notify_callback(li),
+            Some(Cb::UserGet) => self.user_get_callback(li),
+            None => {}
         }
         more
     }
@@ -157,21 +164,12 @@ impl SscanRecord {
         ));
     }
 
-    fn dispatch(&mut self, own: OwnFrame<'_>, li: usize, cb: Cb) {
-        match cb {
-            Cb::Search => self.pv_search_callback(own, li),
-            Cb::PosMon => self.pos_mon_callback(li),
-            Cb::PosMonGet => self.pos_mon_get_cb(li),
-            Cb::Notify => self.notify_callback(li),
-            Cb::UserGet => self.user_get_callback(li),
-        }
-    }
-
     /// `recDynLinkAddInput` / `recDynLinkAddOutput` on link `li`.
     fn add_link(&mut self, li: usize, pv: &str, io: Io, ca_type: CaType, scalar: bool) {
         let (Some(handle), Some(deliver)) = (self.handle.clone(), self.deliver(li)) else {
             return;
         };
+        self.keep_position(li);
         let spec = LinkSpec {
             io,
             ca_type,
@@ -187,8 +185,20 @@ impl SscanRecord {
         self.lpvt[li].get = UserGet::None;
     }
 
+    /// Before link `li` forgets it: PxCV stays at the last value.
+    fn keep_position(&mut self, li: usize) {
+        if li < NUM_POS
+            && let Some(v) = self.links[li].last_monitored()
+            && v != self.pos[li].cv
+        {
+            self.pos[li].cv = v;
+            self.post(pf(li, p::CV));
+        }
+    }
+
     /// `recDynLinkClear` on link `li`.
     pub(crate) fn clear_link(&mut self, li: usize) {
+        self.keep_position(li);
         self.links[li].clear();
         self.lpvt[li].get = UserGet::None;
     }
@@ -215,7 +225,7 @@ impl SscanRecord {
         if self.links[i].is_added() {
             self.clear_link(i);
         }
-        self.pv_search_callback(own, i);
+        self.pv_search_callback(own, i, true);
         true
     }
 
@@ -327,8 +337,9 @@ impl SscanRecord {
         }
     }
 
-    /// C `pvSearchCallback`: a link (dis)connected.
-    fn pv_search_callback(&mut self, own: OwnFrame<'_>, li: usize) {
+    /// C `pvSearchCallback`: a link (dis)connected, and may have changed
+    /// again since.
+    fn pv_search_callback(&mut self, own: OwnFrame<'_>, li: usize, found: bool) {
         let pv = li % NUM_PVS;
         let lt = link_type(li);
         let input = matches!(
@@ -339,7 +350,7 @@ impl SscanRecord {
         self.lpvt[li].connect_in_progress = false;
         if self.lpvt[li].local.is_some() {
             st = PV_OK;
-        } else if self.links[li].connection_status() != 0 {
+        } else if !found {
             st |= if input { PV_NO_READ } else { PV_NO_WRITE };
         } else {
             let access = self.links[li].check_access();
@@ -446,7 +457,9 @@ impl SscanRecord {
             self.nv[pv] = st;
             self.post(NV0 + pv);
         }
-        if st != PV_OK || self.faze != faze::SCAN_PENDING {
+        // C asks only at a link that is PV_OK, which an output that may not be
+        // read never is.
+        if !found || self.faze != faze::SCAN_PENDING {
             return;
         }
         self.check_connections();
@@ -466,8 +479,9 @@ impl SscanRecord {
         self.scan_once();
     }
 
-    /// C `posMonCallback`: positioner `li`'s value changed.
-    fn pos_mon_callback(&mut self, li: usize) {
+    /// C `posMonCallback`: positioner `li`'s value changed to `value`, which
+    /// is posted whatever the link has learned since.
+    fn pos_mon_callback(&mut self, li: usize, value: Option<f64>) {
         // A monitor of the PV the link was retargeted from, before the new
         // PV's search callback.
         if self.nv[li] & PV_NO_READ != 0 {
@@ -477,7 +491,7 @@ impl SscanRecord {
             ));
             return;
         }
-        match self.link_get1(li) {
+        match value {
             Some(v) => self.pos[li].cv = v,
             None => self.errlog(&format!(
                 "{}:posMonCallback: recDynLinkGet returned -1, pvIndex={li}, cv={:.6}",
@@ -636,7 +650,9 @@ impl SscanRecord {
     }
 
     /// C `checkLink`: whether link `li` is unusable for `need`; updates PV
-    /// state `pv` from what the link says.
+    /// state `pv` from what the link says. One whose connect is still to be
+    /// announced is waited for: C counts it as usable, and its scan starts
+    /// and leaves it out.
     fn check_link(&mut self, li: usize, need: i32, pv: usize) -> bool {
         if self.lpvt[li].connect_in_progress || self.lpvt[li].waiting_for_pos_mon {
             return true;
@@ -645,7 +661,7 @@ impl SscanRecord {
         let mut bad = false;
         // A local PV has no link to check.
         if self.lpvt[li].local.is_none() {
-            if self.links[li].connection_status() == 0 {
+            if self.links[li].is_announced() {
                 if self.links[li].check_access() & need == 0 {
                     self.nv[pv] |= if need == ACCESS_READ {
                         PV_NO_READ
@@ -654,8 +670,9 @@ impl SscanRecord {
                     };
                     bad = true;
                 } else {
-                    // Write access implies read.
-                    self.nv[pv] &= if need == ACCESS_READ {
+                    // A positioner's state is its output's too; write access
+                    // implies read.
+                    self.nv[pv] &= if link_type(li) == LinkType::PositionerIn {
                         !PV_NO_READ
                     } else {
                         !PV_NC
@@ -700,7 +717,10 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use epics_base_rs::runtime::task::timeout;
+    use epics_base_rs::server::database::db_access::DbSubscription;
     use epics_base_rs::server::ioc_builder::IocBuilder;
+    use epics_base_rs::server::record::Record;
     use epics_base_rs::types::{DbFieldType, EpicsValue};
 
     use super::super::{D1_IN, PvString, R1_IN, SscanRecord, T1_OUT, with_sscan};
@@ -761,6 +781,55 @@ mod tests {
         assert_eq!(db.get_pv("S.T1NV").unwrap().to_f64(), Some(0.0));
     }
 
+    /// A value whose callback still waits stays PxCV when its link is cleared
+    /// or gets another PV.
+    #[epics_base_rs::epics_test]
+    async fn a_position_outlives_its_link() {
+        let (name, factory) = crate::sscan_record_factory();
+        let (db, _) = IocBuilder::new()
+            .register_record_type(name, factory)
+            .db_string(
+                "record(ao, \"M\") {}\nrecord(ao, \"N\") {}\nrecord(sscan, \"S\") {}\n",
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let monitor = DbSubscription::subscribe(&db, "S.P1CV").await;
+        let mut monitor = monitor.unwrap();
+        for (last, next) in [(5.0, "N"), (6.0, "")] {
+            db.put_pv("M", EpicsValue::Double(last)).await.unwrap();
+            let h = db.async_handle();
+            let (done, changed) = tokio::sync::oneshot::channel();
+            // Off this runtime, which may be the one a network link runs on.
+            std::thread::spawn(move || {
+                with_sscan(&h, "S", |s: &mut SscanRecord, own| {
+                    s.pvn[0] = PvString::from_bytes(b"M");
+                    s.lookup_pv(own, 0);
+                    {
+                        let events = s.inbox.events.lock().unwrap();
+                        let waits = |_: &mut _| s.links[0].last_monitored() != Some(last);
+                        drop(s.inbox.arrived.wait_while(events, waits).unwrap());
+                    }
+                    if next.is_empty() {
+                        s.clear_link(0);
+                    } else {
+                        s.pvn[0] = PvString::from_bytes(next.as_bytes());
+                        s.lookup_pv(own, 0);
+                    }
+                    let _ = done.send(s.get_field("P1CV"));
+                });
+            });
+            let position = changed.await.unwrap().unwrap();
+            assert_eq!(position.to_f64(), Some(last), "to {next:?}");
+            let posted = async { while monitor.recv_f64().await != Some(last) {} };
+            timeout(fact_budget::FACT_BUDGET, posted)
+                .await
+                .expect("not posted");
+        }
+    }
+
     #[epics_base_rs::epics_test]
     async fn a_run_applies_all_the_link_events_waiting() {
         use epics_base_rs::runtime::task::{request_cell, spawn_background};
@@ -819,7 +888,7 @@ mod tests {
             with_sscan(&h, "SNAN", |s: &mut SscanRecord, _| {
                 for cv in [f64::NAN, -f64::NAN] {
                     s.pos[0].cv = cv;
-                    s.pos_mon_callback(0);
+                    s.pos_mon_callback(0, None);
                 }
             });
         })

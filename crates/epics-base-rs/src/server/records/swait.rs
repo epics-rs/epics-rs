@@ -690,9 +690,11 @@ impl SwaitRecord {
             Queued::Link(li, generation, event, admitted) => (li, generation, event, admitted),
             Queued::OwedPass => return self.take_owed_pass(),
         };
+        let found = matches!(event, LinkEvent::Ctrl(_));
+        let value = event.monitored();
         match self.links[li].apply(generation, event) {
-            Some(Cb::Search) => self.pv_search_callback(li),
-            Some(Cb::Input) if admitted && self.input_changed(li, scan) => {
+            Some(Cb::Search) => self.pv_search_callback(li, found),
+            Some(Cb::Input) if admitted && self.input_changed(li, value, scan) => {
                 return Owes::Process;
             }
             Some(Cb::Notify) => {
@@ -727,16 +729,16 @@ impl SwaitRecord {
 
     /// C `inputChanged` and the `ioIntProcess` it requests
     /// (swaitRecord.c:818-900), one lock hold here: on an I/O Intr record an
-    /// INxP input takes the monitored value, and the record processes, or
-    /// owes a process once the ODLY wait ends.
-    fn input_changed(&mut self, li: usize, scan: ScanType) -> bool {
+    /// INxP input takes the monitored value, each its own as from `monitorQ`,
+    /// and the record processes, or owes a process once the ODLY wait ends.
+    fn input_changed(&mut self, li: usize, value: Option<f64>, scan: ScanType) -> bool {
         if scan != ScanType::IoIntr || self.inp_passive[li] == 0 {
             return false;
         }
-        let Some(&[v]) = self.links[li].get(1) else {
+        let Some(value) = value else {
             return false;
         };
-        self.num_vals[li] = v;
+        self.num_vals[li] = value;
         let pass = match self.links[li].start_of_value(&self.links[OUT_INDEX]) {
             Some(start) => InputPass::Start(start),
             None => InputPass::Changed,
@@ -749,17 +751,25 @@ impl SwaitRecord {
         true
     }
 
-    /// C `pvSearchCallback` (swaitRecord.c:976-1000).
-    fn pv_search_callback(&mut self, li: usize) {
-        let status = if self.links[li].connection_status() == 0 {
-            SWAIT_PV_OK
-        } else {
-            SWAIT_PV_NC
-        };
+    /// C `pvSearchCallback` (swaitRecord.c:976-1000), called with what the
+    /// link learned then, which may have changed since.
+    fn pv_search_callback(&mut self, li: usize, found: bool) {
+        let status = if found { SWAIT_PV_OK } else { SWAIT_PV_NC };
         if self.pv_status[li] != status {
             self.pv_status[li] = status;
             self.status_posts |= 1 << li;
         }
+    }
+
+    /// The latest value of a link whose C `pv_status` is PV_OK: C's search
+    /// callback writes that when the channel connects, `pv_status` here only
+    /// when the callback's turn has come.
+    fn link_value(&mut self, li: usize) -> Option<f64> {
+        let link = &mut self.links[li];
+        if !link.is_ready() {
+            return None;
+        }
+        link.get(1)?.first().copied()
     }
 
     /// C `execOutput` (swaitRecord.c:752-790): with OUTV PV_OK, DOLD read from
@@ -773,8 +783,14 @@ impl SwaitRecord {
     /// lacks one: C finds OUT not yet searched for. Here it is connected by
     /// then, for a pass somebody asks for.
     fn exec_output(&mut self, pass: Option<InputPass>) -> bool {
+        let dol = if self.dopt != 0 {
+            self.link_value(DOL_INDEX)
+        } else {
+            None
+        };
         let no_dol = self.dopt != 0
-            && (self.pv_status[DOL_INDEX] == SWAIT_PV_NC || self.links[DOL_INDEX].first_due());
+            && self.pv_status[DOL_INDEX] != SWAIT_NO_PV
+            && (dol.is_none() || self.links[DOL_INDEX].unread());
         let start = match pass {
             Some(InputPass::Start(at)) => Some(at),
             Some(InputPass::Changed) | None if !no_dol => None,
@@ -785,12 +801,10 @@ impl SwaitRecord {
         // ahead of `monitor()` (`:475`), so the FLNK target reads this VAL with
         // the last cycle's SEVR, STAT and TIME. The cycle's tail runs it after
         // the posts, as the put callback's comes after them. Not copied.
-        self.fwd_link = withheld || self.pv_status[OUT_INDEX] != SWAIT_PV_OK;
+        self.fwd_link = withheld || !self.links[OUT_INDEX].is_ready();
         if !self.fwd_link {
             let value = if self.dopt != 0 {
-                if self.pv_status[DOL_INDEX] == SWAIT_PV_OK
-                    && let Some(&[v]) = self.links[DOL_INDEX].get(1)
-                {
+                if let Some(v) = dol {
                     self.dold_post |= v != self.dold;
                     self.dold = v;
                 }
@@ -798,8 +812,13 @@ impl SwaitRecord {
             } else {
                 self.val
             };
-            if self.links[OUT_INDEX].put_callback(value, Cb::Notify) == NOTIFY_IN_PROGRESS {
-                self.links[OUT_INDEX].put(value);
+            match self.links[OUT_INDEX].put_callback(value, Cb::Notify) {
+                NOTIFY_IN_PROGRESS => {
+                    self.links[OUT_INDEX].put(value);
+                }
+                // The channel has closed since.
+                -1 => self.fwd_link = true,
+                _ => {}
             }
         }
         withheld
@@ -808,18 +827,21 @@ impl SwaitRecord {
     /// C `fetch_values` (swaitRecord.c:686-705): a `PV_NC` input, or a
     /// `PV_OK` one whose `recDynLinkGet` fails, fails the fetch at once; a
     /// `NO_PV` input keeps its value, as an I/O Intr record's INxP input
-    /// keeps the one its monitor brought.
+    /// keeps the one its monitor brought: both that value and its link's
+    /// status are the callbacks' to set.
     fn fetch_values(&mut self) -> bool {
         for i in 0..DOL_INDEX {
             match self.pv_status[i] {
-                SWAIT_PV_NC => return false,
-                SWAIT_PV_OK if self.io_intr && self.inp_passive[i] != 0 => {}
-                SWAIT_PV_OK => match self.links[i].get(1) {
-                    Some(&[v]) => self.num_vals[i] = v,
-                    Some(_) => {}
+                SWAIT_NO_PV => {}
+                status if self.io_intr && self.inp_passive[i] != 0 => {
+                    if status != SWAIT_PV_OK {
+                        return false;
+                    }
+                }
+                _ => match self.link_value(i) {
+                    Some(v) => self.num_vals[i] = v,
                     None => return false,
                 },
-                _ => {}
             }
         }
         true
@@ -829,7 +851,7 @@ impl SwaitRecord {
     /// its first reads as 0, as in C.
     fn unread(&self) -> bool {
         self.fetch_failed
-            || !self.simulation_active && self.links[..DOL_INDEX].iter().any(RecDynLink::first_due)
+            || !self.simulation_active && self.links[..DOL_INDEX].iter().any(RecDynLink::unread)
     }
 }
 

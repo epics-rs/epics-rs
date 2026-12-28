@@ -16340,8 +16340,15 @@ ASG(NewGroup) {
                 read_right_comes_to(&mut rights, false).await;
                 drop(busy);
 
+                // Its 2.0 is told ahead of the loss or not at all.
                 for client in [&mut client, &mut property] {
-                    while client.told().await != Told::NoReadAccess {}
+                    loop {
+                        match client.told().await {
+                            Told::NoReadAccess => break,
+                            Told::Event(value) => assert_eq!(value, 2.0),
+                            told => assert!(matches!(told, Told::Rights(_)), "{told:?}"),
+                        }
+                    }
                 }
                 source.outdate();
                 change(&source, 4.0);
@@ -16350,8 +16357,7 @@ ASG(NewGroup) {
                     loop {
                         match client.told().await {
                             Told::Event(value) => break assert_eq!(value, 4.0),
-                            Told::Rights(_) | Told::NoReadAccess => {}
-                            told => panic!("{told:?}"),
+                            told => assert!(matches!(told, Told::Rights(_)), "{told:?}"),
                         }
                     }
                 }

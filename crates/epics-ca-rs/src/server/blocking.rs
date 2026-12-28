@@ -5106,9 +5106,9 @@ mod tests {
             |m, outbox| {
                 let failed = Err(EventUnsent::GetFail);
                 let mut last = LastSent::Update;
-                append_event(m, outbox, failed, Credit::none(), 13, &mut last);
+                append_event(m, None, outbox, failed, Credit::none(), 13, &mut last);
             },
-            |m, outbox| assert!(!deliver_denied(m, outbox, 13)),
+            |m, outbox| assert!(!deliver_denied(m, None, outbox, 13)),
         ];
         for (n, deliver) in deliveries.into_iter().enumerate() {
             let name = "BLK:RIGHTS";
@@ -5136,6 +5136,7 @@ mod tests {
                 req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
                 stats: None,
                 ended: std::sync::atomic::AtomicBool::new(false),
+                from: std::sync::atomic::AtomicU64::new(0),
             };
             assert!(!monitor.read_denied());
             let policy = parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }\n").unwrap();

@@ -10,8 +10,9 @@
 // number that then disagrees is nowhere near the line that broke it.
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{FutureExt, StreamExt};
@@ -6507,6 +6508,7 @@ pub(crate) fn register_subscription(
         gate: crate::server::outbox::MonitorGate::open(readable),
         rights: entry.rights.clone(),
         ended: AtomicBool::new(false),
+        from: AtomicU64::new(0),
         data_type: requested_type,
         sub_id,
         data_count: requested_count,
@@ -7241,7 +7243,7 @@ fn set_monitor_active(
 /// `postAccessRightsEvent`). The read right gives a relay's monitor the stored
 /// value only if that is the source's of now ([`ProcessVariable::outdate`]);
 /// else the source's own event follows. For the same reason its loss is told
-/// by [`deliver_denied`], and not by a post of a value that could be read by
+/// by [`tell_denied`], and not by a post of a value that could be read by
 /// the time it is sent.
 ///
 /// [`ProcessVariable::relaying`]: epics_base_rs::server::pv::ProcessVariable::relaying
@@ -7251,10 +7253,13 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     if state.channels.is_empty() {
         return;
     }
-    let chan_info: Vec<(u32, u32, Arc<ChannelRights>)> = state
+    let chan_info: Vec<(u32, u32, Arc<ChannelRights>, bool)> = state
         .channels
         .iter()
-        .map(|(&sid, entry)| (sid, entry.cid, entry.rights.clone()))
+        .map(|(&sid, entry)| {
+            let relay = matches!(&entry.target, ChannelTarget::SimplePv(pv) if pv.is_relay());
+            (sid, entry.cid, entry.rights.clone(), relay)
+        })
         .collect();
 
     // (sid, old_level, new_level) — old defaults to NoAccess for a
@@ -7272,22 +7277,44 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     // reloads (typo fix, new UAG that doesn't intersect, etc.).
     // Mirror C: only emit on actual transition.
     let mut levels: Vec<(u32, AccessLevel, AccessLevel)> = Vec::with_capacity(chan_info.len());
-    for (sid, cid, rights) in chan_info {
-        let new_level = rights.access().level();
-        let old_level = state
+    for (sid, cid, rights, relay) in chan_info {
+        let advertised = state
             .advertised_access
-            .insert(sid, new_level)
-            .unwrap_or(AccessLevel::NoAccess);
-        levels.push((sid, old_level, new_level));
-        if old_level == new_level {
-            continue;
-        }
+            .entry(sid)
+            .or_insert(AccessLevel::NoAccess);
+        let old_level = *advertised;
         // Each CA_PROTO_ACCESS_RIGHTS frame is a complete header; push it
         // into the outbox for the connection loop to drain and flush.
-        let mut ar = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
-        ar.cid = cid;
-        ar.available = ChannelRights::wire_bits(new_level);
-        writer.push(ar.to_bytes().to_vec());
+        let frame = |level| {
+            let mut ar = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
+            ar.cid = cid;
+            ar.available = ChannelRights::wire_bits(level);
+            ar.to_bytes().to_vec()
+        };
+        *advertised = if relay {
+            // The level is read in the hold that tells it: an update sent
+            // before was allowed by then, and one behind it goes by what the
+            // client was told.
+            writer.with_send_lock(|sink| {
+                let level = rights.access().level();
+                if level != old_level {
+                    if !has_read(level) {
+                        for sub in &state.channels[&sid].subscriptions {
+                            sub.monitor.from.store(u64::MAX, Ordering::Relaxed);
+                        }
+                    }
+                    sink.push(frame(level));
+                }
+                level
+            })
+        } else {
+            let level = rights.access().level();
+            if level != old_level {
+                writer.push(frame(level));
+            }
+            level
+        };
+        levels.push((sid, old_level, *advertised));
     }
 
     let minor = state.client_minor_version();
@@ -7307,14 +7334,20 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
         };
         // The posts take the monitor's pre-chain and ring like any update.
         for sub in &entry.subscriptions {
-            let owed = sub.monitor.gate.take_owed(new_read);
+            let id = sub.id();
+            let owed = sub.monitor.gate.take_owed(new_read, |owed| {
+                if let (true, Some(pv)) = (moved || owed, relay) {
+                    let from = pv.disable_event(id);
+                    sub.monitor.from.store(from.get(), Ordering::Relaxed);
+                }
+            });
             if !moved && !owed {
                 continue;
             }
-            let id = sub.id();
-            if let (Some(pv), false) = (relay, new_read) {
-                pv.disable_event(id);
-                deliver_denied(&sub.monitor, writer, minor);
+            if relay.is_some() && !new_read {
+                if owed {
+                    tell_denied(&sub.monitor, writer, minor);
+                }
                 continue;
             }
             match &entry.target {
@@ -7572,10 +7605,18 @@ pub(crate) fn send_denied_event(
 /// [`send_denied_event`], neither waiting for room nor reading the channel.
 /// `false` when access came back before the send lock was taken, and the
 /// update is the caller's to deliver.
-pub(crate) fn deliver_denied(m: &CircuitMonitor, outbox: &Outbox, minor: u16) -> bool {
+pub(crate) fn deliver_denied(
+    m: &CircuitMonitor,
+    place: Option<NonZeroU64>,
+    outbox: &Outbox,
+    minor: u16,
+) -> bool {
     m.gate
         .deliver(|last| {
             outbox.with_send_lock(|sink| {
+                if m.taken_back(place) {
+                    return true;
+                }
                 let denied = m.read_denied();
                 if denied {
                     send_denied_event(m, sink, minor, last);
@@ -7959,6 +8000,14 @@ pub(crate) struct CircuitMonitor {
     /// the circuit's identity and the policy generation from lines of their
     /// own anyway.
     pub(crate) rights: Arc<ChannelRights>,
+    /// The first [`MonitorEvent::place`] a relay's monitor is still given:
+    /// `u64::MAX`, for none, from the frame that tells the client it may not
+    /// read, in one hold of the send lock with it, to the monitor's own turn
+    /// in [`reeval_access_rights`], under the gate. A delivery reads it under
+    /// both.
+    ///
+    /// [`MonitorEvent::place`]: epics_base_rs::server::pv::MonitorEvent::place
+    pub(crate) from: AtomicU64,
     // Cold: read only to refuse an update or by an option read.
     /// The EVENT_ADD request, echoed by a refusal.
     pub(crate) req_hdr: CaHeader,
@@ -7976,6 +8025,12 @@ impl CircuitMonitor {
     /// Whether this update goes out as `no_read_access_event`.
     pub(crate) fn read_denied(&self) -> bool {
         !self.rights.can_read()
+    }
+
+    /// Whether a change of the read right took the queued event at `place`
+    /// back: the return of the right gives the value of then.
+    pub(crate) fn taken_back(&self, place: Option<NonZeroU64>) -> bool {
+        place.map_or(0, NonZeroU64::get) < self.from.load(Ordering::Relaxed)
     }
 
     /// The channel's options at delivery, through the door the monitor's
@@ -8144,7 +8199,7 @@ async fn deliver_record_field_event(
     if let Some(ref s) = m.stats {
         s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
     }
-    if m.read_denied() && deliver_denied(m, outbox, minor) {
+    if m.read_denied() && deliver_denied(m, None, outbox, minor) {
         return;
     }
     if refuse_unframeable_update(
@@ -8184,7 +8239,7 @@ async fn deliver_record_field_event(
     // follows a no-read `CA_PROTO_ACCESS_RIGHTS`.
     let delivered = m
         .gate
-        .deliver(|last| append_event(m, outbox, prepared, credit, minor, last));
+        .deliver(|last| append_event(m, None, outbox, prepared, credit, minor, last));
     if delivered == Some(true) {
         // Frame handed to the outbox — PCAS
         // `subscriptionEventsProcessed` parity (gateway
@@ -8203,6 +8258,7 @@ async fn deliver_record_field_event(
 /// `CA_PROTO_ACCESS_RIGHTS`; the encode stays outside it.
 pub(crate) fn append_event(
     m: &CircuitMonitor,
+    place: Option<NonZeroU64>,
     outbox: &Outbox,
     prepared: Result<EventFrame, EventUnsent>,
     credit: Credit,
@@ -8210,6 +8266,9 @@ pub(crate) fn append_event(
     last: &mut LastSent,
 ) -> bool {
     outbox.with_send_lock(|sink| {
+        if m.taken_back(place) {
+            return false;
+        }
         if m.read_denied() {
             send_denied_event(m, sink, minor, last);
             return false;
@@ -8418,6 +8477,7 @@ mod delivery_reads_options {
             req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
             stats: None,
             ended: AtomicBool::new(false),
+            from: AtomicU64::new(0),
         }
     }
 
@@ -9446,7 +9506,8 @@ impl ParkedReads {
 }
 
 /// One queued update of `m`, framed into the send buffer under its gate:
-/// `false` when EVENT_CANCEL confirmed it while in flight.
+/// `false` when EVENT_CANCEL confirmed it while in flight, or a change of the
+/// read right took it back.
 fn deliver_update(
     m: &CircuitMonitor,
     event: std::borrow::Cow<'_, epics_base_rs::server::pv::MonitorEvent>,
@@ -9455,6 +9516,7 @@ fn deliver_update(
 ) -> bool {
     // Read before the gate, which a cancel can hold this thread
     // in; `None` is a failed get, framed inside it.
+    let place = event.place();
     let mut read = None;
     let source =
         super::monitor::with_live_options(m.data_type, event, &mut read, || m.live_options());
@@ -9475,6 +9537,9 @@ fn deliver_update(
     // C answer, not an approximation of one.
     m.gate
         .deliver(|last| {
+            if m.taken_back(place) {
+                return false;
+            }
             // C `db_event_get_field`: one subscription update committed
             // this cycle (PCAS `subscriptionEventsPosted`), counted
             // before the read-access gate.
@@ -9519,8 +9584,9 @@ fn deliver_update(
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
+            true
         })
-        .is_some()
+        .unwrap_or(false)
 }
 
 /// C `claim_ciu_action`'s answer to a channel it cannot make
@@ -21328,6 +21394,222 @@ mod access_change_walk_tests {
                 m.quiet().await;
             }
         }
+    }
+
+    /// The values a relay's monitor has queued when its client is told of the
+    /// loss: the return gives the one of then, whenever the queue is read.
+    #[epics_macros_rs::epics_test]
+    async fn a_value_queued_at_the_loss_is_not_given_beside_the_return() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for read_between in [false, true] {
+                let what = format!("{driver:?}, read between: {read_between}");
+                let mut m = OneMonitor::on(driver, RELAY).await;
+                m.post(2.5).await;
+                m.post(3.5).await;
+                m.user("nobody");
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                m.user("ops");
+                if read_between {
+                    assert_eq!(m.deliver().await, [], "{what}");
+                }
+                assert_eq!(m.look(), [Told::Rights(3)], "{what}");
+                assert_eq!(m.deliver().await, [Told::Value(3.5)], "{what}");
+                m.post(4.5).await;
+                assert_eq!(m.deliver().await, [Told::Value(4.5)], "{what}");
+                m.quiet().await;
+            }
+        }
+    }
+
+    /// The same for an event taken from the queue before the loss: neither the
+    /// value it holds nor a second "no read access" goes out for it.
+    #[epics_macros_rs::epics_test]
+    async fn an_event_in_hand_at_the_loss_is_not_given_beside_the_return() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for back_first in [false, true] {
+                let what = format!("{driver:?}, right back first: {back_first}");
+                let mut m = OneMonitor::on(driver, RELAY).await;
+                m.post(2.5).await;
+                let in_hand = m.take().expect("an update");
+                m.user("nobody");
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                if !back_first {
+                    assert_eq!(m.give(in_hand).await, [], "{what}");
+                    m.user("ops");
+                    assert_eq!(m.look(), [Told::Rights(3)], "{what}");
+                } else {
+                    m.user("ops");
+                    assert_eq!(m.look(), [Told::Rights(3)], "{what}");
+                    assert_eq!(m.give(in_hand).await, [], "{what}");
+                }
+                assert_eq!(m.deliver().await, [Told::Value(2.5)], "{what}");
+                m.quiet().await;
+            }
+        }
+    }
+
+    /// A loss the circuit never looked at, told by an event's "no read access"
+    /// alone: what is queued behind it is given once.
+    #[epics_macros_rs::epics_test]
+    async fn a_value_behind_an_unseen_loss_is_given_once() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            let mut m = OneMonitor::told_no_access(driver, RELAY).await;
+            m.post(3.5).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?}");
+            assert_eq!(m.deliver().await, [Told::Value(3.5)], "{driver:?}");
+            m.quiet().await;
+        }
+    }
+
+    /// A loss an event told already is told by the look with the rights alone.
+    #[epics_macros_rs::epics_test]
+    async fn a_relay_tells_a_loss_once() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            let mut m = OneMonitor::told_no_access(driver, RELAY).await;
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?}");
+            m.quiet().await;
+        }
+    }
+
+    /// The right is back, and an event of the relay's comes to its delivery,
+    /// while the look that told of the loss is at the circuit's other channels.
+    #[epics_macros_rs::epics_test]
+    async fn an_event_between_the_rights_and_the_monitors_turn_is_not_given_beside_the_return() {
+        use epics_base_rs::server::pv::{AccessDecision, AccessHook, ProcessVariable};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Now {
+            Granted,
+            Denied,
+            Told,
+            Back,
+        }
+        for driver in [Driver::Async, Driver::Blocking] {
+            // The look takes the channels in no order of its own, so the relay
+            // can be the last.
+            loop {
+                let mut m = OneMonitor::on(driver, RELAY).await;
+                let now = Arc::new(parking_lot::Mutex::new(Now::Granted));
+                let seen = now.clone();
+                let relay = m.db.find_pv(RELAY).expect("added");
+                relay.set_access_hook(Arc::new(move |_, _| {
+                    let mut now = seen.lock();
+                    let read = matches!(*now, Now::Granted | Now::Back);
+                    if *now == Now::Denied {
+                        *now = Now::Told;
+                    }
+                    AccessDecision { read, write: read }
+                }));
+                assert_eq!(m.look(), []);
+                m.post(2.5).await;
+                let in_hand = parking_lot::Mutex::new(m.take());
+                let (outbox, minor) = (m.outbox.clone(), m.state.client_minor_version());
+                let seen = now.clone();
+                let give: AccessHook = Arc::new(move |_, _| {
+                    if *seen.lock() == Now::Told {
+                        *seen.lock() = Now::Back;
+                        let event = in_hand.lock().take().expect("an update");
+                        give_event(driver, event, &outbox, minor)
+                            .now_or_never()
+                            .expect("room for it");
+                    }
+                    AccessDecision {
+                        read: true,
+                        write: true,
+                    }
+                });
+                for cid in 0..8 {
+                    let name = format!("AR:OTHER{cid}");
+                    let other = ProcessVariable::new(name.as_str(), EpicsValue::Double(0.0));
+                    other.set_access_hook(give.clone());
+                    m.db.add_simple_pv(other).unwrap();
+                    m.channel(&name, cid).await;
+                }
+                *now.lock() = Now::Denied;
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess]);
+                if *now.lock() == Now::Told {
+                    continue;
+                }
+                assert_eq!(m.look(), [Told::Rights(3)], "{driver:?}");
+                assert_eq!(m.deliver().await, [Told::Value(2.5)], "{driver:?}");
+                m.quiet().await;
+                break;
+            }
+        }
+    }
+
+    /// The rights of a relay's channel change on the connection's task while
+    /// its source posts and the event task delivers.
+    #[epics_macros_rs::epics_test]
+    async fn a_relay_changing_its_right_beside_the_events_gives_no_value_twice() {
+        const ROUNDS: usize = 4000;
+        let mut m = OneMonitor::on(Driver::Async, RELAY).await;
+        let (events, outbox) = (m.state.event_user(), m.outbox.clone());
+        let minor = m.state.client_minor_version();
+        let pv = m.db.find_pv(RELAY).expect("added");
+        let stop = AtomicBool::new(false);
+        let mut told = Vec::new();
+        let mut posted = 1.5;
+        std::thread::scope(|s| {
+            let source = s.spawn(|| {
+                let mut value = 1.5;
+                while !stop.load(Ordering::Relaxed) {
+                    value += 1.0;
+                    pv.set(EpicsValue::Double(value)).expect("a double");
+                    std::thread::yield_now();
+                }
+                value
+            });
+            let delivery = s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    match std::future::poll_fn(|cx| events.poll_next(cx)).now_or_never() {
+                        Some(event) => epics_base_rs::runtime::task::block_on_sync(give_event(
+                            Driver::Async,
+                            event,
+                            &outbox,
+                            minor,
+                        ))
+                        .expect("no async runtime on this thread"),
+                        None => std::thread::yield_now(),
+                    }
+                }
+            });
+            for round in 0..ROUNDS {
+                m.user(["nobody", "ops"][round % 2]);
+                told.extend(m.look());
+            }
+            stop.store(true, Ordering::Relaxed);
+            posted = source.join().expect("the source");
+            while !delivery.is_finished() {
+                told.extend(m.told());
+            }
+        });
+        told.extend(m.deliver().await);
+
+        let (mut readable, mut last) = (true, 0.0);
+        let mut values = 0;
+        for (at, word) in told.iter().enumerate() {
+            let near = &told[at.saturating_sub(6)..(at + 3).min(told.len())];
+            match *word {
+                Told::Rights(rights) => {
+                    readable = rights != 0;
+                    // The return gives the value held at the loss again.
+                    if readable {
+                        last -= 0.5;
+                    }
+                }
+                Told::Value(value) => {
+                    assert!(readable && value > last, "{near:?}");
+                    last = value;
+                    values += 1;
+                }
+                Told::NoReadAccess => {}
+                Told::PutRefused => panic!("no put was made"),
+            }
+        }
+        assert_eq!(last, posted, "the last value");
+        assert!(values > 0);
+        m.quiet().await;
     }
 
     /// Each monitor of a relay whose source answers after the open, whenever

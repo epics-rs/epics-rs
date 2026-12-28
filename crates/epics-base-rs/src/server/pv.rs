@@ -1105,7 +1105,8 @@ impl MonitorEvent {
         self.log.origin
     }
 
-    pub(crate) fn place(&self) -> Option<NonZeroU64> {
+    /// [`Snapshot::place`] of the post.
+    pub fn place(&self) -> Option<NonZeroU64> {
         self.log.place
     }
 
@@ -2959,11 +2960,13 @@ impl ProcessVariable {
         }
     }
 
-    /// [`Self::set_subscriber_active`]`(id, false)`: no post reaches the
-    /// subscriber before [`Self::enable_event`].
-    pub fn disable_event(&self, id: AttachId) {
-        let _value = self.value.read();
+    /// [`Self::set_subscriber_active`]`(id, false)` with no post under way.
+    /// The first [`MonitorEvent::place`] an event can have from now on: the
+    /// value of an earlier one is among what [`Self::enable_event`] gives.
+    pub fn disable_event(&self, id: AttachId) -> NonZeroU64 {
+        let _value = self.value.write();
         self.set_subscriber_active(id, false);
+        NonZeroU64::MIN.saturating_add(self.places.load(Ordering::Relaxed))
     }
 
     /// Remove the subscriber holding slot `id` (its reader's
@@ -4725,6 +4728,12 @@ mod pending_tests {
         event.value().as_value().cloned().expect("a value event")
     }
 
+    fn queued(monitor: &mut EventReader) -> Vec<f64> {
+        std::iter::from_fn(|| monitor.try_recv().ok().map(value_of))
+            .map(|value| value.to_f64().expect("a number"))
+            .collect()
+    }
+
     /// A GET on a pending PV waits for `make_ready` and is answered with its
     /// snapshot, alarm and time included, never the placeholder.
     #[epics_macros_rs::epics_test]
@@ -5854,6 +5863,44 @@ mod pending_tests {
             for monitor in &mut monitors {
                 assert_eq!(values(monitor), [EpicsValue::Double(9.0)], "{round}");
             }
+        }
+    }
+
+    /// What a disabled monitor has queued is older than the place it is told,
+    /// and what the enable gives is not.
+    #[epics_macros_rs::epics_test]
+    async fn a_disabled_monitor_has_only_older_events_queued() {
+        let pv = Arc::new(ProcessVariable::new("P:disable", EpicsValue::Double(1.0)));
+        let user = EventUser::new();
+        for round in 0..3000 {
+            let opening = MonitorOpening {
+                data_type: DbFieldType::Double,
+                mask: DBE_VALUE,
+                readable: true,
+            };
+            let mut monitor = pv
+                .open_monitor_on(&user, 1, opening, no_context(), FilterChain::new())
+                .expect("a monitor");
+            assert_eq!(queued(&mut monitor).len(), 1);
+            let start = std::sync::Barrier::new(2);
+            let mut from = None;
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    let _ = pv.set_snapshot_as(first(f64::from(round)), EventMask::VALUE);
+                });
+                start.wait();
+                from = Some(pv.disable_event(monitor.id()));
+            });
+            while let Ok(older) = monitor.try_recv() {
+                assert!(older.place() < from, "{round}");
+            }
+            pv.enable_event(monitor.id());
+            let Ok(given) = monitor.try_recv() else {
+                panic!("no value of now, {round}");
+            };
+            assert!(given.place() >= from, "{round}");
+            assert!(monitor.try_recv().is_err(), "{round}");
         }
     }
 }

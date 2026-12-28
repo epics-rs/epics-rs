@@ -1264,6 +1264,16 @@ pub struct Subscriber {
     active: std::sync::atomic::AtomicBool,
 }
 
+/// What [`ProcessVariable::open_monitor_on`] opens.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorOpening {
+    pub data_type: DbFieldType,
+    pub mask: u16,
+    /// The client may read the PV. Without it no post reaches the monitor, and
+    /// [`ProcessVariable::enable_event`] gives it its first event.
+    pub readable: bool,
+}
+
 impl Subscriber {
     /// An enabled monitor with no filters, posting into `sink`.
     pub(crate) fn new(sid: u32, data_type: DbFieldType, mask: u16, sink: EventSink) -> Self {
@@ -1913,9 +1923,9 @@ impl ProcessVariable {
     /// (gateVc.cc:553-557, 944-962, 1018-1072): the requests held meanwhile
     /// go to a sender spawned on `reactor`, which sends each once its
     /// upstream admits it and one made before it is sent, then each
-    /// parked GET is answered with `snapshot` and each monitor attached
-    /// meanwhile gets it as its first event. A PV that is not pending ignores
-    /// it.
+    /// parked GET is answered with `snapshot` and each active monitor attached
+    /// meanwhile gets it as its first event; [`Self::enable_event`] gives the
+    /// others theirs. A PV that is not pending ignores it.
     pub fn make_ready(&self, snapshot: Snapshot, reactor: &crate::runtime::task::Reactor) {
         let mut held = self.writes.held.lock();
         if !self.is_pending() {
@@ -1941,12 +1951,11 @@ impl ProcessVariable {
         *value = snapshot.value;
         self.current.store(true, Ordering::Release);
         self.serve(Serving::Value);
-        // Loaded in the write hold: a monitor attached after it found the PV
-        // ready and took its own first event.
+        // One write hold to the last post: a monitor attached or enabled after
+        // it finds the PV ready and takes its own first event.
         let waiting = self.subscribers.load();
-        let value = parking_lot::RwLockWriteGuard::downgrade(value);
         let first = Arc::new(self.snapshot_of(value.clone()));
-        for sub in waiting.of(0) {
+        for sub in waiting.of(0).filter(|sub| sub.is_active()) {
             sub.post_single(first.clone());
         }
         drop(value);
@@ -2799,7 +2808,16 @@ impl ProcessVariable {
         mask: u16,
         context: &DeliveryContext,
     ) -> Result<EventReader, SubscribeRefused> {
-        self.attach(user, sid, data_type, mask, context, FilterChain::new())
+        // One value hold, so a `make_ready` finds it enabled or comes before.
+        let _value = self.value.read();
+        let opening = MonitorOpening {
+            data_type,
+            mask,
+            readable: true,
+        };
+        let (sub, reader) = self.attach(user, sid, opening, context, FilterChain::new())?;
+        sub.set_active(true);
+        Ok(reader)
     }
 
     /// CA EVENT_ADD on this PV: [`Self::add_subscriber_on`] with the
@@ -2817,32 +2835,54 @@ impl ProcessVariable {
         context: &DeliveryContext,
         filters: FilterChain,
     ) -> Result<EventReader, SubscribeRefused> {
+        let opening = MonitorOpening {
+            data_type,
+            mask,
+            readable: true,
+        };
+        self.open_monitor_on(user, sid, opening, context, filters)
+    }
+
+    /// [`Self::add_monitor_on`] of a monitor as `opening` has it.
+    pub fn open_monitor_on(
+        self: &Arc<Self>,
+        user: &EventUser,
+        sid: u32,
+        opening: MonitorOpening,
+        context: &DeliveryContext,
+        filters: FilterChain,
+    ) -> Result<EventReader, SubscribeRefused> {
         // One value hold over the attach and the first event, so a
         // `make_ready` either finds this monitor waiting or comes after it.
         let value = self.value.read();
-        let reader = self.attach(user, sid, data_type, mask, context, filters)?;
-        self.post_single_held(reader.id(), &value);
+        let (sub, reader) = self.attach(user, sid, opening, context, filters)?;
+        if opening.readable {
+            self.enable_held(&sub, &value);
+        }
         Ok(reader)
     }
 
+    /// C `db_add_event`: the monitor is inactive, as `db_event_enable` is still
+    /// to come.
     fn attach(
         self: &Arc<Self>,
         user: &EventUser,
         sid: u32,
-        data_type: DbFieldType,
-        mask: u16,
+        opening: MonitorOpening,
         context: &DeliveryContext,
         filters: FilterChain,
-    ) -> Result<EventReader, SubscribeRefused> {
+    ) -> Result<(Arc<Subscriber>, EventReader), SubscribeRefused> {
         let cap = user.subscriber_cap();
-        // Recursive: `add_monitor_on` attaches under its own value hold.
+        // Recursive: the callers attach under their own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
         let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
-        let mut sub = Subscriber::new(sid, data_type, mask, sink);
+        let mut sub = Subscriber::new(sid, opening.data_type, opening.mask, sink);
         sub.set_filters(filters);
+        sub.set_active(false);
+        let sub = Arc::new(sub);
         self.subscribers.try_add(
             0,
-            Arc::new(sub),
+            sub.clone(),
             // A destroyed PV's list is closed: the list refuses before this.
             |subs| {
                 if subs.len() >= cap {
@@ -2854,7 +2894,7 @@ impl ProcessVariable {
             || (),
         )?;
         let owner: Arc<dyn RowOwner> = self.clone();
-        Ok(reader.owned_by(Arc::downgrade(&owner)))
+        Ok((sub, reader.owned_by(Arc::downgrade(&owner))))
     }
 
     /// C `db_post_single_event` (`dbEvent.c:914-927`) for the subscriber
@@ -2862,19 +2902,27 @@ impl ProcessVariable {
     /// as C's dbScanLock does: a set waits for it, so the monitor's last
     /// value is never older than the PV's.
     pub fn post_single_event(&self, id: AttachId) {
-        self.post_single_held(id, &self.value.read());
+        let value = self.value.read();
+        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+            self.post_single_held(sub, &value);
+        }
     }
 
     /// [`Self::post_single_event`] under the caller's hold of `value`. A PV
     /// that is not [`Self::is_current`] posts nothing: what makes it current
     /// gives the event.
-    fn post_single_held(&self, id: AttachId, value: &EpicsValue) {
-        if !self.is_current() {
-            return;
-        }
-        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+    fn post_single_held(&self, sub: &Subscriber, value: &EpicsValue) {
+        if self.is_current() {
             sub.post_single(Arc::new(self.snapshot_of(value.clone())));
         }
+    }
+
+    /// The one place that gives a monitor its first event on a PV that
+    /// [`Self::is_current`]. On another it is the post that makes it so, which
+    /// reaches the active ones in a write hold of `value`.
+    fn enable_held(&self, sub: &Subscriber, value: &EpicsValue) {
+        sub.set_active(true);
+        self.post_single_held(sub, value);
     }
 
     /// [`Subscriber::post_read`] of the value for the subscriber holding
@@ -2902,21 +2950,20 @@ impl ProcessVariable {
 
     /// [`Self::set_subscriber_active`]`(id, true)` and
     /// [`Self::post_single_event`] in one `value` hold, so a value posted
-    /// meanwhile reaches the subscriber once.
+    /// meanwhile, [`Self::make_ready`]'s among them, reaches the subscriber
+    /// once.
     pub fn enable_event(&self, id: AttachId) {
         let value = self.value.read();
-        self.set_subscriber_active(id, true);
-        self.post_single_held(id, &value);
+        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+            self.enable_held(sub, &value);
+        }
     }
 
-    /// [`Self::set_subscriber_active`]`(id, false)`. `false` when the PV is
-    /// [`Self::outdate`]d, so that a subscriber added since has had no event
-    /// and gets none before [`Self::enable_event`]; a pending PV still owes it
-    /// [`Self::make_ready`]'s.
-    pub fn disable_event(&self, id: AttachId) -> bool {
+    /// [`Self::set_subscriber_active`]`(id, false)`: no post reaches the
+    /// subscriber before [`Self::enable_event`].
+    pub fn disable_event(&self, id: AttachId) {
         let _value = self.value.read();
         self.set_subscriber_active(id, false);
-        self.is_pending() || self.is_current()
     }
 
     /// Remove the subscriber holding slot `id` (its reader's
@@ -3717,16 +3764,20 @@ mod mask_gate_tests {
     async fn dbnd_on_a_value_only_subscriber_is_not_bypassed_by_the_alarm_bit() {
         use crate::server::database::filters::parser::parse_filter_chain;
         let pv = pv();
-        let mut rx = pv
+        let (sub, mut rx) = pv
             .attach(
                 &EventUser::new(),
                 1,
-                DbFieldType::Double,
-                DBE_VALUE,
+                MonitorOpening {
+                    data_type: DbFieldType::Double,
+                    mask: DBE_VALUE,
+                    readable: true,
+                },
                 no_context(),
                 parse_filter_chain(r#"{"dbnd":{"d":10}}"#),
             )
             .expect("subscriber added");
+        sub.set_active(true);
 
         // First event: `dbnd`'s baseline is NaN, so C's `delta > deadband`
         // is INF > 10 and it always passes.
@@ -3768,16 +3819,20 @@ mod mask_gate_tests {
         use crate::server::recgbl::EventMask;
         let text = |s: &str| EpicsValue::String(s.into());
         let pv = Arc::new(ProcessVariable::new("test:si", text("1.0")));
-        let mut rx = pv
+        let (sub, mut rx) = pv
             .attach(
                 &EventUser::new(),
                 1,
-                DbFieldType::String,
-                DBE_LOG,
+                MonitorOpening {
+                    data_type: DbFieldType::String,
+                    mask: DBE_LOG,
+                    readable: true,
+                },
                 no_context(),
                 parse_filter_chain(r#"{"dbnd":{"abs":5}}"#),
             )
             .expect("subscriber added");
+        sub.set_active(true);
 
         for s in ["1.0", "3.0"] {
             pv.post_snapshot(
@@ -5270,11 +5325,11 @@ mod pending_tests {
         let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
         let mut had = monitor_of(&pv, 1);
         assert_eq!(values(&mut had), [EpicsValue::Double(1.0)]);
-        assert!(pv.disable_event(had.id()), "it had its first event");
+        pv.disable_event(had.id());
         pv.outdate();
         assert!(!pv.is_current());
         let mut late = monitor_of(&pv, 2);
-        assert!(!pv.disable_event(late.id()), "it had no event");
+        pv.disable_event(late.id());
         for monitor in [&had, &late] {
             pv.enable_event(monitor.id());
             pv.post_single_event(monitor.id());
@@ -5286,7 +5341,7 @@ mod pending_tests {
         assert!(pv.is_current());
         for monitor in [&mut had, &mut late] {
             assert_eq!(values(monitor), [EpicsValue::Double(2.0)]);
-            assert!(pv.disable_event(monitor.id()));
+            pv.disable_event(monitor.id());
             pv.enable_event(monitor.id());
             assert_eq!(values(monitor), [EpicsValue::Double(2.0)]);
         }
@@ -5302,7 +5357,7 @@ mod pending_tests {
                 pv.outdate();
             }
             assert!(!pv.is_current());
-            assert!(pv.disable_event(monitor.id()), "{outdated}");
+            pv.disable_event(monitor.id());
             pv.enable_event(monitor.id());
             assert!(values(&mut monitor).is_empty(), "{outdated}");
             pv.make_ready(first(9.0), &reactor());
@@ -5771,6 +5826,34 @@ mod pending_tests {
                 EpicsValue::Double(9.0)
             );
             assert!(matches!(reader.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    /// A monitor enabled while `make_ready` runs gets one first event, from
+    /// whichever of the two finds it active on a ready PV.
+    #[epics_macros_rs::epics_test]
+    async fn an_enable_racing_make_ready_gets_one_first_event() {
+        let reactor = reactor();
+        for round in 0..3000 {
+            let pv = pending();
+            let mut monitors: Vec<_> = (0..8).map(|sid| monitor_of(&pv, sid)).collect();
+            for monitor in &monitors {
+                pv.disable_event(monitor.id());
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    pv.make_ready(first(9.0), &reactor)
+                });
+                start.wait();
+                for monitor in monitors.iter().rev() {
+                    pv.enable_event(monitor.id());
+                }
+            });
+            for monitor in &mut monitors {
+                assert_eq!(values(monitor), [EpicsValue::Double(9.0)], "{round}");
+            }
         }
     }
 }

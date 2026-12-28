@@ -1365,7 +1365,7 @@ struct Started {
     /// `None` once the run has ended.
     going: Arc<Mutex<Option<Going>>>,
     /// Closes when [`Leaving`] is done.
-    left: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    left: epics_base_rs::runtime::sync::mpsc::Receiver<std::convert::Infallible>,
     withdrawn: Withdrawn,
 }
 
@@ -1407,7 +1407,7 @@ impl Started {
         let (logged_at_exit, logged) = std::sync::mpsc::channel();
         let (dns_withdrawn, withdrawn) = std::sync::mpsc::channel();
         let withdrawn = Withdrawn(Arc::new(Mutex::new(withdrawn)));
-        let (left_run, left) = tokio::sync::mpsc::channel(1);
+        let (left_run, left) = epics_base_rs::runtime::sync::mpsc::channel(1);
         let going = Arc::new(Mutex::new(Some(Going {
             runtime: runtime.clone(),
             running,
@@ -1526,7 +1526,7 @@ struct Leaving {
     /// [`Started::stop`].
     withdrawn: (
         std::sync::mpsc::Sender<std::convert::Infallible>,
-        tokio::sync::mpsc::Sender<std::convert::Infallible>,
+        epics_base_rs::runtime::sync::mpsc::Sender<std::convert::Infallible>,
     ),
 }
 
@@ -1548,7 +1548,7 @@ pub(super) struct LastLines {
     /// [`Started::stop`].
     _written: (
         std::sync::mpsc::Sender<std::convert::Infallible>,
-        tokio::sync::mpsc::Sender<std::convert::Infallible>,
+        epics_base_rs::runtime::sync::mpsc::Sender<std::convert::Infallible>,
     ),
 }
 
@@ -2022,7 +2022,7 @@ mod told_to_stop_tests {
                 audit: None,
                 _written: (
                     std::sync::mpsc::channel().0,
-                    tokio::sync::mpsc::channel(1).0,
+                    epics_base_rs::runtime::sync::mpsc::channel(1).0,
                 ),
             };
             let sends = async {

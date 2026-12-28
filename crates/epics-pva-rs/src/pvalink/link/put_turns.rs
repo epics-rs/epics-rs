@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::pin::Pin;
-use std::task::{Context, Wake, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 use crate::proto::{
@@ -378,10 +378,22 @@ struct Task {
 }
 
 impl Task {
-    fn run(&mut self) {
+    fn poll(&mut self) -> Poll<()> {
         self.woken.0.send_replace(false);
         let waker = Waker::from(self.woken.clone());
-        let _ = self.task.as_mut().poll(&mut Context::from_waker(&waker));
+        self.task.as_mut().poll(&mut Context::from_waker(&waker))
+    }
+
+    fn run(&mut self) {
+        let _ = self.poll();
+    }
+
+    /// Runs the task at each wake until it is over: one that waits for its
+    /// DATA's reply is woken by the channel's other puts as well.
+    async fn over(&mut self) {
+        while self.poll().is_pending() {
+            self.woken().await;
+        }
     }
 
     /// Until something woke the task since its last [`Self::run`].
@@ -703,9 +715,13 @@ async fn a_put_that_makes_no_request_holds_a_thousand_others_once() {
     ] {
         let mut bench = up(1 + HELD.count(), bound).await;
         let mut a = bench.start(A);
-        let held: Vec<_> = HELD.map(|pv| bench.start(pv)).collect();
+        let mut held: Vec<_> = HELD.map(|pv| bench.start(pv)).collect();
+        if bound == NEVER {
+            // Else one made after the bound goes out behind those that waited.
+            held.reverse();
+        }
         let mut results = Vec::new();
-        for mut put in held.into_iter().rev() {
+        for mut put in held {
             put.run();
             results.push(put.let_go());
         }
@@ -955,8 +971,7 @@ async fn answered(bench: &mut Bench, (mut put, data): (Task, Request)) {
     // It was woken when the other put replaced its own.
     put.run();
     bench.server.answer(&data);
-    put.woken().await;
-    put.run();
+    put.over().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
 }
 
@@ -1044,8 +1059,7 @@ async fn a_forward_with_a_readback_older_than_the_forward_before_it_asks_again()
     let before = sent(&mut bench, forward()).await;
     value.run();
     bench.server.refuse(&data);
-    value.woken().await;
-    value.run();
+    value.over().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
     let mut a = bench.start_with(A, "", forward());
     bench.step(Step::Init, [(A, &mut a)]).await;
@@ -1384,8 +1398,7 @@ async fn asked_again(bench: Bench, value: Task, asked: Asked, kept: bool) -> (Be
     done(b).await;
     if asked == Asked::Answered {
         bench.server.answer(&request);
-        a.woken().await;
-        a.run();
+        a.over().await;
         bench.server.read_of([(A, Step::Destroy)]).await;
     }
     let value = newer.unwrap_or_else(|| value(&bench));
@@ -1449,8 +1462,7 @@ async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward(
     answered(&mut bench, seven).await;
     refused.run();
     bench.server.refuse(&data);
-    refused.woken().await;
-    refused.run();
+    refused.over().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
     bench.server.answer_with(&get, 5.0);
     a.let_go();

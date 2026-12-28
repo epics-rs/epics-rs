@@ -812,11 +812,21 @@ pub(crate) enum LogData {
     /// `dbfl_type_ref` with a `dtor`: a copy a filter made (`arr`), freed
     /// with the log.
     Owned(Box<EpicsValue>),
+    /// What the monitor's next post takes the place of, as it does a
+    /// [`Self::Ref`]'s, and leaves nothing of.
+    Latest(Latest),
+}
+
+/// What a [`LogData::Latest`] is.
+#[derive(Debug, Clone)]
+pub(crate) enum Latest {
     /// A value posted alone, which the field does not hold, to a monitor
-    /// that would read the field at delivery. It stands for the field, so
-    /// the queue keeps the latest one as it keeps one [`Self::Ref`], and
+    /// that would read the field at delivery. It stands for the field, and
     /// every monitor the post reaches holds the one copy.
-    Held(Arc<EpicsValue>),
+    Posted(Arc<EpicsValue>),
+    /// No value: the queue has taken it back ([`EventSink::take_back`]), and
+    /// the entry only keeps its place in the ring.
+    TakenBack,
 }
 
 impl LogData {
@@ -836,7 +846,7 @@ impl LogData {
     /// Whether a later log of the field takes this one's place in the queue
     /// rather than queueing behind it.
     pub(crate) fn latest_only(&self) -> bool {
-        matches!(self, Self::Ref | Self::Held(_))
+        matches!(self, Self::Ref | Self::Latest(_))
     }
 }
 
@@ -974,6 +984,12 @@ impl PostLog {
         &self.value
     }
 
+    /// Take the value out, and the classes a post in its place would inherit.
+    pub(crate) fn empty(&mut self) -> LogData {
+        self.mask = crate::server::recgbl::EventMask::NONE;
+        std::mem::replace(&mut self.value, LogData::Latest(Latest::TakenBack))
+    }
+
     /// Fold in the classes of a post this log absorbed.
     pub(crate) fn set_mask_or(&mut self, mask: crate::server::recgbl::EventMask) {
         self.mask |= mask;
@@ -1065,8 +1081,8 @@ impl MonitorEvent {
         match &self.log.value {
             LogData::Val(v) => LogValue::Val(v.value()),
             LogData::Owned(v) => LogValue::Owned(v),
-            LogData::Held(v) => LogValue::Owned(v),
-            LogData::Ref => LogValue::Ref,
+            LogData::Latest(Latest::Posted(v)) => LogValue::Owned(v),
+            LogData::Ref | LogData::Latest(Latest::TakenBack) => LogValue::Ref,
         }
     }
 
@@ -1131,8 +1147,8 @@ impl MonitorEvent {
         match std::mem::replace(&mut self.log.value, LogData::holding(value)) {
             LogData::Val(v) => v.value(),
             LogData::Owned(v) => *v,
-            LogData::Held(v) => Arc::unwrap_or_clone(v),
-            LogData::Ref => {
+            LogData::Latest(Latest::Posted(v)) => Arc::unwrap_or_clone(v),
+            LogData::Ref | LogData::Latest(Latest::TakenBack) => {
                 debug_assert!(false, "replace_value on a log read at delivery");
                 EpicsValue::Long(0)
             }
@@ -1189,8 +1205,8 @@ impl MonitorEvent {
         match self.log.value {
             LogData::Val(v) => Some(v.value()),
             LogData::Owned(v) => Some(*v),
-            LogData::Held(v) => Some(Arc::unwrap_or_clone(v)),
-            LogData::Ref => None,
+            LogData::Latest(Latest::Posted(v)) => Some(Arc::unwrap_or_clone(v)),
+            LogData::Ref | LogData::Latest(Latest::TakenBack) => None,
         }
     }
 
@@ -1393,9 +1409,9 @@ impl Subscriber {
     ) {
         let value = match (self.sink.kind(), NativeValue::of(value)) {
             (crate::server::event_queue::LogKind::Val, Some(v)) => LogData::Val(v),
-            _ => LogData::Held(Arc::clone(
+            _ => LogData::Latest(Latest::Posted(Arc::clone(
                 held.get_or_insert_with(|| Arc::new(value.clone())),
-            )),
+            ))),
         };
         self.post_log(burst, head, value, origin, mask);
     }
@@ -3005,12 +3021,18 @@ impl ProcessVariable {
         }
     }
 
-    /// [`Self::set_subscriber_active`]`(id, false)` with no post under way.
-    /// The first [`MonitorEvent::place`] an event can have from now on: the
-    /// value of an earlier one is among what [`Self::enable_event`] gives.
+    /// [`Self::set_subscriber_active`]`(id, false)` with no post under way,
+    /// taking back what the monitor was posted: the value of it is among what
+    /// [`Self::enable_event`] gives. An entry still queued is emptied, so no
+    /// later post is merged into it; one its consumer holds has an earlier
+    /// [`MonitorEvent::place`] than the one returned, the first an event can
+    /// have from now on.
     pub fn disable_event(&self, id: AttachId) -> NonZeroU64 {
         let _value = self.value.write();
-        self.set_subscriber_active(id, false);
+        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+            sub.set_active(false);
+            sub.sink.take_back();
+        }
         NonZeroU64::MIN.saturating_add(self.places.load(Ordering::Relaxed))
     }
 
@@ -5984,6 +6006,129 @@ mod pending_tests {
             };
             assert!(given.place() >= from, "{round}");
             assert!(monitor.try_recv().is_err(), "{round}");
+        }
+    }
+
+    /// What a loss empties in the queue is the room of the posts after it: a
+    /// client with its events off is owed no more for each loss.
+    #[epics_macros_rs::epics_test]
+    async fn losses_under_events_off_do_not_fill_the_queue() {
+        for wave in [false, true] {
+            let value = |v: f64| match wave {
+                true => EpicsValue::DoubleArray(vec![v; 3].into()),
+                false => EpicsValue::Double(v),
+            };
+            let pv = Arc::new(ProcessVariable::new("P:losses", value(0.0)));
+            let user = EventUser::new();
+            let mut monitor = pv
+                .add_monitor_on(
+                    &user,
+                    1,
+                    DbFieldType::Double,
+                    DBE_VALUE,
+                    no_context(),
+                    FilterChain::new(),
+                )
+                .unwrap();
+            user.flow_ctrl_on();
+            let mut from = 0;
+            for v in 1..=100 {
+                from = pv.disable_event(monitor.id()).get();
+                pv.enable_event(monitor.id());
+                pv.set(value(v.into())).unwrap();
+            }
+            user.flow_ctrl_off();
+            let places: Vec<_> = std::iter::from_fn(|| monitor.try_recv().ok())
+                .map(|event| event.place().unwrap().get() >= from)
+                .collect();
+            assert_eq!(places, [true], "wave {wave}");
+        }
+    }
+
+    /// The first event of a monitor enabled again is wholly of now, whichever
+    /// of its entries from before the queue puts it in.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_enabled_again_is_told_nothing_of_an_entry_from_before() {
+        const ALL: EventMask = EventMask::from_bits(DBE_VALUE | 2 | 4);
+        type Form = fn(u16) -> EpicsValue;
+        const FORMS: [Form; 4] = [
+            |v| EpicsValue::Double(v.into()),
+            |v| EpicsValue::Enum(v),
+            |v| EpicsValue::String(v.to_string().into()),
+            |v| EpicsValue::DoubleArray(vec![f64::from(v); 3].into()),
+        ];
+        let at = |secs| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Queue {
+            Room,
+            EventsOff,
+            Full,
+        }
+        for (form, queue, entries, outdated) in FORMS.into_iter().flat_map(|form| {
+            [Queue::Room, Queue::EventsOff, Queue::Full]
+                .into_iter()
+                .flat_map(move |queue| {
+                    [(1, false), (1, true), (3, false), (3, true)].map(|(n, o)| (form, queue, n, o))
+                })
+        }) {
+            let case = format!("{:?}, {queue:?}, {entries}, outdated {outdated}", form(0));
+            let pv = Arc::new(ProcessVariable::new("P:again", form(0)));
+            let other = Arc::new(ProcessVariable::new("P:fill", EpicsValue::Double(0.0)));
+            let user = EventUser::new();
+            let open = |pv: &Arc<ProcessVariable>, sid, data_type| {
+                let opening = MonitorOpening {
+                    data_type,
+                    mask: ALL.bits(),
+                    readable: true,
+                    shows_metadata: true,
+                };
+                pv.open_monitor_on(&user, sid, opening, no_context(), FilterChain::new())
+                    .expect("a monitor")
+            };
+            let mut monitor = open(&pv, 1, form(0).db_field_type());
+            let _filler = open(&other, 2, DbFieldType::Double);
+            assert_eq!(monitor.try_recv().map(|e| e.mask()), Ok(ALL), "{case}");
+            for v in 1..=entries {
+                let old = Snapshot::new(form(v), 3, 2, at(7));
+                pv.set_snapshot_as(old, EventMask::ALARM).unwrap();
+            }
+            match queue {
+                Queue::Room => {}
+                Queue::EventsOff => user.flow_ctrl_on(),
+                Queue::Full => {
+                    for v in 0..1000 {
+                        let _ = other.set_snapshot_as(first(v.into()), EventMask::VALUE);
+                    }
+                }
+            }
+
+            let from = pv.disable_event(monitor.id());
+            if outdated {
+                pv.outdate();
+            }
+            pv.enable_event(monitor.id());
+            if outdated {
+                let now = Snapshot::new(form(8), 0, 0, at(9));
+                pv.set_snapshot_as(now, EventMask::VALUE).unwrap();
+            }
+            user.flow_ctrl_off();
+
+            let events: Vec<_> = std::iter::from_fn(|| monitor.try_recv().ok())
+                .filter(|event| event.place() >= Some(from))
+                .collect();
+            let [event] = &events[..] else {
+                panic!("{case}: {} events of now", events.len());
+            };
+            let told = (event.mask(), event.sevr(), event.time());
+            let want = if outdated {
+                (EventMask::VALUE, 0, at(9))
+            } else {
+                (ALL, 2, at(7))
+            };
+            assert_eq!(told, (want.0, want.1, want.2.into()), "{case}");
+            if let Some(value) = event.value().as_value() {
+                assert_eq!(*value, form(if outdated { 8 } else { entries }), "{case}");
+            }
         }
     }
 }

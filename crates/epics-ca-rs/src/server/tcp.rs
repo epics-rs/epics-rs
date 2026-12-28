@@ -20838,7 +20838,20 @@ mod access_change_walk_tests {
     const PVS: [&str; 2] = ["AR:SIMPLE", "AR:REC"];
     const RELAY: &str = "AR:RELAY";
     const PENDING: &str = "AR:PENDING";
+    const RELAYED_ENUM: &str = "AR:RELAY:ENUM";
+    const RELAYED_TEXT: &str = "AR:RELAY:TEXT";
+    const RELAYED_WAVE: &str = "AR:RELAY:WAVE";
     const RIGHTS_ACF: &str = "UAG(ops) { ops }\nUAG(readers) { ops, reader }\nASG(DEFAULT) {\n    RULE(1, READ) { UAG(readers) }\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
+
+    /// `value` in the type `pv` holds.
+    fn held_by(pv: &str, value: f64) -> EpicsValue {
+        match pv {
+            RELAYED_ENUM => EpicsValue::Enum(value as u16),
+            RELAYED_TEXT => EpicsValue::String(value.to_string().into()),
+            RELAYED_WAVE => EpicsValue::DoubleArray(vec![value; 2].into()),
+            _ => EpicsValue::Double(value),
+        }
+    }
 
     impl OneMonitor {
         /// Subscribed as `ops`, who may read and write, with the first value
@@ -20870,6 +20883,13 @@ mod access_change_walk_tests {
                     .pending(),
             )
             .unwrap();
+            for name in [RELAYED_ENUM, RELAYED_TEXT, RELAYED_WAVE] {
+                db.add_simple_pv(
+                    epics_base_rs::server::pv::ProcessVariable::new(name, held_by(name, 1.0))
+                        .relaying(),
+                )
+                .unwrap();
+            }
             db.acf().store(Some(Arc::new(
                 epics_base_rs::server::access_security::parse_acf(RIGHTS_ACF).unwrap(),
             )));
@@ -20962,6 +20982,24 @@ mod access_change_walk_tests {
             self.told()
         }
 
+        /// [`Self::look`], for a client whose monitors are not all of plain
+        /// doubles.
+        fn look_only(&mut self) {
+            reeval_access_rights(&mut self.state, &self.outbox);
+            frames(&mut self.drain);
+        }
+
+        /// [`Self::deliver`], as the frames sent.
+        async fn deliver_all(&mut self) -> Vec<Vec<u8>> {
+            let minor = self.state.client_minor_version();
+            let mut sent = frames(&mut self.drain);
+            while let Some(event) = self.take() {
+                give_event(self.driver, event, &self.outbox, minor).await;
+                sent.extend(frames(&mut self.drain));
+            }
+            sent
+        }
+
         fn told(&mut self) -> Vec<Told> {
             let word = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
             frames(&mut self.drain)
@@ -20981,7 +21019,7 @@ mod access_change_walk_tests {
 
         async fn post(&self, value: f64) {
             self.db
-                .put_pv_and_post(self.pv, EpicsValue::Double(value))
+                .put_pv_and_post(self.pv, held_by(self.pv, value))
                 .await
                 .unwrap();
         }
@@ -21119,6 +21157,109 @@ mod access_change_walk_tests {
             assert_eq!(m.put(CA_PROTO_WRITE).await, [Told::PutRefused]);
             m.user("ops");
             m.quiet().await;
+        }
+    }
+
+    /// The value of now reaches the client once also where updates from before
+    /// the loss were still queued, in whichever form the queue holds them.
+    #[epics_macros_rs::epics_test]
+    async fn a_relays_value_of_now_does_not_go_with_an_update_from_before_the_loss() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Before {
+            Queued,
+            QueuedUnderEventsOff,
+            Delivered,
+        }
+        for driver in [Driver::Async, Driver::Blocking] {
+            for pv in [RELAY, RELAYED_ENUM, RELAYED_TEXT, RELAYED_WAVE] {
+                for before in [
+                    Before::Queued,
+                    Before::QueuedUnderEventsOff,
+                    Before::Delivered,
+                ] {
+                    for (updates, outdated) in [(1, false), (1, true), (3, false), (3, true)] {
+                        let what =
+                            format!("{pv}, {driver:?}, {updates} {before:?}, outdated {outdated}");
+                        let mut m = OneMonitor::on(driver, pv).await;
+                        for v in 1..=updates {
+                            m.post(f64::from(10 + v)).await;
+                        }
+                        if before == Before::QueuedUnderEventsOff {
+                            m.state.event_user().flow_ctrl_on();
+                        }
+                        m.user("nobody");
+                        assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                        if before == Before::Delivered {
+                            assert_eq!(m.deliver().await, [], "{what}");
+                        }
+                        if outdated {
+                            m.db.find_pv(pv).unwrap().outdate();
+                        }
+                        m.user("ops");
+                        assert_eq!(m.look(), [Told::Rights(3)], "{what}");
+                        let now = if outdated {
+                            m.post(20.0).await;
+                            20.0
+                        } else {
+                            f64::from(10 + updates)
+                        };
+                        m.state.event_user().flow_ctrl_off();
+                        assert_eq!(m.deliver().await, [Told::Value(now)], "{what}");
+                        m.quiet().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The value of now comes with its own alarm and time stamp, not with those
+    /// of an update that was still queued from before the loss: of a waveform
+    /// that then stays as it is the client is sent no other.
+    #[epics_macros_rs::epics_test]
+    async fn a_relays_value_of_now_has_the_alarm_and_time_of_now() {
+        use epics_base_rs::{server::snapshot::Snapshot, types::DBR_TIME_DOUBLE};
+        let at = |secs: u64| {
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(631_152_000 + secs)
+        };
+        for (driver, pv, outdated) in [Driver::Async, Driver::Blocking]
+            .into_iter()
+            .flat_map(|driver| {
+                [RELAY, RELAYED_ENUM, RELAYED_TEXT, RELAYED_WAVE].map(|pv| (driver, pv))
+            })
+            .flat_map(|(driver, pv)| [false, true].map(|outdated| (driver, pv, outdated)))
+        {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.subscribe_as(2, DBR_TIME_DOUBLE);
+            m.deliver_all().await;
+            let shadow = m.db.find_pv(pv).unwrap();
+            let post = |value, stat, sevr, secs| {
+                let update = Snapshot::new(held_by(pv, value), stat, sevr, at(secs));
+                shadow.set_snapshot(update).unwrap();
+            };
+
+            post(2.0, 3, 2, 7);
+            m.user("nobody");
+            m.look_only();
+            if outdated {
+                shadow.outdate();
+            } else {
+                post(3.0, 0, 0, 9);
+            }
+            m.user("ops");
+            m.look_only();
+            if outdated {
+                post(3.0, 0, 0, 9);
+            }
+
+            let sent: Vec<_> = m
+                .deliver_all()
+                .await
+                .iter()
+                .filter(|f| f[4..6] == DBR_TIME_DOUBLE.to_be_bytes())
+                .map(|f| (f[16..24].to_vec(), f[32..40].to_vec()))
+                .collect();
+            let now = (vec![0, 0, 0, 0, 0, 0, 0, 9], 3f64.to_be_bytes().to_vec());
+            assert_eq!(sent, [now], "{driver:?} {pv}, outdated {outdated}");
         }
     }
 

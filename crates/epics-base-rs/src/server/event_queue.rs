@@ -655,7 +655,19 @@ impl QueInner {
         let Some(sub) = self.sub_mut(id) else {
             return Default::default();
         };
-        let (context, npend) = (sub.end_reader(), sub.npend);
+        let (context, drained) = (sub.end_reader(), sub.npend == 0);
+        let values = self.empty_entries(id);
+        if drained {
+            self.free_slot(id);
+        }
+        (context, values)
+    }
+
+    /// Take out what `id`'s entries hold, for the caller to drop after the
+    /// lock. The entries keep their places.
+    #[must_use]
+    fn empty_entries(&mut self, id: AttachId) -> Vec<LogData> {
+        let npend = self.sub(id).map_or(0, |sub| sub.npend);
         let mut values = Vec::with_capacity(npend);
         for k in 0..self.used {
             if values.len() == npend {
@@ -664,13 +676,10 @@ impl QueInner {
             let at = self.ix(k);
             let entry = self.ring[at].as_mut().expect("occupied");
             if entry.id == id {
-                values.push(std::mem::replace(&mut entry.log.value, LogData::Ref));
+                values.push(entry.log.empty());
             }
         }
-        if npend == 0 {
-            self.free_slot(id);
-        }
-        (context, values)
+        values
     }
 
     /// Detach `id`'s subscription, which its reader's end has emptied.
@@ -1832,6 +1841,12 @@ impl EventSink {
     /// [`Self::post_in`] of a log the queue builds in its ring slot.
     pub(crate) fn post_parts(&self, burst: &mut PostBurst, parts: LogParts<'_>) -> PostOutcome {
         self.que.post(burst, self.id, parts)
+    }
+
+    /// Empty what this monitor has queued and its consumer has yet to take.
+    pub(crate) fn take_back(&self) {
+        let values = self.que.lock().empty_entries(self.id);
+        drop(values);
     }
 
     /// This subscription's slot — what its producer row is removed by.
@@ -4775,7 +4790,7 @@ mod tests {
     /// 8000 doubles in a log of their own, and what tells whether it is held.
     fn holding(held: &Arc<EpicsValue>) -> MonitorEvent {
         let mut log = ev(0).into_log();
-        log.value = LogData::Held(held.clone());
+        log.value = LogData::Latest(crate::server::pv::Latest::Posted(held.clone()));
         MonitorEvent::of_log(log)
     }
 

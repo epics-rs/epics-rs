@@ -63,6 +63,9 @@ Start and stop
 - optics `xiahsc`: after a stop the targets of a slit that was not at rest show their value 0.000000001 off until its next position is read, and a put of the stopped value that comes before the program has written them, a few ms after the stop, is lost, as in C.
 - optics `xia_slit`, `xiahsc`: a slit whose origin or limits were not read does not move and shows error 18; it was moved by default ones. With one module and a dummy `vID`, `xia_slit` shows error 18 all the time, and H still moves.
 - optics `xia_slit`, `xiahsc`: a controller whose origin is at or above its outer limit is refused with error 18 and a message with both numbers; its slit moved before, but could not open. Set the right one in the controller, then put 1 to `init`.
+- optics mono programs (`kohzuCtl`, `kohzuCtl_soft`, `ml_monoCtl`, `hrCtl`): an energy, wavelength or angle put during a move is carried out behind it, in Auto by itself and in Manual with `Put`; it was thrown away, as in C. Of several the last one counts. A script that puts one while the mono moves now moves it again. `kohzuCtl_soft` can still lose one that comes as a move ends.
+- optics mono programs: what waits when a move is stopped, meets a limit or has a motor refuse it is not carried out. It stays shown until `Put` or a new value; after a stop the message reads `Move stopped, new request not done`. A `Put` and a stop less than 1 ms apart can count as one, and then the `Put` drives.
+- optics mono programs: a move that would take one motor past its soft limit is sent to none of them, with a message that names the motor, the alert and Manual.
 
 Autosave
 
@@ -323,6 +326,20 @@ Command lines
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
 - std `delayDo`: an action put while the line to its records was cut is done when it is back; it was lost, as in C. A line that comes back in standby is no activity.
+- optics mono programs (`kohzuCtl`, `kohzuCtl_soft`, `ml_monoCtl`, `hrCtl`): `Moving` stays 1 until the motors rest, also when their IOC answers late or its line is cut in the move; it could read 0 before they ran, as in C.
+- optics mono programs: a motor that ends on its limit switch no longer keeps `Moving` at 1 for good with a stop every second. The message stays until it is acknowledged, and the motor can be driven off the switch.
+- optics mono programs: a move that a motor refuses or never gets ends with `A motor refused the move`, the alert and Manual, and the motors already sent are stopped; it read as done.
+- optics mono programs: a stop also ends a setpoint that is still on its way to the motor or waits in it, which started the motor again behind the stop, and one that a broken line swallowed is sent again while the motor moves.
+- optics mono programs: a typed energy, wavelength or angle is no longer overwritten by the program's own copy of another one, an encoder count or a new limit.
+- optics mono programs: `Put` takes along everything typed before it and drives to what is shown, also after a value that a limit refused, a limit that drew a setpoint in, or in `hrCtl` a change of mode or geometry.
+- optics mono programs: a new lattice no longer leaves `Moving` at 1 until the next move, and in `hrCtl` and `ml_monoCtl` neither does a setpoint put with the value it has.
+- optics mono programs: what a cut line lost of a program's puts is put again when it is back, and a reconnect asks for no move. A value typed while the line was cut is shown with `Line was lost, request not done` and waits for `Put`.
+- optics mono programs: in Manual the energy and angle shown no longer stay at an old place when the encoder moves on as a move ends.
+- optics `kohzuCtl`, `kohzuCtl_soft`: speed control switched during a move no longer leaves the motors at that move's speeds or overwrites a `VELO` typed meanwhile.
+- optics `ml_monoCtl`: Theta2 is driven at its own speed, not at Theta's, and the motors arrive together.
+- optics `hrCtl`: in `Theta1 only` the second crystal's limits no longer bound the energy, and its limit switch no longer stops the first crystal. The same value put again keeps a detuned second crystal where it is.
+- optics `kohzuCtl_soft`: Auto, Set or `Put` switched on while the IOC starts no longer drives the angle the records came up with, nor makes it the motor's position, and an energy typed at its limit is driven.
+- optics `ml_monoCtl`: an energy and a `Put` typed while the IOC starts are carried out; the energy was only shown and `Moving` stayed 1.
 - optics `xia_slit`, `xiahsc`: a put made while the slit moves, is read or was just stopped is no longer lost, and in `xiahsc` two axes put together both move.
 - optics `xia_slit`, `xiahsc`: a late or doubled reply of the controller no longer gives an axis a wrong origin or limit, with every later move off by it and `error` 0.
 - optics `xia_slit`: the busy records end when a move is stopped or refused.

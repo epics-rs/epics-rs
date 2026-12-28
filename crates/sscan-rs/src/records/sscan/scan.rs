@@ -168,15 +168,15 @@ impl SscanRecord {
     }
 
     /// [`Self::input_get1`] of up to `n` elements, a remote PV's from the
-    /// answer to a get of that many. The caller zero-fills past what a get
-    /// read, all of it after a failed one. C ignores the status and
+    /// answer to the scan's get of its array. The caller zero-fills past what
+    /// a get read, all of it after a failed one. C ignores the status and
     /// leaves the rest of its buffer as it was, which a non-add read keeps
     /// from two scans before and an add read sums from the previous detector
     /// (CBUG-AB5, sscanRecord.c:3777-3806).
     fn input_get(&mut self, own: OwnFrame<'_>, li: usize, ty: DbFieldType, n: usize) -> Vec<f64> {
         if self.lpvt[li].local.is_none() {
             return match self.lpvt[li].get {
-                UserGet::Answered(asked) if asked >= n => self.links[li].get(n),
+                UserGet::Answered(asked) => self.links[li].get(asked.min(n)),
                 _ => None,
             }
             .map(<[f64]>::to_vec)
@@ -785,6 +785,7 @@ impl SscanRecord {
                         return false;
                     }
                 }
+                self.forget_answers();
                 let npts = self.npts.max(0) as usize;
                 for li in INPUTS {
                     if self.lpvt[li].nelem > 1 && self.is_remote_input(li) {
@@ -797,6 +798,16 @@ impl SscanRecord {
         !self.lpvt[INPUTS]
             .iter()
             .any(|l| l.nelem > 1 && l.get.is_waited_for())
+    }
+
+    /// No answer from before the arrays are asked for is an array, be it to a
+    /// point's get or to an earlier one of the arrays.
+    fn forget_answers(&mut self) {
+        for li in INPUTS {
+            if matches!(self.lpvt[li].get, UserGet::Answered(_)) {
+                self.set_get(li, UserGet::None);
+            }
+        }
     }
 
     /// C `readArrays`, second half.
@@ -916,6 +927,9 @@ impl SscanRecord {
         if self.dstate < dstate::SAVE_DATA_WAIT {
             if self.kill == 0 && !self.arrays_in() {
                 return;
+            }
+            if self.dstate == dstate::UNPACKED {
+                self.forget_answers();
             }
             // A killed scan takes no array whose trigger is not done.
             if self.dstate == dstate::ARRAY_GET_CALLBACK_WAIT

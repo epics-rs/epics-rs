@@ -5,6 +5,7 @@
 mod a_records_links_are_called_in_their_circuits_order;
 mod a_running_scan_waits_for_a_lost_link;
 mod align_parms;
+mod an_array_over_ca_outlives_a_change_of_npts;
 mod dyn_links_of_a_served_database;
 mod rec_dyn_link;
 mod record_seam_gate;

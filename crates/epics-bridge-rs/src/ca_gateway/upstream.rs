@@ -15068,6 +15068,62 @@ ASG(NewGroup) {
             request(CA_PROTO_EVENT_CANCEL, sid, id).to_bytes().to_vec()
         }
 
+        /// An array waits for a client that holds its events: what it is told
+        /// then has the alarm of the value it shows.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_waiting_array_has_the_alarm_of_its_value() {
+            told_what_a_waiting_array_shows(CacheMode::NoCache).await;
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_waiting_cached_array_has_the_alarm_of_its_value() {
+            told_what_a_waiting_array_shows(CacheMode::Cached).await;
+        }
+
+        async fn told_what_a_waiting_array_shows(mode: CacheMode) {
+            let Some(gateway) = Gateway::start_in(mode).await else {
+                return;
+            };
+            let source = gateway.upstream.find_pv("WF").expect("upstream PV");
+            let shadow = gateway.shadow.find_pv("WF").expect("shadow PV");
+            let mut client = gateway.client().await;
+            let sid = client.channel("WF").await;
+            let mut timed = request(CA_PROTO_EVENT_ADD, sid, 1);
+            (timed.data_type, timed.count) = (epics_base_rs::types::DBR_TIME_DOUBLE, 1);
+            let mut mask = [0; 15];
+            mask[13] = DBE_VALUE as u8;
+            client.send([with_payload(timed, &mask)]).await;
+            let event = async |client: &mut Client| loop {
+                let (header, body) = client.message().await;
+                if header.cmmd == CA_PROTO_EVENT_ADD {
+                    let severity = u16::from_be_bytes([body[2], body[3]]);
+                    return (
+                        f64::from_be_bytes(body[16..24].try_into().unwrap()),
+                        severity,
+                    );
+                }
+            };
+            assert_eq!(event(&mut client).await, (1.0, 0));
+            let off = CaHeader::new(CA_PROTO_EVENTS_OFF).to_bytes().to_vec();
+            client.send([off, get(sid, 7)]).await;
+            while client.message().await.0.cmmd != CA_PROTO_READ_NOTIFY {}
+            for (secs, value, severity) in [(1_000_000_000, 9.0, 2), (1_000_000_001, 2.0, 0)] {
+                let value = EpicsValue::DoubleArray(vec![value; 3].into());
+                let at = epics_base_rs::types::WallTime::from_unix(secs, 0);
+                let post = Snapshot::new(value.clone(), severity, severity, at);
+                source.set_snapshot(post).expect("a value of the PV's type");
+                until("the gateway has the post", || {
+                    shadow.snapshot().timestamp == at
+                })
+                .await;
+            }
+            let on = CaHeader::new(CA_PROTO_EVENTS_ON).to_bytes().to_vec();
+            client.send([on]).await;
+            assert_eq!(event(&mut client).await, (2.0, 0));
+        }
+
         /// The upstream answers a get between two events, and so does the
         /// gateway: the event after the answer leaves after it.
         #[cfg(tokio_backend)]

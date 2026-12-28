@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 
 use super::{FilteredMonitorEvent, SubscriptionFilter};
+use crate::server::event_queue::LogSource;
 use crate::server::recgbl::EventMask;
 
 /// Global named boolean state — the analogue of epics-base `dbState`.
@@ -180,6 +181,18 @@ impl SyncFilter {
         }
     }
 
+    /// Keep `event` for the next transition and hand out the one kept so
+    /// far. One read at delivery has the value of now, so it goes out with
+    /// the marks of now, where C has those of the post it kept.
+    fn keep(&self, event: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
+        let mut kept = self.cached_event.lock().replace(event.clone())?;
+        if kept.event.log.value.is_ref() {
+            event.event.log.over(&mut kept.event.log);
+            kept.carried = event.carried;
+        }
+        Some(kept)
+    }
+
     /// `true` when the underlying named state is currently set. Test
     /// helper.
     pub fn state_value(&self) -> bool {
@@ -208,15 +221,7 @@ impl SubscriptionFilter for SyncFilter {
         let transition_down = !actstate && laststate; // 1 → 0
 
         let pass = match self.mode {
-            SyncMode::Before => {
-                let mut cache = self.cached_event.lock();
-                let out = if transition_up { cache.take() } else { None };
-                // Always cache the incoming event for the *next*
-                // transition. Old cache contents (if no transition
-                // fired) are replaced by the new value.
-                *cache = Some(event.clone());
-                out
-            }
+            SyncMode::Before => self.keep(event).filter(|_| transition_up),
             SyncMode::First => {
                 if transition_up {
                     Some(event.clone())
@@ -224,12 +229,7 @@ impl SubscriptionFilter for SyncFilter {
                     None
                 }
             }
-            SyncMode::Last => {
-                let mut cache = self.cached_event.lock();
-                let out = if transition_down { cache.take() } else { None };
-                *cache = Some(event.clone());
-                out
-            }
+            SyncMode::Last => self.keep(event).filter(|_| transition_down),
             SyncMode::After => {
                 if transition_down {
                     Some(event.clone())
@@ -424,6 +424,40 @@ mod tests {
         db_state_registry().set("UNIT:T:LAST:1", false);
         let emitted = f.apply(ev(30.0, EventMask::VALUE)).unwrap();
         assert_eq!(val(&emitted), 20.0);
+    }
+
+    /// A kept log with no value of its own is read at its delivery, so it
+    /// goes out with the marks of the post that lets it go; a copied scalar
+    /// keeps its own. Both keep the classes they were posted with.
+    #[test]
+    fn a_kept_log_read_at_delivery_has_the_marks_of_the_post_that_lets_it_go() {
+        let at = |n: u16| crate::types::WallTime::from_unix(n.into(), 0);
+        let post = |value: EpicsValue, n: u16, mask| {
+            let post = Snapshot::new(value, 10 + n, n, at(n));
+            FilteredMonitorEvent::carrying(MonitorEvent::post_log(&post, 0, mask), Arc::new(n))
+        };
+        let text = |_| EpicsValue::String("read at delivery".into());
+        let double = |n: u16| EpicsValue::Double(n.into());
+        type Value<'a> = &'a dyn Fn(u16) -> EpicsValue;
+        for (mode, set) in [(SyncMode::Before, true), (SyncMode::Last, false)] {
+            for (value, marked) in [(&text as Value, 2), (&double as Value, 1)] {
+                let state = Arc::new(DbState::default());
+                state.set(!set);
+                let filter = SyncFilter::new(mode, state.clone());
+                let kept = post(value(1), 1, EventMask::VALUE | EventMask::ALARM);
+                assert!(filter.apply(kept).is_none(), "{mode:?}");
+                state.set(set);
+                let out = filter
+                    .apply(post(value(2), 2, EventMask::VALUE))
+                    .expect("the change of the state lets the kept log go");
+                let log = &out.event;
+                assert_eq!((log.stat(), log.sevr()), (10 + marked, marked), "{mode:?}");
+                assert_eq!(log.time(), at(marked), "{mode:?}");
+                assert_eq!(log.mask(), EventMask::VALUE | EventMask::ALARM, "{mode:?}");
+                let carried = out.carried.unwrap().downcast::<u16>().unwrap();
+                assert_eq!(*carried, marked, "{mode:?}");
+            }
+        }
     }
 
     /// C starts `laststate` at 0 (`sync.c:72`), so the first event of a

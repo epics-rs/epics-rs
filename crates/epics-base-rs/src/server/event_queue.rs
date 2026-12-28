@@ -91,6 +91,9 @@
 //!   that mask into the survivor so a class-narrowing consumer still learns
 //!   which `DBE_*` classes changed since its last delivery (pre-existing
 //!   deliberate deviation, 446e0d4a); the surviving *value* is C's.
+//! * C's early-drop keeps the alarm and the time of the first post its entry
+//!   stands for beside the value of the last one: an alarm that is over stays
+//!   shown. Here the entry has those of the last post (`LogSource::over`).
 //! * The early-drop raises no `nreplace`, as in C, but the port counts it in
 //!   [`EvQue::ncollapse`] so an operator can see a by-reference monitor
 //!   shedding posts.
@@ -340,8 +343,8 @@ pub enum PostOutcome {
     /// event (C `nreplace`).
     Replaced,
     /// C early-drop branch (`dbEvent.c:794-800`): this monitor's last entry
-    /// and the post both read the field at delivery, so the post adds
-    /// nothing. Not counted in `nreplace` — C does not count it either.
+    /// and the post both read the field at delivery, so no value is lost.
+    /// Not counted in `nreplace` — C does not count it either.
     Collapsed,
     /// The subscription is gone (reader dropped, or never attached). Nothing was
     /// queued — the `mpsc::Sender::try_send`-on-closed-channel case.
@@ -506,19 +509,30 @@ fn wrap(i: usize, size: usize) -> usize {
 /// built from in place, or a log a pre chain already made.
 pub(crate) trait LogSource {
     fn value(&self) -> &LogData;
-    fn mask(&self) -> EventMask;
     /// Make a copied scalar a reference.
     fn drop_val(&mut self);
     /// The log, its mask widened by `also`.
     fn into_log_or(self, also: EventMask) -> PostLog;
+
+    /// Put this post in the place of `held`, a log read at delivery and not
+    /// delivered yet: the marks are this post's, the classes those of both,
+    /// and it is an echo only if both posts are.
+    #[inline]
+    fn over(self, held: &mut PostLog)
+    where
+        Self: Sized,
+    {
+        let (mask, origin) = (held.mask(), held.origin);
+        *held = self.into_log_or(mask);
+        if held.origin != origin {
+            held.origin = 0;
+        }
+    }
 }
 
 impl LogSource for PostLog {
     fn value(&self) -> &LogData {
         PostLog::value(self)
-    }
-    fn mask(&self) -> EventMask {
-        PostLog::mask(self)
     }
     fn drop_val(&mut self) {
         if matches!(self.value, LogData::Val(_)) {
@@ -534,9 +548,6 @@ impl LogSource for PostLog {
 impl LogSource for LogParts<'_> {
     fn value(&self) -> &LogData {
         &self.value
-    }
-    fn mask(&self) -> EventMask {
-        self.mask
     }
     fn drop_val(&mut self) {
         if matches!(self.value, LogData::Val(_)) {
@@ -961,10 +972,10 @@ impl EvQue {
         let ring_len = q.ring.len();
         let last = q.ring[sub.last].as_mut().filter(|_| npend > 0);
         let outcome = match last {
-            // C's early-drop (`dbEvent.c:794-800`): the queued reference
-            // reads the field at delivery, so the post adds nothing.
+            // C's early-drop (`dbEvent.c:794-800`), which leaves the entry the
+            // marks of its first post.
             Some(last) if log.value().is_ref() && last.log.value.is_ref() => {
-                last.log.set_mask_or(log.mask());
+                log.over(&mut last.log);
                 sub.ncollapse += 1;
                 PostOutcome::Collapsed
             }
@@ -3552,6 +3563,101 @@ mod tests {
         match e.value().as_value().cloned().unwrap() {
             EpicsValue::DoubleArray(ref arr) => arr[0] as i32,
             ref other => panic!("expected DoubleArray, got {other:?}"),
+        }
+    }
+
+    /// The consumer reads a waiting reference's value at delivery, so the
+    /// alarm, the message, the time, the tag and the place beside it are the
+    /// last post's, and the classes those of every post the entry holds. A
+    /// copied scalar keeps its own.
+    #[test]
+    fn a_waiting_reference_speaks_for_the_last_post_it_holds() {
+        use crate::server::pv::{LogHead, NativeValue};
+        let at = |n: u16| crate::types::WallTime::from_unix(n.into(), 0);
+        let head = |n: u16| {
+            let mut post = Snapshot::new(EpicsValue::Long(n.into()), 10 + n, n, at(n));
+            post.alarm.amsg = format!("post {n}").into();
+            post.user_tag = n.into();
+            post.place = std::num::NonZeroU64::new(n.into());
+            LogHead::of(&post)
+        };
+        let told = |log: MonitorEvent| {
+            (
+                (log.stat(), log.sevr(), log.amsg().to_string()),
+                (log.time(), log.utag(), log.place()),
+                log.mask(),
+            )
+        };
+        let of = |n: u16, mask| {
+            let place = std::num::NonZeroU64::new(n.into());
+            let alarm = (10 + n, n, format!("post {n}"));
+            (alarm, (at(n), n.into(), place), mask)
+        };
+        let (value, alarm) = (EventMask::VALUE, EventMask::ALARM);
+        let (log, property) = (EventMask::LOG, EventMask::PROPERTY);
+        for held in [false, true] {
+            for masks in [
+                [value, value, value],
+                [value | alarm, value, log],
+                [value, log, value | alarm],
+                [value, alarm, property],
+                [EventMask::READ, value, alarm],
+            ] {
+                for kind in [LogKind::Ref, LogKind::Val] {
+                    let user = EventUser::new();
+                    let (sink, mut reader) = attach(&user, 1, kind);
+                    if held {
+                        user.flow_ctrl_on();
+                    }
+                    for (n, mask) in (1..).zip(masks) {
+                        let value = match kind {
+                            LogKind::Ref => LogData::Ref,
+                            LogKind::Val => LogData::Val(NativeValue::Long(n.into())),
+                        };
+                        let head = &head(n);
+                        let parts = LogParts {
+                            head,
+                            value,
+                            origin: 0,
+                            mask,
+                        };
+                        sink.post_parts(&mut PostBurst::new(), parts);
+                    }
+                    user.flow_ctrl_off();
+                    let got: Vec<_> =
+                        std::iter::from_fn(|| reader.try_recv().ok().map(told)).collect();
+                    let [a, b, c] = masks;
+                    let all = a | b | c;
+                    let expected = match (kind, held) {
+                        (LogKind::Ref, _) | (LogKind::Val, true) => vec![of(3, all)],
+                        (LogKind::Val, false) => vec![of(1, a), of(2, b), of(3, c)],
+                    };
+                    assert_eq!(got, expected, "{kind:?}, held: {held}, {masks:?}");
+                }
+            }
+        }
+    }
+
+    /// An entry is the echo of its reader's own put only where every post it
+    /// holds is one: `DbSubscription` skips an echo, and the other writer's
+    /// post would go with it.
+    #[test]
+    fn a_waiting_reference_is_an_echo_only_where_every_post_is() {
+        for (origins, expected) in [
+            ([7, 7], 7),
+            ([7, 0], 0),
+            ([0, 7], 0),
+            ([7, 9], 0),
+            ([9, 7], 0),
+        ] {
+            let user = EventUser::new();
+            let (sink, mut reader) = attach(&user, 1, LogKind::Ref);
+            for origin in origins {
+                let value = EpicsValue::String("x".into());
+                let post = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
+                sink.post(MonitorEvent::post_log(&post, origin, EventMask::VALUE));
+            }
+            assert_eq!(reader.try_recv().unwrap().origin(), expected, "{origins:?}");
         }
     }
 

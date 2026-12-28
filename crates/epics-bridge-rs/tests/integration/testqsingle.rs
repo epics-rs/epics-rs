@@ -17,7 +17,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(45): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(46): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -2386,4 +2386,56 @@ async fn a_long_array_put_keeps_every_bit() {
             assert_eq!(got, stored, "{ftvl:?} from {form:?}, member {member}");
         }
     }
+}
+
+/// A waveform's posts share one waiting event, read at delivery: its alarm is
+/// that of the value beside it.
+#[tokio::test]
+async fn a_waiting_array_event_has_the_alarm_of_its_value() {
+    use epics_base_rs::server::recgbl::{EventMask, alarm_status::HIHI_ALARM};
+    use epics_base_rs::server::record::AlarmSeverity;
+    use epics_pva_rs::server_native::source::ChannelSource;
+
+    let db = Arc::new(PvDatabase::new());
+    for name in ["TEST:wait_first", "TEST:wait_wf"] {
+        let wave = WaveformRecord::new(4, DbFieldType::Double);
+        db.add_record(name, Box::new(wave)).await.unwrap();
+    }
+    let source = epics_pva_rs::server::PvDatabaseSource::new(db.clone());
+    let _first = source.subscribe(b"TEST:wait_first").await.expect("monitor");
+    let mut mon = source.subscribe(b"TEST:wait_wf").await.expect("monitor");
+    // The source's one drain waits for this record while the other one posts.
+    let first = db.get_record("TEST:wait_first").unwrap();
+    let mut held = first.write();
+    held.notify_field("VAL", EventMask::VALUE);
+    let rec = db.get_record("TEST:wait_wf").unwrap();
+    for (value, stat, sevr) in [
+        (9.0, HIHI_ALARM, AlarmSeverity::Major),
+        (2.0, 0, AlarmSeverity::NoAlarm),
+    ] {
+        let mut rec = rec.write();
+        (rec.common.stat, rec.common.sevr) = (stat, sevr);
+        let value = EpicsValue::DoubleArray(vec![value].into());
+        rec.record.put_field("VAL", value).unwrap();
+        rec.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
+    }
+    drop(held);
+    let event = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.recv())
+        .await
+        .expect("the waiting event")
+        .expect("an open monitor");
+    let PvField::Structure(event) = event else {
+        panic!("expected an NT structure, got {event:?}");
+    };
+    let Some(PvField::ScalarArrayTyped(value)) = extract_value(&event) else {
+        panic!("no array in {event:?}");
+    };
+    assert_eq!(value.get(0), Some(ScalarValue::Double(2.0)));
+    let Some(PvField::Structure(alarm)) = event.get_field("alarm") else {
+        panic!("no alarm in {event:?}");
+    };
+    assert_eq!(
+        alarm.get_field("severity"),
+        Some(&PvField::Scalar(ScalarValue::Int(0)))
+    );
 }

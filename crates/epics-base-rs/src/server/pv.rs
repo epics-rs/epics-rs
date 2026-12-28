@@ -949,8 +949,9 @@ pub struct PostLog {
     mask: crate::server::recgbl::EventMask,
     /// Origin writer id; a subscription with the same `ignore_origin`
     /// skips it. Tagged by the `put_*_post` tier and inherited inside a
-    /// `put_*_process` cascade through `AmbientWriteOriginScope`; 0 outside.
-    origin: u64,
+    /// `put_*_process` cascade through `AmbientWriteOriginScope`; 0 outside,
+    /// and where a log read at delivery stands for posts of several writers.
+    pub(crate) origin: u64,
     /// [`Snapshot::place`] of the value, unless it is read at delivery.
     place: Option<NonZeroU64>,
     pub(crate) value: LogData,
@@ -1015,7 +1016,7 @@ impl LogParts<'_> {
 /// One monitor update as a consumer takes it off the queue: a [`PostLog`].
 #[derive(Debug, Clone)]
 pub struct MonitorEvent {
-    log: PostLog,
+    pub(crate) log: PostLog,
 }
 
 /// A monitor event's value, as C's `db_field_log` holds it
@@ -3613,6 +3614,29 @@ mod mask_gate_tests {
             let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
             pv.set(new.clone()).expect("a value of the PV's type");
             assert_eq!(sub.recv_snapshot().await.unwrap().value, new);
+        }
+    }
+
+    /// The entry that waits is read at delivery: it has the alarm of the last
+    /// post, whichever of a value and an alarm that was.
+    #[epics_macros_rs::epics_test]
+    async fn a_waiting_string_or_array_has_the_alarm_of_the_last_post() {
+        for value in [
+            EpicsValue::String("a".into()),
+            EpicsValue::DoubleArray(vec![1.0].into()),
+        ] {
+            let pv = Arc::new(ProcessVariable::new("test:ref", value.clone()));
+            let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
+            pv.post_alarm(3, 9);
+            pv.set(value.clone()).expect("a value of the PV's type");
+            let over = sub.recv_snapshot().await.unwrap();
+            assert_eq!((over.alarm.severity, over.alarm.status), (0, 0));
+            pv.set(value.clone()).expect("a value of the PV's type");
+            pv.post_alarm(3, 9);
+            let raised = sub.recv_snapshot().await.unwrap();
+            assert_eq!((raised.alarm.severity, raised.alarm.status), (3, 9));
+            assert!(raised.timestamp >= over.timestamp);
+            assert!(sub.try_recv_snapshot().is_err());
         }
     }
 

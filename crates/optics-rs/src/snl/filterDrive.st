@@ -961,6 +961,7 @@ static double secs(epicsTimeStamp stamp)
 
           ind = indUp;
           if(transUp == transNow) {
+            fltrsOf = 0;
             strcpy(MSGE, "NO CHANGE! Step unavailable.");
             pvPut(MSGE);
             if(DEBUG & 0x1) printf("%s: No more steps up available!\n", name);
@@ -980,6 +981,7 @@ static double secs(epicsTimeStamp stamp)
  
           ind = indDown;
           if(transDown == transNow) {
+            fltrsOf = 0;
             strcpy(MSGE, "NO CHANGE! Step unavailable.");
             pvPut(MSGE);
             if(DEBUG & 0x1) printf("%s: No more steps down available!\n", name);
@@ -1000,6 +1002,7 @@ static double secs(epicsTimeStamp stamp)
           /* Check validity of filterMask */
           if( (fltrsSetpt < 0) | (fltrsSetpt > maxMask) ){
             ind = indNow;
+            fltrsOf = 0;
 	    strcpy(MSGE, "ERROR! Invalid mask.");
             pvPut(MSGE);
             if(DEBUG & 0x1){

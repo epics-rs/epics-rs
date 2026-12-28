@@ -1289,6 +1289,65 @@ async fn new_transmissions_in_the_outage_choose_no_other_blades() {
     a_request_cut_off_ends_at([0, 1], None, first_in, &[changes], [1.0, 0.0]).await;
 }
 
+/// A refused request moves nothing, so there is nothing to make again.
+#[epics_base_rs::epics_test]
+async fn an_invalid_mask_cut_off_puts_no_blade_back() {
+    let moved: &[_] = &[("Fi2:Set", 0.0)];
+    a_request_cut_off_ends_at(
+        [0, 1],
+        None,
+        ("FilterMaskSetpoint", 16.0),
+        &[moved],
+        [0.0; 2],
+    )
+    .await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_step_up_too_many_cut_off_puts_no_blade_back() {
+    let moved: &[_] = &[("Fi1:Set", 1.0)];
+    a_request_cut_off_ends_at(
+        [0, 0],
+        None,
+        ("TransmissionStepUp", 1.0),
+        &[moved],
+        [1.0, 0.0],
+    )
+    .await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_step_down_too_many_cut_off_puts_no_blade_back() {
+    let moved: &[_] = &[("Fi1:Set", 0.0)];
+    a_request_cut_off_ends_at(
+        [1, 1],
+        None,
+        ("TransmissionStepDown", 1.0),
+        &[moved],
+        [0.0, 1.0],
+    )
+    .await;
+}
+
+/// C defect fixed: C put the last pattern with the transmission of now, so of
+/// two equal blades the second went in for the first.
+#[epics_base_rs::epics_test]
+async fn an_invalid_mask_leaves_the_first_of_two_equal_blades_in() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(2).await;
+    put(&f.ioc, "F:o1", EpicsValue::String("in".into())).await;
+    assert!(once(async || blades(&f.ioc).await == FIRST_IN).await);
+    assert!(is_in(&f, "waiting").await);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(4.0)).await;
+    let message = async || string_of(&f.ioc, "F:f:Message").await;
+    assert!(once(async || message().await == "ERROR! Invalid mask.").await);
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    seq_stop(f.tid);
+}
+
 /// It needs no table, which 17 unlocked blades do not get.
 #[epics_base_rs::epics_test]
 async fn a_move_cut_off_is_made_with_17_blades_unlocked() {

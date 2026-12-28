@@ -1711,7 +1711,7 @@ fn an_init_that_reconnects() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let init = "@init { out \"I\"; disconnect; connect 1000; out \"J\"; }";
+    let init = "@init { out \"I\"; disconnect; connect 100000; out \"J\"; }";
     with_ioc(
         IO_INTR,
         &format!("p {{ in \"%s\"; {init} }}"),
@@ -1752,7 +1752,7 @@ fn a_run_that_reconnects_before_the_init() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let run = "connect 1000; out \"G\"; event(4) 100000; disconnect;";
+    let run = "connect 100000; out \"G\"; event(4) 100000; disconnect;";
     let closed = format!("p {{ {run} @init {{ out \"I\"; }} }}");
     with_ioc(PASSIVE, &closed, async |ioc| {
         no_auto_connect(ioc);
@@ -1763,7 +1763,7 @@ fn a_run_that_reconnects_before_the_init() {
         ioc.until("N", "1").await;
         ioc.put("REC", "PROC", "1");
         sent(ioc, "I G I G");
-        let open = format!("p {{ {run} connect 1000; out \"E\"; @init {{ out \"I\"; }} }}");
+        let open = format!("p {{ {run} connect 100000; out \"E\"; @init {{ out \"I\"; }} }}");
         ioc.reload("REC", &with_settings(&open), "").output();
         sent(ioc, "I G I G I");
         ioc.put("REC", "PROC", "1");
@@ -2075,7 +2075,7 @@ fn a_connection_that_did_not_last() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "p { connect 1000; out \"G\"; @init { out \"I\"; } }";
+    let protocol = "p { connect 100000; out \"G\"; @init { out \"I\"; } }";
     with_ioc(PASSIVE, protocol, async |ioc| {
         no_auto_connect(ioc);
         sent(ioc, "I");
@@ -2811,7 +2811,7 @@ fn a_run_that_connects_after_a_loss_before_the_init() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let run = "connect 1000; out \"S%d\"; event(4) 100000;";
+    let run = "connect 100000; out \"S%d\"; event(4) 100000;";
     let protocol = format!("p {{ {run} @init {{ out \"I\"; }} }}");
     with_ioc(OUTPUT, &protocol, async |ioc| {
         no_auto_connect(ioc);

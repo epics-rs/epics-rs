@@ -288,6 +288,22 @@ fn a_peer_that_leaves_during_the_lookup_is_let_go(driver: Driver) {
     });
 }
 
+fn a_peer_silent_during_the_lookup_is_let_go(driver: Driver) {
+    let config = PvaServerConfig {
+        idle_timeout: Duration::from_millis(500),
+        ..isolated_config()
+    };
+    let (server, mut asking) = (driver.serve)(Arc::new(dut()), config);
+    let slow = Slow::stage("slow-silent", Vec::new);
+    asking.write_all(&validation("ca", "slow-silent")).unwrap();
+    slow.wait_asked();
+    during(
+        &slow,
+        "the end of a connection whose peer is silent",
+        || (driver.live)(&server) == 0,
+    );
+}
+
 /// An identity kept through a re-authentication, one that is refused or an
 /// anonymous one, keeps the roles it was given.
 #[test]
@@ -433,4 +449,8 @@ on_every_driver! {
         a_peer_that_leaves_during_the_lookup_is_let_go_on_the_blocking_driver
         a_peer_that_leaves_during_the_lookup_is_let_go_on_the_reactor_driver
         a_peer_that_leaves_during_the_lookup_is_let_go_on_the_tokio_driver;
+    a_peer_silent_during_the_lookup_is_let_go:
+        a_peer_silent_during_the_lookup_is_let_go_on_the_blocking_driver
+        a_peer_silent_during_the_lookup_is_let_go_on_the_reactor_driver
+        a_peer_silent_during_the_lookup_is_let_go_on_the_tokio_driver;
 }

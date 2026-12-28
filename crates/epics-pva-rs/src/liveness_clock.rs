@@ -45,6 +45,16 @@ impl LivenessClock {
         }
     }
 
+    /// See [`ManualClock::listening`].
+    #[cfg(test)]
+    pub(crate) fn note_away(&self, away: bool) {
+        if let Self::Manual(clock) = self {
+            let mut state = clock.state.lock().unwrap();
+            state.listened += usize::from(state.away && !away);
+            state.away = away;
+        }
+    }
+
     /// Complete at `at` on [`Self::now_nanos`]'s timeline, however late the
     /// first poll comes.
     #[cfg(feature = "client")]
@@ -116,6 +126,8 @@ struct ManualClockState {
     now: u64,
     armed: Vec<u64>,
     ticks: Vec<u64>,
+    away: bool,
+    listened: usize,
     sleepers: Vec<std::task::Waker>,
 }
 
@@ -150,6 +162,13 @@ impl ManualClock {
             .iter()
             .map(|&at| Duration::from_nanos(at))
             .collect()
+    }
+
+    /// How often the read loop has come back to its peer and found nothing
+    /// unread; `None` while it is away.
+    pub(crate) fn listening(&self) -> Option<usize> {
+        let state = self.state.lock().unwrap();
+        (!state.away).then_some(state.listened)
     }
 
     fn now_nanos(&self) -> u64 {

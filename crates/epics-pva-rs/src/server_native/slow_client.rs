@@ -1,11 +1,12 @@
-//! A client that takes nothing from the server is still read.
+//! A client that takes nothing from the server, or takes it slowly, is still
+//! read, and only a client that has gone silent is taken for gone.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use fact_budget::FACT_BUDGET;
 
@@ -17,9 +18,11 @@ use crate::codec::PvaCodec;
 use crate::proto::{ByteOrder, Command, PvaHeader};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, TypedScalarArray};
+use crate::test_alloc::large;
 
 /// Far more than the sockets of one connection hold.
 const LARGE: usize = 8 << 20;
+const CHUNKS: usize = 200;
 
 const GET: u32 = 7;
 const PUT: u32 = 8;
@@ -52,8 +55,10 @@ fn echo(payload: &[u8]) -> Vec<u8> {
 struct Served<S> {
     _server: S,
     addr: SocketAddr,
+    knob: SharedPV,
     end: SharedPV,
     puts: Receiver<()>,
+    gone: Receiver<()>,
 }
 
 impl<S> Served<S> {
@@ -76,6 +81,10 @@ impl<S> Served<S> {
         }
         let (put, puts) = channel();
         knob.on_put(move |_, _| put.send(()).map_err(|e| e.to_string()));
+        let (left, gone) = channel();
+        dut.on_last_disconnect(move |_| {
+            let _ = left.send(());
+        });
         let source = SharedSource::new();
         for (name, pv) in [("dut", &dut), ("knob", &knob), ("end", &end)] {
             source.add(name, pv.clone());
@@ -84,8 +93,10 @@ impl<S> Served<S> {
         Served {
             _server: server,
             addr,
+            knob,
             end,
             puts,
+            gone,
         }
     }
 
@@ -121,6 +132,20 @@ struct Reader {
 }
 
 impl Reader {
+    /// Send an ECHO every `period` for as long as the returned end is held.
+    fn keep_alive(&self, period: Duration) -> std::sync::mpsc::Sender<()> {
+        let mut stream = self.client.stream.try_clone().expect("clone");
+        let (held, over) = channel();
+        std::thread::spawn(move || {
+            while over.recv_timeout(period) == Err(RecvTimeoutError::Timeout) {
+                if stream.write_all(&echo(b"alive")).is_err() {
+                    break;
+                }
+            }
+        });
+        held
+    }
+
     fn put(&mut self) {
         let value = [1, 0b10, 0, 0, 0, 0, 0, 0, 0, 0];
         let put = PvaCodec::new().build_put(self.knob, PUT, &value);
@@ -161,6 +186,23 @@ impl Reader {
     }
 }
 
+const ALIVE: Duration = Duration::from_millis(250);
+
+fn a_slow_reader_keeps_its_line<S>(
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    let served = Served::start(serve, |config| config.idle_timeout = Duration::from_secs(4));
+    let mut reader = served.reader();
+    let alive = reader.keep_alive(ALIVE);
+    for _ in 0..CHUNKS {
+        // not-a-wait: the pace of the client, 10 s for the whole reply.
+        std::thread::sleep(Duration::from_millis(50));
+        reader.read(LARGE / CHUNKS);
+    }
+    drop(alive);
+    reader.finish(&[Command::Echo]);
+}
+
 /// Longer than the server's own ECHO period, 15 s.
 const STANDSTILL: Duration = Duration::from_secs(16);
 
@@ -177,6 +219,45 @@ fn a_put_runs_while_nothing_is_read<S>(
     assert_eq!(served.puts.try_iter().count(), 0, "the PUT ran once");
 }
 
+fn a_silent_client_is_dropped<S>(
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const IDLE: Duration = Duration::from_secs(1);
+    let served = Served::start(serve, |config| config.idle_timeout = IDLE);
+    let asked = Instant::now();
+    let _client = Client::connect_small(served.addr);
+    assert_eq!(served.gone.recv_timeout(FACT_BUDGET), Ok(()));
+    assert!(asked.elapsed() >= IDLE);
+}
+
+fn a_client_that_never_reads_is_dropped<S>(
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    let served = Served::start(serve, |config| config.send_timeout = Duration::from_secs(1));
+    let reader = served.reader();
+    let _alive = reader.keep_alive(ALIVE);
+    assert_eq!(served.gone.recv_timeout(FACT_BUDGET), Ok(()));
+}
+
+fn a_flood_of_echoes_holds_one_answer<S>(
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const FLOOD: usize = 64;
+    let served = Served::start(serve, |_| ());
+    let mut reader = served.reader();
+    let frame = echo(&vec![0; large::SIZE]);
+    let since = large::since_now();
+    for _ in 0..FLOOD {
+        reader.client.send(&frame);
+    }
+    reader.put();
+    assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
+    // The answer that waits, the ECHO being read, and room to grow it into.
+    let held = since.most();
+    assert!(held <= 4 * large::SIZE, "{held} bytes held");
+    assert!(reader.finish(&[Command::Echo, Command::Put]).is_empty());
+}
+
 fn a_channel_ends_while_nothing_is_read<S>(
     serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
@@ -187,6 +268,28 @@ fn a_channel_ends_while_nothing_is_read<S>(
     assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
     let owed = [Command::DestroyChannel, Command::Put];
     assert!(reader.finish(&owed).is_empty());
+}
+
+/// While a source holds the thread that reads, nobody reads.
+fn a_client_outlives_a_source_that_blocks<S>(
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const IDLE: Duration = Duration::from_secs(2);
+    let served = Served::start(serve, |config| config.idle_timeout = IDLE);
+    let mut reader = served.reader();
+    served.knob.on_put(|_, _| {
+        // not-a-wait: how long the source blocks.
+        std::thread::sleep(IDLE * 3);
+        Ok(())
+    });
+    reader.read(LARGE * 2);
+    let _alive = reader.keep_alive(ALIVE);
+    reader.put();
+    assert_eq!(
+        op_reply(&reader.client.reply(Command::Put)),
+        (PUT, 0x00, true)
+    );
+    reader.finish(&[]);
 }
 
 macro_rules! on_every_driver {
@@ -220,6 +323,11 @@ macro_rules! on_every_driver {
 }
 
 on_every_driver! {
+    a_slow_reader_keeps_its_line
     a_put_runs_while_nothing_is_read
+    a_silent_client_is_dropped
+    a_client_that_never_reads_is_dropped
+    a_flood_of_echoes_holds_one_answer
     a_channel_ends_while_nothing_is_read
+    a_client_outlives_a_source_that_blocks
 }

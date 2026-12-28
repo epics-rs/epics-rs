@@ -204,11 +204,12 @@ fn a_request_whose_record_answers_late_is_served() {
         return;
     };
     on_threads(async {
-        let there = load(&index(8)).await;
+        let there = load(&index(3)).await;
         let _serving = serve(port, &there).await;
         let (here, task) = start(&(bits(8) + GAIN)).await;
         eventually("femto at index 8", || {
-            number(&here, "T:gain") == 1e3 && seq_current_state(task) == Some("idle")
+            (number(&there, INDEX), number(&here, "T:gain")) == (8.0, 1e3)
+                && seq_current_state(task) == Some("idle")
         })
         .await;
         // not-a-wait: past the first event of the index, which asks for what stands
@@ -778,27 +779,28 @@ fn a_request_replaces_one_no_bit_answers() {
         return;
     };
     on_threads(async {
-        let there = load("record(longout, \"T:b1\") {}\n").await;
+        let there = load("record(longout, \"T:b1\") { field(VAL, \"1\") }\n").await;
         let _serving = serve(port, &there).await;
-        let others = bits(1).replace("T:b1", "T:unused");
+        // Index 1 would be shown as well before T:b1 has come.
+        let others = bits(2).replace("T:b1", "T:unused");
         let (here, task) = start(&(index(3) + &others + GAIN)).await;
         let shown = || (number(&here, INDEX), number(&here, "T:gain"));
-        eventually("femto at index 1", || {
-            shown() == (1.0, 1e6) && seq_current_state(task) == Some("idle")
+        eventually("femto at index 2", || {
+            shown() == (2.0, 1e7) && seq_current_state(task) == Some("idle")
         })
         .await;
         let bit = Held::of(&there, "T:b1");
-        ask(&here, 2).await;
-        eventually("the first bit", || number(&here, "T:b0") == 0.0).await;
-        ask(&here, 3).await;
+        ask(&here, 1).await;
+        eventually("the first bit", || number(&here, "T:b0") == 1.0).await;
+        ask(&here, 0).await;
         eventually("the first bit again", || {
             assert_ne!(seq_current_state(task), Some("meet"), "the bits first");
-            number(&here, "T:b0") == 1.0
+            number(&here, "T:b0") == 0.0
         })
         .await;
         bit.release();
-        eventually("index 3", || shown() == (3.0, 1e8)).await;
-        assert_eq!(number(&there, "T:b1"), 1.0);
+        eventually("index 0", || shown() == (0.0, 1e5)).await;
+        assert_eq!(number(&there, "T:b1"), 0.0);
     });
 }
 
@@ -810,29 +812,30 @@ fn a_bit_changed_behind_a_put_no_bit_answers_stays() {
         return;
     };
     on_threads(async {
-        let there = load("record(longout, \"T:b1\") {}\n").await;
+        let there = load("record(longout, \"T:b1\") { field(VAL, \"1\") }\n").await;
         let _serving = serve(port, &there).await;
-        let others = bits(1).replace("T:b1", "T:unused");
+        // Index 1 would be shown as well before T:b1 has come.
+        let others = bits(2).replace("T:b1", "T:unused");
         let (here, task) = start(&(index(3) + &others + GAIN)).await;
         let shown = || (number(&here, INDEX), number(&here, "T:gain"));
-        eventually("femto at index 1", || {
-            shown() == (1.0, 1e6) && seq_current_state(task) == Some("idle")
+        eventually("femto at index 2", || {
+            shown() == (2.0, 1e7) && seq_current_state(task) == Some("idle")
         })
         .await;
         let bit = Held::of(&there, "T:b1");
-        ask(&here, 2).await;
-        eventually("the first bit", || number(&here, "T:b0") == 0.0).await;
-        let on = EpicsValue::Long(1);
-        here.put_record_field_from_ca_no_notify("T:b0", "VAL", on)
+        ask(&here, 1).await;
+        eventually("the first bit", || number(&here, "T:b0") == 1.0).await;
+        let off = EpicsValue::Long(0);
+        here.put_record_field_from_ca_no_notify("T:b0", "VAL", off)
             .await
             .unwrap();
         let puts = || seq_current_state(task) == Some("changeGain");
         eventually("the put given up", || !puts()).await;
         bit.release();
-        eventually("index 3", || shown() == (3.0, 1e8)).await;
+        eventually("index 0", || shown() == (0.0, 1e5)).await;
         // absence-window: a put of the request given up
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(number(&here, "T:b0"), 1.0);
+        assert_eq!(number(&here, "T:b0"), 0.0);
     });
 }
 

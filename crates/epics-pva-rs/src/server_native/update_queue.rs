@@ -27,9 +27,9 @@ pub(crate) const MONITOR_QUEUE_BYTES: usize = if cfg!(epics_embedded_target) {
 /// they are no backlog of the client's.
 const HELD_UPDATES: usize = 64;
 
-/// The part of its [`QueueBudget`] a connection may have in use for a monitor to
-/// hold more than its `queueSize` behind a reply.
-const HELD_SHARE: usize = 16;
+/// The bytes a connection's monitor queues may hold for one of them to hold more
+/// than its `queueSize` behind a reply. The next reply may wait for all of them.
+const HELD_BYTES: usize = 256 << 10;
 
 /// The bytes one connection's monitor queues hold ([`MONITOR_QUEUE_BYTES`]).
 pub(crate) struct QueueBudget {
@@ -326,7 +326,7 @@ impl<T: SquashTail> UpdateQueue<T> {
         let most = if self.slots.len() < limit {
             budget.limit
         } else {
-            budget.limit / HELD_SHARE
+            HELD_BYTES
         };
         budget.try_take(bytes, most).then_some(bytes)
     }
@@ -480,7 +480,7 @@ mod tests {
     /// last value is kept.
     #[test]
     fn held_behind_a_waiting_reply_is_bounded_and_keeps_the_last() {
-        for (bytes, most) in [(8 << 10, 64), (1 << 20, 14)] {
+        for (bytes, most) in [(1 << 10, 64), (8 << 10, 30), (1 << 20, 1)] {
             let budget = Arc::new(QueueBudget::new(256 << 20));
             let mut q = queue(&budget);
             for n in 0..3 {
@@ -499,23 +499,23 @@ mod tests {
             budget.replies.set(1, None);
             // The reply is out, and the client still reads nothing.
             for n in 500..600 {
-                assert_eq!(q.post(4, value(n, bytes), false), Posted::Squashed);
+                q.post(4, value(n, bytes), false);
             }
-            assert_eq!(q.len(), most);
+            assert_eq!(q.len(), most.max(4));
             assert_eq!(drain(&mut q).last(), Some(&599));
             assert_eq!(budget.used(), 0);
         }
     }
 
-    /// 500 monitors hold no more between them than the share, whatever each asks
+    /// 500 monitors hold no more between them than the room, whatever each asks
     /// for in `queueSize` is on top, and each still sends its last value.
     #[test]
     fn many_monitors_behind_a_waiting_reply_share_one_bound() {
-        const EACH: usize = 8 << 10;
+        const EACH: usize = 256;
         let budget = Arc::new(QueueBudget::new(256 << 20));
         let mut queues: Vec<_> = (0..500).map(|_| queue(&budget)).collect();
         budget.replies.set(1, Some(1));
-        for (limit, most) in [(1, 16 << 20), (9, 500 * 8 * EACH)] {
+        for (limit, most) in [(1, HELD_BYTES), (9, 500 * 8 * EACH)] {
             for n in 0..200 {
                 for q in &mut queues {
                     q.post(limit, value(n, EACH), false);
@@ -530,6 +530,32 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    /// Another monitor has the room: a waiting reply then leaves a queue what it
+    /// has when no reply waits and its client reads nothing.
+    #[test]
+    fn past_the_room_a_monitor_holds_what_its_queue_size_does() {
+        for bytes in [8 << 10, 1 << 20] {
+            for limit in [2, 4, 9] {
+                let left = |reply| {
+                    let budget = Arc::new(QueueBudget::default());
+                    let (mut other, mut q) = (queue(&budget), queue(&budget));
+                    budget.replies.set(1, reply);
+                    for n in 0..100 {
+                        other.post(limit, value(n, HELD_BYTES / 2), false);
+                    }
+                    for n in 0..100 {
+                        q.post(limit, value(n, bytes), false);
+                    }
+                    budget.replies.set(1, None);
+                    drain(&mut q)
+                };
+                let (held, alone) = (left(Some(1)), left(None));
+                assert_eq!(alone.len(), limit);
+                assert_eq!(held, alone, "{bytes} bytes, queueSize {limit}");
+            }
+        }
+    }
+
     /// The monitor may not send, so every reply passes it.
     #[test]
     fn held_behind_one_reply_after_another_is_bounded() {
@@ -538,7 +564,7 @@ mod tests {
         for reply in 1..9 {
             budget.replies.set(reply, Some(reply));
             for n in 0..100 {
-                q.post(4, value(n, 8 << 10), false);
+                q.post(4, value(n, 1 << 10), false);
             }
             budget.replies.set(reply, None);
         }

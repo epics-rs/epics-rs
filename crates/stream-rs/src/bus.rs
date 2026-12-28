@@ -21,6 +21,7 @@
 //! "unknown, keep reading".
 
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use parking_lot::RwLock;
 
@@ -133,6 +134,10 @@ pub struct DriverCallback {
     pub(crate) kind: DriverCallbackKind,
     /// The bytes it takes while it waits.
     pub(crate) size: usize,
+    /// When the driver called back, if it has waited since.
+    pub(crate) called: Option<Instant>,
+    /// The output asked for was still to be written then.
+    pub(crate) unsent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +162,11 @@ impl DriverCallback {
     /// waits by its size.
     pub fn holding(mut self, bytes: usize) -> Self {
         self.size += bytes;
+        self
+    }
+
+    pub(crate) fn unsent(mut self, unsent: bool) -> Self {
+        self.unsent = unsent;
         self
     }
 
@@ -189,6 +199,8 @@ impl DriverCallback {
             kind,
             size: size_of::<Self>() + size_of_val(&step),
             step: Box::new(step),
+            called: None,
+            unsent: false,
         }
     }
 
@@ -234,6 +246,11 @@ pub trait Client: Send + Sync {
     /// The connection is a new one: input that came by the last gets no rest.
     /// True when the read asked for has some, which a timeout is then to end.
     fn input_ends(&self) -> bool {
+        false
+    }
+    /// What comes before an output is written is kept as input: the output does
+    /// not wait for a device that sends without pause.
+    fn keeps_old_input(&self) -> bool {
         false
     }
     fn connect_callback(&self, _status: StreamIoStatus) {}
@@ -316,6 +333,16 @@ pub trait StreamBusInterface: Send + Sync {
         false
     }
     fn supports_async_read(&self) -> bool {
+        false
+    }
+    /// The bus's own terminator as the client's last input came, whatever its
+    /// user had set; empty for none.
+    fn input_terminator(&self) -> Arc<[u8]> {
+        Arc::default()
+    }
+    /// The input that comes for an asynchronous read was there before it was
+    /// asked for: the first look at the port finds it.
+    fn found_at_once(&self) -> bool {
         false
     }
     /// Implement when `supports_event` returns true.
@@ -449,6 +476,12 @@ pub fn find(
 pub trait ClientBus {
     fn bus_supports_event(&self) -> bool;
     fn bus_supports_async_read(&self) -> bool;
+    fn bus_input_terminator(&self) -> Arc<[u8]> {
+        Arc::default()
+    }
+    fn bus_found_at_once(&self) -> bool {
+        false
+    }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool;
     /// `busRelease`: release the bus, handing it back to drop.
     fn bus_release(&mut self) -> Released;
@@ -483,6 +516,13 @@ impl ClientBus for Option<Arc<BusInterface>> {
     }
     fn bus_supports_async_read(&self) -> bool {
         self.as_ref().is_some_and(|b| b.bus.supports_async_read())
+    }
+    fn bus_input_terminator(&self) -> Arc<[u8]> {
+        self.as_ref()
+            .map_or_else(Arc::default, |b| b.bus.input_terminator())
+    }
+    fn bus_found_at_once(&self) -> bool {
+        self.as_ref().is_some_and(|b| b.bus.found_at_once())
     }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.as_ref()

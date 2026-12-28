@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
 
+use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background, test_block_on};
@@ -17,8 +19,10 @@ use epics_base_rs::server::iocsh::registry::*;
 
 use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{
-    Ioc, event, ioc, octet, reconnect, suspended_at_a_link_put, wait_until,
+    Ioc, NO_EOS, Reload, event, in_the_cycle, ioc, octet, reconnect, suspended_at_a_link_put,
+    wait_until,
 };
+use super::a_loss_of_input_waits_its_turn::too_much;
 use super::an_owed_cycle_comes_first::LowBand;
 
 /// Records of protocol `p`; `N` counts the cycles of `REC`.
@@ -28,6 +32,17 @@ record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
 record(calc, "N") { field(CALC, "VAL+1") }
 record(ai, "T") { }
 record(ao, "TO") { }
+"#;
+const H: &str = r#"
+record(stringin, "H") { field(DTYP, "stream") field(INP, "@p.proto h DEV 0") }
+"#;
+const CYCLE: &str = r#"
+record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(FLNK, "S") }
+record(sub, "S") { field(SNAM, "driver") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+record(ai, "T") { field(FLNK, "PUTS") }
+record(calc, "PUTS") { field(CALC, "VAL+1") }
 "#;
 const PASSIVE: &str = r#"
 record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
@@ -217,8 +232,7 @@ fn a_loss_while_the_output_is_sent() {
     });
 }
 
-/// Lines that came before the `@init` are read before it, those that come
-/// during it are its own.
+/// Lines that came before the `@init` wait for its end.
 #[test]
 fn lines_before_the_init() {
     if crate::common::ran_in_own_process() {
@@ -226,18 +240,1173 @@ fn lines_before_the_init() {
     }
     let protocol = format!("p {{ in \"%s\"; {WAITS} }}");
     with_ioc(IO_INTR, &protocol, async |ioc| {
-        held(ioc, || {
-            piece(ioc, "1\n2\n");
-            ioc.driver(reconnect);
-        });
-        ioc.until("N", "2").await;
-        ioc.until("REC", "2").await;
+        keeps(ioc, "1\n2\n");
         sent(ioc, "F F");
+        shows(ioc, "1", "1").await;
+        go_on(ioc);
+        shows(ioc, "2", "2").await;
+        polls(ioc);
+        piece(ioc, "4\n");
+        shows(ioc, "4", "3").await;
+    });
+}
+
+/// The record has `text` and then a new connection, in one hold.
+fn keeps(ioc: &Ioc, text: &'static str) {
+    held(ioc, || {
+        piece(ioc, text);
+        ioc.driver(reconnect);
+    });
+}
+
+async fn shows(ioc: &Ioc, value: &str, cycles: &str) {
+    ioc.until("N", cycles).await;
+    assert_eq!(ioc.get("REC"), value);
+}
+
+/// `text` is kept over a reconnect, and `callback` made in the cycle that
+/// shows its first line.
+fn keeps_and(ioc: &Ioc, text: &'static str, callback: impl FnOnce(&PortHandle) + Send + 'static) {
+    in_the_cycle(callback);
+    keeps(ioc, text);
+}
+
+fn comes(port: &PortHandle, text: &str) {
+    port.interrupts().notify(octet(text));
+}
+
+fn listens(ioc: &Ioc) {
+    ioc.db_put("REC", "SCAN", "I/O Intr");
+    polls(ioc);
+}
+
+/// No line is lost to the output of the `@init`, whatever ends the lines.
+fn a_line_in_the_cycle_behind_a_reconnect(protocol: &str, eos: &[u8]) {
+    let protocol = format!("PollPeriod = 100000; {protocol}");
+    test_block_on(async {
+        let ioc = ioc(&protocol, CYCLE, true, |_| {}).await;
+        ioc.driver(Ioc::port_idle);
+        asks(&ioc, [RequestOp::SetInputEos { eos: eos.into() }]);
+        listens(&ioc);
+        keeps_and(&ioc, "1\n2\n", |port| comes(port, "3\n"));
+        shows(&ioc, "3", "3").await;
+        sent(&ioc, "I I");
+        polls(&ioc);
+    });
+}
+
+macro_rules! a_line_in_the_cycle_behind_a_reconnect {
+    ($($name:ident: $protocol:expr, $eos:expr;)*) => { mod in_the_cycle_behind_a_reconnect {$(
+        #[test]
+        fn $name() {
+            if crate::common::ran_in_own_process() {
+                return;
+            }
+            super::a_line_in_the_cycle_behind_a_reconnect($protocol, $eos);
+        }
+    )*} };
+}
+
+a_line_in_the_cycle_behind_a_reconnect! {
+    a_line_with_a_terminator:
+        "Terminator = LF; p { in \"%s\"; @init { out \"I\"; } }", b"";
+    a_line_of_the_port:
+        "OutTerminator = LF; p { in \"%s\"; @init { out \"I\"; } }", b"\n";
+    a_line_within_max_input:
+        "Terminator = LF; MaxInput = 9; p { in \"%s\"; @init { out \"I\"; } }", b"";
+}
+
+#[test]
+fn a_line_in_the_cycle_without_an_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(CYCLE, "p { in \"%s\"; }", async |ioc| {
+        listens(ioc);
+        keeps_and(ioc, "1\n2\n", |port| comes(port, "3\n"));
+        shows(ioc, "3", "3").await;
+    });
+}
+
+/// Its lines wait for the record over a reconnect too.
+#[test]
+fn old_lines_in_the_cycle_without_an_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "PollPeriod = 100000; p { in \"%s\"; }";
+        let ioc = ioc(protocol, CYCLE, true, |_| {}).await;
+        ioc.driver(Ioc::port_idle);
+        asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
+        listens(&ioc);
+        keeps_and(&ioc, "1\n2\n3\n4\n", |_| {
+            // not-a-wait: how long the record does not keep up
+            std::thread::sleep(Duration::from_millis(1200));
+        });
+        shows(&ioc, "4", "2").await;
+    });
+}
+
+/// The lines are shown while there is no connection for the `@init`.
+#[test]
+fn a_connection_lost_before_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; @init { out \"I\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        no_auto_connect(ioc);
+        listens(ioc);
+        keeps_and(ioc, "1\n2\n", |port| {
+            port.submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
+                .unwrap();
+        });
+        shows(ioc, "2", "2").await;
+        sent(ioc, "I");
+        asks(ioc, [RequestOp::Connect]);
+        sent(ioc, "I I");
+    });
+}
+
+/// The next line comes once the run has ended, with a line left.
+#[test]
+fn a_reconnect_during_a_run_that_leaves_a_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; event(4) 100000; @init { out \"I\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        let waits = || wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        listens(ioc);
+        piece(ioc, "1\n2\n");
+        waits();
+        ioc.driver(reconnect);
+        in_the_cycle(|port| comes(port, "3\n"));
+        go_on(ioc);
+        sent(ioc, "I I");
+        waits();
+        go_on(ioc);
+        ioc.until("N", "2").await;
+        waits();
+        go_on(ioc);
+        shows(ioc, "3", "3").await;
+    });
+}
+
+/// The `@init` goes ahead of the run under way, which has a line left to read.
+#[test]
+fn a_reconnect_before_a_run_reads_the_line_left() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { event(4) 100000; in \"%s\"; @init { out \"I\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        let waits = || wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        waits();
+        go_on(ioc);
+        polls(ioc);
+        piece(ioc, "1\n2\n");
+        shows(ioc, "1", "1").await;
+        waits();
+        ioc.driver(reconnect);
+        sent(ioc, "I I");
+        waits();
+        go_on(ioc);
+        shows(ioc, "2", "2").await;
+    });
+}
+
+#[test]
+fn a_second_reconnect_before_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(
+        CYCLE,
+        "p { in \"%s\"; @init { out \"I\"; } }",
+        async |ioc| {
+            listens(ioc);
+            keeps_and(ioc, "1\n2\n", |port| {
+                comes(port, "3\n");
+                reconnect(port);
+            });
+            shows(ioc, "3", "3").await;
+            sent(ioc, "I I");
+            polls(ioc);
+        },
+    );
+}
+
+/// Nor does the one of a new connection take what the first has left.
+#[test]
+fn a_second_reconnect_during_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; \
+        @init { out \"QOK\\nX\\nF\"; in \"OK\"; event(4) 100000; out \"B\"; } }";
+    NO_EOS.store(true, Ordering::Relaxed);
+    with_ioc(CYCLE, protocol, async |ioc| {
+        listens(ioc);
+        keeps(ioc, "1\n2\n");
+        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        ioc.driver(reconnect);
+        sent(ioc, "QOK X F B QOK X F QOK X F");
+        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        go_on(ioc);
+        shows(ioc, "F", "6").await;
+        polls(ioc);
+    });
+}
+
+/// The `@init` takes no more than its answer.
+#[test]
+fn what_is_behind_the_answer_is_the_records() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; \
+        @init { out \"QOK\\nX\"; in \"OK\"; out \"B\"; } }";
+    NO_EOS.store(true, Ordering::Relaxed);
+    with_ioc(CYCLE, protocol, async |ioc| {
+        listens(ioc);
+        keeps(ioc, "1\n2\n");
+        sent(ioc, "QOK X B QOK X B");
+        shows(ioc, "X", "3").await;
+        polls(ioc);
+        piece(ioc, "4\n");
+        shows(ioc, "4", "4").await;
+    });
+}
+
+/// The `@init` hears its own connection, not the lines of the last one, and
+/// what comes behind the greeting is the record's.
+#[test]
+fn an_init_that_reads_a_greeting() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; @init { out \"QHELLO\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        let protocol = "p { in \"%s\"; @init { in \"HELLO\"; out \"S\"; } }";
+        ioc.reload("REC", &with_settings(protocol), "").output();
+        listens(ioc);
+        keeps_and(ioc, "1\n2\n", |port| comes(port, "HELLO\n3\n4"));
+        sent(ioc, "QHELLO S S");
+        shows(ioc, "3", "3").await;
+        polls(ioc);
+        piece(ioc, "5\n");
+        shows(ioc, "45", "4").await;
+    });
+}
+
+/// A line behind the greeting is no answer to what the `@init` sends.
+#[test]
+fn an_init_that_reads_a_greeting_and_an_answer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { in \"HELLO\"; out \"QA\"; in \"A\"; }";
+    hears(Ends::OfProtocol, "in \"%s\";", init, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        keeps_and(ioc, "1\n2\n", |port| comes(port, "HELLO\n3\n4"));
+        sent(ioc, "QHELLO QA QA");
+        shows(ioc, "3", "3").await;
+        polls(ioc);
+        piece(ioc, "5\n");
+        shows(ioc, "5", "4").await;
+    });
+}
+
+/// Also when the rest of it comes in an `@init` that asks for no more.
+fn lines_around_the_output_of_the_init(ends: Ends) {
+    let init = "@init { in \"HELLO\"; event(4) 100000; out \"S\"; event(4) 100000; }";
+    hears(
+        ends,
+        "ReadTimeout = 100000; in \"%s\";",
+        init,
+        async |ioc, reload| {
+            at_the_event(ioc);
+            go_on(ioc);
+            sent(ioc, "QHELLO S");
+            at_the_event(ioc);
+            go_on(ioc);
+            reload.output();
+            listens(ioc);
+            keeps_and(ioc, "1\n2\n", |port| comes(port, "HELLO\n"));
+            at_the_event(ioc);
+            piece(ioc, "3\n4\n5");
+            go_on(ioc);
+            sent(ioc, "QHELLO S S");
+            at_the_event(ioc);
+            piece(ioc, "6\n");
+            go_on(ioc);
+            shows(ioc, "56", "5").await;
+            assert_eq!(ioc.get("REC.SEVR"), "0");
+        },
+    );
+}
+
+/// The record hears of the end of the connection only with the next one up,
+/// and its `@init` has sent nothing yet.
+fn a_line_during_an_init_and_a_reconnect(ends: Ends) {
+    let init = "@init { in \"HELLO\"; event(4) 100000; out \"S\"; }";
+    hears(ends, "in \"%s\";", init, async |ioc, reload| {
+        at_the_event(ioc);
+        go_on(ioc);
+        reload.output();
+        listens(ioc);
+        keeps_and(ioc, "1\n2\n", |port| comes(port, "HELLO\n"));
+        at_the_event(ioc);
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        held(ioc, || {
+            piece(ioc, "3\n");
+            ioc.driver(|port| {
+                reconnect(port);
+                greets(port);
+            });
+        });
+        wait_until("the read", || ioc.go.lock().unwrap().is_none());
+        go.send(()).unwrap();
+        at_the_event(ioc);
+        piece(ioc, "4\n");
+        go_on(ioc);
+        sent(ioc, "QHELLO S QHELLO S");
+        shows(ioc, "4", "4").await;
+    });
+}
+
+/// Input lost while the `@init` reads is lost to the record, behind the lines it
+/// had before. The `@init` reads on.
+fn a_loss_during_an_init_that_reads(ends: Ends) {
+    let run = "ReplyTimeout = 100000; ReadTimeout = 100000; in \"%[0-9]\"; event(4) 100000;";
+    let init = "@init { event(4) 100000; in \"HELLO\"; }";
+    behind_the_first(ends, run, init, async |ioc| {
+        piece(ioc, "1\n2\n3\n");
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = b"QHELLO\n|TIMEOUT|HELLO\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        go_on(ioc);
+        wait_until("the read", || ioc.go.lock().unwrap().is_none());
+        held(ioc, || ioc.driver(|port| too_much(port, "x", "x\n")));
+        // the read under way is behind the loss, the next one has the answer
+        go.send(()).unwrap();
+        shows_all(ioc, 2, &["1", "2", "3", "LOST"]).await;
+        polls(ioc);
+        piece(ioc, "4\n");
+        shows_all(ioc, 6, &["4"]).await;
+    });
+}
+
+/// `REC` with `Terminator`, or with a port that ends its lines itself.
+fn with_lines(ends: Ends, protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
+    with_lines_and(ends, CYCLE, protocol, go);
+}
+
+fn with_lines_and(ends: Ends, records: &str, protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let of_port = matches!(ends, Ends::OfPort);
+    test_block_on(async {
+        let ioc = ioc(&ends.settings(protocol), records, true, |_| {}).await;
+        ioc.driver(Ioc::port_idle);
+        let eos = if of_port { b"\n".into() } else { Vec::new() };
+        asks(&ioc, [RequestOp::SetInputEos { eos }]);
+        go(&ioc).await;
+    });
+}
+
+#[derive(Clone, Copy)]
+enum Ends {
+    OfProtocol,
+    OfPort,
+}
+
+impl Ends {
+    fn settings(self, protocol: &str) -> String {
+        match self {
+            Ends::OfProtocol => with_settings(protocol),
+            Ends::OfPort => format!("OutTerminator = LF; PollPeriod = 100000; {protocol}"),
+        }
+    }
+}
+
+macro_rules! both_ends {
+    ($($name:ident)*) => { $(mod $name {
+        #[test]
+        fn of_the_protocol() {
+            if crate::common::ran_in_own_process() {
+                return;
+            }
+            super::$name(super::Ends::OfProtocol);
+        }
+        #[test]
+        fn of_the_port() {
+            if crate::common::ran_in_own_process() {
+                return;
+            }
+            super::$name(super::Ends::OfPort);
+        }
+    })* };
+}
+
+both_ends! {
+    a_greeting_during_a_run_with_a_line_left
+    a_greeting_behind_a_run_with_a_line_left
+    a_greeting_with_no_line_left
+    a_greeting_after_a_run_with_a_line_left
+    a_greeting_before_a_run_reads_the_line_left
+    lines_in_two_pieces_before_the_output_of_the_init
+    lines_of_two_connections
+    lines_around_the_output_of_the_init
+    a_line_during_an_init_and_a_reconnect
+    a_loss_during_an_init_that_reads
+    old_lines_in_two_pieces_before_a_greeting
+    an_open_line_alone_before_a_greeting
+    an_open_line_before_a_line_during_the_init
+    an_open_line_before_a_line_during_an_init_without_an_output
+    an_open_line_before_a_loss
+    an_open_line_before_two_reconnects
+    a_line_before_the_open_one_at_an_output
+    an_open_line_before_a_poll_that_brings_nothing
+    a_line_behind_the_open_one_of_the_old_connection
+    two_lines_behind_the_open_one_of_the_old_connection
+}
+
+const GREETED: &str = "@init { in \"HELLO\"; out \"S\"; }";
+
+/// `run` with [`GREETED`].
+fn greeted(ends: Ends, run: &str, go: impl AsyncFnOnce(&Ioc)) {
+    hears(ends, run, GREETED, async |ioc, reload| {
+        reload.output();
+        go(ioc).await;
+    });
+}
+
+/// `run` with an `init` that hears the device first.
+fn hears(ends: Ends, run: &str, init: &str, go: impl AsyncFnOnce(&Ioc, Reload)) {
+    let first = format!("p {{ {run} @init {{ out \"QHELLO\"; }} }}");
+    with_lines(ends, &first, async |ioc| {
+        let protocol = ends.settings(&format!("p {{ {run} {init} }}"));
+        go(ioc, ioc.reload("REC", &protocol, "")).await;
+    });
+}
+
+/// An event that comes before the output in front of the wait is none.
+fn waits_for_the_event(ioc: &Ioc) {
+    wait_until("the event's wait", || {
+        ioc.report("REC", "active command=event ")
+    });
+}
+
+fn at_the_event(ioc: &Ioc) {
+    wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+}
+
+/// The run at its event has read `value`, and ends as cycle `n`.
+async fn ends_with(ioc: &Ioc, value: &str, n: &str) {
+    ioc.until("REC", value).await;
+    at_the_event(ioc);
+    go_on(ioc);
+    ioc.until("N", n).await;
+}
+
+/// The run has shown "1", waits for its event and has "2" left when `new`
+/// comes with a new connection.
+fn a_greeting(ends: Ends, new: impl FnOnce(&Ioc)) {
+    let run = "in \"%s\"; event(4) 100000;";
+    greeted(ends, run, async |ioc| {
+        listens(ioc);
+        piece(ioc, "1\n2\n");
+        at_the_event(ioc);
+        ioc.driver(reconnect);
+        new(ioc);
+        go_on(ioc);
+        sent(ioc, "QHELLO S S");
+        at_the_event(ioc);
+        go_on(ioc);
+        shows(ioc, "2", "2").await;
+        polls(ioc);
+        piece(ioc, "3\n");
+        at_the_event(ioc);
+        go_on(ioc);
+        shows(ioc, "3", "3").await;
+    });
+}
+
+fn a_greeting_during_a_run_with_a_line_left(ends: Ends) {
+    a_greeting(ends, |ioc| piece(ioc, "HELLO\n"));
+}
+
+fn a_greeting_behind_a_run_with_a_line_left(ends: Ends) {
+    a_greeting(ends, |_| in_the_cycle(|port| comes(port, "HELLO\n")));
+}
+
+fn a_greeting_with_no_line_left(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    greeted(ends, run, async |ioc| {
+        listens(ioc);
+        piece(ioc, "1\n");
+        at_the_event(ioc);
+        ioc.driver(reconnect);
+        piece(ioc, "HELLO\n");
+        piece(ioc, "2\n");
+        go_on(ioc);
+        sent(ioc, "QHELLO S S");
+        at_the_event(ioc);
+        go_on(ioc);
+        shows(ioc, "2", "2").await;
+    });
+}
+
+/// The device's queue has the greeting for the `@init`'s own read.
+fn device_greets(ioc: &Ioc) {
+    greets(&ioc.port);
+}
+
+fn greets(port: &PortHandle) {
+    let data = b"QHELLO\n".to_vec();
+    let greeting = RequestOp::OctetWrite { data };
+    port.submit_blocking(greeting, AsynUser::new(0)).unwrap();
+}
+
+fn a_greeting_after_a_run_with_a_line_left(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    greeted(ends, run, async |ioc| {
+        listens(ioc);
+        piece(ioc, "1\n2\n");
+        at_the_event(ioc);
+        device_greets(ioc);
+        ioc.driver(reconnect);
+        go_on(ioc);
+        sent(ioc, "QHELLO S QHELLO S");
+        at_the_event(ioc);
+        go_on(ioc);
+        shows(ioc, "2", "2").await;
+    });
+}
+
+fn a_greeting_before_a_run_reads_the_line_left(ends: Ends) {
+    let run = "event(4) 100000; in \"%s\";";
+    greeted(ends, run, async |ioc| {
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        at_the_event(ioc);
+        go_on(ioc);
+        polls(ioc);
+        piece(ioc, "1\n2\n");
+        shows(ioc, "1", "1").await;
+        at_the_event(ioc);
+        device_greets(ioc);
+        ioc.driver(reconnect);
+        sent(ioc, "QHELLO S QHELLO S");
+        at_the_event(ioc);
+        go_on(ioc);
+        shows(ioc, "2", "2").await;
+    });
+}
+
+/// A line that comes around the `@init`'s output is one line.
+fn lines_in_two_pieces_before_the_output_of_the_init(ends: Ends) {
+    let init = "@init { in \"HELLO\"; event(4) 100000; out \"S\"; }";
+    hears(
+        ends,
+        "ReadTimeout = 100000; in \"%s\";",
+        init,
+        async |ioc, reload| {
+            at_the_event(ioc);
+            go_on(ioc);
+            reload.output();
+            sent(ioc, "QHELLO S");
+            listens(ioc);
+            keeps_and(ioc, "1\n2\n", |port| comes(port, "HELLO\n"));
+            at_the_event(ioc);
+            piece(ioc, "3\n");
+            piece(ioc, "4\n5");
+            go_on(ioc);
+            sent(ioc, "QHELLO S S");
+            polls(ioc);
+            piece(ioc, "6\n");
+            shows(ioc, "56", "5").await;
+        },
+    );
+}
+
+/// An `in` that takes whatever comes has no line of two connections at once.
+fn lines_of_two_connections(ends: Ends) {
+    let run = "p { in \"%39c\"; event(4) 100000; }";
+    with_lines(ends, run, async |ioc| {
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        polls(ioc);
+        piece(ioc, "0\n");
+        at_the_event(ioc);
+        piece(ioc, "1\n2");
+        ioc.driver(reconnect);
+        piece(ioc, "3\n");
+        ends_with(ioc, "0", "1").await;
+        ends_with(ioc, "1", "2").await;
+        ends_with(ioc, "3", "3").await;
+    });
+}
+
+/// The run has read "0" and is at its event.
+fn behind_a_line(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    behind_the_first(ends, "in \"%s\"; event(4) 100000;", init, go);
+}
+
+fn behind_the_first(ends: Ends, run: &str, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    hears(ends, run, init, async |ioc, reload| {
+        // behind `F` it comes by itself
+        for _ in init.matches("event").skip(init.matches("\"F\"").count()) {
+            waits_for_the_event(ioc);
+            go_on(ioc);
+        }
+        reload.output();
+        listens(ioc);
+        piece(ioc, "0\n");
+        at_the_event(ioc);
+        go(ioc).await;
+    });
+}
+
+fn pieces(ioc: &Ioc, texts: &[&'static str]) {
+    for text in texts {
+        piece(ioc, text);
+    }
+}
+
+fn loses(ioc: &Ioc) {
+    held(ioc, || ioc.driver(|port| too_much(port, "x", "x\n")));
+}
+
+/// Cycle `n` and those behind it; "LOST" is one that a loss of input ends.
+async fn shows_all(ioc: &Ioc, n: usize, values: &[&str]) {
+    for (i, value) in values.iter().enumerate() {
+        if *value != "LOST" {
+            ioc.until("REC", value).await;
+            at_the_event(ioc);
+            go_on(ioc);
+        }
+        // the cycle of a loss waits for no event
+        if values.get(i + 1) != Some(&"LOST") {
+            let n = (n + i).to_string();
+            ioc.until("N", &n).await;
+            let severity = if *value == "LOST" { "3" } else { "0" };
+            assert_eq!(ioc.get("REC.SEVR"), severity, "cycle {n}");
+        }
+    }
+}
+
+/// `old` comes before the connection ends, `new` by the next one.
+fn old_and_new(
+    ends: Ends,
+    init: &str,
+    old: &[&'static str],
+    new: &[&'static str],
+    values: &[&str],
+) {
+    behind_a_line(ends, init, async |ioc| {
+        pieces(ioc, old);
+        ioc.driver(reconnect);
+        pieces(ioc, new);
+        shows_all(ioc, 1, values).await;
+    });
+}
+
+fn old_lines_in_two_pieces_before_a_greeting(ends: Ends) {
+    old_and_new(
+        ends,
+        GREETED,
+        &["1\n", "2\n"],
+        &["HELLO\n"],
+        &["0", "1", "2"],
+    );
+}
+
+fn an_open_line_alone_before_a_greeting(ends: Ends) {
+    old_and_new(ends, GREETED, &["1"], &["HELLO\n", "2\n"], &["0", "2"]);
+}
+
+fn an_open_line_before_a_line_during(ends: Ends, init: &str) {
+    behind_a_line(ends, init, async |ioc| {
+        piece(ioc, "1\n2");
+        device_greets(ioc);
+        ioc.driver(reconnect);
+        ends_with(ioc, "0", "1").await;
+        at_the_init(ioc);
+        piece(ioc, "3\n");
+        go_on(ioc);
+        shows_all(ioc, 2, &["1", "3"]).await;
+    });
+}
+
+/// Its `in` has read the greeting.
+fn at_the_init(ioc: &Ioc) {
+    at_the_event(ioc);
+    assert!(ioc.report("REC", "InitRun"));
+}
+
+fn an_open_line_before_a_line_during_the_init(ends: Ends) {
+    let init = "@init { in \"HELLO\"; event(4) 100000; out \"S\"; }";
+    an_open_line_before_a_line_during(ends, init);
+}
+
+fn an_open_line_before_a_line_during_an_init_without_an_output(ends: Ends) {
+    let init = "@init { in \"HELLO\"; event(4) 100000; }";
+    an_open_line_before_a_line_during(ends, init);
+}
+
+/// Nor is the port's terminator a part of the line before the open one.
+fn a_line_before_the_open_one_at_an_output(ends: Ends) {
+    let run = "ReadTimeout = 100000; in \"%39c\"; event(4) 100000;";
+    let init = "@init { in \"HELLO\"; event(4) 100000; out \"S\"; }";
+    behind_the_first(ends, run, init, async |ioc| {
+        device_greets(ioc);
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        piece(ioc, "3\n5");
+        go_on(ioc);
+        sent(ioc, "QHELLO S QHELLO S");
+        piece(ioc, "6\n");
+        let values: &[_] = match ends {
+            Ends::OfProtocol => &["3", "56"],
+            Ends::OfPort => &["3\n56"],
+        };
+        shows_all(ioc, 2, values).await;
+    });
+}
+
+fn an_open_line_before_two_reconnects(ends: Ends) {
+    behind_a_line(ends, "", async |ioc| {
+        piece(ioc, "1\n2");
+        ioc.driver(reconnect);
+        ioc.driver(reconnect);
+        piece(ioc, "3\n");
+        shows_all(ioc, 1, &["0", "1", "3"]).await;
+    });
+}
+
+fn an_open_line_before_a_loss(ends: Ends) {
+    let init = "@init { out \"S\"; }";
+    behind_a_line(ends, init, async |ioc| {
+        piece(ioc, "1\n2");
+        ioc.driver(reconnect);
+        loses(ioc);
+        shows_all(ioc, 1, &["0", "1", "LOST"]).await;
+        polls(ioc);
+        piece(ioc, "3\n");
+        shows_all(ioc, 4, &["3"]).await;
+    });
+}
+
+fn an_open_line_before_a_poll_that_brings_nothing(ends: Ends) {
+    let values: &[_] = match ends {
+        Ends::OfProtocol => &["0", "1"],
+        Ends::OfPort => &["0", "1", "2"],
+    };
+    old_and_new(ends, "", &["1\n2"], &[""], values);
+}
+
+/// A connection that has lost input ends as the record shows "1", and `new`
+/// comes by the next. (With the port's terminator what is kept of a line that
+/// long leaves no room.)
+fn behind_a_loss(init: &str, new: fn(&Ioc), go: impl AsyncFnOnce(&Ioc)) {
+    behind_a_line(Ends::OfProtocol, init, async |ioc| {
+        piece(ioc, "1\n");
+        loses(ioc);
+        ends_with(ioc, "0", "1").await;
+        ioc.until("REC", "1").await;
+        at_the_event(ioc);
+        ioc.driver(reconnect);
+        new(ioc);
+        go_on(ioc);
+        go(ioc).await;
+        polls(ioc);
+        piece(ioc, "5\n");
+        ioc.until("REC", "5").await;
+    });
+}
+
+#[test]
+fn a_loss_before_a_greeting() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let new = |ioc: &Ioc| piece(ioc, "HELLO\n");
+    behind_a_loss(GREETED, new, async |ioc| {
+        sent(ioc, "QHELLO S S");
+        shows_all(ioc, 3, &["LOST"]).await;
+    });
+}
+
+#[test]
+fn a_loss_before_a_line_during_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { in \"HELLO\"; event(4) 100000; out \"S\"; }";
+    let new = |ioc: &Ioc| piece(ioc, "HELLO\n");
+    behind_a_loss(init, new, async |ioc| {
+        ioc.until("N", "2").await;
+        at_the_init(ioc);
+        piece(ioc, "3\n");
+        go_on(ioc);
+        sent(ioc, "QHELLO S S");
+        shows_all(ioc, 3, &["LOST", "3"]).await;
+    });
+}
+
+/// The new one's fails its `@init`, and the other is the record's.
+#[test]
+fn a_loss_by_each_connection() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    behind_a_line(Ends::OfProtocol, GREETED, async |ioc| {
+        piece(ioc, "1\n");
+        held(ioc, || {
+            ioc.driver(|port| {
+                too_much(port, "x", "x\n");
+                reconnect(port);
+                comes(port, "2\n");
+            })
+        });
+        shows_all(ioc, 1, &["0", "LOST", "1", "LOST"]).await;
+        polls(ioc);
+        piece(ioc, "5\n");
+        ioc.until("REC", "5").await;
+    });
+}
+
+/// What is kept leaves no room for a line of the new connection.
+#[test]
+fn an_open_line_before_a_line_there_is_no_room_for() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    behind_a_line(Ends::OfPort, "", async |ioc| {
+        let zeros = "0".repeat(1 << 20);
+        let text = format!("1\n{zeros}\n2");
+        ioc.driver(move |port| comes(port, &text));
+        ioc.driver(reconnect);
+        piece(ioc, "3\n");
+        shows_all(ioc, 1, &["0", "1", &zeros[..39], "LOST"]).await;
+        polls(ioc);
+        piece(ioc, "5\n");
+        shows_all(ioc, 5, &["5"]).await;
+    });
+}
+
+/// A pause ends the line, as ever where a pause ends lines.
+#[test]
+fn a_pause_behind_a_line_the_init_refuses() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { event(4) 100000; in \"HELLO\"; out \"S\"; }";
+    behind_a_line(Ends::OfPort, init, async |ioc| {
+        let data = b"QTIMEOUT|HELLO\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        piece(ioc, "3");
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        pieces(ioc, &["4", "5"]);
+        go_on(ioc);
+        sent(ioc, "QHELLO S QTIMEOUT|HELLO S");
+        polls(ioc);
+        piece(ioc, "6\n");
+        shows_all(ioc, 2, &["345", "6"]).await;
+    });
+}
+
+/// The record has read all of the old connection, and the new one's lines are
+/// joined as ever.
+fn a_line_behind_the_open_one_of_the_old_connection(ends: Ends) {
+    behind_a_line(ends, "", async |ioc| {
+        piece(ioc, "1\n");
+        ioc.driver(reconnect);
+        shows_all(ioc, 1, &["0", "1"]).await;
+        pieces(ioc, &["2\n3", "4\n"]);
+        shows_all(ioc, 3, &["2", "34"]).await;
+    });
+}
+
+fn two_lines_behind_the_open_one_of_the_old_connection(ends: Ends) {
+    behind_a_line(ends, "", async |ioc| {
+        piece(ioc, "1\n2");
+        ioc.driver(reconnect);
+        let read: &[_] = match ends {
+            Ends::OfProtocol => &["0", "1"],
+            Ends::OfPort => &["0", "1", "2"],
+        };
+        shows_all(ioc, 1, read).await;
+        piece(ioc, "3\n4\n");
+        at_the_event(ioc);
+        pieces(ioc, &["5\n", "6\n"]);
+        shows_all(ioc, read.len() + 1, &["3", "4", "5", "6"]).await;
+    });
+}
+
+/// The port ends the lines, so the last one is an input as it stands, unless
+/// more comes for it.
+#[test]
+fn a_line_left_open_during_a_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let run = "p { in \"%s\"; event(4) 100000; @init { out \"I\"; } }";
+    with_lines(Ends::OfPort, run, async |ioc| {
+        listens(ioc);
+        piece(ioc, "1\n");
+        at_the_event(ioc);
+        piece(ioc, "2\n3");
+        ioc.driver(reconnect);
+        ends_with(ioc, "1", "1").await;
+        ends_with(ioc, "2", "2").await;
+        ends_with(ioc, "3", "3").await;
+        sent(ioc, "I I");
+    });
+}
+
+#[test]
+fn a_line_left_open_during_a_run_and_a_new_one() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let run = "p { in \"%s\"; event(4) 100000; @init { out \"I\"; } }";
+    with_lines(Ends::OfPort, run, async |ioc| {
+        listens(ioc);
+        piece(ioc, "1\n");
+        at_the_event(ioc);
+        piece(ioc, "2\n3");
+        ioc.driver(reconnect);
+        in_the_cycle(|port| comes(port, "4\n5"));
+        ends_with(ioc, "1", "1").await;
+        ends_with(ioc, "2", "2").await;
+        ends_with(ioc, "4", "3").await;
+        sent(ioc, "I I");
+    });
+}
+
+/// The new connection ends the read of the `in` that waits for the end of "3".
+#[test]
+fn a_greeting_behind_lines_the_in_waits_with() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let run = "in \"%s\"; event(4) 100000;";
+    greeted(Ends::OfPort, run, async |ioc| {
+        listens(ioc);
+        piece(ioc, "1\n2\n3");
+        ioc.driver(reconnect);
+        at_the_event(ioc);
+        piece(ioc, "HELLO\n");
+        ends_with(ioc, "1", "1").await;
+        sent(ioc, "QHELLO S S");
+        ends_with(ioc, "2", "2").await;
+        ends_with(ioc, "3", "3").await;
+    });
+}
+
+#[test]
+fn an_init_that_fails_loses_no_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; @init { out \"F\"; event(4) 500; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        listens(ioc);
+        keeps(ioc, "1\n2\n");
+        sent(ioc, "F F");
+        ioc.until("REC", "2").await;
+        ioc.until("REC.SEVR", "0").await;
+        polls(ioc);
+    });
+}
+
+#[test]
+fn lines_of_a_disabled_record_hold_no_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%s\"; @init { out \"I\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        listens(ioc);
+        ioc.db_put("REC", "DISA", "1");
+        keeps(ioc, "1\n2\n");
+        sent(ioc, "I I");
+        polls(ioc);
+        ioc.db_put("REC", "DISA", "0");
+        piece(ioc, "4\n");
+        shows(ioc, "4", "3").await;
+    });
+}
+
+/// The time of the `@init` is not that of a record that does not keep up.
+#[test]
+fn lines_before_an_init_that_takes_long() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "OutTerminator = LF; PollPeriod = 100000; \
+        p { in \"%s\"; @init { out \"I\"; wait 1500; } }";
+    test_block_on(async {
+        let ioc = ioc(protocol, IO_INTR, true, |_| {}).await;
+        polls(&ioc);
+        ioc.driver(Ioc::port_idle);
+        asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
+        keeps(&ioc, "1\n2\n3\n4\n");
+        shows(&ioc, "4", "4").await;
+        sent(&ioc, "I I");
+    });
+}
+
+/// Each piece is half of what is kept at most: the last two of five are lost.
+#[test]
+fn a_new_connection_makes_no_room_for_more() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "OutTerminator = LF; PollPeriod = 100000; \
+        p { in \"%s%*s\"; @init { out \"I\"; } }";
+    test_block_on(async {
+        let ioc = ioc(protocol, IO_INTR, true, |_| {}).await;
+        polls(&ioc);
+        ioc.driver(Ioc::port_idle);
+        asks(&ioc, [RequestOp::SetInputEos { eos: b"\n".into() }]);
+        let lines = format!("1 {}\n", "x".repeat(200_000)).repeat(2);
+        let band = LowBand::all(1);
+        for _ in 0..5 {
+            let lines = lines.clone();
+            ioc.driver(move |port| comes(port, &lines));
+            ioc.driver(reconnect);
+        }
+        drop(band);
+        ioc.until("N", "7").await;
+        assert_eq!(ioc.get("REC.SEVR"), "3");
+        polls(&ioc);
+        piece(&ioc, "2 x\n");
+        shows(&ioc, "2", "8").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+#[test]
+fn lines_that_match_nothing_hold_no_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"V%s\"; @init { out \"I\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        listens(ioc);
+        keeps(ioc, "x\ny\n");
+        sent(ioc, "I I");
+        polls(ioc);
+        piece(ioc, "V4\n");
+        shows(ioc, "4", "1").await;
+    });
+}
+
+/// The line the old connection left open is none.
+#[test]
+fn a_line_left_open_before_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(
+        CYCLE,
+        "p { in \"%s\"; @init { out \"I\"; } }",
+        async |ioc| {
+            listens(ioc);
+            keeps_and(ioc, "1\n2\n3", |port| comes(port, "4\n"));
+            shows(ioc, "4", "3").await;
+            sent(ioc, "I I");
+        },
+    );
+}
+
+#[test]
+fn lines_of_a_record_that_leaves_io_intr() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = format!("p {{ in \"%s\"; {WAITS} }}");
+    with_ioc(IO_INTR, &protocol, async |ioc| {
+        keeps(ioc, "1\n2\n");
+        sent(ioc, "F F");
+        shows(ioc, "1", "1").await;
+        ioc.db_put("REC", "SCAN", "Passive");
+        sent(ioc, "F F F");
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        go_on(ioc);
+        polls(ioc);
+        ioc.db_put("N", "VAL", "0");
+        piece(ioc, "4\n");
+        ioc.until("REC", "4").await;
+        ioc.until("N", "1").await;
+    });
+}
+
+/// The `@init` starts again behind the change, and sends nothing.
+#[test]
+fn lines_before_a_silent_init_of_a_record_that_leaves_io_intr() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = format!("p {{ in \"%s\"; {WAITS} }}");
+    with_ioc(CYCLE, &protocol, async |ioc| {
+        let waits = || wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        let protocol = "p { in \"%s\"; @init { event(4) 100000; } }";
+        let reload = ioc.reload("REC", &with_settings(protocol), "");
+        waits();
+        go_on(ioc);
+        reload.output();
+        listens(ioc);
+        keeps(ioc, "1\n2\n");
+        shows(ioc, "1", "1").await;
+        waits();
+        ioc.db_put("REC", "SCAN", "Passive");
+        waits();
+        ioc.db_put("REC", "SCAN", "I/O Intr");
         go_on(ioc);
         polls(ioc);
         piece(ioc, "4\n");
-        ioc.until("REC", "4").await;
-        ioc.until("N", "3").await;
+        shows(ioc, "4", "2").await;
+    });
+}
+
+/// It has no run that would take what is kept from before.
+#[test]
+fn what_a_passive_record_has_left_is_no_value_behind_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "ReadTimeout = 10; ReplyTimeout = 10; Terminator = LF; \
+        p { in \"%s\"; @init { out \"P1\\n2\"; in \"%*d\"; } }";
+    NO_EOS.store(true, Ordering::Relaxed);
+    test_block_on(async {
+        let ioc = ioc(protocol, PASSIVE, true, |_| {}).await;
+        let cycle = async |n: &str| {
+            ioc.put("REC", "PROC", "1");
+            ioc.until("N", n).await;
+            ioc.until("REC.PACT", "0").await;
+            ioc.get("REC.SEVR")
+        };
+        ioc.driver(reconnect);
+        wait_until("the @init", || ioc.writes.lock().unwrap().len() == 2);
+        assert_eq!(cycle("1").await, "0");
+        assert_eq!(ioc.get("REC"), "2");
+        assert_eq!(cycle("2").await, "3");
     });
 }
 
@@ -1654,4 +2823,1025 @@ record(calc, "N") { field(CALC, "VAL+1") }
         assert_eq!(debug.count(done), 2);
         assert_eq!(ioc.get("N"), "1");
     });
+}
+
+/// The late answer to a poll is behind an empty line in the port at the next.
+#[test]
+fn a_late_answer_behind_an_empty_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = &ioc(
+            &Ends::OfPort.settings("p { out \"Q7\"; in \"%s\"; }"),
+            PASSIVE,
+            true,
+            |port| {
+                port.submit_blocking(
+                    RequestOp::SetInputEos { eos: b"\n".into() },
+                    AsynUser::new(0),
+                )
+                .unwrap();
+            },
+        )
+        .await;
+        for n in ["1", "2", "3"] {
+            let data = b"Q\n5\n".to_vec();
+            asks(ioc, [RequestOp::OctetWrite { data }]);
+            ioc.put("REC", "PROC", "1");
+            ioc.until("N", n).await;
+            assert_eq!(
+                (ioc.get("REC"), ioc.get("REC.SEVR")),
+                ("7".into(), "0".into())
+            );
+        }
+    });
+}
+
+/// Lines the device sent before the `@init`'s output, still in the port when
+/// that is written, are the record's and no answer to the `@init`.
+fn unread_lines(ends: Ends, init: &str, kept: &'static str, unread: &str) {
+    let of_port = matches!(ends, Ends::OfPort);
+    let submit = |port: &PortHandle, op| port.submit_blocking(op, AsynUser::new(0)).unwrap();
+    let protocol = ends.settings(&format!("p {{ in \"%s\"; {init} }}"));
+    test_block_on(async {
+        let ioc = &ioc(&protocol, IO_INTR, true, |port| {
+            let eos = if of_port { b"\n".into() } else { Vec::new() };
+            submit(port, RequestOp::SetInputEos { eos });
+        })
+        .await;
+        polls(ioc);
+        let data = format!("P{unread}").into_bytes();
+        held(ioc, || {
+            if !kept.is_empty() {
+                piece(ioc, kept);
+            }
+            ioc.driver(move |port| {
+                reconnect(port);
+                submit(port, RequestOp::OctetWrite { data });
+            });
+        });
+        let lines = format!("{kept}{unread}").matches('\n').count();
+        ioc.until("REC", "4").await;
+        ioc.until("N", &lines.to_string()).await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+const ASKS: &str = "@init { out \"QOK\"; in \"OK\"; }";
+const TELLS: &str = "@init { out \"I\"; }";
+
+fn unread_behind_kept_lines(ends: Ends) {
+    unread_lines(ends, ASKS, "1\n2\n", "3\n4\n");
+}
+fn unread_lines_alone(ends: Ends) {
+    unread_lines(ends, ASKS, "", "3\n4\n");
+}
+fn unread_behind_kept_lines_and_no_answer(ends: Ends) {
+    unread_lines(ends, TELLS, "1\n2\n", "3\n4\n");
+}
+fn unread_lines_alone_and_no_answer(ends: Ends) {
+    unread_lines(ends, TELLS, "", "3\n4\n");
+}
+fn unread_behind_a_blank_line(ends: Ends) {
+    unread_lines(ends, ASKS, "1\n2\n", "3\n\n4\n");
+}
+fn unread_behind_a_blank_line_and_no_answer(ends: Ends) {
+    unread_lines(ends, TELLS, "1\n2\n", "3\n\n4\n");
+}
+fn unread_lines_without_an_init(ends: Ends) {
+    unread_lines(ends, "", "1\n2\n", "3\n\n4\n");
+}
+
+both_ends! {
+    unread_behind_kept_lines
+    unread_lines_alone
+    unread_behind_kept_lines_and_no_answer
+    unread_lines_alone_and_no_answer
+    unread_behind_a_blank_line
+    unread_behind_a_blank_line_and_no_answer
+    unread_lines_without_an_init
+}
+
+/// The reads of an owed `@init`, whose `in` waits for `HELLO`, give `pieces`.
+fn answered(ends: Ends, run: &str, init: &str, pieces: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let run = format!("{run} in \"%s\"; event(4) 100000;");
+    let init = format!("@init {{ event(4) 100000; {init} }}");
+    behind_the_first(ends, &run, &init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = format!("P{pieces}").into_bytes();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        go(ioc).await;
+    });
+}
+
+const SLOW: &str = "ReplyTimeout = 100000; ReadTimeout = 100000;";
+
+fn gives(ends: Ends, init: &str, pieces: &str, values: &[&str]) {
+    answered(ends, SLOW, init, pieces, async |ioc| {
+        shows_all(ioc, 2, values).await;
+        polls(ioc);
+        piece(ioc, "last\n");
+        shows_all(ioc, 2 + values.len(), &["last"]).await;
+    });
+}
+
+fn lines_ahead_of_the_answer(ends: Ends) {
+    gives(ends, "in \"HELLO\";", "1\n|2\n|HELLO\n", &["1", "2"]);
+}
+
+fn an_answer_among_lines(ends: Ends) {
+    let lines = "1\n2\nHELLO\n3\n4\n";
+    gives(ends, "in \"HELLO\";", lines, &["1", "2", "3", "4"]);
+}
+
+/// A port that ends the lines gives a record none for a blank line at either
+/// end of a piece.
+fn blank_lines_ahead_of_the_answer(ends: Ends) {
+    let values: &[&str] = match ends {
+        Ends::OfProtocol => &["", "1", "", "", "2"],
+        Ends::OfPort => &["1", "2"],
+    };
+    gives(ends, "in \"HELLO\";", "\n|1\n\nHELLO\n\n2\n", values);
+}
+
+fn lines_ahead_of_each_of_two_answers(ends: Ends) {
+    let init = "in \"HELLO\"; out \"P3\\n4\\nDONE\\n5\"; in \"DONE\";";
+    gives(ends, init, "1\nHELLO\n2\n", &["1", "2", "3", "4", "5"]);
+}
+
+/// The new connection's `@init` hears the greeting, and the lines of the old
+/// one are the record's.
+fn lines_ahead_of_an_answer_that_never_comes(ends: Ends) {
+    let run = format!("{SLOW} in \"%s\"; event(4) 100000;");
+    let init = "@init { event(4) 100000; in \"HELLO\"; }";
+    behind_the_first(ends, &run, init, async |ioc| {
+        no_auto_connect(ioc);
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = b"P1\n2\n|EOF".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        ioc.until("REC", "1").await;
+        at_the_event(ioc);
+        asks(ioc, [RequestOp::Connect]);
+        go_on(ioc);
+        wait_until("the init", || {
+            ioc.report("REC", "AcceptEvent") && ioc.report("REC", "InitRun")
+        });
+        let cycles: usize = ioc.get("N").parse().unwrap();
+        let data = b"PHELLO\n3\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        shows_all(ioc, cycles + 1, &["2", "3"]).await;
+    });
+}
+
+/// A line the `@init` can take in part puts nothing: "T" is processed by the
+/// `@init` of the reload, which fails, and by the line that fits.
+fn a_line_that_fits_in_part(ends: Ends) {
+    let init = "in \"%(T)d;%(T.PREC)d\";";
+    answered(ends, SLOW, init, "5;x\n|7;8\n|", async |ioc| {
+        shows_all(ioc, 2, &["5;x"]).await;
+        assert_eq!(ioc.get("T"), "7");
+        assert_eq!(ioc.get("PUTS"), "2");
+    });
+}
+
+async fn fails(ioc: &Ioc, stat: &str) {
+    ioc.until("N", "2").await;
+    assert_eq!(ioc.get("REC.STAT"), stat);
+    assert_eq!(ioc.get("REC.SEVR"), "3");
+}
+
+const CALC: &str = "12";
+const TIMEOUT: &str = "10";
+const READ: &str = "1";
+
+/// Its time over, what was no answer to it is the record's.
+fn lines_and_no_answer(ends: Ends) {
+    let init = "in \"HELLO\";";
+    answered(ends, SLOW, init, "1\n|2\n|TIMEOUT", async |ioc| {
+        fails(ioc, CALC).await;
+        shows_all(ioc, 3, &["1", "2"]).await;
+    });
+}
+
+fn no_line_and_no_answer(ends: Ends) {
+    let init = "in \"HELLO\";";
+    answered(ends, SLOW, init, "TIMEOUT", async |ioc| {
+        fails(ioc, TIMEOUT).await;
+    });
+}
+
+/// Lines that are no answer do not start its time again.
+fn lines_without_end(ends: Ends) {
+    let run = "ReplyTimeout = 200;";
+    answered(ends, run, "in \"HELLO\";", "TALKno", async |ioc| {
+        fails(ioc, CALC).await;
+        shows_all(ioc, 3, &["no", "no"]).await;
+    });
+}
+
+/// Nor do they where it has no time of its own.
+fn lines_without_end_and_no_reply_timeout(ends: Ends) {
+    let times = "ReplyTimeout = 0; ReadTimeout = 500;";
+    answered(ends, times, "in \"HELLO\";", "COUNT1", async |ioc| {
+        fails(ioc, CALC).await;
+        shows_all(ioc, 3, &["1", "2", "3"]).await;
+    });
+}
+
+/// An answer that is there needs no time.
+fn an_answer_at_hand(ends: Ends) {
+    let times = "ReplyTimeout = 0; ReadTimeout = 0;";
+    let pieces = "HELLO\n|1\n|";
+    answered(ends, times, "in \"HELLO\";", pieces, async |ioc| {
+        shows_all(ioc, 2, &["1"]).await;
+    });
+}
+
+fn blank_lines_without_end(ends: Ends) {
+    let run = "ReplyTimeout = 200;";
+    answered(ends, run, "in \"HELLO\";", "TALK", async |ioc| {
+        fails(ioc, CALC).await;
+    });
+}
+
+/// Only where lines come unasked is one that does not match no answer.
+fn a_wrong_answer_to_the_init_of_a_polled_record(ends: Ends) {
+    let run = "out \"QX\"; in \"%s\";";
+    let init = "@init { event(4) 100000; in \"HELLO\"; }";
+    hears(ends, run, init, async |ioc, reload| {
+        at_the_event(ioc);
+        go_on(ioc);
+        reload.output();
+        ioc.driver(reconnect);
+        at_the_event(ioc);
+        let data = b"P1\n|HELLO\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        wait_until("the end", || ioc.report("REC", "active command=none"));
+        ioc.put("REC", "PROC", "1");
+        ioc.until("REC", "X").await;
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+/// The device sends without pause when the owed `@init` is to write.
+fn never_pauses(ends: Ends, write_timeout: &str, lines: impl Fn(usize) -> bool) {
+    let run = format!("{SLOW} WriteTimeout = {write_timeout}; in \"%s\"; event(4) 100000;");
+    let init = "@init { event(4) 100000; out \"QHELLO\\n\"; in \"HELLO\"; }";
+    behind_the_first(ends, &run, init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = b"PCOUNT1".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        ioc.until("REC", "1").await;
+        polls(ioc);
+        piece(ioc, "last\n");
+        let mut counted = 0;
+        loop {
+            at_the_event(ioc);
+            let line = ioc.get("REC");
+            go_on(ioc);
+            ioc.until("N", &(counted + 2).to_string()).await;
+            if line == "last" {
+                break;
+            }
+            counted += 1;
+            assert_eq!(line, counted.to_string());
+        }
+        assert!(lines(counted), "{counted} lines before the output");
+    });
+}
+
+fn lines_without_a_pause_before_the_output(ends: Ends) {
+    never_pauses(ends, "10", |lines| lines >= 1);
+}
+
+/// The output does not come between a line and its end.
+fn a_line_without_a_pause_before_the_output(ends: Ends) {
+    never_pauses(ends, "0", |lines| lines == 1);
+}
+
+/// But for a time only.
+fn a_line_without_end_before_the_output(ends: Ends) {
+    let run = format!("{SLOW} WriteTimeout = 10; in \"%s\"; event(4) 100000;");
+    let init = "@init { event(4) 100000; out \"QHELLO\\n\"; in \"HELLO\"; }";
+    behind_the_first(ends, &run, init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = b"PENDLESS".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        wait_until("the end", || !ioc.report("REC", "InitRun"));
+        polls(ioc);
+        piece(ioc, "last\n");
+        ioc.until("REC", "last").await;
+    });
+}
+
+both_ends! {
+    a_line_without_end_before_the_output
+    lines_without_a_pause_before_the_output
+    a_line_without_a_pause_before_the_output
+}
+
+/// The device has sent `unread` when the owed `@init` writes, and then `reply`.
+fn written(ends: Ends, unread: &str, reply: &str, values: &[&str]) {
+    let run = format!("{SLOW} in \"%s\"; event(4) 100000;");
+    let init = format!("@init {{ event(4) 100000; out \"Q{reply}\"; in \"HELLO\"; }}");
+    behind_the_first(ends, &run, &init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = format!("P{unread}").into_bytes();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        shows_all(ioc, 2, values).await;
+        polls(ioc);
+        piece(ioc, "last\n");
+        shows_all(ioc, 2 + values.len(), &["last"]).await;
+    });
+}
+
+fn a_line_begun_before_the_output(ends: Ends) {
+    written(ends, "1", "2\\nHELLO", &["12"]);
+}
+
+/// What the answer ends is no begin of the record's next line.
+fn a_prompt_before_the_output(ends: Ends) {
+    written(ends, "1\n> ", "HELLO", &["1"]);
+}
+
+/// A pause ends a line where the port tells the ends.
+fn a_line_ended_by_a_pause(ends: Ends) {
+    let run = "ReplyTimeout = 100000; ReadTimeout = 100;";
+    let values: &[&str] = match ends {
+        Ends::OfProtocol => &["2"],
+        Ends::OfPort => &["1", "2"],
+    };
+    let pieces = "1|PAUSE|HELLO\n2\n";
+    answered(ends, run, "in \"HELLO\";", pieces, async |ioc| {
+        shows_all(ioc, 2, values).await;
+    });
+}
+
+fn many_lines_ahead_of_the_answer(ends: Ends) {
+    let lines = "1\n".repeat(1 << 15) + "HELLO\n";
+    answered(ends, SLOW, "in \"HELLO\";", &lines, async |ioc| {
+        shows_all(ioc, 2, &["1", "1"]).await;
+    });
+}
+
+/// More than is kept for the record is lost for it, not the answer.
+fn too_much_ahead_of_the_answer(ends: Ends) {
+    let run = format!("{SLOW} ExtraInput = Ignore; in \"%1c\"; event(4) 100000;");
+    let init = "@init { event(4) 100000; in \"HELLO\"; }";
+    let values: &[&str] = match ends {
+        Ends::OfProtocol => &["1", "2", "3", "4"],
+        Ends::OfPort => &["1", "2", "LOST"],
+    };
+    behind_the_first(ends, &run, init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let mut data = b"P".to_vec();
+        for line in ["1", "2", "3", "4"] {
+            data.extend(line.repeat(600 << 10).bytes());
+            data.extend(b"\n|HEARD|");
+        }
+        data.extend(b"HELLO\n");
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        shows_all(ioc, 2, values).await;
+        polls(ioc);
+        piece(ioc, "last\n");
+        shows_all(ioc, 2 + values.len(), &["l"]).await;
+    });
+}
+
+/// The `@init` of iocInit is asked before lines are: its first answer counts.
+fn a_wrong_answer_at_ioc_init(ends: Ends) {
+    let init = "@init { out \"QNO\\n|HELLO\"; in \"HELLO\"; }";
+    let protocol = format!("p {{ {SLOW} in \"%s\"; {init} }}");
+    test_block_on(async {
+        let ioc = ioc(&ends.settings(&protocol), IO_INTR, true, |_| {}).await;
+        assert!(ioc.report("REC", "active command=none"));
+    });
+}
+
+both_ends! {
+    lines_ahead_of_the_answer
+    an_answer_among_lines
+    blank_lines_ahead_of_the_answer
+    lines_ahead_of_each_of_two_answers
+    lines_ahead_of_an_answer_that_never_comes
+    a_line_that_fits_in_part
+    lines_and_no_answer
+    no_line_and_no_answer
+    lines_without_end
+    lines_without_end_and_no_reply_timeout
+    an_answer_at_hand
+    blank_lines_without_end
+    a_wrong_answer_to_the_init_of_a_polled_record
+    a_line_begun_before_the_output
+    a_prompt_before_the_output
+    a_line_ended_by_a_pause
+    many_lines_ahead_of_the_answer
+    too_much_ahead_of_the_answer
+    a_wrong_answer_at_ioc_init
+}
+
+/// The owed `@init` is at its first event, behind the cycle of "0".
+fn at_an_owed_init(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let run = format!("{SLOW} in \"%s\"; event(4) 100000;");
+    let init = format!("@init {{ event(4) 100000; {init} }}");
+    behind_the_first(ends, &run, &init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        go(ioc).await;
+    });
+}
+
+/// The next read of a piece waits for it.
+fn holds_read(ioc: &Ioc) -> Sender<()> {
+    let (go, wait) = channel();
+    *ioc.go.lock().unwrap() = Some(wait);
+    go
+}
+
+/// The lines in front of the one a loss breaks off are the record's.
+fn a_loss_behind_a_line_begun(ends: Ends) {
+    at_an_owed_init(ends, "in \"HELLO\";", async |ioc| {
+        let data = b"P4\n5|TIMEOUT|HELLO\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        let next = holds_read(ioc);
+        read.send(()).unwrap();
+        ioc.in_a_read();
+        loses(ioc);
+        next.send(()).unwrap();
+        shows_all(ioc, 2, &["4", "LOST"]).await;
+        polls(ioc);
+        piece(ioc, "6\n");
+        shows_all(ioc, 4, &["6"]).await;
+    });
+}
+
+fn an_error_behind_a_line_begun(ends: Ends) {
+    at_an_owed_init(ends, "in \"HELLO\";", async |ioc| {
+        piece(ioc, "4\n5");
+        let data = b"PFAULT".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        shows_all(ioc, 2, &["LOST", "4"]).await;
+        polls(ioc);
+        piece(ioc, "last\n");
+        shows_all(ioc, 4, &["last"]).await;
+    });
+}
+
+/// The connection ends behind a line begun; the `@init` of the next reads `then`.
+fn reconnects_behind_a_line_begun(ends: Ends, then: &str, go: impl AsyncFnOnce(&Ioc)) {
+    at_an_owed_init(ends, "in \"HELLO\";", async |ioc| {
+        let data = b"P4\n5|TIMEOUT".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        held(ioc, || {
+            read.send(()).unwrap();
+            ioc.driver(reconnect);
+        });
+        at_the_init(ioc);
+        let data = format!("P{then}").into_bytes();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        go(ioc).await;
+    });
+}
+
+/// A line begun in one connection does not go on in the next.
+fn a_reconnect_behind_a_line_begun(ends: Ends) {
+    reconnects_behind_a_line_begun(ends, "HELLO\n6\n", async |ioc| {
+        shows_all(ioc, 2, &["4", "6"]).await;
+    });
+}
+
+fn no_answer_after_a_reconnect_behind_a_line_begun(ends: Ends) {
+    reconnects_behind_a_line_begun(ends, "6\n|TIMEOUT|TIMEOUT", async |ioc| {
+        fails(ioc, CALC).await;
+        shows_all(ioc, 3, &["4", "6"]).await;
+    });
+}
+
+/// An output of the `@init` comes between the begin of a lost line and its end.
+#[test]
+fn a_lost_line_around_an_output() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "out \"F\"; event(4) 100000; out \"C\";";
+    at_an_owed_init(Ends::OfProtocol, init, async |ioc| {
+        held(ioc, || ioc.driver(|port| too_much(port, "x", "x")));
+        go_on(ioc);
+        sent(ioc, "QHELLO F C F");
+        at_the_init(ioc);
+        piece(ioc, "9\n5\n");
+        go_on(ioc);
+        shows_all(ioc, 2, &["LOST", "5"]).await;
+    });
+}
+
+/// A loss ends what an earlier one has cut.
+#[test]
+fn a_loss_behind_a_lost_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "out \"B\"; event(4) 100000; in \"HELLO\";";
+    at_an_owed_init(Ends::OfProtocol, init, async |ioc| {
+        held(ioc, || ioc.driver(|port| too_much(port, "x", "x")));
+        // the first is for the read before the output
+        let data = b"PTIMEOUT|5\n|".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        sent(ioc, "QHELLO B PTIMEOUT|5 |B");
+        waits_for_the_event(ioc);
+        loses(ioc);
+        go_on(ioc);
+        shows_all(ioc, 2, &["LOST", "5"]).await;
+    });
+}
+
+/// What waits for the record is counted as one, also when an output of the
+/// `@init` parts it.
+fn too_much_around_an_output(ends: Ends) {
+    let values: &[&str] = match ends {
+        Ends::OfProtocol => &["1", "2"],
+        Ends::OfPort => &["1", "LOST"],
+    };
+    let run = format!("{SLOW} ExtraInput = Ignore; in \"%1c\"; event(4) 100000;");
+    let init = "@init { event(4) 100000; out \"F\"; event(4) 100000; }";
+    behind_the_first(ends, &run, init, async |ioc| {
+        let long = |line: &str| {
+            let line = line.repeat(600 << 10) + "\n";
+            ioc.driver(move |port| comes(port, &line));
+        };
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        long("1");
+        go_on(ioc);
+        sent(ioc, "QHELLO F F");
+        at_the_init(ioc);
+        long("2");
+        go_on(ioc);
+        shows_all(ioc, 2, values).await;
+    });
+}
+
+/// The begin of a line is no answer, and its end no line of its own.
+#[test]
+fn a_line_that_begins_like_the_answer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let run = "ReplyTimeout = 100000; ReadTimeout = 100;";
+    let pieces = "HEL|PAUSE|LO\n|HEL\n";
+    answered(Ends::OfProtocol, run, "in \"HEL\";", pieces, async |ioc| {
+        shows_all(ioc, 2, &["HELLO"]).await;
+        polls(ioc);
+        piece(ioc, "last\n");
+        shows_all(ioc, 3, &["last"]).await;
+    });
+}
+
+/// So it is where the `@init` goes on with the next connection; `answer` is
+/// what its `in` waits for.
+fn goes_on_behind_a_line_begun(ends: Ends, answer: &str) {
+    let init = format!("out \"G\"; event(4) 100000; in \"{answer}\";");
+    at_an_owed_init(ends, &init, async |ioc| {
+        go_on(ioc);
+        sent(ioc, "QHELLO G G");
+        waits_for_the_event(ioc);
+        ioc.driver(reconnect);
+        at_the_init(ioc);
+        let data = b"PTIMEOUT|4\n5|AGAINTIMEOUT|HELLO\n6\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        sent(ioc, "QHELLO G G PTIMEOUT|4 5|AGAINTIMEOUT|HELLO 6 G");
+        waits_for_the_event(ioc);
+        go_on(ioc);
+        shows_all(ioc, 2, &["4", "6"]).await;
+        polls(ioc);
+    });
+}
+
+fn a_line_begun_in_an_init_that_goes_on(ends: Ends) {
+    goes_on_behind_a_line_begun(ends, "HELLO");
+}
+
+/// The time of the line begun ends without an input, not with an empty one.
+#[test]
+fn a_line_begun_is_no_empty_answer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    goes_on_behind_a_line_begun(Ends::OfPort, "%*s");
+}
+
+/// With no time to wait for an answer a line begun still has its own.
+#[test]
+fn a_line_begun_with_no_reply_timeout() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let times = "ReplyTimeout = 0; ReadTimeout = 100000;";
+    let init = "event(4) 100000; in \"HELLO\";";
+    let pieces = "PAUSE|2\n|HELLO\n";
+    answered(Ends::OfPort, times, init, pieces, async |ioc| {
+        at_the_init(ioc);
+        piece(ioc, "1");
+        go_on(ioc);
+        shows_all(ioc, 2, &["12"]).await;
+    });
+}
+
+/// `H` has the bus as the `@init` is owed; `begin` comes before its output.
+fn begun_before_the_lock(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let records = format!("{IO_INTR} {H}");
+    let protocol = format!(
+        "h {{ out \"H\"; event(5) 100000; }}
+         p {{ in \"%s\"; @init {{ out \"F\"; {init} }} }}"
+    );
+    with_lines_and(ends, &records, &protocol, async |ioc| {
+        no_auto_connect(ioc);
+        polls(ioc);
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "F H");
+        ioc.driver(reconnect);
+        wait_until("the @init", || ioc.report("REC", "LockPending"));
+        piece(ioc, "3\n4");
+        go(ioc).await;
+        ioc.until("REC", "4").await;
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+fn a_line_before_the_lock(ends: Ends) {
+    begun_before_the_lock(ends, "", async |ioc| {
+        piece(ioc, "\n");
+        release(ioc);
+    });
+}
+
+/// Only the end of the line comes while the `@init` waits for the bus.
+fn a_line_that_ends_before_the_lock(ends: Ends) {
+    let records = format!("{IO_INTR} {H}");
+    let protocol = "h { out \"H\"; event(2) 100000; }
+        p { in \"%s\"; event(4) 100000; @init { out \"F\"; event(4) 100000; } }";
+    with_lines_and(ends, &records, protocol, async |ioc| {
+        no_auto_connect(ioc);
+        polls(ioc);
+        piece(ioc, "0\n");
+        at_the_event(ioc);
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "F H");
+        ioc.driver(reconnect);
+        piece(ioc, "3\n4");
+        go_on(ioc);
+        wait_until("the @init", || ioc.report("REC", "LockPending"));
+        piece(ioc, "\n");
+        ioc.driver(|port| port.interrupts().notify(event(2)));
+        sent(ioc, "F H F");
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        piece(ioc, "5\n");
+        go_on(ioc);
+        shows_all(ioc, 2, &["3", "4", "5"]).await;
+    });
+}
+
+fn a_line_that_ends_behind_the_output(ends: Ends) {
+    begun_before_the_lock(ends, "event(4) 100000;", async |ioc| {
+        release(ioc);
+        sent(ioc, "F H F");
+        at_the_init(ioc);
+        piece(ioc, "\n");
+        go_on(ioc);
+    });
+}
+
+fn a_line_that_ends_behind_the_init(ends: Ends) {
+    begun_before_the_lock(ends, "", async |ioc| {
+        release(ioc);
+        sent(ioc, "F H F");
+        polls(ioc);
+        piece(ioc, "\n");
+    });
+}
+
+/// What is old and what is new are no one input.
+fn a_line_begun_behind_an_old_one(ends: Ends) {
+    let init = "@init { event(4) 100000; out \"F\"; event(4) 100000; }";
+    behind_a_line(ends, init, async |ioc| {
+        piece(ioc, "1\n2\n");
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        piece(ioc, "3\n4");
+        let data = b"P5\n|".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        sent(ioc, "QHELLO F P5 |F");
+        at_the_init(ioc);
+        go_on(ioc);
+        shows_all(ioc, 2, &["1", "2", "3", "45"]).await;
+    });
+}
+
+/// To a record that asks, all that is unread is old.
+fn a_poll_behind_unread_lines(ends: Ends) {
+    let protocol = "WriteTimeout = 0; p { out \"B\"; in \"%s\"; }";
+    with_lines(ends, protocol, async |ioc| {
+        let data = b"P1\n|2\n|3\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.put("REC", "PROC", "1");
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC"), "HELLO");
+    });
+}
+
+both_ends! {
+    a_loss_behind_a_line_begun
+    an_error_behind_a_line_begun
+    a_reconnect_behind_a_line_begun
+    no_answer_after_a_reconnect_behind_a_line_begun
+    a_line_begun_in_an_init_that_goes_on
+    too_much_around_an_output
+    a_line_before_the_lock
+    a_line_that_ends_before_the_lock
+    a_line_that_ends_behind_the_output
+    a_line_that_ends_behind_the_init
+    a_line_begun_behind_an_old_one
+    a_poll_behind_unread_lines
+}
+
+/// Another protocol reads `pieces` as the new connection comes: the record has
+/// each piece by callback, and its `@init` finds the lines that one left.
+fn another_protocol_leaves(ends: Ends, pieces: &str, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let run = "in \"%s\"; event(4) 100000;";
+    let h = format!("h {{ ExtraInput = Ignore; out \"{pieces}\"; in \"%s\"; }}");
+    let first = format!("{h} p {{ {run} @init {{ out \"QHELLO\"; }} }}");
+    with_lines_and(ends, &[CYCLE, H].concat(), &first, async |ioc| {
+        let protocol = ends.settings(&format!("{h} p {{ {run} {init} }}"));
+        ioc.reload("REC", &protocol, "").output();
+        listens(ioc);
+        ioc.put("H", "PROC", "1");
+        go(ioc).await;
+    });
+}
+
+fn what_another_protocol_leaves(ends: Ends, pieces: &str, init: &str, values: &[&str]) {
+    another_protocol_leaves(ends, pieces, init, async |ioc| {
+        shows_all(ioc, 1, values).await;
+    });
+}
+
+fn lines_that_another_protocol_leaves(ends: Ends) {
+    let pieces = "PAGAIN1\\n|2\\n3\\n4\\n|HELLO\\n5";
+    what_another_protocol_leaves(ends, pieces, GREETED, &["1", "2", "3", "4", "5"]);
+}
+
+fn an_open_line_that_another_protocol_leaves(ends: Ends) {
+    let pieces = "PAGAIN1\\n|2\\n3\\n4|5\\nHELLO\\n6";
+    what_another_protocol_leaves(ends, pieces, GREETED, &["1", "2", "3", "45", "6"]);
+}
+
+/// The emptying before the `@init`'s output ends between two of the lines.
+fn a_line_that_the_emptying_leaves(ends: Ends) {
+    let init = "WriteTimeout = 0; @init { out \"PHELLO\\n5\"; in \"HELLO\"; }";
+    let pieces = "PAGAIN1\\n|2\\n3\\n\\n4";
+    what_another_protocol_leaves(ends, pieces, init, &["1", "2", "3", "", "4", "5"]);
+}
+
+/// They take none of the answer's time.
+fn an_answer_long_after_what_the_emptying_leaves(ends: Ends) {
+    let init = "WriteTimeout = 0; ReplyTimeout = 100000; ReadTimeout = 500;
+        @init { out \"PPAUSE|HELLO\\n5\"; in \"HELLO\"; }";
+    let pieces = "PAGAIN1\\n|2\\n3\\n4";
+    what_another_protocol_leaves(ends, pieces, init, &["1", "2", "3", "4", "5"]);
+}
+
+/// A time-out gives what is left of a line again. The line is no answer.
+fn no_answer_behind_what_the_emptying_leaves(ends: Ends) {
+    let init = format!("WriteTimeout = 0; {SLOW} @init {{ out \"S\"; in \"HELLO\"; }}");
+    let pieces = "PAGAIN1\\n|2\\n3\\n45|TIMEOUT|6";
+    another_protocol_leaves(ends, pieces, &init, async |ioc| {
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), CALC);
+        shows_all(ioc, 2, &["1", "2", "3", "456"]).await;
+    });
+}
+
+/// A driver that calls its input back itself may do so behind the read.
+fn lines_read_before_their_callback(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    hears(ends, run, GREETED, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UHELLO\n5\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        shows_all(ioc, 1, &["5"]).await;
+        piece(ioc, "6\n");
+        shows_all(ioc, 2, &["6"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// Reads of nothing, each called a success, come before the answer.
+fn a_late_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    hears(ends, run, GREETED, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING|NOTHING|HELLO\n5\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        shows_all(ioc, 1, &["5"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// A poll ends behind its input, too.
+fn a_poll_of_a_driver_that_never_times_out(ends: Ends) {
+    let run = "PollPeriod = 10; in \"%s\"; event(4) 100000;";
+    hears(ends, run, "", async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"P7\n|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        shows_all(ioc, 1, &["7"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// Nothing at all comes, and the driver never calls that a time-out.
+fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let run = "in \"%s\"; event(4) 100000;";
+    let init = "ReplyTimeout = 50; @init { in \"HELLO\"; }";
+    hears(ends, run, init, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.driver(reconnect);
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), TIMEOUT);
+        piece(ioc, "1\n");
+        shows_all(ioc, 2, &["1"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// A record's own `in` waits there, however short its time.
+fn waits_without_time(ends: Ends, settings: &str) {
+    let protocol = format!("h {{ {settings} in \"%s\"; }} p {{ in \"%s\"; }}");
+    with_lines_and(ends, &[PASSIVE, H].concat(), &protocol, async |ioc| {
+        let data = b"QNOTHING|NOTHING|NOTHING|5\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.put("H", "PROC", "1");
+        ioc.until("H", "5").await;
+        ioc.until("H.SEVR", "0").await;
+    });
+}
+
+fn no_read_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    waits_without_time(ends, "ReadTimeout = 0;");
+}
+
+fn no_reply_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    waits_without_time(ends, "ReplyTimeout = 0;");
+}
+
+/// `asks_it` makes the record read; the driver's thread calls `text` back then.
+fn hears_in_a_read_without_end(
+    ends: Ends,
+    asks_it: fn(&Ioc),
+    text: &'static str,
+    then: impl AsyncFnOnce(&Ioc),
+) {
+    let (run, init) = ("in \"%s\";", "@init { in \"HELLO\"; }");
+    hears(ends, run, init, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let before = ioc.reads.load(Ordering::Relaxed);
+        asks_it(ioc);
+        let reads = || ioc.reads.load(Ordering::Relaxed) > before;
+        wait_until("a read of the record", reads);
+        piece(ioc, text);
+        then(ioc).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// The end of its I/O Intr run processes the record.
+fn asks_as_it_hears(ioc: &Ioc) {
+    ioc.db_put("REC", "SCAN", "Passive");
+}
+
+fn a_line_at_a_driver_that_never_times_out(ends: Ends) {
+    hears_in_a_read_without_end(ends, asks_as_it_hears, "5\n", async |ioc| {
+        ioc.until("REC", "5").await;
+    });
+}
+
+/// The time of the line begun ends the read. The port's own terminator lets
+/// `5` be a whole input.
+#[test]
+fn a_line_begun_at_a_driver_that_never_times_out() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    hears_in_a_read_without_end(Ends::OfProtocol, asks_as_it_hears, "5", async |ioc| {
+        ioc.until("REC.STAT", READ).await;
+    });
+}
+
+/// The first read gives nothing while a line is on its way to the record.
+fn an_answer_behind_a_line_from_a_driver_that_never_times_out(ends: Ends) {
+    at_an_owed_init(ends, "in \"HELLO\";", async |ioc| {
+        let data = b"U|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        held(ioc, || {
+            piece(ioc, "4\n");
+            read.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        piece(ioc, "HELLO\n");
+        shows_all(ioc, 2, &["4"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// The next run's poll is queued behind the read of the `@init`.
+fn only_an_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let go = |ioc: &Ioc| ioc.driver(reconnect);
+    hears_in_a_read_without_end(ends, go, "HELLO\n", async |ioc| {
+        ioc.driver(Ioc::port_idle);
+        piece(ioc, "1\n");
+        ioc.until("REC", "1").await;
+    });
+}
+
+both_ends! {
+    lines_read_before_their_callback
+    a_late_answer_from_a_driver_that_never_times_out
+    a_poll_of_a_driver_that_never_times_out
+    no_answer_from_a_driver_that_never_times_out
+    no_read_timeout_at_a_driver_that_never_times_out
+    no_reply_timeout_at_a_driver_that_never_times_out
+    a_line_at_a_driver_that_never_times_out
+    an_answer_behind_a_line_from_a_driver_that_never_times_out
+    only_an_answer_from_a_driver_that_never_times_out
+    lines_that_another_protocol_leaves
+    an_open_line_that_another_protocol_leaves
+    a_line_that_the_emptying_leaves
+    an_answer_long_after_what_the_emptying_leaves
+    no_answer_behind_what_the_emptying_leaves
 }

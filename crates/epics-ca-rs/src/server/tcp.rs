@@ -6547,8 +6547,8 @@ pub(crate) fn register_subscription(
     };
 
     let id = rx.id();
-    if !read_advertised(state, sid) {
-        set_monitor_active(&target, id, false);
+    if !read_advertised(state, sid) && !disable_monitor(&target, id) {
+        deliver_denied(&monitor, writer, state.client_minor_version());
     }
     // C `event_add_action` links the new `event_ext` onto `pciu->eventq`
     // (`camessage.c:1809`).
@@ -7192,6 +7192,21 @@ fn set_monitor_active(
     }
 }
 
+/// [`set_monitor_active`]`(target, id, false)` for a monitor just added:
+/// whether it has its first event, or a pending PV owes it.
+fn disable_monitor(
+    target: &ChannelTarget,
+    id: epics_base_rs::server::event_queue::AttachId,
+) -> bool {
+    match target {
+        ChannelTarget::SimplePv(pv) => pv.disable_event(id),
+        ChannelTarget::RecordField { .. } => {
+            set_monitor_active(target, id, false);
+            true
+        }
+    }
+}
+
 /// Re-evaluate the rights of every open channel after a change of the ACF,
 /// host or user, as C `casAccessRightsCB` (`rsrv/camessage.c:1039-1107`).
 ///
@@ -7212,9 +7227,14 @@ fn set_monitor_active(
 /// Neither the write right nor a refused put posts an event of a relay
 /// ([`ProcessVariable::relaying`]): what it relays posts its own, and the
 /// client would be sent both. C's gateway sends the rights alone too (pcas
-/// `postAccessRightsEvent`).
+/// `postAccessRightsEvent`). The read right gives a relay's monitor the stored
+/// value only if that is the source's of now ([`ProcessVariable::outdate`]);
+/// else the source's own event follows. For the same reason its loss is told
+/// by [`deliver_denied`], and not by a post of a value that could be read by
+/// the time it is sent.
 ///
 /// [`ProcessVariable::relaying`]: epics_base_rs::server::pv::ProcessVariable::relaying
+/// [`ProcessVariable::outdate`]: epics_base_rs::server::pv::ProcessVariable::outdate
 /// [`MonitorGate::take_owed`]: crate::server::outbox::MonitorGate::take_owed
 fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     if state.channels.is_empty() {
@@ -7259,15 +7279,20 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
         writer.push(ar.to_bytes().to_vec());
     }
 
+    let minor = state.client_minor_version();
     for (sid, old_level, new_level) in levels {
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
         let (old_read, new_read) = (has_read(old_level), has_read(new_level));
         let refused = entry.put_refused.swap(false, Ordering::Relaxed);
-        let moved = match &entry.target {
-            ChannelTarget::SimplePv(pv) if pv.is_relay() => old_read != new_read,
-            _ => old_level != new_level || refused,
+        let relay = match &entry.target {
+            ChannelTarget::SimplePv(pv) if pv.is_relay() => Some(pv),
+            _ => None,
+        };
+        let moved = match relay {
+            Some(_) => old_read != new_read,
+            None => old_level != new_level || refused,
         };
         // The posts take the monitor's pre-chain and ring like any update.
         for sub in &entry.subscriptions {
@@ -7276,6 +7301,15 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
                 continue;
             }
             let id = sub.id();
+            if let Some(pv) = relay {
+                if new_read {
+                    pv.enable_event(id);
+                } else {
+                    pv.disable_event(id);
+                    deliver_denied(&sub.monitor, writer, minor);
+                }
+                continue;
+            }
             if new_read && !old_read {
                 set_monitor_active(&entry.target, id, true);
             }
@@ -20974,6 +21008,90 @@ mod access_change_walk_tests {
             assert_eq!(m.put(CA_PROTO_WRITE).await, [Told::PutRefused]);
             m.user("ops");
             m.quiet().await;
+        }
+    }
+
+    /// A read right that comes back gives a relay's monitor the stored value
+    /// where that is the source's of now, and nothing before the source's own
+    /// event where it is not.
+    #[epics_macros_rs::epics_test]
+    async fn a_relay_gives_an_outdated_value_to_no_monitor() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for (to, rights) in [("reader", 1), ("ops", 3)] {
+                let what = format!("{to}, {driver:?}");
+                let mut m = OneMonitor::on(driver, RELAY).await;
+                let pv = m.db.find_pv(RELAY).unwrap();
+                m.user("nobody");
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                m.quiet().await;
+                m.user(to);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{what}");
+                assert_eq!(m.deliver().await, [Told::Value(1.5)], "{what}");
+                m.quiet().await;
+
+                m.user("nobody");
+                assert_eq!(m.look(), [Told::Rights(0), Told::NoReadAccess], "{what}");
+                pv.outdate();
+                m.user(to);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{what}");
+                m.quiet().await;
+                m.post(2.0).await;
+                assert_eq!(m.deliver().await, [Told::Value(2.0)], "{what}");
+                m.quiet().await;
+            }
+        }
+    }
+
+    /// The same where the circuit looks once, after the loss and the return,
+    /// and a delivery in between denied the client an update.
+    #[epics_macros_rs::epics_test]
+    async fn a_denied_update_of_an_outdated_relay_is_followed_by_the_sources_event() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for outdated in [false, true] {
+                let mut m = OneMonitor::told_no_access(driver, RELAY).await;
+                if outdated {
+                    m.db.find_pv(RELAY).unwrap().outdate();
+                }
+                m.user("ops");
+                assert_eq!(m.look(), [], "the rights last sent are in force");
+                let owed: &[Told] = if outdated { &[] } else { &[Told::Value(2.0)] };
+                assert_eq!(m.deliver().await, owed, "{driver:?}");
+                m.quiet().await;
+                m.post(3.0).await;
+                assert_eq!(m.deliver().await, [Told::Value(3.0)], "{driver:?}");
+            }
+        }
+    }
+
+    /// A monitor added without the read right is told so once, whether or not
+    /// the relay has a value to post.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_added_to_a_relay_without_the_read_right_is_told_so_once() {
+        for driver in [Driver::Async, Driver::Blocking] {
+            for outdated in [false, true] {
+                let what = format!("outdated: {outdated}, {driver:?}");
+                let mut m = OneMonitor::opened_as("nobody", driver, RELAY).await;
+                assert_eq!(m.deliver().await, [Told::NoReadAccess], "{what}");
+                if outdated {
+                    m.db.find_pv(RELAY).unwrap().outdate();
+                }
+                m.subscribe(0xAC);
+                let mut told = m.told();
+                told.extend(m.deliver().await);
+                assert_eq!(told, [Told::NoReadAccess], "{what}");
+                m.quiet().await;
+
+                m.user("ops");
+                assert_eq!(m.look(), [Told::Rights(3)], "{what}");
+                let given: &[Told] = if outdated {
+                    &[]
+                } else {
+                    &[Told::Value(1.5); 2]
+                };
+                assert_eq!(m.deliver().await, given, "{what}");
+                m.post(2.0).await;
+                assert_eq!(m.deliver().await, [Told::Value(2.0); 2], "{what}");
+            }
         }
     }
 

@@ -895,6 +895,9 @@ pub(crate) struct ChannelLane {
     sent_generation: AtomicU64,
     /// The updates its subscriptions' queues took, counted as each takes one.
     arrivals: AtomicU64,
+    /// The place among them from which on the connected channel was without
+    /// the read right last: what arrived before it is below. 0 for none.
+    read_lost: AtomicU64,
     /// The items past which a rights change merges and a connect drops the
     /// epochs nothing of which has run.
     capacity: usize,
@@ -1216,6 +1219,7 @@ impl ChannelLane {
             edge: AtomicU64::new(0),
             sent_generation: AtomicU64::new(0),
             arrivals: AtomicU64::new(0),
+            read_lost: AtomicU64::new(0),
             capacity,
             lane,
         });
@@ -1382,6 +1386,11 @@ impl ChannelLane {
             return None;
         }
         pending.announced = target;
+        let unreadable = |state: ConnState| state.fold.connected && !state.fold.read;
+        if unreadable(target) && !unreadable(before) {
+            self.read_lost
+                .store(self.next_arrival() + 1, Ordering::Release);
+        }
         let generation = self.generation.load(Ordering::Relaxed) + 1;
         self.generation.store(generation, Ordering::Release);
         let edge = target.fold.connected != before.fold.connected;
@@ -1448,6 +1457,13 @@ impl ChannelLane {
     /// readable there by the time this one is readable here.
     pub(crate) fn next_arrival(&self) -> u64 {
         self.arrivals.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Where the channel's last time without the read right began among the
+    /// arrivals.
+    pub(crate) fn read_lost(&self) -> Option<u64> {
+        let at = self.read_lost.load(Ordering::Acquire);
+        (at != 0).then_some(at)
     }
 
     /// The newest generation whose events were sent.
@@ -1694,6 +1710,55 @@ mod tests {
                 *log.lock().unwrap(),
                 ["read=true", "Long(1)", "Long(2)", "read=false", "Long(3)"]
             );
+        }
+
+        /// `read_lost` lies between what the channel brought before a loss of
+        /// the read right and what it brings after, and only a new time
+        /// without it moves the place: a connect without it begins one, an
+        /// outage and the write right do not.
+        #[epics_macros_rs::epics_test]
+        async fn a_loss_of_the_read_right_has_its_place_among_the_arrivals() {
+            const READ: AccessRights = AccessRights {
+                read: true,
+                write: false,
+            };
+            let (_thread, lane, _open) = held_lane().await;
+            let (channel, _rx) = ChannelLane::new(16, 8, lane);
+            let rights = |rights| {
+                channel.announce(|s| s.after(Announce::Rights(rights)));
+            };
+            let mut last = None;
+            // Whether a place was taken since the last look, and it is the
+            // one between the arrivals before and after `step`.
+            let mut moves = |what: &str, step: &dyn Fn()| {
+                let before = channel.next_arrival();
+                step();
+                let lost = channel.read_lost();
+                let moved = lost != last;
+                last = lost;
+                if moved {
+                    let lost = lost.expect("a place");
+                    assert!(before < lost && lost <= channel.next_arrival(), "{what}");
+                }
+                moved
+            };
+            assert!(!moves("no connect yet", &|| ()));
+            assert!(!moves("a connect", &|| connect(&channel)));
+            assert!(!moves("the write right", &|| rights(READ)));
+            assert!(moves("the read right", &|| rights(NONE)));
+            assert!(!moves("its return", &|| rights(ALL)));
+            assert!(!moves("an outage", &|| outage(&channel, 0)));
+            assert!(!moves("a reconnect", &|| connect(&channel)));
+            assert!(moves("a loss and a return", &|| {
+                rights(NONE);
+                rights(READ);
+            }));
+            outage(&channel, 0);
+            assert!(moves("a connect without it", &|| {
+                channel.announce(|s| s.connected(NONE, Some(DbFieldType::Long), 1));
+            }));
+            outage(&channel, 0);
+            assert!(!moves("its return by a connect", &|| connect(&channel)));
         }
 
         /// At its capacity a channel merges a rights change into its newest

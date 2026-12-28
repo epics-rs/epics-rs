@@ -104,15 +104,21 @@ option +r;
 
 #define VALID(mask) ((mask >= 0) && (mask <= maxMask))
 
+#define FREE (fltrsEnbl & ~fltrsLock)
+
 /* The blades a move puts. All others, also one enabled or unlocked since the
 ** pattern was chosen, stay where they are, or where a hand puts them. */
-#define MOVED (fltrsOf & fltrsEnbl & ~fltrsLock)
+#define MOVED (fltrsOf & FREE)
 
 #define WANTED (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & MOVED))
 
-/* A mask whose pass ends before its action stays as it was taken: it is a
-** pattern already, for the blades of that time. */
-#define KEEP if((myAction == 3) && VALID(fltrsSetpt)) myAction = 4
+/* A mask whose pass ends before its action stays: it is a pattern already, for
+** the blades of its table, or without one those free as it was put. */
+#define KEEP(free) \
+  if((myAction == 3) && VALID(fltrsSetpt)) { \
+    myAction = 4; \
+    fltrsOf = free; \
+  }
 
 /* Only an answer of the blade itself, behind the put, says that it arrived. */
 #define ARRIVED(blades) \
@@ -696,7 +702,17 @@ static double secs(epicsTimeStamp stamp)
           sprintf(MSGE, "ERROR: Filter %d does not answer", i);
           pvPut(MSGE);
           efSet(needRecalc);
-          KEEP;
+          /* The event of a change put ahead of a mask can come behind it. The
+          ** value goes before its time: an event in between is a newer one. */
+          k = fltrsOf;
+          for(i = 0; i < nFltrs; i++) {
+            j = ENBL[i] && !LOCK[i];
+            if((secs(pvTimeStamp(ENBL[i])) <= served[3])
+               && (secs(pvTimeStamp(LOCK[i])) <= served[3])) {
+              k = (k & ~(1 << i)) | (j << i);
+            }
+          }
+          KEEP(k)
           if(myAction == 5) myAction = 4;
         } else {
           /* The clear above also takes the event of a blade already read. */
@@ -887,7 +903,7 @@ static double secs(epicsTimeStamp stamp)
 
       when(pvConnectCount() != pvAssignCount()) {
         printf ("%s: channel connection lost.\n", name);
-        KEEP;
+        KEEP(FREE)
       } state init
 
       /* A move cut off: only what replaces it goes first, else an energy
@@ -919,7 +935,7 @@ static double secs(epicsTimeStamp stamp)
         }
         strcpy(MSGE, "");      
 
-        if(myAction != 4) fltrsOf = fltrsEnbl & ~fltrsLock;
+        if(myAction != 4) fltrsOf = FREE;
 
         if(myAction == 4) {
 

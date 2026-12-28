@@ -1955,9 +1955,8 @@ async fn an_invalid_mask_cut_off_before_its_table_moves_no_blade() {
 }
 
 /// A mask whose pass read all blades and lost the line before the move is for
-/// the blades free as it was taken, too.
-#[epics_base_rs::epics_test]
-async fn a_blade_enabled_after_an_outage_during_the_table_of_a_mask_stays() {
+/// the blades of that table, not for one enabled `behind` it or in the outage.
+async fn a_blade_enabled_behind_the_table_of_a_mask_stays(behind: bool) {
     let Some(ports) = cut_line::rerun() else {
         return;
     };
@@ -1968,44 +1967,170 @@ async fn a_blade_enabled_after_an_outage_during_the_table_of_a_mask_stays() {
         line,
         up,
     } = MaskTaken::of(ports, DISABLED, 1.0).await;
-    let table = Hold::of(&f.ioc, "F:f:Fi1:Transmission");
+    let table = Hold::of(&f.ioc, "F:f:Transmission");
     up.release();
     goes_on_in(&f, "update_table").await;
+    if behind {
+        enable_the_second(&f).await;
+        // not-a-wait: the event reaches the program, which waits for the lock
+        task::sleep(Duration::from_millis(100)).await;
+    }
     line.cut();
     assert!(once(async || misses_a_channel()).await);
     table.release();
     assert!(is_in(&f, "init").await);
-    enable_the_second(&f).await;
+    if !behind {
+        enable_the_second(&f).await;
+    }
     line.mend();
     is_made_with(&f, &there, [1.0, 1.0]).await;
     server.shutdown_background();
     seq_stop(f.tid);
 }
 
-/// The program reads a mask before the event of an `Enable` put ahead of it:
-/// the table brings that blade.
 #[epics_base_rs::epics_test]
-async fn a_mask_is_for_a_blade_whose_enable_comes_with_its_table() {
+async fn a_blade_enabled_while_the_table_of_a_mask_is_made_stays() {
+    a_blade_enabled_behind_the_table_of_a_mask_stays(true).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_after_an_outage_during_the_table_of_a_mask_stays() {
+    a_blade_enabled_behind_the_table_of_a_mask_stays(false).await;
+}
+
+/// The program reads a mask before the event of a change of the second blade,
+/// which comes while the blades are read. The mask is for the blades of its
+/// table, or, when its pass is `lost_in` that reading, for those free as it was
+/// put. A change that fixed the blade is taken back in the outage.
+async fn a_mask_and_a_change(change: (&str, f64), put_ahead: bool, lost_in: Option<&str>) {
     let Some(ports) = cut_line::rerun() else {
         return;
     };
+    let (by, to) = change;
+    let frees = by.ends_with("Enable") == (to == 1.0);
     let MaskTaken {
         f,
         there,
         server,
+        line,
         up,
-        ..
-    } = MaskTaken::of(ports, DISABLED, 1.0).await;
+    } = MaskTaken::of(ports, frees.then_some(by), 1.0).await;
+    let record = format!("F:f:{by}");
+    if put_ahead {
+        let older = EpicsValue::String("F:f:Fi1:Enable.TIME".into());
+        put(&f.ioc, &format!("{record}.TSEL"), older).await;
+    }
     let blade = Hold::of(&there, "F:f:Fi1:OutGet");
+    let table = Hold::of(&f.ioc, "F:f:Fi1:Transmission");
     up.release();
     goes_on_in(&f, "update_filters").await;
-    enable_the_second(&f).await;
+    put(&f.ioc, &record, EpicsValue::Double(to)).await;
     // not-a-wait: the event reaches the program, which waits for the lock
     task::sleep(Duration::from_millis(100)).await;
+    let misses_a_blade = async || {
+        line.cut();
+        assert!(once(async || misses_a_channel()).await);
+    };
+    if lost_in == Some("update_filters") {
+        misses_a_blade().await;
+    }
     blade.release();
-    is_made_with(&f, &there, [1.0, 0.0]).await;
+    if lost_in == Some("update_table") {
+        goes_on_in(&f, "update_table").await;
+        misses_a_blade().await;
+    }
+    table.release();
+    if lost_in.is_some() {
+        assert!(is_in(&f, "init").await);
+        if !frees {
+            put(&f.ioc, &record, EpicsValue::Double(1.0 - to)).await;
+        }
+        line.mend();
+    }
+    let counts = put_ahead || lost_in != Some("update_filters");
+    is_made_with(&f, &there, [1.0, if frees == counts { 0.0 } else { 1.0 }]).await;
     server.shutdown_background();
     seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_ahead_of_a_mask_moves() {
+    a_mask_and_a_change(("Fi2:Enable", 1.0), true, None).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_ahead_of_a_mask_moves() {
+    a_mask_and_a_change(("Fi2:Lock", 0.0), true, None).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_ahead_of_a_mask_stays() {
+    a_mask_and_a_change(("Fi2:Enable", 0.0), true, None).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_locked_ahead_of_a_mask_stays() {
+    a_mask_and_a_change(("Fi2:Lock", 1.0), true, None).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_ahead_of_a_mask_whose_blades_are_lost_moves() {
+    a_mask_and_a_change(("Fi2:Enable", 1.0), true, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_ahead_of_a_mask_whose_blades_are_lost_moves() {
+    a_mask_and_a_change(("Fi2:Lock", 0.0), true, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_ahead_of_a_mask_whose_blades_are_lost_stays() {
+    a_mask_and_a_change(("Fi2:Enable", 0.0), true, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_locked_ahead_of_a_mask_whose_blades_are_lost_stays() {
+    a_mask_and_a_change(("Fi2:Lock", 1.0), true, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_behind_a_mask_whose_blades_are_lost_stays() {
+    a_mask_and_a_change(("Fi2:Enable", 1.0), false, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_behind_a_mask_whose_blades_are_lost_stays() {
+    a_mask_and_a_change(("Fi2:Lock", 0.0), false, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_behind_a_mask_whose_blades_are_lost_moves() {
+    a_mask_and_a_change(("Fi2:Enable", 0.0), false, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_locked_behind_a_mask_whose_blades_are_lost_moves() {
+    a_mask_and_a_change(("Fi2:Lock", 1.0), false, Some("update_filters")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_enabled_ahead_of_a_mask_whose_table_is_lost_moves() {
+    a_mask_and_a_change(("Fi2:Enable", 1.0), true, Some("update_table")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_unlocked_ahead_of_a_mask_whose_table_is_lost_moves() {
+    a_mask_and_a_change(("Fi2:Lock", 0.0), true, Some("update_table")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_disabled_ahead_of_a_mask_whose_table_is_lost_stays() {
+    a_mask_and_a_change(("Fi2:Enable", 0.0), true, Some("update_table")).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_locked_ahead_of_a_mask_whose_table_is_lost_stays() {
+    a_mask_and_a_change(("Fi2:Lock", 1.0), true, Some("update_table")).await;
 }
 
 /// The same with a setpoint whose IOC starts anew: its record shows another

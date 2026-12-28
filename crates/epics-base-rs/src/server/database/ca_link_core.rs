@@ -121,10 +121,10 @@ impl LinkEventStore {
         self.asked.get().copied()
     }
 
-    /// An `ECA_GETFAIL` event. dbCa keeps the last value; for a type that was
-    /// [asked for](Self::ask_for) it is a value that does not convert, and
-    /// reads fail as they do when dbCa's own conversion does. Returns whether
-    /// it adds `CA_DBPROCESS`.
+    /// An event with a status in place of a value. dbCa keeps the last value;
+    /// for a type that was [asked for](Self::ask_for) the value may be one that
+    /// does not convert, and reads fail as they do when dbCa's own conversion
+    /// does. Returns whether it adds `CA_DBPROCESS`.
     pub fn note_failed(&self) -> bool {
         let asked = self.asked().is_some();
         if asked {

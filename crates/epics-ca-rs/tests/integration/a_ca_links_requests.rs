@@ -23,7 +23,7 @@ use epics_base_rs::types::{
 use epics_ca_rs::calink::{CaLinkResolver, install_calink_resolver};
 use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_SEARCH,
-    CA_PROTO_VERSION, CaHeader, ECA_GETFAIL, ECA_NORMAL,
+    CA_PROTO_VERSION, CaHeader, ECA_ALLOCMEM, ECA_GETFAIL, ECA_NOCONVERT, ECA_NORMAL,
 };
 
 /// The type of the server's channels on each connect. One of a name in `E` is
@@ -339,7 +339,7 @@ async fn listeners() {
             }
         };
         // The one without a type keeps its last value, as dbCa does.
-        sends(0, ECA_GETFAIL);
+        sends(0, [ECA_GETFAIL, ECA_NOCONVERT, ECA_ALLOCMEM][at]);
         reach(&[good[0].clone(), None, None, None]).await;
         sends(100, ECA_NORMAL);
         reach(&each(100)).await;
@@ -412,10 +412,12 @@ async fn failed_event() {
         (&circuits[0].socket).write_all(&event).unwrap();
     };
     reaches((200.0, 0)).await;
-    sends(0, ECA_GETFAIL);
-    reaches((200.0, alarm_status::LINK_ALARM)).await;
-    sends(100, ECA_NORMAL);
-    reaches((100.0, 0)).await;
+    for status in [ECA_GETFAIL, ECA_NOCONVERT] {
+        sends(0, status);
+        reaches((200.0, alarm_status::LINK_ALARM)).await;
+        sends(200, ECA_NORMAL);
+        reaches((200.0, 0)).await;
+    }
 }
 
 #[cfg(tokio_backend)]

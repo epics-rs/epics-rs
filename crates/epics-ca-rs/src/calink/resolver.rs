@@ -17,7 +17,7 @@ use crate::client::{
     CaChannel, CaClient, CallbackMonitor, ConnState, DbrType, EnumReadback, SubscribeType,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
-use epics_base_rs::error::eca::ECA_GETFAIL;
+use epics_base_rs::error::eca::ECA_NORDACCESS;
 use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task;
@@ -1083,6 +1083,23 @@ impl LinkIntake {
         self.connected.sync(state);
     }
 
+    /// One event of the native monitor. One without a value fails the reads of
+    /// a link whose type was asked for, whatever its status: RSRV has
+    /// `ECA_GETFAIL` for a value that does not convert, a C gateway
+    /// `ECA_NOCONVERT`. An outage and a lost read right are not judged here,
+    /// they come to [`Self::connection`].
+    fn event(&self, event: CaResult<Snapshot>, pv_name: &RecordName) {
+        let elsewhere = matches!(
+            event,
+            Err(CaError::Disconnected | CaError::ServerError(ECA_NORDACCESS))
+        );
+        if let Some(snapshot) = good_event(event, pv_name) {
+            self.value(snapshot);
+        } else if !elsewhere && self.events.store.note_failed() {
+            self.connected.request_process();
+        }
+    }
+
     /// One good monitor event: C `dbCa.c eventCallback` refreshes the cached
     /// value, then adds `CA_DBPROCESS` (`dbCa.c:891`, `:958-962`). The cache
     /// is stored first, so the holder's INP read sees the fresh value.
@@ -1099,23 +1116,22 @@ impl LinkIntake {
     }
 }
 
-/// A monitor's event for `store`. An error (e.g. a transient server-side
-/// problem) leaves the last cached value in place, as C `dbCa.c` keeps it;
-/// the next good event refreshes it.
+/// The value of a monitor's event. By itself an error leaves the last cached
+/// value in place, as C `dbCa.c` keeps it; the next good event refreshes it.
 fn good_event(event: CaResult<Snapshot>, pv_name: &RecordName) -> Option<Snapshot> {
     event
         .inspect_err(|e| {
             tracing::debug!(
                 pv = %pv_name,
                 error = %e,
-                "calink: monitor error event ignored, keeping last cached value"
+                "calink: monitor event without a value"
             );
         })
         .ok()
 }
 
 /// C `evidNative` (`dbCa.c:1225-1229`): the subscription, held until the
-/// link drops the task. Each event goes to [`LinkIntake::value`] on the
+/// link drops the task. Each event goes to [`LinkIntake::event`] on the
 /// thread that reads it off the circuit.
 async fn run_monitor(
     channel: Arc<CaChannel>,
@@ -1138,15 +1154,8 @@ async fn run_monitor(
             kind,
             processes_holder,
             Box::new(move |event| {
-                let Some(intake) = intake.upgrade() else {
-                    return;
-                };
-                if matches!(event, Err(CaError::ServerError(ECA_GETFAIL)))
-                    && intake.events.store.note_failed()
-                {
-                    intake.connected.request_process();
-                } else if let Some(event) = good_event(event, &pv) {
-                    intake.value(event);
+                if let Some(intake) = intake.upgrade() {
+                    intake.event(event, &pv);
                 }
             }),
         )

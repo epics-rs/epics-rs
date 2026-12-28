@@ -12,7 +12,7 @@ use epics_base_rs::async_trait;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::sync;
 use epics_base_rs::runtime::task::{
-    CallbackPriority, background_arm, request_cell, sleep, timeout,
+    CallbackPriority, Reactor, background_arm, ioc_runtime_builder, request_cell, sleep, timeout,
 };
 use epics_base_rs::server::database::{
     CaClientService, CaLinkInit, ClientChannel, InProcessEvents, LinkEventStore, LinkRef, LinkSet,
@@ -23,9 +23,12 @@ use epics_base_rs::server::rec_dyn_link::{CaType, Io, LinkHost, LinkSpec, RecDyn
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::EpicsValue;
+use epics_ca_rs::calink::install_calink_resolver;
+use epics_ca_rs::protocol::{ECA_GETFAIL, ECA_NOCONVERT, ECA_NORDACCESS};
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
 use motor_rs::devices::{device_support_factory, devices};
+use raw_ca::scripted::Server;
 
 use crate::common::wait_until;
 
@@ -916,4 +919,88 @@ async fn an_input_put_while_running_has_its_type_too() {
             reach(&db, &format!("{motor}.RMP"), 65536.0).await;
         }
     }
+}
+
+/// RSRV says `ECA_GETFAIL` of a value that has not the type an input asks for,
+/// and a C gateway `ECA_NOCONVERT` (casStrmClient.cc:954).
+#[test]
+fn an_input_whose_server_sends_no_value_has_none() {
+    let Some(server) = Server::start(None) else {
+        return;
+    };
+    let runtime = ioc_runtime_builder().build().unwrap();
+    runtime.block_on(async {
+        const INPUTS: [(&str, &str); 3] = [("RDBL", "F"), ("DINP", "D"), ("RINP", "R")];
+        let mut records =
+            String::from(r#"record(ao, "T:moved") {} record(ai, "behind") { field(INP, "B CP") }"#);
+        for (input, pv) in INPUTS {
+            records += &format!(
+                r#"record(motor, "{input}") {{
+                    field(DTYP, "Soft Channel") field({input}, "{pv} CP MS")
+                    field(OUT, "T:moved PP") field(RTRY, "0") field(MRES, "1")
+                    field(RRES, "1") field(URIP, "{}")
+                }}"#,
+                if input == "RDBL" { "Yes" } else { "No" }
+            );
+        }
+        let (name, factory) = motor_rs::motor_record_factory();
+        let ioc = IocBuilder::new()
+            .register_record_type(name, factory)
+            .register_dynamic_device_support(&devices(), device_support_factory())
+            .db_string(&records, &HashMap::new())
+            .unwrap();
+        let db = ioc.build().await.unwrap().0;
+        let resolver = install_calink_resolver(&db, Reactor::current().unwrap()).await;
+        run_links(&db).await;
+        drop(server.monitored("FDRB").await);
+
+        let has_value = |(input, pv): (&str, &str)| {
+            let links = db.record_link_fields(input);
+            let (_, _, link) = links.iter().find(|(field, _, _)| field == input).unwrap();
+            let open = &link.external().unwrap().open;
+            let link = LinkRef::new(pv.as_bytes(), open);
+            resolver.get_cached_value(link).is_some()
+        };
+        let says = async |readback: f64| {
+            let circuit = server.monitored("FDR").await;
+            let events = [("F", readback), ("D", 1.0), ("R", readback)];
+            circuit.segment(events.map(|(pv, value)| circuit.event(pv, value)));
+        };
+        let refuses = async |status: u32, behind: f64| {
+            let circuit = server.monitored("FDRB").await;
+            let events = INPUTS.map(|(_, pv)| circuit.refused_event(pv, status));
+            circuit.segment(events.into_iter().chain([circuit.event("B", behind)]));
+            drop(circuit);
+            reach(&db, "behind", behind).await;
+            heard().await;
+        };
+        let stands_at = async |readback: f64| {
+            reach(&db, "RDBL.RBV", readback).await;
+            reach(&db, "RINP.RMP", readback).await;
+            reach(&db, "DINP.DMOV", 1.0).await;
+        };
+        says(200.0).await;
+        stands_at(200.0).await;
+        for (status, back) in [(ECA_GETFAIL, 100.0), (ECA_NOCONVERT, 200.0)] {
+            let was = read(&db, "RDBL.RBV");
+            refuses(status, f64::from(status)).await;
+            assert_eq!(INPUTS.map(has_value), [false; 3], "{status}");
+            let alarm = f64::from(alarm_status::LINK_ALARM);
+            reach(&db, "RDBL.STAT", alarm).await;
+            let val = read(&db, "RDBL.VAL");
+            put(&db, "RDBL.VAL", 5.0).await;
+            assert_eq!(read(&db, "RDBL.STAT"), alarm);
+            assert_eq!((read(&db, "RDBL.VAL"), read(&db, "T:moved")), (val, 0.0));
+            // Its zeroed payload is no value.
+            stands_at(was).await;
+            says(back).await;
+            stands_at(back).await;
+            reach(&db, "RDBL.STAT", 0.0).await;
+        }
+        // The right to read goes with its own message.
+        refuses(ECA_NORDACCESS, 1.0).await;
+        assert_eq!(INPUTS.map(has_value), [true; 3]);
+        put(&db, "RDBL.VAL", 5.0).await;
+        assert_eq!((read(&db, "RDBL.STAT"), read(&db, "T:moved")), (0.0, 5.0));
+    });
 }

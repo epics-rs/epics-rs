@@ -857,7 +857,7 @@ mod tests {
         let (db, _) = IocBuilder::new()
             .register_record_type(name, factory)
             .db_string(
-                "record(ao, \"M\") {}\nrecord(ao, \"N\") {}\nrecord(sscan, \"S\") {}\n",
+                "record(ao, \"M\") {}\nrecord(sscan, \"S\") {}\n",
                 &HashMap::new(),
             )
             .unwrap()
@@ -866,7 +866,8 @@ mod tests {
             .unwrap();
         let monitor = DbSubscription::subscribe(&db, "S.P1CV").await;
         let mut monitor = monitor.unwrap();
-        for (last, next) in [(5.0, "N"), (6.0, "")] {
+        // A PV that is there may have brought its own value by the read.
+        for (last, next) in [(5.0, "NOWHERE"), (6.0, "")] {
             db.put_pv("M", EpicsValue::Double(last)).await.unwrap();
             let h = db.async_handle();
             let (done, changed) = tokio::sync::oneshot::channel();

@@ -191,11 +191,6 @@ fn a_point_that_lost_a_link_is_taken_anew() {
             assert_eq!((ioc.get("S.CPT"), ioc.get("S.BUSY")), (1.0, 1.0));
             drop(stall);
             ioc.finds(name, nv).await;
-            drop(ioc.server.written("A").await);
-            // A positioner that acts on a change alone moves again.
-            let nudged = 2.0 * (1.0 + f64::EPSILON);
-            let again = if name == "A" { nudged } else { 2.0 };
-            ioc.until("S.P1DV", |dv| dv == again).await;
             ioc.point(2.0).await;
             ioc.point(3.0).await;
             ioc.until("RUNS", |n| n == runs).await;
@@ -579,6 +574,53 @@ fn a_point_is_taken_anew_three_times() {
                 assert_eq!(ioc.array("S.D01DA"), [10.0, count, 30.0]);
             }
             assert_eq!(ioc.get("S.ALRT"), 1.0);
+        }
+    });
+}
+
+/// A motor on its way to its limit refuses a put that is one digit further. At
+/// 0, where a record started anew stands, one that acts on a change alone needs
+/// the digit; it points to the other places of the scan.
+#[test]
+fn a_positioner_is_put_again_to_the_place_itself() {
+    let records = SCAN.replace("field(P1PV", r#"field(PASM, "START POS") field(P1PV"#);
+    with_ioc(&records, async |ioc| {
+        ioc.connected().await;
+        let to_0 = [
+            (0.0, 10.0),
+            (0.0, -10.0),
+            (10.0, 0.0),
+            (-10.0, 0.0),
+            (5.0, -5.0),
+        ];
+        let to_limit = [(113.0, 120.0), (-113.0, -120.0), (2.0, 2.0)];
+        for (sp, ep) in to_limit.into_iter().chain(to_0) {
+            ioc.write("S", "P1SP", EpicsValue::Double(sp)).await;
+            ioc.write("S", "P1EP", EpicsValue::Double(ep)).await;
+            let runs = ioc.starts().await;
+            for place in [sp, (sp + ep) / 2.0, ep, sp] {
+                for _ in 0..3 {
+                    drop(ioc.server.written("A").await);
+                    drop(ioc.loses("A", "S.P1NV").await);
+                    ioc.finds("A", "S.P1NV").await;
+                    drop(ioc.server.written("A").await);
+                    let put = ioc.get("S.P1DV");
+                    if place == 0.0 {
+                        let inside = put.clamp(sp.min(ep), sp.max(ep));
+                        assert!(put != 0.0 && put == inside, "{sp} to {ep}: {put}");
+                        assert!(put.abs() < 1e-14, "{sp} to {ep}: {put}");
+                    } else {
+                        assert_eq!(put, place, "{sp} to {ep}");
+                    }
+                }
+                if ioc.get("S.FAZE") < 8.0 {
+                    ioc.point(place).await;
+                } else {
+                    ioc.moves("A").await;
+                }
+            }
+            ioc.until("RUNS", |n| n == runs).await;
+            assert_eq!(ioc.message("S"), "SCAN Complete");
         }
     });
 }

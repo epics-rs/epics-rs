@@ -830,7 +830,7 @@ impl SscanRecord {
 
     /// Positioner `i`'s drive value at point `j` (`checkScanLimits`,
     /// `previewScan`).
-    fn planned_position(&self, i: usize, j: usize) -> Option<f64> {
+    pub(super) fn planned_position(&self, i: usize, j: usize) -> Option<f64> {
         let q = &self.pos[i];
         match q.sm {
             SM_LINEAR => q.driven_to(q.sp).map(|sp| sp + j as f64 * q.si),

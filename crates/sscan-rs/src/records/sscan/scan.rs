@@ -12,7 +12,7 @@ use crate::rec_dyn_link::NOTIFY_IN_PROGRESS;
 
 /// `p_dv *= (1 + DBL_EPSILON)` when a move would not change the drive
 /// value: some positioners only move on a change.
-pub(super) fn nudge(dv: &mut f64, old: f64) {
+fn nudge(dv: &mut f64, old: f64) {
     if *dv == old {
         *dv *= 1.0 + f64::EPSILON;
     }
@@ -725,6 +725,24 @@ impl SscanRecord {
         }
     }
 
+    /// What takes positioner `i` to `place` once more after an outage: the
+    /// place itself, as a digit further may be past a limit. A record of an
+    /// IOC started anew is at 0, and one that acts only on a change needs a
+    /// digit to go there, towards the far end of the scan.
+    pub(super) fn put_again(&self, i: usize, place: f64) -> f64 {
+        if place != 0.0 {
+            return place;
+        }
+        let last = self.npts.max(1) as usize - 1;
+        let ends = [0, last].map(|j| self.planned_position(i, j).unwrap_or(0.0));
+        let far = if ends[0].abs() > ends[1].abs() {
+            ends[0]
+        } else {
+            ends[1]
+        };
+        far * f64::EPSILON
+    }
+
     /// C `endScan`.
     pub(crate) fn end_scan(&mut self, own: OwnFrame<'_>) {
         if self.dstate < dstate::PACKED {
@@ -1248,6 +1266,7 @@ impl SscanRecord {
             faze::RETRACE_MOVE => {
                 self.num_pos_cb = 1;
                 if self.pasm != 0 {
+                    let again = matches!(self.retaken, Some(((Some(Step::Return), _), _)));
                     for i in 0..self.val_pos {
                         if !self.in_use(i) {
                             continue;
@@ -1274,6 +1293,9 @@ impl SscanRecord {
                         };
                         q.dv = back;
                         nudge(&mut q.dv, old);
+                        if again {
+                            self.pos[i].dv = self.put_again(i, back);
+                        }
                         self.set_faze(faze::RETRACE_WAIT);
                         self.num_pos_cb += 1;
                         if self.put_callback(P1_OUT + i, self.pos[i].dv) != 0 {

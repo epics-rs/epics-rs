@@ -4,7 +4,6 @@
 
 use std::time::Instant;
 
-use super::scan::nudge;
 use super::*;
 use crate::rec_dyn_link::silence_limit;
 
@@ -314,12 +313,9 @@ impl SscanRecord {
         if dstate == dstate::UNPACKED {
             self.settling = None;
             self.puts_due = true;
-            // Some positioners act only on a change. The return move sees to
-            // it itself.
             if at.0 == Some(Step::Point) {
                 for &pv in pvs.iter().filter(|pv| **pv < NUM_POS) {
-                    let old = self.pos[pv].dv;
-                    nudge(&mut self.pos[pv].dv, old);
+                    self.pos[pv].dv = self.put_again(pv, self.pos[pv].at);
                 }
             }
             // The trigger sets it from `AWCT` again.

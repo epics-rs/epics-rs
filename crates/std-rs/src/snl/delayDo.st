@@ -154,6 +154,21 @@ ss delayDoMain
 
   state maybeWait
   {
+    /* It lasts while active is missing: what waiting does. */
+    when ( efTestAndClear(enable_mon) && !enable )
+    {
+      owed = 0;
+      DEBUG_PRINT(3, "maybeWait -> disable\n");
+      PVPUTSTR(seqState, "disable");
+    } state disable
+
+    when ( efTestAndClear(standby_mon) && standby )
+    {
+      owed = 0;
+      DEBUG_PRINT(3, "maybeWait -> standby\n");
+      PVPUTSTR(seqState, "standby");
+    } state standby
+
     /* active calc is currently high */
     when ( efTest(told) && active )
     {
@@ -250,7 +265,8 @@ ss delayDoMain
       /* C defect: on to idle whatever became of the put, so one on a line that is cut was lost. */
       givesUp = upTime() + 10.;
       said = pvGet(doSeqRuns, SYNC);
-      owed = !HEARD;
+      /* A disable heard before the put drops the action, in maybeWait. */
+      owed = !HEARD || (efTest(enable_mon) && !enable);
       if (!owed) {
         ranBefore = LAST_RUN;
         doSeq = 1;
@@ -297,6 +313,13 @@ ss delayDoMain
   /* No answer. A put that came through runs doSeq, or has run it since. */
   state actionUnheard
   {
+    /* A put that was lost is not made up then. */
+    when ( efTestAndClear(enable_mon) && !enable )
+    {
+      DEBUG_PRINT(3, "action -> disable\n");
+      PVPUTSTR(seqState, "disable");
+    } state disable
+
     when ( pvConnected(doSeqRuns) && pvConnected(standby) && delay(0.1) )
     {
       /* Its monitor may not have told yet what it is since the cut. */
@@ -311,6 +334,12 @@ ss delayDoMain
 
   state actionKnown
   {
+    when ( efTestAndClear(enable_mon) && !enable )
+    {
+      DEBUG_PRINT(3, "action -> disable\n");
+      PVPUTSTR(seqState, "disable");
+    } state disable
+
     when ( !HEARD || (doSeqRuns && !isGivenUp) )
     {
       if (HEARD) stoodBy = stands;

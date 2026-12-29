@@ -75,7 +75,9 @@ impl Far {
         runs_for: &str,
     ) -> Self {
         let template = std::fs::read_to_string(format!("{}/delayDo.db", std_rs::STD_DB_DIR));
-        let count = r#"record(calc, "T:dd:runs") { field(CALC, "VAL+1") field(VAL, "0") }"#;
+        let count = r#"record(calc, "T:dd:runs") { field(CALC, "VAL+1") field(VAL, "0") }
+            record(sseq, "T:dd:slow") {
+                field(DLY1, "3") field(STR1, "1") field(LNK1, "T:dd:slow.DESC") }"#;
         let delay = DELAY.as_secs_f64().to_string();
         let macros = [
             ("P", "T:"),
@@ -1100,4 +1102,109 @@ async fn activity_inside_a_run_is_none_in_a_standby_that_begins_behind_it_in_a_c
     })
     .await;
     far.ends_standby_after(1.0).await;
+}
+
+impl Far {
+    async fn in_a_long_wait(ports: [u16; 2]) -> Self {
+        let far = Self::start(ports, 0.0, "0").await;
+        far.waits_a_second().await;
+        far
+    }
+
+    /// Behind the cut `missing` alone is not back for three seconds, and
+    /// `leaf` is put to `value`, which brings the program to `state`.
+    async fn heard_without(&self, missing: &str, leaf: &str, value: f64, state: &str) {
+        self.until("the line cut", |far| far.line.is_cut()).await;
+        self.until("the channels lost", |_| lost_channels() > 1)
+            .await;
+        self.line
+            .late(&format!("T:dd:{missing}"), Duration::from_secs(3));
+        self.line.mend();
+        self.until("all back but one", |_| lost_channels() <= 1)
+            .await;
+        self.put(leaf, value).await;
+        self.until(state, |far| seq_current_state(far.tid) == Some(state))
+            .await;
+        assert_eq!(lost_channels(), 1, "{missing} was back too soon");
+    }
+
+    async fn disabled_without(&self, missing: &str) {
+        self.heard_without(missing, "enable", 0.0, "disable").await;
+        self.put("enable", 1.0).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_disable_in_the_wait_drops_the_action_without_active() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::in_a_long_wait(ports).await;
+    far.line.cut();
+    far.disabled_without("activeCalc").await;
+    far.ends_idle_after(0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_disable_ahead_of_the_put_drops_the_action_without_active() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::in_a_long_wait(ports).await;
+    far.line.cut_at_a_put_of("T:dd:state");
+    far.disabled_without("activeCalc").await;
+    far.ends_idle_after(0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_disable_behind_a_lost_put_drops_the_action_without_active() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start(ports, 0.0, "0").await;
+    far.line.cut_at_a_put_of("T:dd:doSeq.PROC");
+    far.active_and_over().await;
+    far.disabled_without("activeCalc").await;
+    far.ends_idle_after(0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_disable_behind_a_put_that_ran_is_no_second_run() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::in_a_run_of("1", ports).await;
+    far.line.cut();
+    far.until("doSeq done", |far| !far.running()).await;
+    far.disabled_without("activeCalc").await;
+    far.ends_idle_after(1.0).await;
+}
+
+/// Whether it was lost is not known yet.
+#[epics_base_rs::epics_test]
+async fn a_disable_behind_a_lost_put_drops_the_action_without_do_seq() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start(ports, 0.0, "0").await;
+    far.line.cut_at_a_put_of("T:dd:doSeq.PROC");
+    far.active_and_over().await;
+    far.disabled_without("doSeq.PACT").await;
+    far.ends_idle_after(0.0).await;
+}
+
+/// It is told while the program still puts `state`, as the last thing before
+/// `doSeq`.
+#[epics_base_rs::epics_test]
+async fn a_disable_as_the_action_begins_drops_it() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::in_a_long_wait(ports).await;
+    far.chain_behind_state("T:dd:slow").await;
+    far.shows("action").await;
+    far.put("enable", 0.0).await;
+    far.shows("disable").await;
+    far.put("enable", 1.0).await;
+    far.ends_idle_after(0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_standby_behind_a_lost_put_holds_the_action_without_active() {
+    let Some(ports) = line::rerun() else { return };
+    let far = Far::start(ports, 0.0, "0").await;
+    far.line.cut_at_a_put_of("T:dd:doSeq.PROC");
+    far.active_and_over().await;
+    far.heard_without("activeCalc", "standbyCalc", 1.0, "standby")
+        .await;
+    far.put("standbyCalc", 0.0).await;
+    far.ends_idle_after(1.0).await;
 }

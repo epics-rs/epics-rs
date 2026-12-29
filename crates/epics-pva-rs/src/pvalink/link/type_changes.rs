@@ -3,7 +3,7 @@
 //! told to: what goes out is the newest written, and no processing is lost
 //! with a DATA ended, whatever types a value was known by in between.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::outbox_model::{NoReply, Rng};
 use super::*;
@@ -74,6 +74,8 @@ struct Op {
     values: Values,
     /// Of `c`, written as a structure or one alone.
     members: BitSet,
+    /// The channel's put has a place ahead of it.
+    behind: bool,
 }
 
 impl Op {
@@ -160,7 +162,13 @@ impl PutWire for &mut Op {
         Ok((Box::new(NoReply), (data, superseded.to_vec())))
     }
 
-    fn again(self) {}
+    fn again(self, _: &OwedPut) {}
+
+    fn is_behind(&mut self, _: &OwedPut, _: bool, _: &Arc<Notify>) -> Option<task::Instant> {
+        (self.behind).then(|| task::Instant::now())
+    }
+
+    fn goes_first(&mut self, _: Option<&OwedPut>) {}
 }
 
 /// A DATA without its answer.
@@ -213,7 +221,8 @@ struct Server {
 }
 
 impl Server {
-    fn step(&mut self, channel: &Connection, rng: &mut Rng) {
+    /// The puts started once it has answered.
+    fn step(&mut self, channel: &Arc<Connection>, rng: &mut Rng) -> Vec<Driven> {
         if !self.asked.is_empty() && rng.one_in(3) {
             let ready = self.asked.iter().position(|out| !out.waits());
             let mut out = self.asked.remove(ready.unwrap_or(0));
@@ -222,11 +231,12 @@ impl Server {
         }
         if !self.owed.is_empty() && rng.one_in(2) {
             let out = self.owed.swap_remove(rng.below(self.owed.len()));
-            channel
-                .outbox
-                .lock()
-                .answered(out.data.at, (Ok(()), FencePoint::default()));
+            let mut outbox = channel.outbox.lock();
+            outbox.answered(out.data.at, (Ok(()), FencePoint::default()));
+            let started = channel.left(&mut outbox);
+            return started.into_iter().flatten().map(Driven::from).collect();
         }
+        Vec::new()
     }
 
     /// `out` comes, and before it the end of the ops `ended`. It has what one
@@ -256,6 +266,21 @@ impl Server {
     }
 }
 
+/// One of the channel's puts, and its INIT that no DATA has followed.
+struct Driven {
+    sending: Sending,
+    init: Option<(Asked, Op)>,
+}
+
+impl From<Sending> for Driven {
+    fn from(sending: Sending) -> Self {
+        Self {
+            sending,
+            init: None,
+        }
+    }
+}
+
 fn run(seed: u64) {
     println!("seed {seed}");
     let mut rng = Rng(seed);
@@ -263,18 +288,28 @@ fn run(seed: u64) {
     channel.up();
     let life = OpLife::for_test(Arc::new(std::sync::atomic::AtomicBool::new(true)));
     let links = [(); FIELDS.len() + 1].map(|()| LinkSerial::new());
+    // Of the channel's put or its second: each link, and what it writes.
+    let writes = |out: &Outbox, second| -> BTreeMap<usize, u64> {
+        let number = |w: &Write| match &w.put.value {
+            QueuedPut::Str(s) => s.parse().unwrap(),
+            _ => 0,
+        };
+        let link = |w: &Write| links.iter().position(|link| *link == w.wrote.link);
+        out.of(second)
+            .map(|g| (link(g.write).unwrap(), number(g.write)))
+            .collect()
+    };
     let (mut server, mut ioid, mut order) = (Server::default(), 0, 0);
-    // What each link wrote that no DATA has, and the newest that one had, with
+    // The links whose newest no DATA has, and the newest that one had, with
     // its link.
-    let mut pending = BTreeMap::new();
+    let mut pending = BTreeSet::new();
     let mut newest = BTreeMap::<&str, (u64, usize)>::new();
-    let (mut stale, mut waits) = (Vec::new(), Vec::new());
-    for _ in 0..40 {
-        let mut put = None;
+    let (mut puts, mut waits) = (Vec::<Driven>::new(), Vec::new());
+    for round in 0..40 {
         for _ in 0..1 + rng.below(3) {
             let n = rng.below(links.len());
             order += 1;
-            pending.insert(n, order);
+            pending.insert(n);
             let any = [ProcMode::Pp, ProcMode::Npp, ProcMode::Default][rng.below(3)];
             let (field, value, proc) = match FIELDS.get(n) {
                 Some((field, _)) => (*field, QueuedPut::Str(order.to_string()), any),
@@ -289,51 +324,89 @@ fn run(seed: u64) {
             let written = channel.write(Writer::Own(links[n]), field, staged, false, || false);
             let written = written.ok().expect("the channel is up");
             waits.extend(written.waited);
-            if let Some(sending) = written.sending {
-                stale.extend(put.replace(sending));
-            }
+            puts.extend(written.sending.into_iter().flatten().map(Driven::from));
         }
-        let put: Sending = put.expect("each write starts a put");
-        if rng.one_in(4) {
-            stale.push(put);
-            continue;
-        }
-        loop {
-            if !stale.is_empty() && rng.one_in(2) {
-                let older: Sending = stale.swap_remove(rng.below(stale.len()));
-                let asked = Asked {
-                    proc: ProcMode::Pp,
-                    block: false,
-                };
-                let mut op = Op {
-                    intro: any_type(&mut rng),
-                    life: life.op_for_test(0),
-                    values: Values::new(),
-                    members: BitSet::new(),
-                };
-                let built = channel.outbox.lock().build(&older.op, asked, &mut op, "");
-                assert!(matches!(built, Build::Ended), "a stale put");
-            }
-            channel.reads(&put.op);
-            ioid += 1;
-            let mut op = Op {
-                intro: any_type(&mut rng),
-                life: life.op_for_test(ioid),
-                values: server.store.clone(),
-                members: BitSet::new(),
+        let mut steps = match rng.below(4) {
+            _ if round == 39 => usize::MAX,
+            0 => rng.below(8),
+            _ => usize::MAX,
+        };
+        while steps > 0 {
+            steps -= 1;
+            let asks = |put: &Driven| {
+                let out = channel.outbox.lock();
+                out.next(&put.sending.op).map(|next| next.asks)
             };
-            (0..rng.below(4)).for_each(|_| server.step(&channel, &mut rng));
-            let has: Vec<_> = written_bits(&op.intro).into_iter().map(|f| f.1).collect();
-            // One without a value for its field ends here, though the put asks
-            // again, but for one that a newer writes over; one to a field that
-            // is not there stays for the next INIT.
-            let intro = op.intro.clone();
+            let runs = |put: &Driven| put.init.is_some() || asks(put).is_some();
+            let run: Vec<_> = (0..puts.len()).filter(|&at| runs(&puts[at])).collect();
+            if run.is_empty() {
+                if round == 39 && !(server.asked.is_empty() && server.owed.is_empty()) {
+                    puts.extend(server.step(&channel, &mut rng));
+                    continue;
+                }
+                break;
+            }
+            let at = run[rng.below(run.len())];
+            let asks = asks(&puts[at]);
+            let Driven { sending, init } = &mut puts[at];
+            let Some((asked, op)) = init else {
+                let asks = asks.expect("it runs");
+                channel.reads(&sending.op);
+                ioid += 1;
+                let op = Op {
+                    intro: any_type(&mut rng),
+                    life: life.op_for_test(ioid),
+                    values: server.store.clone(),
+                    members: BitSet::new(),
+                    behind: false,
+                };
+                *init = Some((asks, op));
+                continue;
+            };
+            let mut started = Vec::new();
+            for _ in 0..rng.below(4) {
+                started.extend(server.step(&channel, &mut rng));
+            }
+            let (asked, intro) = (*asked, op.intro.clone());
+            let has: Vec<_> = written_bits(&intro).into_iter().map(|f| f.1).collect();
             let there = |n: usize| match FIELDS.get(n) {
                 Some((field, _)) => intro.bit_for_path(field).is_some(),
                 None => true,
             };
+            op.behind = rng.one_in(2);
+            let (held, mut going, next) = {
+                let out = channel.outbox.lock();
+                let is_second = out.is_second(&sending.op);
+                let first = out.put.as_ref().and_then(|put| out.next(&put.op));
+                let (mut going, mut next) = (writes(&out, false), writes(&out, true));
+                if is_second && first.is_some_and(|first| !first.asks.met_by(asked)) {
+                    // The two are one put.
+                    going.append(&mut next);
+                }
+                (out.holds(&sending.op) || is_second, going, next)
+            };
+            let built = match channel.build(&sending.op, asked, &mut *op, "") {
+                Ok((built, next)) => {
+                    puts.extend(next.into_iter().flatten().map(Driven::from));
+                    built
+                }
+                Err(_) => {
+                    puts.extend(started);
+                    continue;
+                }
+            };
+            puts.extend(started);
+            let Driven { init, .. } = &mut puts[at];
+            if !held {
+                assert!(matches!(built, Build::Ended), "a stale put");
+                puts.swap_remove(at);
+                continue;
+            }
+            // One without a value for its field ends here, though the put asks
+            // again, but for one that a newer writes over; one to a field that
+            // is not there stays for the next INIT.
             let mut over = Values::new();
-            for (n, order) in pending.iter().filter(|(n, _)| there(**n)) {
+            for (n, order) in going.iter().filter(|(n, _)| there(**n)) {
                 if let Some((_, name)) = FIELDS.get(*n)
                     && has.contains(name)
                     && converts(&intro, name, *order)
@@ -342,21 +415,23 @@ fn run(seed: u64) {
                     *over = (*over).max(*order);
                 }
             }
-            pending.retain(|n, order| match FIELDS.get(*n) {
-                Some((_, name)) if there(*n) => over.get(name).is_some_and(|over| over >= order),
-                _ => true,
+            going.retain(|n, order| {
+                let goes = match FIELDS.get(*n) {
+                    Some((_, name)) if there(*n) => over.get(name).is_some_and(|o| o >= order),
+                    _ => true,
+                };
+                if !goes && !next.contains_key(n) {
+                    pending.remove(n);
+                }
+                goes
             });
-            let mut out = channel.outbox.lock();
-            let Some(asked) = out.next(&put.op).map(|next| next.asks) else {
-                break;
-            };
-            match out.build(&put.op, asked, &mut op, "") {
-                Build::Asked(_) => continue,
-                Build::Ended => {}
+            match built {
+                Build::Asked(_) | Build::Ended => *init = None,
                 Build::Unsent(e) => panic!("{e}"),
                 Build::Sent((values, ended), data) => {
+                    puts.swap_remove(at);
                     let (mut wrote, mut forward) = (Vec::new(), false);
-                    for (n, order) in &pending {
+                    for (n, order) in &going {
                         match FIELDS.get(*n) {
                             Some((_, name)) if there(*n) => {
                                 let newest = newest.entry(*name).or_default();
@@ -367,6 +442,7 @@ fn run(seed: u64) {
                             None => forward = true,
                         }
                     }
+                    pending.retain(|n| next.contains_key(n) || !going.contains_key(n));
                     // A target of another type holds what was read, and one of
                     // this may yet store the newest.
                     let takes = |name: &str| {
@@ -390,10 +466,9 @@ fn run(seed: u64) {
                     lost.iter().for_each(|name| _ = newest.remove(name));
                 }
             }
-            pending.clear();
-            break;
         }
     }
+    assert!(pending.is_empty(), "{pending:?} never went out");
     server.asked.sort_by_key(Out::waits);
     (server.asked.iter()).for_each(|out| server.store.extend(&out.values));
     let stored = |(name, (value, _)): (&_, &_)| server.store.get(name) == Some(value);
@@ -443,7 +518,7 @@ impl Script {
         let link = Writer::Own(LinkSerial::new());
         let written = self.channel.write(link, field, staged, defer, || false);
         let written = written.ok().expect("the channel is up");
-        (written.sending, written.waited)
+        (written.sending.one_put(), written.waited)
     }
 
     fn op(&self, ioid: u32, intro: &Arc<FieldDesc>) -> Op {
@@ -452,6 +527,7 @@ impl Script {
             life: self.life.op_for_test(ioid),
             values: Values::new(),
             members: BitSet::new(),
+            behind: false,
         }
     }
 
@@ -556,7 +632,11 @@ fn a_lost_write_whose_rest_the_target_lost_is_told_so() {
         .outbox
         .lock()
         .answered(data.at, (Ok(()), FencePoint::default()));
-    let again = script.channel.lost(&lost, "").expect("the rest goes again");
+    let again = script
+        .channel
+        .lost(&lost, "")
+        .one_put()
+        .expect("the rest goes again");
     let mut op = script.op(3, &second);
     let mut out = script.channel.outbox.lock();
     let asked = out.next(&again.op).expect("a write to send").asks;
@@ -594,7 +674,11 @@ fn a_lost_write_written_over_ends_when_the_target_has_its_field_again() {
         .outbox
         .lock()
         .answered(data.at, (Ok(()), FencePoint::default()));
-    let again = script.channel.lost(&lost, "").expect("it may go again");
+    let again = script
+        .channel
+        .lost(&lost, "")
+        .one_put()
+        .expect("it may go again");
     let mut op = script.op(4, &has);
     let mut out = script.channel.outbox.lock();
     let asked = out.next(&again.op).expect("a write to send").asks;
@@ -638,6 +722,10 @@ impl PutClient for OneInit {
     fn spawn_next(&self, _pv: &str, next: Sending) {
         *self.next.lock() = Some(next);
     }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(5)
+    }
 }
 
 /// A write staged behind a put goes out when the put's INIT shows that it has
@@ -668,7 +756,11 @@ fn a_write_staged_behind_a_put_that_its_init_ends_goes_out() {
         .outbox
         .lock()
         .answered(data.at, (Ok(()), FencePoint::default()));
-    let again = script.channel.lost(&lost, "").expect("it may go again");
+    let again = script
+        .channel
+        .lost(&lost, "")
+        .one_put()
+        .expect("it may go again");
     let (none, _) = script.write(("value", 4), (ProcMode::Npp, false), false, true);
     assert!(none.is_none(), "it waits behind the put");
     let client = OneInit {

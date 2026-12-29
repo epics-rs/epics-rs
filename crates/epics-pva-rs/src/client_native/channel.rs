@@ -24,9 +24,11 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
-use epics_base_rs::runtime::task::{Reactor, deadline_from_now, timeout_at};
-use std::sync::Arc;
+use epics_base_rs::runtime::task::{
+    Instant, Reactor, deadline_after, deadline_from_now, timeout_at,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify};
@@ -310,8 +312,17 @@ struct Link {
 }
 
 /// A link's put as one its channel owes its server: where it stands among
-/// all, and with which channel's. It does not hold the channel.
-pub(crate) struct OwedPut(parking_lot::Mutex<(Number, With)>);
+/// all and with which channel's, and its last op. It does not hold the channel.
+pub(crate) struct OwedPut(
+    parking_lot::Mutex<(Number, With)>,
+    parking_lot::Mutex<Option<OpAt>>,
+    /// [`Self::asked`] of a test's op, which is on no circuit.
+    #[cfg(test)]
+    parking_lot::Mutex<Option<Instant>>,
+);
+
+/// An op's circuit and ioid.
+pub(crate) type OpAt = (Weak<ServerConn>, u32);
 
 enum With {
     None,
@@ -330,7 +341,13 @@ impl OwedPut {
     /// Of a put to go out as one written at `order`
     /// ([`super::turns::next_order`]).
     pub(crate) fn new(order: u64) -> Self {
-        Self(parking_lot::Mutex::new((Number::of(order), With::None)))
+        let stands = (Number::of(order), With::None);
+        Self(
+            parking_lot::Mutex::new(stands),
+            Default::default(),
+            #[cfg(test)]
+            Default::default(),
+        )
     }
 
     /// Each of its requests waits its turn for `bound` at most.
@@ -375,7 +392,85 @@ impl OwedPut {
         Self::owed_by(put, &ch, |owed, number| {
             owed.claim(number, bound, (at.0.line(), at.1));
         });
-        PutClaim::new(ch, at, Some((bound, put.0)))
+        self.goes_by(|| {
+            let claimed = PutClaim::new(ch, at, Some((bound, put.0)));
+            (claimed.at(), claimed)
+        })
+    }
+
+    /// It goes on by the op `begins` gives, which may take the place of the
+    /// one before over: who asks for that place sees no moment in between.
+    pub(super) fn goes_by<T>(&self, begins: impl FnOnce() -> (OpAt, T)) -> T {
+        let mut op = self.1.lock();
+        let (at, begun) = begins();
+        *op = Some(at);
+        begun
+    }
+
+    /// Whether its next request has its place ahead of that of the op at `at`:
+    /// `gone` is told once it has not.
+    pub(super) fn is_ahead(&self, (server, ioid): (&ServerConn, u32), gone: &Arc<Notify>) -> bool {
+        self.on(server, |number, first| {
+            (server.line()).is_behind(ioid, number, first, gone)
+        })
+    }
+
+    /// Its next request goes behind that of the op `first` on `server`.
+    pub(super) fn goes_behind(&self, server: &ServerConn, first: u32) {
+        self.on(server, |_, second| {
+            if let Some(second) = second {
+                server.line().keep_behind(first, second);
+            }
+        });
+    }
+
+    /// `asks` by its number and its op on `server`, which stay meanwhile.
+    fn on<T>(&self, server: &ServerConn, asks: impl FnOnce(Number, Option<u32>) -> T) -> T {
+        let number = self.0.lock().0;
+        let op = self.1.lock();
+        let on = (op.as_ref()).filter(|(on, _)| std::ptr::eq(on.as_ptr(), server));
+        asks(number, on.map(|(_, ioid)| *ioid))
+    }
+
+    /// Ends its op at the server now, though its owner still waits on it.
+    pub(crate) fn cancel(&self) {
+        let op = self.1.lock().take();
+        if let Some((server, ioid)) = op.and_then(|(on, ioid)| Some((on.upgrade()?, ioid))) {
+            server.end_in_turn(ioid, ServerConn::cancel_op);
+        }
+    }
+
+    /// [`ServerConn::asked`] of its op.
+    pub(crate) fn asked(&self) -> Option<Instant> {
+        #[cfg(test)]
+        if let Some(asked) = *self.2.lock() {
+            return Some(asked);
+        }
+        let (on, ioid) = self.1.lock().clone()?;
+        on.upgrade()?.asked(ioid)
+    }
+
+    /// Until when a request sent at `asked`, an INIT or a readback, holds what
+    /// stands behind it on its channel: the other put or, with none, a newer
+    /// write. It is the request's own time, as those that wait for its answer
+    /// are replaced by newer ones.
+    pub(crate) fn held_until(asked: Instant, timeout: std::time::Duration) -> Instant {
+        deadline_after(asked, timeout)
+    }
+
+    /// [`Self::held_until`] for its op, while that is to come. With no request
+    /// out there is none to count from yet: until one looks again.
+    pub(crate) fn holds(&self, timeout: std::time::Duration) -> Option<Instant> {
+        let Some(asked) = self.asked() else {
+            return Some(deadline_from_now(timeout));
+        };
+        let until = Self::held_until(asked, timeout);
+        (Instant::now() < until).then_some(until)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asks(&self, asked: Option<Instant>) {
+        *self.2.lock() = asked;
     }
 
     /// An op that has claimed its place keeps it.
@@ -405,11 +500,15 @@ impl OwedPut {
         Self::left(*number, std::mem::replace(with, With::Over));
     }
 
-    #[cfg(test)]
-    pub(crate) fn order_for_test(&self) -> u64 {
+    pub(crate) fn order(&self) -> u64 {
         self.0.lock().0.order()
     }
 }
+
+/// A tenth of the default time a request waits its turn: how long a channel's
+/// second put waits for the channels of older puts, as no one knows whether the
+/// server will ever create them. One created later gets its put behind it.
+const CREATE_LATE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// An answer to the channel's search, or its attempt with a server, over when
 /// it drops.
@@ -426,9 +525,25 @@ impl Attempting {
         Self(Arc::clone(link), link.owed.lock().attempt(line))
     }
 
-    /// See [`Owed::create`].
-    fn create(&self, line: &Arc<Line>) -> Option<(Number, std::time::Duration)> {
-        self.0.owed.lock().create(line, self.1)
+    /// Sends `frame`, the CREATE_CHANNEL, in the oldest put's place: after how
+    /// long the reply is late, and until when it waits there if it has to.
+    fn create(
+        &self,
+        server: &ServerConn,
+        frame: Vec<u8>,
+    ) -> PvaResult<(std::time::Duration, Option<Instant>)> {
+        let mut owed = self.0.owed.lock();
+        let Some((number, bound)) = owed.create(server.line(), self.1) else {
+            return server.send_sync(frame).map(|()| (CREATE_LATE, None));
+        };
+        let due = deadline_from_now(bound);
+        let waits = server.create_in_turn(number, frame, due)?;
+        Ok((bound / 10, waits.then_some(due)))
+    }
+
+    /// See [`Owed::late`].
+    fn late(&self) -> Option<Number> {
+        self.0.owed.lock().late(self.1)
     }
 }
 
@@ -2544,7 +2659,7 @@ impl Channel {
     ) -> PvaResult<(Arc<Self>, CreatedSid, Arc<Binding>)> {
         use crate::codec::PvaCodec;
 
-        let (binding, mut waiter, waits) = {
+        let (binding, mut waiter, waits, late) = {
             let this = ch.upgrade().ok_or_else(channel_closed)?;
             let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
             let codec = PvaCodec { big_endian };
@@ -2556,33 +2671,28 @@ impl Channel {
             // pvxs counts the request and its reply against the channel before
             // it has a SID (clientconn.cpp:113, :366).
             let req_len = req.len() as u64;
-            let place = attempting.create(server.line());
-            let waits = match place {
-                None => {
-                    server.send_sync(req)?;
-                    None
-                }
-                Some((number, bound)) => {
-                    let due = deadline_from_now(bound);
-                    (server.create_in_turn(number, req, due)?).then_some((number, due))
-                }
-            };
+            let (late, waits) = attempting.create(server, req)?;
             this.stats.count_tx(req_len);
-            (binding, waiter, waits)
+            let late = late.saturating_sub(server.line().creating_for());
+            (binding, waiter, waits, deadline_from_now(late))
         };
 
         // The channel creates until the reply comes, as in pvxs
         // (`clientconn.cpp:341-400`); only the channel's close ends the wait
         // early. A dropped waiter means the circuit went down mid-create.
-        let reply = match waits {
-            None => waiter.await,
-            Some((number, due)) => match timeout_at(due, &mut waiter).await {
-                Ok(reply) => reply,
-                Err(_) => {
+        let mut reply = timeout_at(late, &mut waiter).await;
+        if reply.is_err() {
+            let place = attempting.late();
+            if let (Some(number), Some(due)) = (place, waits) {
+                reply = timeout_at(due, &mut waiter).await;
+                if reply.is_err() {
                     server.pass_create(number);
-                    waiter.await
                 }
-            },
+            }
+        }
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(_) => waiter.await,
         };
         let reply = reply.map_err(|_| PvaError::Disconnected)?;
         let this = ch.upgrade().ok_or_else(channel_closed)?;

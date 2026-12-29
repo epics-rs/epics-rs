@@ -40,7 +40,7 @@ use tokio::io::AsyncWriteExt;
 // name the type by full path.
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Instant, sleep_until, timeout};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -201,8 +201,9 @@ enum ReplyTo {
     Each(VecDeque<oneshot::Sender<Reply>>),
     /// A two-phase PUT's, whose requests share one IOID.
     Stream(mpsc::UnboundedSender<Reply>),
-    /// A link's two-phase PUT's, whose requests go out in their [`Turns`].
-    InTurn(mpsc::UnboundedSender<Reply>),
+    /// A link's two-phase PUT's, whose requests go out in their [`Turns`], with
+    /// when the last one but its exec did.
+    InTurn(mpsc::UnboundedSender<Reply>, Option<Instant>),
     /// A warm GET's: the sender of the GET in flight, armed by
     /// [`ServerConn::arm_ioid_reusable`] before each send. Like every slot,
     /// the entry is the sender's only owner, so whatever removes the op's
@@ -229,6 +230,11 @@ impl GprOp {
         } else {
             GprState::Exec
         };
+        if let ReplyTo::InTurn(_, asked) = &mut self.to
+            && self.state != GprState::Exec
+        {
+            *asked = Some(Instant::now());
+        }
     }
 
     /// Take a reply with `subcmd` and a status that is `ok`, or refuse it
@@ -264,7 +270,7 @@ impl GprOp {
     fn recipient(&mut self) -> Option<Recipient> {
         match &mut self.to {
             ReplyTo::Each(q) => q.pop_front().map(Recipient::Once),
-            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx) => Some(Recipient::Stream(tx.clone())),
+            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx, _) => Some(Recipient::Stream(tx.clone())),
             ReplyTo::Armed(slot) => slot.take().map(Recipient::Once),
         }
     }
@@ -1856,16 +1862,26 @@ impl ServerConn {
 
     /// Queues `frame`, the next request of the link put on `ioid`, in its
     /// turn: `true` while an open place holds it back, which its op sees to
-    /// until `due` ([`Self::pass_turns`]).
+    /// until `due` ([`Self::pass_turns`]). Without `due` it goes at once, and
+    /// the place stays. An op [`Self::end_in_turn`] ended sends no more: the
+    /// server would open it again, for nobody to end.
     pub(crate) fn send_in_turn(
         &self,
         sid: u32,
         ioid: u32,
         frame: Vec<u8>,
-        due: Instant,
+        due: Option<Instant>,
     ) -> PvaResult<bool> {
         let mut turns = self.circuit.line.turns().ok_or(PvaError::Disconnected)?;
-        let Some(frame) = turns.fill(ioid, frame, due) else {
+        let is_channels = |ioid| self.circuit.ioid_to_sid.sid_of(ioid) == Some(sid);
+        if !is_channels(ioid) {
+            return Err(PvaError::Disconnected);
+        }
+        let now = match due {
+            Some(due) => turns.fill(ioid, frame, due, is_channels),
+            None => Some(frame),
+        };
+        let Some(frame) = now else {
             return Ok(true);
         };
         let sent = self.circuit.send_for_channel(sid, frame);
@@ -1877,6 +1893,11 @@ impl ServerConn {
     /// open ahead of it. The ops of those send as they make their requests.
     pub(crate) fn pass_turns(&self, ioid: u32) {
         self.circuit.pass_turns(ioid);
+    }
+
+    /// Opens a place behind all others for the link put on `ioid`.
+    pub(crate) fn open_last(&self, ioid: u32) {
+        self.circuit.open_turn(ioid, None, true);
     }
 
     /// Gives back the open place of the link put on `ioid`.
@@ -2097,7 +2118,7 @@ impl ServerConn {
         number: Option<Number>,
     ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
         let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
-        self.circuit.open_turn(ioid, number);
+        self.circuit.open_turn(ioid, number, false);
         (ioid, rx)
     }
 
@@ -2106,7 +2127,7 @@ impl ServerConn {
         let ioid = self.claim_ioid(
             sid,
             expected_cmd,
-            IoidSlot::Gpr(GprOp::new(false, ReplyTo::InTurn(tx))),
+            IoidSlot::Gpr(GprOp::new(false, ReplyTo::InTurn(tx, None))),
         );
         (ioid, rx)
     }
@@ -2122,6 +2143,19 @@ impl ServerConn {
         let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
         self.circuit.hand_turn_over(from, ioid);
         (ioid, rx)
+    }
+
+    /// When the INIT or readback request of the link put on `ioid` went out,
+    /// while that has no answer.
+    pub(super) fn asked(&self, ioid: u32) -> Option<Instant> {
+        match self.circuit.by_ioid.get(&ioid)?.value() {
+            IoidSlot::Gpr(GprOp {
+                state: GprState::Creating | GprState::GetOPut,
+                to: ReplyTo::InTurn(_, asked),
+                ..
+            }) => *asked,
+            _ => None,
+        }
     }
 
     /// Register the bounded backlog for one MONITOR ioid.
@@ -2507,10 +2541,26 @@ impl Line {
     }
 
     /// Opens a place at `number` for a request that has no op.
-    pub(super) fn open(&self, number: Number) {
+    pub(super) fn open(&self, number: Number, second: bool) {
         if let Some(mut turns) = self.turns() {
-            turns.open_at(number);
+            turns.open_at(number, second);
         }
+    }
+
+    /// See [`Turns::creates`].
+    pub(super) fn creates(&self, from: Option<Number>, to: Option<Number>) {
+        self.change(|turns| turns.creates(from, to));
+    }
+
+    /// See [`Turns::created`].
+    pub(super) fn created(&self, oldest: Number) {
+        self.change(|turns| turns.created(oldest));
+    }
+
+    /// See [`Turns::creating_for`].
+    pub(super) fn creating_for(&self) -> Duration {
+        self.turns()
+            .map_or(Duration::ZERO, |turns| turns.creating_for())
     }
 
     /// Closes the place [`Self::open`] opened, if no request took it.
@@ -2520,9 +2570,30 @@ impl Line {
         });
     }
 
+    /// See [`Turns::is_behind`].
+    pub(super) fn is_behind(
+        &self,
+        ioid: u32,
+        number: Number,
+        first: Option<u32>,
+        gone: &Arc<Notify>,
+    ) -> bool {
+        (self.turns()).is_some_and(|mut turns| turns.is_behind(ioid, number, first, gone))
+    }
+
+    /// See [`Turns::keep_behind`].
+    pub(super) fn keep_behind(&self, first: u32, second: u32) {
+        self.change(|turns| turns.keep_behind(first, second));
+    }
+
     /// See [`Turns::renumber`].
     pub(super) fn renumber(&self, from: Number, to: Number) {
         self.change(|turns| turns.renumber(from, to));
+    }
+
+    #[cfg(test)]
+    pub(super) fn take(&self, ioid: u32, number: Number) {
+        self.change(|turns| turns.claim(ioid, number));
     }
 
     fn change(&self, change: impl FnOnce(&mut Turns)) {
@@ -2534,6 +2605,12 @@ impl Line {
         if let Some(circuit) = &circuit {
             circuit.send_made(&mut turns);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn awaits_create(&self, number: Number) -> bool {
+        self.turns()
+            .is_some_and(|turns| turns.awaits_create(number))
     }
 
     #[cfg(test)]
@@ -2731,17 +2808,17 @@ impl Circuit {
     }
 
     /// Opens a place for the next request of the link put on `ioid`, at
-    /// `number` if it has one and else behind all others, unless its
-    /// channel's end took the op, and with it its places
+    /// `number` if it has one and else behind all others ([`Turns::open`]),
+    /// unless its channel's end took the op, and with it its places
     /// ([`Self::drop_turns`]).
-    fn open_turn(&self, ioid: u32, number: Option<Number>) {
+    fn open_turn(&self, ioid: u32, number: Option<Number>, data: bool) {
         let Some(mut turns) = self.line.turns() else {
             return;
         };
         if self.ioid_to_sid.sid_of(ioid).is_some() {
             match number {
                 Some(number) => turns.claim(ioid, number),
-                None => turns.open(ioid),
+                None => turns.open(ioid, data),
             }
         }
     }
@@ -3173,12 +3250,12 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
         IoidSlot::Ended | IoidSlot::Retired => None,
     };
     // The INIT's and the readback's: another request of the op follows.
-    let opens = matches!(entry.value(), IoidSlot::Gpr(op) if matches!(op.to, ReplyTo::InTurn(_)))
-        && gpr.is_some_and(|(subcmd, ok)| ok && subcmd & 0x48 != 0);
+    let opens = matches!(entry.value(), IoidSlot::Gpr(op) if matches!(op.to, ReplyTo::InTurn(..)));
+    let opens = gpr.filter(|(subcmd, ok)| opens && *ok && subcmd & 0x48 != 0);
     drop(entry);
     if let Some(to) = recipient {
-        if opens {
-            circuit.open_turn(ioid, None);
+        if let Some((subcmd, _)) = opens {
+            circuit.open_turn(ioid, None, subcmd & 0x40 != 0);
         }
         to.send(frame, fence);
     }
@@ -7597,7 +7674,7 @@ pub(crate) mod tests {
     /// Runs `during` inside the end of `conn`, which has SID 1: behind the
     /// end of its line and ahead of its channels'.
     fn while_ending(conn: &ServerConn, during: impl FnOnce()) {
-        conn.line().open(Number::of(0));
+        conn.line().open(Number::of(0), false);
         std::thread::scope(|threads| {
             let held = conn.circuit.by_sid_close.get_mut(&1).unwrap();
             threads.spawn(|| conn.close());
@@ -7616,8 +7693,37 @@ pub(crate) mod tests {
         conn.register_ioid_in_turn(1, Command::Put.code(), Some(Number::of(order)))
     }
 
-    fn later() -> Instant {
-        epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET)
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_puts_request_counts_from_when_it_left_and_until_its_answer() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let (ioid, _replies) = put_at(&conn, 1);
+        let asked_after = |step: &dyn Fn(&mut GprOp)| {
+            match conn.circuit.by_ioid.get_mut(&ioid).unwrap().value_mut() {
+                IoidSlot::Gpr(op) => step(op),
+                _ => unreachable!("a put's op"),
+            }
+            conn.asked(ioid)
+        };
+        let put = Command::Put.code();
+        assert_eq!(conn.asked(ioid), None);
+        for init_then_readback in [0x08, 0x40] {
+            let now = Instant::now();
+            let asked = asked_after(&|op| op.requested(put, init_then_readback));
+            assert!(asked >= Some(now), "{init_then_readback:#x}");
+            let asked = asked_after(&|op| {
+                assert!(op.answer(ioid, init_then_readback, true).unwrap());
+            });
+            assert_eq!(asked, None, "{init_then_readback:#x}");
+        }
+        assert_eq!(asked_after(&|op| op.requested(put, 0)), None);
+    }
+
+    fn later() -> Option<Instant> {
+        let budget = fact_budget::FACT_BUDGET;
+        Some(epics_base_rs::runtime::task::deadline_from_now(budget))
     }
 
     #[track_caller]
@@ -7631,7 +7737,7 @@ pub(crate) mod tests {
     async fn an_ended_circuit_opens_no_place() {
         let (conn, _sock) = validated_circuit().await;
         conn.close();
-        conn.line().open(Number::of(1));
+        conn.line().open(Number::of(1), false);
         assert_eq!(conn.line().places(), []);
     }
 
@@ -7658,7 +7764,7 @@ pub(crate) mod tests {
         assert!(!conn.send_in_turn(1, ioid, init, later()).unwrap());
         while_ending(&conn, || {
             let _ahead = put_at(&conn, 2);
-            conn.circuit.open_turn(ioid, None);
+            conn.circuit.open_turn(ioid, None, false);
             assert_refused(conn.send_in_turn(1, ioid, Vec::new(), later()));
         });
     }
@@ -7674,6 +7780,46 @@ pub(crate) mod tests {
             let (again, _replies) = conn.register_ioid_in_place_of(first, 1, Command::Put.code());
             assert_refused(conn.send_in_turn(1, again, Vec::new(), later()));
         });
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_put_that_is_asked_again_is_ahead_all_along() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let [(mut first, _replies), (second, _seconds)] = [1, 2].map(|at| put_at(&conn, at));
+        let put = crate::client_native::channel::OwedPut::new(1);
+        put.goes_by(|| ((Arc::downgrade(&conn), first), ()));
+        let gone = Arc::default();
+        std::thread::scope(|threads| {
+            let asked_again = threads.spawn(|| {
+                for _ in 0..20_000 {
+                    put.goes_by(|| {
+                        let cmd = Command::Put.code();
+                        first = conn.register_ioid_in_place_of(first, 1, cmd).0;
+                        ((Arc::downgrade(&conn), first), ())
+                    });
+                }
+            });
+            while !asked_again.is_finished() {
+                assert!(put.is_ahead((&conn, second), &gone));
+            }
+        });
+    }
+
+    /// Another put of its channel ends it while its own task is about to send.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ended_put_sends_no_init() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        for due in [later(), None] {
+            let (ioid, _replies) = put_at(&conn, 1);
+            conn.end_in_turn(ioid, ServerConn::cancel_op);
+            assert_refused(conn.send_in_turn(1, ioid, Vec::new(), due));
+        }
     }
 
     /// Its request waits for no turn, so nothing else would see to its end.

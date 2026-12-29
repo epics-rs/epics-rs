@@ -224,10 +224,13 @@ impl Puts {
     }
 
     async fn until_unanswered(&self, writes: usize) {
-        let mut changes = self.link.channel.outbox.changes();
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while taken(&self.link).len() != writes {
-                changes.changed().await.unwrap();
+            loop {
+                let changes = self.link.channel.outbox.changes();
+                if taken(&self.link).len() == writes {
+                    break;
+                }
+                changes.await;
             }
         })
         .await

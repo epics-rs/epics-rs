@@ -28,6 +28,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout, timeout_at};
 use epics_base_rs::types::PvString;
+use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::codec::PvaCodec;
@@ -42,7 +43,7 @@ use crate::pvdata::{
     VariantValue,
 };
 
-use super::channel::{Binding, Channel, Sent};
+use super::channel::{Binding, Channel, OpAt, OwedPut, Sent};
 use super::decode::{
     Frame, GetFieldResponse, OpDataResponse, OpResponse, decode_get_field_response,
     decode_op_response,
@@ -389,6 +390,9 @@ enum Turn {
     /// In its turn ([`ServerConn::send_in_turn`]), or past the places open
     /// ahead of it once it waited this long.
     Next(Duration),
+    /// As [`Self::Next`], from a new place that [`PutOp::goes_first`] opens:
+    /// it gave its own back, to wait for the put before it.
+    Last(Duration),
     /// At once, the op's place kept for its DATA.
     Data(Duration),
 }
@@ -420,14 +424,13 @@ impl IoidGuard {
         #[cfg(test)]
         REQUESTS_MADE.set(REQUESTS_MADE.get() + 1);
         match self.turn {
-            Turn::Next(bound) => {
+            Turn::Next(bound) | Turn::Last(bound) => {
                 let due = deadline_from_now(bound);
-                let waits = self.server.send_in_turn(sid, self.ioid, frame, due)?;
+                let waits = (self.server).send_in_turn(sid, self.ioid, frame, Some(due))?;
                 Ok(waits.then_some(due))
             }
-            Turn::None | Turn::Data(_) => {
-                (self.server.send_for_channel_sync(sid, frame)).map(|()| None)
-            }
+            Turn::Data(_) => (self.server.send_in_turn(sid, self.ioid, frame, None)).map(|_| None),
+            Turn::None => (self.server.send_for_channel_sync(sid, frame)).map(|()| None),
         }
     }
 
@@ -438,7 +441,7 @@ impl IoidGuard {
     fn overdue(&mut self) {
         match self.turn {
             Turn::None => {}
-            Turn::Next(_) => self.server.pass_turns(self.ioid),
+            Turn::Next(_) | Turn::Last(_) => self.server.pass_turns(self.ioid),
             Turn::Data(bound) => {
                 self.server.leave_turn(self.ioid);
                 self.turn = Turn::Next(bound);
@@ -449,7 +452,7 @@ impl IoidGuard {
     fn end(&self, how: fn(&ServerConn, u32)) {
         match self.turn {
             Turn::None => how(&self.server, self.ioid),
-            Turn::Next(_) | Turn::Data(_) => self.server.end_in_turn(self.ioid, how),
+            _ => self.server.end_in_turn(self.ioid, how),
         }
     }
 
@@ -2170,6 +2173,10 @@ impl PutClaim {
         }
     }
 
+    pub(super) fn at(&self) -> OpAt {
+        (Arc::downgrade(&self.server), self.op.ioid)
+    }
+
     /// See [`op_put_begin_attempt`].
     pub(crate) async fn begin(
         self,
@@ -2255,28 +2262,68 @@ impl PutOp {
         }
     }
 
+    /// It is the channel's first put, with its next request ahead of that of
+    /// the `second`: behind all others now if it gave its place back.
+    pub(crate) fn goes_first(&mut self, second: Option<&OwedPut>) {
+        if let Turn::Last(bound) = self.held.op.turn {
+            self.server.open_last(self.ioid);
+            self.held.op.turn = Turn::Next(bound);
+        }
+        if let Some(second) = second {
+            second.goes_behind(&self.server, self.ioid);
+        }
+    }
+
+    /// Until when to wait for `first`, whose request [`OwedPut::holds`] this one
+    /// while [`OwedPut::is_ahead`] and unless this one `passes` it. For the
+    /// latter it gives its place back: nothing else waits for the two.
+    pub(crate) fn is_behind(
+        &mut self,
+        first: &OwedPut,
+        passes: bool,
+        gone: &Arc<Notify>,
+    ) -> Option<Instant> {
+        let turn = &mut self.held.op.turn;
+        let (Turn::Next(bound) | Turn::Last(bound)) = *turn else {
+            return None;
+        };
+        let is_ahead = first.is_ahead((&self.server, self.ioid), gone);
+        if passes && !is_ahead {
+            return None;
+        }
+        let until = first.holds(bound)?;
+        if let (Turn::Next(_), false) = (*turn, is_ahead) {
+            self.server.leave_turn(self.ioid);
+            *turn = Turn::Last(bound);
+        }
+        Some(until)
+    }
+
     /// The claim to ask this link's put again in a new op. It is late by as
     /// much as this one took, so its INIT and readback go out at once and its
     /// DATA in the place of this one's, if the readback is there within a
     /// tenth of the time a request waits its turn: the other links' puts wait
     /// behind that place. Until one was, the channel's next has no such place
     /// and goes behind the others from its INIT on.
-    pub(crate) fn again(self) -> PutClaim {
+    pub(crate) fn again(self, owed: &OwedPut) -> PutClaim {
         let (server, sid, cmd) = (&self.server, self.sid, Command::Put.code());
-        let (turn, late, (ioid, stream)) = match self.held.op.turn {
-            Turn::None => (Turn::None, None, server.register_ioid_stream(sid, cmd)),
-            Turn::Next(bound) | Turn::Data(bound) => {
-                let late = Some(deadline_from_now(bound / 10));
-                if self.binding.readback_owed.swap(true, Ordering::Relaxed) {
-                    let op = server.register_ioid_in_turn(sid, cmd, None);
-                    (Turn::Next(bound), late, op)
-                } else {
-                    let op = server.register_ioid_in_place_of(self.ioid, sid, cmd);
-                    (Turn::Data(bound), late, op)
+        let (turn, late, op, stream) = owed.goes_by(|| {
+            let (turn, late, (ioid, stream)) = match self.held.op.turn {
+                Turn::None => (Turn::None, None, server.register_ioid_stream(sid, cmd)),
+                Turn::Next(bound) | Turn::Last(bound) | Turn::Data(bound) => {
+                    let late = Some(deadline_from_now(bound / 10));
+                    if self.binding.readback_owed.swap(true, Ordering::Relaxed) {
+                        let op = server.register_ioid_in_turn(sid, cmd, None);
+                        (Turn::Next(bound), late, op)
+                    } else {
+                        let op = server.register_ioid_in_place_of(self.ioid, sid, cmd);
+                        (Turn::Data(bound), late, op)
+                    }
                 }
-            }
-        };
-        let mut op = IoidGuard::new(self.server.clone(), ioid);
+            };
+            ((Arc::downgrade(server), ioid), (turn, late, ioid, stream))
+        });
+        let mut op = IoidGuard::new(self.server.clone(), op);
         op.turn = turn;
         PutClaim {
             channel: self.channel,

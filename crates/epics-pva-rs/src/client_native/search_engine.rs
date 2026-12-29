@@ -9607,7 +9607,7 @@ mod tests {
         let armed = std::time::Instant::now();
         while epics_base_rs::runtime::task::background_timer_scheduled_total() < 2 {
             assert!(
-                armed.elapsed() < Duration::from_secs(5),
+                armed.elapsed() < fact_budget::FACT_BUDGET,
                 "standing timers never armed"
             );
             std::thread::yield_now();

@@ -9475,12 +9475,10 @@ mod tests {
     }
 
     impl EndLog {
-        /// The log once it holds `n` entries, or after 5 s.
+        /// The log once it holds `n` entries, or after `FACT_BUDGET`.
         fn wait_for(&self, n: usize) -> Vec<&'static str> {
             let started = std::time::Instant::now();
-            while self.0.lock().unwrap().len() < n
-                && started.elapsed() < std::time::Duration::from_secs(5)
-            {
+            while self.0.lock().unwrap().len() < n && started.elapsed() < fact_budget::FACT_BUDGET {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             self.0.lock().unwrap().clone()

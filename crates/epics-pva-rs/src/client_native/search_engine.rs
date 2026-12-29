@@ -1878,9 +1878,7 @@ async fn run_engine(
     // `dedup_name_servers`.
     let ns_addrs = dedup_name_servers(name_servers.addrs);
     let (ns_response_tx, mut ns_response_rx) = our_mpsc::channel::<NsReply>(64);
-    // pvxs `Connection` pokes the search ring when a name server validates
-    // (clientconn.cpp:315-317); one slot, since pokes coalesce anyway.
-    let (ns_ready_tx, mut ns_ready_rx) = our_mpsc::channel::<()>(1);
+    let (ns_login_tx, mut ns_login_rx) = our_mpsc::channel::<NsLogin>(1);
     let mut ns_senders: Vec<NsHandle> = Vec::with_capacity(ns_addrs.len());
     for ns_addr in ns_addrs {
         let (search_tx, search_rx) = our_mpsc::channel::<Vec<u8>>(64);
@@ -1903,7 +1901,7 @@ async fn run_engine(
             ns_addr,
             search_rx,
             resp_tx,
-            ns_ready_tx.clone(),
+            ns_login_tx.clone(),
             ready,
             queued_bytes,
             NsConnParams {
@@ -2174,9 +2172,11 @@ async fn run_engine(
                 }
             }
 
-            Some(()) = ns_ready_rx.recv() => {
-                // A search skipped while the name server was not ready is
-                // sent now, not at its next bucket.
+            Some(NsLogin { ready, owed }) = ns_login_rx.recv() => {
+                // From here on [`ns_forward`] sends to it, so each search
+                // reaches it by one of the two ways, never by both.
+                ready.store(true, Ordering::SeqCst);
+                let _ = owed.send(pack_waiting(&pending, &mut search_frame, offers));
                 maybe_poke(&mut next_tick, &mut fast_ticks_remaining, &mut last_poke);
             }
 
@@ -2726,15 +2726,7 @@ async fn send_searches(
     let mut udp = transport.udp_burst();
     let mut rest = entries;
     while !rest.is_empty() {
-        // pvxs stamps the fixed `search_seq` ("find") into every SEARCH
-        // (src/client.cpp:1072); the searchSequenceID is redundant but must
-        // match the contract.
-        frame.begin(SEARCH_SEQ, offers);
-        let packed = rest
-            .iter()
-            .take_while(|(cid, name)| frame.push(*cid, name, MAX_SEARCH_PAYLOAD))
-            .count();
-        frame.finish();
+        rest = pack_search(frame, offers, rest);
         if let Some(udp) = &mut udp {
             udp.send(frame).await;
         }
@@ -2742,8 +2734,46 @@ async fn send_searches(
         if let Some(udp) = &udp {
             udp.drain(replies);
         }
-        rest = &rest[packed..];
     }
+}
+
+/// Packs the next SEARCH of `entries` into `frame`; returns those left.
+fn pack_search<'e, S: AsRef<str>>(
+    frame: &mut SearchFrame,
+    offers: &[&str],
+    entries: &'e [(u32, S)],
+) -> &'e [(u32, S)] {
+    // pvxs stamps the fixed `search_seq` ("find") into every SEARCH
+    // (src/client.cpp:1072); the searchSequenceID is redundant but must
+    // match the contract.
+    frame.begin(SEARCH_SEQ, offers);
+    let packed = entries
+        .iter()
+        .take_while(|(cid, name)| frame.push(*cid, name.as_ref(), MAX_SEARCH_PAYLOAD))
+        .count();
+    frame.finish();
+    &entries[packed..]
+}
+
+/// Every search in the ring, packed for a name server that has just logged
+/// in. One still in the [`INITIAL_SEARCH_DELAY`] window has its burst ahead.
+fn pack_waiting(
+    pending: &HashMap<u32, Pending>,
+    frame: &mut SearchFrame,
+    offers: &[&str],
+) -> Vec<Vec<u8>> {
+    let waiting: Vec<(u32, &str)> = pending
+        .iter()
+        .filter(|(_, p)| p.bucket.is_some() && !p.responder.is_closed())
+        .map(|(sid, p)| (*sid, p.pv_name.as_str()))
+        .collect();
+    let mut rest = &waiting[..];
+    let mut packed = Vec::new();
+    while !rest.is_empty() {
+        rest = pack_search(frame, offers, rest);
+        packed.push(frame.addressed(true, 0).to_vec());
+    }
+    packed
 }
 
 /// Move the coalesced initial-search burst into the ring and return the
@@ -3279,6 +3309,13 @@ struct NsHandle {
     queued_bytes: Arc<AtomicUsize>,
 }
 
+/// A name server's login. The engine sets `ready` as it answers `owed` with
+/// the searches that went out before the name server could be asked.
+struct NsLogin {
+    ready: Arc<AtomicBool>,
+    owed: oneshot::Sender<Vec<Vec<u8>>>,
+}
+
 /// Forward the SEARCH datagram to every *ready* name-server connection.
 /// pvxs reuses the same packed `searchMsg` for name-server forwarding with
 /// the Unicast bit set and the UDP response port zeroed, so the name server
@@ -3377,7 +3414,7 @@ async fn ns_task(
     ns_addr: SocketAddr,
     mut search_rx: our_mpsc::Receiver<Vec<u8>>,
     response_tx: our_mpsc::Sender<NsReply>,
-    ready_tx: our_mpsc::Sender<()>,
+    login_tx: our_mpsc::Sender<NsLogin>,
     ready: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
     params: NsConnParams,
@@ -3389,7 +3426,7 @@ async fn ns_task(
             ns_addr,
             &mut search_rx,
             &response_tx,
-            &ready_tx,
+            &login_tx,
             &ready,
             &queued_bytes,
             &params,
@@ -3475,8 +3512,8 @@ async fn ns_run_once(
     ns_addr: SocketAddr,
     search_rx: &mut our_mpsc::Receiver<Vec<u8>>,
     response_tx: &our_mpsc::Sender<NsReply>,
-    ready_tx: &our_mpsc::Sender<()>,
-    ready: &AtomicBool,
+    login_tx: &our_mpsc::Sender<NsLogin>,
+    ready: &Arc<AtomicBool>,
     queued_bytes: &AtomicUsize,
     params: &NsConnParams,
 ) -> std::io::Result<()> {
@@ -3534,19 +3571,25 @@ async fn ns_run_once(
 
     // Discard any SEARCH frames that the engine enqueued while this connection
     // was down or handshaking. pvxs keeps no disconnected-side queue to replay
-    // (src/client.cpp:1227-1235); the still-pending searches are re-sent by the
-    // poke below, so replaying a stale backlog would only generate load for
-    // CIDs whose callers may already be gone. Only after draining do we
-    // publish readiness, so the engine never races a frame into the
-    // about-to-be-drained window.
+    // (src/client.cpp:1227-1235); the engine answers the login with the
+    // searches still pending, so replaying a stale backlog would only generate
+    // load for CIDs whose callers may already be gone. Only after draining is
+    // the engine told, so it never races a frame into the about-to-be-drained
+    // window.
     while search_rx.try_recv().is_ok() {}
     // The drained frames were counted in `queued_bytes`; zero the accounting
     // so the new connection starts with an empty output backlog (the byte
     // gate must not stay tripped by frames that were discarded, not written).
     queued_bytes.store(0, Ordering::SeqCst);
-    ready.store(true, Ordering::SeqCst);
-    // Full means a poke is already pending.
-    let _ = ready_tx.try_send(());
+    let (owed, answer) = oneshot::channel();
+    let ready = Arc::clone(ready);
+    if login_tx.send(NsLogin { ready, owed }).await.is_err() {
+        return Ok(());
+    }
+    let Ok(owed) = answer.await else {
+        return Ok(());
+    };
+    let mut owed = owed.into_iter();
 
     // A name-server circuit is an ORDINARY PVA connection and must keep the
     // same heartbeat as one. pvxs builds it through `Connection::build()` and
@@ -3602,6 +3645,10 @@ async fn ns_run_once(
                 let h = PvaHeader::application(false, byte_order, Command::Echo.code(), 0);
                 let mut bytes = Vec::with_capacity(PvaHeader::SIZE);
                 h.write_into(&mut bytes);
+                ns_write_all(&mut writer, &written, &bytes, stall_after).await?;
+            }
+            // One at a time, so that its replies are read in between.
+            Some(bytes) = async { owed.next() } => {
                 ns_write_all(&mut writer, &written, &bytes, stall_after).await?;
             }
             pkt = search_rx.recv() => {
@@ -3687,8 +3734,6 @@ async fn ns_run_once(
                     } else if frame.header.command == Command::ConnectionValidated.code() {
                         accept_connection_validated(ns_addr, &frame)
                             .map_err(std::io::Error::other)?;
-                        // `if(nameserver) context->poke()` (clientconn.cpp:315-318).
-                        let _ = ready_tx.try_send(());
                     }
                 }
             }
@@ -5558,6 +5603,49 @@ mod tests {
         }
     }
 
+    /// What a name server's login is owed: each search in the ring once, in
+    /// filled frames. A search still in the initial window and one nobody
+    /// waits for are not in it.
+    #[test]
+    fn a_login_is_owed_each_search_in_the_ring_once_in_filled_frames() {
+        let mut awaiting = Vec::new();
+        let mut pending = HashMap::new();
+        let mut add = |sid: u32, bucket: Option<usize>, waited: bool| {
+            let (tx, rx) = oneshot::channel::<SearchHit>();
+            awaiting.extend(waited.then_some(rx));
+            let p = Pending {
+                pv_name: format!("TEST:Station{:03}:Value{sid:05}", sid % 1000),
+                responder: Responder::Single(tx.into()),
+                n_search: 3,
+                bucket,
+            };
+            pending.insert(sid, p);
+        };
+        for sid in 0..10_000 {
+            add(sid, Some(sid as usize % N_SEARCH_BUCKETS), true);
+        }
+        add(10_000, None, true);
+        add(10_001, Some(0), false);
+
+        let mut frame = SearchFrame::new(&PvaCodec::new());
+        let frames = pack_waiting(&pending, &mut frame, &["tcp"]);
+        let mut asked: Vec<u32> = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let request = crate::server_native::search::parse_search_request(frame).unwrap();
+            assert_eq!(request.consumed, frame.len());
+            let room = MAX_SEARCH_PAYLOAD + PvaHeader::SIZE - frame.len();
+            let one_more = frame.len() / request.queries.len() + 4;
+            assert!(
+                room < one_more || i + 1 == frames.len(),
+                "frame {i}: {room} B free"
+            );
+            asked.extend(request.queries.iter().map(|(cid, _)| cid));
+        }
+        asked.sort_unstable();
+        assert_eq!(asked, (0..10_000).collect::<Vec<_>>());
+        assert!(pack_waiting(&HashMap::new(), &mut frame, &["tcp"]).is_empty());
+    }
+
     /// A requeued run stays whole while its bucket holds `WHOLE_RUN_MAX` or
     /// less. Above that it is cut in two at the most, and each bucket gets as
     /// many searches as pvxs's rule gives it one by one
@@ -7100,14 +7188,13 @@ mod tests {
 
         let (search_tx, search_rx) = our_mpsc::channel::<Vec<u8>>(64);
         let (response_tx, mut response_rx) = our_mpsc::channel::<NsReply>(64);
-        let (ready_tx, _ready_rx) = our_mpsc::channel::<()>(1);
-        let ready = Arc::new(AtomicBool::new(false));
+        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
         let task = tokio::spawn(ns_task(
             ns_addr,
             search_rx,
             response_tx,
-            ready_tx,
-            Arc::clone(&ready),
+            login_tx,
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
             NsConnParams {
                 login: Arc::new(Login::own("", "")),
@@ -7117,15 +7204,11 @@ mod tests {
             },
         ));
 
-        // Wait for CONNECTION_VALIDATED: `ready` flips true only then.
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
-        while !ready.load(Ordering::SeqCst) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "NS circuit must validate against the mock name server"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let login = tokio::time::timeout(fact_budget::FACT_BUDGET, login_rx.recv())
+            .await
+            .expect("NS circuit must validate against the mock name server")
+            .unwrap();
+        login.owed.send(Vec::new()).unwrap();
 
         // The engine goes away.
         drop(search_tx);
@@ -7142,6 +7225,279 @@ mod tests {
             .await
             .expect("ns_task future must complete")
             .expect("ns_task must not panic");
+    }
+
+    /// A name server that logs its client in once `log_in` is sent and passes
+    /// on the names of each SEARCH. It answers none.
+    #[cfg(tokio_backend)]
+    struct HeldNameServer {
+        addr: SocketAddr,
+        log_in: oneshot::Sender<()>,
+        asked: mpsc::UnboundedReceiver<Vec<String>>,
+    }
+
+    #[cfg(tokio_backend)]
+    impl HeldNameServer {
+        async fn start() -> Self {
+            use crate::client_native::server_conn::tests::*;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (log_in, held) = oneshot::channel();
+            let (asked_tx, asked) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                held.await.unwrap();
+                let methods = validation_request(&["anonymous"]);
+                sock.write_all(&methods).await.unwrap();
+                read_validation_reply(&mut sock).await;
+                sock.write_all(&validated(&[0xFF])).await.unwrap();
+                let mut buf = Vec::new();
+                while sock.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                    while let Ok(Some((_, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                        let frame: Vec<u8> = buf.drain(..n).collect();
+                        let _ = searched(&frame).is_none_or(|names| asked_tx.send(names).is_ok());
+                    }
+                }
+            });
+            Self {
+                addr,
+                log_in,
+                asked,
+            }
+        }
+    }
+
+    /// The names `frame` searches for, `None` for another frame.
+    #[cfg(tokio_backend)]
+    fn searched(frame: &[u8]) -> Option<Vec<String>> {
+        let request = crate::server_native::search::parse_search_request(frame)?;
+        Some(request.queries.iter().map(|(_, n)| n.to_string()).collect())
+    }
+
+    /// An engine that searches at `udp` and on `name_servers`.
+    #[cfg(tokio_backend)]
+    async fn engine_asking(
+        udp: &tokio::net::UdpSocket,
+        name_servers: Vec<SocketAddr>,
+    ) -> SearchEngine {
+        SearchEngine::spawn_with_config(
+            &crate::test_reactor(),
+            ClientSearchConfig {
+                addr_list: vec![udp.local_addr().unwrap().into()],
+                auto_addr_list: false,
+                broadcast_port: 0,
+                server_port: 5075,
+                interfaces: Vec::new(),
+                share_udp: false,
+            },
+            Vec::new(),
+            name_servers,
+            Default::default(),
+            Default::default(),
+            heartbeat_timeout(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A search that went out while a second name server was still logging in,
+    /// with the fast revolution of the first one's login under way, is sent to
+    /// the second at its login: not with the next round 6 s later, not to the
+    /// first or by UDP, and once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_name_server_logging_in_late_alone_gets_the_waiting_searches_once() {
+        for hurried in [false, true] {
+            let (mut first, mut late) =
+                (HeldNameServer::start().await, HeldNameServer::start().await);
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let engine = engine_asking(&udp, vec![first.addr, late.addr]).await;
+            first.log_in.send(()).unwrap();
+            if hurried {
+                engine.hurry_up().await;
+            }
+
+            let script = async {
+                for _ in 0..2 {
+                    assert_eq!(first.asked.recv().await.unwrap(), ["TEST:WAITING"]);
+                }
+                late.log_in.send(()).unwrap();
+                tokio::select! {
+                    names = late.asked.recv() => assert_eq!(names.unwrap(), ["TEST:WAITING"]),
+                    _ = first.asked.recv() => panic!("asked with the next round only"),
+                }
+                // The next search on its way shows what the login sent before.
+                let next = engine.find("TEST:NEXT", SearchReason::Initial);
+                let seen = async {
+                    assert_eq!(first.asked.recv().await.unwrap(), ["TEST:NEXT"]);
+                    assert_eq!(late.asked.recv().await.unwrap(), ["TEST:NEXT"]);
+                    let (mut datagram, mut waiting) = ([0; 1500], 0);
+                    loop {
+                        let n = udp.recv(&mut datagram).await.unwrap();
+                        match searched(&datagram[..n]).unwrap().as_slice() {
+                            [name] if name == "TEST:WAITING" => waiting += 1,
+                            [name] if name == "TEST:NEXT" => break waiting,
+                            names => panic!("{names:?} by UDP"),
+                        }
+                    }
+                };
+                tokio::select! {
+                    by_udp = seen => assert_eq!(by_udp, 2, "UDP searches"),
+                    hit = next => panic!("nobody answers, found {hit:?}"),
+                }
+            };
+            let waiting = engine.find("TEST:WAITING", SearchReason::Initial);
+            let run = async {
+                tokio::select! {
+                    () = script => (),
+                    hit = waiting => panic!("nobody answers, found {hit:?}"),
+                }
+            };
+            tokio::time::timeout(fact_budget::FACT_BUDGET, run)
+                .await
+                .expect("the searches did not arrive");
+        }
+    }
+
+    /// A login owes nothing for a search given up before it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_name_server_logging_in_with_no_search_waiting_is_asked_nothing() {
+        let mut server = HeldNameServer::start().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let engine = engine_asking(&udp, vec![server.addr]).await;
+        let run = async {
+            let mut datagram = [0; 1500];
+            tokio::select! {
+                n = udp.recv(&mut datagram) => assert_ne!(n.unwrap(), 0),
+                hit = engine.find("TEST:GONE", SearchReason::Initial) => panic!("{hit:?}"),
+            }
+            server.log_in.send(()).unwrap();
+            tokio::select! {
+                names = server.asked.recv() => assert_eq!(names.unwrap(), ["TEST:NEXT"]),
+                hit = engine.find("TEST:NEXT", SearchReason::Initial) => panic!("{hit:?}"),
+            }
+        };
+        tokio::time::timeout(fact_budget::FACT_BUDGET, run)
+            .await
+            .expect("the next search did not arrive");
+    }
+
+    /// The owner of a channel, a name server that logs in while the searches
+    /// it was not asked are between two rounds, serves GET and PUT at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_get_and_a_put_find_their_channel_on_a_name_server_logging_in_late() {
+        use crate::nt::typed::TypedNT;
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(f64::descriptor(), f64::to_pv_field(&1.5)).unwrap();
+        let source = SharedSource::new();
+        source.add("TEST:LATE", pv.clone());
+        let server = PvaServer::isolated(Arc::new(source)).unwrap();
+        for put in [false, true] {
+            let mut first = HeldNameServer::start().await;
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = crate::client_native::context::PvaClient::builder()
+                .name_servers(vec![first.addr, relay.local_addr().unwrap()])
+                .addr_list(Vec::new())
+                .auto_addr_list(false)
+                .timeout(fact_budget::FACT_BUDGET)
+                .build();
+            first.log_in.send(()).unwrap();
+            let access = async {
+                match put {
+                    false => client.pvget("TEST:LATE").await.map(|_| ()),
+                    true => client.pvput("TEST:LATE", "2.5").await,
+                }
+            };
+            let late = async {
+                let (mut client_side, _) = relay.accept().await.unwrap();
+                for _ in 0..2 {
+                    first.asked.recv().await.unwrap();
+                }
+                let mut server_side = tokio::net::TcpStream::connect(server.tcp_addr())
+                    .await
+                    .unwrap();
+                let relayed = tokio::io::copy_bidirectional(&mut client_side, &mut server_side);
+                tokio::select! {
+                    end = relayed => panic!("the circuit ended: {end:?}"),
+                    _ = first.asked.recv() => panic!("asked with the next round only"),
+                }
+            };
+            tokio::select! {
+                done = access => done.unwrap(),
+                () = late => (),
+            }
+            let value = f64::from_pv_field(&pv.current().unwrap()).unwrap();
+            assert_eq!(value, if put { 2.5 } else { 1.5 });
+        }
+    }
+
+    /// The searches owed to a name server that stops reading wait on its own
+    /// circuit, for it to read again: the engine goes on searching by UDP.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_name_server_that_reads_nothing_after_its_login_holds_no_other_search() {
+        use crate::client_native::server_conn::tests::*;
+        const WAITING: usize = 300;
+
+        let stuck = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // The kernel then takes a part of the 300 kB only.
+        let small = socket2::SockRef::from(&stuck);
+        small.set_recv_buffer_size(4096).unwrap();
+        small.set_mss(1000).unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let engine = engine_asking(&udp, vec![stuck.local_addr().unwrap()]).await;
+        let mut finds = tokio::task::JoinSet::new();
+        for i in 0..WAITING {
+            let engine = engine.clone();
+            finds.spawn(async move {
+                let name = format!("TEST:{i:01000}");
+                engine.find(&name, SearchReason::Initial).await
+            });
+        }
+        let run = async {
+            let mut datagram = [0; 1500];
+            let mut asked = std::collections::HashSet::new();
+            while asked.len() < WAITING {
+                let n = udp.recv(&mut datagram).await.unwrap();
+                asked.extend(searched(&datagram[..n]).unwrap());
+            }
+            let (mut sock, _) = stuck.accept().await.unwrap();
+            let methods = validation_request(&["anonymous"]);
+            sock.write_all(&methods).await.unwrap();
+            read_validation_reply(&mut sock).await;
+            sock.write_all(&validated(&[0xFF])).await.unwrap();
+            sock.readable().await.unwrap();
+            let next = engine.find("TEST:NEXT", SearchReason::Initial);
+            let seen = async {
+                loop {
+                    let n = udp.recv(&mut datagram).await.unwrap();
+                    if searched(&datagram[..n]).unwrap() == ["TEST:NEXT"] {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = seen => (),
+                hit = next => panic!("nobody answers, found {hit:?}"),
+            }
+            let mut buf = Vec::new();
+            while !asked.is_empty() {
+                assert_ne!(sock.read_buf(&mut buf).await.unwrap(), 0);
+                while let Ok(Some((_, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    let frame: Vec<u8> = buf.drain(..n).collect();
+                    for name in searched(&frame).unwrap() {
+                        asked.remove(&name);
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(fact_budget::FACT_BUDGET, run)
+            .await
+            .expect("the search by UDP or one that was owed did not arrive");
     }
 
     /// pvxs pokes the search ring when a name server validates
@@ -7542,12 +7898,13 @@ mod tests {
     }
 
     /// A name-server circuit is an ordinary pvxs Connection: a mid-stream
-    /// CONNECTION_VALIDATION is answered (clientconn.cpp:215-288) and the
-    /// CONNECTION_VALIDATED after it pokes the searches (:315-318).
+    /// CONNECTION_VALIDATION is answered (clientconn.cpp:215-288), and the
+    /// CONNECTION_VALIDATED after it is no new login: the searches pending
+    /// are owed once per circuit.
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
     // suite (hand-built test runtime, mock TCP name server).
     #[tokio::test]
-    async fn a_name_server_answers_a_mid_stream_validation_and_pokes() {
+    async fn a_name_server_answers_a_mid_stream_validation_and_logs_in_once() {
         use crate::client_native::server_conn::tests::{
             read_validation_reply, validated, validation_request,
         };
@@ -7555,8 +7912,8 @@ mod tests {
         let ns_addr = listener.local_addr().unwrap();
         let (_search_tx, mut search_rx) = our_mpsc::channel(4);
         let (response_tx, _response_rx) = our_mpsc::channel(4);
-        let (ready_tx, mut ready_rx) = our_mpsc::channel(1);
-        let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
@@ -7567,7 +7924,7 @@ mod tests {
             ns_addr,
             &mut search_rx,
             &response_tx,
-            &ready_tx,
+            &login_tx,
             &ready,
             &queued,
             &params,
@@ -7586,23 +7943,25 @@ mod tests {
             sock.write_all(&first).await.unwrap();
             assert_eq!(read_validation_reply(&mut sock).await, "anonymous");
             sock.write_all(&validated(&[0xFF])).await.unwrap();
-            ready_rx.recv().await.unwrap();
-            sock.write_all(&validation_request(&["ca"])).await.unwrap();
-            let auth =
-                tokio::time::timeout(Duration::from_secs(5), read_validation_reply(&mut sock))
-                    .await
-                    .expect("no reply to a mid-stream CONNECTION_VALIDATION");
-            sock.write_all(&validated(&[0xFF])).await.unwrap();
-            let poked = tokio::time::timeout(Duration::from_secs(5), ready_rx.recv())
-                .await
-                .is_ok();
-            (auth, poked)
+            let login = login_rx.recv().await.unwrap();
+            login.owed.send(Vec::new()).unwrap();
+            let mut auths = Vec::new();
+            for _ in 0..2 {
+                sock.write_all(&validation_request(&["ca"])).await.unwrap();
+                auths.push(read_validation_reply(&mut sock).await);
+                sock.write_all(&validated(&[0xFF])).await.unwrap();
+            }
+            (auths, login_rx.try_recv().is_ok())
         };
-        let (auth, poked) = tokio::select! {
-            r = server => r,
-            r = client => panic!("the name-server circuit ended: {r:?}"),
-        };
-        assert_eq!((auth.as_str(), poked), ("ca", true));
+        let (auths, again) = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::select! {
+                r = server => r,
+                r = client => panic!("the name-server circuit ended: {r:?}"),
+            }
+        })
+        .await
+        .expect("no reply to a mid-stream CONNECTION_VALIDATION");
+        assert_eq!((auths, again), (vec!["ca".to_string(); 2], false));
     }
 
     /// Runs `script` as a name server whose circuit has finished its first
@@ -7632,8 +7991,8 @@ mod tests {
         let ns_addr = listener.local_addr().unwrap();
         let (_search_tx, mut search_rx) = our_mpsc::channel(4);
         let (response_tx, response_rx) = our_mpsc::channel(4);
-        let (ready_tx, mut ready_rx) = our_mpsc::channel(1);
-        let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
@@ -7644,7 +8003,7 @@ mod tests {
             ns_addr,
             &mut search_rx,
             &response_tx,
-            &ready_tx,
+            &login_tx,
             &ready,
             &queued,
             &params,
@@ -7663,7 +8022,8 @@ mod tests {
             sock.write_all(&first).await.unwrap();
             assert_eq!(read_validation_reply(&mut sock).await, "anonymous");
             sock.write_all(&validated(&[0xFF])).await.unwrap();
-            ready_rx.recv().await.unwrap();
+            let login = login_rx.recv().await.unwrap();
+            login.owed.send(Vec::new()).unwrap();
             script(sock, response_rx).await
         };
         tokio::time::timeout(fact_budget::FACT_BUDGET, async {
@@ -7719,8 +8079,8 @@ mod tests {
 
         let (_search_tx, mut search_rx) = our_mpsc::channel(4);
         let (response_tx, mut response_rx) = our_mpsc::channel(4);
-        let (ready_tx, _ready_rx) = our_mpsc::channel(1);
-        let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
@@ -7731,7 +8091,7 @@ mod tests {
             ns_addr,
             &mut search_rx,
             &response_tx,
-            &ready_tx,
+            &login_tx,
             &ready,
             &queued,
             &params,
@@ -7750,6 +8110,8 @@ mod tests {
             sock.write_all(&first).await.unwrap();
             read_validation_reply(&mut sock).await;
             sock.write_all(&tail).await.unwrap();
+            let login = login_rx.recv().await.unwrap();
+            login.owed.send(Vec::new()).unwrap();
             let reply = response_rx.recv().await.expect("the engine's receiver");
             (sock, reply)
         };

@@ -2611,13 +2611,13 @@ impl ProcessVariable {
     pub fn set_with_origin(&self, new_value: EpicsValue, origin: u64) -> DbResult {
         let mut value = self.value.write();
         let new_value = self.fitted(&value, new_value)?;
-        *value = new_value.clone();
+        *value = new_value;
         self.current.store(true, Ordering::Release);
         // A plain value write carries no explicit alarm/time — revert to
         // the bare-PV default so a stale full-snapshot's metadata does
         // not linger on a value the client never stamped.
         *self.posted_meta.write() = PostedMeta::default();
-        self.notify_subscribers(new_value, origin);
+        self.notify_subscribers(&value, origin);
         Ok(())
     }
 
@@ -2694,7 +2694,7 @@ impl ProcessVariable {
         if !post.is_empty() {
             self.current.store(true, Ordering::Release);
         }
-        self.deliver(post, snapshot, 0, Posted::Stored);
+        self.deliver(&value, post, snapshot, 0, Posted::Stored);
         Ok(())
     }
 
@@ -2706,8 +2706,9 @@ impl ProcessVariable {
         mut snapshot: Snapshot,
         post: crate::server::recgbl::EventMask,
     ) -> DbResult {
-        snapshot.value = self.fitted(&self.value.read(), snapshot.value)?;
-        self.deliver(post, snapshot, 0, Posted::Alone);
+        let value = self.value.read();
+        snapshot.value = self.fitted(&value, snapshot.value)?;
+        self.deliver(&value, post, snapshot, 0, Posted::Alone);
         Ok(())
     }
 
@@ -2725,7 +2726,7 @@ impl ProcessVariable {
         }
         let post = EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY;
         let snapshot = self.snapshot_of(value.clone());
-        self.deliver_to(post, snapshot, 0, Posted::Stored, |sub| {
+        self.deliver_to(&value, post, snapshot, 0, Posted::Stored, |sub| {
             (sub.shows_metadata || sub.delivered_mask(EventMask::PROPERTY).is_some())
                 && sub.sink.report().npend == 0
         });
@@ -2734,12 +2735,13 @@ impl ProcessVariable {
 
     fn deliver(
         &self,
+        held: &EpicsValue,
         post: crate::server::recgbl::EventMask,
         snapshot: Snapshot,
         origin: u64,
         posted: Posted,
     ) {
-        self.deliver_to(post, snapshot, origin, posted, |_| true);
+        self.deliver_to(held, post, snapshot, origin, posted, |_| true);
     }
 
     /// Single delivery owner: emit `snapshot` to every live subscriber
@@ -2756,8 +2758,12 @@ impl ProcessVariable {
     /// by the caller (one timestamp per logical event); each subscriber gets
     /// a fixed field log of it, a wide value read at delivery only when it
     /// is the one the PV stores.
+    ///
+    /// `_held` is the caller's hold of [`Self::value`], from the event's place
+    /// to its last monitor: [`Self::disable_event`] waits for it.
     fn deliver_to(
         &self,
+        _held: &EpicsValue,
         post: crate::server::recgbl::EventMask,
         snapshot: Snapshot,
         origin: u64,
@@ -2833,6 +2839,7 @@ impl ProcessVariable {
         let snapshot = Snapshot::new(value.clone(), status, severity, now);
         // ALARM|LOG so DBE_LOG (archiver) subscribers receive alarm events.
         self.deliver(
+            &value,
             EventMask::ALARM | EventMask::LOG,
             snapshot,
             0,
@@ -2867,10 +2874,11 @@ impl ProcessVariable {
     /// `snapshot`, whose enum label is one of `metadata`'s. On `Err` the value
     /// has no conversion and the PV keeps the metadata it had.
     pub fn refresh_property(&self, metadata: PvMetadata, snapshot: Snapshot) -> DbResult {
-        let snapshot = self.fitted_with(&metadata, snapshot)?;
+        let value = self.value.read();
+        let snapshot = self.fitted_to(&value, &metadata, snapshot)?;
         self.set_metadata(metadata);
         let post = crate::server::recgbl::EventMask::PROPERTY;
-        self.deliver(post, snapshot, 0, Posted::Alone);
+        self.deliver(&value, post, snapshot, 0, Posted::Alone);
         Ok(())
     }
 
@@ -2881,9 +2889,18 @@ impl ProcessVariable {
     pub fn fitted_with(
         &self,
         metadata: &PvMetadata,
+        snapshot: Snapshot,
+    ) -> Result<Snapshot, DbStatus> {
+        self.fitted_to(&self.value.read(), metadata, snapshot)
+    }
+
+    fn fitted_to(
+        &self,
+        held: &EpicsValue,
+        metadata: &PvMetadata,
         mut snapshot: Snapshot,
     ) -> Result<Snapshot, DbStatus> {
-        let conversion = self.conversion(&self.value.read(), &snapshot.value);
+        let conversion = self.conversion(held, &snapshot.value);
         if let Some((to, shape)) = conversion {
             snapshot.value = put_converted(snapshot.value, to, shape, metadata.enums.as_ref())?;
         }
@@ -2892,11 +2909,12 @@ impl ProcessVariable {
 
     /// Notify all subscribers of a new value, tagged with the writer's
     /// `origin` (0 = untagged).
-    fn notify_subscribers(&self, value: EpicsValue, origin: u64) {
+    fn notify_subscribers(&self, value: &EpicsValue, origin: u64) {
         use crate::server::recgbl::EventMask;
-        let snapshot = Snapshot::new(value, 0, 0, crate::runtime::time::now_wall());
+        let snapshot = Snapshot::new(value.clone(), 0, 0, crate::runtime::time::now_wall());
         // VALUE|LOG so DBE_LOG (archiver) subscribers receive value events.
         self.deliver(
+            value,
             EventMask::VALUE | EventMask::LOG,
             snapshot,
             origin,
@@ -2986,12 +3004,9 @@ impl ProcessVariable {
         context: &DeliveryContext,
         filters: FilterChain,
     ) -> Result<EventReader, SubscribeRefused> {
-        // One value hold over the attach and the first event, so a
-        // `make_ready` either finds this monitor waiting or comes after it.
-        let value = self.value.read();
         let (sub, reader) = self.attach(user, sid, opening, context, filters)?;
         if opening.readable {
-            self.enable_held(&sub, &value);
+            self.enable(&sub);
         }
         Ok(reader)
     }
@@ -3007,7 +3022,7 @@ impl ProcessVariable {
         filters: FilterChain,
     ) -> Result<(Arc<Subscriber>, EventReader), SubscribeRefused> {
         let cap = user.subscriber_cap();
-        // Recursive: the callers attach under their own value hold.
+        // Recursive: a caller attaches under its own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
         let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
         let mut sub = Subscriber::new(sid, opening.data_type, opening.mask, sink);
@@ -3054,10 +3069,12 @@ impl ProcessVariable {
 
     /// The one place that gives a monitor its first event on a PV that
     /// [`Self::is_current`]. On another it is the post that makes it so, which
-    /// reaches the active ones in a write hold of `value`.
-    fn enable_held(&self, sub: &Subscriber, value: &EpicsValue) {
+    /// reaches the active ones in a write hold of `value`. A write hold here
+    /// too: a post under way in a read hold would reach the monitor as well.
+    fn enable(&self, sub: &Subscriber) {
+        let value = self.value.write();
         sub.set_active(true);
-        self.post_single_held(sub, value);
+        self.post_single_held(sub, &value);
     }
 
     /// [`Subscriber::post_read`] of the value for the subscriber holding
@@ -3088,9 +3105,8 @@ impl ProcessVariable {
     /// meanwhile, [`Self::make_ready`]'s among them, reaches the subscriber
     /// once.
     pub fn enable_event(&self, id: AttachId) {
-        let value = self.value.read();
         if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
-            self.enable_held(sub, &value);
+            self.enable(sub);
         }
     }
 
@@ -6633,6 +6649,171 @@ mod subscriber_list_consumer_tests {
             got.push(pv.delivered(&ev).value);
         }
         assert_eq!(got.last(), Some(&EpicsValue::Double(1.0)), "{got:?}");
+    }
+
+    /// Turns a monitor off and on again in the middle of a post, if the post
+    /// lets it.
+    struct TurnOther {
+        pv: std::sync::Weak<ProcessVariable>,
+        other: StdMutex<Option<AttachId>>,
+        from: StdMutex<Option<NonZeroU64>>,
+    }
+
+    impl SubscriptionFilter for TurnOther {
+        fn name(&self) -> &'static str {
+            "turn-other"
+        }
+        fn apply(&self, ev: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
+            let pv = self.pv.upgrade().unwrap();
+            if pv.value.try_write().is_some()
+                && let Some(other) = self.other.lock().unwrap().take()
+            {
+                *self.from.lock().unwrap() = Some(pv.disable_event(other));
+                pv.enable_event(other);
+            }
+            Some(ev)
+        }
+    }
+
+    /// Enables `other` in the middle of a post and keeps it from its first
+    /// value, for which it needs the metadata, until `posted`.
+    struct EnableOther {
+        pv: std::sync::Weak<ProcessVariable>,
+        other: StdMutex<Option<AttachId>>,
+        posted: Arc<std::sync::Barrier>,
+        enabling: StdMutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl SubscriptionFilter for EnableOther {
+        fn name(&self) -> &'static str {
+            "enable-other"
+        }
+        fn apply(&self, ev: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
+            let pv = self.pv.upgrade().unwrap();
+            if let Some(other) = self.other.lock().unwrap().take() {
+                let (holding, held) = std::sync::mpsc::channel();
+                let (keeper, posted) = (pv.clone(), self.posted.clone());
+                std::thread::spawn(move || {
+                    let _metadata = keeper.metadata.write();
+                    holding.send(()).unwrap();
+                    posted.wait();
+                });
+                held.recv().unwrap();
+                let enabled = pv.clone();
+                *self.enabling.lock().unwrap() =
+                    Some(std::thread::spawn(move || enabled.enable_event(other)));
+                let subs = pv.subscribers.load();
+                let other = subs.of(0).find(|sub| sub.id() == other).unwrap();
+                // No read hold is given while a write hold is waited for.
+                while !other.is_active() && pv.value.try_read().is_some() {
+                    std::thread::yield_now();
+                }
+            }
+            Some(ev)
+        }
+    }
+
+    /// A monitor enabled while metadata is posted gets the value once.
+    #[test]
+    fn a_monitor_enabled_during_a_post_starts_once() {
+        let pv = Arc::new(ProcessVariable::new("P", EpicsValue::Double(1.0)));
+        let enable = Arc::new(EnableOther {
+            pv: Arc::downgrade(&pv),
+            other: StdMutex::new(None),
+            posted: Arc::new(std::sync::Barrier::new(2)),
+            enabling: StdMutex::new(None),
+        });
+        let monitor = |readable, chain| {
+            let opening = MonitorOpening {
+                data_type: DbFieldType::Double,
+                mask: DBE_VALUE,
+                readable,
+                shows_metadata: true,
+            };
+            pv.open_monitor_on(&EventUser::new(), 1, opening, no_context(), chain)
+                .expect("a monitor")
+        };
+        let mut chain = FilterChain::new();
+        chain.push(enable.clone());
+        let (mut first, mut other) = (monitor(true, chain), monitor(false, FilterChain::new()));
+        assert!(first.try_recv().is_ok() && other.try_recv().is_err());
+
+        *enable.other.lock().unwrap() = Some(other.id());
+        assert!(pv.post_metadata());
+        enable.posted.wait();
+        let enabling = enable.enabling.lock().unwrap().take();
+        enabling.expect("enabled in the post").join().unwrap();
+        assert!(other.try_recv().is_ok(), "no value");
+        assert!(other.try_recv().is_err(), "the value twice");
+    }
+
+    /// A monitor that is turned off and on keeps the value it gets with that:
+    /// no post under way puts an event of an earlier place over it.
+    #[test]
+    fn a_post_under_way_replaces_nothing_a_monitor_was_enabled_with() {
+        use crate::server::recgbl::EventMask;
+        type Post = fn(&ProcessVariable, Snapshot);
+        let posts: [(&str, Post); 7] = [
+            ("set", |pv, now| pv.set(now.value).unwrap()),
+            ("set_snapshot", |pv, now| pv.set_snapshot(now).unwrap()),
+            ("post_snapshot", |pv, now| {
+                pv.post_snapshot(now, EventMask::PROPERTY).unwrap()
+            }),
+            ("post_property", |pv, now| {
+                crate::runtime::task::block_on_sync(pv.post_property(now))
+                    .unwrap()
+                    .unwrap()
+            }),
+            ("refresh_property", |pv, now| {
+                pv.refresh_property(PvMetadata::default(), now).unwrap()
+            }),
+            ("post_metadata", |pv, _| assert!(pv.post_metadata())),
+            ("post_alarm", |pv, _| pv.post_alarm(2, 3)),
+        ];
+        const ALL: u16 = DBE_VALUE | 2 | 4 | 8;
+        for value in [
+            EpicsValue::Double(1.0),
+            EpicsValue::String("1".into()),
+            EpicsValue::DoubleArray(vec![1.0; 3].into()),
+        ] {
+            for (name, post) in posts {
+                let case = format!("{name}, {value:?}");
+                let pv = Arc::new(ProcessVariable::new("P", value.clone()));
+                let turn = Arc::new(TurnOther {
+                    pv: Arc::downgrade(&pv),
+                    other: StdMutex::new(None),
+                    from: StdMutex::new(None),
+                });
+                let monitor = |chain| {
+                    let opening = MonitorOpening {
+                        data_type: value.db_field_type(),
+                        mask: ALL,
+                        readable: true,
+                        shows_metadata: true,
+                    };
+                    pv.open_monitor_on(&EventUser::new(), 1, opening, no_context(), chain)
+                        .expect("a monitor")
+                };
+                let mut chain = FilterChain::new();
+                chain.push(turn.clone());
+                let (mut first, mut other) = (monitor(chain), monitor(FilterChain::new()));
+                assert!(
+                    first.try_recv().is_ok() && other.try_recv().is_ok(),
+                    "{case}"
+                );
+
+                *turn.other.lock().unwrap() = Some(other.id());
+                post(
+                    &pv,
+                    Snapshot::new(value.clone(), 0, 0, std::time::SystemTime::now()),
+                );
+                let from = turn.from.lock().unwrap().take();
+                let told: Vec<_> = std::iter::from_fn(|| other.try_recv().ok())
+                    .filter(|event| event.place() >= from)
+                    .collect();
+                assert!(!told.is_empty(), "{case}: no value of now");
+            }
+        }
     }
 
     /// CANCEL: the removed monitor keeps its consumer's stream open until the

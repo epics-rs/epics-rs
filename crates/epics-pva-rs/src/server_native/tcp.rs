@@ -4561,8 +4561,8 @@ fn drain_source<T>(
     for _ in 0..held {
         match rx.try_recv() {
             Ok(ev) => accrue(ev),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
                 *source_open = false;
                 return false;
             }
@@ -17070,7 +17070,7 @@ mod tests {
     ) -> (
         ChannelTable,
         DynSource,
-        tokio::sync::mpsc::Sender<crate::server_native::RawMonitorEvent>,
+        mpsc::Sender<crate::server_native::RawMonitorEvent>,
     ) {
         pvx61_raw_channels_holding(sid, intro, 64)
     }
@@ -17083,10 +17083,9 @@ mod tests {
     ) -> (
         ChannelTable,
         DynSource,
-        tokio::sync::mpsc::Sender<crate::server_native::RawMonitorEvent>,
+        mpsc::Sender<crate::server_native::RawMonitorEvent>,
     ) {
-        let (raw_tx, raw_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::RawMonitorEvent>(cap);
+        let (raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(cap);
         let source: DynSource = Arc::new(RawSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -17181,7 +17180,7 @@ mod tests {
     /// `send` into a source channel, which must not wait on a client that
     /// cannot take a frame: the server drains a channel whatever its state.
     #[cfg(test)]
-    async fn pvx61_send_unblocked<T>(tx: &tokio::sync::mpsc::Sender<T>, value: T) {
+    async fn pvx61_send_unblocked<T>(tx: &mpsc::Sender<T>, value: T) {
         let sent = epics_base_rs::runtime::task::timeout(PVX61_WAIT, tx.send(value)).await;
         assert!(
             matches!(sent, Ok(Ok(()))),
@@ -17262,7 +17261,7 @@ mod tests {
         let order = ByteOrder::Little;
         let intro = three_field_intro();
         let ioid = 714u32;
-        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(8);
+        let (post, updates) = mpsc::channel::<PvField>(8);
         let chan: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -17627,7 +17626,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 713u32);
         let intro = three_field_intro();
-        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(4);
+        let (post, updates) = mpsc::channel::<PvField>(4);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -17846,7 +17845,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 714u32);
         let intro = three_field_intro();
-        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(64);
+        let (post, updates) = mpsc::channel::<PvField>(64);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18061,7 +18060,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 716u32);
         let intro = three_field_intro();
-        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(64);
+        let (post, updates) = mpsc::channel::<PvField>(64);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18159,7 +18158,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 715u32);
         let intro = three_field_intro();
-        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(64);
+        let (post, updates) = mpsc::channel::<PvField>(64);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18313,8 +18312,7 @@ mod tests {
             std::sync::Arc::new(|_pv| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
         let gate = AccessGate::required(cell.clone(), resolver);
 
-        let (_raw_tx, raw_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
+        let (_raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
         let flip = Arc::new(FlipRawSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18458,7 +18456,7 @@ mod tests {
             false
         }
         async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+            let (_tx, rx) = mpsc::channel(4);
             Some(rx.into())
         }
     }
@@ -19316,7 +19314,7 @@ mod tests {
             false
         }
         async fn subscribe(&self, _n: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            let (_tx, rx) = mpsc::channel(1);
             Some(rx.into())
         }
         fn notify_monitor_start(
@@ -24852,7 +24850,7 @@ mod tests {
         async fn subscribe(&self, _n: &[u8]) -> Option<MonitorStream<PvField>> {
             // Sender dropped immediately → receiver closed → the subscriber
             // loop sees end-of-stream and the task ends (source close).
-            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            let (_tx, rx) = mpsc::channel(1);
             Some(rx.into())
         }
         fn notify_monitor_start(
@@ -25033,8 +25031,7 @@ mod tests {
     async fn a_destroyed_monitor_sends_nothing_posted_before_it() {
         use std::future::Future;
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25097,7 +25094,7 @@ mod tests {
     /// A started MONITOR subscriber on a channel of the source's, run by hand
     /// with the writer queue it sends into.
     struct DrivenMonitor {
-        updates: Option<tokio::sync::mpsc::Sender<crate::server_native::MonitorUpdate>>,
+        updates: Option<mpsc::Sender<crate::server_native::MonitorUpdate>>,
         ctl: Arc<MonitorStartControl>,
         task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
         wire: TestRx,
@@ -25106,8 +25103,7 @@ mod tests {
     impl DrivenMonitor {
         async fn started() -> Self {
             let intro = three_field_intro();
-            let (updates, rx) =
-                tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+            let (updates, rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
             let src: DynSource = Arc::new(GatedQuietSource {
                 intro: intro.clone(),
                 gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25228,8 +25224,7 @@ mod tests {
     async fn starved_end(client: bool) -> Vec<Starved> {
         const NEXT: usize = 8;
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25487,8 +25482,7 @@ mod tests {
     async fn bfr12_gate_reaches_a_parked_monitor() {
         let intro = three_field_intro();
         let gate_log = Arc::new(parking_lot::Mutex::new(Vec::<bool>::new()));
-        let (keep_tx, keep_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(4);
+        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(4);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: gate_log.clone(),
@@ -25554,12 +25548,8 @@ mod tests {
     #[derive(Clone)]
     struct QuietRawSource {
         quiet: GatedQuietSource,
-        _raw_keepalive: Arc<tokio::sync::mpsc::Sender<crate::server_native::RawMonitorEvent>>,
-        raw: Arc<
-            parking_lot::Mutex<
-                Option<tokio::sync::mpsc::Receiver<crate::server_native::RawMonitorEvent>>,
-            >,
-        >,
+        _raw_keepalive: Arc<mpsc::Sender<crate::server_native::RawMonitorEvent>>,
+        raw: Arc<parking_lot::Mutex<Option<mpsc::Receiver<crate::server_native::RawMonitorEvent>>>>,
     }
     impl crate::server_native::source::ChannelSource for QuietRawSource {
         fn list_pvs(&self) -> Vec<RecordName> {
@@ -25653,8 +25643,7 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn a_closed_exec_watch_ends_a_decoded_subscriber() {
-        let (keep_tx, keep_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(4);
+        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(4);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: three_field_intro(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25666,10 +25655,8 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn a_closed_exec_watch_ends_a_raw_subscriber() {
-        let (keep_tx, keep_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(4);
-        let (raw_tx, raw_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::RawMonitorEvent>(4);
+        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(4);
+        let (raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(4);
         let src: DynSource = Arc::new(QuietRawSource {
             quiet: GatedQuietSource {
                 intro: three_field_intro(),
@@ -25787,8 +25774,7 @@ mod tests {
         let logged = Arc::new(Mutex::new(Vec::new()));
 
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) =
-            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -33969,7 +33955,7 @@ mod hosted_subscriber_tests {
     /// posts to, counting the GETs, and the PUTs and RPCs, that reach it.
     #[derive(Default)]
     struct Stalls {
-        posts: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<PvField>>>,
+        posts: std::sync::Mutex<Option<mpsc::Sender<PvField>>>,
         gets: std::sync::atomic::AtomicUsize,
         served: std::sync::atomic::AtomicUsize,
     }
@@ -33983,7 +33969,7 @@ mod hosted_subscriber_tests {
 
         /// [`Self::post`], unless the subscription is gone.
         fn post_unless_gone(&self, len: usize) {
-            use tokio::sync::mpsc::error::TrySendError;
+            use mpsc::error::TrySendError;
             let posts = self.posts.lock().unwrap();
             match posts.as_ref().expect("subscribed").try_send(nt_array(len)) {
                 Ok(()) | Err(TrySendError::Closed(_)) => {}
@@ -34046,7 +34032,7 @@ mod hosted_subscriber_tests {
             true
         }
         async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = mpsc::channel(4);
             *self.posts.lock().unwrap() = Some(tx);
             Some(rx.into())
         }
@@ -35006,6 +34992,47 @@ mod hosted_subscriber_tests {
             assert_eq!(stuck.seen_through_echo(), [Seen::Update, Seen::Echo]);
         }
 
+        /// A source fills its stream while the client reads nothing, and posts
+        /// on as the client reads again: the updates come in the order of the
+        /// posts, and the last one comes. Each is as many doubles as its number.
+        fn a_full_stream_keeps_its_order_and_its_last_update(
+            serve: fn(Arc<Stalls>, PvaServerConfig) -> (Server, TcpStream),
+        ) {
+            use mpsc::error::TrySendError;
+            let mut stuck = Stuck::new(serve);
+            stuck
+                .stream
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .unwrap();
+            let posts = stuck.source.posts.lock().unwrap().clone();
+            let posts = posts.expect("subscribed");
+            let full = (1..4096)
+                .find(|&n| matches!(posts.try_send(nt_array(n)), Err(TrySendError::Full(_))))
+                .expect("the stream fills");
+            let last = full + 100;
+            let poster = std::thread::spawn(move || {
+                for n in full..=last {
+                    posts.blocking_send(nt_array(n)).expect("subscribed");
+                }
+            });
+            let mut body = vec![0u8; std::mem::take(&mut stuck.rest)];
+            stuck
+                .stream
+                .read_exact(&mut body)
+                .expect("the stuck update");
+            let mut seen = vec![0];
+            while !seen.contains(&last) {
+                let (hdr, body) = read_frame(&mut stuck.stream);
+                if hdr.command == Command::Monitor.code() && !hdr.flags.is_control() {
+                    // Beside its doubles an update has 9 to 14 bytes.
+                    seen.push((body.len() - 9) / 8);
+                }
+            }
+            assert!(seen.is_sorted_by(|a, b| a < b), "{seen:?}");
+            assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
+            poster.join().expect("every post is taken");
+        }
+
         /// Each way a client ends or pauses a monitor, whether it is the
         /// latter, and the reply of its own it gets.
         fn ends() -> [(
@@ -35172,6 +35199,24 @@ mod hosted_subscriber_tests {
         #[test]
         fn every_end_is_answered_past_a_stuck_writer_on_the_reactor_driver() {
             every_end_is_answered_past_a_stuck_writer(reactor_serve);
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_full_stream_keeps_its_order_and_its_last_update_on_the_tokio_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(tokio_serve);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_full_stream_keeps_its_order_and_its_last_update_on_the_reactor_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(reactor_serve);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_full_stream_keeps_its_order_and_its_last_update_on_the_blocking_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(blocking_serve);
         }
 
         #[cfg(tokio_backend)]

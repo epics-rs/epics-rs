@@ -184,8 +184,8 @@ async fn gateway_monitor_fans_out_to_two_clients() {
     let c1 = gw.client_config();
     let c2 = gw.client_config();
 
-    let (tx1, mut rx1) = tokio::sync::mpsc::channel::<f64>(8);
-    let (tx2, mut rx2) = tokio::sync::mpsc::channel::<f64>(8);
+    let (tx1, mut rx1) = epics_base_rs::runtime::sync::mpsc::channel::<f64>(8);
+    let (tx2, mut rx2) = epics_base_rs::runtime::sync::mpsc::channel::<f64>(8);
 
     let h1 = tokio::spawn(async move {
         let _ = c1
@@ -370,7 +370,10 @@ fn scalar_double(field: &PvField) -> Option<f64> {
     }
 }
 
-async fn recv_within(rx: &mut tokio::sync::mpsc::Receiver<f64>, timeout: Duration) -> Option<f64> {
+async fn recv_within(
+    rx: &mut epics_base_rs::runtime::sync::mpsc::Receiver<f64>,
+    timeout: Duration,
+) -> Option<f64> {
     tokio::time::timeout(timeout, rx.recv())
         .await
         .ok()
@@ -454,7 +457,7 @@ async fn gateway_control_prefix_cache_size() {
     // touches the subscription-keyed monitor cache, only a monitor
     // inserts a cache entry. Keep the subscription alive across the read.
     let mon = gw.client_config();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<f64>(8);
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel::<f64>(8);
     let mon_task = tokio::spawn(async move {
         let _ = mon
             .pvmonitor_events(
@@ -926,7 +929,7 @@ async fn a_default_request_monitor_shares_the_prefetched_upstream_monitor() {
     pvxs_default
         .fields
         .push(("field".into(), PvField::Structure(PvStructure::new(""))));
-    let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut updates) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let downstream = gw.client_config();
     let _monitor = downstream
         .pvmonitor_raw_frames_handle_with_request(
@@ -970,7 +973,7 @@ async fn reads_use_the_gateway_identity_and_puts_the_peer_account() {
         .timeout(FACT_BUDGET)
         .build();
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<f64>(16);
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel::<f64>(16);
     let monitor = alice.clone();
     let h = tokio::spawn(async move {
         let _ = monitor
@@ -1375,7 +1378,7 @@ async fn an_alarm_only_put_reaches_the_upstream_without_a_value() {
 
     let pv = SharedPV::new();
     pv.open(desc(), reading(42.0, 0, "")).unwrap();
-    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut arrived) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     pv.on_put(move |_, put| {
         let marked: Vec<&str> = ["value", "alarm.severity", "alarm.status", "alarm.message"]
             .into_iter()
@@ -1425,7 +1428,7 @@ async fn an_alarm_only_put_reaches_the_upstream_without_a_value() {
 
 /// An upstream enum with a tag beside it that refuses every read and takes
 /// every put, handing on the leaves each one marks.
-struct UnreadableUpstream(tokio::sync::mpsc::UnboundedSender<Vec<&'static str>>);
+struct UnreadableUpstream(epics_base_rs::runtime::sync::mpsc::UnboundedSender<Vec<&'static str>>);
 
 impl UnreadableUpstream {
     const PV: &'static str = "GW:UNREADABLE:PV";
@@ -1506,7 +1509,7 @@ impl ChannelSource for UnreadableUpstream {
 async fn a_put_to_an_unreadable_upstream_writes_only_what_its_client_sent() {
     use epics_base_rs::server::access_security::parse_acf;
     const PV: &str = UnreadableUpstream::PV;
-    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut arrived) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (_us, us_addr) = spawn_upstream_source(UnreadableUpstream(sent));
     let upstream = PvaClient::builder()
         .server_addr(us_addr)
@@ -2192,8 +2195,8 @@ async fn br_99_decoded_monitor_gets_finish_on_upstream_descriptor_change() {
 
     // Each monitor signals once it observes a subscription boundary
     // (`Finished`, or `Disconnected` as a fallback boundary shape).
-    let (fin_raw_tx, mut fin_raw_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let (fin_pipe_tx, mut fin_pipe_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (fin_raw_tx, mut fin_raw_rx) = epics_base_rs::runtime::sync::mpsc::channel::<()>(1);
+    let (fin_pipe_tx, mut fin_pipe_rx) = epics_base_rs::runtime::sync::mpsc::channel::<()>(1);
     let seen_raw = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
     let seen_pipe = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
     let (raw_cb, pipe_cb) = (seen_raw.clone(), seen_pipe.clone());
@@ -2309,7 +2312,7 @@ async fn gw_plain_upstream_loss_revokes_the_cached_value() {
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
     let c = gw.client_config();
 
-    let (left_tx, mut left_rx) = tokio::sync::mpsc::channel::<MonitorEvent>(1);
+    let (left_tx, mut left_rx) = epics_base_rs::runtime::sync::mpsc::channel::<MonitorEvent>(1);
     let seen = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
     let seen_cb = seen.clone();
     // `field(value)` is the full mask for this single-field PV and carries no
@@ -3046,7 +3049,7 @@ struct MarkedMonitorSource {
     // Keeps the update streams alive (never posts) so the upstream monitor
     // does not FINISH out from under the gateway.
     updates: std::sync::Mutex<
-        Vec<tokio::sync::mpsc::Sender<epics_pva_rs::server_native::MonitorUpdate>>,
+        Vec<epics_base_rs::runtime::sync::mpsc::Sender<epics_pva_rs::server_native::MonitorUpdate>>,
     >,
 }
 
@@ -3084,7 +3087,7 @@ impl ChannelSource for MarkedMonitorSource {
     ) -> Option<
         epics_pva_rs::server_native::MonitorStream<epics_pva_rs::server_native::MonitorUpdate>,
     > {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
         self.updates.lock().unwrap().push(tx);
         Some(epics_pva_rs::server_native::MonitorStream::Channel(rx))
     }
@@ -3226,7 +3229,7 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
     let client = gw.client_config();
-    let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut edges) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (up, down) = (tx.clone(), tx);
     let _watch = client
         .connect(PV)
@@ -3323,7 +3326,7 @@ impl CuttableProxy {
 /// reports each on `seen`.
 struct SwallowingUpstream {
     puts: Arc<std::sync::atomic::AtomicUsize>,
-    seen: tokio::sync::mpsc::UnboundedSender<()>,
+    seen: epics_base_rs::runtime::sync::mpsc::UnboundedSender<()>,
 }
 
 impl SwallowingUpstream {
@@ -3332,7 +3335,7 @@ impl SwallowingUpstream {
 
 struct SwallowingPut {
     puts: Arc<std::sync::atomic::AtomicUsize>,
-    seen: tokio::sync::mpsc::UnboundedSender<()>,
+    seen: epics_base_rs::runtime::sync::mpsc::UnboundedSender<()>,
 }
 
 impl epics_pva_rs::server_native::PutSink for SwallowingPut {
@@ -3410,7 +3413,7 @@ impl ChannelSource for SwallowingUpstream {
 /// audit row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_abandoned_before_its_reply_is_audited() {
-    let (seen, mut data) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut data) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (_us, us_addr) = spawn_upstream_source(SwallowingUpstream {
         puts: Default::default(),
         seen,
@@ -3421,7 +3424,7 @@ async fn a_put_abandoned_before_its_reply_is_audited() {
             .timeout(FACT_BUDGET)
             .build(),
     );
-    let (row, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let (row, mut rows) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let mut cfg = gateway_cfg(upstream_client);
     cfg.audit = Some(Arc::new(epics_bridge_rs::pva_gateway::ClosureAudit(
         move |ev| {
@@ -3464,7 +3467,7 @@ async fn a_put_abandoned_before_its_reply_is_audited() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_lost_after_its_data_went_out_is_not_retried() {
     let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (seen, mut data) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut data) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (_us, us_addr) = spawn_upstream_source(SwallowingUpstream {
         puts: puts.clone(),
         seen,
@@ -3560,7 +3563,7 @@ async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
     let read = client.pvget("GW:LONG:PV").await.expect("GET");
     assert_eq!(elements(&read), Some(PAST_A_SERVERS_CEILING));
 
-    let (seen, mut values) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut values) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = client.clone();
     tokio::spawn(async move {
         monitor
@@ -3727,9 +3730,9 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
 /// An upstream that records the pvRequest of every PUT, RPC and MONITOR it
 /// is opened with.
 struct RecordingUpstream {
-    seen: tokio::sync::mpsc::UnboundedSender<Option<PvRequest>>,
+    seen: epics_base_rs::runtime::sync::mpsc::UnboundedSender<Option<PvRequest>>,
     /// Keeps each monitor's stream open.
-    posts: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<PvField>>>,
+    posts: std::sync::Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<PvField>>>,
 }
 
 impl RecordingUpstream {
@@ -3793,7 +3796,7 @@ impl ChannelSource for RecordingUpstream {
         _: epics_pva_rs::server_native::source::MonitorOptions,
     ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
         self.saw(&ctx);
-        let (post, posts) = tokio::sync::mpsc::channel(1);
+        let (post, posts) = epics_base_rs::runtime::sync::mpsc::channel(1);
         self.posts.lock().unwrap().push(post);
         Some(epics_pva_rs::server_native::MonitorStream::Channel(posts))
     }
@@ -3825,7 +3828,7 @@ async fn a_union_in_a_request_reaches_the_upstream() {
             value,
         })
     };
-    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (_us, us_addr) = spawn_upstream_source(RecordingUpstream {
         seen: seen_tx,
         posts: Default::default(),
@@ -3972,7 +3975,7 @@ async fn a_request_reaches_the_upstream_under_the_type_it_came_with() {
         );
         PvRequest::typed(desc.clone(), picking(PvField::Structure(pick)))
     };
-    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (_us, us_addr) = spawn_upstream_source(RecordingUpstream {
         seen: seen_tx,
         posts: Default::default(),
@@ -4409,9 +4412,9 @@ async fn monitoring(
 ) -> (
     PvaClient,
     tokio::task::JoinHandle<epics_pva_rs::PvaResult<()>>,
-    tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+    epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<MonitorEvent>,
 ) {
-    let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, mut events) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let client = gw.client_config();
     let monitoring = client.clone();
     let monitor = tokio::spawn(async move {
@@ -4437,7 +4440,7 @@ async fn monitoring(
 async fn assert_denied(
     name: &str,
     monitor: tokio::task::JoinHandle<epics_pva_rs::PvaResult<()>>,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+    mut events: epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<MonitorEvent>,
 ) {
     let end = tokio::time::timeout(FACT_BUDGET, monitor)
         .await
@@ -4690,7 +4693,7 @@ impl ChannelSource for MonitorSetupSource {
                 "monitor refused upstream",
             ))),
             MonitorSetup::FinishedAtOnce => {
-                let (_ended, updates) = tokio::sync::mpsc::channel(1);
+                let (_ended, updates) = epics_base_rs::runtime::sync::mpsc::channel(1);
                 Ok(Some(
                     epics_pva_rs::server_native::source::SubscriptionSeed {
                         initial: None,
@@ -4945,12 +4948,12 @@ const SILENT_RPC: &str = "GW:RPC:SILENT";
 /// `answer` lets it, and whose `GW:RPC:SILENT` never answers.
 fn rpc_upstream() -> (
     PvaServer,
-    tokio::sync::mpsc::UnboundedReceiver<()>,
+    epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<()>,
     Arc<tokio::sync::Notify>,
 ) {
     let source = SharedSource::new();
     let answer = Arc::new(tokio::sync::Notify::new());
-    let (called, calls) = tokio::sync::mpsc::unbounded_channel();
+    let (called, calls) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let slow = SharedPV::new();
     slow.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
     let answered = answer.clone();
@@ -4977,7 +4980,7 @@ fn rpc_upstream() -> (
 async fn a_gateway_audits_the_operations_its_sink_asks_for() {
     use epics_bridge_rs::pva_gateway::{AuditEvent, AuditEventKind, AuditSink};
 
-    struct GetsAndRpcs(tokio::sync::mpsc::UnboundedSender<AuditEvent>);
+    struct GetsAndRpcs(epics_base_rs::runtime::sync::mpsc::UnboundedSender<AuditEvent>);
     impl AuditSink for GetsAndRpcs {
         fn record(&self, event: AuditEvent) {
             let _ = self.0.send(event);
@@ -5001,7 +5004,7 @@ async fn a_gateway_audits_the_operations_its_sink_asks_for() {
                 .build(),
         )
     };
-    let (sent, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut rows) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let sink: Arc<dyn AuditSink> = Arc::new(GetsAndRpcs(sent));
 
     let mut cfg = gateway_cfg(upstream());
@@ -5146,12 +5149,15 @@ async fn an_rpc_on_an_upstream_that_never_connects_ends_at_rpc_timeout() {
 /// each RPC INIT a client sends over them.
 async fn rpc_init_recorder(
     upstream: SocketAddr,
-) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+) -> (
+    SocketAddr,
+    epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) {
     use epics_pva_rs::proto::Command;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (init, inits) = tokio::sync::mpsc::unbounded_channel();
+    let (init, inits) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((down, _)) = listener.accept().await {
             let init = init.clone();

@@ -3559,11 +3559,11 @@ impl Drop for ChannelCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
     use epics_pva_rs::proto::{BitSet, ByteOrder};
     use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
     #[cfg(tokio_backend)]
     use std::sync::atomic::AtomicUsize;
-    use tokio::sync::mpsc::error::TryRecvError;
 
     /// What a monitor's queue holds now.
     fn drain<T>(queue: &mut MonitorRing<T>) -> Vec<T> {
@@ -6010,7 +6010,7 @@ mod tests {
     struct CountedUpstream {
         open: UpstreamOpen,
         opens: Arc<AtomicUsize>,
-        streams: parking_lot::Mutex<Vec<tokio::sync::mpsc::Sender<MonitorUpdate>>>,
+        streams: parking_lot::Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<MonitorUpdate>>>,
     }
 
     #[cfg(tokio_backend)]
@@ -6062,7 +6062,7 @@ mod tests {
                 | UpstreamOpen::UnansweredFirst => {}
                 UpstreamOpen::AfterRelease(release) => release.notified().await,
             }
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
             self.streams.lock().push(tx);
             Ok(Some(
                 epics_pva_rs::server_native::source::SubscriptionSeed {

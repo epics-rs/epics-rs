@@ -28,9 +28,9 @@ use std::sync::{
 };
 
 use epics_base_rs::runtime::background::facility;
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use super::update_queue::{Posted, QueueBudget, UpdateQueue, held_bytes};
@@ -596,7 +596,7 @@ impl<T> MonitorRing<T> {
     /// discipline that *does* carry over is the one above: one lock acquisition,
     /// items examined before the closed flag.
     ///
-    /// The error type is `tokio::sync::mpsc::error::TryRecvError` rather than a
+    /// The error type is our channel's `TryRecvError` rather than a
     /// private mirror so that a consumer polling this ring and a consumer polling
     /// an mpsc-backed monitor stream read identically — the server's existing
     /// drain idiom (`tcp.rs:2245`, `while let Ok(e) = rx.try_recv()`) works over

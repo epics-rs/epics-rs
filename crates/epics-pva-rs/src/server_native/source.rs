@@ -5,12 +5,12 @@
 
 use epics_base_rs::error::CaError;
 use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use epics_base_rs::server::database::{ClientPutStarted, PvDatabase};
 use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::update_queue::{QueueBudget, held_bytes};
 use crate::proto::{MessageType, Status};
@@ -2685,7 +2685,7 @@ pub enum MonitorStream<T> {
     /// `doPost`) whether or not the client can take a frame, so a client that
     /// stopped the monitor never holds the producer up and gets the newest
     /// value.
-    Channel(tokio::sync::mpsc::Receiver<T>),
+    Channel(mpsc::Receiver<T>),
     /// A `SharedPV` monitor ring, consumed directly. Squash-to-tail
     /// (pvxs `servermon.cpp:283-286`) lives in the ring itself, so serving it
     /// through here preserves the exact queue semantics the bridge task
@@ -2732,7 +2732,7 @@ pub enum MonitorStream<T> {
 pub struct PlainMonitor(PlainMonitorKind);
 
 enum PlainMonitorKind {
-    Channel(tokio::sync::mpsc::Receiver<PvField>),
+    Channel(mpsc::Receiver<PvField>),
     Ring(crate::server_native::shared_pv::MonitorRing<PvField>),
     Upstream(UpstreamMonitor<PvField>),
 }
@@ -3085,8 +3085,8 @@ impl MonitorStream<PvField> {
 /// A source that produces `T` on a channel serves it as is, and the server
 /// keeps the op's squashing queue for it ([`MonitorStream::Channel`]) — this
 /// is what turns the ~60 existing `Some(rx)` returns into `Some(rx.into())`.
-impl<T> From<tokio::sync::mpsc::Receiver<T>> for MonitorStream<T> {
-    fn from(rx: tokio::sync::mpsc::Receiver<T>) -> Self {
+impl<T> From<mpsc::Receiver<T>> for MonitorStream<T> {
+    fn from(rx: mpsc::Receiver<T>) -> Self {
         Self::Channel(rx)
     }
 }
@@ -3450,7 +3450,7 @@ impl<T> SubscriptionSeed<T> {
                     break;
                 };
                 if let Some(last) = fold(seed, update) {
-                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let (tx, rx) = mpsc::channel(1);
                     let _ = tx.try_send(last);
                     (initial, updates) = (None, MonitorStream::Channel(rx));
                     break;
@@ -4586,8 +4586,8 @@ mod tests {
     struct PostsDuringRead {
         posts: Vec<Post>,
         read: Option<(i32, i32)>,
-        decoded: Mutex<Option<tokio::sync::mpsc::Sender<MonitorUpdate>>>,
-        raw: Mutex<Option<tokio::sync::mpsc::Sender<RawMonitorEvent>>>,
+        decoded: Mutex<Option<mpsc::Sender<MonitorUpdate>>>,
+        raw: Mutex<Option<mpsc::Sender<RawMonitorEvent>>>,
     }
 
     impl PostsDuringRead {
@@ -4674,12 +4674,12 @@ mod tests {
             _ctx: ChannelContext,
             _opts: MonitorOptions,
         ) -> Option<MonitorStream<MonitorUpdate>> {
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let (tx, rx) = mpsc::channel(8);
             *self.decoded.lock().unwrap() = Some(tx);
             Some(rx.into())
         }
         async fn subscribe_raw(&self, _n: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let (tx, rx) = mpsc::channel(8);
             *self.raw.lock().unwrap() = Some(tx);
             Some(rx.into())
         }

@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 use epics_base_rs::types::RecordName;
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use super::blocking::tests::isolated_config;
 use super::crossed_exec::op;

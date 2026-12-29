@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure};
 use epics_pva_rs::server_native::source::OpError;

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use crate::channel_shape::{ChannelShape, ChannelValue};
 use crate::nt::NTScalar;
@@ -7789,7 +7789,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     /// drain a monitor without a reactor.
     #[epics_macros_rs::epics_test]
     async fn the_upstream_seed_is_the_first_item_and_needs_no_await() {
-        use tokio::sync::mpsc::error::TryRecvError;
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 
         let db = Arc::new(PvDatabase::new());
         db.add_pv("SEED:MON", EpicsValue::Double(7.0))
@@ -7938,8 +7938,8 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     /// monitor, which is why the mapping is spelled once in `from_queue_err`.
     #[epics_macros_rs::epics_test]
     async fn an_idle_record_monitor_is_empty_not_disconnected() {
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
         use epics_base_rs::server::records::ai::AiRecord;
-        use tokio::sync::mpsc::error::TryRecvError;
 
         let db = Arc::new(PvDatabase::new());
         db.add_record("AI:IDLE", Box::new(AiRecord::new(0.0)))
@@ -8994,7 +8994,7 @@ ASG(PLAIN) {
     /// involved in the alarm-only one staying empty.
     #[epics_macros_rs::epics_test]
     async fn a_dbe_alarm_monitor_is_not_woken_by_a_value_only_post() {
-        use tokio::sync::mpsc::error::TryRecvError;
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 
         let db = ai_db("AI:DBEALARM").await;
         let source = PvDatabaseSource::new(db.clone());

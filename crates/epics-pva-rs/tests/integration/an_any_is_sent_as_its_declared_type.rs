@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
@@ -21,7 +22,6 @@ use epics_pva_rs::server_native::{
 };
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 const DOUBLE: FieldDesc = FieldDesc::Scalar(ScalarType::Double);
 

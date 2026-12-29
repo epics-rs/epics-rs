@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::time::deadline_from_now;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::{
     AccessChecked, AccessGate, AcfCell, AsgAslResolver, new_acf_cell, parse_acf,
 };
@@ -51,7 +52,7 @@ use epics_pva_rs::server_native::{
     MonitorStream, MonitorUpdate, OpError, PvaServer,
 };
 use fact_budget::{FACT_BUDGET, with_read_timeout};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 const PV: &str = "ORDER:PV";
 const RUNS: usize = 25;

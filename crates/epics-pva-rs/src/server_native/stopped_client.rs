@@ -8,12 +8,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::access_security::AccessChecked;
 use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use super::blocking::tests::isolated_config;
 use super::crossed_exec::op as op_frame;

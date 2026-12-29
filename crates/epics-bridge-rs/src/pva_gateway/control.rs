@@ -60,6 +60,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use epics_base_rs::runtime::offload::MAX_OFFLOAD_WORKERS;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::{AccessGate, AccessSecurityConfig, AsgAslResolver};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::nt::NTScalar;
@@ -69,7 +70,6 @@ use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelSource, MonitorOpen, MonitorOptions, MonitorStream,
     MonitorUpdate, OpError, RightsChanges, SubscriptionSeed, plain_monitor_updates,
 };
-use tokio::sync::mpsc;
 
 use super::error::GwResult;
 use super::lookups::{Caller, Lane};

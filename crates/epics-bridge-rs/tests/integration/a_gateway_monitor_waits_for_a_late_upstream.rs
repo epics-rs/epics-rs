@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::access_security::{AccessChecked, parse_acf};
 use epics_base_rs::types::RecordName;
@@ -27,7 +28,7 @@ use epics_pva_rs::server_native::{
     PvaServerConfig,
 };
 use fact_budget::FACT_BUDGET;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::pva_gateway::CuttableProxy;

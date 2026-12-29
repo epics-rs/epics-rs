@@ -4687,13 +4687,14 @@ impl Scene {
         self.settled(&r).await;
     }
 
-    /// On the way to 10.75 degrees; the program will stand in the first pass
-    /// behind that move until the sender is dropped. A late echo of the start can
-    /// make it pass there before.
+    /// `put` on the way to 10.75 degrees, so the look at the end of that move finds
+    /// it; the program will stand in the first pass behind it until the sender is
+    /// dropped. A late echo of the start can make it pass there before.
     async fn to_be_held_behind_the_move(
         &self,
         r: &Rig,
         hold: &Mutex<Option<Hold>>,
+        put: impl Future<Output = ()>,
     ) -> std::sync::mpsc::Sender<()> {
         let mut go = self.hold(r, hold, "waitForCmndReady");
         self.request(r, 10.75).await;
@@ -4703,10 +4704,15 @@ impl Scene {
             })
             .await;
             if self.at(r) > 10.2 {
-                return go;
+                break;
             }
             go = self.hold(r, hold, "waitForCmndReady");
         }
+        put.await;
+        if r.f(&self.first("DMOV")) == 1.0 {
+            another_round(8);
+        }
+        go
     }
 
     /// The program is past the end of the move, in the way to what waits.
@@ -4714,8 +4720,8 @@ impl Scene {
     async fn a_stop_behind_the_move(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
         let e = self.energy(&r, 10.5);
-        let go = self.to_be_held_behind_the_move(&r, &hold).await;
-        r.put(self.prog.e, e).await;
+        let put = r.put(self.prog.e, e);
+        let go = self.to_be_held_behind_the_move(&r, &hold, put).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
@@ -4772,8 +4778,8 @@ impl Scene {
             .await
             .unwrap();
         let e = self.energy(&r, 10.5);
-        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
-        r.put(older.0, older.1).await;
+        let put = r.put(older.0, older.1);
+        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold, put).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         let [first, .., last] = self.prog.motors else {
@@ -4913,8 +4919,8 @@ impl Scene {
     async fn a_stop_behind_a_request_never_told(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
         let e = self.energy(&r, 10.5);
-        let go = self.to_be_held_behind_the_move(&r, &hold).await;
-        self.type_untold(&r, e).await;
+        let put = self.type_untold(&r, e);
+        let go = self.to_be_held_behind_the_move(&r, &hold, put).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
@@ -4983,7 +4989,7 @@ impl Scene {
     /// The same before the program is back from the move.
     async fn a_request_behind_a_stop_behind_the_move(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
-        let go = self.to_be_held_behind_the_move(&r, &hold).await;
+        let go = self.to_be_held_behind_the_move(&r, &hold, async {}).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop_all(&r).await;
@@ -4999,9 +5005,9 @@ impl Scene {
     /// The same behind the pass that shows an energy which a STOP held.
     async fn a_request_behind_a_stop_behind_a_held_one(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
-        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
         let (waits, e) = (self.energy(&r, 11.0), self.energy(&r, 10.5));
-        r.put(self.prog.e, waits).await;
+        let put = r.put(self.prog.e, waits);
+        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold, put).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
@@ -5047,8 +5053,8 @@ impl Scene {
         let soft = std::ptr::eq(self.prog, &SOFT);
         let lambda_rests = |r: &Rig| !soft || r.f("M:m:Lambda.DMOV") == 1.0;
         let behind_the_move = loop {
-            let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
-            r.put(self.prog.e, held).await;
+            let put = r.put(self.prog.e, held);
+            let behind_the_move = self.to_be_held_behind_the_move(&r, &hold, put).await;
             r.until("the move over", |_| hold.lock().unwrap().is_none())
                 .await;
             r.until("Lambda at rest, or in the next move", |r| {

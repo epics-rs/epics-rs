@@ -470,7 +470,7 @@ pub fn record_channel_read(
 
 pub fn get_full_snapshot(db: &PvDatabase, target: &ChannelTarget) -> Option<Snapshot> {
     match target {
-        ChannelTarget::SimplePv(pv) => Some(pv.snapshot()),
+        ChannelTarget::SimplePv(pv) => Some(pv.posted()),
         // `PvDatabase`, not the record: a link-backed field's units/precision/
         // limits live on the LINK TARGET's record, and only the database can
         // take that second lock. Holds no lock on entry, which is that call's

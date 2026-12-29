@@ -209,7 +209,8 @@ fn circuit(near: TcpStream, server: u16, on: &Arc<Mutex<State>>) {
         return;
     };
     let far = TcpStream::connect((HOST, server)).unwrap();
-    near.set_nodelay(true).unwrap();
+    // Refused on macOS once the client has reset it; `asks` sees its end.
+    let _ = near.set_nodelay(true);
     far.set_nodelay(true).unwrap();
     circuits.extend([near.try_clone().unwrap(), far.try_clone().unwrap()]);
     let names = Arc::<Mutex<Names>>::default();

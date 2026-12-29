@@ -58,7 +58,7 @@
 //! marked leaf sets unioned (pvxs's monitor FIFO squash). A post never
 //! blocks, so one slow subscriber cannot stall the drain for other groups.
 
-// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::BTreeSet;
@@ -392,6 +392,69 @@ mod tests {
             v.map(|(_, f)| f),
             Some(&PvField::Scalar(ScalarValue::Double(5.0)))
         );
+        mon.stop().await;
+        wait_drain_stopped(&pump).await;
+    }
+
+    /// An array member's posts share one waiting entry, read at delivery: the
+    /// member's alarm is that of the value beside it. The one drain waits for
+    /// another group's record, so both posts are in the entry when it reads.
+    #[tokio::test]
+    async fn a_waiting_array_member_has_the_alarm_of_its_value() {
+        use epics_base_rs::server::recgbl::alarm_status::HIHI_ALARM;
+        use epics_base_rs::server::record::AlarmSeverity;
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::{DbFieldType, EpicsValue};
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let (db, before) = one_member_group("TW:FIRST", "TW:a").await;
+        let wave = WaveformRecord::new(4, DbFieldType::Double);
+        db.add_record("TW:w", Box::new(wave)).await.unwrap();
+        let cfg = r#"{ "TW:GRP": {
+            "w": {"+type": "scalar", "+channel": "TW:w.VAL"}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let pump = GroupPump::new();
+        let mut first = GroupMonitor::new(db.clone(), before).with_pump(pump.clone());
+        first.start().await.expect("start");
+        let mut mon = GroupMonitor::new(db.clone(), def).with_pump(pump.clone());
+        mon.start().await.expect("start");
+        {
+            let held = db.get_record("TW:a").unwrap();
+            let mut held = held.write();
+            held.notify_field("VAL", EventMask::VALUE);
+            let wave = db.get_record("TW:w").unwrap();
+            wave.write().notify_field("VAL", EventMask::PROPERTY);
+            for (value, stat, sevr) in [
+                (9.0, HIHI_ALARM, AlarmSeverity::Major),
+                (2.0, 0, AlarmSeverity::NoAlarm),
+            ] {
+                let mut wave = wave.write();
+                (wave.common.stat, wave.common.sevr) = (stat, sevr);
+                let value = EpicsValue::DoubleArray(vec![value].into());
+                wave.record.put_field("VAL", value).unwrap();
+                wave.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
+            }
+        }
+        let polled = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.poll())
+            .await
+            .expect("the posts are delivered")
+            .expect("update");
+        let Some(PvField::Structure(w)) = polled.value.get_field("w") else {
+            panic!("no NTScalarArray in {:?}", polled.value);
+        };
+        let Some(PvField::ScalarArrayTyped(value)) = w.get_field("value") else {
+            panic!("no array in {w:?}");
+        };
+        assert_eq!(value.get(0), Some(ScalarValue::Double(2.0)));
+        let Some(PvField::Structure(alarm)) = w.get_field("alarm") else {
+            panic!("no alarm in {w:?}");
+        };
+        assert_eq!(
+            alarm.get_field("severity"),
+            Some(&PvField::Scalar(ScalarValue::Int(0)))
+        );
+        first.stop().await;
         mon.stop().await;
         wait_drain_stopped(&pump).await;
     }

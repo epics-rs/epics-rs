@@ -1064,7 +1064,7 @@ mod tests {
             let server = TcpListener::bind("127.0.0.1:0").expect("log server");
             let client = LogClient::create(server.local_addr().expect("addr"))
                 .expect("the client must start");
-            let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            let peer = accept_within(&server, fact_budget::FACT_BUDGET);
             let began = Instant::now();
             crate::runtime::exit::call_at_exits();
             assert!(began.elapsed() < SHUTDOWN_TIMEOUT);
@@ -1072,12 +1072,7 @@ mod tests {
             assert_eq!(state.lifecycle, Lifecycle::Stopped);
             assert!(state.conn.is_none());
             drop(state);
-            peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                .expect("read timeout");
-            let mut got = Vec::new();
-            peer.read_to_end(&mut got)
-                .expect("the client must have closed at exit");
-            assert!(got.is_empty());
+            fact_budget::assert_sent_then_closed(&peer, b"");
         }
     }
 
@@ -1108,7 +1103,7 @@ mod tests {
                 std::env::set_var("EPICS_IOC_LOG_PORT", port.to_string());
             }
             ioc_log_init().expect("the client must start");
-            let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
+            let peer = accept_within(&server, fact_budget::FACT_BUDGET);
             // The accept returns at the handshake, before the restart
             // thread sets the connection a flush needs.
             let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
@@ -1120,12 +1115,7 @@ mod tests {
             crate::runtime::log::errlog_flush();
             ioc_log_flush();
             crate::runtime::exit::call_at_exits();
-            peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-                .expect("read timeout");
-            let mut got = Vec::new();
-            peer.read_to_end(&mut got)
-                .expect("the client must have closed at exit");
-            assert_eq!(got, line.as_bytes());
+            fact_budget::assert_sent_then_closed(&peer, line.as_bytes());
         }
     }
 
@@ -1586,18 +1576,15 @@ mod tests {
                 std::thread::yield_now();
             }
             client.send(b"last put\n");
+            client.flush();
             crate::runtime::exit::exit(0);
         };
         drop(child.process().stderr.take());
         go(&mut child);
-        let mut peer = accept_within(&server, fact_budget::FACT_BUDGET);
-        peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
-            .expect("read timeout");
-        let mut got = Vec::new();
-        let read = peer.read_to_end(&mut got);
+        let peer = accept_within(&server, fact_budget::FACT_BUDGET);
         let out = exit_of(child);
         assert!(out.status.success(), "the child ended {:?}", out.status);
-        read.expect("the client must close as the process ends");
+        fact_budget::assert_sent_then_closed(&peer, b"last put\n");
     }
 
     /// The refusal is C's `printf`, whose failure is not looked at: a
@@ -1987,10 +1974,8 @@ mod tests {
         client.flush();
         stream.extend_from_slice(b"after\n");
 
-        let mut second = accept_within(&server, fact_budget::FACT_BUDGET);
-        second
-            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
-            .expect("read timeout");
+        let second = accept_within(&server, fact_budget::FACT_BUDGET);
+        let mut second = fact_budget::with_read_timeout(&second, fact_budget::FACT_BUDGET);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         while !got.ends_with(b"after\n") {
@@ -2029,9 +2014,9 @@ mod tests {
         *PREFIX.lock().expect("prefix") = None;
         set_ioc_log_disable(false);
         ioc_log_init().expect("the client must start");
-        let mut peer = accept_within(&server, Duration::from_secs(10));
-        peer.set_read_timeout(Some(Duration::from_millis(300)))
-            .expect("read timeout");
+        let peer = accept_within(&server, Duration::from_secs(10));
+        // absence-window: the line the switch holds back
+        let mut peer = fact_budget::with_read_timeout(&peer, Duration::from_millis(300));
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while ioc_log_client().is_none_or(|c| lock(&c.state).conn.is_none()) {
             assert!(std::time::Instant::now() < deadline, "never connected");

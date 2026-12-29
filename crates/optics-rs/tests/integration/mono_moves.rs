@@ -485,6 +485,10 @@ impl Rig {
         }
     }
 
+    fn drive_is_over(&self) -> bool {
+        seq_current_state(self.tid).is_some_and(|now| !now.starts_with("move"))
+    }
+
     /// The program has taken every request put before this and waits for the
     /// next. OperAck comes last among them; it also clears the messages.
     async fn idle(&self) {
@@ -1838,7 +1842,7 @@ impl Scene {
     /// The first motor can pass 10.2 while the program still sends the others, and
     /// what is pressed then is taken with that drive, not on the way.
     fn is_under_way(&self, r: &Rig) -> bool {
-        self.at(r) > 10.2 && seq_current_state(r.tid).is_some_and(|now| !now.starts_with("move"))
+        self.at(r) > 10.2 && r.drive_is_over()
     }
 
     /// The motors stand where they are, and the program sends them nowhere.
@@ -2825,8 +2829,8 @@ impl Scene {
             let (from, was) = (self.at(&r), starts.so_far());
             let to = if i % 2 == 0 { 11.0 } else { 10.0 };
             self.put_twice(&r, &hold, to, None).await;
-            r.until("the first motor on its way", |r| {
-                (self.at(r) - from).abs() > 0.2
+            r.until("all motors sent, the first on its way", |r| {
+                (self.at(r) - from).abs() > 0.2 && r.drive_is_over()
             })
             .await;
             if !on_the_way {
@@ -3975,8 +3979,7 @@ impl Scene {
         }
     }
 
-    /// In Auto from 10 to 11 degrees, or by Put, and past 10.2.
-    async fn sent_by(&self, r: &Rig, auto: bool) {
+    async fn back_to_10(&self, r: &Rig) {
         r.ready(1.0).await;
         if (self.at(r) - 10.0).abs() > 1e-3 {
             self.quickly(r, async {
@@ -3985,6 +3988,11 @@ impl Scene {
             })
             .await;
         }
+    }
+
+    /// In Auto from 10 to 11 degrees, or by Put, and past 10.2.
+    async fn sent_by(&self, r: &Rig, auto: bool) {
+        self.back_to_10(r).await;
         r.ready(f64::from(auto)).await;
         self.request(r, 11.0).await;
         if !auto {
@@ -4273,6 +4281,21 @@ impl Scene {
         self.shows(&r, &back);
     }
 
+    /// Typed back to where the move begins, before the motors are sent.
+    async fn back_before_the_drive(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        self.crawls(&r).await;
+        let back = self.all_for(&r, 10.0);
+        let go = self.held_before_the_drive(&r, &hold, 11.0).await;
+        r.put(self.prog.theta, 10.0).await;
+        drop(go);
+        self.under_way(&r).await;
+        r.rests().await;
+        self.stays(&r).await;
+        self.there(&r, 10.0);
+        self.shows(&r, &back);
+    }
+
     /// Auto: each energy as Moving goes to 0, behind a Put, moves to where it says.
     async fn a_scan_behind_puts(self) {
         let (r, _) = self.start().await;
@@ -4298,10 +4321,13 @@ impl Scene {
         }
     }
 
-    /// They are typed while the program makes ready to drive the first.
+    /// They are typed while the program makes ready to drive the first. Each time
+    /// from 10 degrees: where the mono stands at what is typed, kohzu_soft may
+    /// take it for the readback.
     async fn the_last_before_the_drive_counts(self, target: &str, orders: &[&str]) {
         let (r, hold) = self.start_held_by(target).await;
         for kinds in orders {
+            self.back_to_10(&r).await;
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
             let go = self.held_before_the_drive(&r, &hold, 11.0).await;
             for (pv, v) in typed {
@@ -6220,6 +6246,7 @@ scenes! {
     a_lambda_that_falls_behind_an_energy { [kohzu_soft] s => s.free().a_lambda_that_falls_behind_an_energy(); }
     setpoints_that_fall { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(false, None); }
     back_on_the_way { [kohzu_soft] s => s.free().back_on_the_way(); }
+    back_before_the_drive { [kohzu_soft] s => s.free().back_before_the_drive("M:m:ThetaSet"); }
     setpoints_that_fall_in_a_short_move { [kohzu_soft] s => s.free().setpoints_that_fall_in_a_short_move(); }
     a_readback_typed_where_theta_stands { [kohzu_soft] s => s.free().a_readback_typed_where_theta_stands(); }
     setpoints_that_fall_late { [kohzu_soft] s => s.free().setpoints_that_fall_on_the_way(true, None); }

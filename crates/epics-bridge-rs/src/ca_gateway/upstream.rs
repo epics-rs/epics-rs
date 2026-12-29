@@ -15803,13 +15803,11 @@ ASG(NewGroup) {
                     Self(clients)
                 }
 
-                /// Take events until every monitor's last is of `number`.
-                async fn come_to(&mut self, number: &str) {
+                /// Take events until the monitors' last ones are `last`.
+                async fn come_to(&mut self, last: [&str; 3]) {
+                    let last = last.map(|last| Some(last.to_owned()));
                     for (client, shown) in &mut self.0 {
-                        let there = |shown: &Vec<String>| {
-                            shown.last().is_some_and(|last| last.starts_with(number))
-                        };
-                        while !shown.iter().all(there) {
+                        while shown.each_ref().map(|shown| shown.last().cloned()) != last {
                             let (header, body) = client.message().await;
                             if header.cmmd != CA_PROTO_EVENT_ADD {
                                 continue;
@@ -15883,19 +15881,19 @@ ASG(NewGroup) {
                         .await
                         .expect("subscribes");
                     let mut before = Shown::open(&rig.gateway, name).await;
-                    before.come_to("denied").await;
+                    before.come_to(["denied"; 3]).await;
                     grant(&pv, true);
                     if !value_first {
                         until("the gateway's monitor", || pv.subscriber_count() > 0).await;
                         pv.make_ready(of(1.5), &reactor());
                     }
-                    before.come_to("1.5").await;
+                    before.come_to(["1.5", "1.50", "1.5 mm"]).await;
                     let mut after = Shown::open(&rig.gateway, name).await;
-                    after.come_to("1.5").await;
+                    after.come_to(["1.5", "1.50", "1.5 mm"]).await;
                     pv.set_snapshot_as(of(2.5), EventMask::VALUE)
                         .expect("a double");
                     for shown in [&mut before, &mut after] {
-                        shown.come_to("2.5").await;
+                        shown.come_to(["2.5", "2.50", "2.5 mm"]).await;
                     }
                     let late = [&["1.5", "2.5"], &["1.50", "2.50"], &["1.5 mm", "2.5 mm"]];
                     after.assert_each(late, &case);

@@ -2,8 +2,8 @@
 //! as `connect_list` and `get_channel_values` left it
 //! (save_restore.c:2564-2570): its chid, "noChid" for none, and the kept
 //! counts and value. The expected lines are the C oracle IOC's for the same
-//! script, with a two-second sleep for each `wait_ops_served`, each chid
-//! address written as PTR.
+//! script, with a two-second sleep for each wait, each chid address written
+//! as PTR.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +27,8 @@ async fn child_ioc() {
     IocApplication::new()
         .port(0)
         .autosave_startup(holder.clone())
-        .register_startup_command(autosave_wait::wait_ops_served(holder))
+        .register_startup_command(autosave_wait::wait_ops_served(holder.clone()))
+        .register_startup_command(autosave_wait::wait_pass(holder))
         .startup_script(dir.join("st.cmd").to_str().unwrap())
         // Returning ends the IOC, so it waits for the script's last put.
         .run(|config| async move {
@@ -60,7 +61,9 @@ fn run_of(req: &str) -> Vec<String> {
     let d = dir.path();
     std::fs::write(
         d.join("a.db"),
-        "record(ao, \"A\") { field(VAL, \"3\") }\nrecord(bo, \"P:DONE\") {}\n",
+        "record(ao, \"A\") { field(VAL, \"3\") }\n\
+         record(bo, \"P:SR_heartbeat\") {}\n\
+         record(bo, \"P:DONE\") {}\n",
     )
     .unwrap();
     std::fs::write(d.join("p.req"), req).unwrap();
@@ -68,12 +71,13 @@ fn run_of(req: &str) -> Vec<String> {
         "dbLoadRecords(\"{d}/a.db\")\n\
          set_requestfile_path(\"{d}\")\n\
          set_savefile_path(\"{d}\")\n\
+         save_restoreSet_status_prefix(\"P:\")\n\
          create_manual_set(\"p.req\")\n\
          wait_ops_served\n\
          echo ==pre\n\
          save_restoreShow(1)\n\
          iocInit\n\
-         epicsThreadSleep(3)\n\
+         wait_pass P:SR_heartbeat\n\
          echo ==post\n\
          save_restoreShow(1)\n\
          dbpf A 5\n\

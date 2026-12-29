@@ -10,6 +10,8 @@ use std::time::Duration;
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_MEMBER_COUNTS_DIR";
 
 #[epics_macros_rs::epics_test]
@@ -20,9 +22,11 @@ async fn child_ioc() {
     let dir = std::env::var_os(CHILD)
         .map(std::path::PathBuf::from)
         .unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder))
         .startup_script(dir.join("st.cmd").to_str().unwrap())
         // Returning ends the IOC, so it waits for the script's last put.
         .run(|config| async move {
@@ -66,7 +70,7 @@ fn run() -> Vec<String> {
          dbpf W \"[1,2,3]\"\n\
          save_restoreSet_Debug(10)\n\
          create_manual_set(\"s.req\")\n\
-         epicsThreadSleep(3)\n\
+         wait_ops_served\n\
          save_restoreSet_Debug(0)\n\
          save_restoreShow(1)\n\
          dbpf P:DONE 1\n",

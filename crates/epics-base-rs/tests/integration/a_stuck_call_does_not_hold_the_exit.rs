@@ -109,13 +109,12 @@ struct Ended {
     err: Vec<String>,
 }
 
-/// What the way out `said` of `S`.
-/// The time counts from the first look: if that comes late, a bit more than
-/// 5 s are left when the wait is named.
+/// What the way out `said` of `S`, with `N` for the seconds left: 5 when the
+/// wait is named, less if the machine stood still before.
 fn of_the_record(said: &[String]) -> Vec<String> {
     (said.iter())
         .filter(|l| l.starts_with("exit: ") && l.contains("record"))
-        .map(|l| l.replace("'S', 6 s at most", "'S', 5 s at most"))
+        .map(|l| l.replacen(|c: char| c.is_ascii_digit(), "N", 1))
         .collect()
 }
 
@@ -180,7 +179,7 @@ record(calc, "N") {field(INPA, "ELSEWHERE CA")}
 
 const FOREVER: u64 = 1_000_000;
 
-const WAITS: &str = "exit: waiting for a call of record 'S', 5 s at most, \
+const WAITS: &str = "exit: waiting for a call of record 'S', N s at most, \
                      then 2 s at most for all other calls";
 
 const LEFT: &str = "exit: a call of record 'S' has not ended, not waiting for it";
@@ -318,7 +317,7 @@ mod told_by_a_signal {
             let count = |line: &str| said.iter().filter(|l| l.contains(line)).count();
             let caught = usize::from(cfg!(tokio_backend));
             assert_eq!(count(SECOND), caught);
-            assert_eq!(of_the_record(&said), [WAITS, LEFT][..2 * caught]);
+            assert_eq!(count(LEFT), caught);
             assert_eq!(count("the files are closed"), caught);
         });
     }

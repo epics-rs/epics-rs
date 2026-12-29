@@ -2756,7 +2756,9 @@ impl Scene {
             if from.elapsed() < Duration::from_millis(50) {
                 break;
             }
-            // Put may have been taken before the energy came.
+            // Put may have been taken before the energy came. A press before it is
+            // cleared is one with it, and would only show the energy.
+            r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             self.put_to(&r, 10.5).await;
         }
         self.ends_at(&r, e, 10.5).await;

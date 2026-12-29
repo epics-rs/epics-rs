@@ -18475,13 +18475,15 @@ ASG(NewGroup) {
         }
 
         fn rights(&self, rights: u32) {
+            self.send(|asked| Self::rights_of(asked, rights));
+        }
+
+        fn rights_of(asked: &epics_ca_rs::protocol::CaHeader, rights: u32) -> Vec<u8> {
             use epics_ca_rs::protocol::*;
-            self.send(|asked| {
-                let mut told = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
-                told.cid = asked.cid;
-                told.available = rights;
-                told.to_bytes().to_vec()
-            });
+            let mut told = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
+            told.cid = asked.cid;
+            told.available = rights;
+            told.to_bytes().to_vec()
         }
 
         fn event(&self, value: f64) {
@@ -18540,7 +18542,11 @@ ASG(NewGroup) {
                 }
                 let mut body = vec![0; size];
                 circuit.read_exact(&mut body)?;
-                seen.lock().push((asked.cmmd, asked.data_type));
+                let mut seen = seen.lock();
+                // Who sees the request or its answer finds the monitor.
+                let arming = (asked.cmmd == CA_PROTO_EVENT_ADD).then(|| armed.lock());
+                seen.push((asked.cmmd, asked.data_type));
+                drop(seen);
                 let mut answer = CaHeader::new(asked.cmmd);
                 let mut payload = Vec::new();
                 match asked.cmmd {
@@ -18587,11 +18593,10 @@ ASG(NewGroup) {
                 if !payload.is_empty() {
                     answer.postsize = payload.len() as u16;
                 }
-                circuit.write_all(&answer.to_bytes_extended())?;
-                circuit.write_all(&payload)?;
-                if asked.cmmd == CA_PROTO_EVENT_ADD {
-                    let monitor = (circuit.try_clone()?, asked);
-                    armed.lock().insert(asked.data_type, monitor);
+                // In one, a test writes to the circuit beside this.
+                circuit.write_all(&[&answer.to_bytes_extended()[..], &payload].concat())?;
+                if let Some(mut armed) = arming {
+                    armed.insert(asked.data_type, (circuit.try_clone()?, asked));
                 }
                 if control {
                     let _ = leave.lock().recv();
@@ -18687,6 +18692,158 @@ ASG(NewGroup) {
                 assert_eq!(ioc.asked(CA_PROTO_EVENT_ADD), monitors + 2, "{case}");
             }
             mgr.shutdown().await;
+        }
+    }
+
+    /// The entries of a channel's callback queue below which a change of its
+    /// rights keeps its place.
+    #[cfg(tokio_backend)]
+    const FULL_QUEUE: usize = 10;
+
+    /// The read right of `channel` goes and comes back while its callbacks are
+    /// held and their queue is full, as behind a client's slow read. Goes on
+    /// once `before` has.
+    #[cfg(tokio_backend)]
+    async fn turn_the_right_behind_a_full_queue(
+        ioc: &StallingIoc,
+        channel: &CaChannel,
+        before: impl Future<Output = ()>,
+    ) {
+        use epics_base_rs::types::DBR_STS_DOUBLE;
+        use epics_ca_rs::protocol::{DBE_VALUE, ECA_NORMAL};
+        use std::io::Write;
+        let held = Arc::<AtomicBool>::default();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let sts = DbrType::new(DBR_STS_DOUBLE).expect("a type");
+        let _holder = {
+            let held = held.clone();
+            let callback = move |_| {
+                held.store(true, Ordering::SeqCst);
+                let _ = gate.recv_timeout(fact_budget::FACT_BUDGET);
+            };
+            channel
+                .subscribe_callback_dbr_type(DBE_VALUE, sts, 1, callback)
+                .await
+                .expect("a monitor")
+        };
+        until("the callbacks are held", || held.load(Ordering::SeqCst)).await;
+        let (mut circuit, asked) = {
+            let monitors = ioc.monitors.lock();
+            let (circuit, asked) = &monitors[&DBR_STS_DOUBLE];
+            (circuit.try_clone().expect("a handle"), *asked)
+        };
+        let mut send = |message: Vec<u8>| circuit.write_all(&message).expect("the circuit");
+        for _ in 0..2 * FULL_QUEUE {
+            send(StallingIoc::event_of(&asked, 1.0, ECA_NORMAL));
+        }
+        before.await;
+        let lost = channel.read_lost();
+        for rights in [0, 3] {
+            send(StallingIoc::rights_of(&asked, rights));
+        }
+        until("the right goes and comes back", || {
+            channel.read_lost() != lost && channel.access_rights().read
+        })
+        .await;
+        drop(open);
+    }
+
+    #[cfg(tokio_backend)]
+    fn with_a_short_queue(ports: [u16; 1]) -> Vec<(&'static str, String)> {
+        let mut vars = own_process::ca_name_servers(ports);
+        vars.push(("EPICS_CA_MONITOR_QUEUE", FULL_QUEUE.to_string()));
+        vars
+    }
+
+    /// A read right that went and came back behind a full callback queue leaves
+    /// a PV that is told the events behind it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_go_on_behind_a_right_that_turned_in_a_full_queue() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::tcp], with_a_short_queue)
+        else {
+            return;
+        };
+        let mut ioc = StallingIoc::start(port, 3);
+        ioc.go = std::sync::mpsc::channel().0;
+        for mode in [CacheMode::Cached, CacheMode::NoCache] {
+            let db = Arc::new(PvDatabase::new());
+            let cache = Arc::new(RwLock::new(PvCache::new()));
+            let mgr = pinned_manager_full(db.clone(), cache, mode, NO_CONNECT_DEADLINE).await;
+            let name = &format!("S:{mode:?}");
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("the IOC has it");
+            let pv = db.find_pv(name).expect("a shadow PV");
+            let mut client = shadow_monitor(&db, name, 1, DBE_VALUE);
+            let _open = open_monitor(&db, name, DBE_VALUE);
+            until("the first value", || pv.is_current()).await;
+            upstream_caught_up(&mgr, name).await;
+            let channel = mgr
+                .slots
+                .live(name.as_bytes(), |sub| sub.channel.clone())
+                .flatten()
+                .expect("subscribed");
+            turn_the_right_behind_a_full_queue(&ioc, &channel, async {}).await;
+            until(&format!("{mode:?}: an event behind the return"), || {
+                ioc.event(2.0);
+                taken(&mut client).contains(&2.0)
+            })
+            .await;
+            mgr.shutdown().await;
+        }
+    }
+
+    /// A life whose control get was open while the right went and came back
+    /// behind a full callback queue is told to arm its monitors.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_life_is_armed_behind_a_right_that_turned_in_a_full_queue() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::tcp], with_a_short_queue)
+        else {
+            return;
+        };
+        let mut ioc = StallingIoc::start(port, 3);
+        ioc.go = std::sync::mpsc::channel().0;
+        let client = CaClient::new().await.expect("a client");
+        let channel = Arc::new(client.create_channel("LIFE"));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("the IOC has it");
+        let db = Arc::new(PvDatabase::new());
+        let pv = ProcessVariable::new("LIFE", EpicsValue::Double(0.0)).pending();
+        let pv = db.add_simple_pv(pv).expect("a new PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            "LIFE",
+            Arc::new(RwLock::new(PvCache::new())),
+            db,
+            ShadowLife::Registered(0, pv),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        task.ctrl_timeout = fact_budget::FACT_BUDGET;
+        let mut told = channel.connection_events();
+        let (go, gone) = tokio::sync::oneshot::channel();
+        tokio::join!(
+            async {
+                gone.await.expect("the callbacks are held");
+                task.activate(&channel).await;
+            },
+            turn_the_right_behind_a_full_queue(&ioc, &channel, async {
+                go.send(()).expect("the life waits");
+                ioc.reads(StallingIoc::CONTROL_GET).await;
+            }),
+        );
+        assert_eq!(task.life.armed(), None, "the get may have been refused");
+        while task.life.armed().is_none() {
+            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, told.recv()).await;
+            assert!(task.connection(event.expect("the return is told")).await);
         }
     }
 

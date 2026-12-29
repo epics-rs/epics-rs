@@ -1074,7 +1074,7 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
     const RECORDS: &str = r#"
         record(sscan, "S") {
           field(NPTS, "1") field(D01PV, "A") field(P1PV, "B") field(T1PV, "P")
-          field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1")
+          field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1") field(P2PV, "D")
         }
     "#;
     const RIGHTS: [(&str, u32); 3] = [("A", 2), ("B", 2), ("P", 1)];
@@ -1091,6 +1091,7 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
         }
         let ioc = Ioc::new(server.clone(), &[RECORDS, LAST].concat()).await;
         ioc.until("LAST.INAV", |v| v == PV_OK).await;
+        ioc.reads("D", 0.0).await;
         if !from_the_start {
             for field in FIELDS {
                 ioc.until(field, |v| v == PV_OK).await;
@@ -1102,14 +1103,22 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
             Lacking::FromTheStart => {}
             Lacking::AfterAReconnect => {
                 leave();
-                let circuit = ioc.server.monitored("L").await;
-                circuit.segment(RIGHTS.map(|(name, _)| circuit.disconnect(name)));
+                {
+                    let circuit = ioc.server.monitored("L").await;
+                    circuit.segment(RIGHTS.map(|(name, _)| circuit.disconnect(name)));
+                }
+                // Theirs show the same when lost and when back: links that go
+                // behind them are back when they are.
+                drop(ioc.server.made('D', 7 + 4).await);
+                drop(ioc.outage(&[("S.P2", "D")]).await);
+                ioc.until("S.P2NV", |v| v == PV_OK).await;
+                ioc.reads("D", 0.0).await;
             }
             Lacking::TakenAway => change_rights(&ioc, &RIGHTS).await,
         }
         {
-            // A, L, P and both of the positioner's, and all but L again.
-            let made = 5 + 4 * u32::from(matches!(lacking, Lacking::AfterAReconnect));
+            // A, L, P and both of each positioner's, and all but L again.
+            let made = 7 + 6 * u32::from(matches!(lacking, Lacking::AfterAReconnect));
             drop(ioc.server.made('L', made).await);
             let circuit = ioc.server.monitored("L").await;
             circuit.segment([circuit.event("L", 1.0)]);
@@ -1144,7 +1153,7 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
             }
             ioc.until(field, |v| v == PV_OK).await;
         }
-        for name in ["B", "P"] {
+        for name in ["B", "D", "P"] {
             let mut circuit = ioc.server.written(name).await;
             let put = circuit.written(name, ECA_NORMAL);
             circuit.segment([put]);

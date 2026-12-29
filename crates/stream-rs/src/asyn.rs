@@ -57,6 +57,15 @@ impl IoAction {
         )
     }
 
+    /// The run waits for what the device sends of itself, with no request
+    /// that would find it gone.
+    fn listens(self) -> bool {
+        matches!(
+            self,
+            IoAction::AsyncRead | IoAction::AsyncReadMore | IoAction::ReceiveEvent
+        )
+    }
+
     fn to_str(self) -> &'static str {
         match self {
             IoAction::None => "None",
@@ -211,6 +220,10 @@ struct State {
     /// as it came up did not make it.
     news: bool,
     writing: Writing,
+    /// A request of the record's found the device gone and no run was told yet:
+    /// C ends whichever it finds then, and there always is one. Over once the
+    /// device is back or heard, or a run asks it and has its own answer.
+    lost: bool,
 }
 
 impl State {
@@ -236,6 +249,9 @@ impl State {
         }
         self.closed_by = closes.then_some(self.run);
         self.news = if own { self.news } else { connected };
+        if connected {
+            self.lost = false;
+        }
         (self.io_action, own)
     }
 
@@ -254,6 +270,9 @@ impl State {
 
     /// The run waits for the answer to `action`: the number of the wait.
     fn open(&mut self, action: IoAction) -> u64 {
+        if !action.listens() {
+            self.lost = false;
+        }
         self.io_action = action;
         self.wait = Wait::Open(None);
         self.look = Look::No;
@@ -443,6 +462,7 @@ impl Inner {
                 closed_by: None,
                 news: false,
                 writing: Writing::No,
+                lost: false,
             }),
             events: Mutex::new(None),
             octet: Mutex::new(None),
@@ -501,11 +521,30 @@ impl Inner {
         more
     }
 
-    /// `disconnectCallback()` for a device found gone, which ends `run`
-    /// whatever it waits for.
-    fn offline(&self, client: &dyn Client, run: u64) {
-        client.answer(Entry::Disconnect(StreamIoStatus::StreamIoSuccess), &|| {
-            self.current(run, |_| ()).is_some()
+    /// `disconnectCallback()` for a device that a request of `run` found gone.
+    fn offline(self: &Arc<Self>, run: u64) {
+        self.state.lock().lost = true;
+        self.tell_loss(Some(run));
+    }
+
+    /// Ends `run`, whatever it does, or the one that waits for input or an event
+    /// by now. Between two commands or runs the loss is for the next such wait.
+    fn tell_loss(self: &Arc<Self>, run: Option<u64>) {
+        self.behind_input(move |me, client| {
+            let entry = Entry::Disconnect(StreamIoStatus::StreamIoSuccess);
+            client.answer(entry, &|| {
+                let mut state = me.state.lock();
+                let waits = state.wait != Wait::Closed;
+                let input = state.io_action.listens() || state.io_action == IoAction::Read;
+                let ends = run == Some(state.run) || state.lost && waits && input;
+                state.lost &= !waits && !ends;
+                if ends {
+                    state.wait = Wait::Closed;
+                } else {
+                    me.wind(&state);
+                }
+                ends
+            });
         });
     }
 
@@ -694,6 +733,9 @@ impl Inner {
                     state.wait = Wait::Closed;
                 }
             }
+        }
+        if state.lost {
+            self.wind(&state);
         }
         status
     }
@@ -1115,7 +1157,7 @@ impl Inner {
     }
 
     /// `writeHandler()`: now, we can write (called by asynManager).
-    fn write_handler(self: &Arc<Self>, wait: u64, port: &mut dyn PortCalls) {
+    fn write_handler(self: &Arc<Self>, run: u64, wait: u64, port: &mut dyn PortCalls) {
         debug!(format!(
             "AsynDriverInterface::writeHandler({})\n",
             self.client_name
@@ -1199,11 +1241,7 @@ impl Inner {
                         self.name,
                         " disconnected\n"
                     ));
-                    self.answer(
-                        &*client,
-                        wait,
-                        Entry::Disconnect(StreamIoStatus::StreamIoSuccess),
-                    );
+                    self.offline(run);
                 } else {
                     stream_error(&cmsg!(
                         self.client_name,
@@ -1221,11 +1259,7 @@ impl Inner {
                     message,
                     "\n"
                 ));
-                self.answer(
-                    &*client,
-                    wait,
-                    Entry::Disconnect(StreamIoStatus::StreamIoSuccess),
-                );
+                self.offline(run);
             }
             AsynStatus::Disabled => {
                 stream_error(&cmsg!(
@@ -1253,7 +1287,19 @@ impl Inner {
 
     fn start_timer_at(&self, state: &mut State, due: Instant, wait: fn(Instant) -> Wait) {
         state.wait = wait(due);
-        let delay = due.saturating_duration_since(Instant::now());
+        self.wind(state);
+    }
+
+    /// Sets the timer for the wait it is the clock of. A loss makes it go off at
+    /// once: a run that begins to listen is still in its own request, where it
+    /// can not be told.
+    fn wind(&self, state: &State) {
+        let delay = match state.wait {
+            Wait::Closed => return,
+            _ if state.lost => Duration::ZERO,
+            Wait::Open(_) => return,
+            Wait::Timed(due) | Wait::Unread(due) => due.saturating_duration_since(Instant::now()),
+        };
         background_arm();
         start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
@@ -1684,7 +1730,7 @@ impl Inner {
                             self.name,
                             " disconnected\n"
                         ));
-                        self.offline(&*client, run);
+                        self.offline(run);
                     } else {
                         stream_error(&cmsg!(
                             self.client_name,
@@ -1708,7 +1754,7 @@ impl Inner {
                         "\n"
                     ));
                     self.state.lock().connected = false;
-                    self.offline(&*client, run);
+                    self.offline(run);
                 }
                 AsynStatus::Disabled => {
                     stream_error(&cmsg!(
@@ -1891,7 +1937,8 @@ impl Inner {
             return; // too early to process records
         }
         let (io_action, landing, unsent) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
+            state.lost &= data.is_empty();
             (state.io_action, state.landing.clone(), state.unsent)
         };
         debug!(
@@ -2039,6 +2086,8 @@ impl Inner {
                 state.open(IoAction::ReceiveEvent);
                 if replytimeout_ms != 0 {
                     self.start_timer(&mut state, secs(replytimeout_ms), Wait::Timed);
+                } else {
+                    self.wind(&state);
                 }
                 return true;
             }
@@ -2094,6 +2143,14 @@ impl Inner {
     fn timer_expired(self: &Arc<Self>) {
         let (io_action, connected) = {
             let mut state = self.state.lock();
+            if state.lost {
+                drop(state);
+                return self.tell_loss(None);
+            }
+            if matches!(state.wait, Wait::Timed(due) | Wait::Unread(due) if due > Instant::now()) {
+                // it went off for a loss that is over
+                return self.wind(&state);
+            }
             if let Wait::Unread(due) = state.wait
                 && state.connected
             {
@@ -2198,14 +2255,14 @@ impl Inner {
             return;
         }
         // the request is the clock again, unless the timer was first; the end
-        // of a line begun is always the timer's
+        // of a line begun is always the timer's, and so is a loss to tell
         self.cancel_timer(|| {
             self.waiting(wait, |state| {
                 let clock = state.io_action != IoAction::AsyncReadMore;
                 if clock {
                     state.wait = Wait::Open(None);
                 }
-                clock
+                clock && !state.lost
             }) == Some(true)
         });
         debug2!(format!(
@@ -2215,7 +2272,7 @@ impl Inner {
         ));
         match io_action {
             IoAction::Lock => self.lock_handler(wait),
-            IoAction::Write => self.write_handler(wait, port),
+            IoAction::Write => self.write_handler(run, wait, port),
             // polled async input, sync input
             IoAction::AsyncRead | IoAction::AsyncReadMore | IoAction::Read => {
                 self.read_handler(run, wait, port)

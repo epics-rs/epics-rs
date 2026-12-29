@@ -54,7 +54,9 @@ pub(super) const LONG: usize = 96 << 20;
 /// before those there for a read which has 10 s, `TALK` before a line that comes
 /// at each read from then on, `COUNT1` before the lines 1, 2, … that come at
 /// each, with time or none, in two pieces, `ENDLESS` before an `x` at each,
-/// `NOTHING` a success without a byte, as a UDP server port's, and the last one
+/// `SHUT` before what drvAsynIPPort's reads bring from a peer that closed: the
+/// first the end, the others that there is no connection, nor is one made until
+/// [`Ioc::shut`] is false; `NOTHING` a success without a byte, as a UDP server port's, and the last one
 /// at each read from then on; the next comes behind `HEARD` when `REC` has
 /// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
@@ -71,6 +73,7 @@ struct Dev {
     read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
     refuses: bool,
+    shut: Arc<AtomicBool>,
     reply: &'static [u8],
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
@@ -93,9 +96,10 @@ impl PortDriver for Dev {
         self.base.octet_interrupt_process || self.owes.is_some()
     }
     fn connect(&mut self, user: &AsynUser) -> AsynResult<()> {
-        if std::mem::take(&mut self.refuses) {
+        if std::mem::take(&mut self.refuses) || self.shut.load(Ordering::Relaxed) {
             return Err(gone(AsynStatus::Error));
         }
+        self.pieces.pop_front_if(|piece| piece == b"SHUT");
         self.base.set_addr_connected(user.addr, true);
         Ok(())
     }
@@ -119,6 +123,8 @@ impl PortDriver for Dev {
             self.base.interrupts.notify(event(4));
         }
         if data == b"LOST\n" && first {
+            drop(writes);
+            self.wait_to_go();
             self.base.set_connected(false);
             return Err(gone(AsynStatus::Disconnected));
         }
@@ -185,6 +191,15 @@ impl PortDriver for Dev {
             let (_counts, pause) = channel::<()>();
             // not-a-wait: the pace of the device
             let _ = pause.recv_timeout(Duration::from_millis(1));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"SHUT") {
+            self.wait_to_go();
+            if !self.base.is_connected() {
+                return OctetReadResult::failed(gone(AsynStatus::Disconnected));
+            }
+            self.shut.store(true, Ordering::Relaxed);
+            self.base.set_connected(false);
+            return OctetReadResult::ok(0, EomReason::END);
         }
         if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
             if self.pieces.len() > 1 {
@@ -339,6 +354,8 @@ pub(super) struct Ioc {
     pub(super) reads: Arc<AtomicUsize>,
     /// How much of `LONG` has been read.
     pub(super) long: Arc<AtomicUsize>,
+    /// `SHUT` closed the port, for as long as this is true.
+    pub(super) shut: Arc<AtomicBool>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -381,6 +398,7 @@ pub(super) async fn ioc_on(
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
     let reads = Arc::new(AtomicUsize::new(0));
     let long = Arc::new(AtomicUsize::new(0));
+    let shut = Arc::new(AtomicBool::new(false));
     let dev = Dev {
         db: db.clone(),
         go: go.clone(),
@@ -393,6 +411,7 @@ pub(super) async fn ioc_on(
         read_time: read_time.clone(),
         reads: reads.clone(),
         refuses: false,
+        shut: shut.clone(),
         reply: b"",
         writes: writes.clone(),
     };
@@ -435,6 +454,7 @@ pub(super) async fn ioc_on(
         read_time,
         reads,
         long,
+        shut,
         writes,
     }
 }

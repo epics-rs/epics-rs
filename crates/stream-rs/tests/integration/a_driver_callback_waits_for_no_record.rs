@@ -1572,10 +1572,16 @@ async fn hearing_with(records: &str, commands: &str, pieces: &[u8]) -> (Ioc, Sen
 }
 
 impl Ioc {
-    /// The port's queue is empty.
+    /// The port's queue is empty. A closed port, which takes no such request,
+    /// opens by itself.
     pub(super) fn port_idle(port: &PortHandle) {
-        let last = AsynUser::new(0).with_priority(QueuePriority::Low);
-        port.submit_blocking(RequestOp::GetInputEos, last).unwrap();
+        wait_until("the port's connection", || {
+            let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+            match port.submit_blocking(RequestOp::GetInputEos, last) {
+                Err(e) if e.status() == AsynStatus::Disconnected => false,
+                done => done.is_ok() || panic!("{done:?}"),
+            }
+        });
     }
 
     /// `REC` processed while the port is in a read of another client.

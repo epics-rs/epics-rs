@@ -585,10 +585,10 @@ fn a_line_during_an_init_and_a_reconnect(ends: Ends) {
 /// Input lost while the `@init` reads is lost to the record, behind the lines it
 /// had before. The `@init` reads on.
 fn a_loss_during_an_init_that_reads(ends: Ends) {
-    let run = "ReplyTimeout = 100000; ReadTimeout = 100000; in \"%[0-9]\"; event(4) 100000;";
+    let run = format!("{SLOW} in \"%[0-9]\"; event(4) 100000;");
     let init = "@init { event(4) 100000; in \"HELLO\"; }";
-    behind_the_first(ends, run, init, async |ioc| {
-        piece(ioc, "1\n2\n3\n");
+    behind_the_first(ends, &run, init, async |ioc| {
+        piece(ioc, "1\n");
         ioc.driver(reconnect);
         go_on(ioc);
         ioc.until("N", "1").await;
@@ -600,12 +600,11 @@ fn a_loss_during_an_init_that_reads(ends: Ends) {
         go_on(ioc);
         wait_until("the read", || ioc.go.lock().unwrap().is_none());
         held(ioc, || ioc.driver(|port| too_much(port, "x", "x\n")));
-        // the read under way is behind the loss, the next one has the answer
         go.send(()).unwrap();
-        shows_all(ioc, 2, &["1", "2", "3", "LOST"]).await;
+        shows_all(ioc, 2, &["1", "LOST"]).await;
         polls(ioc);
         piece(ioc, "4\n");
-        shows_all(ioc, 6, &["4"]).await;
+        shows_all(ioc, 4, &["4"]).await;
     });
 }
 
@@ -897,8 +896,10 @@ async fn shows_all(ioc: &Ioc, n: usize, values: &[&str]) {
         }
         // the cycle of a loss waits for no event
         if values.get(i + 1) != Some(&"LOST") {
-            let n = (n + i).to_string();
-            ioc.until("N", &n).await;
+            let n = n + i;
+            let cycles = || ioc.get("N").parse::<usize>().unwrap();
+            wait_until("the cycle", || cycles() >= n);
+            assert_eq!(cycles(), n, "cycles behind {value}");
             let severity = if *value == "LOST" { "3" } else { "0" };
             assert_eq!(ioc.get("REC.SEVR"), severity, "cycle {n}");
         }
@@ -3029,7 +3030,7 @@ fn answered(ends: Ends, run: &str, init: &str, pieces: &str, go: impl AsyncFnOnc
     });
 }
 
-const SLOW: &str = "ReplyTimeout = 100000; ReadTimeout = 100000;";
+const SLOW: &str = "WriteTimeout = 100000; ReplyTimeout = 100000; ReadTimeout = 100000;";
 
 fn gives(ends: Ends, init: &str, pieces: &str, values: &[&str]) {
     answered(ends, SLOW, init, pieces, async |ioc| {
@@ -4069,7 +4070,7 @@ fn an_answer_long_after_what_the_emptying_leaves(ends: Ends) {
 
 /// A time-out gives what is left of a line again. The line is no answer.
 fn no_answer_behind_what_the_emptying_leaves(ends: Ends) {
-    let init = format!("WriteTimeout = 0; {SLOW} @init {{ out \"S\"; in \"HELLO\"; }}");
+    let init = format!("{SLOW} WriteTimeout = 0; @init {{ out \"S\"; in \"HELLO\"; }}");
     let pieces = "PAGAIN1\\n|2\\n3\\n45|TIMEOUT|6";
     another_protocol_leaves(ends, pieces, &init, async |ioc| {
         ioc.until("N", "1").await;
@@ -4315,4 +4316,367 @@ both_ends! {
     a_line_that_the_emptying_leaves
     an_answer_long_after_what_the_emptying_leaves
     no_answer_behind_what_the_emptying_leaves
+}
+
+/// A read of the `@init`'s `in` is under way as `comes` has an `in` begin anew,
+/// and gives `pieces` while the record is `held`, or once it is past that. The
+/// device sends them only once.
+fn begun_anew(
+    ends: Ends,
+    init: &str,
+    comes: fn(&Ioc),
+    while_held: bool,
+    pieces: &str,
+    values: &[&str],
+) {
+    at_an_init(ends, SLOW, init, two_lines, async |ioc| {
+        answers(ioc, pieces);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        finds_the_read(ioc, comes, while_held, read);
+        both_end(ioc, TWO_LINES, pieces);
+        goes_on(ioc, values).await;
+    });
+}
+
+/// The `@init` a reconnect owes; `first` answers that of the reload.
+fn at_an_init(ends: Ends, settings: &str, init: &str, first: fn(&Ioc), go: impl AsyncFnOnce(&Ioc)) {
+    let run = format!("{settings} in \"%s\"; event(4) 100000;");
+    let init = format!("@init {{ event(4) 100000; {init} out \"S\"; }}");
+    hears(ends, &run, &init, async |ioc, reload| {
+        waits_for_the_event(ioc);
+        first(ioc);
+        reload.output();
+        listens(ioc);
+        ioc.driver(reconnect);
+        at_the_init(ioc);
+        go(ioc).await;
+    });
+}
+
+/// `pieces` for the reads to bring.
+fn answers(ioc: &Ioc, pieces: &str) {
+    let data = format!("Q{pieces}").into_bytes();
+    asks(ioc, [RequestOp::OctetWrite { data }]);
+}
+
+const TWO_LINES: &str = "HELLO\n|WORLD\n";
+
+fn two_lines(ioc: &Ioc) {
+    answers(ioc, TWO_LINES);
+    go_on(ioc);
+}
+
+/// `comes`, and then what `read` brings, before the record has had it if
+/// `while_held`.
+fn finds_the_read(ioc: &Ioc, comes: fn(&Ioc), while_held: bool, read: Sender<()>) {
+    if while_held {
+        held(ioc, || {
+            comes(ioc);
+            read.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+    } else {
+        held(ioc, || comes(ioc));
+        read.send(()).unwrap();
+    }
+}
+
+/// Both `@init`s are over, the answers to them `first` and `pieces`.
+fn both_end(ioc: &Ioc, first: &str, pieces: &str) {
+    let wire = format!("QHELLO\nQ{first}S\nQ{pieces}S");
+    sent(ioc, &wire.replace('\n', " "));
+}
+
+/// The record has the `values`, and then its next line.
+async fn goes_on(ioc: &Ioc, values: &[&str]) {
+    shows_all(ioc, 1, values).await;
+    polls(ioc);
+    piece(ioc, "last\n");
+    shows_all(ioc, 1 + values.len(), &["last"]).await;
+}
+
+const HEARS: &str = "in \"HELLO\";";
+const HEARS_TWO: &str = "in \"HELLO\"; in \"WORLD\";";
+
+fn a_line(ioc: &Ioc) {
+    piece(ioc, "9\n");
+}
+
+fn the_answer(ioc: &Ioc) {
+    piece(ioc, "HELLO\n");
+}
+
+fn a_loss(ioc: &Ioc) {
+    ioc.driver(|port| too_much(port, "x", "x\n"));
+}
+
+fn an_answer_behind_a_line_that_began_the_in_anew(ends: Ends) {
+    begun_anew(ends, HEARS, a_line, false, "HELLO\n", &["9"]);
+}
+
+fn an_answer_as_a_line_begins_the_in_anew(ends: Ends) {
+    begun_anew(ends, HEARS, a_line, true, "HELLO\n", &["9"]);
+}
+
+fn an_answer_behind_a_loss_that_began_the_in_anew(ends: Ends) {
+    begun_anew(ends, HEARS, a_loss, false, "HELLO\n", &["LOST"]);
+}
+
+fn an_answer_as_a_loss_begins_the_in_anew(ends: Ends) {
+    begun_anew(ends, HEARS, a_loss, true, "HELLO\n", &["LOST"]);
+}
+
+/// The rest of the answer comes to the read of the `in` begun anew.
+fn an_answer_in_two_pieces_to_an_in_begun_anew(ends: Ends) {
+    begun_anew(ends, HEARS, a_line, false, "HEL|PAUSE|LO\n", &["9"]);
+}
+
+fn an_answer_in_two_pieces_as_the_in_begins_anew(ends: Ends) {
+    begun_anew(ends, HEARS, a_line, true, "H|PAUSE|ELLO\n", &["9"]);
+}
+
+/// The driver calls the first answer back, and the read brings the second.
+fn an_answer_to_the_next_in(ends: Ends) {
+    begun_anew(ends, HEARS_TWO, the_answer, false, "WORLD\n", &[]);
+}
+
+fn an_answer_as_the_next_in_begins(ends: Ends) {
+    begun_anew(ends, HEARS_TWO, the_answer, true, "WORLD\n", &[]);
+}
+
+/// No `in` waits any more.
+fn a_line_behind_the_answer_of_the_driver(ends: Ends) {
+    begun_anew(ends, HEARS, the_answer, false, "WORLD\n", &[]);
+}
+
+fn a_line_as_the_driver_gives_the_answer(ends: Ends) {
+    begun_anew(ends, HEARS, the_answer, true, "WORLD\n", &[]);
+}
+
+/// The loss has the beginning of the first answer, and none has its rest.
+fn begun_behind_a_beginning(ends: Ends, while_held: bool) {
+    const PIECES: &str = "H|ELLO\n|HELLO\n";
+    at_an_init(ends, SLOW, HEARS, two_lines, async |ioc| {
+        answers(ioc, PIECES);
+        let beginning = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        let read = holds_read(ioc);
+        beginning.send(()).unwrap();
+        ioc.in_a_read();
+        finds_the_read(ioc, a_loss, while_held, read);
+        both_end(ioc, TWO_LINES, PIECES);
+        goes_on(ioc, &["LOST"]).await;
+    });
+}
+
+fn an_answer_behind_the_rest_of_one_that_a_loss_broke_off(ends: Ends) {
+    begun_behind_a_beginning(ends, false);
+}
+
+fn an_answer_as_a_loss_breaks_one_off(ends: Ends) {
+    begun_behind_a_beginning(ends, true);
+}
+
+/// A loss begins the third `in` between the two pieces of the second's answer.
+fn begun_anew_between_two_pieces(ends: Ends, while_held: bool, pieces: &str) {
+    at_an_init(ends, SLOW, HEARS_TWO, two_lines, async |ioc| {
+        answers(ioc, pieces);
+        let beginning = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        let begins = || {
+            the_answer(ioc);
+            let rest = holds_read(ioc);
+            beginning.send(()).unwrap();
+            ioc.in_a_read();
+            rest
+        };
+        if while_held {
+            held(ioc, || finds_the_read(ioc, a_loss, true, begins()));
+        } else {
+            let rest = begins();
+            finds_the_read(ioc, a_loss, false, rest);
+        }
+        both_end(ioc, TWO_LINES, pieces);
+        goes_on(ioc, &["LOST"]).await;
+    });
+}
+
+/// The second `in` had the beginning, and none has its rest.
+fn an_answer_behind_the_rest_of_one_begun_anew(ends: Ends) {
+    begun_anew_between_two_pieces(ends, false, "WOR|LD\n|WORLD\n");
+}
+
+/// The record has not had the beginning when the rest is there.
+fn an_answer_in_two_pieces_around_a_loss(ends: Ends) {
+    begun_anew_between_two_pieces(ends, true, "WOR|LD\n");
+}
+
+/// The read has a line, then the port's connection opens anew inside it: the
+/// line is no input of the new one, whose `@init` begins with an `in`.
+fn a_line_of_the_connection_before(ends: Ends) {
+    let run = format!("{SLOW} in \"%s\"; event(4) 100000;");
+    greeted(ends, &run, async |ioc| {
+        listens(ioc);
+        // the first poll is over, so that it is not the read held
+        ioc.driver(Ioc::port_idle);
+        let pieces = "8\n|AGAINTIMEOUT|HELLO\n";
+        answers(ioc, pieces);
+        let read = holds_read(ioc);
+        // held, as the port connects by itself too: the `in` would be ahead of ours
+        ioc.while_held("REC", || ioc.driver(reconnect));
+        ioc.in_a_read();
+        finds_the_read(ioc, a_line, true, read);
+        sent(ioc, &format!("QHELLO\nS\nQ{pieces}S").replace('\n', " "));
+        goes_on(ioc, &["9"]).await;
+    });
+}
+
+/// Of the lines in front of the answer as many bytes as are kept.
+fn an_answer_behind_more_than_is_kept(ends: Ends) {
+    let lines = format!("{}\n", "x".repeat(128)).repeat(8192);
+    let pieces = format!("{lines}|WORLD\n");
+    begun_anew(ends, HEARS_TWO, the_answer, true, &pieces, &[]);
+}
+
+/// The driver gives the answer, and no `in` waits for what the read finds in
+/// the port: the next answer is not behind it.
+fn nobody_waits_for_two_lines(ends: Ends, while_held: bool) {
+    const FIRST: &str = "HELLO\n|THEN\n";
+    const PIECES: &str = "WORLD\n|MORE\n|TIMEOUT|THEN\n";
+    let init = "in \"HELLO\"; event(4) 100000; in \"THEN\";";
+    let first = |ioc: &Ioc| {
+        answers(ioc, FIRST);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        // an early event, for the second wait
+        go_on(ioc);
+        read.send(()).unwrap();
+    };
+    at_an_init(ends, SLOW, init, first, async |ioc| {
+        answers(ioc, PIECES);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        finds_the_read(ioc, the_answer, while_held, read);
+        ioc.driver(Ioc::port_idle);
+        at_the_init(ioc);
+        go_on(ioc);
+        both_end(ioc, FIRST, PIECES);
+        goes_on(ioc, &[]).await;
+    });
+}
+
+fn an_answer_behind_lines_after_the_answer_of_the_driver(ends: Ends) {
+    nobody_waits_for_two_lines(ends, false);
+}
+
+fn an_answer_behind_lines_as_the_driver_gives_the_answer(ends: Ends) {
+    nobody_waits_for_two_lines(ends, true);
+}
+
+/// The first byte of the line's end is read alone, and taken back.
+fn an_empty_answer(while_held: bool) {
+    const FIRST: &str = "HELLO\r\n|\r\n";
+    let settings = format!("{SLOW} InTerminator = CR LF;");
+    let init = "in \"HELLO\"; in \"\";";
+    let first = |ioc: &Ioc| {
+        answers(ioc, FIRST);
+        go_on(ioc);
+    };
+    at_an_init(Ends::OfProtocol, &settings, init, first, async |ioc| {
+        answers(ioc, "\r\n");
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        finds_the_read(ioc, |ioc| piece(ioc, "HELLO\r\n"), while_held, read);
+        both_end(ioc, FIRST, "\r\n");
+        polls(ioc);
+        piece(ioc, "last\r\n");
+        shows_all(ioc, 1, &["last"]).await;
+    });
+}
+
+/// The port ends its reads at the last two bytes of the line's end.
+fn an_answer_with_a_long_end(while_held: bool) {
+    const FIRST: &str = "HELLO!\r\n|WORLD!\r\n";
+    const PIECES: &str = "H|ELLO!\r\n|HELLO!\r\n";
+    let settings = format!("{SLOW} InTerminator = \"!\" CR LF;");
+    let first = |ioc: &Ioc| {
+        answers(ioc, FIRST);
+        go_on(ioc);
+    };
+    at_an_init(Ends::OfProtocol, &settings, HEARS, first, async |ioc| {
+        answers(ioc, PIECES);
+        let beginning = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        let read = holds_read(ioc);
+        beginning.send(()).unwrap();
+        ioc.in_a_read();
+        let a_loss = |ioc: &Ioc| ioc.driver(|port| too_much(port, "x", "x!\r\n"));
+        finds_the_read(ioc, a_loss, while_held, read);
+        both_end(ioc, FIRST, PIECES);
+        shows_all(ioc, 1, &["LOST"]).await;
+        polls(ioc);
+        piece(ioc, "last!\r\n");
+        shows_all(ioc, 2, &["last"]).await;
+    });
+}
+
+#[test]
+fn an_answer_with_a_long_end_behind_a_loss() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_answer_with_a_long_end(false);
+}
+
+#[test]
+fn an_answer_with_a_long_end_as_a_loss_breaks_one_off() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_answer_with_a_long_end(true);
+}
+
+#[test]
+fn an_empty_answer_to_the_next_in() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_empty_answer(false);
+}
+
+#[test]
+fn an_empty_answer_as_the_next_in_begins() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_empty_answer(true);
+}
+
+both_ends! {
+    a_line_of_the_connection_before
+    an_answer_behind_the_rest_of_one_begun_anew
+    an_answer_in_two_pieces_around_a_loss
+    an_answer_behind_more_than_is_kept
+    an_answer_behind_a_line_that_began_the_in_anew
+    an_answer_as_a_line_begins_the_in_anew
+    an_answer_behind_a_loss_that_began_the_in_anew
+    an_answer_as_a_loss_begins_the_in_anew
+    an_answer_in_two_pieces_to_an_in_begun_anew
+    an_answer_in_two_pieces_as_the_in_begins_anew
+    an_answer_to_the_next_in
+    an_answer_as_the_next_in_begins
+    a_line_behind_the_answer_of_the_driver
+    a_line_as_the_driver_gives_the_answer
+    an_answer_behind_the_rest_of_one_that_a_loss_broke_off
+    an_answer_as_a_loss_breaks_one_off
+    an_answer_behind_lines_after_the_answer_of_the_driver
+    an_answer_behind_lines_as_the_driver_gives_the_answer
 }

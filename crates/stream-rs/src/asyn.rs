@@ -4,6 +4,7 @@
 //! the port's announcements reach `Inner::exception_handler` through the
 //! guard [`DeviceUser::exception_callback_add`] returns.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use crate::buffer::StreamBuffer;
 use crate::bus::{
     self, Client, DriverCallback, ReadInput, Released, StreamBusInterface, StreamIoStatus,
 };
-use crate::core::Entry;
+use crate::core::{Entry, INPUT_SIZE};
 use crate::error::stream_error;
 use crate::{cmsg, debug, debug2};
 
@@ -176,6 +177,13 @@ enum Writing {
     Lost,
 }
 
+/// What one read of the port brought.
+struct Piece {
+    data: Vec<u8>,
+    eom: EomReason,
+    taken_back: usize,
+}
+
 /// What the C class keeps in its members and changes from the port thread
 /// and the client's: never held across a call into the port or the client.
 struct State {
@@ -199,6 +207,13 @@ struct State {
     expected_length: isize,
     /// `inputBuffer`: only its capacity is used, as the size of a read.
     input_buffer: StreamBuffer,
+    /// The port's input still, ahead of what it has: a read whose own wait was
+    /// over brought it.
+    put_back: VecDeque<Piece>,
+    /// What the read under way is to put back.
+    kept: VecDeque<Piece>,
+    /// Counts the changes of the connection.
+    connection: u64,
     /// [`Input::port_ends`] of the last one the client took.
     port_ends: bool,
     /// The last [`Input::port_eos`] the client took.
@@ -209,8 +224,8 @@ struct State {
     waits: u64,
     wait: Wait,
     look: Look,
-    /// Shared by every [`Input`] the record is not done with, which C's
-    /// driver's thread waits for.
+    /// Shared by every [`Input`] and new connection the record is not done
+    /// with, which C's driver's thread waits for.
     landing: Arc<()>,
     /// The client's run, counted as each ends ([`Inner::finish`]).
     run: u64,
@@ -227,7 +242,8 @@ struct State {
 }
 
 impl State {
-    /// The driver called back with input the record is not done with.
+    /// The driver called back with input or a new connection the record is not
+    /// done with.
     fn heard(&self) -> bool {
         Arc::strong_count(&self.landing) > 1
     }
@@ -252,6 +268,10 @@ impl State {
         if connected {
             self.lost = false;
         }
+        // Input of the connection before is none of the next.
+        self.put_back.clear();
+        self.kept.clear();
+        self.connection += 1;
         (self.io_action, own)
     }
 
@@ -450,6 +470,8 @@ impl Inner {
                 read_timeout_ms: 0,
                 expected_length: 0,
                 input_buffer: StreamBuffer::new(),
+                put_back: VecDeque::new(),
+                kept: VecDeque::new(),
                 port_ends: false,
                 port_eos: Arc::default(),
                 event_mask: 0,
@@ -460,6 +482,7 @@ impl Inner {
                 landing: Arc::default(),
                 run: 0,
                 closed_by: None,
+                connection: 0,
                 news: false,
                 writing: Writing::No,
                 lost: false,
@@ -545,6 +568,27 @@ impl Inner {
                 }
                 ends
             });
+        });
+    }
+
+    /// What the read kept is the port's input again, for the `in` that waits
+    /// once the record is done with the input it has to take. Where none does
+    /// it is dropped, as in C.
+    fn put_back(self: &Arc<Self>, wait: u64) {
+        {
+            let state = &mut *self.state.lock();
+            let mut kept = std::mem::take(&mut state.kept);
+            kept.append(&mut state.put_back);
+            state.put_back = kept;
+        }
+        self.behind_input(move |me, _| {
+            {
+                let mut state = me.state.lock();
+                if state.io_action != IoAction::Read || state.wait == Wait::Closed {
+                    state.put_back.clear();
+                }
+            }
+            me.read_on(wait);
         });
     }
 
@@ -1088,6 +1132,7 @@ impl Inner {
         // it would take the event this output brings
         self.waiting(wait, |state| {
             state.unsent = false;
+            state.put_back.clear();
             state.received_event = 0;
             state.event_mask = 0;
         })?;
@@ -1481,9 +1526,12 @@ impl Inner {
         // calls back what it reads, a read of the `@init` gives a copy, or
         // what the read of another left above the driver, and waits on for the
         // answer.
-        let copied = !poll && client.keeps_old_input() && port.calls_back_octets();
+        let copies = !poll && client.keeps_old_input();
         let mut wait_for_reply = true;
         let mut drains = false;
+        // The connection that gave the `in` the beginning of a line.
+        let mut begun = None;
+        let mut kept_size = 0;
         // ReplyTimeout from here, then ReadTimeout from the last input.
         let mut end = deadline_from_now(duration_from_secs(timeout));
         loop {
@@ -1492,36 +1540,63 @@ impl Inner {
             // C's `received` is `buffer.len() - taken_back`: -1 when the EOS
             // layer takes back a terminator byte the last read delivered
             // (asynInterposeEos.c:201-204).
-            let read = port.octet_read(
-                OctetReadOp::Read {
-                    buf_size: bytes_to_read,
-                },
-                self.user_timed(duration_from_secs(timeout)),
-            );
-            let mut taken_back = read.taken_back();
-            let mut eom_reason = read.eom();
-            let (mut buffer, read) = read.into_parts();
+            let put_back = self.state.lock().put_back.pop_front();
+            let (piece, read, called_back) = match put_back {
+                Some(piece) => (piece, Ok(()), false),
+                None => {
+                    let read = port.octet_read(
+                        OctetReadOp::Read {
+                            buf_size: bytes_to_read,
+                        },
+                        self.user_timed(duration_from_secs(timeout)),
+                    );
+                    let (taken_back, eom) = (read.taken_back(), read.eom());
+                    let (data, read) = read.into_parts();
+                    let piece = Piece {
+                        data,
+                        eom,
+                        taken_back,
+                    };
+                    // to a record that listens
+                    let called_back = port.calls_back_octets() && self.octet.lock().is_some();
+                    (piece, read, called_back)
+                }
+            };
+            let Piece {
+                data: mut buffer,
+                eom: mut eom_reason,
+                mut taken_back,
+            } = piece;
             let (mut status, message) = match read {
                 Ok(()) => (AsynStatus::Success, String::new()),
                 Err(e) => (e.status(), e.message()),
             };
-            let heard = self.heard();
-            let (io_action, connected, superseded, between) = {
+            let in_entry = client.in_entry();
+            let (heard, mut keeps, io_action, connected, connection, superseded, between) = {
                 let state = self.state.lock();
                 (
+                    state.heard() && !in_entry,
+                    !state.kept.is_empty(),
                     state.io_action,
                     state.connected,
+                    state.connection,
                     state.stands(wait) == Wait::Closed,
                     state.run == run && state.io_action == IoAction::None,
                 )
             };
             let awaited = io_action == IoAction::Read && !superseded;
-            let own = awaited && !heard;
+            let own = awaited && !heard && !keeps;
+            // An `in` that waits by now takes it, as in C, where no callback
+            // gives it that; but not the rest of a line another had begun.
+            let nothing = buffer.is_empty() && eom_reason.is_empty();
+            let taken = own || called_back || begun == Some(connection);
+            let puts_back =
+                !(taken || nothing) && (io_action == IoAction::Read || heard && !poll || keeps);
             // Some drivers, as the UDP server port's, never time out: a read
             // of nothing is a success there. The `in` that waits looks again
             // until its time is over, where C's looks for ever and keeps the
             // port. A process that ends waits for the port.
-            if status == AsynStatus::Success && buffer.is_empty() && eom_reason.is_empty() {
+            if status == AsynStatus::Success && nothing {
                 let waits = own && connected;
                 if waits && Instant::now() < end && !exit::begun() {
                     timeout = secs_until(end);
@@ -1556,7 +1631,7 @@ impl Inner {
             }
             let polled = timeout == 0.0 || poll && timeout < secs(read_timeout_ms);
             let mut silent = 0.0;
-            if status == AsynStatus::Timeout && polled && received > 0 {
+            if status == AsynStatus::Timeout && (polled || puts_back) && received > 0 {
                 // Jens Eden (PTB) pointed out that polling asynInterposeEos
                 // with timeout = 0.0 returns asynTimeout even when bytes
                 // have been received, but not yet the terminator. So it does
@@ -1565,11 +1640,29 @@ impl Inner {
                 status = AsynStatus::Success;
                 silent = timeout;
             }
+            let copied = copies && called_back;
             if copied && status != AsynStatus::Success {
                 buffer.clear();
             }
             let copy = copied && own && status == AsynStatus::Success;
+            let line_ends = eom_reason.intersects(EomReason::END | EomReason::EOS);
             match status {
+                AsynStatus::Success if puts_back => {
+                    let mut state = self.state.lock();
+                    if kept_size >= INPUT_SIZE || state.kept.is_empty() {
+                        state.kept.clear();
+                        kept_size = 0;
+                    }
+                    kept_size += buffer.len().max(1);
+                    state.kept.push_back(Piece {
+                        data: buffer,
+                        eom: eom_reason,
+                        taken_back,
+                    });
+                    keeps = true;
+                    read_more = -1;
+                    ignored = true;
+                }
                 AsynStatus::Success => {
                     if !own || copy {
                         debug!(
@@ -1589,6 +1682,7 @@ impl Inner {
                         // input is available
                         read_more = -1;
                         ignored = true;
+                        begun = begun.filter(|_| !line_ends);
                     } else {
                         debug!(
                             format!(
@@ -1629,6 +1723,7 @@ impl Inner {
                                 },
                             ),
                         );
+                        begun = (read_more != 0 && !line_ends).then_some(connection);
                     }
                 }
                 AsynStatus::Timeout if drains => {
@@ -1773,13 +1868,15 @@ impl Inner {
             }
             // What has come is always read. More is waited for only while no
             // other request of the run is queued or may still come.
-            drains =
-                ignored && (heard || between || !io_action.is_read() && self.cell().is_queued());
-            if drains && drained {
-                self.behind_input(move |me, _| me.read_on(wait));
-                break;
-            }
-            if read_more == 0 {
+            drains = ignored
+                && (heard || between || keeps || !io_action.is_read() && self.cell().is_queued());
+            let drained = drains && drained;
+            // The `in` that waits has its own read queued.
+            let hands_over = io_action == IoAction::Read && !(taken || heard);
+            if drained || hands_over || read_more == 0 {
+                if drained || keeps {
+                    self.put_back(wait);
+                }
                 break;
             }
             bytes_to_read = if read_more > 0 {
@@ -2444,8 +2541,11 @@ impl Inner {
     /// changed to `connected` as its `own` run asked or not.
     fn tell_connection(self: &Arc<Self>, connected: bool, own: bool) {
         if let Some(client) = self.client() {
+            // What comes on a new connection is not for the run it ends.
+            let landing = (connected && !own).then(|| self.state.lock().landing.clone());
             client.driver_callback(DriverCallback::connect(self.unless_released(
                 move |me, client| {
+                    let _landing = &landing;
                     if connected {
                         me.input_ends(client);
                         if me.state.lock().take_news() {
@@ -2900,14 +3000,10 @@ mod tests {
         }
         fn read_octet(&mut self, _: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
             buf[..self.1.len()].copy_from_slice(self.1);
-            let mut read = OctetReadResult::ok(self.1.len(), EomReason::END);
             if self.1.is_empty() {
-                read.status = Err(AsynError::Status {
-                    status: AsynStatus::Timeout,
-                    message: "no input".into(),
-                });
+                return nothing();
             }
-            read
+            OctetReadResult::ok(self.1.len(), EomReason::END)
         }
     }
 
@@ -2959,12 +3055,12 @@ mod tests {
         }
     }
 
-    /// A device whose driver calls back its one reply. Its record has input to
+    /// A device whose driver calls back its one reply. Its record has that to
     /// take until the second read; the others tell their time.
     struct CallsBack {
         base: PortDriverBase,
-        input: Mutex<mpsc::Receiver<Arc<()>>>,
-        taken: Option<Arc<()>>,
+        record: Arc<Reads>,
+        replies: &'static [u8],
         times: Mutex<mpsc::Sender<Duration>>,
     }
 
@@ -2975,24 +3071,60 @@ mod tests {
         fn base_mut(&mut self) -> &mut PortDriverBase {
             &mut self.base
         }
-        fn calls_back_octets(&self) -> bool {
-            true
-        }
         fn read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
-            if self.taken.take().is_none() {
+            if std::mem::take(&mut *self.record.behind.lock()).is_empty() {
                 let _ = self.times.lock().send(user.timeout.unwrap());
-                if let Ok(input) = self.input.lock().recv() {
-                    self.taken = Some(input);
-                    buf[0] = b'7';
+                if let Some((reply, rest)) = self.replies.split_first() {
+                    self.replies = rest;
+                    buf[0] = *reply;
                     return OctetReadResult::ok(1, EomReason::END);
                 }
             }
-            let mut read = OctetReadResult::ok(0, EomReason::empty());
-            read.status = Err(AsynError::Status {
-                status: AsynStatus::Timeout,
-                message: "no input".into(),
-            });
-            read
+            nothing()
+        }
+    }
+
+    fn nothing() -> OctetReadResult {
+        let mut read = OctetReadResult::ok(0, EomReason::empty());
+        read.status = Err(AsynError::Status {
+            status: AsynStatus::Timeout,
+            message: "no input".into(),
+        });
+        read
+    }
+
+    /// A device that gives each piece once, one with a `!` in front on a new
+    /// connection made in that read.
+    struct Pieces {
+        base: PortDriverBase,
+        pieces: VecDeque<&'static str>,
+    }
+
+    impl PortDriver for Pieces {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn read_octet(&mut self, _: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+            let Some(mut piece) = self.pieces.pop_front() else {
+                return nothing();
+            };
+            if let Some(new) = piece.strip_prefix('!') {
+                self.base.set_connected(false);
+                self.base.set_connected(true);
+                piece = new;
+            }
+            let end = match piece.strip_suffix('\n') {
+                Some(line) => {
+                    piece = line;
+                    EomReason::END
+                }
+                None => EomReason::empty(),
+            };
+            buf[..piece.len()].copy_from_slice(piece.as_bytes());
+            OctetReadResult::ok(piece.len(), end)
         }
     }
 
@@ -3032,7 +3164,7 @@ mod tests {
         }
         fn read_callback(&self, status: StreamIoStatus, _: ReadInput<'_>) -> isize {
             let _ = self.ends.lock().send(status);
-            0
+            -isize::from(status == StreamIoStatus::StreamIoSuccess)
         }
         fn keeps_old_input(&self) -> bool {
             self.keeps_old_input
@@ -3125,26 +3257,27 @@ mod tests {
     }
 
     fn reads_on_as_its_record_takes_older_input(port: &'static str, keeps_old_input: bool) {
-        let (gives, input) = mpsc::channel();
         let (times, time) = mpsc::channel();
-        let _port = connected_port(port, |base| CallsBack {
-            base,
-            input: Mutex::new(input),
-            taken: None,
-            times: Mutex::new(times),
-        });
         let (mut reads, _) = Reads::new();
         Arc::get_mut(&mut reads).unwrap().keeps_old_input = keeps_old_input;
+        let _port = connected_port(port, |mut base| {
+            base.octet_interrupt_process = true;
+            CallsBack {
+                base,
+                record: reads.clone(),
+                replies: b"7",
+                times: Mutex::new(times),
+            }
+        });
         let client: Arc<dyn Client> = reads;
         let inner = Arc::new_cyclic(|me| {
             Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
         });
         assert!(inner.connect_to_bus(port, 0));
+        assert!(inner.supports_async_read());
         assert!(inner.read_request(1_000_000, 1_000, 0, IoAction::Read, |_| ()));
         let time = || time.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
         assert_eq!(time(), Duration::from_secs(1000));
-        gives.send(inner.state.lock().landing.clone()).unwrap();
-        drop(gives);
         let rest = time();
         assert!(rest > Duration::from_secs(500), "{port}: {rest:?}");
     }
@@ -3309,6 +3442,68 @@ mod tests {
             }
         }
         assert_eq!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// An `in` begun on the connection before takes nothing of the new one,
+    /// which its record is still to be told of, and loses nothing of it.
+    fn on_a_new_connection(
+        port: &'static str,
+        calls_back: bool,
+        pieces: &[&'static str],
+        before: &[StreamIoStatus],
+    ) {
+        let handle = connected_port(port, |mut base| {
+            base.octet_interrupt_process = calls_back;
+            Pieces {
+                base,
+                pieces: pieces.iter().copied().collect(),
+            }
+        });
+        let (reads, ended) = Reads::new();
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
+        });
+        assert!(inner.connect_to_bus(port, 0));
+        if !pieces.iter().any(|piece| piece.starts_with('!')) {
+            for op in [RequestOp::Disconnect, RequestOp::Connect] {
+                handle.submit_blocking(op, AsynUser::new(0)).unwrap();
+            }
+        }
+        let port_idle = || {
+            // refused, but behind the read
+            let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+            let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+        };
+        assert!(inner.read_request(1_000_000, 1_000, 0, IoAction::Read, |_| ()));
+        port_idle();
+        assert_eq!(ended.try_iter().collect::<Vec<_>>(), before, "{port}");
+        loop {
+            let told = std::mem::take(&mut *reads.behind.lock());
+            if told.is_empty() {
+                break;
+            }
+            for mut callback in told {
+                while callback.run() {}
+            }
+            port_idle();
+        }
+        let ends: Vec<_> = ended.try_iter().collect();
+        assert_eq!(ends, [StreamIoStatus::StreamIoEnd], "{port}");
+    }
+
+    #[test]
+    fn a_read_waits_until_its_record_knows_of_the_connection() {
+        on_a_new_connection("NOT_TOLD", false, &["7\n"], &[]);
+        on_a_new_connection("MADE_IN_A_READ", false, &["!7\n"], &[]);
+        on_a_new_connection("MADE_IN_A_READ_CALLS", true, &["!7\n"], &[]);
+    }
+
+    #[test]
+    fn a_connection_made_in_a_read_ends_the_line_begun() {
+        let begun = &[StreamIoStatus::StreamIoSuccess];
+        on_a_new_connection("MADE_IN_A_LINE", false, &["4", "!7\n"], begun);
+        on_a_new_connection("MADE_IN_A_LINE_CALLS", true, &["4", "!7\n"], begun);
     }
 
     #[test]

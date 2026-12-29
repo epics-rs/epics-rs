@@ -3,9 +3,10 @@
 //! pvxs answers a reply it cannot accept for the op's state, or cannot
 //! decode, with `M.fault()` and `bev.reset()` (`clientget.cpp:487-503`).
 //! `Connection::cleanup` then disconnects every channel on the circuit
-//! (`clientconn.cpp:176-205`), and `GPROp::disconnected` puts a GET, or an
-//! `autoExec` PUT, back on its channel's pending list (`clientget.cpp:380-404`),
-//! so the caller sees the value from the next circuit, not the fault.
+//! (`clientconn.cpp:176-205`), and `GPROp::disconnected` puts the op back on
+//! its channel's pending list (`clientget.cpp:380-404`), so the caller sees
+//! the value from the next circuit, not the fault. A PUT or RPC whose exec
+//! was sent is not run again: the server may have executed it.
 //!
 //! The scripted server corrupts one reply on its first circuit and answers
 //! everything on later ones.
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::error::{PvaError, PvaResult};
 use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
@@ -276,25 +278,25 @@ async fn a_put_whose_readback_reply_is_of_the_wrong_kind_runs_again() {
     put_runs_again(Fault::PutReadbackWrongKind, "readback", true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_put_whose_exec_reply_is_of_the_wrong_kind_runs_again() {
-    put_runs_again(Fault::PutExecWrongKind, "exec", false).await;
+fn assert_sent_once<T: std::fmt::Debug>(got: PvaResult<T>, circuits: &AtomicUsize) {
+    assert!(matches!(got, Err(PvaError::Disconnected)), "{got:?}");
+    assert_eq!(circuits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_rpc_whose_exec_reply_is_of_the_wrong_kind_runs_again() {
+async fn a_put_whose_exec_reply_is_of_the_wrong_kind_is_sent_once() {
+    let (client, circuits) = faulting_server(Fault::PutExecWrongKind).await;
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvput("F:PV", "1.0"))
+        .await
+        .expect("the PUT timed out");
+    assert_sent_once(got, &circuits);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_whose_exec_reply_is_of_the_wrong_kind_is_sent_once() {
     let (client, circuits) = faulting_server(Fault::RpcExecWrongKind).await;
     let got = tokio::time::timeout(FACT_BUDGET, client.pvrpc_null("F:PV"))
         .await
         .expect("the RPC timed out");
-    assert!(
-        got.is_ok(),
-        "the RPC failed with the fault instead of running again on a new circuit \
-         (pvxs re-queues an autoExec RPC, clientget.cpp:380-404): {got:?}"
-    );
-    assert_eq!(
-        circuits.load(Ordering::SeqCst),
-        2,
-        "the RPC should end over a second circuit"
-    );
+    assert_sent_once(got, &circuits);
 }

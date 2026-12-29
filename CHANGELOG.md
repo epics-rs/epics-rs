@@ -79,6 +79,7 @@ Puts
 - CA client: an array of 410 or more numbers given as text goes out as numbers, as in 0.38.2, because an old IOC refuses so many texts. A field that cannot hold one of them then stores another number, as with C's caput, where a shorter array is refused. Check the values before such a put.
 - CA client programs: digits put as text, such as "5", to an ENUM PV without state strings (an mbbo with values alone, a waveform of ENUM) go out as text, which a C IOC refuses; 5 was stored. Put the number, as caput-rs does.
 - CA gateway: a plain put that the IOC refuses, such as a word to a numeric PV, is a line in the gateway's log and no error at the client, as with the C gateway. Use `caput -c` where the client has to know.
+- PVA client, pvput-rs and pvcall-rs: a put or RPC is sent once. When the connection is lost before its answer comes, it ends with an error (`PvaError::Disconnected`; the tools say that it is not known whether it was executed, with exit status 1), where it was sent again and could run twice, as with pvxs. Read the value back before you repeat it. One that has not been sent yet still waits for the connection, up to its timeout.
 - PVs a program serves without a record keep their type on every put, and refuse a value that does not convert. Programs that changed the type with a put call `PvDatabase::reopen_simple_pv`.
 - An array of CHAR that a local or CA link writes to a STRING field or channel stores one number per element, as in C: "AB" becomes "65" and "66", where the text was stored. To send text, name the target with `$`, as in `REMOTE.VAL$`.
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
@@ -522,7 +523,7 @@ Command lines
 - PVA gateway: p4p's PUT, RPC and UNCACHED rules and host names in a HAG. For programs: `access_security::parse_p4p_acf`, and `AccessChecked::allows_put`, `allows_rpc` and `allows_uncached`.
 - dual-gateway-rs: TOML keys `mask`, `archive` and `workers`, which were options of the command line only.
 - PVA gateway: `AuditSink::audits`, with which a sink asks for GET, MONITOR and RPC as well as PUT.
-- PVA client: `PvaClient::pvinfo_timeout`, `pvput_args_bytes`, `pvrpc_open`, `pvrpc_with_request_value` and `with_anonymous_identity`; `with_asserted_identity` shares its parent's search engine.
+- PVA client: `PvaClient::pvinfo_timeout`, `pvput_args_bytes`, `pvrpc_open` (whose `CommandError` tells whether the call was sent), `pvrpc_with_request_value` and `with_anonymous_identity`; `PutOp::send_fields_onto_present`; `with_asserted_identity` shares its parent's search engine.
 - PVA server: `PvaServerConfig::tcp_listeners`, `ChannelSource::notify_channel_operation` and `ChannelControl::close_when_answered`.
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.

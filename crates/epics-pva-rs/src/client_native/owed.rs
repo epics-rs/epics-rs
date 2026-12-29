@@ -45,8 +45,9 @@ enum Stand {
     /// open.
     Create(Arc<Line>, Holder),
     /// The CREATE_CHANNEL is made, which has that place for itself, and the
-    /// reply is not read.
-    Creating(Holder),
+    /// reply is not read. The second puts of other channels wait for that on
+    /// the line, until it is [`Owed::late`].
+    Creating(Option<Arc<Line>>, Holder),
     /// Created: each put had its place opened, or has claimed it.
     Up {
         line: Arc<Line>,
@@ -57,17 +58,27 @@ enum Stand {
 
 impl Owed {
     pub(super) fn enter(&mut self, number: Number, bound: Duration) {
+        self.enter_beside(None, number, bound);
+    }
+
+    /// Enters the put at `number`, which goes for the one at `was`.
+    fn enter_beside(&mut self, was: Option<Number>, number: Number, bound: Duration) {
         let oldest = self.oldest();
+        let second = self.has_older(was, number);
         self.puts.push(Put {
             number,
             bound,
             claimed: false,
         });
         match &self.stand {
-            Stand::Apart | Stand::Creating(_) => {}
-            Stand::Create(line, _) => self.move_create(line, oldest),
-            Stand::Up { line, .. } => line.open(number),
+            Stand::Up { line, .. } => line.open(number, second),
+            _ => self.moved(oldest),
         }
+    }
+
+    fn has_older(&self, but: Option<Number>, number: Number) -> bool {
+        let mut others = self.puts.iter().filter(|put| Some(put.number) != but);
+        others.any(|put| put.number < number)
     }
 
     /// An op of the put at `number` on the channel `sid` of `line` claims its
@@ -75,13 +86,19 @@ impl Owed {
     pub(super) fn claim(&mut self, number: Number, bound: Duration, at: (&Arc<Line>, u32)) {
         let here = matches!(&self.stand, Stand::Up { line, sid, .. }
             if *sid == at.1 && Arc::ptr_eq(line, at.0));
+        let second = self.has_older(None, number);
         match self.puts.iter_mut().find(|put| put.number == number) {
             Some(put) => put.claimed |= here,
-            None if here => self.puts.push(Put {
-                number,
-                bound,
-                claimed: true,
-            }),
+            None if here => {
+                self.puts.push(Put {
+                    number,
+                    bound,
+                    claimed: true,
+                });
+                if second {
+                    at.0.open(number, second);
+                }
+            }
             None => self.enter(number, bound),
         }
     }
@@ -94,8 +111,7 @@ impl Owed {
         let put = self.puts.swap_remove(at);
         match &self.stand {
             Stand::Up { line, .. } if !put.claimed => line.give_back(number),
-            Stand::Apart | Stand::Creating(_) | Stand::Up { .. } => {}
-            Stand::Create(line, _) => self.move_create(line, oldest),
+            _ => self.moved(oldest),
         }
     }
 
@@ -103,7 +119,7 @@ impl Owed {
     /// place.
     pub(super) fn replace(&mut self, from: Number, to: Number) {
         if let Some(put) = self.puts.iter().find(|put| put.number == from) {
-            self.enter(to, put.bound);
+            self.enter_beside(Some(from), to, put.bound);
         }
         self.leave(from);
     }
@@ -117,8 +133,7 @@ impl Owed {
         let claimed = put.claimed;
         match &self.stand {
             Stand::Up { line, .. } if !claimed => line.renumber(from, to),
-            Stand::Apart | Stand::Creating(_) | Stand::Up { .. } => {}
-            Stand::Create(line, _) => self.move_create(line, oldest),
+            _ => self.moved(oldest),
         }
     }
 
@@ -126,17 +141,24 @@ impl Owed {
         self.puts.iter().map(|put| put.number).min()
     }
 
-    /// Moves the CREATE_CHANNEL from the place at `from` to the oldest put's.
-    fn move_create(&self, line: &Line, from: Option<Number>) {
+    /// The oldest put was the one at `from`: the CREATE_CHANNEL, and what waits
+    /// for the reply to it, goes by the one that is it now.
+    fn moved(&self, from: Option<Number>) {
         let to = self.oldest();
         if from == to {
             return;
         }
-        if let Some(to) = to {
-            line.open(to);
-        }
-        if let Some(from) = from {
-            line.give_back(from);
+        match &self.stand {
+            Stand::Create(line, _) => {
+                if let Some(to) = to {
+                    line.open(to, false);
+                }
+                if let Some(from) = from {
+                    line.give_back(from);
+                }
+            }
+            Stand::Creating(Some(line), _) => line.creates(from, to),
+            Stand::Creating(None, _) | Stand::Apart | Stand::Up { .. } => {}
         }
     }
 
@@ -165,11 +187,14 @@ impl Owed {
     }
 
     fn stand_on(&mut self, line: &Arc<Line>, by: Holder) {
-        if !matches!(&self.stand, Stand::Create(l, _) if Arc::ptr_eq(l, line)) {
+        let stands = matches!(&self.stand, Stand::Create(l, _) if Arc::ptr_eq(l, line));
+        if !stands {
             self.part();
-            self.move_create(line, None);
         }
         self.stand = Stand::Create(Arc::clone(line), by);
+        if !stands {
+            self.moved(None);
+        }
     }
 
     /// The attempt `by` makes the CREATE_CHANNEL on `line` now: the place it
@@ -177,19 +202,36 @@ impl Owed {
     /// nothing.
     pub(super) fn create(&mut self, line: &Arc<Line>, by: Holder) -> Option<(Number, Duration)> {
         self.stand_on(line, by);
-        self.stand = Stand::Creating(by);
+        self.stand = Stand::Creating(Some(Arc::clone(line)), by);
+        self.moved(None);
         let oldest = self.puts.iter().min_by_key(|put| put.number)?;
         Some((oldest.number, oldest.bound))
+    }
+
+    /// The reply to the CREATE_CHANNEL of the attempt `by` is late: the place
+    /// that keeps from here on, if it waits for its turn.
+    pub(super) fn late(&mut self, by: Holder) -> Option<Number> {
+        if !matches!(self.stand, Stand::Creating(_, of) if of == by) {
+            return None;
+        }
+        self.part();
+        self.stand = Stand::Creating(None, by);
+        self.oldest()
     }
 
     /// The server created the channel as `sid`, which is `binding`'s from
     /// here on.
     pub(super) fn created(&mut self, line: &Arc<Line>, sid: u32, binding: &Arc<Binding>) {
-        self.part();
+        let oldest = self.oldest();
+        if !matches!(self.stand, Stand::Creating(..)) {
+            self.part();
+        }
         for put in &mut self.puts {
             put.claimed = false;
-            line.open(put.number);
+            line.open(put.number, Some(put.number) != oldest);
         }
+        // What waited for the reply goes behind the places.
+        self.part();
         self.stand = Stand::Up {
             line: Arc::clone(line),
             sid,
@@ -207,7 +249,7 @@ impl Owed {
 
     /// The answer or the attempt `by` is over.
     pub(super) fn lapse(&mut self, by: Holder) {
-        if matches!(self.stand, Stand::Create(_, of) | Stand::Creating(of) if of == by) {
+        if matches!(self.stand, Stand::Create(_, of) | Stand::Creating(_, of) if of == by) {
             self.part();
         }
     }
@@ -219,10 +261,15 @@ impl Owed {
 
     fn part(&mut self) {
         match std::mem::take(&mut self.stand) {
-            Stand::Apart | Stand::Creating(_) => {}
+            Stand::Apart | Stand::Creating(None, _) => {}
             Stand::Create(line, _) => {
                 if let Some(oldest) = self.oldest() {
                     line.give_back(oldest);
+                }
+            }
+            Stand::Creating(Some(line), _) => {
+                if let Some(oldest) = self.oldest() {
+                    line.created(oldest);
                 }
             }
             Stand::Up { line, .. } => self.puts.iter().for_each(|put| line.give_back(put.number)),
@@ -306,7 +353,7 @@ mod tests {
     /// What gives it back is the op, or the end of the SID.
     #[test]
     fn a_place_an_op_claimed_is_not_the_channels_to_give_back() {
-        let [first, second, third] = numbers();
+        let [third, first, second] = numbers();
         let line = Arc::default();
         let mut owed = owed(&[first, second]);
         owed.created(&line, 1, &Arc::default());
@@ -316,10 +363,91 @@ mod tests {
         assert_eq!(line.places(), [first, second], "a claim opens none");
         owed.leave(first);
         assert_eq!(line.places(), [second], "one claimed on another SID");
-        line.open(third);
+        line.open(third, false);
         owed.leave(second);
         owed.leave(third);
+        assert_eq!(line.places(), [third, second]);
+    }
+
+    /// Whether a second put at `number` of another channel would go out now.
+    fn goes(line: &Line, number: Number) -> bool {
+        line.open(number, true);
+        !line.awaits_create(number)
+    }
+
+    #[test]
+    fn a_second_put_waits_for_the_create_of_an_older_ones_channel() {
+        let [oldest, before, first, between, third, after] = numbers();
+        let made = |puts: &[Number]| {
+            let (line, mut owed) = (Arc::default(), owed(puts));
+            let by = owed.attempt(&line);
+            owed.create(&line, by);
+            (line, owed, by)
+        };
+        let (line, mut owed, by) = made(&[first, third]);
+        assert!(goes(&line, before) && !goes(&line, between));
+        owed.leave(first);
+        assert!(goes(&line, between) && !goes(&line, after));
+        owed.enter(oldest, BOUND);
+        assert!(!goes(&line, before), "one that entered since");
+        owed.renumber(oldest, between);
+        assert!(goes(&line, before) && !goes(&line, after));
+        owed.lapse(by);
+        assert!(goes(&line, after), "refused");
+
+        let (line, mut owed, by) = made(&[first]);
+        owed.late(by);
+        assert!(goes(&line, after));
+        owed.enter(before, BOUND);
+        assert!(goes(&line, after), "waited for once");
+
+        let (line, mut owed, _) = made(&[first]);
+        owed.created(&line, 1, &Arc::default());
+        assert!(goes(&line, after), "behind the place at last");
+        assert_eq!(line.places(), [first, after]);
+    }
+
+    #[test]
+    fn a_create_that_waits_its_turn_stays_at_the_oldest_puts_place() {
+        let [oldest, second, first, third] = numbers();
+        let line: Arc<Line> = Arc::default();
+        let mut owed = owed(&[first]);
+        let by = owed.attempt(&line);
+        owed.create(&line, by);
+        line.open(second, true);
+        assert_eq!(line.places(), [second, first]);
+        owed.enter(oldest, BOUND);
+        assert_eq!(
+            line.places(),
+            [oldest, second],
+            "they waited for each other"
+        );
+        owed.renumber(oldest, third);
+        assert_eq!(line.places(), [second, first]);
+        owed.leave(first);
         assert_eq!(line.places(), [second, third]);
+        owed.leave(third);
+        assert_eq!(line.places()[1..], [second], "it owes nothing");
+    }
+
+    #[test]
+    fn a_channels_second_put_is_the_younger_one() {
+        let [ahead, first, second, third, fourth] = numbers();
+        let line: Arc<Line> = Arc::default();
+        line.creates(None, Some(ahead));
+        let waits = |number| line.awaits_create(number);
+        let mut owed = owed(&[second, first]);
+        owed.created(&line, 1, &Arc::default());
+        assert!(!waits(first) && waits(second));
+        owed.replace(second, third);
+        assert!(waits(third), "for the second");
+        owed.leave(first);
+        owed.replace(third, second);
+        assert!(!waits(second), "for the only one");
+        owed.replace(second, third);
+        assert!(!waits(third), "for an older one that is none beside it");
+        owed.claim(fourth, BOUND, (&line, 1));
+        assert!(waits(fourth), "claimed at once");
     }
 
     #[test]

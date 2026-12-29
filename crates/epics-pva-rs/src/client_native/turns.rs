@@ -8,12 +8,15 @@
 //! is there gets its place in the order the puts were written in, and so does
 //! the CREATE_CHANNEL it waits for ([`super::owed`]).
 
-use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::collections::hash_map::{Entry, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use epics_base_rs::runtime::task::Instant;
+use tokio::sync::Notify;
 
 static NEXT_ORDER: AtomicU64 = AtomicU64::new(0);
 
@@ -53,42 +56,64 @@ pub(super) struct Made {
     pub(super) destroy: Option<Vec<u8>>,
 }
 
+#[derive(Default)]
 struct Place {
     /// `None` for a CREATE_CHANNEL's, and for a put's that has no op yet.
     ioid: Option<u32>,
     /// `None` while the op has not made its request. Boxed, as inline it
     /// takes the map's nodes past the size malloc serves fast.
     made: Option<Box<Made>>,
+    gone: Option<Gone>,
+    /// Of a channel's second put: it waits for the [`Turns::creating`] ahead.
+    second: bool,
+    /// For a DATA.
+    data: bool,
 }
 
-/// The open places and the requests waiting behind them. The first is always
-/// open: whoever takes one away sends what [`Self::pop_made`] gives.
+/// Tells who waits behind a place, however that goes.
+struct Gone(Arc<Notify>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+/// The open places and the requests waiting behind them. The first is open, or
+/// waits for a reply to a CREATE_CHANNEL: whoever takes one or the other away
+/// sends what [`Self::pop_made`] gives.
 #[derive(Default)]
 pub(super) struct Turns {
     places: BTreeMap<Number, Place>,
     /// The number of each op's place, one at most.
     numbers: HashMap<u32, Number>,
+    /// The oldest put of each channel whose CREATE_CHANNEL is out: its place
+    /// is opened by the reply.
+    creating: BTreeSet<Number>,
+    /// Since when there is any of those.
+    creating_since: Option<Instant>,
 }
 
 impl Turns {
-    /// Opens a place for `ioid`'s next request behind all others, unless it
-    /// has one.
-    pub(super) fn open(&mut self, ioid: u32) {
+    /// Opens a place for `ioid`'s next request, which is its DATA or not,
+    /// behind all others, unless it has one.
+    pub(super) fn open(&mut self, ioid: u32, data: bool) {
         let Entry::Vacant(number) = self.numbers.entry(ioid) else {
             return;
         };
         let place = Place {
             ioid: Some(ioid),
-            made: None,
+            data,
+            ..Place::default()
         };
         self.places.insert(*number.insert(Number::last()), place);
     }
 
     /// Opens a place at `number` for a request that has no ioid.
-    pub(super) fn open_at(&mut self, number: Number) {
+    pub(super) fn open_at(&mut self, number: Number, second: bool) {
         let place = Place {
-            ioid: None,
-            made: None,
+            second,
+            ..Place::default()
         };
         self.places.entry(number).or_insert(place);
     }
@@ -96,13 +121,15 @@ impl Turns {
     /// Gives `ioid` the place at `number`, or one beside it if that is taken.
     pub(super) fn claim(&mut self, ioid: u32, number: Number) {
         let taken = |place: &Place| place.ioid.is_some() || place.made.is_some();
+        let second = self.is_second(number);
         let number = match self.places.get(&number).is_some_and(taken) {
             true => Number::of(number.0),
             false => number,
         };
         let place = Place {
             ioid: Some(ioid),
-            made: None,
+            second,
+            ..Place::default()
         };
         self.places.insert(number, place);
         self.numbers.insert(ioid, number);
@@ -120,12 +147,33 @@ impl Turns {
     }
 
     /// Puts `frame` in `ioid`'s place, or gives it back to go out now: the
-    /// place was the first, or none is left.
-    pub(super) fn fill(&mut self, ioid: u32, frame: Vec<u8>, due: Instant) -> Option<Vec<u8>> {
-        match self.numbers.get(&ioid) {
-            Some(&number) => self.fill_at(number, frame, due),
-            None => Some(frame),
+    /// place was the first, or none is left. In that case it still goes behind
+    /// the DATAs that wait of the same channel, whose ops `is_channels` tells.
+    pub(super) fn fill(
+        &mut self,
+        ioid: u32,
+        frame: Vec<u8>,
+        due: Instant,
+        is_channels: impl Fn(u32) -> bool,
+    ) -> Option<Vec<u8>> {
+        if let Some(&number) = self.numbers.get(&ioid) {
+            return self.fill_at(number, frame, due);
         }
+        let waits = |place: &Place| {
+            place.data && place.made.is_some() && place.ioid.is_some_and(&is_channels)
+        };
+        let Some((&last, _)) = self.places.iter().rfind(|(_, place)| waits(place)) else {
+            return Some(frame);
+        };
+        let place = Place {
+            ioid: Some(ioid),
+            data: true,
+            ..Place::default()
+        };
+        let behind = Number::of(last.0);
+        self.places.insert(behind, place);
+        self.numbers.insert(ioid, behind);
+        self.fill_at(behind, frame, due)
     }
 
     /// As [`Self::fill`], by the place's number.
@@ -135,7 +183,7 @@ impl Turns {
         frame: Vec<u8>,
         due: Instant,
     ) -> Option<Vec<u8>> {
-        if self.places.keys().next() == Some(&number) {
+        if self.places.keys().next() == Some(&number) && !self.awaits_create(number) {
             self.take(number);
             return Some(frame);
         }
@@ -148,6 +196,81 @@ impl Turns {
             destroy: None,
         }));
         None
+    }
+
+    fn is_second(&self, number: Number) -> bool {
+        self.places.get(&number).is_some_and(|place| place.second)
+    }
+
+    pub(super) fn awaits_create(&self, number: Number) -> bool {
+        self.is_second(number) && self.creating.first().is_some_and(|&ahead| ahead < number)
+    }
+
+    /// The oldest put of a channel whose CREATE_CHANNEL is made is at `to`, no
+    /// longer at `from`. That request stands there too while it waits, so that
+    /// nothing it waits for waits for it; with no put left it goes out now.
+    pub(super) fn creates(&mut self, from: Option<Number>, to: Option<Number>) {
+        if self.creating.is_empty() {
+            self.creating_since = Some(Instant::now());
+        }
+        if let Some(from) = from {
+            self.creating.remove(&from);
+            if let Some(create) = self.places.remove(&from) {
+                self.places.insert(to.unwrap_or(Number(0, 0)), create);
+            }
+        }
+        self.creating.extend(to);
+    }
+
+    /// Nothing waits any longer for the CREATE_CHANNEL that goes by the put at
+    /// `oldest`.
+    pub(super) fn created(&mut self, oldest: Number) {
+        self.creating.remove(&oldest);
+    }
+
+    /// How long there has been one, whichever it was.
+    pub(super) fn creating_for(&self) -> Duration {
+        let since = self.creating_since.filter(|_| !self.creating.is_empty());
+        since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Whether the place of a put, at `number` or its op `first`'s, is ahead of
+    /// `ioid`'s: `gone` is told once it goes.
+    pub(super) fn is_behind(
+        &mut self,
+        ioid: u32,
+        number: Number,
+        first: Option<u32>,
+        gone: &Arc<Notify>,
+    ) -> bool {
+        let of_op = first.and_then(|first| self.numbers.get(&first));
+        let number = of_op.map_or(number, |&number| number);
+        if (self.numbers.get(&ioid)).is_some_and(|&own| own < number) {
+            return false;
+        }
+        let Some(place) = self.places.get_mut(&number) else {
+            return false;
+        };
+        place.gone.get_or_insert_with(|| Gone(gone.clone()));
+        true
+    }
+
+    /// Moves the place of `second`'s DATA to right behind `first`'s if it is
+    /// ahead of that. An earlier request keeps its place, or the DATA would
+    /// come behind those of newer puts.
+    pub(super) fn keep_behind(&mut self, first: u32, second: u32) {
+        let (Some(&first), Some(&at)) = (self.numbers.get(&first), self.numbers.get(&second))
+        else {
+            return;
+        };
+        if at < first
+            && self.places.get(&at).is_some_and(|place| place.data)
+            && let Some(place) = self.places.remove(&at)
+        {
+            let behind = Number::of(first.0);
+            self.places.insert(behind, place);
+            self.numbers.insert(second, behind);
+        }
     }
 
     /// `ioid`'s request, if that still waits.
@@ -183,8 +306,9 @@ impl Turns {
 
     /// Moves the place [`Self::open_at`] opened to `to`, if nothing took it.
     pub(super) fn renumber(&mut self, from: Number, to: Number) {
+        let second = self.is_second(from);
         if self.give_back(from) {
-            self.open_at(to);
+            self.open_at(to, second);
         }
     }
 
@@ -205,6 +329,7 @@ impl Turns {
         for number in open.map(|(&number, _)| number).collect::<Vec<_>>() {
             self.take(number);
         }
+        self.creating.retain(|&ahead| ahead > number);
     }
 
     /// The first request, with its op, once no place is open ahead of it.
@@ -212,6 +337,9 @@ impl Turns {
         let (&number, first) = self.places.first_key_value()?;
         first.made.as_ref()?;
         let ioid = first.ioid;
+        if self.awaits_create(number) {
+            return None;
+        }
         Some((ioid, self.take(number)?))
     }
 
@@ -234,12 +362,12 @@ mod tests {
 
     /// `ioid` for the frame.
     fn fill(turns: &mut Turns, ioid: u8) -> Option<Vec<u8>> {
-        turns.fill(ioid.into(), vec![ioid], Instant::now())
+        turns.fill(ioid.into(), vec![ioid], Instant::now(), |_| false)
     }
 
     fn opened(ioids: impl IntoIterator<Item = u32>) -> Turns {
         let mut turns = Turns::default();
-        ioids.into_iter().for_each(|ioid| turns.open(ioid));
+        ioids.into_iter().for_each(|ioid| turns.open(ioid, true));
         turns
     }
 
@@ -255,6 +383,27 @@ mod tests {
     }
 
     #[test]
+    fn a_request_without_a_place_goes_behind_the_datas_of_its_channel() {
+        let mut turns = opened([1, 2, 3]);
+        turns.open(4, false);
+        for ioid in [2, 3, 4] {
+            assert_eq!(fill(&mut turns, ioid), None);
+        }
+        let mut late = |ioid: u8, of: &[u32]| {
+            let is_channels = |ioid| of.contains(&ioid);
+            turns.fill(ioid.into(), vec![ioid], Instant::now(), is_channels)
+        };
+        assert_eq!(late(8, &[1]), Some(vec![8]), "1 has yet to make its DATA");
+        assert_eq!(late(8, &[4]), Some(vec![8]), "4 makes no DATA");
+        assert_eq!(late(9, &[2, 4]), None);
+        assert_eq!(fill(&mut turns, 1), Some(vec![1]));
+        assert_eq!(
+            made(&mut turns),
+            [2, 9, 3, 4].map(|ioid| (ioid.into(), vec![ioid], None))
+        );
+    }
+
+    #[test]
     fn a_place_given_back_holds_nothing() {
         let mut turns = opened([1, 2]);
         assert_eq!(fill(&mut turns, 2), None);
@@ -266,7 +415,7 @@ mod tests {
     fn a_place_opened_after_one_given_back_is_the_last() {
         let mut turns = opened([1, 2, 3]);
         turns.remove(2);
-        turns.open(2);
+        turns.open(2, true);
         assert_eq!(fill(&mut turns, 3), None);
         assert_eq!(fill(&mut turns, 1), Some(vec![1]));
         assert_eq!(made(&mut turns), [(3, vec![3], None)]);
@@ -278,7 +427,7 @@ mod tests {
         let mut turns = opened([1, 2, 3]);
         turns.hand_over(2, 4);
         assert!(turns.remove(2).is_none());
-        turns.open(4);
+        turns.open(4, true);
         for ioid in [3, 4] {
             assert_eq!(fill(&mut turns, ioid), None);
         }
@@ -310,7 +459,7 @@ mod tests {
         turns.pass(4);
         assert_eq!(fill(&mut turns, 3), Some(vec![3]));
         assert_eq!(turns.places.len(), 1, "5 keeps its place");
-        turns.open(4);
+        turns.open(4, true);
         turns.pass(4);
         assert_eq!(turns.places.len(), 2, "4 has made no request yet");
     }
@@ -323,8 +472,8 @@ mod tests {
     fn a_place_opened_by_number_stands_where_its_order_says() {
         let [first, second] = numbers();
         let mut turns = opened([1]);
-        turns.open_at(second);
-        turns.open_at(first);
+        turns.open_at(second, false);
+        turns.open_at(first, false);
         assert_eq!(fill(&mut turns, 1), None);
         turns.claim(2, second);
         assert_eq!(fill(&mut turns, 2), None);
@@ -332,12 +481,29 @@ mod tests {
         assert_eq!(made(&mut turns), [(2, vec![2], None), (1, vec![1], None)]);
     }
 
+    /// So the other channels' that were behind the first's stay behind both.
+    #[test]
+    fn the_place_of_a_second_put_is_right_behind_its_firsts() {
+        let mut turns = opened([2, 1, 3]);
+        turns.keep_behind(1, 2);
+        for ioid in [2, 3] {
+            assert_eq!(fill(&mut turns, ioid), None);
+        }
+        assert_eq!(fill(&mut turns, 1), Some(vec![1]));
+        assert_eq!(made(&mut turns), [(2, vec![2], None), (3, vec![3], None)]);
+
+        turns.open(2, false);
+        turns.open(1, true);
+        turns.keep_behind(1, 2);
+        assert_eq!(fill(&mut turns, 1), None, "its readback stays where it is");
+    }
+
     #[test]
     fn a_request_without_an_ioid_waits_and_passes_as_any() {
         let numbers: [_; 3] = numbers();
         let mut turns = Turns::default();
         for number in numbers {
-            turns.open_at(number);
+            turns.open_at(number, false);
         }
         for at in [2, 1] {
             assert_eq!(
@@ -355,7 +521,7 @@ mod tests {
         let numbers: [_; 4] = numbers();
         let mut turns = Turns::default();
         for number in numbers {
-            turns.open_at(number);
+            turns.open_at(number, false);
         }
         turns.claim(7, numbers[1]);
         assert_eq!(turns.fill_at(numbers[2], vec![2], Instant::now()), None);
@@ -367,11 +533,44 @@ mod tests {
         assert_eq!(made(&mut turns), [(0, vec![2], None)]);
     }
 
+    /// None made while another waits for its reply is waited for any longer.
+    #[test]
+    fn the_wait_for_one_created_does_not_add_to_that_for_another() {
+        let mut turns = Turns::default();
+        let [first, second, third] = numbers();
+        let since = |turns: &Turns| turns.creating_since;
+        assert_eq!(turns.creating_for(), Duration::ZERO);
+        turns.creates(None, Some(first));
+        let made = since(&turns);
+        turns.creates(None, Some(second));
+        turns.creates(Some(first), None);
+        turns.creates(Some(second), Some(third));
+        assert_eq!(since(&turns), made);
+        while Instant::now() == made.unwrap() {}
+        assert!(turns.creating_for() > Duration::ZERO);
+        turns.creates(Some(third), None);
+        assert_eq!(turns.creating_for(), Duration::ZERO);
+        turns.creates(None, Some(first));
+        assert_ne!(since(&turns), made);
+    }
+
+    #[test]
+    fn a_request_whose_time_is_over_waits_for_no_create() {
+        let [older, second] = numbers();
+        let mut turns = Turns::default();
+        turns.creates(None, Some(older));
+        turns.open_at(second, true);
+        assert_eq!(turns.fill_at(second, vec![1], Instant::now()), None);
+        assert_eq!(made(&mut turns), []);
+        turns.pass_at(second);
+        assert_eq!(made(&mut turns), [(0, vec![1], None)]);
+    }
+
     #[test]
     fn a_place_claimed_twice_is_two_of_one_order() {
         let [first, second] = numbers();
         let mut turns = Turns::default();
-        turns.open_at(second);
+        turns.open_at(second, false);
         turns.claim(1, first);
         turns.claim(2, first);
         turns.claim(3, second);

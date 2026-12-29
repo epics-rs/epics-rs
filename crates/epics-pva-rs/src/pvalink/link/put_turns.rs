@@ -59,6 +59,8 @@ struct Request {
     /// The CID of a CREATE_CHANNEL.
     ioid: u32,
     subcmd: u8,
+    /// An INIT asks for the target to be processed.
+    processes: bool,
     /// The fields of a DATA, as bits, and the values of them.
     fields: u8,
     values: [f64; 3],
@@ -145,6 +147,7 @@ fn serve(
                 step,
                 ioid,
                 subcmd,
+                processes: step == Step::Init && p.windows(5).any(|w| w == b"\x04true"),
                 fields: if step == Step::Data { p[10] } else { 0 },
                 values: std::array::from_fn(|at| {
                     let value = p.get(11 + 8 * at..19 + 8 * at);
@@ -161,6 +164,7 @@ fn serve(
             step,
             ioid,
             subcmd: 0,
+            processes: false,
             fields: 0,
             values: [0.0; 3],
             index: 0,
@@ -451,7 +455,11 @@ async fn up(channels: usize, bound: Duration) -> Bench {
 
 /// `channels` of a client that has yet to ask for its server, which is held.
 async fn away(channels: usize, bound: Duration) -> Bench {
-    on(Server::start(true), channels, bound).await
+    let bench = on(Server::start(true), channels, bound).await;
+    for (pv, link) in bench.links.iter().enumerate() {
+        link.channel.down(&pv_name(pv));
+    }
+    bench
 }
 
 async fn on(server: Server, channels: usize, bound: Duration) -> Bench {
@@ -460,11 +468,11 @@ async fn on(server: Server, channels: usize, bound: Duration) -> Bench {
 }
 
 /// `channels` of a client that searches at `nobody`, for the test to answer.
-async fn searching(nobody: &std::net::UdpSocket, channels: usize) -> Bench {
+async fn searching(nobody: &std::net::UdpSocket, bound: Duration, channels: usize) -> Bench {
     let client = PvaClient::builder()
         .auto_addr_list(false)
         .addr_list(vec![nobody.local_addr().unwrap().into()]);
-    let client = client.timeout(NEVER).build();
+    let client = client.timeout(bound).build();
     of(Server::start(true), client, channels).await
 }
 
@@ -506,6 +514,13 @@ fn five(proc: ProcMode, block: bool) -> StagedPut {
     staged(QueuedPut::Str("5".into()), proc, block)
 }
 
+fn valued(value: u32, proc: ProcMode) -> StagedPut {
+    StagedPut {
+        value: QueuedPut::Str(value.to_string()),
+        ..five(proc, false)
+    }
+}
+
 fn forward() -> StagedPut {
     staged(QueuedPut::Forward, ProcMode::Pp, false)
 }
@@ -544,6 +559,17 @@ impl Bench {
         until("search", || channel.answer_search(&hit)).await;
     }
 
+    /// The channels A and B, which were away.
+    async fn comes_up(&mut self) {
+        self.find([B, A]).await;
+        self.log_in().await;
+        self.answer_each(Step::Create, &[A, B]).await;
+        for pv in [A, B] {
+            let channel = self.channel(pv).await;
+            until("channel", || channel.is_active()).await;
+        }
+    }
+
     async fn log_in(&mut self) {
         let [login] = self.server.read_of([(NO_PV, Step::Login)]).await;
         self.server.answer(&login);
@@ -554,6 +580,20 @@ impl Bench {
         let mut read = Vec::new();
         while read.len() < pvs.len() {
             read.push(self.server.read().await);
+        }
+        let got: Vec<_> = read.iter().map(|r| (r.pv, r.step)).collect();
+        let expected: Vec<_> = pvs.iter().map(|&pv| (pv, step)).collect();
+        assert_eq!(got, expected, "the requests in the order read");
+        read.iter().for_each(|request| self.server.answer(request));
+    }
+
+    /// [`Self::answer_each`] where a DATA may end the op of the one it
+    /// replaces.
+    async fn answer_all(&mut self, step: Step, pvs: &[usize]) {
+        let mut read = Vec::new();
+        while read.len() < pvs.len() {
+            let request = self.server.read().await;
+            read.extend((request.step != Step::Destroy).then_some(request));
         }
         let got: Vec<_> = read.iter().map(|r| (r.pv, r.step)).collect();
         let expected: Vec<_> = pvs.iter().map(|&pv| (pv, step)).collect();
@@ -602,10 +642,35 @@ impl Bench {
         let written = (self.links[pv].hand_over(link, field, staged, defer))
             .unwrap_or_else(|_| panic!("the channel is up"));
         Some(Task {
-            task: Box::pin(put_task(&self.client, &pv_name(pv), written.sending?)),
-            woken: Arc::new(Woken(watch::Sender::new(false))),
             result: written.waited.unwrap_or_else(|| oneshot::channel().1),
+            ..self.task(pv, written.sending.one_put()?)
         })
+    }
+
+    fn task(&self, pv: usize, sending: Sending) -> Task {
+        Task {
+            task: Box::pin(put_task(&self.client, &pv_name(pv), sending)),
+            woken: Arc::new(Woken(watch::Sender::new(false))),
+            result: oneshot::channel().1,
+        }
+    }
+
+    /// Those of `links`' `writes`.
+    fn write(&self, links: &[LinkRef<'_>], writes: &[Written], retry: bool) -> Vec<Task> {
+        let write = |&(link, pv, staged): &Written| {
+            let staged = StagedPut { retry, ..staged() };
+            self.tasks(pv, |to| {
+                let written = to.hand_over(Writer::Link(links[link]), "", staged, false);
+                written.expect("the write is taken").sending
+            })
+        };
+        writes.iter().flat_map(write).collect()
+    }
+
+    /// Those `starts` has the link of `pv` start.
+    fn tasks(&self, pv: usize, starts: impl FnOnce(&PvaLink) -> Sendings) -> Vec<Task> {
+        let sendings = starts(&self.links[pv]).into_iter().flatten();
+        sendings.map(|sending| self.task(pv, sending)).collect()
     }
 
     /// Runs the tasks of `puts`, the last first, for their `step`, read in
@@ -1361,11 +1426,110 @@ async fn a_put_that_asks_again_holds_other_puts_back_for_a_tenth_of_the_timeout(
     }
 }
 
+/// The second put sends the first's writes once that has lost its place, and
+/// an answer to the first changes nothing then.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_waits_for_one_that_asks_again_a_tenth_of_the_timeout() {
+    const BOUND: Duration = Duration::from_secs(20);
+    let AskingAgain {
+        mut bench,
+        link,
+        a,
+        init,
+        b,
+    } = asking_again(BOUND).await;
+    let asked = Instant::now();
+    let second = bench.hand_over(A, Writer::Link(link), "", forward(), false);
+    let results = [a, b, second.unwrap()].map(Task::let_go);
+    let mut datas = Vec::new();
+    while datas.len() < 3 {
+        let request = bench.server.read().await;
+        if request.step == Step::Destroy {
+            continue;
+        }
+        if request.step == Step::Data {
+            datas.push(request.pv);
+        }
+        bench.server.answer(&request);
+        if datas == [B, A] {
+            assert!(asked.elapsed() < BOUND / 2);
+            bench.server.answer(&init);
+        }
+    }
+    assert_eq!(datas, [B, A, A]);
+    owes_nothing(&bench, A).await;
+    drop(results);
+}
+
+/// The place the first hands to its new op is still its own.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_read_back_with_one_that_asks_again_stays_behind_it() {
+    let mut bench = up(2, NEVER).await;
+    let value = bench.start_with(A, "", five(ProcMode::Npp, false));
+    let value = run_to_data(&mut bench, value).await;
+    let links = [(); 2].map(|()| new_link());
+    let to_a: Written = (0, A, forward);
+    let puts = bench.write(&links, &[to_a, FORWARD, to_a], true);
+    let [mut first, mut other, mut second] = puts.try_into().ok().expect("each starts a put");
+    let puts = [(A, &mut first), (B, &mut other), (A, &mut second)];
+    bench.step(Step::Init, puts).await;
+    for put in [&mut second, &mut other, &mut first] {
+        put.ask().await;
+    }
+    let gets = [A, B, A].map(|pv| (pv, Step::Get));
+    let gets = bench.server.read_of(gets).await;
+    answered(&mut bench, value).await;
+    // Clears a wake the value's end may have given it.
+    second.run();
+    for get in &gets {
+        bench.server.answer(get);
+    }
+    second.woken().await;
+    let again = [(A, Step::Destroy), (A, Step::Init)];
+    let [_, init] = tokio::select! {
+        biased;
+        again = bench.server.read_of(again) => again,
+        () = first.over() => panic!("the first is over unanswered"),
+    };
+    second.run();
+    let results = [first, other, second].map(Task::let_go);
+    bench.server.answer(&init);
+    let sent = datas(&mut bench).await.map(|(pv, _)| pv);
+    assert_eq!(sent, [A, B, A]);
+    drop(results);
+}
+
+/// The value answered before that asked for its readback is in it.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_asks_again_for_nothing_answered_before_its_readback() {
+    let mut bench = up(2, NEVER).await;
+    let value = bench.start_with(A, "", five(ProcMode::Npp, false));
+    let value = run_to_data(&mut bench, value).await;
+    let links = [(); 2].map(|()| new_link());
+    let to_a: Written = (0, A, forward);
+    let puts = bench.write(&links, &[to_a, FORWARD, to_a], true);
+    let [mut first, mut other, mut second] = puts.try_into().ok().expect("each starts a put");
+    let puts = [(A, &mut first), (B, &mut other), (A, &mut second)];
+    bench.step(Step::Init, puts).await;
+    answered(&mut bench, value).await;
+    let results = [first, other, second].map(Task::let_go);
+    let mut sent = 0;
+    while sent < 3 {
+        let request = bench.server.read().await;
+        assert_ne!(request.step, Step::Init);
+        sent += usize::from(request.step == Step::Data);
+        if request.step != Step::Destroy {
+            bench.server.answer(&request);
+        }
+    }
+    drop(results);
+}
+
 /// What the server does with a put that asks again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asked {
     Answered,
-    /// Not answered until the next put takes its place.
+    /// Not answered until its link is removed.
     Left(Step),
     Refused(Step),
 }
@@ -1374,10 +1538,10 @@ enum Asked {
 async fn asked_again(bench: Bench, value: Task, asked: Asked, kept: bool) -> (Bench, Task) {
     let AskingAgain {
         mut bench,
+        link,
         mut a,
         init: mut request,
         b,
-        ..
     } = behind_value(bench, value, kept).await;
     let mut b = b.let_go();
     if !kept {
@@ -1387,12 +1551,10 @@ async fn asked_again(bench: Bench, value: Task, asked: Asked, kept: bool) -> (Be
         b = bench.start(B).let_go();
         bench.finish(B, Step::Init).await;
     }
-    let value = |bench: &Bench| bench.start_with(A, "", five(ProcMode::Npp, false));
-    let mut newer = None;
     while request.step != Step::Data {
         if asked == Asked::Left(request.step) {
-            newer = Some(value(&bench));
-            a.run();
+            bench.links[A].detach(link.serial(), &crate::test_reactor());
+            a.over().await;
             break;
         }
         let refused = asked == Asked::Refused(request.step);
@@ -1418,7 +1580,7 @@ async fn asked_again(bench: Bench, value: Task, asked: Asked, kept: bool) -> (Be
         a.over().await;
         bench.server.read_of([(A, Step::Destroy)]).await;
     }
-    let value = newer.unwrap_or_else(|| value(&bench));
+    let value = bench.start_with(A, "", five(ProcMode::Pp, false));
     (bench, value)
 }
 
@@ -1462,6 +1624,41 @@ async fn a_channel_or_a_circuit_that_ends_takes_the_place_of_a_put_that_asks_aga
     let circuits = again.bench.finish_each([Some(Step::Init); 2]).await;
     assert_eq!(circuits, [1, 1]);
     done(b).await;
+}
+
+/// It opens the second put, which takes none either once the first's DATA is
+/// out: a put that each write of a fast writer joins stores only the last. A
+/// write opens the next then, and the one after it goes along.
+#[epics_macros_rs::epics_test]
+async fn a_write_joins_no_put_that_asks_again() {
+    let AskingAgain {
+        mut bench,
+        mut a,
+        init: mut request,
+        b: _b,
+        ..
+    } = asking_again(NEVER).await;
+    let mut second = bench.start_with(A, "", forward());
+    second.ask().await;
+    for step in [Step::Get, Step::Data] {
+        bench.server.answer(&request);
+        a.ask().await;
+        [request] = bench.server.read_of([(A, step)]).await;
+    }
+    let next = [(B, Step::Data), (A, Step::Init)];
+    let [_, init] = bench.server.read_of(next).await;
+    let mut third = bench.start_with(A, "", forward());
+    third.ask().await;
+    bench.server.read_of([(A, Step::Init)]).await;
+    let mut fourth = bench.start_with(A, "", forward());
+    fourth.ask().await;
+    bench.server.read_of([(A, Step::Init)]).await;
+    third.over().await;
+    bench.server.read_of([(A, Step::Destroy)]).await;
+    bench.server.answer(&init);
+    second.ask().await;
+    let [get] = bench.server.read_of([(A, Step::Get)]).await;
+    assert_eq!(get.ioid, init.ioid);
 }
 
 /// The 5 a forward reads is the one from before an accepted 7, not the one the
@@ -1600,9 +1797,9 @@ async fn a_reply_that_came_before_its_circuit_ended_counts() {
         until("the circuit's end", || !up.is_active()).await;
         let case = format!("{proc:?} {retry} {refused} {block}");
         let left = channel.down(&pv_name(A)).expect("it was up");
-        assert!(left.is_none(), "{case}");
+        assert!(left.one_put().is_none(), "{case}");
         assert!(!block || told(&mut held.result, refused), "{case}");
-        assert!(channel.connect().is_none(), "{case}");
+        assert!(channel.connect().one_put().is_none(), "{case}");
         held.run();
         // All the next circuit gets is what is written on it.
         let next = bench.start_with(A, "b", five(ProcMode::Npp, true));
@@ -1674,11 +1871,13 @@ const FORWARD: Written = (1, B, forward);
 const VALUE_2: Written = (2, C, || five(ProcMode::Pp, false));
 const SAME_2: Written = (2, A, || five(ProcMode::Pp, false));
 const PASSIVE_2: Written = (2, A, || five(ProcMode::Default, false));
+const SAME_3: Written = (3, A, || five(ProcMode::Pp, false));
 const FORWARD_2: Written = (3, B, forward);
+const NPP_3: Written = (3, A, || five(ProcMode::Npp, false));
 
 /// Writes made while the server is away, and their channels in the order the
 /// server is to read each step of their puts.
-const OWED: [(&[Written], &[usize]); 14] = [
+const OWED: [(&[Written], &[usize]); 21] = [
     (&[VALUE, FORWARD], &[A, B]),
     (&[FORWARD, VALUE], &[B, A]),
     (&[NPP, FORWARD], &[A, B]),
@@ -1689,15 +1888,39 @@ const OWED: [(&[Written], &[usize]); 14] = [
     (&[VALUE, FORWARD, VALUE], &[B, A]),
     // ... or nothing does, and the forward needs the value.
     (&[NPP, FORWARD, NPP], &[A, B]),
-    // What a write processes may read all written before it, so one DATA of
-    // both kinds goes in that write's place, not in an older value's.
-    (&[NPP, VALUE_2, SAME_2], &[C, A]),
-    (&[NPP, FORWARD, SAME_2], &[B, A]),
+    // What a write processes may read all written before it, and what is only
+    // stored is there for all processed after: no DATA of both kinds.
+    (&[NPP, VALUE_2, SAME_2], &[A, C, A]),
+    (&[NPP, FORWARD, SAME_2], &[A, B, A]),
     // With one that does not process, an unmarked write does not either.
     (&[NPP, FORWARD, PASSIVE_2], &[A, B]),
     (&[VALUE, FORWARD, SAME_2, FORWARD_2], &[A, B]),
     (&[VALUE, FORWARD, VALUE_2, FORWARD_2], &[A, C, B]),
     (&[VALUE_2, FORWARD_2, VALUE, FORWARD], &[C, A, B]),
+    (&[NPP, FORWARD, NPP_3, SAME_2], &[A, B, A]),
+    (&[VALUE, NPP_3, FORWARD, SAME_2], &[A, B, A]),
+    // A newer value of its link takes a stored one's place, if it need not
+    // pass another write to its target for that.
+    (&[NPP, FORWARD, VALUE], &[A, B, A]),
+    (&[NPP, FORWARD, SAME_2, NPP], &[A, B, A]),
+    (&[NPP, FORWARD, SAME_2, NPP, FORWARD, SAME_2], &[A, B, A]),
+    (&[SAME_2, NPP, FORWARD, SAME_2], &[A, B, A]),
+    (&[NPP, FORWARD, SAME_2, NPP, FORWARD], &[A, A, B]),
+];
+
+/// Those a link makes while its last one has yet to go, its channel up.
+const AGAIN: [(&[Written], &[usize]); 9] = [
+    (&[VALUE, VALUE, FORWARD], &[A, A, B]),
+    (&[VALUE, FORWARD, VALUE], &[A, B, A]),
+    (&[NPP, FORWARD, NPP], &[A, B, A]),
+    (&[FORWARD, VALUE, FORWARD], &[B, A, B]),
+    // The last replaces the second, or joins it.
+    (&[NPP, NPP, FORWARD, NPP], &[A, A, B]),
+    (&[VALUE, VALUE, FORWARD, VALUE], &[A, B, A]),
+    (&[VALUE, VALUE, FORWARD, SAME_2], &[A, B, A]),
+    (&[VALUE, FORWARD, VALUE, FORWARD], &[A, B, A, B]),
+    // Of another link, to a put that stores what the forward needs.
+    (&[VALUE, NPP_3, FORWARD, SAME_2], &[A, B, A]),
 ];
 
 /// When the server is back.
@@ -1705,6 +1928,8 @@ const OWED: [(&[Written], &[usize]); 14] = [
 enum Back {
     /// It is found, and no channel created yet.
     Found,
+    /// The CREATE_CHANNELs are out, made in the order of the oldest puts.
+    Creating,
     Created,
 }
 
@@ -1714,13 +1939,394 @@ enum Back {
 #[epics_macros_rs::epics_test]
 async fn what_is_written_while_the_server_is_away_goes_out_in_the_order_written() {
     for (writes, order) in OWED {
-        for back in [Back::Found, Back::Created] {
+        for back in [Back::Found, Back::Creating, Back::Created] {
             for before in 0..=writes.len() {
-                for retry in [true, false] {
-                    owed_goes_out(writes, order, back, before, retry).await;
-                }
+                owed_goes_out(writes, order, back, before, true).await;
             }
         }
+        // What is not kept is taken once the channel is there.
+        owed_goes_out(writes, order, Back::Created, 0, false).await;
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn what_a_link_writes_again_goes_out_in_the_order_written() {
+    for (writes, order) in AGAIN {
+        let mut bench = up(2, NEVER).await;
+        let links: [_; 4] = std::array::from_fn(|_| new_link());
+        let puts = bench.write(&links, writes, true);
+        puts.into_iter().rev().for_each(|put| drop(put.let_go()));
+        for step in STEPS {
+            bench.answer_all(step, order).await;
+        }
+    }
+}
+
+/// Whichever the server answers first, for their INITs or their readbacks.
+#[epics_macros_rs::epics_test]
+async fn what_a_link_writes_again_goes_out_once_in_whatever_order_it_is_answered() {
+    const REPLIES: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for (turned, replies) in [Step::Init, Step::Get]
+        .into_iter()
+        .flat_map(|step| REPLIES.map(|replies| (step, replies)))
+    {
+        let mut bench = up(2, NEVER).await;
+        let links = [(); 4].map(|()| new_link());
+        let first: Written = (0, A, || StagedPut {
+            value: QueuedPut::Str("4".into()),
+            ..five(ProcMode::Pp, false)
+        });
+        for put in bench.write(&links, &[first, FORWARD, VALUE], true) {
+            put.let_go();
+        }
+        for step in [Step::Init, Step::Get] {
+            let asked = bench.server.read_of([A, B, A].map(|pv| (pv, step))).await;
+            let replies = if step == turned { replies } else { REPLIES[0] };
+            for at in replies {
+                bench.server.answer(&asked[at]);
+            }
+            if step == turned {
+                break;
+            }
+        }
+        let mut datas = Vec::new();
+        while datas.len() < 3 {
+            let request = bench.server.read().await;
+            if request.step == Step::Destroy {
+                continue;
+            }
+            if request.step == Step::Data {
+                let value = (request.pv == A).then(|| request.values[0]);
+                datas.push(value);
+            }
+            bench.server.answer(&request);
+        }
+        let of = |value| datas.iter().position(|data| *data == value).unwrap();
+        let (first, forward, newest) = (of(Some(4.0)), of(None), of(Some(5.0)));
+        let case = format!("{turned:?} answered as {replies:?}: {datas:?}");
+        assert!(first < newest, "{case}");
+        assert!(first < forward || replies[0] == 1, "{case}");
+        assert!(
+            forward < newest || replies == [0, 2, 1] || replies[0] == 2,
+            "{case}"
+        );
+        for pv in [A, B] {
+            owes_nothing(&bench, pv).await;
+        }
+    }
+}
+
+/// The second put, asked to process, does not send what the first is to store
+/// only: it waits for that, and the forward does not wait for it.
+/// Though the first's DATA gets its place after it.
+#[epics_macros_rs::epics_test]
+async fn a_second_puts_readback_keeps_its_place() {
+    let mut bench = up(2, NEVER).await;
+    let links = [(); 4].map(|()| new_link());
+    let puts = bench.write(&links, &[VALUE, VALUE, FORWARD], true);
+    let [mut first, mut second, mut forward] = puts.try_into().ok().expect("each starts a put");
+    for put in [&mut first, &mut second, &mut forward] {
+        put.ask().await;
+    }
+    let inits = [A, A, B].map(|pv| (pv, Step::Init));
+    let [asked, inits @ ..] = bench.server.read_of(inits).await;
+    bench.server.answer(&asked);
+    first.ask().await;
+    let [asked] = bench.server.read_of([(A, Step::Get)]).await;
+    for request in inits.iter().chain([&asked]) {
+        bench.server.answer(request);
+    }
+    first.ask().await;
+    for put in [first, second, forward] {
+        put.let_go();
+    }
+    let mut sent = Vec::new();
+    while sent.len() < 3 {
+        let request = bench.server.read().await;
+        if request.step == Step::Data {
+            sent.push(request.pv);
+        }
+        if request.step != Step::Destroy {
+            bench.server.answer(&request);
+        }
+    }
+    assert_eq!(sent, [A, A, B]);
+}
+
+/// A channel's two puts, of the values 1 and 2.
+fn two_puts(bench: &Bench) -> [Task; 2] {
+    let writes: [Written; 2] = [
+        (0, A, || valued(1, ProcMode::Pp)),
+        (0, A, || valued(2, ProcMode::Pp)),
+    ];
+    let puts = bench.write(&[new_link()], &writes, true);
+    puts.try_into().ok().expect("each starts a put")
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_second_put_read_back_before_the_first_stays_behind_it() {
+    let mut bench = up(1, NEVER).await;
+    let [mut first, mut second] = two_puts(&bench);
+    for step in [Step::Init, Step::Get] {
+        first.ask().await;
+        second.ask().await;
+        let mut asked = bench.server.read_of([(A, step); 2]).await;
+        if step == Step::Get {
+            asked.reverse();
+        }
+        for request in &asked {
+            bench.server.answer(request);
+        }
+    }
+    first.ask().await;
+    first.let_go();
+    second.let_go();
+    assert_eq!(datas(&mut bench).await, [(A, 1.0), (A, 2.0)]);
+}
+
+/// Its own place holds other puts back, which an unanswered request must not.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_waits_for_the_firsts_request_to_go_and_not_for_its_answer() {
+    let mut bench = up(2, NEVER).await;
+    let [mut first, mut second] = two_puts(&bench);
+    let mut other = bench.start(B);
+    for put in [&mut first, &mut second, &mut other] {
+        put.ask().await;
+    }
+    let asked = [A, A, B].map(|pv| (pv, Step::Init));
+    let [older, newer, others] = bench.server.read_of(asked).await;
+    bench.server.answer(&newer);
+    second.ask().await;
+    let [readback] = bench.server.read_of([(A, Step::Get)]).await;
+    for request in [&others, &older, &readback] {
+        bench.server.answer(request);
+    }
+    second.woken().await;
+    second.run();
+    first.ask().await;
+    second.run();
+    other.ask().await;
+    bench.server.read_of([B, A].map(|pv| (pv, Step::Get))).await;
+    second.woken().await;
+    second.let_go();
+    assert_eq!(datas(&mut bench).await, [(A, 1.0), (A, 2.0)]);
+}
+
+/// The first's readback would wait for its DATA to go.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_waits_for_no_place_of_the_first_behind_its_own() {
+    let mut bench = up(1, NEVER).await;
+    let [mut first, mut second] = two_puts(&bench);
+    first.ask().await;
+    second.ask().await;
+    let [older, newer] = bench.server.read_of([(A, Step::Init); 2]).await;
+    bench.server.answer(&newer);
+    bench.step(Step::Get, [(A, &mut second)]).await;
+    second.woken().await;
+    bench.server.answer(&older);
+    first.ask().await;
+    second.let_go();
+    let [oldest] = bench.server.read_of([(A, Step::Data)]).await;
+    assert_eq!((oldest.ioid, oldest.values[0]), (newer.ioid, 1.0));
+    first.let_go();
+    bench.server.answer(&oldest);
+    assert_eq!(datas(&mut bench).await, [(A, 2.0)]);
+}
+
+/// The second's place was given up for a request that waited its time, before
+/// the first had one for its DATA.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_without_a_place_goes_behind_the_firsts_data() {
+    let mut bench = up(3, Duration::from_millis(50)).await;
+    let [mut first, mut second] = two_puts(&bench);
+    let puts = [(A, &mut first), (A, &mut second)];
+    bench.step(Step::Init, puts).await;
+    first.ask().await;
+    second.ask().await;
+    let [older, newer] = bench.server.read_of([(A, Step::Get); 2]).await;
+    bench.server.answer(&newer);
+    second.woken().await;
+    let mut passes = bench.start(B);
+    passes.ask().await;
+    passes.woken().await;
+    passes.run();
+    bench.server.read_of([(B, Step::Init)]).await;
+    let open = bench.start(C);
+    bench.server.answer(&older);
+    first.ask().await;
+    second.run();
+    for put in [first, second, open] {
+        put.let_go();
+    }
+    let sent: [_; 3] = datas(&mut bench).await;
+    let sent: Vec<_> = sent.into_iter().filter(|(pv, _)| *pv == A).collect();
+    assert_eq!(sent, [(A, 1.0), (A, 2.0)]);
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_second_put_of_another_kind_waits_for_the_first() {
+    for is_answered in [true, false] {
+        let mut bench = up(2, Duration::from_secs(1)).await;
+        let links = [(); 4].map(|()| new_link());
+        for put in bench.write(&links, &[NPP, FORWARD, VALUE], true) {
+            put.let_go();
+        }
+        let asked = [A, B, A].map(|pv| (pv, Step::Init));
+        let [first, forward, newest] = bench.server.read_of(asked).await;
+        bench.server.answer(&newest);
+        bench.server.answer(&forward);
+        for request in bench.server.read_of([A, B].map(|pv| (pv, Step::Get))).await {
+            bench.server.answer(&request);
+        }
+        let mut sent = vec![bench.server.read().await];
+        if is_answered {
+            bench.server.answer(&first);
+        }
+        while sent.len() < 3 {
+            let request = bench.server.read().await;
+            match request.step {
+                Step::Get => bench.server.answer(&request),
+                Step::Destroy if is_answered => {}
+                _ => sent.push(request),
+            }
+        }
+        let sent = [0, 1, 2].map(|at| (sent[at].pv, sent[at].step, sent[at].ioid == first.ioid));
+        let end = if is_answered {
+            Step::Data
+        } else {
+            Step::Destroy
+        };
+        let newest = (A, Step::Data, false);
+        assert_eq!(sent, [(B, Step::Data, false), (A, end, true), newest]);
+    }
+}
+
+/// It was to be processed after a forward whose DATA is yet to go.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_that_waited_for_the_first_passes_no_other() {
+    let mut bench = up(2, NEVER).await;
+    let links = [(); 4].map(|()| new_link());
+    let puts = bench.write(&links, &[NPP, FORWARD, VALUE], true);
+    let [mut first, mut other, mut second] = puts.try_into().ok().expect("each starts a put");
+    for put in [&mut second, &mut other, &mut first] {
+        put.ask().await;
+    }
+    let asked = [A, B, A].map(|pv| (pv, Step::Init));
+    let [older, others, newer] = bench.server.read_of(asked).await;
+    bench.server.answer(&newer);
+    bench.step(Step::Get, [(A, &mut second)]).await;
+    second.woken().await;
+    second.run();
+    bench.server.answer(&older);
+    bench.server.answer(&others);
+    let puts = [(A, &mut first), (B, &mut other)];
+    bench.step(Step::Get, puts).await;
+    other.woken().await;
+    for put in [&mut first, &mut second, &mut other] {
+        put.ask().await;
+    }
+    let sent = datas(&mut bench).await.map(|(pv, _)| pv);
+    assert_eq!(sent, [A, B, A]);
+}
+
+/// The first's DATA is out by the time another begins behind it, whose readback
+/// is there before it runs again.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_that_waited_for_the_first_stays_ahead_of_the_next() {
+    let mut bench = up(1, NEVER).await;
+    let links = [new_link()];
+    let puts = bench.write(&links, &[NPP, VALUE], true);
+    let [mut first, mut second] = puts.try_into().ok().expect("each starts a put");
+    second.ask().await;
+    first.ask().await;
+    let [older, newer] = bench.server.read_of([(A, Step::Init); 2]).await;
+    bench.server.answer(&newer);
+    bench.step(Step::Get, [(A, &mut second)]).await;
+    second.woken().await;
+    second.run();
+    bench.server.answer(&older);
+    bench.step(Step::Get, [(A, &mut first)]).await;
+    first.ask().await;
+    bench.server.read_of([(A, Step::Data)]).await;
+    let newest: Written = (0, A, || valued(7, ProcMode::Pp));
+    let puts = bench.write(&links, &[newest], true);
+    let [mut third] = puts.try_into().ok().expect("it starts a put");
+    for step in [Step::Init, Step::Get] {
+        bench.step(step, [(A, &mut third)]).await;
+    }
+    third.woken().await;
+    second.ask().await;
+    third.ask().await;
+    assert_eq!(datas(&mut bench).await, [(A, 5.0), (A, 7.0)]);
+}
+
+/// One that is only stored joins the channel's put or the second, whose request
+/// the server may have answered by then.
+#[epics_macros_rs::epics_test]
+async fn a_write_made_since_a_put_was_asked_for_is_not_refused_with_it() {
+    for (before, since) in [(&[NPP][..], NPP_3), (&[NPP, NPP], NPP)] {
+        let mut bench = up(1, NEVER).await;
+        let links = [(); 4].map(|()| new_link());
+        for put in bench.write(&links, before, true) {
+            put.let_go();
+        }
+        let mut inits = Vec::new();
+        for _ in before {
+            inits.push(bench.server.read().await);
+        }
+        assert!(bench.write(&links, &[since], true).is_empty());
+        bench.server.refuse(&inits.pop().expect("one was asked"));
+        for init in &inits {
+            bench.server.answer(init);
+        }
+        let mut datas = 0;
+        while datas < before.len() {
+            let request = bench.server.read().await;
+            datas += usize::from(request.step == Step::Data);
+            if request.step != Step::Destroy {
+                bench.server.answer(&request);
+            }
+        }
+    }
+}
+
+/// Behind a forward too, and with another between its writes.
+#[epics_macros_rs::epics_test]
+async fn what_is_deferred_goes_out_in_one_data() {
+    for between in [false, true] {
+        let mut bench = up(2, NEVER).await;
+        let write = |pv, field, staged, defer| {
+            let put = bench.hand_over(pv, Writer::Link(new_link()), field, staged, defer);
+            drop(put.map(Task::let_go));
+        };
+        let npp = || five(ProcMode::Npp, false);
+        write(A, "", npp(), false);
+        write(B, "", forward(), false);
+        write(A, "b", npp(), true);
+        if between {
+            write(B, "", forward(), false);
+        }
+        write(A, "c", five(ProcMode::Pp, false), false);
+        let mut datas = Vec::new();
+        while datas.len() < 3 {
+            let request = bench.server.read().await;
+            if request.step == Step::Destroy {
+                continue;
+            }
+            if request.step == Step::Data {
+                datas.push((request.pv, (request.pv == A).then_some(request.fields)));
+            }
+            bench.server.answer(&request);
+        }
+        assert_eq!(datas, [(A, Some(0b10)), (B, None), (A, Some(0b1100))]);
+        owes_nothing(&bench, A).await;
     }
 }
 
@@ -1734,47 +2340,130 @@ async fn owed_goes_out(
     let channels = 1 + order.iter().max().unwrap();
     let mut bench = away(channels, NEVER).await;
     let links: [_; 4] = std::array::from_fn(|_| new_link());
-    let write = |bench: &Bench, &(link, pv, staged): &Written| {
-        let staged = StagedPut { retry, ..staged() };
-        (bench.hand_over(pv, Writer::Link(links[link]), "", staged, false)).unwrap()
-    };
-    let mut puts: Vec<_> = (writes[..before].iter())
-        .map(|written| write(&bench, written))
-        .collect();
-    bench.find(order.iter().rev().copied()).await;
-    if back == Back::Created {
-        bench.log_in().await;
-        // All are out before one is answered: a reply opens the place of a
-        // put that no task here fills yet, and a later CREATE_CHANNEL waits
-        // behind that.
-        let mut creates = Vec::new();
-        for _ in order {
-            creates.push(bench.server.read().await);
+    let mut puts = bench.write(&links, &writes[..before], retry);
+    // Each channel once, a second put of it aside.
+    let first = |at: &usize| !order[..*at].contains(&order[*at]);
+    let created: Vec<_> = (0..order.len()).filter(first).map(|at| order[at]).collect();
+    // All are out before one is answered: a reply opens the place of a put
+    // that no task here fills yet, and a later CREATE_CHANNEL waits behind
+    // that.
+    let mut creates = Vec::new();
+    match back {
+        Back::Found => bench.find(created.iter().rev().copied()).await,
+        Back::Creating => {
+            for (at, &pv) in created.iter().enumerate() {
+                bench.connect(pv).await;
+                if at == 0 {
+                    bench.log_in().await;
+                }
+                creates.push(bench.server.read().await);
+            }
         }
+        Back::Created => {
+            bench.find(created.iter().rev().copied()).await;
+            bench.log_in().await;
+            for _ in &created {
+                creates.push(bench.server.read().await);
+            }
+        }
+    }
+    let create = |bench: &Bench| {
         for create in &creates {
             assert_eq!(create.step, Step::Create);
             bench.server.answer(create);
         }
-        for &pv in order {
+    };
+    if back == Back::Created {
+        create(&bench);
+        for &pv in &created {
             let channel = bench.channel(pv).await;
             until("channel", || channel.is_active()).await;
         }
     }
-    puts.extend(
-        writes[before..]
-            .iter()
-            .map(|written| write(&bench, written)),
-    );
-    if back == Back::Found {
-        bench.log_in().await;
-        bench.answer_each(Step::Create, order).await;
+    puts.extend(bench.write(&links, &writes[before..], retry));
+    match back {
+        Back::Found => {
+            bench.log_in().await;
+            bench.answer_each(Step::Create, &created).await;
+        }
+        Back::Creating => create(&bench),
+        Back::Created => {}
     }
     puts.into_iter().rev().for_each(|put| drop(put.let_go()));
     for step in STEPS {
-        bench.answer_each(step, order).await;
+        bench.answer_all(step, order).await;
     }
     let circuits = bench.server.circuits.lock().len();
     assert_eq!(circuits, 1, "held back until its circuit was given up");
+}
+
+/// What a lost circuit left and what is written after it go out on the next as
+/// they do on the first, and then what was `kept` back.
+#[epics_macros_rs::epics_test]
+async fn what_is_written_around_a_lost_circuit_goes_out_in_the_order_written() {
+    const ROUND: [Written; 3] = [NPP, FORWARD, SAME_2];
+    type Writes = &'static [Written];
+    let goes = |lost: Writes, writes: Writes, puts: [usize; 3], kept: &'static [usize]| async move {
+        let mut bench = away(2, NEVER).await;
+        bench.find([A, B]).await;
+        bench.log_in().await;
+        bench.answer_each(Step::Create, &[A, B]).await;
+        for pv in [A, B] {
+            let channel = bench.channel(pv).await;
+            until("channel", || channel.is_active()).await;
+            bench.links[pv].channel.up();
+        }
+        let links: [_; 4] = std::array::from_fn(|_| new_link());
+        let let_go = |puts: Vec<Task>| puts.into_iter().for_each(|put| drop(put.let_go()));
+        let_go(bench.write(&links, &ROUND, true));
+        for step in STEPS {
+            bench.answer_all(step, &[A, B, A]).await;
+        }
+        for pv in [A, B] {
+            let channel = &bench.links[pv].channel;
+            until("the answers", || !channel.outbox.lock().owes()).await;
+        }
+        let before = bench.write(&links, lost, true);
+        bench.server.lose(0);
+        for pv in [A, B] {
+            let channel = bench.channel(pv).await;
+            until("the loss", || !channel.is_active()).await;
+            let_go(bench.tasks(pv, |link| {
+                link.channel.down(&pv_name(pv)).expect("it was up")
+            }));
+        }
+        let_go(before);
+        let_go(bench.write(&links, writes, true));
+        bench.answer_all(Step::Login, &[NO_PV]).await;
+        bench.answer_all(Step::Create, &[A, B]).await;
+        for step in [Step::Init, Step::Get] {
+            bench.answer_all(step, &puts).await;
+        }
+        let mut datas = Vec::new();
+        while datas.len() < puts.len() + kept.len() {
+            let request = bench.server.read().await;
+            match request.step {
+                Step::Destroy => continue,
+                Step::Data => datas.push(request.pv),
+                _ => {}
+            }
+            bench.server.answer(&request);
+        }
+        assert_eq!(datas, [&puts, kept].concat());
+    };
+    tokio::join!(
+        goes(&[], &ROUND, [A, B, A], &[]),
+        goes(&ROUND, &[], [A, B, A], &[]),
+        goes(&ROUND, &ROUND, [A, B, A], &[]),
+        goes(
+            &[NPP, FORWARD, SAME_2, NPP, FORWARD, SAME_2],
+            &[],
+            [A, A, B],
+            &[A],
+        ),
+        // What is written on both sides of the forward was in the second put.
+        goes(&[NPP, SAME_2, NPP, FORWARD, SAME_2], &[], [A, B, A], &[]),
+    );
 }
 
 /// A value to A and then a forward to B, whose server is away.
@@ -1851,13 +2540,115 @@ async fn a_channel_that_is_not_created_holds_no_other_back() {
     }
 }
 
+/// But a second put, up to its bound: the place of an older one whose channel
+/// is not created is not open yet.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_waits_for_an_older_ones_channel_to_be_created() {
+    for refused in [false, true] {
+        let (mut bench, c) = second_put_behind(C, NEVER).await;
+        // absence-window: A's second INIT must not be out before C's reply.
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(400)).await;
+        if refused {
+            bench.server.refuse(&c);
+        } else {
+            bench.server.answer(&c);
+            bench.server.read_of([(C, Step::Init)]).await;
+        }
+        bench.server.read_of([(A, Step::Init)]).await;
+    }
+}
+
+/// A put stored to A goes out behind A's CREATE_CHANNEL, one to `older` and one
+/// to be processed at A after it: `older`'s CREATE_CHANNEL, which has no reply.
+async fn second_put_behind(older: usize, bound: Duration) -> (Bench, Request) {
+    let mut bench = away(3, bound).await;
+    let links: [_; 4] = std::array::from_fn(|_| new_link());
+    let writes = [NPP, (VALUE_2.0, older, VALUE_2.2), SAME_3];
+    for put in bench.write(&links, &writes, true) {
+        put.let_go();
+    }
+    bench.find([older, A]).await;
+    bench.log_in().await;
+    let creates = [(A, Step::Create), (older, Step::Create)];
+    let [a, create] = bench.server.read_of(creates).await;
+    bench.server.answer(&a);
+    bench.server.read_of([(A, Step::Init)]).await;
+    (bench, create)
+}
+
+/// The bound is a tenth of the time a request waits its turn, and for each
+/// CREATE_CHANNEL once.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_waits_once_for_a_channel_that_is_never_created() {
+    let start = Instant::now();
+    let (mut bench, _) = second_put_behind(C, Duration::from_secs(5)).await;
+    bench.server.read_of([(A, Step::Init)]).await;
+    assert!(start.elapsed() >= Duration::from_millis(500));
+
+    let went = Instant::now();
+    let link = new_link();
+    for _ in 0..8 {
+        bench
+            .write(&[link; 4], &[VALUE_2, SAME_3], true)
+            .into_iter()
+            .for_each(|put| drop(put.let_go()));
+        bench
+            .server
+            .read_of([(A, Step::Destroy), (A, Step::Init)])
+            .await;
+    }
+    assert!(
+        went.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        went.elapsed()
+    );
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_second_put_waits_for_no_channel_whose_server_is_away() {
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut bench = searching(&nobody, NEVER, 3).await;
+    let links: [_; 4] = std::array::from_fn(|_| new_link());
+    for put in bench.write(&links, &[NPP, VALUE_2, SAME_3], true) {
+        drop(put.let_go());
+    }
+    bench.found(A).await;
+    bench.log_in().await;
+    bench.answer_each(Step::Create, &[A]).await;
+    bench.answer_all(Step::Init, &[A, A]).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_second_puts_wait_is_no_longer_for_a_channel_found_meanwhile() {
+    const LATE: Duration = Duration::from_secs(4);
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut bench = searching(&nobody, LATE * 10, 3).await;
+    let links: [_; 4] = std::array::from_fn(|_| new_link());
+    for put in bench.write(&links, &[NPP, VALUE_2, FORWARD_2, (1, A, VALUE.2)], true) {
+        drop(put.let_go());
+    }
+    bench.found(A).await;
+    bench.log_in().await;
+    bench.found(C).await;
+    let creates = [(A, Step::Create), (C, Step::Create)];
+    let [a, _] = bench.server.read_of(creates).await;
+    // not-a-wait: most of the time A's second put has for C is to be over.
+    epics_base_rs::runtime::task::sleep(LATE * 3 / 4).await;
+    let found = Instant::now();
+    bench.found(B).await;
+    bench.server.read_of([(B, Step::Create)]).await;
+    bench.server.answer(&a);
+    bench.server.read_of([(A, Step::Init); 2]).await;
+    assert!(found.elapsed() < LATE, "{:?}", found.elapsed());
+}
+
 /// A link that comes to a PV whose CREATE_CHANNEL has no reply has it search
 /// again, and the same server answers, or another one.
 #[epics_macros_rs::epics_test]
 async fn a_channel_found_twice_holds_no_other_back() {
     for (elsewhere, refused) in [(false, false), (false, true), (true, false), (true, true)] {
         let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut bench = searching(&nobody, 2).await;
+        let mut bench = searching(&nobody, NEVER, 2).await;
         let [a, b] = value_and_forward(&bench).map(Task::let_go);
         bench.found(A).await;
         bench.log_in().await;
@@ -1978,10 +2769,35 @@ async fn a_put_with_nothing_to_send_holds_no_other_back_once_its_channel_is_back
     }
 }
 
-/// A value takes the place of an older one still to go before its own task
-/// is there.
+/// A put that takes in what a second link stores goes on in its own place.
 #[epics_macros_rs::epics_test]
-async fn a_replaced_put_leaves_its_place_to_the_next_at_once() {
+async fn a_put_keeps_its_place_as_it_takes_a_value_in() {
+    for claimed in [true, false] {
+        let mut bench = match claimed {
+            true => up(2, NEVER).await,
+            false => away(2, NEVER).await,
+        };
+        let link = new_link();
+        let value = || five(ProcMode::Npp, false);
+        let put = bench.start_with(A, "", value());
+        let mut forward = bench.start_with(B, "", forward());
+        if !claimed {
+            bench.comes_up().await;
+        }
+        let another = bench.hand_over(A, Writer::Link(link), "b", value(), false);
+        assert!(another.is_none());
+        forward.ask().await;
+        let _results = (forward.let_go(), put.let_go());
+        for step in STEPS {
+            bench.answer_each(step, &[A, B]).await;
+        }
+    }
+}
+
+/// The place of a put begun anew, as its oldest write goes, is there before
+/// its task is.
+#[epics_macros_rs::epics_test]
+async fn a_put_begun_anew_has_its_place_at_once() {
     for claimed in [true, false] {
         let mut bench = match claimed {
             true => up(2, NEVER).await,
@@ -1990,22 +2806,17 @@ async fn a_replaced_put_leaves_its_place_to_the_next_at_once() {
         let link = new_link();
         let value = || five(ProcMode::Npp, false);
         let older = bench.hand_over(A, Writer::Link(link), "", value(), false);
+        let joins = bench.hand_over(A, Writer::Link(new_link()), "b", value(), false);
+        assert!(joins.is_none());
         let mut forward = bench.start_with(B, "", forward());
         if !claimed {
-            bench.find([B, A]).await;
-            bench.log_in().await;
-            bench.answer_each(Step::Create, &[A, B]).await;
-            for pv in [A, B] {
-                let channel = bench.channel(pv).await;
-                until("channel", || channel.is_active()).await;
-            }
+            bench.comes_up().await;
         }
-        let written = bench.links[A].hand_over(Writer::Link(link), "", value(), false);
-        let sending = written.ok().unwrap().sending.unwrap();
+        let anew = bench.links[A].channel.detach(link.serial());
         drop(older);
         forward.ask().await;
-        drop(forward.let_go());
-        crate::test_reactor().spawn(put_task(&bench.client, &pv_name(A), sending));
+        let anew = bench.tasks(A, |_| anew).into_iter();
+        let _results = (forward.let_go(), Vec::from_iter(anew.map(Task::let_go)));
         for step in STEPS {
             bench.answer_each(step, &[A, B]).await;
         }
@@ -2038,6 +2849,366 @@ async fn a_create_waits_for_an_older_put_of_another_channel_for_the_timeout() {
             let expected = [(A, Step::Init), (B, Step::Create)];
             bench.server.read_of(expected).await;
         }
+    }
+}
+
+/// Reads and answers until `circuit`'s DATAs are `N`: the channel of each and
+/// its value.
+async fn datas<const N: usize>(bench: &mut Bench) -> [(usize, f64); N] {
+    let mut datas = Vec::new();
+    while datas.len() < N {
+        let request = bench.server.read().await;
+        match request.step {
+            Step::Destroy => continue,
+            Step::Data => datas.push((request.pv, request.values[0])),
+            _ => {}
+        }
+        bench.server.answer(&request);
+    }
+    datas.try_into().unwrap()
+}
+
+/// Its link goes, its put `answered` steps old, and the newer write in that put
+/// was made after the other channel's.
+#[epics_macros_rs::epics_test]
+async fn a_write_that_goes_leaves_its_place_to_no_newer_one() {
+    // Of the channel's put, or of the one behind it.
+    for (behind, answered) in [(false, 0), (false, 1), (false, 2), (true, 0)] {
+        let mut bench = up(2, NEVER).await;
+        let link = new_link();
+        let write = |bench: &Bench| {
+            let npp = five(ProcMode::Npp, false);
+            bench.hand_over(A, Writer::Link(link), "", npp, false)
+        };
+        let first = behind.then(|| write(&bench).unwrap());
+        let mut put = write(&bench).unwrap();
+        let mut b = bench.start(B);
+        let npp = five(ProcMode::Npp, false);
+        let joins = bench.hand_over(A, Writer::Link(new_link()), "b", npp, false);
+        assert!(joins.is_none());
+        for &step in &STEPS[..answered] {
+            bench.step(step, [(A, &mut put), (B, &mut b)]).await;
+        }
+        bench.links[A].detach(link.serial(), &crate::test_reactor());
+        let _results = (first.map(Task::let_go), put.let_go(), b.let_go());
+        let order = datas::<2>(&mut bench).await.map(|(pv, _)| pv);
+        assert_eq!(order, [B, A], "behind {behind}, {answered} answered");
+    }
+}
+
+/// A link that writes again before each reply of the server still has its
+/// values stored while it goes on, and the newest once it stops.
+#[epics_macros_rs::epics_test]
+async fn a_writer_faster_than_the_round_trip_has_its_values_stored() {
+    for proc in [ProcMode::Pp, ProcMode::Npp] {
+        let mut bench = up(1, NEVER).await;
+        bench.links[A].channel.up();
+        let link = new_link();
+        let mut wrote = 0;
+        let mut write = |bench: &Bench| {
+            wrote += 1;
+            let value = StagedPut {
+                value: QueuedPut::Str(wrote.to_string()),
+                ..five(proc, false)
+            };
+            let put = bench.hand_over(A, Writer::Link(link), "", value, false);
+            drop(put.map(Task::let_go));
+            f64::from(wrote)
+        };
+        write(&bench);
+        let mut stored = Vec::new();
+        while stored.len() < 5 {
+            let request = bench.server.read().await;
+            if request.step == Step::Destroy {
+                continue;
+            }
+            if request.step == Step::Data {
+                stored.push(request.values[0]);
+            }
+            write(&bench);
+            bench.server.answer(&request);
+        }
+        assert!(stored.is_sorted_by(|a, b| a < b), "{proc:?}: {stored:?}");
+        let newest = write(&bench);
+        while stored.last() != Some(&newest) {
+            let [(_, value)] = datas(&mut bench).await;
+            stored.push(value);
+        }
+    }
+}
+
+/// A record's run: `value` is stored in A by the first link, forwarded to B by
+/// the second and processed in A by the third.
+fn run_of(bench: &Bench, links: &[LinkRef<'static>; 3], value: u32, retry: bool) {
+    let writes = [
+        (A, valued(value, ProcMode::Npp)),
+        (B, forward()),
+        (A, valued(value, ProcMode::Pp)),
+    ];
+    for (&link, (pv, staged)) in links.iter().zip(writes) {
+        let staged = StagedPut { retry, ..staged };
+        let puts = bench.tasks(pv, |to| {
+            let written = to.hand_over(Writer::Link(link), "", staged, false);
+            written.expect("the write is taken").sending
+        });
+        puts.into_iter().for_each(|put| drop(put.let_go()));
+    }
+}
+
+/// The server's side of [`run_of`]: each DATA's channel and value and whether
+/// it processes, and the puts begun, with that, that have neither sent one nor
+/// ended.
+#[derive(Default)]
+struct Ran {
+    datas: Vec<(usize, f64, bool)>,
+    open: HashMap<u32, bool>,
+    /// The DATAs whose replies are held back, where they are.
+    held: Option<Vec<Request>>,
+}
+
+impl Ran {
+    /// Reads one request, and answers it if it asks for that.
+    async fn step(&mut self, bench: &mut Bench) -> bool {
+        let request = bench.server.read().await;
+        let ioid = request.ioid;
+        let began = match request.step {
+            Step::Init => self.open.insert(ioid, request.processes),
+            Step::Data | Step::Destroy => self.open.remove(&ioid),
+            _ => None,
+        };
+        if request.step == Step::Data {
+            let processes = began.expect("its INIT came");
+            self.datas.push((request.pv, request.values[0], processes));
+        }
+        match (request.step, &mut self.held) {
+            (Step::Destroy, _) => return false,
+            (Step::Data, Some(held)) => held.push(request),
+            _ => bench.server.answer(&request),
+        }
+        true
+    }
+
+    /// Until the last run's, of `value`, is in: B had its value in between.
+    async fn ends(&mut self, bench: &mut Bench, value: u32) {
+        let value = f64::from(value);
+        let stored = |data: &(usize, f64, bool)| (data.0, data.1) == (A, value);
+        while self.datas.iter().filter(|data| stored(data)).count() < 2 {
+            self.step(bench).await;
+        }
+        let first = self.datas.iter().position(stored).unwrap();
+        let after = &self.datas[first..];
+        assert_eq!(after.last(), Some(&(A, value, true)), "{:?}", self.datas);
+        assert!(after.iter().any(|data| data.0 == B), "{:?}", self.datas);
+        for data in self.held.take().into_iter().flatten() {
+            bench.server.answer(&data);
+        }
+        while !self.open.is_empty() {
+            self.step(bench).await;
+        }
+        for pv in [A, B] {
+            owes_nothing(bench, pv).await;
+        }
+    }
+}
+
+fn owes_nothing(bench: &Bench, pv: usize) -> impl Future<Output = ()> {
+    until("the outbox empty", move || {
+        let out = bench.links[pv].channel.outbox.lock();
+        out.writes.is_empty() && out.put.is_none() && out.second.is_none()
+    })
+}
+
+/// However many replies come between two runs of the record, also if none is
+/// one to a DATA.
+#[epics_macros_rs::epics_test]
+async fn a_record_that_runs_faster_than_the_round_trip_ends_in_the_order_written() {
+    for (runs, answered, held) in [1, 2, 3, 20]
+        .into_iter()
+        .flat_map(|n| (0..6).flat_map(move |a| [(n, a, None), (n, a, Some(Vec::new()))]))
+    {
+        let mut bench = up(2, NEVER).await;
+        let links = std::array::from_fn(|_| new_link());
+        let mut ran = Ran {
+            held,
+            ..Ran::default()
+        };
+        for run in 1..=runs {
+            run_of(&bench, &links, run, true);
+            for _ in 0..answered {
+                while !ran.step(&mut bench).await {}
+            }
+        }
+        // It does not wait for the record to stop.
+        let processed = ran.datas.iter().any(|data| data.0 == A && data.2);
+        assert!(runs < 20 || answered < 2 || processed, "{:?}", ran.datas);
+        ran.ends(&mut bench, runs).await;
+    }
+}
+
+/// The value a forward is to read is not processed before it for a newer one
+/// of its link that is itself kept back, by another value's forward.
+#[epics_macros_rs::epics_test]
+async fn a_newer_write_that_is_kept_back_replaces_none() {
+    use ProcMode::{Npp, Pp};
+    let writes: [Written; 10] = [
+        (0, A, || valued(1, Pp)),
+        (0, A, || valued(2, Pp)),
+        (1, A, || valued(3, Npp)),
+        FORWARD,
+        (2, A, || valued(5, Pp)),
+        FORWARD,
+        (3, A, || valued(7, Npp)),
+        FORWARD,
+        (4, A, || valued(9, Pp)),
+        (1, A, || valued(10, Npp)),
+    ];
+    let mut bench = up(2, NEVER).await;
+    let (links, mut ran) = ([(); 5].map(|()| new_link()), Ran::default());
+    for put in bench.write(&links, &writes, false) {
+        drop(put.let_go());
+    }
+    while ran.datas.last().is_none_or(|data| data.1 != 10.0) {
+        ran.step(&mut bench).await;
+    }
+    let mut datas = ran.datas.iter().skip_while(|data| data.1 != 3.0);
+    assert!(datas.next().is_some(), "{:?}", ran.datas);
+    assert_eq!(datas.next().unwrap().0, B, "{:?}", ran.datas);
+}
+
+/// What a link writes over what is kept back goes when that would have, though
+/// the write itself starts no put.
+#[epics_macros_rs::epics_test]
+async fn a_deferred_write_over_what_is_kept_back_goes_out() {
+    let mut bench = up(2, NEVER).await;
+    let (links, mut ran) = (std::array::from_fn(|_| new_link()), Ran::default());
+    for run in [1, 2] {
+        run_of(&bench, &links, run, false);
+    }
+    assert!(bench.links[A].channel.outbox.lock().is_kept_back());
+    let newer = valued(3, ProcMode::Pp);
+    let put = bench.hand_over(A, Writer::Link(links[2]), "", newer, true);
+    assert!(put.is_none());
+    while ran.datas.last() != Some(&(A, 3.0, true)) {
+        ran.step(&mut bench).await;
+    }
+    owes_nothing(&bench, A).await;
+}
+
+/// Nor does it leave behind what another link deferred before it.
+#[epics_macros_rs::epics_test]
+async fn a_deferred_write_over_what_is_kept_back_passes_no_older_one() {
+    use ProcMode::{Npp, Pp};
+    let mut bench = up(2, NEVER).await;
+    let links = std::array::from_fn(|_| new_link());
+    for run in [1, 2] {
+        run_of(&bench, &links, run, false);
+    }
+    assert!(bench.links[A].channel.outbox.lock().is_kept_back());
+    for (link, value) in [(new_link(), 3), (links[2], 4)] {
+        let put = bench.hand_over(A, Writer::Link(link), "", valued(value, Npp), true);
+        assert!(put.is_none());
+    }
+    for (pv, field, staged) in [(B, "", forward()), (A, "b", five(Pp, false))] {
+        let put = bench.hand_over(pv, Writer::Link(new_link()), field, staged, false);
+        drop(put.map(Task::let_go));
+    }
+    let (mut stored, mut is_last) = (Vec::new(), false);
+    while !is_last {
+        let request = bench.server.read().await;
+        if (request.pv, request.step) == (A, Step::Data) {
+            if request.fields & 0b10 != 0 {
+                stored.push(request.values[0]);
+            }
+            is_last = request.fields & 0b100 != 0;
+        }
+        if request.step != Step::Destroy {
+            bench.server.answer(&request);
+        }
+    }
+    owes_nothing(&bench, A).await;
+    assert_eq!(stored.last(), Some(&4.0), "{stored:?}");
+}
+
+/// Not even where the write it replaced makes it older than the put before it,
+/// which is out.
+#[epics_macros_rs::epics_test]
+async fn what_is_kept_back_waits_for_no_answer() {
+    let mut bench = away(2, Duration::from_secs(1)).await;
+    let links: [_; 6] = std::array::from_fn(|_| new_link());
+    let writes: [Written; 8] = [
+        NPP,
+        FORWARD,
+        (2, A, || valued(2, ProcMode::Default)),
+        (3, A, || valued(3, ProcMode::Pp)),
+        (4, A, || valued(4, ProcMode::Npp)),
+        FORWARD,
+        (2, A, || valued(6, ProcMode::Default)),
+        (5, A, || valued(7, ProcMode::Npp)),
+    ];
+    for put in bench.write(&links, &writes, true) {
+        put.let_go();
+    }
+    assert!(bench.links[A].channel.outbox.lock().is_kept_back());
+    bench.find([A]).await;
+    bench.log_in().await;
+    let (mut asked, mut stored) = (0, Vec::new());
+    while stored.len() < 2 {
+        let request = bench.server.read().await;
+        match (request.pv, request.step) {
+            (A, Step::Init) => {
+                asked += 1;
+                assert_eq!((asked, request.processes), (asked, asked == 2));
+                if asked == 1 {
+                    continue;
+                }
+            }
+            (A, Step::Data) => stored.push(request.values[0]),
+            _ => {}
+        }
+        if !matches!(request.step, Step::Data | Step::Destroy) {
+            bench.server.answer(&request);
+        }
+    }
+    assert_eq!(stored, [4.0, 7.0]);
+}
+
+/// The last run's processed value is staged still.
+#[epics_macros_rs::epics_test]
+async fn what_is_kept_back_goes_with_its_link_and_with_its_channel() {
+    #[derive(Debug, PartialEq)]
+    enum Gone {
+        Link,
+        Circuit,
+        Channel,
+    }
+    for gone in [Gone::Link, Gone::Circuit, Gone::Channel] {
+        let mut bench = up(2, NEVER).await;
+        let (links, mut ran) = (std::array::from_fn(|_| new_link()), Ran::default());
+        for run in [1, 2] {
+            run_of(&bench, &links, run, false);
+        }
+        let channel = bench.links[A].channel.clone();
+        assert!(channel.outbox.lock().is_kept_back());
+        match gone {
+            Gone::Link => {
+                bench.links[A].detach(links[2].serial(), &crate::test_reactor());
+                let of = |ran: &Ran, pv| {
+                    let of = ran.datas.iter().filter(|data| data.0 == pv);
+                    of.map(|data| (data.1, data.2)).collect::<Vec<_>>()
+                };
+                while of(&ran, A).len() < 2 || ran.datas.last().unwrap().0 != B {
+                    ran.step(&mut bench).await;
+                }
+                owes_nothing(&bench, B).await;
+                assert_eq!(of(&ran, A), [(1.0, false), (2.0, false)]);
+            }
+            Gone::Circuit => {
+                let puts = bench.tasks(A, |link| link.channel.down("A").expect("it was up"));
+                assert!(puts.is_empty());
+            }
+            Gone::Channel => channel.outbox.lock().close(),
+        }
+        owes_nothing(&bench, A).await;
     }
 }
 

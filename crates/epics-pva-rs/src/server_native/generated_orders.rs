@@ -11,11 +11,15 @@ use std::time::{Duration, Instant};
 use super::crossed_exec::op;
 use super::read_race::{Client, driven_with_buffers, nt_scalar, op_reply};
 use crate::codec::PvaCodec;
+use crate::proto::BitSet;
 use crate::proto::Command;
 use crate::pv_request::{build_pv_request_fields, build_pv_request_pipeline};
-use crate::pvdata::encode::{encode_pv_field, encode_type_desc};
+use crate::pvdata::encode::{
+    TypeCache, decode_pv_field_with_bitset_cached, encode_pv_field, encode_type_desc,
+};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray,
+    VariantValue,
 };
 use crate::server_native::blocking::tests::isolated_config;
 use crate::server_native::config::PvaServerConfig;
@@ -74,41 +78,34 @@ fn told(tag: u32, end: End) -> f64 {
 /// Two PVs whose value counts their updates.
 struct Counters {
     pvs: [SharedPV; 2],
-    fill: TypedScalarArray,
+    fills: [TypedScalarArray; 2],
     /// The newest value of each, posted under this lock.
     newest: parking_lot::Mutex<[f64; 2]>,
     /// The value each PUT and RPC posted.
     posted: parking_lot::Mutex<HashMap<u32, f64>>,
     /// The newest value of each as a request was sent, and `events` then.
-    before: parking_lot::Mutex<HashMap<u32, ([f64; 2], u64)>>,
+    before: parking_lot::Mutex<HashMap<u32, ([f64; 2], (u64, u64))>>,
     /// How many messages the client has read. The updates keep to its pace:
     /// a round is not to wait for a socket buffer full of them.
     read: AtomicU64,
-    /// The bytes of the events it has read.
-    events: AtomicU64,
+    /// The bytes of the small events it has read, and how many large ones.
+    events: (AtomicU64, AtomicU64),
 }
 
 impl Counters {
-    fn new(width: usize) -> Arc<Self> {
+    fn new(widths: [usize; 2]) -> Arc<Self> {
         let counters = Arc::new(Self {
             pvs: Default::default(),
-            fill: TypedScalarArray::Double(vec![0.0; width].into()),
+            fills: widths.map(|width| TypedScalarArray::Double(vec![0.0; width].into())),
             newest: Default::default(),
             posted: Default::default(),
             before: Default::default(),
             read: Default::default(),
             events: Default::default(),
         });
-        let fields = vec![
-            ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
-            ("fill".into(), FieldDesc::ScalarArray(ScalarType::Double)),
-        ];
-        let desc = FieldDesc::Structure {
-            struct_id: "counter_t".into(),
-            fields: fields.into(),
-        };
         for (at, pv) in counters.pvs.iter().enumerate() {
-            pv.open(desc.clone(), counters.value(0.0)).expect("open");
+            let first = counters.value(at, 0.0);
+            pv.open(counter_desc(), first).expect("open");
             let puts = Arc::downgrade(&counters);
             pv.on_put(move |_, value| {
                 let told = value.get_as("value").expect("a number");
@@ -139,17 +136,18 @@ impl Counters {
         counters
     }
 
-    fn value(&self, newest: f64) -> PvField {
+    fn value(&self, pv: usize, newest: f64) -> PvField {
         let mut value = PvStructure::new("counter_t");
         value.set("value", PvField::Scalar(ScalarValue::Double(newest)));
-        value.set("fill", PvField::ScalarArrayTyped(self.fill.clone()));
+        value.set("fill", PvField::ScalarArrayTyped(self.fills[pv].clone()));
+        value.set("any", any_of(newest));
         PvField::Structure(value)
     }
 
     /// Ends in `told`.
     fn rpc_value(&self, told: f64) -> PvField {
         let mut value = PvStructure::new("told_t");
-        value.set("fill", PvField::ScalarArrayTyped(self.fill.clone()));
+        value.set("fill", PvField::ScalarArrayTyped(self.fills[0].clone()));
         value.set("value", PvField::Scalar(ScalarValue::Double(told)));
         PvField::Structure(value)
     }
@@ -157,24 +155,34 @@ impl Counters {
     fn raise(&self, pv: usize) -> f64 {
         let mut newest = self.newest.lock();
         newest[pv] += 1.0;
-        self.pvs[pv].try_post(self.value(newest[pv]));
+        self.pvs[pv].try_post(self.value(pv, newest[pv]));
         newest[pv]
     }
 
     fn sent(&self, requests: std::ops::Range<u32>) {
-        let events = self.events.load(Ordering::Relaxed);
-        let before = (*self.newest.lock(), events);
+        let before = (*self.newest.lock(), self.has_read());
         self.before.lock().extend(requests.map(|at| (at, before)));
     }
 
+    fn has_read(&self) -> (u64, u64) {
+        let (small, large) = &self.events;
+        (small.load(Ordering::Relaxed), large.load(Ordering::Relaxed))
+    }
+
+    fn is_large(&self, pv: usize) -> bool {
+        self.fills[pv].len() * size_of::<f64>() > UPDATES_AHEAD_BYTES as usize
+    }
+
     /// The newest value of `pv` as request `at` was sent, if its answer, read
-    /// now, let every older event go first: it has to until
-    /// [`UPDATES_AHEAD_BYTES`] of them have gone since it was ready, which was
-    /// after the request was sent.
+    /// now, let every older event of it go first. From when it was ready, which was
+    /// after the request was sent, it has to for one large event and for
+    /// [`UPDATES_AHEAD_BYTES`] of small ones.
     fn waited_for(&self, at: u32, pv: usize) -> Option<f64> {
-        let (newest, events) = self.before.lock()[&at];
-        let since = self.events.load(Ordering::Relaxed) - events;
-        (since < UPDATES_AHEAD_BYTES).then_some(newest[pv])
+        let (newest, before) = self.before.lock()[&at];
+        let read = self.has_read();
+        let had_large = read.1 > before.1;
+        let waits = read.0 - before.0 < UPDATES_AHEAD_BYTES && !(had_large && self.is_large(pv));
+        waits.then_some(newest[pv])
     }
 
     fn run(&self, pv: usize, told: f64) -> Result<(), String> {
@@ -185,6 +193,33 @@ impl Counters {
             _ => Ok(()),
         }
     }
+}
+
+fn counter_desc() -> FieldDesc {
+    let fields = vec![
+        ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+        ("fill".into(), FieldDesc::ScalarArray(ScalarType::Double)),
+        ("any".into(), FieldDesc::Variant),
+    ];
+    FieldDesc::Structure {
+        struct_id: "counter_t".into(),
+        fields: fields.into(),
+    }
+}
+
+/// `newest` in a type that no other value has.
+pub(super) fn any_of(newest: f64) -> PvField {
+    let struct_id = format!("n{newest}_t");
+    let mut value = PvStructure::new(&struct_id);
+    value.set("value", PvField::Scalar(ScalarValue::Double(newest)));
+    let fields = vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))];
+    PvField::Variant(Box::new(VariantValue {
+        desc: Some(FieldDesc::Structure {
+            struct_id,
+            fields: fields.into(),
+        }),
+        value: PvField::Structure(value),
+    }))
 }
 
 fn rpc_desc() -> FieldDesc {
@@ -293,6 +328,8 @@ struct Session {
     seen: [f64; 2],
     /// PUTs and RPCs that run whatever comes behind them.
     sure: HashSet<u32>,
+    /// What the events have told of their types.
+    types: TypeCache,
 }
 
 impl Session {
@@ -433,7 +470,7 @@ impl Session {
             over: false,
         };
         self.ops.insert(ioid, op_);
-        let (sid, fields) = (sids[pv], ["value", "fill"]);
+        let (sid, fields) = (sids[pv], ["value", "fill", "any"]);
         let req = build_pv_request_fields(&fields, false);
         match kind {
             Kind::Get => codec.build_get_init(sid, ioid, &req),
@@ -464,6 +501,14 @@ impl Session {
         let monitor = self.shown_by.get(&ioid).expect("an event of no monitor");
         let monitor = self.monitors.get_mut(monitor).expect("a monitor");
         let value = f64::from_le_bytes(body[7..15].try_into().expect("a value"));
+        let mut rest = std::io::Cursor::new(&body[5..]);
+        let changed = BitSet::decode(&mut rest, LE).expect("a bitset");
+        let (desc, types) = (counter_desc(), &mut self.types);
+        let whole = decode_pv_field_with_bitset_cached(&desc, &changed, 0, &mut rest, LE, types);
+        let PvField::Structure(whole) = whole.expect("a value") else {
+            panic!("no structure");
+        };
+        assert_eq!(whole.get_field("any"), Some(&any_of(value)));
         assert!(
             value >= monitor.value,
             "{value} behind an event: {monitor:?}"
@@ -517,7 +562,8 @@ impl Session {
         );
         if let What::Exec { tag, .. } = asked.what {
             let posted = counters.posted.lock()[&tag];
-            let hurried = hurried || counters.waited_for(asked.at, asked.pv).is_none();
+            let waited_for = counters.waited_for(asked.at, asked.pv);
+            let hurried = hurried || waited_for.is_none();
             for monitor in self.monitors.values() {
                 let started = monitor.runs.is_some_and(|at| at < asked.at);
                 let told = started && monitor.credit.is_none() && monitor.pv == asked.pv;
@@ -551,6 +597,9 @@ impl Session {
                 let Some(newest) = waited_for.filter(|_| asked.dropped.is_none()) else {
                     return;
                 };
+                if counters.is_large(asked.pv) && self.awaits_small_ones(counters) {
+                    return;
+                }
                 for monitor in self.monitors.values_mut() {
                     let started = monitor.runs.is_some_and(|at| at < asked.at);
                     // One whose INIT the client has not seen may start later.
@@ -563,13 +612,31 @@ impl Session {
         }
     }
 
+    /// Whether an answer may wait for small events alone: a read lets no large one
+    /// go first if those stand behind it.
+    fn awaits_small_ones(&self, counters: &Counters) -> bool {
+        let (large, before) = (counters.has_read().1, counters.before.lock());
+        let mut asked = self.asked.values().flatten();
+        asked.any(|asked| {
+            // Those of a round are sent one by one, or at once.
+            let sent = before.get(&asked.at);
+            let had_large = sent.is_some_and(|(_, before)| large > before.1);
+            matches!(asked.what, What::Exec { .. }) && had_large
+        })
+    }
+
     fn next(&mut self, client: &mut Client, counters: &Counters) {
         let (command, body) = client.next();
         counters.read.fetch_add(1, Ordering::Relaxed);
         let (ioid, subcmd, _) = op_reply(&body);
         if command == Command::Monitor.code() && subcmd & 0x08 == 0 {
             let bytes = (crate::proto::PvaHeader::SIZE + body.len()) as u64;
-            counters.events.fetch_add(bytes, Ordering::Relaxed);
+            let (small, large) = &counters.events;
+            if bytes > UPDATES_AHEAD_BYTES {
+                large.fetch_add(1, Ordering::Relaxed);
+            } else {
+                small.fetch_add(bytes, Ordering::Relaxed);
+            }
             self.event(ioid, &body);
         } else {
             self.reply(ioid, &body, counters);
@@ -712,7 +779,8 @@ fn generated_orders_keep_the_rules<S>(
             [0, 1000, 16_000]
         };
         let width = widths[dice.below(3) as usize];
-        let counters = Counters::new(width);
+        let large = [width, 33_000, 100_000][dice.below(3) as usize];
+        let counters = Counters::new([width, large]);
         let source = SharedSource::new();
         for (name, pv) in PVS.iter().zip(&counters.pvs) {
             source.add(*name, pv.clone());

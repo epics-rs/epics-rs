@@ -1574,11 +1574,46 @@ struct ShadowMetadata {
 /// value (`sharedpv.cpp:417-432`); to match that, a PV that received a
 /// full posted Value must reflect its alarm/time on every later GET,
 /// not just to the monitor subscribers that saw the post live.
-#[derive(Clone)]
-struct PostedMeta {
+struct Stamp {
     alarm: crate::server::snapshot::AlarmInfo,
     timestamp: WallTime,
     user_tag: i32,
+}
+
+/// What a write leaves beside the value. Every write replaces it whole.
+#[derive(Default)]
+struct PostedMeta {
+    stamp: Option<Stamp>,
+    /// [`ProcessVariable::show_read`]'s.
+    read_ahead: Option<Box<Snapshot>>,
+}
+
+impl PostedMeta {
+    fn of(snapshot: &Snapshot) -> Self {
+        Self {
+            stamp: Some(Stamp {
+                alarm: snapshot.alarm.clone(),
+                timestamp: snapshot.timestamp,
+                user_tag: snapshot.user_tag,
+            }),
+            read_ahead: None,
+        }
+    }
+
+    /// `value` with the metadata of its write (pvxs mailbox parity: a posted
+    /// full Value stays the current value, alarm/time included), or without
+    /// one the bare-PV default of NO_ALARM + wall-clock-now.
+    fn stamped(&self, value: EpicsValue) -> Snapshot {
+        match &self.stamp {
+            Some(stamp) => {
+                let mut snap = Snapshot::new(value, 0, 0, stamp.timestamp);
+                snap.alarm = stamp.alarm.clone();
+                snap.user_tag = stamp.user_tag;
+                snap
+            }
+            None => Snapshot::new(value, 0, 0, crate::runtime::time::now_wall()),
+        }
+    }
 }
 
 /// A process variable hosted by the server.
@@ -1601,14 +1636,11 @@ pub struct ProcessVariable {
     subscribers: SubscriberList<Subscriber>,
     /// The last [`Snapshot::place`] given.
     places: AtomicU64,
-    /// Sticky metadata of the last full-snapshot write. `None` until a
-    /// [`Self::set_snapshot`] lands; a value-only [`Self::set`] clears it
-    /// back to `None` (a plain value write carries no explicit
-    /// alarm/time, so it reverts to NO_ALARM + wall-clock-now). When
-    /// `Some`, [`Self::snapshot`] serves these instead of the defaults.
-    /// Single meaning: the served snapshot reflects the most recent
-    /// write — value always current, metadata from that write.
-    posted_meta: parking_lot::RwLock<Option<PostedMeta>>,
+    /// The `stamp` is the sticky metadata of the last full-snapshot write:
+    /// `None` until a [`Self::set_snapshot`] lands and after a value-only
+    /// [`Self::set`], which carries no alarm/time. A `read_ahead` is what the
+    /// GETs are shown instead of `value` ([`Self::show_read`]).
+    posted_meta: parking_lot::RwLock<PostedMeta>,
     /// Shadow DBR_GR_*/DBR_CTRL_*/enum metadata, installed by a proxy
     /// (CA / PVA gateway) via [`Self::set_metadata`]. Empty for a plain
     /// local PV. Stored under the same sync `parking_lot::RwLock` slot
@@ -1784,7 +1816,7 @@ impl ProcessVariable {
             subscribers: SubscriberList::default(),
             places: AtomicU64::new(0),
             metadata: parking_lot::RwLock::new(ShadowMetadata::default()),
-            posted_meta: parking_lot::RwLock::new(None),
+            posted_meta: Default::default(),
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
             read_source: parking_lot::RwLock::new(None),
@@ -1805,12 +1837,9 @@ impl ProcessVariable {
 
     /// A PV starting from `snapshot`: its value, alarm, time and user tag.
     pub fn from_snapshot(name: impl Into<RecordName>, snapshot: Snapshot) -> Self {
+        let posted = PostedMeta::of(&snapshot);
         let pv = Self::new(name, snapshot.value);
-        *pv.posted_meta.write() = Some(PostedMeta {
-            alarm: snapshot.alarm,
-            timestamp: snapshot.timestamp,
-            user_tag: snapshot.user_tag,
-        });
+        *pv.posted_meta.write() = posted;
         pv
     }
 
@@ -1903,6 +1932,7 @@ impl ProcessVariable {
     /// The metadata stays good.
     pub fn outdate(&self) {
         let _value = self.value.write();
+        self.end_read_ahead();
         self.current.store(false, Ordering::Release);
     }
 
@@ -1984,11 +2014,7 @@ impl ProcessVariable {
     /// [`Self::end_pending`]'s end, under the `held` lock.
     fn ready(&self, held: parking_lot::MutexGuard<'_, Held>, snapshot: Snapshot, current: bool) {
         let mut value = self.value.write();
-        *self.posted_meta.write() = Some(PostedMeta {
-            alarm: snapshot.alarm.clone(),
-            timestamp: snapshot.timestamp,
-            user_tag: snapshot.user_tag,
-        });
+        *self.posted_meta.write() = PostedMeta::of(&snapshot);
         *value = snapshot.value;
         self.current.store(current, Ordering::Release);
         self.serve(Serving::Value);
@@ -2211,8 +2237,9 @@ impl ProcessVariable {
     }
 
     /// Give a PV that answers reads with its stored value, which follows its
-    /// source, a way to read that source: `refresh` stores what it reads
-    /// before it answers the [`ReadDone`]. A client's write goes to the source
+    /// source, a way to read that source: `refresh` gives what it reads to
+    /// [`Self::show_read`] before it answers the [`ReadDone`]. A client's
+    /// write goes to the source
     /// and comes back as an update, so a read behind it that must show it or
     /// something newer goes through [`Self::refresh_with`] first. Only a
     /// server that can answer a read later asks.
@@ -2283,9 +2310,11 @@ impl ProcessVariable {
     /// is posted.
     pub(crate) fn time(&self) -> WallTime {
         let posted = self.posted_meta.read();
-        posted
-            .as_ref()
-            .map_or_else(crate::runtime::time::now_wall, |m| m.timestamp)
+        match (&posted.read_ahead, &posted.stamp) {
+            (Some(read), _) => read.timestamp,
+            (None, Some(stamp)) => stamp.timestamp,
+            (None, None) => crate::runtime::time::now_wall(),
+        }
     }
 
     /// Get the current value.
@@ -2293,7 +2322,29 @@ impl ProcessVariable {
     /// Synchronous: a single-expression read-lock clone with no `.await`,
     /// so the value-read path carries no reactor dependency (sans-io).
     pub fn get(&self) -> EpicsValue {
-        self.value.read().clone()
+        let value = self.value.read();
+        match &self.posted_meta.read().read_ahead {
+            Some(read) => read.value.clone(),
+            None => value.clone(),
+        }
+    }
+
+    /// Show the GETs of this PV `read`, which its source answered ahead of the
+    /// updates it sent before ([`Self::set_read_refresh`]). To the monitors it
+    /// is no value: the next store, though it may be of an older one, ends it,
+    /// as an alarm and [`Self::outdate`] do, and [`Self::posted`] leaves it
+    /// out. `read` is given back as it is shown; on `Err` it has no conversion,
+    /// as in [`Self::set`], and is not shown.
+    pub fn show_read(&self, mut read: Snapshot) -> Result<Snapshot, DbStatus> {
+        let value = self.value.write();
+        read.value = self.fitted(&value, read.value)?;
+        self.posted_meta.write().read_ahead = Some(Box::new(read.clone()));
+        Ok(read)
+    }
+
+    /// In a hold of `value`, by a loss of the source.
+    fn end_read_ahead(&self) {
+        self.posted_meta.write().read_ahead = None;
     }
 
     /// Build a Snapshot for this bare PV.
@@ -2312,6 +2363,20 @@ impl ProcessVariable {
     /// adapter to surface upstream disconnect).
     pub fn snapshot(&self) -> Snapshot {
         let value = self.value.read();
+        let posted = self.posted_meta.read();
+        let mut snap = match &posted.read_ahead {
+            Some(read) => (**read).clone(),
+            None => posted.stamped(value.clone()),
+        };
+        drop(posted);
+        self.place(&mut snap);
+        snap
+    }
+
+    /// [`Self::snapshot`] for a monitor: the value of the last store, which
+    /// the next event follows, where [`Self::show_read`] shows a GET another.
+    pub fn posted(&self) -> Snapshot {
+        let value = self.value.read();
         self.snapshot_of(value.clone())
     }
 
@@ -2321,24 +2386,18 @@ impl ProcessVariable {
         NonZeroU64::new(self.places.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
-    /// [`Self::snapshot`] around `value`, in the caller's hold of it.
+    /// [`Self::posted`] around `value`, in the caller's hold of it.
     fn snapshot_of(&self, value: EpicsValue) -> Snapshot {
-        // Serve the sticky metadata of the last full-snapshot write if
-        // one landed (pvxs mailbox parity: a posted full Value stays the
-        // current value, alarm/time included); otherwise the bare-PV
-        // default of NO_ALARM + wall-clock-now.
-        let mut snap = match self.posted_meta.read().clone() {
-            Some(m) => {
-                let mut s = Snapshot::new(value, 0, 0, m.timestamp);
-                s.alarm = m.alarm;
-                s.user_tag = m.user_tag;
-                s
-            }
-            None => Snapshot::new(value, 0, 0, crate::runtime::time::now_wall()),
-        };
-        snap.place = self.next_place();
-        self.apply_metadata(&mut snap);
+        let mut snap = self.posted_meta.read().stamped(value);
+        self.place(&mut snap);
         snap
+    }
+
+    /// Give `snap`, read in the caller's hold of `value`, its place and this
+    /// PV's metadata.
+    fn place(&self, snap: &mut Snapshot) {
+        snap.place = self.next_place();
+        self.apply_metadata(snap);
     }
 
     /// `event` as a GET at delivery reads it: options from this PV now
@@ -2347,13 +2406,13 @@ impl ProcessVariable {
     fn delivered(&self, event: &MonitorEvent) -> Snapshot {
         // A by-reference log holds no value: the stored one is read here.
         let value = match event.value() {
-            LogValue::Ref => self.get(),
+            LogValue::Ref => self.value.read().clone(),
             _ => EpicsValue::Long(0),
         };
         let mut snap = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
-        if let Some(m) = self.posted_meta.read().as_ref() {
-            snap.alarm.ackt = m.alarm.ackt;
-            snap.alarm.acks = m.alarm.acks;
+        if let Some(stamp) = &self.posted_meta.read().stamp {
+            snap.alarm.ackt = stamp.alarm.ackt;
+            snap.alarm.acks = stamp.alarm.acks;
         }
         event.write_log_over(&mut snap);
         // Properties narrow to the value's type, so the log goes in first.
@@ -2375,7 +2434,7 @@ impl ProcessVariable {
     /// so the GET path is unchanged for every record-backed and cached PV.
     ///
     /// Only the GET path calls this; monitor fan-out, the initial monitor
-    /// event, and access-rights re-posts keep using [`Self::snapshot`]
+    /// event, and access-rights re-posts keep using [`Self::posted`]
     /// (the stored value), so a no-cache PV still backs a downstream
     /// monitor with its upstream subscription's events rather than a
     /// per-event upstream get.
@@ -2385,13 +2444,11 @@ impl ProcessVariable {
     /// destroyed first.
     pub async fn read_snapshot(&self, dbr_type: u16) -> Result<Snapshot, CaError> {
         let mut snap = match self.until_readable().await? {
+            None if self.is_current() => return Ok(self.snapshot()),
             None => {
-                if !self.is_current() {
-                    let (done, answered) = ReadDone::to_wait_for();
-                    self.refresh(dbr_type, done).await;
-                    answered.await?;
-                }
-                return Ok(self.snapshot());
+                let (done, answered) = ReadDone::to_wait_for();
+                self.refresh(dbr_type, done).await;
+                answered.await?
             }
             // Never graft the fresh value onto the stored snapshot's
             // alarm/time, which may be stale or the bare-PV default.
@@ -2418,15 +2475,28 @@ impl ProcessVariable {
     /// that order, behind the writes this PV took before them.
     pub async fn read_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
         let source = match self.until_readable().await {
-            Ok(Some(source)) => source,
             Ok(None) if self.is_current() => return done.answer(Ok(self.snapshot())),
-            Ok(None) => {
-                let pv = self.clone();
-                done.map(move |result| result.map(|_| pv.snapshot()));
-                return self.refresh(dbr_type, done).await;
-            }
+            Ok(source) => source,
             Err(e) => return done.answer(Err(e)),
         };
+        self.add_metadata(&done);
+        match source {
+            Some(ReadSource::Fetch(hook)) => done.answer(hook(dbr_type).await),
+            Some(ReadSource::Forward(forward)) => self.forward_read(forward, dbr_type, done).await,
+            None => self.refresh(dbr_type, done).await,
+        }
+    }
+
+    /// Read this PV's source anew ([`Self::set_read_refresh`]), behind every
+    /// write it took so far: the value `done` gets shows all that was marked
+    /// before ([`Self::mark_write`]) or something newer.
+    /// `done` is called and the future resolves as in [`Self::read_with`].
+    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
+        self.add_metadata(&done);
+        self.refresh(dbr_type, done).await
+    }
+
+    fn add_metadata(self: &Arc<Self>, done: &ReadDone) {
         let pv = self.clone();
         done.map(move |result| {
             result.map(|mut snap| {
@@ -2434,18 +2504,6 @@ impl ProcessVariable {
                 snap
             })
         });
-        match source {
-            ReadSource::Fetch(hook) => done.answer(hook(dbr_type).await),
-            ReadSource::Forward(forward) => self.forward_read(forward, dbr_type, done).await,
-        }
-    }
-
-    /// Read this PV's source anew ([`Self::set_read_refresh`]), behind every
-    /// write it took so far: once `done` has a value, [`Self::snapshot`] shows
-    /// all that was marked before ([`Self::mark_write`]) or something newer.
-    /// `done` is called and the future resolves as in [`Self::read_with`].
-    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
-        self.refresh(dbr_type, done).await
     }
 
     async fn refresh(&self, dbr_type: u16, mut done: ReadDone) {
@@ -2558,7 +2616,7 @@ impl ProcessVariable {
         // A plain value write carries no explicit alarm/time — revert to
         // the bare-PV default so a stale full-snapshot's metadata does
         // not linger on a value the client never stamped.
-        *self.posted_meta.write() = None;
+        *self.posted_meta.write() = PostedMeta::default();
         self.notify_subscribers(new_value, origin);
         Ok(())
     }
@@ -2621,8 +2679,7 @@ impl ProcessVariable {
     /// Store `snapshot` and post it in one `value` hold, as every write of
     /// this PV does: a read never pairs one write's value with another's
     /// alarm, and a monitor's last event is the last write. One that posts
-    /// nothing is a read's answer, which no event has to follow, so it does
-    /// not end [`Self::outdate`].
+    /// nothing does not end [`Self::outdate`].
     fn store(
         &self,
         mut value: parking_lot::RwLockWriteGuard<'_, EpicsValue>,
@@ -2633,11 +2690,7 @@ impl ProcessVariable {
         *value = snapshot.value.clone();
         // Persist the posted alarm/time/userTag so a later GET reflects
         // the full posted value, not just the live monitor fan-out.
-        *self.posted_meta.write() = Some(PostedMeta {
-            alarm: snapshot.alarm.clone(),
-            timestamp: snapshot.timestamp,
-            user_tag: snapshot.user_tag,
-        });
+        *self.posted_meta.write() = PostedMeta::of(&snapshot);
         if !post.is_empty() {
             self.current.store(true, Ordering::Release);
         }
@@ -2775,6 +2828,7 @@ impl ProcessVariable {
     pub fn post_alarm(&self, severity: u16, status: u16) {
         use crate::server::recgbl::EventMask;
         let value = self.value.read();
+        self.end_read_ahead();
         let now = crate::runtime::time::now_wall();
         let snapshot = Snapshot::new(value.clone(), status, severity, now);
         // ALARM|LOG so DBE_LOG (archiver) subscribers receive alarm events.
@@ -5551,7 +5605,7 @@ mod pending_tests {
     #[epics_macros_rs::epics_test]
     async fn only_a_posted_value_makes_an_outdated_pv_current() {
         type Post = fn(&ProcessVariable);
-        let posts: [(&str, bool, Post); 6] = [
+        let posts: [(&str, bool, Post); 7] = [
             ("a set", true, |pv| {
                 pv.set(EpicsValue::Double(2.0)).expect("a double");
             }),
@@ -5563,9 +5617,12 @@ mod pending_tests {
                 pv.set_snapshot_as(first(2.0), EventMask::LOG)
                     .expect("a double");
             }),
-            ("a stored answer", false, |pv| {
+            ("a store that posts nothing", false, |pv| {
                 pv.set_snapshot_as(first(2.0), EventMask::NONE)
                     .expect("a double");
+            }),
+            ("a read's answer", false, |pv| {
+                pv.show_read(first(2.0)).expect("a double");
             }),
             ("an event alone", false, |pv| {
                 pv.post_snapshot(first(2.0), EventMask::LOG)
@@ -5606,11 +5663,7 @@ mod pending_tests {
             assert!(asked.answers.lock().is_empty());
             for done in std::mem::take(&mut *owed.lock()) {
                 done.answer(match answer {
-                    Some(value) => {
-                        pv.set_snapshot_as(first(value), EventMask::NONE)
-                            .expect("a double");
-                        Ok(first(value))
-                    }
+                    Some(value) => Ok(pv.show_read(first(value)).expect("a double")),
                     None => Err(CaError::Timeout),
                 });
             }
@@ -5636,6 +5689,130 @@ mod pending_tests {
             pv.read_snapshot_local().map(|s| s.value),
             Some(EpicsValue::Double(3.0))
         );
+    }
+
+    /// [`ProcessVariable::show_read`]'s value is the GETs' alone: a monitor
+    /// opened behind it starts with the last store's.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_is_no_monitor_s_value() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+        pv.set_snapshot(first(1.0)).expect("a double");
+        let mut read = first(2.0);
+        read.timestamp = crate::types::WallTime::UNIX_EPOCH;
+        read.alarm.severity = 0;
+        assert_eq!(
+            pv.show_read(read.clone()).expect("a double").value,
+            read.value
+        );
+        for got in [
+            pv.snapshot(),
+            pv.read_snapshot_local().expect("current"),
+            pv.read_snapshot(DBR_TIME_DOUBLE).await.expect("current"),
+        ] {
+            assert_eq!(
+                (got.value, got.timestamp, got.alarm.severity),
+                (EpicsValue::Double(2.0), read.timestamp, 0)
+            );
+        }
+        assert_eq!((pv.get(), pv.time()), (read.value, read.timestamp));
+        let posted = pv.posted();
+        assert_eq!(
+            (posted.value, posted.timestamp, posted.alarm.severity),
+            (EpicsValue::Double(1.0), first(1.0).timestamp, 2)
+        );
+        assert_eq!(
+            values(&mut monitor_of(&pv, 1)),
+            [EpicsValue::Double(1.0)],
+            "a monitor's first value"
+        );
+    }
+
+    /// The next store ends it, and so does a loss of the source. An event
+    /// that stores nothing says nothing of the value.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_lasts_until_the_next_store() {
+        type Event = fn(&Arc<ProcessVariable>);
+        let events: [(&str, f64, Event); 11] = [
+            ("a set", 3.0, |pv| {
+                pv.set(EpicsValue::Double(3.0)).expect("a double");
+            }),
+            ("a put", 3.0, |pv| {
+                pv.put(EpicsValue::Double(3.0)).expect("a double");
+            }),
+            ("a snapshot", 3.0, |pv| {
+                pv.set_snapshot(first(3.0)).expect("a double");
+            }),
+            ("a log event's value", 3.0, |pv| {
+                pv.set_snapshot_as(first(3.0), EventMask::LOG)
+                    .expect("a double");
+            }),
+            ("a store that posts nothing", 3.0, |pv| {
+                pv.set_snapshot_as(first(3.0), EventMask::NONE)
+                    .expect("a double");
+            }),
+            ("an alarm", 1.0, |pv| pv.post_alarm(1, 1)),
+            ("an event alone", 2.0, |pv| {
+                pv.post_snapshot(first(3.0), EventMask::LOG)
+                    .expect("a double");
+            }),
+            ("a property event", 2.0, |pv| {
+                pv.refresh_property(PvMetadata::default(), first(3.0))
+                    .expect("a double");
+            }),
+            ("metadata", 2.0, |pv| {
+                pv.post_metadata();
+            }),
+            ("a loss", 1.0, |pv| pv.outdate()),
+            ("a later read", 3.0, |pv| {
+                pv.show_read(first(3.0)).expect("a double");
+            }),
+        ];
+        for (name, shown, event) in events {
+            let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+            pv.show_read(first(2.0)).expect("a double");
+            assert_eq!(pv.get(), EpicsValue::Double(2.0), "{name}");
+            event(&pv);
+            assert_eq!(pv.snapshot().value, EpicsValue::Double(shown), "{name}");
+            assert_eq!(pv.get(), EpicsValue::Double(shown), "{name}");
+        }
+    }
+
+    /// It is shown with the properties the PV has by then.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_has_the_properties_of_now() {
+        let labels = |labels: [&str; 2]| PvMetadata {
+            enums: Some(EnumInfo::new(labels.map(Into::into).to_vec())),
+            ..PvMetadata::default()
+        };
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Enum(0)));
+        pv.set_metadata(labels(["off", "on"]));
+        let read = Snapshot::new(
+            EpicsValue::Enum(1),
+            0,
+            0,
+            crate::types::WallTime::UNIX_EPOCH,
+        );
+        pv.show_read(read).expect("an enum");
+        pv.refresh_property(labels(["shut", "open"]), first(0.0))
+            .expect("a property event");
+        let shown = pv.snapshot();
+        assert_eq!(shown.value, EpicsValue::Enum(1));
+        assert_eq!(shown.enums.expect("its labels").strings, ["shut", "open"]);
+    }
+
+    /// A read the PV's clients cannot be shown is refused and leaves what was
+    /// shown; one of another number type is shown in the PV's.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_has_the_type_of_the_pv() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+        let read = |value| Snapshot::new(value, 0, 0, crate::types::WallTime::UNIX_EPOCH);
+        let shown = pv.show_read(read(EpicsValue::Long(2))).expect("a number");
+        assert_eq!(shown.value, EpicsValue::Double(2.0));
+        assert!(
+            pv.show_read(read(EpicsValue::String("two".into())))
+                .is_err()
+        );
+        assert_eq!(pv.get(), EpicsValue::Double(2.0));
     }
 
     /// A PV that has its value keeps it, whether it was made with one or a

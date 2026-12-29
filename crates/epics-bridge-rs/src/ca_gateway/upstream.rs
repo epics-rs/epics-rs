@@ -1909,10 +1909,10 @@ impl PvTask {
 
     /// C `getTimeCB` and `getCB`: what a client read is, without its
     /// metadata, the event data (gatePv.cc:1732-1736, 1789-1794), and the
-    /// client is answered before the next event is posted. In cached mode it
-    /// is stored for the shadow PV to answer with, posting nothing: upstream
-    /// sends its event of that value to the monitors. Not so the answer from
-    /// before a loss of the read right.
+    /// client is answered before the next event is posted. In cached mode the
+    /// shadow PV shows it to its GETs until the next value, which may be one
+    /// from before it: to the monitors goes what upstream sends them. Not so
+    /// the answer from before a loss of the read right.
     async fn read_answered(&mut self, answer: ReadAnswer) {
         let ReadAnswer {
             arrival,
@@ -1929,13 +1929,17 @@ impl PvTask {
             entry.set_event_data(read.clone());
         }
         drop(entry);
-        if self.cached
-            && Some(arrival) >= self.lost
-            && let Some(read) = self.offer(read.clone(), false)
-            && let Some(pv) = self.life.shadow().cloned()
-            && !self.store(&pv, &pv.snapshot(), read, EventMask::NONE)
-        {
-            return done.answer(Err(CaError::TypeMismatch(self.name.to_string())));
+        if self.cached && Some(arrival) >= self.lost {
+            self.note_number(&read.value);
+            if let ShadowLife::Alive(_, pv) = &self.life {
+                read = match pv.show_read(read) {
+                    Ok(read) => read,
+                    Err(status) => {
+                        self.unfit(status);
+                        return done.answer(Err(CaError::TypeMismatch(self.name.to_string())));
+                    }
+                };
+            }
         }
         (read.display, read.control, read.enums) = metadata;
         done.answer(Ok(read));
@@ -2321,7 +2325,7 @@ impl PvTask {
         // a failed post (e.g. shadow PV missing) forwarded nothing.
         match self.life.shadow().cloned() {
             Some(pv) => {
-                let stored = pv.snapshot();
+                let stored = pv.posted();
                 let post = self.value_post(&stored, &snapshot, first);
                 if self.store(&pv, &stored, snapshot, post) {
                     self.stats.record_post_event();
@@ -2371,7 +2375,7 @@ impl PvTask {
         snapshot: Snapshot,
         mut post: EventMask,
     ) -> bool {
-        if !post.is_empty() && !pv.is_current() {
+        if !pv.is_current() {
             post = EventMask::VALUE | EventMask::LOG | EventMask::ALARM | EventMask::PROPERTY;
         }
         let alarm_in_step = post.contains(EventMask::ALARM)
@@ -2523,7 +2527,7 @@ impl PvTask {
         };
         match self.life.shadow().cloned() {
             Some(pv) => {
-                let stored = pv.snapshot();
+                let stored = pv.posted();
                 let held = first && self.log_in_step && same_reading(&stored, &snapshot);
                 if !held && self.store(&pv, &stored, snapshot, EventMask::LOG) {
                     self.stats.record_post_event();
@@ -2593,7 +2597,7 @@ impl PvTask {
         }
         // The post moves the `DBE_LOG | DBE_PROPERTY` monitors to the event,
         // whose time is undefined, while the store keeps its own.
-        let held = same_reading(&pv.snapshot(), &event);
+        let held = same_reading(&pv.posted(), &event);
         if let Err(status) = pv.post_property(event).await {
             return self.unfit(status);
         }
@@ -2617,11 +2621,7 @@ impl PvTask {
     /// and the value is still to come. On a ready life the event comes back
     /// to post.
     fn offer(&mut self, snapshot: Snapshot, property: bool) -> Option<Snapshot> {
-        match &mut self.zero_precision {
-            ZeroPrecision::Asked(_, number_since) => *number_since |= is_number(&snapshot.value),
-            ZeroPrecision::NoNumber if is_number(&snapshot.value) => self.ask_precision(),
-            _ => {}
-        }
+        self.note_number(&snapshot.value);
         match self.life {
             ShadowLife::Alive(..) => Some(snapshot),
             ShadowLife::Registered(..) | ShadowLife::Dead(_) => None,
@@ -2638,6 +2638,14 @@ impl PvTask {
                 self.life.revive();
                 None
             }
+        }
+    }
+
+    fn note_number(&mut self, value: &EpicsValue) {
+        match &mut self.zero_precision {
+            ZeroPrecision::Asked(_, number_since) => *number_since |= is_number(value),
+            ZeroPrecision::NoNumber if is_number(value) => self.ask_precision(),
+            _ => {}
         }
     }
 
@@ -15064,6 +15072,27 @@ ASG(NewGroup) {
             request(CA_PROTO_EVENT_CANCEL, sid, id).to_bytes().to_vec()
         }
 
+        /// A monitor of an array's first element, with its alarm.
+        fn timed_monitor(sid: u32, id: u32) -> Vec<u8> {
+            let mut timed = request(CA_PROTO_EVENT_ADD, sid, id);
+            (timed.data_type, timed.count) = (epics_base_rs::types::DBR_TIME_DOUBLE, 1);
+            let mut mask = [0; 15];
+            mask[13] = DBE_VALUE as u8;
+            with_payload(timed, &mask)
+        }
+
+        /// The value and the severity of its next event.
+        async fn timed_event(client: &mut Client) -> (f64, u16) {
+            loop {
+                let (header, body) = client.message().await;
+                if header.cmmd == CA_PROTO_EVENT_ADD {
+                    let severity = u16::from_be_bytes([body[2], body[3]]);
+                    let value = f64::from_be_bytes(body[16..24].try_into().unwrap());
+                    return (value, severity);
+                }
+            }
+        }
+
         /// An array waits for a client that holds its events: what it is told
         /// then has the alarm of the value it shows.
         #[cfg(tokio_backend)]
@@ -15086,22 +15115,8 @@ ASG(NewGroup) {
             let shadow = gateway.shadow.find_pv("WF").expect("shadow PV");
             let mut client = gateway.client().await;
             let sid = client.channel("WF").await;
-            let mut timed = request(CA_PROTO_EVENT_ADD, sid, 1);
-            (timed.data_type, timed.count) = (epics_base_rs::types::DBR_TIME_DOUBLE, 1);
-            let mut mask = [0; 15];
-            mask[13] = DBE_VALUE as u8;
-            client.send([with_payload(timed, &mask)]).await;
-            let event = async |client: &mut Client| loop {
-                let (header, body) = client.message().await;
-                if header.cmmd == CA_PROTO_EVENT_ADD {
-                    let severity = u16::from_be_bytes([body[2], body[3]]);
-                    return (
-                        f64::from_be_bytes(body[16..24].try_into().unwrap()),
-                        severity,
-                    );
-                }
-            };
-            assert_eq!(event(&mut client).await, (1.0, 0));
+            client.send([timed_monitor(sid, 1)]).await;
+            assert_eq!(timed_event(&mut client).await, (1.0, 0));
             let off = CaHeader::new(CA_PROTO_EVENTS_OFF).to_bytes().to_vec();
             client.send([off, get(sid, 7)]).await;
             while client.message().await.0.cmmd != CA_PROTO_READ_NOTIFY {}
@@ -15117,7 +15132,7 @@ ASG(NewGroup) {
             }
             let on = CaHeader::new(CA_PROTO_EVENTS_ON).to_bytes().to_vec();
             client.send([on]).await;
-            assert_eq!(event(&mut client).await, (2.0, 0));
+            assert_eq!(timed_event(&mut client).await, (2.0, 0));
         }
 
         /// The upstream answers a get between two events, and so does the
@@ -17056,6 +17071,152 @@ ASG(NewGroup) {
                 assert_eq!(client.told().await, Told::Event(2.0));
                 gateway.a.post(3.0);
                 assert_eq!(client.told().await, Told::Event(3.0));
+            }
+
+            /// A get's answer is ahead of the events the upstream sent before
+            /// it, so no monitor starts with it: one opened behind it has the
+            /// last event, and the later ones in their order.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn no_monitor_starts_with_a_get_s_answer() {
+                let Some((gateway, _puts)) = start().await else {
+                    return;
+                };
+                let (mut client, mut other) = (gateway.client().await, gateway.client().await);
+                let (sid, others) = (client.channel("A").await, other.channel("A").await);
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+                other.send([get(others, 1), monitor(others, 2)]).await;
+                assert_eq!(other.told().await, reply(1, 2.0));
+                assert_eq!(other.told().await, Told::Event(1.0));
+                client.send([monitor(sid, 2)]).await;
+                assert_eq!(client.told().await, Told::Event(1.0));
+                for value in [1.5, 2.0] {
+                    gateway.a.post(value);
+                    for client in [&mut client, &mut other] {
+                        assert_eq!(client.told().await, Told::Event(value));
+                    }
+                }
+            }
+
+            /// Nor does an event of an array that waits for its client take
+            /// the value of a get's answer.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn no_waiting_array_shows_a_get_s_answer() {
+                let Some(gateway) = Gateway::start_in(CacheMode::Cached).await else {
+                    return;
+                };
+                let source = gateway.upstream.find_pv("WF").expect("upstream PV");
+                let shadow = gateway.shadow.find_pv("WF").expect("shadow PV");
+                let _puts = Puts::to(&source);
+                let (mut client, mut other) = (gateway.client().await, gateway.client().await);
+                let (sid, others) = (client.channel("WF").await, other.channel("WF").await);
+                other.send([timed_monitor(others, 1)]).await;
+                assert_eq!(timed_event(&mut other).await, (1.0, 0));
+                let off = CaHeader::new(CA_PROTO_EVENTS_OFF).to_bytes().to_vec();
+                other.send([off, echo()]).await;
+                while other.message().await.0.cmmd != CA_PROTO_ECHO {}
+                for (secs, value, severity) in [(1_000_000_000, 8.0, 0), (1_000_000_001, 9.0, 2)] {
+                    let value = EpicsValue::DoubleArray(vec![value; 3].into());
+                    let at = epics_base_rs::types::WallTime::from_unix(secs, 0);
+                    let post = Snapshot::new(value, severity, severity, at);
+                    source.set_snapshot(post).expect("a value of the PV's type");
+                    until("the gateway has the post", || {
+                        shadow.snapshot().timestamp == at
+                    })
+                    .await;
+                }
+
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+                let on = CaHeader::new(CA_PROTO_EVENTS_ON).to_bytes().to_vec();
+                other.send([on]).await;
+                assert_eq!(timed_event(&mut other).await, (9.0, 2));
+                source
+                    .set(EpicsValue::DoubleArray(vec![2.0].into()))
+                    .expect("a value of the PV's type");
+                assert_eq!(timed_event(&mut other).await, (2.0, 0));
+            }
+
+            /// The events the upstream sent before the get's answer come
+            /// behind it: the get shows its client's put all the same.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_get_shows_its_put_with_older_events_behind_it() {
+                let Some((mut gateway, _puts)) = start().await else {
+                    return;
+                };
+                gateway.a.hold(true);
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                let done = gateway.a.asked().await;
+                gateway.a.answer(done);
+                gateway.a.post(1.5);
+                assert_eq!(client.told().await, reply(1, 2.0));
+                client.send([monitor(sid, 2)]).await;
+                gateway.a.post(2.0);
+                while client.told().await != Told::Event(2.0) {}
+            }
+
+            /// A put inside the record's `MDEL` has no event of its own. A
+            /// change of the properties is none for the value either: a get
+            /// has the new ones with the value it had.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_property_event_hides_no_get_s_answer() {
+                use epics_base_rs::server::pv::PvMetadata;
+                use epics_base_rs::server::snapshot::{ControlInfo, DisplayInfo};
+                use epics_base_rs::types::{DBR_CTRL_DOUBLE, decode_dbr};
+                use epics_ca_rs::protocol::DBE_PROPERTY;
+                let Some((gateway, _puts)) = start().await else {
+                    return;
+                };
+                let mut property = gateway.client().await;
+                let sid = property.channel("A").await;
+                property.send([monitor_of(sid, 1, DBE_PROPERTY)]).await;
+                assert_eq!(property.told().await, Told::Event(1.0));
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+
+                let source = &gateway.a.pv;
+                let display = DisplayInfo {
+                    units: "mm".into(),
+                    upper_disp_limit: 9.0,
+                    ..DisplayInfo::default()
+                };
+                let control = ControlInfo {
+                    upper_ctrl_limit: 8.0,
+                    lower_ctrl_limit: -8.0,
+                };
+                source.set_metadata(PvMetadata {
+                    display: Some(display),
+                    control: Some(control),
+                    ..PvMetadata::default()
+                });
+                let posted = source.post_property(source.snapshot()).await;
+                posted.expect("a double");
+                assert_eq!(property.told().await, Told::Event(2.0));
+                let mut with_properties = get(sid, 2);
+                with_properties[4..6].copy_from_slice(&DBR_CTRL_DOUBLE.to_be_bytes());
+                client.send([with_properties]).await;
+                let (header, body) = client.message().await;
+                assert_eq!((header.cid, header.available), (ECA_NORMAL, 2));
+                let shown = decode_dbr(DBR_CTRL_DOUBLE, &body, 1).expect("a DBR_CTRL_DOUBLE");
+                assert_eq!(shown.value, EpicsValue::Double(2.0));
+                let display = shown.display.expect("its units");
+                assert_eq!(
+                    (display.units, display.upper_disp_limit),
+                    ("mm".into(), 9.0)
+                );
+                let control = shown.control.expect("its limits");
+                assert_eq!(
+                    (control.upper_ctrl_limit, control.lower_ctrl_limit),
+                    (8.0, -8.0)
+                );
             }
 
             /// The upstream refuses the get: so does the gateway, as without

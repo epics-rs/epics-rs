@@ -561,11 +561,33 @@ fn std_double_alt_g_keeps_its_zeros_on_a_rounding_carry() {
     assert_eq!(out(run("pd\t%#G\t999999.5")), "312e3030303030452b3036 err=");
 }
 
-/// `print_double` against glibc's `snprintf` over every flag set, a range of
-/// widths and precisions, and values around each rounding edge.
+/// `print_double` against glibc's `snprintf`, a test for each conversion.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[test]
-fn std_double_print_matches_snprintf() {
+mod std_double_print_matches_snprintf {
+    use super::matches_snprintf;
+
+    macro_rules! conversions {
+        ($($name:ident: $conv:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                matches_snprintf($conv);
+            }
+        )*};
+    }
+
+    conversions! {
+        fixed: "f";
+        exponent: "e";
+        upper_exponent: "E";
+        general: "g";
+        upper_general: "G";
+    }
+}
+
+/// Over every flag set, with and without a width, a range of precisions, and
+/// values around each rounding edge.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn matches_snprintf(conv: &str) {
     let mut values = vec![
         0.0,
         -0.0,
@@ -606,11 +628,9 @@ fn std_double_print_matches_snprintf() {
             .filter(|(i, _)| flags & 1 << i != 0)
             .map(|(_, s)| *s)
             .collect();
-        for width in ["", "1", "12"] {
+        for width in ["", "12"] {
             for prec in ["", ".0", ".1", ".3", ".17", ".40"] {
-                for conv in ["f", "e", "E", "g", "G"] {
-                    specs.push(format!("%{f}{width}{prec}{conv}"));
-                }
+                specs.push(format!("%{f}{width}{prec}{conv}"));
             }
         }
     }

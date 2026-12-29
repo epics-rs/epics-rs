@@ -9300,6 +9300,8 @@ pub(super) async fn handle_connection_io(
                         {
                             return Ready(LoopWake::Silent);
                         }
+                        #[cfg(test)]
+                        liveness_clock.note_away(false);
                     }
                     if arms
                         .poll(Arm::Deadline, |cx| op_deadline_ticks.as_mut().poll_next(cx))
@@ -10186,8 +10188,6 @@ impl LastRx {
             };
             stamp.store(from, Ordering::Relaxed);
         }
-        #[cfg(test)]
-        self.clock.note_away(false);
     }
 
     fn since(&self, stamp: &AtomicU64) -> Duration {

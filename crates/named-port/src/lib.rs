@@ -809,11 +809,12 @@ mod tests {
             // SAFETY: the descriptor is `sock`'s, and no pointer goes in.
             let rc = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, 0) };
             assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            // Bound first: the wait below is for the one number the draw keeps.
+            sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
             let _ = opened.send(());
             let _ = spawn.recv();
             // absence-window: a child that does not wait for the draw starts at once.
             let _ = spawn.recv_timeout(Duration::from_millis(500));
-            sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
             Ok(Vec::new())
         });
         let mut child = starts.join().unwrap();

@@ -1276,6 +1276,9 @@ impl Scene {
         })
         .await;
         let target = r.f(&format!("{goes}.VAL"));
+        // Told behind the put and the stop, which must both find no line.
+        self.not_sent_shown(&r, 14.0, "A motor refused the move")
+            .await;
         line.mend();
         self.refused(&r, 14.0).await;
         let off = (r.f(&format!("{goes}.RBV")) - target).abs();
@@ -1295,13 +1298,16 @@ impl Scene {
         self.not_sent(r, degrees, "A motor refused the move").await;
     }
 
-    async fn not_sent(&self, r: &Rig, degrees: f64, why: &str) {
-        let waits = ("Theta", degrees);
+    async fn not_sent_shown(&self, r: &Rig, degrees: f64, why: &str) {
         r.until("the refusal shown", |r| {
-            r.s(r.prog.msg1) == why || self.lost(r, waits)
+            r.s(r.prog.msg1) == why || self.lost(r, ("Theta", degrees))
         })
         .await;
-        self.rests_with(r, waits).await;
+    }
+
+    async fn not_sent(&self, r: &Rig, degrees: f64, why: &str) {
+        self.not_sent_shown(r, degrees, why).await;
+        self.rests_with(r, ("Theta", degrees)).await;
         let shown = r.shown();
         assert_eq!(r.s(r.prog.msg1), why, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Set to Manual Mode", "{shown}");

@@ -1829,8 +1829,16 @@ impl Scene {
     }
 
     async fn under_way(&self, r: &Rig) {
-        r.until("the first motor on its way", |r| self.at(r) > 10.2)
-            .await;
+        r.until("all motors sent, the first on its way", |r| {
+            self.is_under_way(r)
+        })
+        .await;
+    }
+
+    /// The first motor can pass 10.2 while the program still sends the others, and
+    /// what is pressed then is taken with that drive, not on the way.
+    fn is_under_way(&self, r: &Rig) -> bool {
+        self.at(r) > 10.2 && seq_current_state(r.tid).is_some_and(|now| !now.starts_with("move"))
     }
 
     /// The motors stand where they are, and the program sends them nowhere.
@@ -4711,10 +4719,10 @@ impl Scene {
         self.request(r, 10.75).await;
         loop {
             r.until("on its way, or held before", |r| {
-                self.at(r) > 10.2 || hold.lock().unwrap().is_none()
+                self.is_under_way(r) || hold.lock().unwrap().is_none()
             })
             .await;
-            if self.at(r) > 10.2 {
+            if self.is_under_way(r) {
                 break;
             }
             go = self.hold(r, hold, "waitForCmndReady");

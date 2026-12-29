@@ -1414,12 +1414,13 @@ impl DeliveryFence {
     }
 
     /// The position of a reply the read loop reads now: behind every update
-    /// it has forwarded.
+    /// it has forwarded, and no update to come takes the place of one of them.
     pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
         let at = self.forwarded.load(Ordering::Relaxed);
         if self.delivered.load(Ordering::Acquire) >= at {
             return FencePoint(None);
         }
+        self.queue.bar();
         FencePoint(Some((self.clone(), at)))
     }
 }

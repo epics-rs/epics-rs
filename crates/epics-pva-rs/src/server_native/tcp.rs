@@ -5951,14 +5951,14 @@ async fn settle_identity<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 }
 
 /// Process a single CONNECTION_VALIDATION frame: parse the client's auth
-/// payload, commit the resulting credential into `cred`, reply
-/// CONNECTION_VALIDATED, and fire the `auth_complete` hook.
+/// payload, reply CONNECTION_VALIDATED, commit the resulting credential with
+/// its roles into `cred`, and fire the `auth_complete` hook.
 ///
 /// pvxs routes CONNECTION_VALIDATION through one `handle_CONNECTION_VALIDATION`
 /// path on every dispatch — both the initial handshake and any later
 /// re-auth ("Client begins (restarts?) Auth handshake",
-/// serverconn.cpp:196-251). Running the full parse → commit →
-/// validated-reply sequence on each frame is what lets a post-handshake
+/// serverconn.cpp:196-251). Running the full parse → validated-reply →
+/// commit sequence on each frame is what lets a post-handshake
 /// re-auth update the connection identity and emit a fresh
 /// CONNECTION_VALIDATED, so this helper is the single owner of that
 /// transition and is invoked from both the pre-handshake branch and the
@@ -6058,10 +6058,6 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
             claimed = candidate;
         }
     }
-    settle_identity(cred, claimed, tx, unread).await?;
-    debug!(?peer, method = %cred.method, account = %cred.account,
-        authority = %cred.authority, roles = ?cred.roles,
-        "PVA client credentials");
     // pvxs `serverconn.cpp:238-241` parity: when the client picks an auth
     // method we never advertised, reply CONNECTION_VALIDATED with
     // Status::Error so the client knows its elevated identity claim was
@@ -6070,7 +6066,7 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
     // forced downgrade to anonymous. Matches "No practical
     // way to handle auth failure. So we accept all credentials, but may not
     // grant rights." `advertised` was decided above from the effective method
-    // (mTLS x509 is always advertised) and `*cred` was committed only on the
+    // (mTLS x509 is always advertised) and `claimed` is set only on the
     // advertised path, so there is nothing to revert here.
     let validated_status = if advertised {
         Status::ok()
@@ -6088,23 +6084,21 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
     let mut buf = Vec::new();
     h.write_into(&mut buf);
     buf.extend_from_slice(&payload);
-    // Commit the validated credential BEFORE the
-    // CONNECTION_VALIDATED frame leaves. pvxs finalises
-    // `cred` (serverconn.cpp:234) before `auth_complete()`
-    // enqueues CONNECTION_VALIDATED (serverconn.cpp:191), so
-    // any observer that has seen VALIDATED must already see
-    // the committed identity. Record it for the per-peer
-    // report and fire the user-installed `auth_complete`
-    // hook (pvxs serverconn.cpp:181 parity — peer addr +
-    // credentials snapshot; ACF integration goes here)
-    // first, then send. Sending first left a window where a
-    // client that observed VALIDATED could race ahead of the
-    // hook (the cause of the flaky auth-hook regression).
-    peer_entry.set_credentials(&cred.account, &cred.method);
+    // The client is told once its claim is judged, as by pvxs
+    // (serverconn.cpp:191), not once its roles are found: that may take
+    // seconds, and a pvxs client over a name server searches only in the first
+    // 200 ms and then not for 7 s. What it sends meanwhile waits for them in
+    // `settle_identity`.
+    let accepted = claimed.as_ref().unwrap_or(cred);
+    peer_entry.set_credentials(&accepted.account, &accepted.method);
+    let _ = tx.send(buf).await;
+    settle_identity(cred, claimed, tx, unread).await?;
+    debug!(?peer, method = %cred.method, account = %cred.account,
+        authority = %cred.authority, roles = ?cred.roles,
+        "PVA client credentials");
     if let Some(hook) = config.auth_complete.as_ref() {
         hook(peer, cred);
     }
-    let _ = tx.send(buf).await;
     Ok(())
 }
 

@@ -66,6 +66,8 @@ monitor opAck;
 short   putVals; 
 assign  putVals to "{P}{MONO}Put";
 monitor putVals;
+short   putCleared;
+assign  putCleared to "{P}{MONO}Put";
 
 /* {P}{MONO}Mode is the user's "Manual/Auto" menu.  If {P}{MONO}Mode==0,
  * nothing happens to motors until the user sets {P}{MONO}Put=1.  If
@@ -1236,6 +1238,7 @@ state moveKohzu {
 
 	when (1) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu\n");
+		TAKEN_WITH_PUT;
 	} state waitForCmndEnter
 }
 

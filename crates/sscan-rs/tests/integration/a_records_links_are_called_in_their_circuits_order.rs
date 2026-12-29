@@ -1646,6 +1646,7 @@ async fn hold_at_the_first_point(ioc: &Ioc) {
         circuit.segment([circuit.rights("A", 2), put]);
     }
     ioc.until("S.D01NV", |nv| nv == PV_NO_READ).await;
+    ioc.says("S", "Waiting for D01's value").await;
     // Time for a scan that asks again at once.
     for round in 1..=50i16 {
         {

@@ -3,7 +3,7 @@
 record(ai, "$(P)$(C):voltage")
 {
 	field(DESC, "cap sensor voltage")
-        field(INP,  "$(V) CP NMS")
+        field(INP,  "$(V) CP MSS")
 	field(PREC, "$(PREC=5)")
 	field(EGU,  "V")
 }
@@ -11,11 +11,11 @@ record(ai, "$(P)$(C):voltage")
 record(calcout, "$(P)$(C):posCalc")
 {
 	field(DESC, "cap sensor pos calc")
-	field(INPA, "$(P)$(C):voltage CP NMS")
+	field(INPA, "$(P)$(C):voltage CP MSS")
 	field(INPB, "$(P)$(C):umPerV CP NMS")
 	field(INPC, "$(P)$(C):offset CP NMS")
 	field(CALC, "A * B + C")
-	field(OUT,  "$(P)$(C):pos  PP NMS")
+	field(OUT,  "$(P)$(C):pos  PP MSS")
 	field(PREC, "$(PREC=5)")
 	field(EGU,  "$(EGU=um)")
 }

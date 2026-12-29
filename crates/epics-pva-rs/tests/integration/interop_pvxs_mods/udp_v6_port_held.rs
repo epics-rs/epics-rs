@@ -56,12 +56,9 @@ fn soft_ioc_pvx_once(ioc: &Path, db: &Path, port: u16, intf: &str) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn softIocPVX");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"pvxsr 1\nexit\n")
-        .expect("softIocPVX stdin");
+    // A softIocPVX that lost its random UDP port aborts before it reads; its
+    // console says so.
+    let _ = child.stdin.take().unwrap().write_all(b"pvxsr 1\nexit\n");
     // RSRV that lost its CA port suspends iocInit (`caservertask.c:752`), and
     // the shell never reads the `exit`.
     for _ in 0..100 {

@@ -63,6 +63,71 @@ option +r;
 #define MAX_PERMS 65536
 #define SMALL_FRAC 1e-8
 
+/* A get or put the pass is void without. A refusal counts as an answer:
+** asking again would not help. */
+#define NEED(call) \
+  got = call; \
+  if((got == pvStatDISCONN) || (got == pvStatTIMEOUT)) lost = 1
+
+/* While a move is owed, Message keeps the reason. */
+#define TELL if(myAction != 4) pvPut(MSGE)
+
+/* Reads request n, except the one chosen by the look before. When the get
+** fails, what the last event brought counts, unless it is older. */
+#define LOOK(n, req, event, pressed) \
+  if(myAction != n) { \
+    got = pvGet(req, SYNC, patience); \
+    if(got == pvStatOK) { \
+      seen[n] = secs(pvTimeStamp(req)); \
+    } else { \
+      if(got == pvStatDISCONN) lost = 1; \
+      patience = 1.; \
+      eventTime = secs(pvTimeStamp(event)); \
+      if(eventTime >= seen[n]) { \
+        seen[n] = eventTime; \
+        req = event; \
+      } \
+    } \
+    asked[n] = ((pressed) && (seen[n] != served[n])) ? seen[n] : 0.; \
+  }
+
+/* Reads button n and puts it back at once: only then does the next press show.
+** The press itself waits in asked, and one behind it waits on the button. */
+#define TAKE(n, req, event) \
+  if(asked[n] == 0.) { \
+    LOOK(n, req, event, req) \
+    if(req) { \
+      req = 0; \
+      event = 0; pvPut(event); \
+    } \
+  }
+
+#define VALID(mask) ((mask >= 0) && (mask <= maxMask))
+
+#define FREE (fltrsEnbl & ~fltrsLock)
+
+/* The blades a move puts. All others, also one enabled or unlocked since the
+** pattern was chosen, stay where they are, or where a hand puts them. */
+#define MOVED (fltrsOf & FREE)
+
+#define WANTED (fltrsInNow ^ ((fltrsInNow ^ fltrsSetpt) & MOVED))
+
+/* A mask whose pass ends before its action stays: it is a pattern already, for
+** the blades of its table, or without one those free as it was put. */
+#define KEEP(free) \
+  if((myAction == 3) && VALID(fltrsSetpt)) { \
+    myAction = 4; \
+    fltrsOf = free; \
+  }
+
+/* Only an answer of the blade itself, behind the put, says that it arrived. */
+#define ARRIVED(blades) \
+  for(j = 0; (j < nFltrs) && !lost; j++) { \
+    if((blades) & (1 << j)) { NEED(pvGet(SET[j])); } \
+  }
+
+#define PRESSED \
+  (TRANSM_UP || TRANSM_DN || (asked[1] != 0.) || (asked[2] != 0.))
 
 /*----------------------------------------------------------------------------
 **  Declare variables and assign them to channels
@@ -128,6 +193,17 @@ int     TRANSM_DN;
 assign  TRANSM_DN to "{P}{R}TransmissionStepDown";
 monitor TRANSM_DN;
 
+/* What the four requests hold when one is chosen: a get into the monitored
+** ones would set their event flags. */
+double  TRANSM_REQ;
+assign  TRANSM_REQ to "{P}{R}TransmissionSetpoint";
+int     UP_REQ;
+assign  UP_REQ to "{P}{R}TransmissionStepUp";
+int     DN_REQ;
+assign  DN_REQ to "{P}{R}TransmissionStepDown";
+int     MASK_REQ;
+assign  MASK_REQ to "{P}{R}FilterMaskSetpoint";
+
 evflag  needRecalc;
 evflag  newEnergy;
 
@@ -144,6 +220,7 @@ assign  MSGE to "{P}{R}Message";
 /* Wait time for filters to be inserted/removed */
 double FILTER_WAIT_TIME;
 assign FILTER_WAIT_TIME to "{P}{R}WaitTime";
+monitor FILTER_WAIT_TIME;
 
 /* Define array of transmissions */
 double  TRANSM[MAX_FILTERS];
@@ -203,6 +280,9 @@ int      nPerms;
 int      ind;
 int      indNow;
 int      fltrsInNow;
+int      fltrsEnbl;  /* the blades the table was made with */
+int      fltrsLock;  /* of these the locked ones */
+double   energy;
 double   transNow;
 int      indUp;
 int      fltrsInUp;
@@ -216,10 +296,28 @@ double   transMin;
 int      i;
 int      j;
 int      k;
-int      myAction;
-int      fltrsReq;
+int      myAction;   /* the request to carry out; -1 for none, 4 for one whose
+                     ** pattern is chosen: fltrsSetpt, 5 for one whose pattern
+                     ** was put, until the blades are read */
+int      fltrsReq;   /* where the pass puts the blades */
 int      fltrsSetpt;
-double   maskTime;
+int      fltrsOf;    /* the blades fltrsSetpt was chosen for */
+double   transmSetpt;
+char     *transmName;
+char     *upName;
+char     *dnName;
+char     *maskName;
+double   seen[4];    /* by myAction, when what its get shows was put */
+double   eventTime;
+double   asked[4];   /* seen, or 0 for nothing to do; a press waits here */
+double   served[4];  /* by myAction, the last one done or made void */
+double   due[4];     /* asked, without what waits for the next look */
+double   latest;
+double   patience;   /* for a get of a request, in seconds */
+int      got;
+int      lost;       /* a get or put of this pass found its channel lost or
+                     ** silent; the count of the connected ones drops later */
+int      looks;
 int      maxMask;
 char     str[64];
 double   transMis[MAX_PERMS];
@@ -341,7 +439,15 @@ static double secs(epicsTimeStamp stamp)
       when() {
         /* Show that we are starting up. */
         changeFlag = 1;
-        maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
+        myAction = -1;
+        served[0] = secs(pvTimeStamp(TRANSM_SETPT));
+        served[3] = secs(pvTimeStamp(FILTERMASK_SETPT));
+        transmName = pvName(TRANSM_REQ);
+        upName = pvName(UP_REQ);
+        dnName = pvName(DN_REQ);
+        maskName = pvName(MASK_REQ);
+        TRANSM_UP = 0; pvPut(TRANSM_UP);
+        TRANSM_DN = 0; pvPut(TRANSM_DN);
         
         /* Wait a bit to let things settle down */
         epicsThreadSleep(1.0);
@@ -410,9 +516,14 @@ static double secs(epicsTimeStamp stamp)
         epicsThreadSleep(2.0);
 
         sprintf(MSGE, "Initialising ..."); pvPut(MSGE); strcpy(MSGE, "");
-        efClear(EvFlgTRANSM_SETPT);
-        TRANSM_UP = 0; pvPut(TRANSM_UP);
-        TRANSM_DN = 0; pvPut(TRANSM_DN);
+        /* C defect fixed: C forgot here what was put since the start or the
+        ** loss. Only a button that no one pressed is put back. */
+        if (secs(pvTimeStamp(TRANSM_UP)) == 0.) {
+          TRANSM_UP = 0; pvPut(TRANSM_UP);
+        }
+        if (secs(pvTimeStamp(TRANSM_DN)) == 0.) {
+          TRANSM_DN = 0; pvPut(TRANSM_DN);
+        }
         efSet(needRecalc);
       } state waiting
     }
@@ -425,6 +536,11 @@ static double secs(epicsTimeStamp stamp)
       when(pvConnectCount() != pvAssignCount()) {
         printf ("%s: channel connection lost.\n", name);
       } state init
+
+      /* An outage left a request to carry out: a newer one can replace it */
+      when((myAction >= 0)
+           && (efTest(EvFlgTRANSM_SETPT) || efTest(EvFlgFILTERMASK_SETPT))) {
+      } state request
       
       /* Energy changed */
       when(efTestAndClear(newEnergy)) {
@@ -436,38 +552,14 @@ static double secs(epicsTimeStamp stamp)
         if (DEBUG & 0x1) printf("%s: Configuration change detected\n", name);
       } state update_filters
 
-      /* Transmission setpoint changed */
-      when(efTestAndClear(EvFlgTRANSM_SETPT)) {
-        if(DEBUG & 0x1) printf("%s: transmission setpoint changed.\n", name);
-        myAction = 0;
-      } state action
-
-      /* Transmission step up */
-      when(TRANSM_UP) {
-        TRANSM_UP = 0;
-        pvPut(TRANSM_UP);
-        if(DEBUG & 0x1) printf("%s: step up.\n", name);
-        myAction = 1;
-      } state action
-
-      /* Transmission step down */
-      when(TRANSM_DN) {
-        TRANSM_DN = 0;
-        pvPut(TRANSM_DN);
-        if(DEBUG & 0x1) printf("%s: step down.\n", name);
-        myAction = 2;
-      } state action
-
-      /* Filter Mask Setpoint changed */
-      /* Not in C, where a start drove the blades to the saved mask: a mask is
-      ** a request when it was put, and only a put stamps it anew. */
-      when(efTestAndClear(EvFlgFILTERMASK_SETPT)
-           && secs(pvTimeStamp(FILTERMASK_SETPT)) != maskTime
-           && secs(pvTimeStamp(FILTERMASK_SETPT)) != 0.) {
-        maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
-        if(DEBUG & 0x1) printf("%s: filter mask setpoint changed.\n", name);
-        myAction = 3;
-      } state action      
+      /* A setpoint was put or a step pressed */
+      /* C defect fixed: C served it before it had taken over the blades that
+      ** just moved, so a step pressed during another one changed nothing, and
+      ** an invalid mask put them back. */
+      when(!efTest(externalIO)
+           && (efTest(EvFlgTRANSM_SETPT) || efTest(EvFlgFILTERMASK_SETPT)
+               || PRESSED)) {
+      } state request
 
       /* Something triggered the status to be busy */
       when(STATUS_BUSY){
@@ -483,51 +575,199 @@ static double secs(epicsTimeStamp stamp)
     }
 
 
+/*---------------*/
+    /* Not as in C, which served a setpoint first, then the steps, then a mask:
+    ** they are served by the time of their puts, and the last setpoint or mask
+    ** makes all before it void. A start drove C's blades to the saved mask:
+    ** here only a put, which stamps it anew, is a request. */
+    state request {
+      entry {
+        efClear(EvFlgTRANSM_SETPT);
+        efClear(EvFlgFILTERMASK_SETPT);
+        {
+          int owed = myAction;
+          /* No press comes between the get and the put that takes it back; in
+          ** another IOC it cannot be held off. */
+          %{dbScanLockManyGuard held(transmName, upName, dnName, maskName);}%
+          /* There a request can show without an older one, put behind that
+          ** one's get. So all but the one chosen are read again: what is older
+          ** than it shows now, and what is newer waits. */
+          myAction = -1;
+          patience = 10.;
+          lost = 0;
+          for(looks = 0; looks < 2; looks++) {
+            LOOK(0, TRANSM_REQ, TRANSM_SETPT, 1);
+            TAKE(1, UP_REQ, TRANSM_UP);
+            TAKE(2, DN_REQ, TRANSM_DN);
+            LOOK(3, MASK_REQ, FILTERMASK_SETPT, 1);
+            for(i = 0; i < 4; i++) {
+              due[i] = ((looks == 0) || (asked[i] <= latest)) ? asked[i] : 0.;
+            }
+
+            myAction = -1;
+            if(due[0] != 0.) myAction = 0;
+            /* An invalid mask changes nothing, so it makes nothing void. */
+            if((due[3] > due[0]) && VALID(MASK_REQ)) {
+              myAction = 3;
+            }
+            /* What makes nothing void waits behind the one owed. */
+            if((myAction < 0) && (owed < 0)) {
+              for(i = 1; i < 4; i++) {
+                if((due[i] != 0.)
+                   && ((myAction < 0) || (due[i] < due[myAction]))) myAction = i;
+              }
+            }
+            if(myAction < 0) break;
+            latest = due[myAction];
+            for(i = 0; i < 4; i++) {
+              if((asked[i] != 0.) && (asked[i] < latest)) {
+                served[i] = asked[i];
+                asked[i] = 0.;
+              }
+            }
+          }
+          /* A lost blade would not hear of it: it waits for the reconnect. */
+          if(lost || (pvConnectCount() != pvAssignCount())) myAction = -1;
+          if(myAction >= 0) {
+            served[myAction] = asked[myAction];
+            asked[myAction] = 0.;
+            /* The records can show another value by the time of the move. */
+            if(myAction == 0) transmSetpt = TRANSM_REQ;
+            if(myAction == 3) {
+              fltrsSetpt = MASK_REQ;
+              fltrsOf = 0;
+              for(i = 0; i < nFltrs; i++) {
+                if(ENBL[i] && !LOCK[i]) fltrsOf |= (1 << i);
+              }
+            }
+          } else {
+            myAction = owed;
+          }
+        }
+        if(asked[0] != 0.) efSet(EvFlgTRANSM_SETPT);
+        if(asked[3] != 0.) efSet(EvFlgFILTERMASK_SETPT);
+
+        if(DEBUG & 0x1) {
+          if(myAction == 0) printf("%s: transmission setpoint changed.\n", name);
+          if(myAction == 1) printf("%s: step up.\n", name);
+          if(myAction == 2) printf("%s: step down.\n", name);
+          if(myAction == 3) printf("%s: filter mask setpoint changed.\n", name);
+        }
+      }
+
+      /* The get can show a request before the event of a change put ahead of
+      ** it. The gets after it bring that event, so the table is made anew. */
+      when((myAction >= 0)
+           && (efTest(newEnergy) || efTest(needRecalc) || efTest(externalIO))) {
+        efClear(newEnergy);
+        efClear(needRecalc);
+      } state update_filters
+
+      when(myAction >= 0) {
+      } state action
+
+      when() {
+      } state waiting
+    }
+
+
 /*----------------------*/
     state update_filters {
       entry {
         if (DEBUG & 0x1) printf("%s: entering state: update_filters\n", name);
-        pvPut(MSGE); strcpy(MSGE, "OK");
-      }
+        TELL; strcpy(MSGE, "OK");
 
-      when(){
         /* Make sure the physical binary PVs of the actuators
         ** are in sync with the SET bo PVs */
-        for(i = 0; i < nFltrs; i++) {
-          pvGet(OUTGET[i]);
+        k = lost;
+        lost = 0;
+        for(i = 0; (i < nFltrs) && !lost; i++) {
+          NEED(pvGet(OUTGET[i]));
           efClear(externalIO);  /* Is this needed?  It probably should not be. */
-          pvGet(SET[i]);
-          if (SET[i] != OUTGET[i]) {
+          if(!lost) { NEED(pvGet(SET[i])); }
+          if (!lost && (SET[i] != OUTGET[i])) {
             /* We mustn't write to SET[i] unless OUTGET[i] is different, because
 	     * writing processes, which sets STATUS_UPDATE, which brings us back
              * here, causing an infinite loop.
              */
             SET[i] = OUTGET[i];
-            pvPut(SET[i]);
+            NEED(pvPut(SET[i]));
             sprintf(MSGE, "Filter state set by external agent.");
             pvPut(MSGE);
           }
         }
+        /* A pass that did not reach every blade did not happen: nothing is
+        ** shown, a move is made again, any other request stays. */
+        if(lost) {
+          sprintf(MSGE, "ERROR: Filter %d does not answer", i);
+          pvPut(MSGE);
+          efSet(needRecalc);
+          /* The event of a change put ahead of a mask can come behind it. The
+          ** value goes before its time: an event in between is a newer one. */
+          k = fltrsOf;
+          for(i = 0; i < nFltrs; i++) {
+            j = ENBL[i] && !LOCK[i];
+            if((secs(pvTimeStamp(ENBL[i])) <= served[3])
+               && (secs(pvTimeStamp(LOCK[i])) <= served[3])) {
+              k = (k & ~(1 << i)) | (j << i);
+            }
+          }
+          KEEP(k)
+          if(myAction == 5) myAction = 4;
+        } else {
+          /* The clear above also takes the event of a blade already read. */
+          efClear(externalIO);
+          for(i = 0; i < nFltrs; i++) {
+            if(SET[i] != OUTGET[i]) efSet(externalIO);
+          }
+          if(myAction == 4) {
+            k = 1;
+            strcpy(MSGE, "ERROR: Move cut off, to be made again");
+          }
+          if(k) pvPut(MSGE);
+          if(myAction == 5) myAction = -1;
+        }
+      }
 
-        /* Update the readback values */
+      when(lost) {
+      } state waiting
+
+      when() {
+      } state update_table
+    }
+
+
+/*--------------------*/
+    state update_table {
+      entry {
+        /* Update the readback values, with one look at what a change can reach:
+        ** a request may be served by them right after. */
+        energy = ENERGY;
         transNow = 1.0;
         fltrsInNow = 0;
+        fltrsEnbl = 0;
+        fltrsLock = 0;
         nEnabled = 0;
         for(i = 0; i < nFltrs; i++) {
           /* calculate the individual filter blade transmissions */
           if(DEBUG & 0x4){
             printf("%s: Calculating transmission for blade %d.\n", name, i);
           }
-          TRANSM[i] = calcTrans(ENERGY, THICK[i], MATER[i], DEBUG);
+          TRANSM[i] = calcTrans(energy, THICK[i], MATER[i], DEBUG);
           pvPut(TRANSM[i]);
 
           /*  update combined transmission, enable count, ... */
-          if(SET[i] && ENBL[i]){            
-            fltrsInNow |= (1 << i);
-            transNow *= TRANSM[i];
-          }
-          if((LOCK[i] == 0) && ENBL[i]) {
-            nEnabled += 1;
+          if(ENBL[i]) {
+            fltrsEnbl |= (1 << i);
+            if(SET[i]) {
+              fltrsInNow |= (1 << i);
+              transNow *= TRANSM[i];
+            }
+            if(LOCK[i]) {
+              fltrsLock |= (1 << i);
+            } else {
+              nEnabled += 1;
+            }
           }
         }
 
@@ -558,9 +798,9 @@ static double secs(epicsTimeStamp stamp)
           fltrsIn[i]  = 0;
           k           = 0;
           for(j = 0; j < nFltrs; j++){
-            if(ENBL[j]){
-              if(LOCK[j] == 1){
-                if(SET[j]){
+            if(fltrsEnbl & (1 << j)){
+              if(fltrsLock & (1 << j)){
+                if(fltrsInNow & (1 << j)){
                   /* Take transmission into account for locked inserted filters */
                   transMis[i] *= TRANSM[j];
                   fltrsIn[i] |= (1 << j);
@@ -647,15 +887,34 @@ static double secs(epicsTimeStamp stamp)
         }
 
         /* Clear the busy record */
-        if(changeFlag){
+        /* C defect fixed: C cleared the busy of a request still to be served. */
+        if(changeFlag && (myAction < 0) && !PRESSED
+           && !efTest(EvFlgTRANSM_SETPT) && !efTest(EvFlgFILTERMASK_SETPT)){
           if(DEBUG & 0x1) printf("%s: clearing busy record.\n", name);
           changeFlag = 0;
 
           STATUS_BUSY = 0;
           pvPut(STATUS_BUSY);
         }
+      }
 
+      when(myAction < 0) {
       } state waiting
+
+      when(pvConnectCount() != pvAssignCount()) {
+        printf ("%s: channel connection lost.\n", name);
+        KEEP(FREE)
+      } state init
+
+      /* A move cut off: only what replaces it goes first, else an energy
+      ** that goes on changing holds it. */
+      when((myAction == 4)
+           && (efTest(EvFlgTRANSM_SETPT)
+               || (efTest(EvFlgFILTERMASK_SETPT) && VALID(FILTERMASK_SETPT)))) {
+      } state request
+
+      when() {
+      } state action
     }
 
 
@@ -664,7 +923,7 @@ static double secs(epicsTimeStamp stamp)
 
       when() {
 
-        strcpy(MSGE, ""); pvPut(MSGE);
+        strcpy(MSGE, ""); TELL;
 
         /* signal that we are changing something */
         changeFlag = 1;
@@ -676,13 +935,19 @@ static double secs(epicsTimeStamp stamp)
         }
         strcpy(MSGE, "");      
 
-        if(myAction == 0) {
+        if(myAction != 4) fltrsOf = FREE;
+
+        if(myAction == 4) {
+
+          strcpy(MSGE, "OK");
+
+        } else if(myAction == 0) {
 
           /* Set the transmission to the next lower or equal transmission as
           ** requested in the setpoint
           */
           if(DEBUG & 0x1){
-            printf("%s: Required transmission = %e\n", name, TRANSM_SETPT);
+            printf("%s: Required transmission = %e\n", name, transmSetpt);
           }
 
           trans = -1.0;
@@ -691,7 +956,7 @@ static double secs(epicsTimeStamp stamp)
           ** earlier table, which can be past this one's end; none is taken. */
           indMin = -1;
           for(k = 0; k < nPerms; k++) {
-            if( (transMis[k] <= (TRANSM_SETPT)) &
+            if( (transMis[k] <= transmSetpt) &
                 (transMis[k] > trans) ){
               ind = k;
               trans = transMis[k];
@@ -725,6 +990,7 @@ static double secs(epicsTimeStamp stamp)
 
           ind = indUp;
           if(transUp == transNow) {
+            fltrsOf = 0;
             strcpy(MSGE, "NO CHANGE! Step unavailable.");
             pvPut(MSGE);
             if(DEBUG & 0x1) printf("%s: No more steps up available!\n", name);
@@ -744,6 +1010,7 @@ static double secs(epicsTimeStamp stamp)
  
           ind = indDown;
           if(transDown == transNow) {
+            fltrsOf = 0;
             strcpy(MSGE, "NO CHANGE! Step unavailable.");
             pvPut(MSGE);
             if(DEBUG & 0x1) printf("%s: No more steps down available!\n", name);
@@ -757,14 +1024,14 @@ static double secs(epicsTimeStamp stamp)
             name, cvtToBin(buff1, fltrsIn[ind], nFltrs), transMis[ind]);
           }
 
-        } else if(myAction == 3){
+        } else {
 
           /* Set filter according to the requested filtermask */
-          fltrsSetpt = FILTERMASK_SETPT;
 
           /* Check validity of filterMask */
           if( (fltrsSetpt < 0) | (fltrsSetpt > maxMask) ){
             ind = indNow;
+            fltrsOf = 0;
 	    strcpy(MSGE, "ERROR! Invalid mask.");
             pvPut(MSGE);
             if(DEBUG & 0x1){
@@ -775,19 +1042,7 @@ static double secs(epicsTimeStamp stamp)
 	  } else {
 
             /* Adjust the requested filter mask to ignore locked filters */
-            fltrsReq = 0;
-            for(j = 0; j < nFltrs; j++){
-              if(ENBL[j]){
-                if(LOCK[j] == 1){
-                  if(SET[j]){
-                    /* Take locked and inserted filters into account */
-                    fltrsReq |= (1 << j);
-                  }
-                } else {
-                  fltrsReq |= (1 << j) & fltrsSetpt;
-                }
-              }
-            }
+            fltrsReq = WANTED;
             if(DEBUG & 0x1){
               printf("%s: Required filter mask: %x\n", name, fltrsSetpt);
               printf("%s: Adjusted filter mask: %x\n", name, fltrsReq);
@@ -812,10 +1067,14 @@ static double secs(epicsTimeStamp stamp)
             }
           }
         }
-
-        /* clear the filter up/down push buttons */
-        TRANSM_UP = 0; pvPut(TRANSM_UP);
-        TRANSM_DN = 0; pvPut(TRANSM_DN);
+        if(myAction != 4) {
+          myAction = -1;
+          if(ind >= 0) {
+            myAction = 4;
+            fltrsSetpt = fltrsIn[ind];
+          }
+        }
+        fltrsReq = WANTED;
 
       } state change_filters
     }
@@ -823,43 +1082,52 @@ static double secs(epicsTimeStamp stamp)
 /*----------------------*/
     state change_filters {
       when() {
-        if(ind >=0){
+        lost = 0;
+        if(myAction == 4){
 
           /* Start by putting in enabled filters */
           doWait = 0;
           for(j = 0; j < nFltrs; j++) {
-            if(ENBL[j]){
-              if(fltrsIn[ind] & (1 << j)) {
+            if(ENBL[j] && (MOVED & (1 << j))){
+              if(fltrsReq & (1 << j)) {
                 if(SET[j] == 0) doWait = 1;
-                SET[j] = 1; pvPut(SET[j]);
+                SET[j] = 1; NEED(pvPut(SET[j]));
               }
             }
           }
 
+          ARRIVED(MOVED & fltrsReq)
+
           /* Give them time to get in if something changed */
           if(doWait){
-            pvGet(FILTER_WAIT_TIME);
+            NEED(pvGet(FILTER_WAIT_TIME));
             epicsThreadSleep(FILTER_WAIT_TIME);
           }
 
           /* Then take out the other enabled filters */
           doWait = 0;
-          for(j = 0; j < nFltrs; j++) {
-            if(ENBL[j]){
-              if((fltrsIn[ind] & (1 << j)) == 0) {
+          for(j = 0; (j < nFltrs) && !lost; j++) {
+            if(ENBL[j] && (MOVED & (1 << j))){
+              if((fltrsReq & (1 << j)) == 0) {
                 if(SET[j] == 1) doWait = 1;
-                SET[j] = 0; pvPut(SET[j]);
+                SET[j] = 0; NEED(pvPut(SET[j]));
               }
             }
           }
 
+          ARRIVED(MOVED & ~fltrsReq)
+
           /* Give them time to get out if something changed*/
           if(doWait){
-            pvGet(FILTER_WAIT_TIME);
+            NEED(pvGet(FILTER_WAIT_TIME));
             epicsThreadSleep(FILTER_WAIT_TIME);
           }
+          /* A move cut off is made again, in full. */
+          if(!lost) myAction = 5;
         }
-      } state waiting
+        /* The busy record brought C to the pass after a move. */
+        if (DEBUG & 0x1) printf("%s: Busy record was set\n", name);
+      } state update_filters
     }
   }
 

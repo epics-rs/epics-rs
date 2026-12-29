@@ -144,9 +144,12 @@ fn each_port_after_it_has_its_time() {
         ["exit: port 'STUCK' has not ended, not waiting for it"],
         "{stderr}"
     );
+    // The time counts from the first look: if that comes late, a bit more than
+    // 7 s are left when the wait is named.
     let waited: Vec<_> = (stderr.lines())
         .filter(|l| l.contains("waiting for port") && !left.contains(l))
         .map(|l| l.split("; ").next().unwrap())
+        .map(|l| l.replace("8 s at most", "7 s at most"))
         .collect();
     assert_eq!(
         waited,

@@ -27,6 +27,11 @@ struct Ioc {
 /// `SIS38XX_soft.db` with `P=SIS:,R=mca` past `iocInit`, then the program
 /// with `NUM_SIGNALS=num_signals`, started by the shell's `seq`.
 async fn boot(num_signals: &str) -> Ioc {
+    boot_with(num_signals, "").await
+}
+
+/// [`boot`] with the records of `extra` too.
+async fn boot_with(num_signals: &str, extra: &str) -> Ioc {
     mca_rs::register_sis38xx_dbd();
     let (mca, mca_factory) = mca_rs::mca_record_factory();
     let (asyn, asyn_factory) = asyn_rs::asyn_record::asyn_record_factory();
@@ -37,6 +42,8 @@ async fn boot(num_signals: &str) -> Ioc {
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(include_str!("../SIS38XX_soft.db"), &macros)
+        .unwrap()
+        .db_string(extra, &macros)
         .unwrap()
         .build()
         .await
@@ -112,6 +119,108 @@ async fn a_hardware_stop_reads_every_array_and_clears_acquiring() {
     assert!(eventually(|| value(db, "SIS:Acquiring") == 0.0).await);
 }
 
+/// A StartAll within the next read of mca1, by the bits of `arm`: 1 the
+/// hardware starts, 2 it is done again at once, 4 it starts 0.1 s later only,
+/// 8 Acquiring is set, as StartAll does last. The read lasts until then: its
+/// put callback waits for `hold`, and for nothing the event scan processes.
+const START_IN_A_READ: &str = r#"
+record(calc, "$(P)$(R)1:reads") { field(FLNK, "$(P)keep") }
+record(ao, "$(P)arm") { }
+record(busy, "$(P)hold") { field(ZNAM, "Done") field(ONAM, "Busy") }
+record(calcout, "$(P)keep") {
+  field(INPA, "$(P)arm") field(CALC, "A") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)hold PP") field(FLNK, "$(P)go")
+}
+record(calcout, "$(P)go") {
+  field(INPA, "$(P)arm") field(CALC, "A") field(OOPT, "When Non-zero") field(OEVT, "start")
+}
+record(fanout, "$(P)start") {
+  field(SCAN, "Event") field(EVNT, "start")
+  field(LNK1, "$(P)hw1") field(LNK2, "$(P)hw0") field(LNK3, "$(P)late")
+  field(LNK4, "$(P)set") field(LNK5, "$(P)disarm") field(LNK6, "$(P)release")
+}
+record(calcout, "$(P)release") {
+  field(CALC, "0") field(OUT, "$(P)hold PP")
+}
+record(calcout, "$(P)hw1") {
+  field(INPA, "$(P)arm") field(CALC, "A&1") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)HardwareAcquiring PP")
+}
+record(calcout, "$(P)hw0") {
+  field(INPA, "$(P)arm") field(CALC, "A&2") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "0") field(OUT, "$(P)HardwareAcquiring PP")
+}
+record(calcout, "$(P)late") {
+  field(INPA, "$(P)arm") field(CALC, "A&4") field(OOPT, "When Non-zero") field(ODLY, "0.1")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)HardwareAcquiring PP")
+}
+record(calcout, "$(P)set") {
+  field(INPA, "$(P)arm") field(CALC, "A&8") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)Acquiring PP")
+}
+record(calcout, "$(P)disarm") {
+  field(INPA, "$(P)arm") field(CALC, "A") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "0") field(OUT, "$(P)arm")
+}
+"#;
+
+/// Until the program has served all that was asked of it before.
+async fn served(db: &PvDatabase) {
+    put(db, "SIS:DoReadAll", "VAL", 1).await;
+    assert!(eventually(|| value(db, "SIS:DoReadAll") == 0.0).await);
+}
+
+/// The stop of the run before does not end a run that was started while its
+/// arrays were read, whether the hardware starts before Acquiring is set or
+/// after it; the new run's own stop does. C puts Acquiring to Done at the end
+/// of the reads.
+#[epics_base_rs::epics_test]
+async fn a_run_started_in_the_reads_stays_acquiring() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let ioc = boot_with("2", START_IN_A_READ).await;
+    let db = &ioc.db;
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
+
+    for arm in [1 + 8, 4 + 8] {
+        put(db, "SIS:HardwareAcquiring", "VAL", 1).await;
+        put(db, "SIS:Acquiring", "VAL", 1).await;
+        put(db, "SIS:arm", "VAL", arm).await;
+        put(db, "SIS:HardwareAcquiring", "VAL", 0).await;
+        assert!(eventually(|| value(db, "SIS:HardwareAcquiring") == 1.0).await);
+        served(db).await;
+        assert_eq!(value(db, "SIS:Acquiring"), 1.0, "start {arm}");
+
+        put(db, "SIS:HardwareAcquiring", "VAL", 0).await;
+        assert!(eventually(|| value(db, "SIS:Acquiring") == 0.0).await);
+    }
+}
+
+/// Acquiring set in the reads goes back to Done also when the hardware is
+/// done before it is set, or does not start.
+#[epics_base_rs::epics_test]
+async fn a_start_in_the_reads_without_a_run_ends() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let ioc = boot_with("2", START_IN_A_READ).await;
+    let db = &ioc.db;
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
+
+    for arm in [1 + 2 + 8, 8] {
+        put(db, "SIS:HardwareAcquiring", "VAL", 1).await;
+        put(db, "SIS:Acquiring", "VAL", 1).await;
+        put(db, "SIS:arm", "VAL", arm).await;
+        put(db, "SIS:HardwareAcquiring", "VAL", 0).await;
+        assert!(eventually(|| value(db, "SIS:arm") == 0.0).await);
+        assert!(
+            eventually(|| value(db, "SIS:Acquiring") == 0.0).await,
+            "start {arm}"
+        );
+    }
+}
+
 /// DoReadAll set to Read reads each array and is put back to Done; set to
 /// Done it reads nothing.
 #[epics_base_rs::epics_test]
@@ -129,6 +238,74 @@ async fn do_read_all_reads_every_array_and_resets() {
 
     put(db, "SIS:DoReadAll", "VAL", 0).await;
     assert_eq!(reads(db), [2.0, 2.0]);
+}
+
+/// DoReadAll set to Read again while the arrays are read, in the read of the
+/// first and of the last one.
+#[epics_base_rs::epics_test]
+async fn a_read_asked_for_in_the_reads_is_done_too() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const AGAIN: &str = r#"
+record(calc, "$(P)$(R)1:reads") { field(FLNK, "$(P)in1") }
+record(calc, "$(P)$(R)2:reads") { field(FLNK, "$(P)in2") }
+record(ao, "$(P)arm") { }
+record(calcout, "$(P)in1") {
+  field(INPA, "$(P)arm") field(CALC, "A=1") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)DoReadAll PP") field(FLNK, "$(P)off1")
+}
+record(calcout, "$(P)off1") {
+  field(INPA, "$(P)arm") field(CALC, "A=1") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "0") field(OUT, "$(P)arm")
+}
+record(calcout, "$(P)in2") {
+  field(INPA, "$(P)arm") field(CALC, "A=2") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)DoReadAll PP") field(FLNK, "$(P)off2")
+}
+record(calcout, "$(P)off2") {
+  field(INPA, "$(P)arm") field(CALC, "A=2") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "0") field(OUT, "$(P)arm")
+}
+"#;
+    let ioc = boot_with("2", AGAIN).await;
+    let db = &ioc.db;
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
+
+    for arm in [1, 2] {
+        let before = reads(db)[0];
+        put(db, "SIS:arm", "VAL", arm).await;
+        put(db, "SIS:DoReadAll", "VAL", 1).await;
+        assert!(eventually(|| value(db, "SIS:DoReadAll") == 0.0).await);
+        // absence-window: it is read twice, not without end
+        task::sleep(Duration::from_millis(300)).await;
+        assert_eq!(value(db, "SIS:arm"), 0.0);
+        assert_eq!(reads(db), [before + 2.0; 2], "again in read {arm}");
+    }
+}
+
+/// SIS38XX.template asks for a read at its scan rate while Acquiring is set:
+/// with reads that last longer there is always one to do.
+#[epics_base_rs::epics_test]
+async fn reads_asked_for_without_a_pause_let_the_run_end() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const SCANNED: &str = r#"
+record(calc, "$(P)$(R)2:reads") { field(FLNK, "$(P)scanned") }
+record(calcout, "$(P)scanned") {
+  field(INPA, "$(P)Acquiring") field(CALC, "A") field(OOPT, "When Non-zero")
+  field(OUT, "$(P)DoReadAll PP")
+}
+"#;
+    let ioc = boot_with("2", SCANNED).await;
+    let db = &ioc.db;
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
+    put(db, "SIS:HardwareAcquiring", "VAL", 1).await;
+    put(db, "SIS:Acquiring", "VAL", 1).await;
+    put(db, "SIS:DoReadAll", "VAL", 1).await;
+    put(db, "SIS:HardwareAcquiring", "VAL", 0).await;
+    assert!(eventually(|| value(db, "SIS:Acquiring") == 0.0).await);
 }
 
 /// With an array record missing the program waits for it, so it never

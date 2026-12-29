@@ -2191,9 +2191,6 @@ struct ReplyLine {
     /// Has the marks that the updates posted for this connection go by.
     updates: Arc<QueueBudget>,
     held: Arc<HeldBytes>,
-    /// A read's reply is being encoded for the line: one at a time, so that `held`
-    /// passes its limit by one of them.
-    encoding: tokio::sync::Mutex<()>,
 }
 
 /// The bytes of the answers given and not written: the sum of the
@@ -2202,12 +2199,36 @@ struct ReplyLine {
 struct HeldBytes {
     sum: std::sync::atomic::AtomicUsize,
     limit: usize,
+    /// An [`Encoding`] lives.
+    encoding: std::sync::atomic::AtomicBool,
+    /// Of the reply whose turn has come: there is room, or no [`Encoding`].
     room: epics_base_rs::runtime::sync::AtomicWaker,
 }
 
 impl HeldBytes {
     fn has_room(&self) -> bool {
         self.sum.load(Ordering::Relaxed) < self.limit
+    }
+
+    fn encoding(&self) -> Option<Encoding<'_>> {
+        if !self.has_room() || self.encoding.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let encoding = Encoding(self, std::marker::PhantomData);
+        self.has_room().then_some(encoding)
+    }
+}
+
+/// The right to encode a read's reply for the line: one at a time, so that the
+/// line passes its limit by one of them. Nobody queues for it, and as it is not
+/// `Send` no task keeps it over a wait: a task that got it without being polled
+/// would keep every other from the line.
+struct Encoding<'a>(&'a HeldBytes, std::marker::PhantomData<*const ()>);
+
+impl Drop for Encoding<'_> {
+    fn drop(&mut self) {
+        self.0.encoding.store(false, Ordering::Release);
+        self.0.room.wake();
     }
 }
 
@@ -6783,17 +6804,17 @@ impl SrvTx {
         Some(ReplyPermit { slot, frame, turn })
     }
 
-    /// Wait for room in the line or in `rx`. A reply whose turn has come may not
-    /// wait for the line alone: what is laid there behind it leaves after it.
-    async fn room_for_reply(&self) {
+    /// Wait for room in the line, or in `rx` (`None`). A reply whose turn has come
+    /// may not wait for the line alone: what is laid there behind it leaves after it.
+    async fn room_for_reply(&self) -> Option<Encoding<'_>> {
         let line = &self.host.replies.held;
         let mut in_rx = std::pin::pin!(self.budget.acquire(1));
         std::future::poll_fn(|cx| {
             line.room.register(cx.waker());
-            if line.has_room() || in_rx.as_mut().poll(cx).is_ready() {
-                return std::task::Poll::Ready(());
+            match line.encoding() {
+                None => in_rx.as_mut().poll(cx).map(|_| None),
+                encoding => std::task::Poll::Ready(encoding),
             }
-            std::task::Poll::Pending
         })
         .await
     }
@@ -8414,12 +8435,12 @@ impl ChannelTx {
         }
     }
 
-    /// `reply` of the op `of` encoded ahead of its turn, for the line to hold, if
-    /// the line has room.
+    /// `reply` of the op `of` encoded ahead of its turn, for the line to hold.
     fn lay_reply<E>(
         &self,
         reply: UnsentReply<E>,
         of: AnswerKey,
+        _encoding: Encoding<'_>,
     ) -> Result<(bool, Option<ReplyTurn>), UnsentReply<E>>
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
@@ -8427,10 +8448,6 @@ impl ChannelTx {
         let UnsentReply::Waiting(encode, mut turn) = reply else {
             return Err(reply);
         };
-        let line = &self.tx.host.replies;
-        if !line.held.has_room() {
-            return Err(UnsentReply::Waiting(encode, turn));
-        }
         let reply = encode(&self.tx);
         let ok = reply.ok;
         if !ok && !self.channel.tells_error(reply.ran) {
@@ -8443,7 +8460,7 @@ impl ChannelTx {
             op: Some(of.op),
             body: AnswerBody::Encoded(reply),
         };
-        turn.left = Left::Answer(line.hold(answer));
+        turn.left = Left::Answer(self.tx.host.replies.hold(answer));
         Ok((ok, Some(turn)))
     }
 
@@ -8475,15 +8492,13 @@ impl ChannelTx {
                         owed.come().await;
                     }
                     let Some(of) = of else { continue };
-                    let encoding = &self.tx.host.replies.encoding;
-                    let _one = match encoding.try_lock() {
-                        Ok(one) => one,
-                        Err(_) => encoding.lock().await,
+                    let encoding = if its_turn {
+                        self.tx.room_for_reply().await
+                    } else {
+                        self.tx.host.replies.held.encoding()
                     };
-                    if its_turn {
-                        self.tx.room_for_reply().await;
-                    }
-                    match self.lay_reply(owed.into_reply(), of) {
+                    let Some(encoding) = encoding else { continue };
+                    match self.lay_reply(owed.into_reply(), of, encoding) {
                         Ok((ok, turn)) => return (ok, turn.map(ExecPermit::Line)),
                         Err(reply) => owed = OwedReply { tx: self, reply },
                     }
@@ -28283,13 +28298,17 @@ mod reply_order_tests {
         assert_eq!(wire.held(), 0);
     }
 
-    /// The line and the writer's queue are full as its turn has come.
+    /// As its turn has come the writer's queue is full, and the line is too or has
+    /// another that is being encoded.
     #[epics_macros_rs::epics_test]
     async fn a_reply_is_encoded_once_either_store_has_room() {
         use std::sync::atomic::AtomicBool;
-        for line_first in [true, false] {
+        for (full, line_first) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut wire = Wire::new(8);
-            let mut line = Some(wire.fill_line());
+            let host = wire.tx.tx.host.clone();
+            let mut line = full.then(|| wire.fill_line());
+            let mut other = host.replies.held.encoding();
+            assert_eq!(other.is_none(), full);
             let mut queue = wire.tx.tx.budget.acquire_now(usize::MAX);
             assert!(queue.is_some());
             let [encoded, woken] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
@@ -28307,14 +28326,14 @@ mod reply_order_tests {
             }));
             assert!(reply.as_mut().poll(&mut cx).is_pending());
             if line_first {
-                line = None;
+                (line, other) = (None, None);
             } else {
                 queue = None;
             }
             assert!(woken.load(Ordering::Relaxed));
             assert!(!encoded.load(Ordering::Relaxed));
             assert!(reply.as_mut().poll(&mut cx).is_ready());
-            drop((line, queue));
+            drop((line, other, queue));
             assert_eq!(wire.written_now().await, [1]);
         }
     }
@@ -28427,20 +28446,29 @@ mod reply_order_tests {
         );
     }
 
-    /// Another that is being encoded costs a reply no place in the line.
+    /// The task of the reply 3 has no worker: it is polled no second time.
     #[epics_macros_rs::epics_test]
-    async fn a_reply_is_laid_behind_the_one_being_encoded() {
+    async fn a_reply_whose_task_stands_still_keeps_no_older_one_waiting() {
         let mut wire = Wire::new(8);
-        let host = wire.tx.tx.host.clone();
-        let before = wire.read();
-        let encoding = host.replies.encoding.lock().await;
-        let (guard, tx, turn) = (wire.guard(1), wire.tx.clone(), wire.read());
-        let mut reply = Box::pin(guard.reply(&tx, turn, |_| ExecReply::done(frame(1))));
-        assert!(polled(reply.as_mut()).is_pending());
-        drop(encoding);
-        assert!(polled(reply.as_mut()).is_ready());
-        drop(before);
-        assert_eq!(wire.written_now().await, [1]);
+        let queue = wire.tx.tx.budget.acquire_now(usize::MAX);
+        assert!(queue.is_some());
+        let line = wire.fill_line();
+        let turns = [1, 2, 3].map(|id| (id, wire.read()));
+        let [mut first, mut second, mut third] = turns.map(|(id, turn)| {
+            let (guard, tx) = (wire.guard(id), wire.tx.clone());
+            Box::pin(async move {
+                let encode = move |_: &SrvTx| ExecReply::done(frame(id));
+                guard.reply(&tx, turn, encode).await
+            })
+        });
+        assert!(polled(second.as_mut()).is_pending());
+        assert!(polled(first.as_mut()).is_pending());
+        assert!(polled(third.as_mut()).is_pending());
+        drop(line);
+        for (id, older) in [(1, &mut first), (2, &mut second)] {
+            assert!(polled(older.as_mut()).is_ready());
+            assert_eq!(wire.written_now().await, [id]);
+        }
     }
 
     /// The end of its channel finds it behind another that is being encoded.
@@ -28449,7 +28477,8 @@ mod reply_order_tests {
         let mut wire = Wire::new(8);
         let host = wire.tx.tx.host.clone();
         let before = wire.read();
-        let encoding = host.replies.encoding.lock().await;
+        let encoding = host.replies.held.encoding();
+        assert!(encoding.is_some());
         let ExecRun::Promoted(end) = wire.get(1) else {
             panic!("the reply waits for the one being encoded");
         };

@@ -51,13 +51,13 @@
 #
 # A VERSION LABEL IS A CLAIM ABOUT API, so the relabel is only half the job:
 # std is compiled against the version the checkout says it is, and names the
-# libc fields of that version directly. Where the fork carries a rename that
-# no 0.2 release has published yet, the checkout must present the published
+# libc fields of that version directly. Where the pinned content carries a
+# rename newer than that version, the checkout must present the older
 # spelling or std fails on the field it cannot find. `STD_STAT_SPELLING`
 # below reads which spelling std itself uses and reconciles the checkout to
 # it — by NAME only, never by layout, since the pinned content is the one
 # that matches the BSP header — so the reconciliation retires on its own
-# once the rename ships.
+# once std uses the new names.
 #
 # Usage: scripts/libc-std-patch.sh <toolchain>
 #   Checkouts are cached under
@@ -128,7 +128,7 @@ esac
 # through `#define st_atime st_atim.tv_sec`. A macro is what Rust cannot
 # have, which is the whole of this mismatch: the pinned fork spells the
 # fields `st_atim`/`st_mtim`/`st_ctim` (27fe099a, a backport of PR #5132,
-# merged and unreleased) and std, compiled against the version this checkout
+# released in 0.2.190) and std, compiled against the version this checkout
 # is relabelled to, names `st_atime`.
 #
 # So the rewrite splits each `timespec` into its two members and pads the
@@ -156,7 +156,7 @@ RS
         -e 's/^( *)pub st_ctim: crate::timespec,$/\1pub st_ctime: crate::time_t,\n\1pub st_ctime_nsec: c_long,\n\1__pad_st_ctim: [u8; NEWLIB_TIMESPEC_PAD],/' \
         "$file"
     if grep -qE '^ *pub st_[amc]tim: crate::timespec,$' "$file"; then
-        echo "error: $file still declares the unreleased st_atim/st_mtim/st_ctim" >&2
+        echo "error: $file still declares the st_atim/st_mtim/st_ctim" >&2
         echo "       spelling after the rewrite - the struct has moved." >&2
         exit 1
     fi

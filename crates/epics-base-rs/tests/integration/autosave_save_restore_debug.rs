@@ -5,11 +5,11 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use epics_base_rs::runtime::task::sleep;
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
+
+use crate::autosave_wait;
 
 const CHILD: &str = "AUTOSAVE_SR_DEBUG_SCRIPT";
 
@@ -17,25 +17,27 @@ const DB: &str = r#"
 record(ao, "A") {}
 record(waveform, "W") { field(FTVL, "DOUBLE") field(NELM, "4") }
 record(ao, "B") {}
+record(bo, "P:DONE") {}
 "#;
 
-/// The C oracle's script, then the save task iocInit started for a few
-/// passes, in the child only.
+/// The C oracle's script, to its last line, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_debug() {
     if !own_process::is_child() {
         return;
     }
     let script = std::env::var_os(CHILD).unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     let outcome = IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder))
         .startup_script(script.to_str().unwrap())
         .run_outcome(|config| async move {
             let mgr = config.autosave_manager.unwrap();
             // The script's lines after iocInit run, and queue their ops.
             epics_base_rs::server::db_server::announce_serving("probe");
-            sleep(Duration::from_secs(3)).await;
+            autosave_wait::script_done(&config.db).await;
             mgr.shutdown();
             Ok(())
         })
@@ -69,13 +71,15 @@ fn stdout_lines(level: i32) -> Vec<String> {
          save_restoreSet_DatedBackupFiles(0)\n\
          save_restoreSet_Debug({level})\n\
          create_monitor_set(\"s.req\", 5, \"P=B\")\n\
+         wait_ops_served\n\
          iocInit\n\
          manual_save(\"s.req\")\n\
          fdbrestore(\"s.sav\")\n\
          create_monitor_set(\"s.req\", 5, \"P=B\")\n\
          remove_data_set(\"s.req\")\n\
-         epicsThreadSleep(1.5)\n\
-         create_monitor_set(\"s.req\", 5, \"P=B\")\n",
+         wait_ops_served\n\
+         create_monitor_set(\"s.req\", 5, \"P=B\")\n\
+         dbpf P:DONE 1\n",
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();

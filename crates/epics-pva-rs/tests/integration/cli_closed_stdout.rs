@@ -18,14 +18,11 @@ fn run(server: SocketAddr, bin: &str, args: &[&str]) -> (String, Option<i32>) {
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(reader);
     let out = own_process::command(bin)
+        .args(["-w", &fact_budget::FACT_BUDGET.as_secs().to_string()])
         .args(args)
         .env("EPICS_PVA_NAME_SERVERS", server.to_string())
         .env("EPICS_PVA_ADDR_LIST", "")
         .env("EPICS_PVA_AUTO_ADDR_LIST", "NO")
-        .env(
-            "EPICS_CLI_TIMEOUT",
-            fact_budget::FACT_BUDGET.as_secs().to_string(),
-        )
         .stdout(writer)
         .stderr(Stdio::piped())
         .output()

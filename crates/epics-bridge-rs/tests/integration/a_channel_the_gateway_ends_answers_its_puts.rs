@@ -1,11 +1,12 @@
-//! A client sends a put or RPC again when its channel closes ahead of the
-//! answer. A gateway that ends a channel itself, on a pvlist reload or an
+//! A pvxs client sends a put or RPC again when its channel closes ahead of
+//! the answer. A gateway that ends a channel itself, on a pvlist reload or an
 //! operator's flush or drop, has what runs upstream answered first and starts
-//! nothing more on the channel, so each put and RPC runs once.
+//! nothing more on the channel, so each put and RPC runs once. So does one
+//! whose upstream is lost while it runs: its client is told.
 #![cfg(all(feature = "pva-gateway", tokio_backend))]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{Period, Reactor};
@@ -15,13 +16,17 @@ use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
 use epics_bridge_rs::pvlist::{PvListSyntax, parse_pvlist};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::ConnectHandle;
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{
-    ChannelContext, ChannelSource, MonitorStream, OpError, PvaServer, PvaServerConfig,
+    ChannelContext, ChannelControl, ChannelSource, MonitorStream, OpError, PvaServer,
+    PvaServerConfig,
 };
 use fact_budget::FACT_BUDGET;
 use tokio::sync::oneshot;
+
+use super::pva_gateway::CuttableProxy;
 
 fn desc() -> FieldDesc {
     FieldDesc::Structure {
@@ -39,18 +44,40 @@ fn value(v: f64) -> PvField {
 /// An operation running upstream, until the test answers it.
 struct Running {
     what: String,
+    channel: ChannelControl,
     answer: oneshot::Sender<f64>,
 }
 
 /// An upstream that serves every `US:` name and runs each PUT and RPC until
 /// the test answers it.
-struct Held(mpsc::UnboundedSender<Running>);
+struct Held {
+    running: mpsc::UnboundedSender<Running>,
+    /// The channel opened last: an operation's own, as its gateway's hold of
+    /// the name is there before it.
+    newest: Mutex<Option<ChannelControl>>,
+}
 
 impl Held {
+    fn start() -> (PvaServer, mpsc::UnboundedReceiver<Running>) {
+        let (tx, running) = mpsc::unbounded_channel();
+        let held = Self {
+            running: tx,
+            newest: Mutex::default(),
+        };
+        let server = PvaServer::start(Arc::new(held), PvaServerConfig::isolated());
+        (server.expect("upstream"), running)
+    }
+
     async fn run(&self, op: &str, checked: &AccessChecked) -> Result<f64, OpError> {
         let (answer, answered) = oneshot::channel();
         let what = format!("{op} {}", checked.pv_name());
-        self.0.send(Running { what, answer }).expect("a test");
+        let channel = self.newest.lock().unwrap().clone().expect("its channel");
+        let running = Running {
+            what,
+            channel,
+            answer,
+        };
+        self.running.send(running).expect("a test");
         answered
             .await
             .map_err(|_| OpError::failed("the test is over"))
@@ -63,6 +90,9 @@ impl ChannelSource for Held {
     }
     async fn has_pv(&self, name: &[u8]) -> bool {
         name.starts_with(b"US:")
+    }
+    fn notify_channel_open(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {
+        *self.newest.lock().unwrap() = Some(channel.clone());
     }
     async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
         Some(desc())
@@ -153,11 +183,19 @@ struct Case {
 
 impl Case {
     fn new() -> Self {
-        let (tx, running) = mpsc::unbounded_channel();
-        let upstream =
-            PvaServer::start(Arc::new(Held(tx)), PvaServerConfig::isolated()).expect("upstream");
+        let (upstream, running) = Held::start();
+        let addr = upstream.tcp_addr();
+        Self::to(addr, upstream, running)
+    }
+
+    /// The gateway's upstream is reached at `addr`.
+    fn to(
+        addr: SocketAddr,
+        upstream: PvaServer,
+        running: mpsc::UnboundedReceiver<Running>,
+    ) -> Self {
         let cfg = PvaGatewayConfig {
-            upstream_client: Some(Arc::new(client(upstream.tcp_addr()))),
+            upstream_client: Some(Arc::new(client(addr))),
             server_config: PvaServerConfig::isolated(),
             cleanup_interval: Period::new(FACT_BUDGET).unwrap(),
             connect_timeout: FACT_BUDGET,
@@ -262,13 +300,23 @@ async fn a_put_or_rpc_running_upstream_runs_once() {
             assert_eq!(ran.what, format!("{op} US:OLD"), "{end:?}");
 
             case.end_and_close(end, &mut down).await;
-            let second = start(2.0);
+            let mut second = start(2.0);
             ran.answer.send(10.0).expect("the first is still running");
             let answer = first.await.unwrap();
             let own = (op == "RPC").then_some(10.0);
             assert_eq!(answer.expect("the first"), own, "{end:?} {op}");
 
-            let ran = case.next().await;
+            let ran = tokio::select! {
+                ran = case.next() => ran,
+                // An RPC opened on the old channel ahead of its end: it was
+                // sent there, and not run.
+                told = &mut second, if op == "RPC" && end == End::Reload => {
+                    let told = told.unwrap();
+                    assert!(matches!(told, Err(PvaError::Disconnected)), "{told:?}");
+                    second = start(2.0);
+                    case.next().await
+                }
+            };
             assert_eq!(ran.what, format!("{op} {}", end.then_on()), "{end:?}");
             ran.answer.send(20.0).expect("the second is still running");
             let answer = second.await.unwrap();
@@ -309,5 +357,55 @@ async fn a_put_running_on_a_held_session_is_answered() {
             "{end:?}: {second:?}"
         );
         assert!(case.running.try_recv().is_err(), "{end:?} ran again");
+    }
+}
+
+/// The client is told, by the gateway unless the loss ended its channel first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_or_rpc_whose_upstream_is_lost_runs_once() {
+    const TOLD: &str = "remote error: Error: channel disconnected after the command was sent; \
+                        it is not known whether it was executed";
+    for (op, circuit) in [("PUT", false), ("RPC", false), ("PUT", true), ("RPC", true)] {
+        let (upstream, running) = Held::start();
+        let proxy = CuttableProxy::start(upstream.tcp_addr()).await;
+        let mut case = Case::to(proxy.addr, upstream, running);
+        let ds = case.ds.clone();
+        let start = |v: f64| {
+            let ds = ds.clone();
+            tokio::spawn(async move {
+                if op == "PUT" {
+                    ds.pvput(NAME, &v.to_string()).await
+                } else {
+                    ds.pvrpc(NAME, &desc(), &value(v)).await.map(drop)
+                }
+            })
+        };
+        let first = start(1.0);
+        let lost = case.next().await;
+        assert_eq!(lost.what, format!("{op} US:OLD"));
+        if circuit {
+            proxy.cut();
+        } else {
+            lost.channel.close();
+        }
+        let told = first.await.unwrap().expect_err("nobody answered it");
+        let ended_first = circuit && matches!(told, PvaError::Disconnected);
+        assert!(ended_first || told.to_string() == TOLD, "{op}: {told}");
+
+        let mut second = start(2.0);
+        let ran = tokio::select! {
+            ran = case.next() => ran,
+            // The gateway may tell the loss before it closes the channel for
+            // it: an RPC sent in between ends with the channel.
+            told = &mut second, if op == "RPC" && circuit => {
+                let told = told.unwrap();
+                assert!(matches!(told, Err(PvaError::Disconnected)), "{told:?}");
+                second = start(2.0);
+                case.next().await
+            }
+        };
+        ran.answer.send(2.0).expect("still running");
+        second.await.unwrap().expect("the second");
+        assert!(case.running.try_recv().is_err(), "{op} ran again");
     }
 }

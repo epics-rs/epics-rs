@@ -22,16 +22,21 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, PoisonError};
 
 use crate::proto::{
     ByteOrder, Command, PvaHeader, ReadExt, WriteExt, decode_size, decode_string_bytes,
     encode_string_into, ip_from_bytes, ip_to_bytes,
 };
 
-use super::SearchContext;
+use super::search_work::{AskAgain, SEARCH_WORK_LIMIT, SearchContext};
 use super::source::DynSource;
 use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::types::RecordName;
+use futures_util::future::{BoxFuture, Shared};
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
+use tokio::sync::Semaphore;
 
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
 // tcp.rs can reuse this struct + the parser below. The fields are
@@ -183,16 +188,38 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
 /// SEARCH, as pvxs decides it (`server.cpp:654-748`, `serverchan.cpp:184-244`):
 /// the source's [`ChannelSource::claims`](super::ChannelSource::claims) is
 /// asked once for each requester and name, on the reactor the server serves
-/// on, and the server keeps nothing of it: the requester's next SEARCH asks
-/// again, as p4p's gateway claims a name only once its upstream channel is
-/// connected (`pvxs_gw.cpp:849-881`).
+/// on. A name it does not claim is left to the requester's next SEARCH, as
+/// p4p's gateway claims a name only once its upstream channel is connected
+/// (`pvxs_gw.cpp:849-881`), unless the source says when to ask it again.
 pub(crate) struct Claims {
     source: DynSource,
+    /// Places for the names kept to be asked again, of all who ask.
+    pub(crate) room: Arc<Semaphore>,
+}
+
+/// What the source said of a name.
+pub(crate) enum Claim {
+    Yes,
+    No,
+    Later(Again),
+}
+
+/// Gives `true` once the source is to be asked again.
+pub(crate) type Again = Shared<BoxFuture<'static, bool>>;
+
+/// A name of a SEARCH its source is to be asked `again` for.
+pub(crate) struct Open {
+    pub(crate) cid: u32,
+    pub(crate) name: RecordName,
+    pub(crate) again: Again,
 }
 
 impl Claims {
     pub(crate) fn new(source: DynSource) -> Self {
-        Self { source }
+        Self {
+            source,
+            room: Arc::new(Semaphore::new(SEARCH_WORK_LIMIT)),
+        }
     }
 
     #[cfg(tokio_backend)]
@@ -200,26 +227,57 @@ impl Claims {
         &self.source
     }
 
-    /// The CIDs of `req` claimed for `requester` now, in request order, with
-    /// what the answers leave behind spawned on `reactor`. A name listed
-    /// under several CIDs is asked once, for all of them.
+    /// The CIDs of `req` claimed for `requester` now, in request order.
     pub(crate) fn of(
         &self,
         req: &SearchRequest,
         requester: SocketAddr,
         reactor: &Reactor,
     ) -> Vec<u32> {
-        let search = SearchContext::new(requester, reactor);
-        let mut decided: HashMap<&RecordName, bool> = HashMap::new();
-        req.queries
-            .iter()
-            .filter(|(_, name)| {
-                *decided
-                    .entry(name)
-                    .or_insert_with(|| self.source.claims(name, &search))
-            })
-            .map(|(cid, _)| *cid)
-            .collect()
+        self.decide(req, requester, reactor).0
+    }
+
+    /// The CIDs of `req` claimed for `requester` now, in request order, and
+    /// the names left open, with what the answers leave behind spawned on
+    /// `reactor`. A name listed under several CIDs is asked once, for all of
+    /// them.
+    pub(crate) fn decide(
+        &self,
+        req: &SearchRequest,
+        requester: SocketAddr,
+        reactor: &Reactor,
+    ) -> (Vec<u32>, Vec<Open>) {
+        let mut decided: HashMap<&RecordName, Claim> = HashMap::new();
+        let (mut claimed, mut open) = (Vec::new(), Vec::new());
+        for &(cid, ref name) in &req.queries {
+            let claim = decided.entry(name);
+            match claim.or_insert_with(|| self.ask(name, requester, reactor)) {
+                Claim::Yes => claimed.push(cid),
+                Claim::No => {}
+                Claim::Later(again) => open.push(Open {
+                    cid,
+                    name: name.clone(),
+                    again: again.clone(),
+                }),
+            }
+        }
+        (claimed, open)
+    }
+
+    pub(crate) fn ask(&self, name: &[u8], requester: SocketAddr, reactor: &Reactor) -> Claim {
+        let again = AskAgain::default();
+        let mut search = SearchContext::new(requester, reactor);
+        search.again = Some(&again);
+        if self.source.claims(name, &search) {
+            return Claim::Yes;
+        }
+        let again = again.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if again.is_empty() {
+            return Claim::No;
+        }
+        let again: FuturesUnordered<_> = again.into_iter().collect();
+        let again = async move { again.any(std::future::ready).await };
+        Claim::Later(again.boxed().shared())
     }
 }
 
@@ -329,16 +387,36 @@ pub(crate) mod held {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Claims every name: one starting "HOLD:" once `release` holds true, any
-    /// other at once. Counts each name's asks, and the asks still waiting.
+    /// Claims every name: one starting "HOLD:" once `release` holds true, one
+    /// starting "LATER:" once `known` holds true for it, any other at once. A
+    /// "LATER:" name `known` does not hold is to be asked again when `known`
+    /// changes, and one starting "READY:" at once, each time; one starting
+    /// "GONE:" is given up at once, and for one starting "PANIC:" that panics.
+    /// Counts each name's asks, and the asks still waiting.
     #[derive(Default)]
     pub(crate) struct HeldSource {
         pub(crate) release: tokio::sync::watch::Sender<bool>,
+        pub(crate) known: tokio::sync::watch::Sender<HashMap<Vec<u8>, bool>>,
         asks: Mutex<HashMap<Vec<u8>, usize>>,
+        panics: bool,
         waiting: Arc<AtomicUsize>,
+        at_ask: Mutex<HashMap<Vec<u8>, Box<dyn FnOnce() + Send>>>,
     }
 
     impl HeldSource {
+        /// One that panics as for "PANIC:" whatever the name.
+        pub(crate) fn panicking() -> Self {
+            Self {
+                panics: true,
+                ..Self::default()
+            }
+        }
+
+        /// Run `then` in the next ask for `name`, one starting "LATER:".
+        pub(crate) fn at_ask(&self, name: &[u8], then: impl FnOnce() + Send + 'static) {
+            self.at_ask.lock().insert(name.to_vec(), Box::new(then));
+        }
+
         pub(crate) fn asks(&self, prefix: &[u8]) -> usize {
             let asks = self.asks.lock();
             asks.iter()
@@ -349,6 +427,13 @@ pub(crate) mod held {
 
         pub(crate) fn waiting(&self) -> usize {
             self.waiting.load(Ordering::Relaxed)
+        }
+
+        /// What became of looking `names` up.
+        pub(crate) fn looked_up(&self, names: &[&str], found: bool) {
+            self.known.send_modify(|known| {
+                known.extend(names.iter().map(|name| (name.as_bytes().to_vec(), found)));
+            });
         }
     }
 
@@ -371,6 +456,38 @@ pub(crate) mod held {
     impl ChannelSource for HeldSource {
         fn list_pvs(&self) -> Vec<RecordName> {
             Vec::new()
+        }
+        fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
+            let ready = name.starts_with(b"READY:");
+            if ready || name.starts_with(b"GONE:") {
+                *self.asks.lock().entry(name.to_vec()).or_default() += 1;
+                search.ask_again(std::future::ready(ready));
+                return false;
+            }
+            if self.panics || name.starts_with(b"PANIC:") {
+                let waiting = Waiting::new(&self.waiting);
+                search.ask_again(async move {
+                    let _waiting = waiting;
+                    panic!("the source's own fault")
+                });
+                return false;
+            }
+            if !name.starts_with(b"LATER:") {
+                let mut answer = std::pin::pin!(self.searchable_from(name, search.requester()));
+                return crate::server_native::search_work::poll_now(&mut answer)
+                    == std::task::Poll::Ready(true);
+            }
+            *self.asks.lock().entry(name.to_vec()).or_default() += 1;
+            let then = self.at_ask.lock().remove(name);
+            if let Some(then) = then {
+                then();
+            }
+            let mut known = self.known.subscribe();
+            let found = known.borrow_and_update().get(name).copied();
+            if found.is_none() {
+                search.ask_again(async move { known.changed().await.is_ok() });
+            }
+            found == Some(true)
         }
         async fn has_pv(&self, _name: &[u8]) -> bool {
             false

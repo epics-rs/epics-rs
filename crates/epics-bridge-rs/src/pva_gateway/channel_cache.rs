@@ -1432,7 +1432,7 @@ enum Link {
 
 /// A hold's [`Link`], which its connect's callbacks move and admission waits
 /// on.
-struct HoldLink {
+pub(super) struct HoldLink {
     link: parking_lot::Mutex<Link>,
     /// Pulsed at each change of `link`.
     changed: Notify,
@@ -1497,6 +1497,16 @@ impl HoldLink {
             self.changed.notify_waiters();
         }
         changed
+    }
+
+    pub(super) fn is_up(&self) -> bool {
+        matches!(self.get(), Link::Up)
+    }
+
+    /// Once the hold is connected, or `false` once it never will be.
+    pub(super) async fn comes_up(self: Arc<Self>) -> bool {
+        let settled = |link| matches!(link, Link::Up | Link::Failed | Link::Ended);
+        matches!(self.wait_for(settled).await, Link::Up)
     }
 
     /// The first link `done` accepts.
@@ -3041,22 +3051,25 @@ impl ChannelCache {
         Some(Ok(link))
     }
 
-    /// Hold `upstream`'s channel — opening it on first ask — and whether it
-    /// is connected now, as p4p's `GWSource::test` creates or unmarks its
-    /// upstream under its source's lock and answers its connection state
-    /// (`pvxs_gw.cpp:849-881`).
-    pub(crate) fn searched(&self, upstream: &str) -> bool {
-        match self.hold(upstream) {
-            Ok(link) => matches!(link.get(), Link::Up),
-            Err(refused) => {
+    /// Hold `upstream`'s channel, opening it on first ask, as p4p's
+    /// `GWSource::test` creates or unmarks its upstream under its source's
+    /// lock and answers its connection state (`pvxs_gw.cpp:849-881`); `None`
+    /// when the cache takes no hold.
+    pub(super) fn search(&self, upstream: &str) -> Option<Arc<HoldLink>> {
+        self.hold(upstream)
+            .inspect_err(|refused| {
                 tracing::debug!(
                     pv = %upstream,
                     error = %refused,
                     "pva-gateway: not holding a searched name"
                 );
-                false
-            }
-        }
+            })
+            .ok()
+    }
+
+    #[cfg(test)]
+    fn searched(&self, upstream: &str) -> bool {
+        self.search(upstream).is_some_and(|link| link.is_up())
     }
 
     /// Whether `upstream`'s channel is held and connected now, holding and
@@ -7166,6 +7179,31 @@ mod tests {
             cache.cleanup_tick_for_test().await;
         }
         assert_eq!(cache.entry_count().await, 0, "an unwanted hold stayed");
+    }
+
+    /// A search waiting for its hold to connect does not keep the hold: the
+    /// sweeps drop it, and the wait ends.
+    #[epics_base_rs::epics_test]
+    async fn a_hold_swept_away_never_comes_up() {
+        use fact_budget::FACT_BUDGET;
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(FACT_BUDGET).unwrap(),
+        );
+        let comes_up = cache.search("US:NONE").expect("held").comes_up();
+        for _ in 0..2 {
+            cache.cleanup_tick_for_test().await;
+        }
+        assert_eq!(cache.entry_count().await, 0, "the wait kept the hold");
+        let up = epics_base_rs::runtime::task::timeout(FACT_BUDGET, comes_up);
+        assert!(!up.await.expect("the wait ends with the hold"));
     }
 
     /// Nothing under the cache's lock spawns a task: a search's and an

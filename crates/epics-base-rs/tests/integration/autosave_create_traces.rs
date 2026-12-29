@@ -4,12 +4,15 @@
 //! none. The expected lines are the C oracle IOC's for the same script.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_CREATE_TRACES_DIR";
+
+const DB: &str = "record(ao, \"A\") {}\nrecord(bo, \"P:DONE\") {}\n";
 
 #[epics_macros_rs::epics_test]
 async fn child_ioc() {
@@ -19,13 +22,15 @@ async fn child_ioc() {
     let dir = std::env::var_os(CHILD)
         .map(std::path::PathBuf::from)
         .unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     let outcome = IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder))
         .startup_script(dir.join("st.cmd").to_str().unwrap())
         .run_outcome(|config| async move {
             epics_base_rs::server::db_server::announce_serving("probe");
-            epics_base_rs::runtime::task::sleep(Duration::from_secs(2)).await;
+            autosave_wait::script_done(&config.db).await;
             if let Some(mgr) = config.autosave_manager {
                 mgr.shutdown();
             }
@@ -42,7 +47,7 @@ async fn child_ioc() {
 fn a_create_traces_the_save_file_then_its_macrostring() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    std::fs::write(d.join("a.db"), "record(ao, \"A\") {}\n").unwrap();
+    std::fs::write(d.join("a.db"), DB).unwrap();
     for req in ["s.req", "t.req", "u.req"] {
         std::fs::write(d.join(req), "A\nfile i.req\n").unwrap();
     }
@@ -62,8 +67,9 @@ fn a_create_traces_the_save_file_then_its_macrostring() {
          iocInit\n\
          echo ==reload\n\
          reload_manual_set(\"s.req\", \"\")\n\
-         epicsThreadSleep(1)\n\
-         echo ==end\n",
+         wait_ops_served\n\
+         echo ==end\n\
+         dbpf P:DONE 1\n",
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();
@@ -120,7 +126,7 @@ fn a_create_traces_the_save_file_then_its_macrostring() {
 fn a_macrostring_with_no_definition_traces_a_null_first_pair() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    std::fs::write(d.join("a.db"), "record(ao, \"A\") {}\n").unwrap();
+    std::fs::write(d.join("a.db"), DB).unwrap();
     std::fs::write(d.join("s.req"), "A\n").unwrap();
     let script = format!(
         "dbLoadRecords(\"{d}/a.db\")\n\
@@ -129,7 +135,8 @@ fn a_macrostring_with_no_definition_traces_a_null_first_pair() {
          save_restoreSet_Debug(6)\n\
          create_manual_set(\"s.req\", \",\")\n\
          save_restoreSet_Debug(0)\n\
-         iocInit\n",
+         iocInit\n\
+         dbpf P:DONE 1\n",
         d = d.display()
     );
     std::fs::write(d.join("st.cmd"), script).unwrap();

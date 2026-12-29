@@ -2,7 +2,6 @@
 //! closes the IP socket whatever addr the user carries (drvAsynIPPort.c:611),
 //! and the next connect opens a new circuit.
 
-use std::io::Read;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -28,18 +27,12 @@ fn an_addr_zero_disconnect_closes_the_socket() {
     let wait = Duration::from_secs(5);
 
     handle.connect_addr_blocking(0).unwrap();
-    let mut first = circuits
+    let first = circuits
         .recv_timeout(wait)
         .expect("connect opens a circuit");
 
     handle.disconnect_addr_blocking(0).unwrap();
-    first.set_read_timeout(Some(wait)).unwrap();
-    let mut sink = [0u8; 1];
-    assert_eq!(
-        first.read(&mut sink).unwrap(),
-        0,
-        "an addr-0 disconnect must close the socket"
-    );
+    fact_budget::assert_sent_then_closed(&first, b"");
 
     handle.connect_addr_blocking(0).unwrap();
     circuits

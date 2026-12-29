@@ -2,22 +2,26 @@
 //!
 //! pvxs asks a source once per SEARCH and takes its answer on the spot
 //! (`onSearch`, `server.cpp:654-748`). A source whose answer needs async work
-//! starts it and answers a later SEARCH from what it found, as p4p's gateway
-//! opens an upstream channel a later search finds connected
-//! (`GWSource::test`, `pvxs_gw.cpp:849-881`). That work runs on the reactor
-//! the server serves on, which the SEARCH hands the source in its
-//! [`SearchContext`]; [`SearchWork`] bounds work that has no time bound of
-//! its own.
+//! starts it, as p4p's gateway opens an upstream channel a later search finds
+//! connected (`GWSource::test`, `pvxs_gw.cpp:849-881`), and says with
+//! [`SearchContext::ask_again`] when to be asked again for the same SEARCH.
+//! That work runs on the reactor the server serves on, which the SEARCH hands
+//! the source in its [`SearchContext`]; [`SearchWork`] bounds work that has no
+//! time bound of its own.
 
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::Reactor;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+
+use super::source::contained_future;
 
 /// One SEARCH as a source is asked it: who asks, and the reactor the server
 /// serves on, where what the SEARCH leaves runs.
@@ -25,14 +29,35 @@ use epics_base_rs::runtime::task::Reactor;
 pub struct SearchContext<'a> {
     requester: SocketAddr,
     reactor: &'a Reactor,
+    pub(super) again: Option<&'a AskAgain>,
 }
+
+/// What the sources asked for one name gave [`SearchContext::ask_again`].
+pub(crate) type AskAgain = Mutex<Vec<BoxFuture<'static, bool>>>;
 
 impl<'a> SearchContext<'a> {
     /// `requester` is the SEARCH's resolved reply destination for UDP and the
     /// established peer for a TCP circuit, as pvxs fills `Search::source`
     /// (`server.cpp:674-704`, `serverchan.cpp:197-222`).
     pub fn new(requester: SocketAddr, reactor: &'a Reactor) -> Self {
-        Self { requester, reactor }
+        Self {
+            requester,
+            reactor,
+            again: None,
+        }
+    }
+
+    /// Have the server ask [`claims`](super::ChannelSource::claims) for this
+    /// SEARCH's name once more when `when` gives `true`, and answer the SEARCH
+    /// if the name is claimed then; at `false` no answer is to come. Without
+    /// it a name not claimed is left to the requester's next SEARCH, and so is
+    /// one [`SEARCH_WORK_TIME_LIMIT`] after its SEARCH, or past the
+    /// [`SEARCH_WORK_LIMIT`] names a server waits for at once.
+    pub fn ask_again<F: Future<Output = bool> + Send + 'static>(&self, when: F) {
+        if let Some(again) = self.again {
+            let mut again = again.lock().unwrap_or_else(PoisonError::into_inner);
+            again.push(contained_future::<F, _>("ask_again", b"", when).boxed());
+        }
     }
 
     pub fn requester(&self) -> SocketAddr {

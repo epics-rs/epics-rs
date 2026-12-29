@@ -74,8 +74,8 @@ fn strip_colour(text: &str) -> String {
 }
 
 /// softioc-rs run on `st.cmd` in a directory holding `files`: its stdout
-/// and its colour-stripped stderr. A port taken before the IOC bound it is
-/// drawn again.
+/// and its colour-stripped stderr but for the waits of its exit. A port taken
+/// before the IOC bound it is drawn again.
 fn softioc(files: &[(&str, &str)]) -> (String, String) {
     named_port::on_a_named_port(|port| softioc_on(files, port)).1
 }
@@ -100,7 +100,7 @@ fn softioc_on(files: &[(&str, &str)], port: u16) -> Option<(String, String)> {
     (!named_port::verdict::rs_ioc_port_was_taken(&stderr, port)).then(|| {
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
-            strip_colour(&stderr),
+            own_process::without_exit_waits(&strip_colour(&stderr)),
         )
     })
 }

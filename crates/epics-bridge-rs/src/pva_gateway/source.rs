@@ -33,7 +33,7 @@ use epics_base_rs::server::access_security::{AccessSecurityConfig, AcfPairCell, 
 #[cfg(test)]
 use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
-use epics_pva_rs::client_native::ops_v2::{PutError, PutSession, RpcArg, RpcError};
+use epics_pva_rs::client_native::ops_v2::{CommandError, PutError, PutSession, RpcArg};
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::{PvRequest, PvRequestBuilder};
@@ -685,8 +685,8 @@ enum Searched<'a> {
 }
 
 /// A source's searches on its [`SearchLane`]: the pvlist's match of the
-/// name, then the hold of the upstream channel the match admits, as the
-/// requester's next SEARCH would make it, in the order p4p's `testChannel`
+/// name, then the hold of the upstream channel the match admits, whatever
+/// became of the search meanwhile, in the order p4p's `testChannel`
 /// matches and then tests (`p4p/gw.py:370-380`). The hold is made by a task
 /// on the cache's reactor, never on the lane's thread: a thread the busy
 /// workers can keep off the CPU must not hold the lock every admission and
@@ -711,7 +711,7 @@ impl LaneSearch for LaneHold {
         if let Some(upstream) = upstream.filter(|_| self.policy.publisher.is_served()) {
             let (cache, upstream) = (Arc::clone(&self.cache), upstream.into_owned());
             self.cache.reactor().spawn(async move {
-                cache.searched(&upstream);
+                cache.search(&upstream);
             });
         }
     }
@@ -732,10 +732,11 @@ impl LaneSearch for LaneHold {
 ///
 /// Anything else (a timeout, a dropped circuit, a decode error) is OUR
 /// failure, not a forwarded one, and is authored here as a local error.
-pub(super) fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
-    match e {
-        epics_pva_rs::error::PvaError::RemoteError(status) => OpError::remote(status),
-        other => OpError::failed(other.to_string()),
+pub(super) fn upstream_op_error<E: std::fmt::Display + Into<PvaError>>(e: E) -> OpError {
+    let text = e.to_string();
+    match e.into() {
+        PvaError::RemoteError(status) => OpError::remote(status),
+        _ => OpError::failed(text),
     }
 }
 
@@ -1625,8 +1626,8 @@ impl GatewayChannelSource {
     /// One upstream RPC under the peer's own identity, or as anonymous,
     /// limited by [`Self::rpc_timeout`] alone. The policy in force as the
     /// argument is sent decides whether and where it goes; one that was sent
-    /// is not taken back. A lost channel has it opened and sent again, as
-    /// pvxs re-queues its one-call RPC, and each sending asks the policy.
+    /// is not taken back, nor sent again: only a channel lost before that has
+    /// the call opened anew, and the policy asked anew.
     async fn forward_rpc(
         &self,
         checked: AccessChecked,
@@ -1650,11 +1651,8 @@ impl GatewayChannelSource {
                 };
                 let op = self.policy.follow(&mut call, opened).await?;
                 match op.execute(RpcArg::Typed { desc, value }).await {
-                    Err(
-                        RpcError::NotSent(PvaError::Disconnected)
-                        | RpcError::Sent(PvaError::Disconnected),
-                    ) => {}
-                    answer => return answer.map_err(|e| upstream_op_error(e.into())),
+                    Err(CommandError::NotSent(PvaError::Disconnected)) => {}
+                    answer => return answer.map_err(upstream_op_error),
                 }
             }
         };
@@ -2010,7 +2008,7 @@ impl GatewayPutSink {
         if let Err(PutError::NotSent(_) | PutError::Sent(PvaError::Disconnected)) = &result {
             self.session = None;
         }
-        result.map_err(|e| upstream_op_error(e.into()))
+        result.map_err(upstream_op_error)
     }
 
     /// Sends `call`, the put of the leaves `changed` marks in `delta`. A put
@@ -2298,17 +2296,26 @@ impl ChannelSource for GatewayChannelSource {
     /// Answered at once, as p4p's `GWSource::test` answers
     /// (`pvxs_gw.cpp:849-881`): found when the pvlist has decided `name` for
     /// the requester and its upstream channel, held from this search on, is
-    /// connected. A name the pvlist has not decided is left to its
-    /// `SearchLane`, whatever becomes of this search: matched there, and
-    /// its upstream channel held there if the match admits it, for the
-    /// requester's next SEARCH.
+    /// connected, and asked again when that channel connects. A name the
+    /// pvlist has not decided is left to its `SearchLane`, whatever becomes
+    /// of this search: matched there, and its upstream channel held there if
+    /// the match admits it, and asked again after the match.
     fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
         let host = PolicyHost::from_peer(search.requester());
         match self.policy.searched(name, &host) {
-            Searched::Upstream(upstream) => self.cache.searched(&upstream),
+            Searched::Upstream(upstream) => self.cache.search(&upstream).is_some_and(|link| {
+                let up = link.is_up();
+                if !up {
+                    search.ask_again(link.comes_up());
+                }
+                up
+            }),
             Searched::Refused => false,
             Searched::Undecided => {
-                self.policy.matching.search(&self.searching, name, host);
+                let matched = self.policy.matching.search(&self.searching, name, host);
+                if let Some(matched) = matched {
+                    search.ask_again(matched);
+                }
                 false
             }
         }
@@ -3247,7 +3254,8 @@ mod tests {
     /// A GET, a PUT, an RPC and a put on a held session that reach a channel
     /// a reload moved, ahead of the reload's own close: the channel ends
     /// instead of running them with the old PV's type, so the client's next
-    /// channel gives each the new PV's, once, and the held put runs nowhere.
+    /// channel gives the GET and the PUT the new PV's, once, and the RPC and
+    /// the held put, sent already, run nowhere.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream() {
@@ -3320,6 +3328,9 @@ mod tests {
                 "PUT" => ds.pvput("GW:N", "text").await.expect("a put"),
                 "RPC" => {
                     let (desc, arg) = typed(ScalarType::Double, ScalarValue::Double(3.0));
+                    let ended = ds.pvrpc("GW:N", &desc, &arg).await;
+                    assert!(matches!(ended, Err(PvaError::Disconnected)), "{ended:?}");
+                    assert!(ran.lock().is_empty());
                     let reply = ds.pvrpc("GW:N", &desc, &arg).await.expect("an RPC");
                     assert_eq!(value_in(reply.into_value().unwrap().1), new);
                 }
@@ -4712,32 +4723,6 @@ ASG(LOCKED) {
         }
     }
 
-    /// An RPC whose upstream is lost while it runs there is sent again only
-    /// while the policy lets it go.
-    #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_lost_rpc_the_acf_refuses_by_then_is_not_sent_again() {
-        let (upstream, us, mut src) = late_ops(0);
-        let log = tempfile::NamedTempFile::new().unwrap();
-        Reloaded::before(&mut src, "SLOW", log.path()).await;
-        let ctx = make_ctx("h", "alice", "ca");
-        let checked = check(&src, "GW", &ctx).await;
-        let src = Arc::new(src);
-        let call = tokio::spawn({
-            let src = src.clone();
-            async move { Sent::Rpc.through(&src, checked, ctx).await }
-        });
-        upstream.asked_reaches(1).await;
-        Reloaded::Ungranted.reload(&src).await;
-        drop(us);
-        let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, call)
-            .await
-            .expect("the RPC still waits")
-            .unwrap();
-        let refused = ended.expect_err("the ACF refuses it");
-        assert_eq!(refused.kind, OpErrorKind::Denied, "{refused:?}");
-    }
-
     /// A put that waits for the answer an earlier, given-up put on its op
     /// left there goes by the policy in force once its turn comes.
     #[cfg(tokio_backend)]
@@ -6083,16 +6068,11 @@ ASG(LOCKED) {
         }
     }
 
-    /// One must-reply SEARCH of `name` from `sock` to the server listening
-    /// on UDP `port`: whether the reply claims the name.
+    /// The next SEARCH reply at `sock`: its sequence number and whether it
+    /// claims the name.
     #[cfg(tokio_backend)]
-    async fn search_claims(sock: &tokio::net::UdpSocket, port: u16, seq: u32, name: &str) -> bool {
+    async fn search_reply(sock: &tokio::net::UdpSocket) -> (u32, bool) {
         use epics_pva_rs::decode::{decode_search_response, try_parse_frame};
-        let reply_port = sock.local_addr().unwrap().port();
-        let mut search = epics_pva_rs::codec::PvaCodec { big_endian: false }
-            .build_search(seq, 7, name, [0; 4], reply_port, true);
-        search[12] |= 0x01;
-        sock.send_to(&search, ("127.0.0.1", port)).await.unwrap();
         let mut buf = [0u8; 1500];
         let n =
             epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, sock.recv(&mut buf))
@@ -6100,7 +6080,22 @@ ASG(LOCKED) {
                 .expect("the SEARCH went unanswered")
                 .unwrap();
         let (frame, _) = try_parse_frame(&buf[..n]).unwrap().unwrap();
-        decode_search_response(&frame).unwrap().cids == [7]
+        let reply = decode_search_response(&frame).unwrap();
+        (reply.seq, reply.cids == [7])
+    }
+
+    /// One must-reply SEARCH of `name` from `sock` to the server listening
+    /// on UDP `port`: whether the reply claims the name.
+    #[cfg(tokio_backend)]
+    async fn search_claims(sock: &tokio::net::UdpSocket, port: u16, seq: u32, name: &str) -> bool {
+        let reply_port = sock.local_addr().unwrap().port();
+        let mut search = epics_pva_rs::codec::PvaCodec { big_endian: false }
+            .build_search(seq, 7, name, [0; 4], reply_port, true);
+        search[12] |= 0x01;
+        sock.send_to(&search, ("127.0.0.1", port)).await.unwrap();
+        let (to, claims) = search_reply(sock).await;
+        assert_eq!(to, seq, "an earlier SEARCH was answered, claimed: {claims}");
+        claims
     }
 
     /// A gateway serving `pvlist` over an upstream of `name`, a requester's
@@ -6158,38 +6153,19 @@ ASG(LOCKED) {
         assert!(!search_claims(&sock, port, seq, "US:A").await);
     }
 
-    /// The first SEARCH after a reload allowing a name looks it up on the
-    /// new list, though a lookup on the old one was in flight, and a later
-    /// one claims it.
+    /// A SEARCH whose lookup waits as a reload allows its name is answered
+    /// from the new list.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_search_after_a_reload_allowing_its_name_looks_it_up_afresh() {
+    async fn a_reload_allowing_a_name_answers_the_search_waiting_for_it() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let (src, _upstream, gateway, sock, lane) =
+        let (src, _upstream, _gateway, sock, lane) =
             search_waiting_on_the_lane("US:B", ".* ALLOW\nUS:B DENY\n").await;
-        let allowing = pvlist(".* ALLOW\n");
-        src.server_policy().store(None, allowing.clone()).await;
+        src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
         drop(lane);
-
-        let (allowing, port) = (allowing.unwrap(), gateway.config().udp_port);
-        assert!(!search_claims(&sock, port, 2, "US:B").await);
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while allowing.decided(b"US:B", None).is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the SEARCH after the reload looked the name up on the new list");
-        let mut seq = 3;
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-            while !search_claims(&sock, port, seq, "US:B").await {
-                seq += 1;
-            }
-        })
-        .await
-        .expect("a SEARCH claims the newly allowed name");
+        assert_eq!(search_reply(&sock).await, (1, true));
     }
 
     /// A reload that allows a name the old list had decided to refuse
@@ -7606,27 +7582,19 @@ ASG(DEFAULT) {
             assert_eq!(upstream.creates.lock().get("US:1"), Some(&1));
         }
 
-        /// One SEARCH round, which the gateway server answers "not found" and
-        /// drops, leaves its name matched and its upstream channel held: one
-        /// retry, once that channel connected, is answered from it, and the
-        /// upstream sees one CREATE_CHANNEL.
+        /// One SEARCH of a name the gateway does not hold is answered "not
+        /// found" at once and found when its upstream channel connected,
+        /// which the upstream sees one CREATE_CHANNEL of.
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn one_search_round_and_one_retry_find_a_name() {
+        async fn one_search_finds_a_name() {
             let (src, upstream, _server) = gateway().await;
             let src = Arc::new(src);
             let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let port = gateway.config().udp_port;
             assert!(!search_claims(&sock, port, 1, "US:0").await);
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                while src.cache.held_up("US:0") != Some(true) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the first SEARCH's match held and connected its upstream channel");
-            assert!(search_claims(&sock, port, 2, "US:0").await);
+            assert_eq!(search_reply(&sock).await, (1, true));
             assert_eq!(upstream.creates.lock().get("US:0"), Some(&1));
         }
     }

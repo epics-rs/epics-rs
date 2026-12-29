@@ -56,6 +56,11 @@ impl Far {
 impl Scene {
     /// In Auto, at the energy of 10.5 degrees.
     async fn far(&self, ports: [u16; 2]) -> Far {
+        self.in_auto(self.started(ports).await).await
+    }
+
+    /// The program is started, and nothing is typed yet.
+    async fn started(&self, ports: [u16; 2]) -> Far {
         let (builder, sims) = with_motors(IocBuilder::new(), &self.axes);
         self.beside(builder, crate::guarded_motor::client(), sims, ports)
             .await
@@ -65,7 +70,8 @@ impl Scene {
     async fn motors_near(&self, ports: [u16; 2]) -> Far {
         let (client, sims) = with_motors(crate::guarded_motor::client(), &self.axes);
         let (records, _) = with_motors(IocBuilder::new(), &[]);
-        self.beside(records, client, sims, ports).await
+        self.in_auto(self.beside(records, client, sims, ports).await)
+            .await
     }
 
     async fn beside(
@@ -94,9 +100,6 @@ impl Scene {
             tid,
             _scans: vec![scan, running],
         };
-        self.auto(&r).await;
-        self.request(&r, 10.5).await;
-        self.ends_there(&r, 10.5).await;
         Far {
             r,
             line,
@@ -105,11 +108,54 @@ impl Scene {
         }
     }
 
+    async fn in_auto(&self, far: Far) -> Far {
+        self.auto(&far.r).await;
+        self.request(&far.r, 10.5).await;
+        self.ends_there(&far.r, 10.5).await;
+        far
+    }
+
     async fn ends_there(&self, r: &Rig, degrees: f64) {
         r.until("the move over", |r| (self.at(r) - degrees).abs() < 1e-3)
             .await;
         r.rests().await;
         self.there(r, degrees);
+    }
+
+    /// An energy typed as soon as the program shows something stays, and Put
+    /// moves there.
+    async fn an_energy_at_the_start(self, ports: [u16; 2]) {
+        let far = self.started(ports).await;
+        let r = &far.r;
+        r.until("a readback shown", |r| r.f(r.prog.e_rdbk) > 0.0)
+            .await;
+        let mut typed = None;
+        for (later, e) in [(200, 11.8), (400, 11.9), (350, 12.0)] {
+            // not-a-wait: how far behind the start it is typed.
+            task::sleep(Duration::from_millis(later)).await;
+            if let Some(typed) = typed.replace(e) {
+                assert_eq!(r.f(r.prog.e), typed, "{}", r.shown());
+            }
+            r.put(r.prog.e, e).await;
+        }
+        r.idle().await;
+        assert_eq!(r.f(r.prog.e), 12.0, "{}", r.shown());
+        r.put(r.prog.put, 1.0).await;
+        self.ends_there(r, 9.4829).await;
+    }
+
+    /// The start is no cut: Put behind the first energy shown moves.
+    async fn a_put_at_the_start(self, ports: [u16; 2]) {
+        let far = self.started(ports).await;
+        let r = &far.r;
+        r.until("the energy shown", |r| {
+            let at = r.f(r.prog.e_rdbk);
+            at > 0.0 && (r.f(r.prog.e) / at - 1.0).abs() < 1e-3
+        })
+        .await;
+        self.request(r, 10.6).await;
+        r.put(r.prog.put, 1.0).await;
+        self.ends_there(r, 10.6).await;
     }
 
     /// What is shown is as before the cut, and nothing moved.
@@ -238,6 +284,24 @@ impl Scene {
         self.ends_there(r, 10.6).await;
     }
 
+    /// No motor starts either when the name comes back behind the energy.
+    async fn an_energy_in_the_cut_before_the_name(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        far.line.late(r.prog.name, Duration::from_millis(400));
+        let mut starts = Stops::starts(r).await;
+        far.cut(async |r| self.request(r, 10.6).await).await;
+        r.until("told", |r| r.s(r.prog.msg1) == LOST_LINE).await;
+        r.moving_ends().await;
+        r.idle().await;
+        assert_eq!(
+            starts.so_far(),
+            vec![0; r.prog.motors.len()],
+            "{}",
+            r.shown()
+        );
+    }
+
     /// Put, whose 0 is lost, moves once: not again with what is typed later.
     async fn a_put_not_taken_back(self, ports: [u16; 2]) {
         let far = self.far(ports).await;
@@ -255,13 +319,48 @@ impl Scene {
         self.ends_there(r, 10.7).await;
     }
 
-    /// A tweak whose button's 0 is lost is one tweak.
-    async fn a_tweak_not_taken_back(self, ports: [u16; 2]) {
-        let (step, unit, up) = match self.prog.e {
+    /// The same when no look of the program falls into the cut.
+    async fn a_put_not_taken_back_unseen(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.ready(0.0).await;
+        self.request(r, 10.6).await;
+        far.line.blink_at_a_put_of(r.prog.put);
+        r.put(r.prog.put, 1.0).await;
+        r.until("Put taken back", |r| r.f(r.prog.put) == 0.0).await;
+        self.ends_there(r, 10.6).await;
+        self.request(r, 10.7).await;
+        r.idle().await;
+        r.put(r.prog.put, 1.0).await;
+        self.ends_there(r, 10.7).await;
+    }
+
+    /// And in a second such cut, as the program puts the lost 0 again.
+    async fn a_put_twice_not_taken_back_unseen(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.ready(0.0).await;
+        self.request(r, 10.6).await;
+        far.line.blink_at_a_put_of(r.prog.put);
+        r.put(r.prog.put, 1.0).await;
+        r.until("in the move", |r| self.at(r) > 10.52).await;
+        far.line.blink_at_a_put_of(r.prog.put);
+        self.ends_there(r, 10.6).await;
+        r.until("Put taken back", |r| r.f(r.prog.put) == 0.0).await;
+    }
+
+    /// The energy's step, its unit and its button.
+    fn tweak(&self) -> (&'static str, f64, &'static str) {
+        match self.prog.e {
             "M:BraggEAO" => ("M:BraggETweakAI", 1.0, "M:BraggEIncBO"),
             "M:ml_monoE" => ("M:ml_monoETweak", 1.0, "M:ml_monoEInc"),
             _ => ("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO"),
-        };
+        }
+    }
+
+    /// A tweak whose button's 0 is lost is one tweak.
+    async fn a_tweak_not_taken_back(self, ports: [u16; 2]) {
+        let (step, unit, up) = self.tweak();
         let far = self.far(ports).await;
         let r = &far.r;
         let e = [10.4, 10.3].map(|degrees| self.energy(r, degrees));
@@ -276,6 +375,22 @@ impl Scene {
         r.idle().await;
         assert!(r.f(r.prog.e) < e[0] + 1e-3, "{}", r.shown());
         assert!(self.at(r) > 10.4 - 1e-3, "{}", r.shown());
+    }
+
+    /// The same when no look of the program falls into the cut.
+    async fn a_tweak_not_taken_back_unseen(self, ports: [u16; 2]) {
+        let (step, unit, up) = self.tweak();
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let by = self.energy(r, 10.4) - r.f(r.prog.e);
+        r.put(step, by * unit).await;
+        r.idle().await;
+        far.line.blink_at_a_put_of(up);
+        r.put(up, 1.0).await;
+        r.until("the button back", |r| r.f(up) == 0.0).await;
+        self.ends_there(r, 10.4).await;
+        r.idle().await;
+        self.ends_there(r, 10.4).await;
     }
 
     /// Moving, whose 0 is lost, ends, and nothing goes on because of it.
@@ -448,10 +563,13 @@ scenes! {
     an_energy_after_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_after_the_cut(ports); }
     a_cut_at_rest { [kohzu kohzu_soft ml_mono hr] s => s.free().a_cut_at_rest(ports); }
     an_energy_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_in_the_cut(ports); }
+    an_energy_in_the_cut_before_the_name { [kohzu kohzu_soft ml_mono hr] s => s.free().an_energy_in_the_cut_before_the_name(ports); }
     a_lattice_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().a_lattice_in_the_cut(ports); }
     a_motor_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().a_motor_in_the_cut(ports); }
     a_motor_moved_in_the_cut { [kohzu kohzu_soft ml_mono hr] s => s.free().a_motor_moved_in_the_cut(ports); }
     a_put_not_taken_back { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_not_taken_back(ports); }
+    a_put_not_taken_back_unseen { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_not_taken_back_unseen(ports); }
+    a_put_twice_not_taken_back_unseen { [kohzu kohzu_soft ml_mono hr] s => s.free().a_put_twice_not_taken_back_unseen(ports); }
     a_moving_not_ended { [kohzu kohzu_soft ml_mono hr] s => s.free().a_moving_not_ended(ports); }
     a_manual_not_told { [kohzu kohzu_soft ml_mono hr] s => s.free().a_manual_not_told(ports); }
     a_setpoint_not_taken { [kohzu kohzu_soft ml_mono hr] s => s.free().a_setpoint_not_taken(ports); }
@@ -463,6 +581,10 @@ scenes! {
 scenes! {
     on_two_ports::<1>, ports;
     a_tweak_not_taken_back { [kohzu ml_mono hr] s => s.free().a_tweak_not_taken_back(ports); }
+    a_tweak_not_taken_back_unseen { [kohzu ml_mono hr] s => s.free().a_tweak_not_taken_back_unseen(ports); }
+    an_energy_at_the_start { [hr] s => s.free().an_energy_at_the_start(ports); }
+    // Not kohzu_soft: it loses this Put on a whole line too.
+    a_put_at_the_start { [kohzu ml_mono hr] s => s.free().a_put_at_the_start(ports); }
     an_offset_not_taken { [hr] s => s.free().an_offset_not_taken(ports); }
     a_set_in_the_cut { [kohzu kohzu_soft ml_mono] s => s.free().a_set_in_the_cut(ports); }
     speeds_not_read { [kohzu kohzu_soft ml_mono] s => s.free().speeds_not_read(ports); }

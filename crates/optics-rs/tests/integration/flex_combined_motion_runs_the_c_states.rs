@@ -542,6 +542,18 @@ impl Told {
         })
     }
 
+    /// The records are away and `setPoints` has seen it: a loss that ends sooner is none to the
+    /// program.
+    async fn away(&self) {
+        let reads = task::thread_by_name("flexCombinedMotion_1").expect("setPoints runs");
+        self.records.away();
+        let deadline = task::deadline_from_now(FACT_BUDGET);
+        while seq_current_state(SeqThreadId(reads.id())) != Some("away") {
+            assert!(task::Instant::now() < deadline, "the loss not seen");
+            task::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// The program is done, with the stage at `at`.
     async fn stands_at(&self, at: f64) {
         done(&self.f).await;
@@ -3374,7 +3386,7 @@ async fn a_reconnect_is_no_request() {
     command(&t.f, 15.0).await;
     t.stands_at(15.0).await;
     let out = own_process::FdCapture::new(1);
-    t.records.away();
+    t.away().await;
     put(&t.axes, "X:cm.RLV", -5.0).await;
     reaches(&t.axes, "X:cm.RBV", 10.0).await;
     values(&mut t.coarse_moves);
@@ -3399,7 +3411,7 @@ async fn a_set_point_put_while_its_record_is_away_is_told() {
     command(&t.f, 5.0).await;
     t.stands_at(5.0).await;
     let out = own_process::FdCapture::new(1);
-    t.records.away();
+    t.away().await;
     put(&t.f.ioc, "X:flex:setPoint", 15.0).await;
     t.records.back();
     t.stands_at(5.0).await;
@@ -3470,7 +3482,7 @@ async fn a_move_goes_on_while_the_set_points_record_is_away() {
         command(&t.f, sp).await;
         reaches(&t.axes, "X:cm.DMOV", 0.0).await;
         values(&mut t.coarse_moves);
-        t.records.away();
+        t.away().await;
         if let Some(meanwhile) = meanwhile {
             put(&t.f.ioc, "X:flex:setPoint", meanwhile).await;
         }

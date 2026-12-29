@@ -4035,7 +4035,7 @@ mod tests {
         );
         let channel = epics_pva_rs::server_native::ChannelControl::new(
             1,
-            tokio::sync::mpsc::unbounded_channel().0,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
         );
         stack.notify_channel_open(b"X", &test_ctx(), &channel);
         stack.notify_channel_operation(b"X", &test_ctx(), &channel);
@@ -4369,7 +4369,7 @@ mod tests {
                 Arc::new(NoopAudit) as Arc<dyn AuditSink>,
             );
 
-            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let channel = ChannelControl::new(1, tx);
             // The server calls this on the BOUND source — the layered stack.
             layered.notify_channel_open(b"GW:LAYERED:PV", &test_ctx(), &channel);

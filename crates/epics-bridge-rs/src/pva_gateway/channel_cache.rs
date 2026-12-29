@@ -4918,7 +4918,8 @@ mod tests {
     async fn a_served_lookup_pulls_no_other_subscription() {
         use epics_pva_rs::proto::Status;
         let cache = scripted_cache();
-        let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
+        let (opened_tx, mut opened_rx) =
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel::<(usize, bool)>();
         let start = {
             let (mut opens, mut started) = (0, 0);
             move |subscription: UpstreamSubscription| -> Opened {
@@ -6718,7 +6719,7 @@ mod tests {
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let (a, b, other) = (
             ChannelControl::new(1, tx.clone()),
             ChannelControl::new(2, tx.clone()),
@@ -6751,7 +6752,7 @@ mod tests {
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let (a, b) = (
             ChannelControl::new(1, tx.clone()),
             ChannelControl::new(2, tx),
@@ -6774,7 +6775,9 @@ mod tests {
     async fn a_removed_names_channels_close_before_its_monitors_end() {
         /// Whether the channel had closed when its monitor's queue ended.
         struct AtEnd {
-            closed: parking_lot::Mutex<tokio::sync::mpsc::UnboundedReceiver<ChannelControl>>,
+            closed: parking_lot::Mutex<
+                epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<ChannelControl>,
+            >,
             first: OnceLock<bool>,
         }
         impl std::task::Wake for AtEnd {
@@ -6789,7 +6792,7 @@ mod tests {
                 Arc::new(PvaClient::builder().build()),
                 Period::new(Duration::from_secs(60)).unwrap(),
             );
-            let (tx, closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             cache.insert_test_connection("US:M").await;
             let mut monitor = cache.insert_parked("US:M", Vec::new()).fanout.subscribe();
             cache.attach_downstream("US:M", &ChannelControl::new(1, tx));
@@ -6823,7 +6826,7 @@ mod tests {
                 Arc::new(PvaClient::builder().build()),
                 Period::new(Duration::from_secs(60)).unwrap(),
             );
-            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let (old, new) = (
                 ChannelControl::new(1, tx.clone()),
                 ChannelControl::new(2, tx),
@@ -6855,7 +6858,7 @@ mod tests {
             Arc::new(PvaClient::builder().build()),
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let open = ChannelControl::new(1, tx);
         cache.insert_test_connection("US:A").await;
         let _monitor = cache.insert_parked("US:A", Vec::new()).fanout.subscribe();
@@ -8053,7 +8056,10 @@ mod tests {
     }
 
     fn channel(sid: u32) -> ChannelControl {
-        ChannelControl::new(sid, tokio::sync::mpsc::unbounded_channel().0)
+        ChannelControl::new(
+            sid,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        )
     }
 
     /// A downstream channel's close detaches it from the upstream it opened

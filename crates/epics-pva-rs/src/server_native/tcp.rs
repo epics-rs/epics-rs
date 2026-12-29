@@ -3271,7 +3271,7 @@ mod chan_table {
         /// requests go nowhere.
         #[cfg(test)]
         pub(super) fn detached(open: ChannelOpen) -> Self {
-            let control = ChannelControl::new(open.sid, tokio::sync::mpsc::unbounded_channel().0);
+            let control = ChannelControl::new(open.sid, super::mpsc::unbounded_channel().0);
             Self::new(open, control)
         }
 
@@ -5750,7 +5750,7 @@ async fn decoded_monitor(
 /// The subscription of a test's op, on an open channel.
 #[cfg(test)]
 async fn opened_monitor(args: &MonitorSubscriberArgs) -> OpenedMonitor {
-    let control = ChannelControl::new(args.sid, tokio::sync::mpsc::unbounded_channel().0);
+    let control = ChannelControl::new(args.sid, mpsc::unbounded_channel().0);
     args.open(&control, None)
         .await
         .opened
@@ -8507,7 +8507,7 @@ impl ChannelTx {
         Self {
             tx,
             stat,
-            channel: ChannelControl::new(0, tokio::sync::mpsc::unbounded_channel().0),
+            channel: ChannelControl::new(0, mpsc::unbounded_channel().0),
         }
     }
 
@@ -9212,7 +9212,7 @@ pub(super) async fn handle_connection_io(
     // Out-of-band closes of one channel each, from its `ChannelControl`.
     // This connection keeps a sender to mint controls with, so the arm
     // never sees the queue end.
-    let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<ChannelControl>();
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<ChannelControl>();
     // The channels their source closed, until [`ChannelState::awaits_answers`]
     // lets each go.
     let mut closing: Vec<ChannelControl> = Vec::new();

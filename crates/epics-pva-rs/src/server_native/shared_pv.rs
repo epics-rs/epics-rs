@@ -2578,11 +2578,11 @@ mod tests {
         assert_eq!(pv.try_post(nt_scalar_int_value(1)), 0);
     }
 
-    type Closes = tokio::sync::mpsc::UnboundedReceiver<ChannelControl>;
+    type Closes = epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<ChannelControl>;
 
     /// Channel `sid`, and the end its connection takes its closes from.
     fn channel(sid: u32) -> (ChannelControl, Closes) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         (ChannelControl::new(sid, tx), rx)
     }
 

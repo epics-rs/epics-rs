@@ -5149,7 +5149,7 @@ mod tests {
 
             let mut ctx = make_ctx("lab-pc1", "op", "ca");
             ctx.peer = requester();
-            let (close, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (close, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             src.notify_channel_open(name, &ctx, &ChannelControl::new(1, close));
             assert!(closed.try_recv().is_err(), "closed at its open");
             assert!(db.remove_simple_pv(resolved).await.is_some());
@@ -6338,8 +6338,10 @@ ASG(LOCKED) {
             "a second peer's channel owns its own filter state"
         );
 
-        let channel =
-            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let channel = crate::server_native::ChannelControl::new(
+            1,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        );
         source.notify_channel_close(name.as_bytes(), &ctx_a, &channel);
         assert!(
             source.channels.lock().get(&ctx_a.peer).is_none(),
@@ -6361,7 +6363,7 @@ ASG(LOCKED) {
         let open = || {
             let channel = crate::server_native::ChannelControl::new(
                 1,
-                tokio::sync::mpsc::unbounded_channel().0,
+                epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
             );
             openings.open(&db, [&b"PV"[..]], &channel);
             channel
@@ -6396,8 +6398,10 @@ ASG(LOCKED) {
             db.add_pv(name, EpicsValue::Double(1.0)).await.unwrap();
         }
         let openings = Openings::watching(&db);
-        let channel =
-            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let channel = crate::server_native::ChannelControl::new(
+            1,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        );
         openings.open(&db, [&b"A"[..], b"B"], &channel);
         for name in ["A", "B"] {
             db.remove_simple_pv(name).await.unwrap();

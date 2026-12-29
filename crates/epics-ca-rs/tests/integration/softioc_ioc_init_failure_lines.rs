@@ -46,7 +46,8 @@ fn stderr_lines_on(args: &[&str], script: &str, port: u16) -> Option<Vec<String>
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn softioc-rs");
-    child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    // An IOC that lost its port is gone before it reads; `stderr` says so.
+    let _ = child.stdin.take().unwrap().write_all(b"exit\n");
     let out = child.wait_with_output().expect("softioc-rs output");
     let stderr = String::from_utf8_lossy(&out.stderr);
     if named_port::verdict::rs_ioc_port_was_taken(&stderr, port) {

@@ -473,7 +473,7 @@ impl Rig {
         out
     }
 
-    async fn until(&self, what: &str, fact: impl Fn(&Rig) -> bool) {
+    async fn until(&self, what: &str, mut fact: impl FnMut(&Rig) -> bool) {
         let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
         while !fact(self) {
             assert!(
@@ -2756,7 +2756,9 @@ impl Scene {
             if from.elapsed() < Duration::from_millis(50) {
                 break;
             }
-            // Put may have been taken before the energy came.
+            // Put may have been taken before the energy came. A press before it is
+            // cleared is one with it, and would only show the energy.
+            r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             self.put_to(&r, 10.5).await;
         }
         self.ends_at(&r, e, 10.5).await;
@@ -3403,8 +3405,9 @@ impl Scene {
     /// Stopped short of the 11 degrees that are shown. A STOP that comes when the
     /// motor is there already ends nothing: once more.
     async fn stopped_on_the_way(&self) -> Rig {
-        let (r, _) = self.on_the_way().await;
+        let (r, _) = self.start().await;
         loop {
+            let _moving = self.each_on_its_way(&r, 10.2, self.sent_to(&r, 11.0)).await;
             let mut starts = Stops::starts(&r).await;
             self.stop(&r).await;
             r.rests().await;
@@ -3415,9 +3418,19 @@ impl Scene {
             }
             let moving = self.sent_to(&r, 10.0).await;
             self.at_when_done(&r, moving, 10.0).await;
-            let _moving = self.sent_to(&r, 11.0).await;
-            self.under_way(&r).await;
         }
+    }
+
+    /// `go` sends the motors, which the program does one by one: wait until each has started
+    /// and the first is past `past`.
+    async fn each_on_its_way<T>(&self, r: &Rig, past: f64, go: impl Future<Output = T>) -> T {
+        let mut starts = Stops::starts(r).await;
+        let gone = go.await;
+        r.until("each motor on its way", |r| {
+            starts.so_far().iter().all(|n| *n > 0) && self.at(r) > past
+        })
+        .await;
+        gone
     }
 
     /// Stopped again after Put took the motors on. Put drives what is shown.
@@ -3429,10 +3442,8 @@ impl Scene {
     }
 
     async fn put_goes_on(&self, r: &Rig) {
-        let from = self.at(r);
-        r.put(self.prog.put, 1.0).await;
-        r.until("the first motor further on", |r| self.at(r) > from + 0.1)
-            .await;
+        let go = r.put(self.prog.put, 1.0);
+        self.each_on_its_way(r, self.at(r) + 0.1, go).await;
     }
 
     /// Theta takes a step below 0 from its motor, before the limits are set.

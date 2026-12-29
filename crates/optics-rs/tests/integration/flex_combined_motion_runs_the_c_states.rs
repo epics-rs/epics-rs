@@ -523,12 +523,16 @@ impl Told {
         rights(&records, "WRITE", right);
         put(&records, "X:flex:mode", 1.0).await;
         put(&records, "X:flex:setPoint", sp).await;
+        // The program's first 0 comes over the circuit, and would take down the busy of a set
+        // point that is put before it is there.
+        reaches(&records, "X:flex:busy", 1.0).await;
         let records = Far::new(records, ports);
         let axes = with_axes(ca_client(), AXES, FOLLOW).await;
         put(&axes, "X:cm.VELO", 8.0).await;
         let mut f = start(axes.clone());
         f.ioc = records.ioc.clone();
         in_state(&f, "idle").await;
+        reaches(&f.ioc, "X:flex:busy", 0.0).await;
         let coarse_moves = DbSubscription::subscribe(&axes, "X:cm.RLV").await.unwrap();
         Some(Told {
             f,
@@ -3516,10 +3520,12 @@ async fn a_busy_that_is_away_gets_its_0_when_it_is_back() {
         return;
     };
     let there = with_axes(IocBuilder::new(), "", r#"record(busy, "X:flex:busy") {}"#).await;
+    put(&there, "X:flex:busy", 1.0).await;
     let there = Far::new(there, ports);
     let records = no_records(&["X:flex:busy"]) + FOLLOW;
     let f = boot_in(ca_client(), AXES, &[("X:flex:mode", 1.0)], &records).await;
     in_state(&f, "idle").await;
+    reaches(&there.ioc, "X:flex:busy", 0.0).await;
     put(&there.ioc, "X:flex:busy", 1.0).await;
     command(&f, 15.0).await;
     there.away();

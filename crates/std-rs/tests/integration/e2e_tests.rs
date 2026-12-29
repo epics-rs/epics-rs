@@ -519,6 +519,7 @@ async fn test_epid_sub_mdt_edge_cycle_does_not_seed_i() {
     let db_str = epid_bumpless_db("0.5");
     let macros = HashMap::new();
     let server = CaServerBuilder::new()
+        .port(0)
         .register_record_type("epid", || Box::new(std_rs::EpidRecord::default()))
         .register_record_type("ao", || Box::new(AoRecord::default()))
         .register_record_type("ai", || Box::new(AiRecord::default()))

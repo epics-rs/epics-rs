@@ -54,6 +54,9 @@ pub(crate) struct SnapshotCell<T> {
     /// making it async would put the writer back on the park path this cell
     /// exists to get readers off.
     writer: std::sync::Mutex<()>,
+    /// The updates begun, those that wait for `writer` among them.
+    #[cfg(test)]
+    pub(crate) begun: std::sync::atomic::AtomicUsize,
 }
 
 impl<T> SnapshotCell<T> {
@@ -61,6 +64,8 @@ impl<T> SnapshotCell<T> {
         Self {
             cell: arc_swap::ArcSwap::from_pointee(value),
             writer: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            begun: Default::default(),
         }
     }
 
@@ -87,6 +92,8 @@ impl<T: Clone> SnapshotCell<T> {
     /// writer mutex is therefore the correct reading of the poisoning, exactly
     /// as [`recover`]'s own doc argues for the facility queues.
     pub(crate) fn update(&self, f: impl FnOnce(&mut T)) -> Arc<T> {
+        #[cfg(test)]
+        self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _writing = recover(FACILITY, self.writer.lock());
         let mut next = (*self.cell.load_full()).clone();
         f(&mut next);

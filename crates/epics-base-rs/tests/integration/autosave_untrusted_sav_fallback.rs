@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_UNTRUSTED_SAV_FALLBACK_SCRIPT";
 
 /// The script, in the child only.
@@ -20,9 +22,11 @@ async fn child_boot() {
         return;
     }
     let script = std::env::var_os(CHILD).unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder))
         .startup_script(script.to_str().unwrap())
         .run(|_| async move {
             epics_base_rs::runtime::log::errlog_flush();
@@ -158,7 +162,7 @@ fn fdbrestore_of_an_untrusted_file_reads_its_savb() {
         // The oracle finds `s.req` in its working directory.
         &format!(
             "set_requestfile_path(\"{}/sav\")\n\
-             iocInit\ncreate_manual_set(\"s.req\")\nepicsThreadSleep(1)\nfdbrestore(\"f.sav\")\nepicsThreadSleep(2)\n",
+             iocInit\ncreate_manual_set(\"s.req\")\nwait_ops_served\nfdbrestore(\"f.sav\")\nwait_ops_served\n",
             dir.path().display()
         ),
     );

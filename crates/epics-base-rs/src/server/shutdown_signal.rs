@@ -419,10 +419,11 @@ pub const ONE_REQUEST: Duration = Duration::from_secs(1);
 ///
 /// Dropped, it leaves the signals that have arrived to its caller, which may
 /// have dropped it for one, unless [`Self::over`] says otherwise or the end of
-/// the process has begun. A caller that waits for a signal itself, by any
-/// means, is in time to drop it if it waits in the task that polls
-/// [`Self::signal`], no poll there takes [`TAKES_UP`], and the thread that tells
-/// of the signal is not held for more than [`ONE_REQUEST`] meanwhile.
+/// the process has begun. A caller that waits for a signal itself is in time to
+/// drop it if it waits in the task that polls [`Self::signal`], no poll there
+/// takes [`TAKES_UP`], and within [`ONE_REQUEST`] of the signal the thread that
+/// tells of it is free and the caller comes to its wait: with a queue that is
+/// never empty ahead of the wait, a `select!` that is `biased` never does.
 pub struct RunAlone {
     run: Arc<Run>,
     _under_way: UnderWay,
@@ -772,17 +773,22 @@ async fn callers_turn(sig: ShutdownSignal) {
 
 const CALLERS_TURN: Duration = Duration::from_millis(1);
 
-/// At least `within`, and for the runtime that tells at most [`ONE_REQUEST`]
-/// from when the first with this `began`.
+/// How often the caller goes through its `select!` before the end. It draws the
+/// branch it begins with, and one with `k` others beside the run, its wait and a
+/// queue that is never empty misses the wait each time by `(k + 1) / (k + 2)`.
+const CALLERS_PASSES: usize = 64;
+
+/// At least `within`, and for the runtime that tells and the passes together
+/// at most [`ONE_REQUEST`] from when the first with this `began`.
 async fn turn<S: Future<Output = ()>>(
     sig: ShutdownSignal,
     within: Duration,
     began: &OnceLock<Instant>,
     sleep: fn(Duration) -> S,
 ) {
+    let began = began.get_or_init(Instant::now);
     #[cfg(tokio_backend)]
     {
-        let began = began.get_or_init(Instant::now);
         // On the heap: a run has several, and a debug build copies the run about
         // on the stack of its caller.
         Box::pin(async move {
@@ -800,11 +806,15 @@ async fn turn<S: Future<Output = ()>>(
         .await;
     }
     #[cfg(not(tokio_backend))]
-    let _ = (sig, within, began, sleep);
-    // Two: the caller may have looked before it was told in the poll of its
-    // task that this resumes in, and the next may come here first.
-    crate::runtime::task::yield_now().await;
-    crate::runtime::task::yield_now().await;
+    let _ = (sig, within, sleep);
+    for pass in 0..CALLERS_PASSES {
+        // Two: the caller may have looked before it was told in the poll of its
+        // task that this resumes in, and the next may come here first.
+        if pass >= 2 && began.elapsed() >= ONE_REQUEST {
+            break;
+        }
+        crate::runtime::task::yield_now().await;
+    }
 }
 
 /// The first of both signals that `answer` returns for while there is an
@@ -2042,11 +2052,11 @@ mod tests {
             sigterm();
             assert_eq!(caught::arrivals_so_far(Terminate), 1);
             let mut run = pin!(async { _ = alone.signal().await });
+            let at = Instant::now();
             assert!(is_waiting(&mut run).await);
             let third = a_third_runtime();
             begun.recv_timeout(FACT_BUDGET).expect("a third runtime");
             drop(held);
-            let at = Instant::now();
             ends(run, "the server").await;
             if at.elapsed() < ONE_REQUEST {
                 assert_eq!(slow.told(), Slow::ALL);
@@ -2108,6 +2118,36 @@ mod tests {
             }
             panic!("the third runtime told us last each time");
         });
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_caller_whose_passes_take_long_has_no_more_after_one_request() {
+        let began = OnceLock::from(Instant::now().checked_sub(ONE_REQUEST).unwrap());
+        let mut turn = pin!(turn(Terminate, Duration::ZERO, &began, |_| ready(())));
+        let mut passes = 0;
+        std::future::poll_fn(|cx| {
+            passes += 1;
+            turn.as_mut().poll(cx)
+        })
+        .await;
+        assert!(passes < CALLERS_PASSES, "{passes}");
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_caller_with_a_queue_that_is_never_empty_comes_to_its_wait() {
+        for draw in 0..2000 {
+            let began = OnceLock::new();
+            let mut turn = pin!(turn(Terminate, Duration::ZERO, &began, |_| ready(())));
+            loop {
+                tokio::select! {
+                    () = &mut turn => panic!("no turn in draw {draw}"),
+                    () = ready(()) => {} // the queue
+                    () = ready(()) => break, // the wait
+                    () = pending() => {}
+                    () = pending() => {}
+                }
+            }
+        }
     }
 
     #[test]
@@ -2531,7 +2571,7 @@ mod tests {
                 received().map_or(Poll::Pending, |_| Poll::Ready(()))
             })
             .await;
-            let until = Instant::now() + FACT_BUDGET;
+            let until = deadline_from_now(FACT_BUDGET);
             while disposition(libc::SIGTERM) != Some(libc::SIG_DFL) {
                 assert!(Instant::now() < until, "a second one is only counted");
                 std::thread::sleep(Duration::from_millis(5));

@@ -3051,7 +3051,9 @@ impl IocApplication {
     ///
     /// A future that waits for the signal itself, in the task that polls this
     /// one, has its turn before anything ends, and may drop this one: the end is
-    /// the program's then. No line of a script or prompt runs meanwhile.
+    /// the program's then. No line of a script or prompt runs meanwhile. What
+    /// that turn asks of the program is in the doc of
+    /// [`RunAlone`](crate::server::shutdown_signal::RunAlone).
     ///
     /// This wrapper is where that becomes structural rather than remembered:
     /// the whole lifecycle sits in `Self::run_to_completion`, whose every

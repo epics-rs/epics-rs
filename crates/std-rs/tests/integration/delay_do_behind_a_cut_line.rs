@@ -1184,17 +1184,18 @@ async fn a_disable_behind_a_lost_put_drops_the_action_without_do_seq() {
 }
 
 /// It is told while the program still puts `state`, as the last thing before
-/// `doSeq`.
+/// `doSeq`: as in C that runs all the same.
 #[epics_base_rs::epics_test]
-async fn a_disable_as_the_action_begins_drops_it() {
+async fn a_disable_as_the_action_begins_comes_behind_it() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::in_a_long_wait(ports).await;
     far.chain_behind_state("T:dd:slow").await;
     far.shows("action").await;
     far.put("enable", 0.0).await;
     far.shows("disable").await;
+    assert_eq!(far.runs(), 1.0);
     far.put("enable", 1.0).await;
-    far.ends_idle_after(0.0).await;
+    far.ends_idle_after(1.0).await;
 }
 
 #[epics_base_rs::epics_test]

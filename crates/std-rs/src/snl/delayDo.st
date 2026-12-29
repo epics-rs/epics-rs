@@ -265,8 +265,7 @@ ss delayDoMain
       /* C defect: on to idle whatever became of the put, so one on a line that is cut was lost. */
       givesUp = upTime() + 10.;
       said = pvGet(doSeqRuns, SYNC);
-      /* A disable heard before the put drops the action, in maybeWait. */
-      owed = !HEARD || (efTest(enable_mon) && !enable);
+      owed = !HEARD;
       if (!owed) {
         ranBefore = LAST_RUN;
         doSeq = 1;

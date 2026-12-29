@@ -1856,7 +1856,7 @@ async fn a_reply_read_behind_a_held_update_counts_at_the_circuits_end() {
         bench.server.lose(0);
         until("the circuit's end", || !up.is_active()).await;
         let left = channel.down(&pv_name(A)).expect("it was up");
-        assert!(left.is_none(), "{refused}");
+        assert!(left.one_put().is_none(), "{refused}");
         let (result, after) = held.result.try_recv().expect("told by the reply");
         assert_eq!(result.is_err(), refused);
         assert!(!after.is_reached(), "{refused}");

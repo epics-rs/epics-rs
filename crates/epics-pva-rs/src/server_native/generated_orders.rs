@@ -21,6 +21,7 @@ use crate::server_native::blocking::tests::isolated_config;
 use crate::server_native::config::PvaServerConfig;
 use crate::server_native::driver::DriverKind;
 use crate::server_native::source::DynSource;
+use crate::server_native::tcp::UPDATES_AHEAD_BYTES;
 use crate::server_native::{SharedPV, SharedSource};
 use epics_libcom_rs::runtime::time::deadline_from_now;
 
@@ -78,11 +79,13 @@ struct Counters {
     newest: parking_lot::Mutex<[f64; 2]>,
     /// The value each PUT and RPC posted.
     posted: parking_lot::Mutex<HashMap<u32, f64>>,
-    /// The newest value of each as a request was sent.
-    before: parking_lot::Mutex<HashMap<u32, [f64; 2]>>,
+    /// The newest value of each as a request was sent, and `events` then.
+    before: parking_lot::Mutex<HashMap<u32, ([f64; 2], u64)>>,
     /// How many messages the client has read. The updates keep to its pace:
     /// a round is not to wait for a socket buffer full of them.
     read: AtomicU64,
+    /// The bytes of the events it has read.
+    events: AtomicU64,
 }
 
 impl Counters {
@@ -94,6 +97,7 @@ impl Counters {
             posted: Default::default(),
             before: Default::default(),
             read: Default::default(),
+            events: Default::default(),
         });
         let fields = vec![
             ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
@@ -158,8 +162,19 @@ impl Counters {
     }
 
     fn sent(&self, requests: std::ops::Range<u32>) {
-        let newest = *self.newest.lock();
-        self.before.lock().extend(requests.map(|at| (at, newest)));
+        let events = self.events.load(Ordering::Relaxed);
+        let before = (*self.newest.lock(), events);
+        self.before.lock().extend(requests.map(|at| (at, before)));
+    }
+
+    /// The newest value of `pv` as request `at` was sent, if its answer, read
+    /// now, let every older event go first: it has to until
+    /// [`UPDATES_AHEAD_BYTES`] of them have gone since it was ready, which was
+    /// after the request was sent.
+    fn waited_for(&self, at: u32, pv: usize) -> Option<f64> {
+        let (newest, events) = self.before.lock()[&at];
+        let since = self.events.load(Ordering::Relaxed) - events;
+        (since < UPDATES_AHEAD_BYTES).then_some(newest[pv])
     }
 
     fn run(&self, pv: usize, told: f64) -> Result<(), String> {
@@ -502,6 +517,7 @@ impl Session {
         );
         if let What::Exec { tag, .. } = asked.what {
             let posted = counters.posted.lock()[&tag];
+            let hurried = hurried || counters.waited_for(asked.at, asked.pv).is_none();
             for monitor in self.monitors.values() {
                 let started = monitor.runs.is_some_and(|at| at < asked.at);
                 let told = started && monitor.credit.is_none() && monitor.pv == asked.pv;
@@ -531,9 +547,9 @@ impl Session {
                 assert!(value >= *seen, "{asked:?} is {value}, behind {seen}");
                 *seen = value;
                 // One given up waits for no monitor.
-                let newest = match asked.dropped {
-                    None => counters.before.lock()[&asked.at][asked.pv],
-                    Some(_) => return,
+                let waited_for = counters.waited_for(asked.at, asked.pv);
+                let Some(newest) = waited_for.filter(|_| asked.dropped.is_none()) else {
+                    return;
                 };
                 for monitor in self.monitors.values_mut() {
                     let started = monitor.runs.is_some_and(|at| at < asked.at);
@@ -552,6 +568,8 @@ impl Session {
         counters.read.fetch_add(1, Ordering::Relaxed);
         let (ioid, subcmd, _) = op_reply(&body);
         if command == Command::Monitor.code() && subcmd & 0x08 == 0 {
+            let bytes = (crate::proto::PvaHeader::SIZE + body.len()) as u64;
+            counters.events.fetch_add(bytes, Ordering::Relaxed);
             self.event(ioid, &body);
         } else {
             self.reply(ioid, &body, counters);

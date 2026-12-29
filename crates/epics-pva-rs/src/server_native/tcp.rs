@@ -11893,6 +11893,19 @@ async fn open_op(
         };
     }
 
+    // The source may end the channel here, before the client hands it a
+    // command: one that arrives on an ended channel is dropped, and its client
+    // cannot know that it never ran.
+    if kind == OpKind::Rpc {
+        let ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: None,
+            log: crate::server_native::source::RemoteLog::unread(),
+        };
+        source.notify_channel_operation(ch.name.as_bytes(), &ctx, &ch.control);
+    }
+
     // Attribute the op INIT reply to the channel (pvxs
     // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
     if let Some(buf) = accept_init(&mut ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {

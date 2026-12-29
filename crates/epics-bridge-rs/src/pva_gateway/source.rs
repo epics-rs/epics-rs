@@ -1067,8 +1067,8 @@ impl SourcePolicy {
     /// Close the channels open now whose name `names`, just put in force,
     /// forwards to another upstream name than they opened on: their monitors
     /// are on the old one, and the peer's next open goes to the new. A put or
-    /// RPC running on one is answered first, as its client would send it again
-    /// on the new. One the list no longer serves stays, its monitors ending in
+    /// RPC running on one is answered first, as a pvxs client would send it
+    /// again on the new. One the list no longer serves stays, its monitors ending in
     /// their streams.
     fn close_moved(self: &Arc<Self>, names: Arc<ServedNames>) {
         let open: Vec<_> = {
@@ -3328,9 +3328,6 @@ mod tests {
                 "PUT" => ds.pvput("GW:N", "text").await.expect("a put"),
                 "RPC" => {
                     let (desc, arg) = typed(ScalarType::Double, ScalarValue::Double(3.0));
-                    let ended = ds.pvrpc("GW:N", &desc, &arg).await;
-                    assert!(matches!(ended, Err(PvaError::Disconnected)), "{ended:?}");
-                    assert!(ran.lock().is_empty());
                     let reply = ds.pvrpc("GW:N", &desc, &arg).await.expect("an RPC");
                     assert_eq!(value_in(reply.into_value().unwrap().1), new);
                 }

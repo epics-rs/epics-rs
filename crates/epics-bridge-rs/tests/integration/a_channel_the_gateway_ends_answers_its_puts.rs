@@ -300,23 +300,13 @@ async fn a_put_or_rpc_running_upstream_runs_once() {
             assert_eq!(ran.what, format!("{op} US:OLD"), "{end:?}");
 
             case.end_and_close(end, &mut down).await;
-            let mut second = start(2.0);
+            let second = start(2.0);
             ran.answer.send(10.0).expect("the first is still running");
             let answer = first.await.unwrap();
             let own = (op == "RPC").then_some(10.0);
             assert_eq!(answer.expect("the first"), own, "{end:?} {op}");
 
-            let ran = tokio::select! {
-                ran = case.next() => ran,
-                // An RPC opened on the old channel ahead of its end: it was
-                // sent there, and not run.
-                told = &mut second, if op == "RPC" && end == End::Reload => {
-                    let told = told.unwrap();
-                    assert!(matches!(told, Err(PvaError::Disconnected)), "{told:?}");
-                    second = start(2.0);
-                    case.next().await
-                }
-            };
+            let ran = case.next().await;
             assert_eq!(ran.what, format!("{op} {}", end.then_on()), "{end:?}");
             ran.answer.send(20.0).expect("the second is still running");
             let answer = second.await.unwrap();

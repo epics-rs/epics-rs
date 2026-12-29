@@ -55,12 +55,26 @@ pub struct RemoteLogMessage {
 /// (channel lifecycle / watermark edges, where pvAccess has no IOID to
 /// tag and pvxs correspondingly exposes no `RemoteLogger`) are never
 /// drained and are dropped with the context.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RemoteLog {
-    queued: Arc<Mutex<Vec<RemoteLogMessage>>>,
+    /// `None` where nobody drains it.
+    queued: Option<Arc<Mutex<Vec<RemoteLogMessage>>>>,
+}
+
+impl Default for RemoteLog {
+    fn default() -> Self {
+        Self {
+            queued: Some(Arc::default()),
+        }
+    }
 }
 
 impl RemoteLog {
+    /// The log of a context nobody drains.
+    pub(crate) const fn unread() -> Self {
+        Self { queued: None }
+    }
+
     /// pvxs `logRemote(Level::Warn, msg)` — a `messageType=1` frame.
     pub fn warn(&self, message: impl Into<String>) {
         self.push(MessageType::Warning, message.into());
@@ -72,17 +86,21 @@ impl RemoteLog {
     }
 
     fn push(&self, level: MessageType, message: String) {
-        self.queued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(RemoteLogMessage { level, message });
+        if let Some(queued) = &self.queued {
+            queued
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(RemoteLogMessage { level, message });
+        }
     }
 
     /// Drain every recorded diagnostic, in the order the source recorded
     /// them. The wire layer is the single caller; a source never drains
     /// its own sink.
     pub fn take(&self) -> Vec<RemoteLogMessage> {
-        std::mem::take(&mut *self.queued.lock().unwrap_or_else(|e| e.into_inner()))
+        self.queued.as_ref().map_or_else(Vec::new, |queued| {
+            std::mem::take(&mut *queued.lock().unwrap_or_else(|e| e.into_inner()))
+        })
     }
 }
 
@@ -2088,11 +2106,14 @@ pub trait ChannelSource: Send + Sync + 'static {
 
     /// An operation of `channel` is about to reach this source: a GET, a PUT
     /// or its readback, an RPC, or the open of a MONITOR or a PUT, its access
-    /// checked just before under `ctx`. A source that has to end the channel
-    /// before it serves another operation there, as a name it now serves from
-    /// elsewhere, ends it here with [`ChannelControl::close_when_answered`]:
-    /// the operation is then dropped unanswered, and the client sends it again
-    /// on the channel it connects next. Default impl ignores it.
+    /// checked just before under `ctx`; or an RPC is about to be opened, which
+    /// asks for no access and whose `ctx` carries no pvRequest. A source that
+    /// has to end the channel before it serves another operation there, as a
+    /// name it now serves from elsewhere, ends it here with
+    /// [`ChannelControl::close_when_answered`]: the operation is then dropped
+    /// unanswered. Its client opens it on the channel it connects next, but may
+    /// not send a PUT or RPC again that it had handed over by then. Default
+    /// impl ignores it.
     fn notify_channel_operation(
         &self,
         name: &[u8],

@@ -1000,7 +1000,8 @@ pub fn atol(s: impl CSrc) -> c_long {
 
 /// `epicsThreadSleep`; `secs` in seconds. A state set's sleep is a block
 /// point of its program's [`EventGate`](crate::pv::EventGate), and one that
-/// returns at once a pass, as its `when` waits are.
+/// returns at once a pass, as its `when` waits are; under a record's lock it
+/// is neither.
 #[allow(non_snake_case)]
 pub fn epicsThreadSleep(secs: f64) {
     let sleep = || epics_base_rs::runtime::time::sleep_secs(secs);

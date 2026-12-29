@@ -24,7 +24,6 @@ impl Drop for GuardedMotors {
 
 /// The search port in the re-run the calling test does its work in; `None`
 /// where the test has nothing more to do.
-#[cfg(tokio_backend)]
 pub fn rerun() -> Option<u16> {
     named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
         own_process::ca_search([port])

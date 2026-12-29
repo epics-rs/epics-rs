@@ -167,7 +167,7 @@ impl Far {
         put(&self.ioc, leaf, value).await;
     }
 
-    /// The program has heard all that `activeCalc` was before it was `value`.
+    /// A link beside the program has heard that `activeCalc` is `value`.
     async fn active_heard(&self, value: f64) {
         self.put("activeCalc", value).await;
         self.until("activeCalc heard", |far| {
@@ -176,10 +176,28 @@ impl Far {
         .await;
     }
 
+    /// The program has a circuit of its own: `active_heard` is no proof.
+    async fn active_in_the_program(&self) {
+        self.put("activeCalc", 1.0).await;
+        // not-a-wait: the program must hear of it.
+        task::sleep(Duration::from_millis(500)).await;
+    }
+
     async fn active_and_over(&self) {
         self.put("activeCalc", 1.0).await;
         self.shows("active").await;
         self.put("activeCalc", 0.0).await;
+    }
+
+    /// The line is cut and `activeLine` has seen it: a loss that ends sooner
+    /// is none to the program, and `active` told again is activity.
+    async fn lost(&self) {
+        let watches = task::thread_by_name("delayDo_1").expect("activeLine runs");
+        self.until("the line cut", |far| far.line.is_cut()).await;
+        self.until("the loss seen", |_| {
+            lost_channels() > 1 && seq_current_state(SeqThreadId(watches.id())) != Some("there")
+        })
+        .await;
     }
 
     /// The line is cut, `meanwhile` happens, and all channels are back.
@@ -190,9 +208,7 @@ impl Far {
 
     /// The same once the line is cut by itself.
     async fn back(&self, meanwhile: impl AsyncFnOnce(&Self)) {
-        self.until("the line cut", |far| far.line.is_cut()).await;
-        self.until("the channels lost", |_| lost_channels() > 0)
-            .await;
+        self.lost().await;
         meanwhile(self).await;
         self.line.mend();
         self.until("the channels back", |_| lost_channels() == 0)
@@ -255,7 +271,7 @@ async fn activity_in_standby_outlasts_a_cut() {
     let far = Far::start(ports, 0.0, "0").await;
     far.put("standbyCalc", 1.0).await;
     far.shows("standby").await;
-    far.active_heard(1.0).await;
+    far.active_in_the_program().await;
     far.active_heard(0.0).await;
     far.cut(async |_| ()).await;
     far.put("standbyCalc", 0.0).await;
@@ -497,8 +513,7 @@ impl Far {
     async fn back_but(&self, last: &str) {
         self.line.late(last, Duration::from_secs(2));
         self.line.cut();
-        self.until("the channels lost", |_| lost_channels() > 1)
-            .await;
+        self.lost().await;
         self.line.mend();
         self.until("all back but one", |_| lost_channels() <= 1)
             .await;
@@ -630,9 +645,7 @@ async fn activity_inside_a_run_is_none_behind_a_cut_past_its_end() {
 async fn activity_cut_in_a_run_and_over_in_it_is_none() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::in_a_run_of("5", ports).await;
-    far.put("activeCalc", 1.0).await;
-    // not-a-wait: the program must hear of it.
-    task::sleep(Duration::from_millis(500)).await;
+    far.active_in_the_program().await;
     far.cut(async |far| {
         far.put("activeCalc", 0.0).await;
         far.until("doSeq done", |far| !far.running()).await;
@@ -646,13 +659,10 @@ async fn activity_cut_in_a_run_and_over_in_it_is_none() {
 async fn activity_over_behind_a_long_run_is_followed_when_active_is_back_last() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::in_a_run_of("14", ports).await;
-    far.put("activeCalc", 1.0).await;
-    // not-a-wait: the program must hear of it.
-    task::sleep(Duration::from_millis(500)).await;
+    far.active_in_the_program().await;
     far.line.late("T:dd:activeCalc", Duration::from_secs(17));
     far.line.cut();
-    far.until("the channels lost", |_| lost_channels() > 1)
-        .await;
+    far.lost().await;
     far.line.mend();
     far.until("doSeq done", |far| !far.running()).await;
     assert_eq!(lost_channels(), 1, "activeCalc was back too soon");
@@ -707,11 +717,10 @@ impl Run {
         self.far.cut(async |_| self.at(to).await).await;
     }
 
-    /// Active from 8 s on, and over at `over` in a cut from 8.5 s to 10.5 s.
+    /// Active from 8 s on, and over at `over` in a cut that ends at 10.5 s.
     async fn over_in_a_cut(&self, over: u64) {
         self.at(8_000).await;
-        self.far.active_heard(1.0).await;
-        self.at(8_500).await;
+        self.far.active_in_the_program().await;
         self.far
             .cut(async |far| {
                 self.at(over).await;
@@ -1096,9 +1105,7 @@ async fn activity_inside_ten_seconds_is_none_with_one_missing_beyond_them() {
     run.at(2_000).await;
     run.far.line.late("T:dd:debug.VAL", Duration::from_secs(9));
     run.far.line.cut();
-    run.far
-        .until("the channels lost", |_| lost_channels() > 1)
-        .await;
+    run.far.lost().await;
     run.far.line.mend();
     if !run.active_in_time(5_000, 9_000).await {
         return;
@@ -1131,9 +1138,7 @@ impl Far {
     /// Behind the cut `missing` alone is not back for three seconds, and
     /// `leaf` is put to `value`, which brings the program to `state`.
     async fn heard_without(&self, missing: &str, leaf: &str, value: f64, state: &str) {
-        self.until("the line cut", |far| far.line.is_cut()).await;
-        self.until("the channels lost", |_| lost_channels() > 1)
-            .await;
+        self.lost().await;
         self.line
             .late(&format!("T:dd:{missing}"), Duration::from_secs(3));
         self.line.mend();

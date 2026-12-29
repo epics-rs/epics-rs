@@ -4455,6 +4455,18 @@ fn a_line_as_the_driver_gives_the_answer(ends: Ends) {
     begun_anew(ends, HEARS, the_answer, true, "WORLD\n", &[]);
 }
 
+/// The stream's input is the port's first parameter.
+fn a_line_of_another_parameter(ends: Ends) {
+    let comes = |ioc: &Ioc| {
+        let line = InterruptValue {
+            reason: 1,
+            ..octet("9\n")
+        };
+        ioc.driver(move |port| port.interrupts().notify(line));
+    };
+    begun_anew(ends, HEARS, comes, false, "HELLO\n", &[]);
+}
+
 /// The loss has the beginning of the first answer, and none has its rest.
 fn begun_behind_a_beginning(ends: Ends, while_held: bool) {
     const PIECES: &str = "H|ELLO\n|HELLO\n";
@@ -4661,6 +4673,7 @@ fn an_empty_answer_as_the_next_in_begins() {
 }
 
 both_ends! {
+    a_line_of_another_parameter
     a_line_of_the_connection_before
     an_answer_behind_the_rest_of_one_begun_anew
     an_answer_in_two_pieces_around_a_loss

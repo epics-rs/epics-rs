@@ -3176,3 +3176,98 @@ fn a_release_under_the_lock_a_connect_callback_waits_for_returns() {
         },
     );
 }
+
+/// asynPortDriver's octetCallback serves the interrupt users of the
+/// parameter it posts (asynPortDriver.cpp:808), and StreamDevice's user
+/// stands on the first one. The reason `event` needs is not the input's.
+#[test]
+fn a_parameter_port_gives_the_first_parameter_only() {
+    use asyn_rs::param::{ParamType, ParamValue};
+    use asyn_rs::request::ParamSetValue;
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    for (name, event) in [("PP0", false), ("PP1", true)] {
+        let owner = asyn_rs::registry::open_owner();
+        let interfaces = InterfaceMask::OCTET | InterfaceMask::INT32;
+        let flags = PortFlags {
+            multi_device: true,
+            ..PortFlags::default()
+        };
+        let mut base = PortDriverBase::new(name, 2, flags, interfaces, interfaces);
+        let first = base.create_param("FIRST", ParamType::Octet).unwrap();
+        let second = base.create_param("SECOND", ParamType::Octet).unwrap();
+        let manager = PortManager::new();
+        manager
+            .register_port(claim_port_driver(name).unwrap(), Dev { base }, &owner)
+            .unwrap();
+        let handle = manager.find_port_handle(name).unwrap();
+        let records = [("rec", 0), ("other", 1)].map(|(record, addr)| {
+            let (client, calls) = rec_calls(record, None);
+            let bus = bus::find(&client, name, addr, "").unwrap();
+            if event {
+                assert!(bus.bus().supports_event());
+            }
+            assert!(bus.bus().supports_async_read());
+            (client, bus, calls)
+        });
+        let posts = [
+            (0, second, b"b0"),
+            (1, second, b"b1"),
+            (1, first, b"a1"),
+            (0, first, b"a0"),
+        ];
+        for (addr, reason, text) in posts {
+            let value = ParamValue::Octet(text.as_slice().into());
+            let set = ParamSetValue::Value {
+                reason,
+                addr,
+                value,
+            };
+            handle
+                .set_params_and_notify_blocking(addr, vec![set])
+                .unwrap();
+        }
+        for ((_, _, calls), text) in records.iter().zip([b"a0", b"a1"]) {
+            let line = OwnedReadInput::Bytes(text.to_vec());
+            assert_eq!(calls.reads.recv_timeout(WAIT), Ok((End, line, 0)));
+        }
+    }
+}
+
+/// A driver may walk the interrupt users and give each what stands at its own
+/// address, as Modbus does (drvModbusAsyn.cpp:1906).
+#[test]
+fn a_port_that_asks_each_user_for_its_address_is_told_it() {
+    use asyn_rs::param::ParamValue;
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let owner = asyn_rs::registry::open_owner();
+    let flags = PortFlags {
+        multi_device: true,
+        ..PortFlags::default()
+    };
+    let octet = InterfaceMask::OCTET;
+    let base = PortDriverBase::new("ASKS", 8, flags, octet, octet);
+    let manager = PortManager::new();
+    manager
+        .register_port(claim_port_driver("ASKS").unwrap(), Dev { base }, &owner)
+        .unwrap();
+    let handle = manager.find_port_handle("ASKS").unwrap();
+    let (client, calls) = rec_calls("rec", None);
+    let bus = bus::find(&client, "ASKS", 5, "").unwrap();
+    assert!(bus.bus().supports_async_read());
+    for user in handle.interrupts().subscribed_clients() {
+        let text = format!("{:?}", user.filter.user_addr);
+        let value = InterruptValue {
+            value: ParamValue::Octet(text.into_bytes().into()),
+            ..InterruptValue::default()
+        };
+        handle.interrupts().notify_client(user.id, value);
+    }
+    let input = calls.reads.recv_timeout(WAIT).map(|(_, input, _)| input);
+    assert_eq!(input, Ok(OwnedReadInput::Bytes(b"Some(5)".to_vec())));
+}

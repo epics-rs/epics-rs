@@ -1992,8 +1992,10 @@ impl Inner {
         let bound = self.bound.get().expect("a live interface is bound");
         let me = Arc::downgrade(self);
         let filter = InterruptFilter {
+            reason: Some(self.user_on_port().reason),
             addr: Some(bound.port.param_list(bound.addr)),
             iface: Some(InterfaceType::Octet),
+            user_addr: Some(bound.addr),
             ..InterruptFilter::default()
         };
         match bound.port.interrupts().register_sync_callback(

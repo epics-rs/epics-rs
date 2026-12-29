@@ -1752,9 +1752,9 @@ enum ExecState {
 /// task, or `None` to IGNORE this EXEC — either the op is already
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
 /// in-flight task), the op no longer exists, or the source ended the channel:
-/// the client sends the EXEC again on its next one. An op whose answers fill
-/// the line counts as still `Executing` ([`ReplyLine::make_room`]). The
-/// returned `op_id`
+/// on its next one a pvxs client sends the EXEC again, this crate's only a
+/// GET's. An op whose answers fill the line counts as still `Executing`
+/// ([`ReplyLine::make_room`]). The returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32, replies: &ReplyLine) -> Option<u64> {
@@ -8598,7 +8598,8 @@ impl ChannelTx {
     ///
     /// There is no permit for an error the client is to ask again for
     /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
-    /// there is: the client would run the PUT or RPC again.
+    /// there is: without it a pvxs client would run the PUT or RPC again, and
+    /// this crate's would not know that it ran.
     async fn reserve_reply<E>(
         &self,
         reply: UnsentReply<E>,

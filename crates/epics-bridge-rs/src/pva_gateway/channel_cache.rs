@@ -1598,7 +1598,8 @@ impl Downstream {
     /// The hold of `upstream` on `link` ended, its link already moved:
     /// unregister it unless a newer hold replaced it, and close the channels
     /// attached to it. Its upstream has not gone, so a put or RPC running
-    /// there has its answer first, as its client would send it again.
+    /// there has its answer first: a pvxs client would send it again, and
+    /// this repository's would not know whether it ran.
     fn end(&self, upstream: &str, link: &Arc<HoldLink>) {
         let open = {
             let c = &mut *self.0.lock();

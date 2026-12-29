@@ -969,10 +969,11 @@ impl ChannelControl {
     }
 
     /// [`Self::close`], put off until each PUT and RPC running on the channel
-    /// has its answer queued to the client, which would send an unanswered one
-    /// again on its next channel. The channel's monitors end now and it takes
-    /// no new operation; its DESTROY_CHANNEL waits for as long as the source
-    /// takes to answer, unless [`Self::close`] is called meanwhile.
+    /// has its answer queued to the client: a pvxs client would send an
+    /// unanswered one again on its next channel, and this crate's would not
+    /// know whether it ran. The channel's monitors end now and it takes no new
+    /// operation; its DESTROY_CHANNEL waits for as long as the source takes to
+    /// answer, unless [`Self::close`] is called meanwhile.
     pub fn close_when_answered(&self) {
         self.end(true);
     }
@@ -1013,7 +1014,8 @@ impl ChannelControl {
 
     /// Whether an operation's error reaches the client, which takes it as the
     /// last word, where it asks again after a destroyed channel. `ran`: the
-    /// error is of a PUT or RPC that ran, and would run again.
+    /// error is of a PUT or RPC that ran, and that a pvxs client would run
+    /// again.
     pub(crate) fn tells_error(&self, ran: bool) -> bool {
         match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
             ChannelMonitors::Open(..) => true,

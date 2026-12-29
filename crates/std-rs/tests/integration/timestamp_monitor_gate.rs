@@ -53,6 +53,7 @@ record(timestamp, "TS:MIN") {
 }
 "#;
     let server = CaServerBuilder::new()
+        .port(0)
         .register_record_type("timestamp", || Box::new(std_rs::TimestampRecord::default()))
         .db_string(db_str, &HashMap::new())
         .unwrap()
@@ -138,6 +139,7 @@ record(timestamp, "TS:SEC") {
 }
 "#;
     let server = CaServerBuilder::new()
+        .port(0)
         .register_record_type("timestamp", || Box::new(std_rs::TimestampRecord::default()))
         .db_string(db_str, &HashMap::new())
         .unwrap()

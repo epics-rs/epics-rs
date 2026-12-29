@@ -4,12 +4,10 @@
 //! `Connection` with no reconnect logic. The v2 versions take a
 //! [`Channel`] and:
 //!
-//! - GET / PUT / RPC: re-queued and re-issued when the channel is lost
-//!   mid-op, bounded by the caller's `op_timeout` — see
-//!   `requeue_on_disconnect`. pvxs does NOT surface the loss to the
-//!   caller: `GPROp::disconnected` (`clientget.cpp:380-404`) returns the
-//!   op to `chan->pending` for every one-call (`autoExec`) op, GET and PUT
-//!   alike.
+//! - GET / PUT / RPC: re-issued when the channel is lost mid-op, bounded by
+//!   the caller's `op_timeout`, but a PUT's or RPC's command goes out at most
+//!   once — see `requeue_on_disconnect`. A one-call PUT or RPC that ends with
+//!   [`PvaError::Disconnected`] was sent, and may have been executed.
 //! - MONITOR: re-issues INIT + START on every reconnect transparently. The
 //!   `callback` continues firing as long as the channel isn't closed.
 //!
@@ -58,8 +56,8 @@ use super::turns::Number;
 /// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
 /// `bev.reset()` (`clientget.cpp:487-503`), whose `Connection::cleanup`
 /// disconnects every channel on the circuit (`clientconn.cpp:176-205`). The
-/// op sees what a dropped circuit shows it, so [`requeue_on_disconnect`]
-/// re-runs it as `GPROp::disconnected` re-queues it (`:380-404`).
+/// op sees what a dropped circuit shows it, and [`requeue_on_disconnect`]
+/// treats it so.
 pub(super) fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> CircuitFault {
     tracing::warn!(addr = %server.addr, "{why}; resetting the circuit");
     server.close();
@@ -637,31 +635,34 @@ pub(crate) async fn ensure_active_with_op_timeout(
 /// `chan->pending` and returns it to `Connecting`, the channel re-enters a
 /// search bucket (`src/client.cpp:209-213`), and `Channel::createOperations`
 /// (`src/client.cpp:120-146`) re-issues every pending op once the channel is
-/// Active again; the caller's future stays pending across all of it. The
-/// single exception is `state==Exec && op!=Get && !autoExec` ("can't
-/// restart as server side-effects may occur"), which is the two-phase
-/// application API — every op here is the one-call `autoExec=true` form
-/// (`clientget.cpp:126`), so the rule is uniform and no op opts out. A PUT
-/// is re-issued exactly as pvxs re-issues it.
+/// Active again; the caller's future stays pending across all of it. So here,
+/// up to the command: pvxs also sends an `autoExec` PUT's or RPC's again
+/// after it went out, which executes it twice when only the reply was lost.
+/// Here it goes to a connection at most once, and [`CommandError`] carries
+/// which side of that an attempt failed on.
 ///
 /// `attempt` is re-run from the top, including its
 /// `Channel::ensure_active` — that is what re-searches, since
 /// `Channel::ensure_active` forces a fresh search once the server has
 /// destroyed the SID. Only [`PvaError::Disconnected`] re-queues, a reply
-/// that faulted the circuit ([`fault_circuit`]) among them: a remote
-/// `Status` or an expired deadline is the op's answer.
+/// that faulted the circuit ([`fault_circuit`]) among them, and for a command
+/// only as [`CommandError::NotSent`]: a remote `Status` or an expired deadline
+/// is the op's answer. `Disconnected` out of here therefore always means a
+/// command that was sent.
+///
 /// `op_timeout` is the whole operation's budget, as pvxs waits once per op
 /// (`client.cpp:288-299`): one deadline, fixed here, bounds every attempt
 /// and every phase in it, so neither a server that keeps dropping the
 /// channel nor one that answers each phase just in time outlasts it.
-pub(crate) async fn requeue_on_disconnect<F, Fut, T>(
+pub(crate) async fn requeue_on_disconnect<F, Fut, T, E>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
     attempt: F,
 ) -> PvaResult<T>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = PvaResult<T>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: AttemptError,
 {
     use epics_base_rs::runtime::task::yield_now;
     let deadline = deadline_from_now(op_timeout);
@@ -671,17 +672,91 @@ where
         }
         match timeout_at(deadline, attempt()).await {
             Err(_) => return Err(PvaError::Timeout),
-            Ok(Err(PvaError::Disconnected)) => {
+            Ok(Err(e)) if e.goes_again() => {
                 debug!(
                     pv = %channel.pv_name,
-                    "channel lost mid-op — re-queueing (pvxs GPROp::disconnected)"
+                    "channel lost mid-op, no command sent — re-queueing"
                 );
                 // An attempt can fail without once suspending, and what ends
                 // or replaces its circuit may need this thread to run.
                 yield_now().await;
             }
-            Ok(other) => return other,
+            Ok(ended) => return ended.map_err(E::into),
         }
+    }
+}
+
+/// What an attempt under [`requeue_on_disconnect`] fails with. The type
+/// decides what may go again: an attempt that sends no command fails with
+/// [`PvaError`], one that may send it with [`CommandError`].
+pub(crate) trait AttemptError: Into<PvaError> {
+    /// `e` ended the attempt ahead of its exec.
+    fn before_exec(e: PvaError) -> Self;
+    /// `e` ended the attempt with its exec queued on the circuit.
+    fn after_exec(e: PvaError) -> Self;
+    /// Whether a lost channel ended it and nothing would be done twice.
+    fn goes_again(&self) -> bool;
+}
+
+impl AttemptError for PvaError {
+    fn before_exec(e: PvaError) -> Self {
+        e
+    }
+
+    fn after_exec(e: PvaError) -> Self {
+        e
+    }
+
+    fn goes_again(&self) -> bool {
+        matches!(self, PvaError::Disconnected)
+    }
+}
+
+impl AttemptError for CommandError {
+    fn before_exec(e: PvaError) -> Self {
+        CommandError::NotSent(e)
+    }
+
+    fn after_exec(e: PvaError) -> Self {
+        CommandError::Sent(e)
+    }
+
+    fn goes_again(&self) -> bool {
+        matches!(self, CommandError::NotSent(PvaError::Disconnected))
+    }
+}
+
+/// A failed command (a PUT or an RPC, which can change something on the
+/// server) by whether it went out: one that did not can go again without
+/// being executed twice.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommandError {
+    /// Nothing went out: the op ended first, with its channel or circuit
+    /// ([`PvaError::Disconnected`]), or the value is not of its type.
+    #[error(transparent)]
+    NotSent(PvaError),
+    /// The command was queued on the circuit: the server refused it, or its
+    /// answer was lost and it may have been executed.
+    #[error("{}", after_sending(.0))]
+    Sent(PvaError),
+}
+
+impl From<CommandError> for PvaError {
+    fn from(e: CommandError) -> Self {
+        match e {
+            CommandError::NotSent(e) | CommandError::Sent(e) => e,
+        }
+    }
+}
+
+/// The text of `e` for a command that was sent.
+fn after_sending(e: &PvaError) -> String {
+    match e {
+        PvaError::Disconnected => "channel disconnected after the command was sent; \
+             it is not known whether it was executed"
+            .into(),
+        e => e.to_string(),
     }
 }
 
@@ -733,6 +808,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     type Request = std::borrow::Cow<'a, [u8]>;
     type Intro = Arc<FieldDesc>;
     type Out = MarkedRead;
+    type Error = PvaError;
     const COMMAND: Command = Command::Get;
     const NAME: &'static str = "GET";
 
@@ -1266,6 +1342,7 @@ where
     type Request = Q;
     type Intro = FieldDesc;
     type Out = ();
+    type Error = CommandError;
     const COMMAND: Command = Command::Put;
     const NAME: &'static str = "PUT";
 
@@ -1316,6 +1393,8 @@ trait OneShotOp: Copy {
     /// The INIT prototype as the exec reply is decoded against it.
     type Intro;
     type Out;
+    /// [`PvaError`] for an op that only reads.
+    type Error: AttemptError;
     /// The command the op's frames carry.
     const COMMAND: Command;
     /// The command, as the op's error texts name it.
@@ -1371,9 +1450,9 @@ trait OneShotOp: Copy {
 }
 
 /// The one-call op: INIT, exec, completion and DESTROY on one ioid, as
-/// pvxs's `GPROp` runs it (`clientget.cpp:110`), re-queued on a lost channel
-/// by [`requeue_on_disconnect`]. The ioid's [`IoidGuard`] releases its router
-/// slot on every exit but a kept op's.
+/// pvxs's `GPROp` runs it (`clientget.cpp:110`), re-queued by
+/// [`requeue_on_disconnect`] on a channel lost before the exec. The ioid's
+/// [`IoidGuard`] releases its router slot on every exit but a kept op's.
 fn run_one_shot<O: OneShotOp>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
@@ -1383,10 +1462,11 @@ fn run_one_shot<O: OneShotOp>(
 }
 
 /// One attempt of [`run_one_shot`].
-async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> PvaResult<O::Out> {
-    let (server, sid) = channel.ensure_active().await?;
+async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> Result<O::Out, O::Error> {
+    let unsent = O::Error::before_exec;
+    let (server, sid) = channel.ensure_active().await.map_err(unsent)?;
     let order = server.byte_order();
-    let pv_req = op.pv_request(order)?;
+    let pv_req = op.pv_request(order).map_err(unsent)?;
     one_shot_on(channel, server, sid, order, op, pv_req.as_ref()).await
 }
 
@@ -1399,11 +1479,12 @@ async fn one_shot_on<O: OneShotOp>(
     order: ByteOrder,
     op: O,
     pv_req: &[u8],
-) -> PvaResult<O::Out> {
+) -> Result<O::Out, O::Error> {
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
     let (ioid, init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, O::COMMAND.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
+    let unsent = O::Error::before_exec;
 
     // INIT alone: the exec goes out only after the INIT reply lands. A pvxs
     // server dispatches every complete message in its receive buffer in one
@@ -1413,37 +1494,39 @@ async fn one_shot_on<O: OneShotOp>(
     // gets the whole circuit reset with no MESSAGE and no Status
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
-    server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, pv_req))?;
+    server
+        .send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, pv_req))
+        .map_err(unsent)?;
     ioid_guard.sent();
-    let init_frame = await_oneshot_frame(init_rx).await?;
-    let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
-    let intro = ioid_guard.done_on_err(init.and_then(O::intro))?;
+    let init_frame = await_oneshot_frame(init_rx).await.map_err(unsent)?;
+    let init = op_init_reply(&server, sid, &init_frame, O::NAME).map_err(|e| unsent(e.into()))?;
+    let intro = ioid_guard
+        .done_on_err(init.and_then(O::intro))
+        .map_err(unsent)?;
 
     // A transport failure (send / timeout / malformed reply) fails the op:
     // a late snapshot reply on this op's ioid would desync the exec
     // done-frame await.
     let present = if let Some(desc) = op.fetch_present(&intro) {
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
-        server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
-        let snap_frame = await_oneshot_frame(readback_rx).await?;
-        let readback = put_readback_reply(&server, sid, &snap_frame, desc)?;
-        Some(ioid_guard.done_on_err(readback)?.value)
+        server
+            .send_for_channel_sync(sid, codec.build_put_get(sid, ioid))
+            .map_err(unsent)?;
+        let snap_frame = await_oneshot_frame(readback_rx).await.map_err(unsent)?;
+        let readback =
+            put_readback_reply(&server, sid, &snap_frame, desc).map_err(|e| unsent(e.into()))?;
+        Some(ioid_guard.done_on_err(readback).map_err(unsent)?.value)
     } else {
         None
     };
 
-    let exec = ioid_guard.done_on_err(op.exec_frame(
-        &codec,
-        sid,
-        ioid,
-        order,
-        &intro,
-        present.as_ref(),
-    ))?;
-    server.send_for_channel_sync(sid, exec)?;
+    let exec = op.exec_frame(&codec, sid, ioid, order, &intro, present.as_ref());
+    let exec = ioid_guard.done_on_err(exec).map_err(unsent)?;
+    server.send_for_channel_sync(sid, exec).map_err(unsent)?;
 
-    let reply_frame = await_oneshot_frame(reply_rx).await?;
-    let result = O::exec_reply(&server, sid, &reply_frame, &intro)?;
+    let sent = O::Error::after_exec;
+    let reply_frame = await_oneshot_frame(reply_rx).await.map_err(sent)?;
+    let result = O::exec_reply(&server, sid, &reply_frame, &intro).map_err(|e| sent(e.into()))?;
 
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
@@ -1455,7 +1538,7 @@ async fn one_shot_on<O: OneShotOp>(
         ioid_guard.done();
     }
     drop(ioid_guard);
-    result
+    result.map_err(sent)
 }
 
 /// An op's INIT reply. The outer error is a reply that faulted the circuit
@@ -2098,7 +2181,7 @@ pub async fn op_put_begin(
     requeue_on_disconnect(channel, op_timeout, || {
         let request = request.map(|r| r as &dyn EncodePvRequest);
         let attempt = op_put_begin_attempt(channel, request, fetch_present, Some(op_timeout));
-        async { Ok(attempt.await?) }
+        async { attempt.await.map_err(PvaError::from) }
     })
     .await
 }
@@ -2348,7 +2431,9 @@ impl PutOp {
     }
 
     /// DATA phase: send `value` as the delta `changed` selects, await the
-    /// completion status, and destroy the op.
+    /// completion status, and destroy the op. Its error does not tell whether
+    /// DATA went out: [`Self::send`] fails only when it did not,
+    /// [`PutSent::wait`] only when it did.
     pub async fn commit(self, value: &PvField, changed: &BitSet) -> PvaResult<()> {
         self.send(value, changed).await?.wait().await
     }
@@ -2413,6 +2498,8 @@ impl PutOp {
     /// [`Self::commit`] of a delta built from dotted-path assignments against
     /// the prototype — the same single owner (`build_field_delta`) the
     /// one-call multi-field PUTs use, so both produce identical wire deltas.
+    /// [`Self::send_fields_typed`] and [`PutSent::wait`] tell apart, as for
+    /// [`Self::commit`], a put that failed unsent and one that was sent.
     pub async fn commit_fields_typed(self, assignments: &[(String, PutLeaf)]) -> PvaResult<()> {
         self.send_fields_typed(assignments).await?.wait().await
     }
@@ -2428,15 +2515,29 @@ impl PutOp {
     /// pvxs's `build()` put hands the `GetOPut` readback to the builder as
     /// the prototype (`clientget.cpp:286-291`), so its marks ride the PUT.
     /// With no readback it sends what [`Self::commit_fields_typed`] sends.
+    /// [`Self::send_fields_onto_present`] and [`PutSent::wait`] tell apart, as
+    /// for [`Self::commit`], a put that failed unsent and one that was sent.
     pub async fn commit_fields_onto_present(
-        mut self,
+        self,
         assignments: &[(String, PutLeaf)],
     ) -> PvaResult<()> {
+        self.send_fields_onto_present(assignments)
+            .await?
+            .wait()
+            .await
+    }
+
+    /// [`Self::send`] of the delta [`Self::commit_fields_onto_present`]
+    /// builds.
+    pub async fn send_fields_onto_present(
+        mut self,
+        assignments: &[(String, PutLeaf)],
+    ) -> PvaResult<PutSent> {
         let (value, changed) = match self.present.take() {
             Some((base, marked)) => assign_fields(&self.intro, base, marked, assignments)?,
             None => build_field_delta(&self.intro, assignments)?,
         };
-        self.send_now(&value, &changed)?.wait().await
+        self.send_now(&value, &changed)
     }
 
     /// What the readback marked.
@@ -2590,7 +2691,9 @@ impl std::fmt::Debug for PutSent {
 }
 
 impl PutSent {
-    /// Await the completion status and destroy the op.
+    /// Await the completion status and destroy the op. The put was sent, so
+    /// a lost channel leaves open whether it was executed
+    /// ([`CommandError::Sent`]).
     pub async fn wait(self) -> PvaResult<()> {
         let PutSent {
             mut reply,
@@ -2627,7 +2730,7 @@ pub async fn op_put_open(
     let op = requeue_on_disconnect(channel, op_timeout, || {
         let request = pv_request.map(|r| r as &dyn EncodePvRequest);
         let attempt = op_put_begin_attempt(channel, request, false, None);
-        async { Ok(attempt.await?) }
+        async { attempt.await.map_err(PvaError::from) }
     })
     .await?;
     let PutOp {
@@ -2815,7 +2918,7 @@ pub enum PutError {
     FixValue(PvaError),
     /// DATA was queued on the circuit: the server refused the put, or its
     /// answer was lost and the put may have been applied.
-    #[error(transparent)]
+    #[error("{}", after_sending(.0))]
     Sent(PvaError),
 }
 
@@ -5333,8 +5436,8 @@ pub(crate) async fn op_rpc_with_request_value(
     run_rpc(channel, &desc, &value, arg, op_timeout).await
 }
 
-/// The one-call RPC: an [`RpcOp`] opened and executed, both again on a lost
-/// channel, as pvxs re-queues its `autoExec` op at any stage.
+/// The one-call RPC: an [`RpcOp`] opened and executed, both again on a
+/// channel lost before its argument went out.
 async fn run_rpc(
     channel: &Arc<Channel>,
     request_desc: &FieldDesc,
@@ -5347,9 +5450,10 @@ async fn run_rpc(
     })?;
     let arg = RpcBody::new(|order| encode_rpc_exec_arg(&arg, order))?;
     requeue_on_disconnect(channel, op_timeout, || async {
-        let op = op_rpc_open_attempt(channel, &request).await?;
-        let arg = arg.bytes(op.order)?;
-        Ok(op.exec(&arg).await?)
+        let op = op_rpc_open_attempt(channel, &request).await;
+        let op = op.map_err(CommandError::NotSent)?;
+        let arg = arg.bytes(op.order).map_err(CommandError::NotSent)?;
+        op.exec(&arg).await
     })
     .await
 }
@@ -5428,14 +5532,14 @@ impl std::fmt::Debug for RpcOp {
 impl RpcOp {
     /// Send `arg` and await the answer, with no deadline. The first poll
     /// queues the frame or, once the channel is lost, answers
-    /// [`RpcError::NotSent`]: it never waits for a reconnect.
-    pub async fn execute(self, arg: RpcArg<'_>) -> Result<RpcReply, RpcError> {
-        let arg = encode_rpc_exec_arg(&arg, self.order).map_err(RpcError::NotSent)?;
+    /// [`CommandError::NotSent`]: it never waits for a reconnect.
+    pub async fn execute(self, arg: RpcArg<'_>) -> Result<RpcReply, CommandError> {
+        let arg = encode_rpc_exec_arg(&arg, self.order).map_err(CommandError::NotSent)?;
         self.exec(&arg).await
     }
 
     /// [`Self::execute`] of an argument encoded in the circuit's order.
-    async fn exec(self, arg: &[u8]) -> Result<RpcReply, RpcError> {
+    async fn exec(self, arg: &[u8]) -> Result<RpcReply, CommandError> {
         let Self {
             server,
             sid,
@@ -5447,37 +5551,14 @@ impl RpcOp {
         } = self;
         let frame = rpc_frame(sid, ioid, 0x00, order, arg);
         if !server.send_for_op(ioid, frame) {
-            return Err(RpcError::NotSent(PvaError::Disconnected));
+            return Err(CommandError::NotSent(PvaError::Disconnected));
         }
         let reply = await_oneshot_frame(reply_rx)
             .await
-            .map_err(RpcError::Sent)?;
-        let result = rpc_reply(&server, sid, &reply).map_err(|f| RpcError::Sent(f.into()))?;
+            .map_err(CommandError::Sent)?;
+        let result = rpc_reply(&server, sid, &reply).map_err(|f| CommandError::Sent(f.into()))?;
         guard.done();
-        result.map_err(RpcError::Sent)
-    }
-}
-
-/// A failed [`RpcOp::execute`], by whether its argument went out: one that
-/// did not can go out on a new op without calling twice.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum RpcError {
-    /// Nothing went out: the op ended first, with its channel or circuit
-    /// ([`PvaError::Disconnected`]), or the argument is not of its type.
-    #[error(transparent)]
-    NotSent(PvaError),
-    /// The argument was queued on the circuit: the server refused the call,
-    /// or its answer was lost and the call may have been made.
-    #[error(transparent)]
-    Sent(PvaError),
-}
-
-impl From<RpcError> for PvaError {
-    fn from(e: RpcError) -> Self {
-        match e {
-            RpcError::NotSent(e) | RpcError::Sent(e) => e,
-        }
+        result.map_err(CommandError::Sent)
     }
 }
 

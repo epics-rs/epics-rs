@@ -3,7 +3,8 @@
 //! then processes follows the C column, not the CA arm (a PP link processes
 //! a target whose field is not `pp`). Pinned to oracleStdIoc (C ground truth
 //! §5.7, its DB verbatim). Cross-channel order is not reliable in C, so
-//! each field's own post sequence is asserted.
+//! each field's own post sequence is asserted. An entry read at delivery has
+//! the alarm of the last post it holds, where C's has the first's.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -294,7 +295,7 @@ async fn a_link_put_posts_what_a_ca_put_posts() {
     assert_eq!(
         c2.drain(),
         want(&[
-            ("VAL", &[(None, 0, 0)]),
+            ("VAL", &[(None, LINK, INVALID)]),
             ("RES", &[(Some(0.0), 0, 0)]),
             ("N", &[]),
             ("NUSE", &[(Some(0.0), 0, 0), (Some(0.0), LINK, INVALID)]),
@@ -320,7 +321,7 @@ async fn a_link_put_posts_what_a_ca_put_posts() {
     assert_eq!(
         c2.drain(),
         want(&[
-            ("VAL", &[(None, 0, 0)]),
+            ("VAL", &[(None, LINK, INVALID)]),
             ("RES", &[]),
             ("N", &[(Some(2.0), 0, 0)]),
             ("NUSE", &[(Some(0.0), 0, 0), (Some(0.0), LINK, INVALID)]),

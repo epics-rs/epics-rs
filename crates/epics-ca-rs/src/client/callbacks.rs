@@ -844,16 +844,16 @@ impl CallbackLane {
 ///
 /// A connect begins an epoch, which lasts until the next connect and rides
 /// the circuit the channel connected on: its items queue on that circuit's
-/// [`LaneQueue`] in arrival order. A connection change is an item holding
-/// the state announced, and running it sends the fewest events from the
-/// state sent last ([`ConnState::events_to`]), every outage between them
-/// once. An epoch's first turn waits for the channel's own turns left on
-/// the previous epoch's circuit and the newest exception that circuit
-/// raised, so nothing of it runs before the previous one's disconnect and
-/// that exception, as libca raises it before it disconnects the circuit's
-/// channels (`cac.cpp:1235-1253`), and not for the jobs queued there after
-/// both. An epoch begun on the previous one's circuit waits for what that
-/// one still waits for.
+/// [`LaneQueue`] in arrival order. A connection change is an item holding the
+/// state announced, and running it sends the fewest events from the state sent
+/// last ([`ConnState::events_to`]), every outage between them once and with it
+/// a loss of the read right that is back. An epoch's first turn waits for the
+/// channel's own turns left on the previous epoch's circuit and the newest
+/// exception that circuit raised, so nothing of it runs before the previous
+/// one's disconnect and that exception, as libca raises it before it
+/// disconnects the circuit's channels (`cac.cpp:1235-1253`), and not for the
+/// jobs queued there after both. An epoch begun on the previous one's circuit
+/// waits for what that one still waits for.
 ///
 /// Items take a place, and a turn runs only the items of its own place. A
 /// place takes items while its turn has not started and its batch is the
@@ -1709,6 +1709,31 @@ mod tests {
             assert_eq!(
                 *log.lock().unwrap(),
                 ["read=true", "Long(1)", "Long(2)", "read=false", "Long(3)"]
+            );
+        }
+
+        /// A read right that goes and comes back at the capacity is sent as
+        /// gone and back from the item both merge into.
+        #[epics_macros_rs::epics_test]
+        async fn a_read_right_lost_and_back_at_capacity_is_sent() {
+            const CAPACITY: usize = 4;
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, rx) = ChannelLane::new(16, CAPACITY, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging_rights(&log, rx), Arc::default(), CAPACITY);
+            connect(&channel);
+            for v in 0..4 {
+                channel.update(sub, long(v));
+            }
+            channel.announce(|s| s.after(Announce::Rights(NONE)));
+            channel.announce(|s| s.after(Announce::Rights(ALL)));
+            channel.update(sub, long(4));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.concat(),
+                "read=trueread=falseread=trueLong(0)Long(1)Long(2)Long(3)Long(4)"
             );
         }
 

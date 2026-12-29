@@ -554,14 +554,14 @@ impl<T> std::fmt::Debug for Permit<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::mem::ManuallyDrop;
     use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
     use std::pin::pin;
     use std::rc::Rc;
     use std::sync::Mutex;
     use std::task::{RawWaker, RawWakerVTable, Wake, Waker};
-    use std::thread::{self, ThreadId};
+    use std::thread;
     use std::time::Instant;
 
     use fact_budget::FACT_BUDGET;
@@ -698,39 +698,39 @@ mod tests {
         assert_eq!(poll(pin!(tx.closed())), Poll::Ready(()));
     }
 
-    /// Counts the wakes that come from its own thread.
-    struct Own(ThreadId, AtomicUsize);
-
-    impl Wake for Own {
-        fn wake(self: Arc<Self>) {
-            let own = thread::current().id() == self.0;
-            self.1.fetch_add(own.into(), Ordering::Relaxed);
-        }
-    }
-
     /// Else a receiver that keeps the only CPU from its sender does so for good.
     #[test]
     fn no_poll_wakes_its_own_task() {
-        const MESSAGES: usize = if cfg!(miri) { 20 } else { 100_000 };
-        let (tx, mut rx) = unbounded_channel();
-        let (room, mut taken) = channel(1);
-        let own = Arc::new(Own(thread::current().id(), AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&own));
-        thread::scope(|s| {
-            s.spawn(move || (0..MESSAGES).for_each(|n| tx.send(n).unwrap()));
-            s.spawn(move || while taken.blocking_recv().is_some() {});
-            for n in 0..MESSAGES {
-                while poll_with(pin!(rx.recv()), &waker).is_pending() {
-                    thread::yield_now();
-                }
-                let mut send = pin!(room.send(n));
-                while poll_with(send.as_mut(), &waker).is_pending() {
-                    thread::yield_now();
-                }
+        /// What `wait` returns if `comes` is what it waits for.
+        fn once<F: Future>(wait: F, comes: impl Fn()) -> F::Output {
+            let (woken, waker) = Woken::new();
+            let clones = Clones(&waker, &comes);
+            // SAFETY: dropped before `clones`.
+            let waker = unsafe { clones.waker() };
+            let polled = poll_with(pin!(wait), &waker);
+            assert_eq!(woken.times(), 0, "it was not in the line yet");
+            match polled {
+                Poll::Ready(output) => output,
+                Poll::Pending => panic!("nobody wakes it any more"),
             }
-            drop(room);
-        });
-        assert_eq!(own.1.load(Ordering::Relaxed), 0);
+        }
+
+        let (tx, mut rx) = unbounded_channel();
+        assert_eq!(once(rx.recv(), || tx.send(1).unwrap()), Some(1));
+        let tx = Cell::new(Some(tx));
+        assert_eq!(once(rx.recv(), || drop(tx.take())), None);
+
+        let (tx, rx) = channel(1);
+        let rx = RefCell::new(rx);
+        let room = || assert_eq!(rx.borrow_mut().try_recv(), Ok(1));
+        tx.try_send(1).unwrap();
+        assert_eq!(once(tx.send(2), room), Ok(()));
+        let end = || rx.borrow_mut().close();
+        assert_eq!(once(tx.send(3), end), Err(SendError(3)));
+
+        let (tx, rx) = channel::<u8>(1);
+        let rx = Cell::new(Some(rx));
+        once(tx.closed(), || drop(rx.take()));
     }
 
     /// Uses its channel as it is woken or dropped, which a thread that holds

@@ -34,6 +34,8 @@
  *
  * Put is taken by the drive, for all that was typed before it. C defect: a pass
  * for an older value drove that value, and cleared Put, with a newer one typed.
+ * Pressed again while the drive sends the motors, it is one press with the first,
+ * and what was typed between the two is only shown.
  *
  * A stop is never followed by a move of its own: a request, a tweak or a Put
  * that waited when STOP was pressed on a motor, or for a move which ended
@@ -294,8 +296,9 @@ double	shown;
 double	own;
 int	echo;
 int	fresh;
-int	cut;	/* the line to our own records, until all is put again */
 int	putAgain;
+/* The line to our own records was cut, and all is not put again yet. */
+#define CUT	(putAgain || efTest(lineCut))
 int	silent;	/* one of them did not answer */
 int	lineLost;	/* what was asked in the cut waits, and is not told of yet */
 #define ASK(WHAT, VAR, SEEN, FLAG, LO, HI)	ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, 0)
@@ -304,7 +307,7 @@ int	lineLost;	/* what was asked in the cut waits, and is not told of yet */
 	fresh = efTestAndClear(FLAG); \
 	news = 0; \
 	HEAR(WHAT, SEEN, LO, HI); \
-	if (fresh || cut || !WAITS(WHAT)) { \
+	if (fresh || CUT || !WAITS(WHAT)) { \
 		own = VAR; \
 		if (WAITS(WHAT)) VAR = CLAMPED(typed[WHAT], LO, HI); \
 		if (fresh && toldAt[WHAT] != 0) VAR = CLAMPED(told[WHAT], LO, HI); \
@@ -334,8 +337,8 @@ int	lineLost;	/* what was asked in the cut waits, and is not told of yet */
 			} else { \
 				if (!WAITS(WHAT) || !SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \
 					if (serving == WHAT && stands[WHAT] == HELD) stands[0] = HELD; \
-					if (cut && !echo) lineLost = 1; \
-					stands[WHAT] = (echo || cut ? HELD : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? NEW : BEHIND); \
+					if (CUT && !echo) lineLost = 1; \
+					stands[WHAT] = (echo || CUT ? HELD : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? NEW : BEHIND); \
 				} \
 				typedAt[WHAT] = (echo ? AN_ECHO : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? toldAt[WHAT] : ARRIVED(VAR)); \
 				typed[WHAT] = VAR; \
@@ -383,7 +386,7 @@ int	looks;	/* the start is over, which writes the setpoints itself */
 #define AUTO_BUTTON	2
 double	answered[32];	/* the tweaks by their numbers below */
 #define STANDS(N, VAR)	(VAR && ARRIVED(VAR) != answered[N])
-#define PRESSED(N, VAR)	(!cut && STANDS(N, VAR))
+#define PRESSED(N, VAR)	(!CUT && STANDS(N, VAR))
 #define ANSWER(N, VAR)	answered[N] = ARRIVED(VAR); VAR = 0; pvPut(VAR)
 #define PUT_PRESSED	PRESSED(PUT_BUTTON, putVals)
 #define IN_AUTO	STANDS(AUTO_BUTTON, autoMode)
@@ -438,7 +441,7 @@ int	stopped;	/* what such a press holds */
 	if (!PUT_PRESSED) putPass = NO_PUT
 /* Not in a cut: the answer to a Put raises Moving in the database, and when that
  * ends on its own the soft E falls back to its readback. */
-#define MOVING_ENDS	(movingNow && DONE && !asked && !PUT_PRESSED && !cut)
+#define MOVING_ENDS	(movingNow && DONE && !asked && !PUT_PRESSED && !CUT)
 #define TAKE(VAR)	PASS_ENDS; serving = asked; VAR = typed[serving]; FIND_NEXT
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
@@ -481,7 +484,17 @@ int	button;	/* the tweak that is served */
 /* Put is for what is shown when the drive begins: what is typed after that
  * waits for a Put of its own. It is cleared behind the motors' puts, for a
  * client that waits for that and then looks at the motors. */
-#define TAKE_PUT	ANSWER(PUT_BUTTON, putVals); putPass = NO_PUT
+#define TAKE_PUT \
+	pvGetCancel(putCleared); \
+	pvGet(putCleared, ASYNC); \
+	ANSWER(PUT_BUTTON, putVals); \
+	putPass = NO_PUT
+
+/* A press ahead of that clear is no event, 1 over 1, and is one with the press
+ * before it. The get tells when the last one came: what was typed before it is
+ * shown, and does not hold Moving for a Put that nobody will press again. */
+#define TAKEN_WITH_PUT \
+	if (putCleared && typedAt[serving] && typedAt[serving] <= ARRIVED(putCleared)) DONE = 1
 
 /* What a refused setpoint falls back to: what came through the limits last. */
 #define KEEP_SETPOINTS \
@@ -529,7 +542,7 @@ int	button;	/* the tweak that is served */
 #define TELL_STOPPED	TELL_NOT_DONE("Move stopped, new request not done")
 
 /* Between two moves too, behind a cut. The limits are put first, as they draw a
- * setpoint in. */
+ * setpoint in. A second cut meanwhile sets the flag anew. */
 #define HERE(VAR)	&& pvConnected(VAR)
 #define BUTTON_HERE(N, VAR)	HERE(VAR)
 #define OURS_HERE \
@@ -547,22 +560,22 @@ int	button;	/* the tweak that is served */
 		} \
 	}
 #define LINE_BACK \
+	putAgain = 1; \
+	efClear(lineCut); \
 	SHOWN(PUT_BACK) \
 	pvPut(seqMsg1); \
 	pvPut(seqMsg2); \
 	pvPut(opAlert); \
 	silent = 0; \
-	putAgain = 1; \
 	REQUESTS; \
-	putAgain = 0; \
 	BUTTONS(BUTTON_BACK) \
 	if (!silent && pvGet(autoMode) != pvStatOK) silent = 1; \
 	if (!silent && autoMode && !IN_AUTO) { \
 		TO_MANUAL; \
 	} \
-	cut = 0; \
-	if (silent || !OURS_HERE) cut = 1; \
-	if (lineLost && !cut) { \
+	putAgain = 0; \
+	if (silent || !OURS_HERE) efSet(lineCut); \
+	if (lineLost && !CUT) { \
 		lineLost = 0; \
 		TELL_NOT_DONE("Line was lost, request not done"); \
 	}

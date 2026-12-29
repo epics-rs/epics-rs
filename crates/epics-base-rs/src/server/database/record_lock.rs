@@ -1078,27 +1078,35 @@ fn thread_key() -> u64 {
     })
 }
 
-#[cfg(debug_assertions)]
 thread_local! {
     /// How many lock sets this thread holds — counted where the mutex is
     /// taken and released, so no body run under a set can miss it.
     static SETS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
     /// How many [`InitPass`] scopes this thread is inside.
     static INIT_PASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether this thread is under a record's hold as C `dbScanLock` holds it, in
-/// a debug build; `None` in a release build, which does not count. For a
-/// caller that must never wait on another thread under the hold. An
+/// a debug build; `None` in a release build, which does not count `InitPass`es.
+/// For a caller that must never wait on another thread under the hold. An
 /// `InitPass` is not such a hold: the set it takes only guards the data.
 #[inline]
 pub fn scan_lock_held() -> Option<bool> {
     #[cfg(debug_assertions)]
-    return Some(
-        SETS_HELD.with(std::cell::Cell::get) > 0 && INIT_PASS.with(std::cell::Cell::get) == 0,
-    );
+    return Some(holds_a_lock_set() && INIT_PASS.with(std::cell::Cell::get) == 0);
     #[cfg(not(debug_assertions))]
     None
+}
+
+/// Whether this thread holds the mutex of any lock set, an `InitPass`'s too:
+/// a thread that waits for that set waits for this one.
+#[inline]
+pub(crate) fn holds_a_lock_set() -> bool {
+    SETS_HELD.get() > 0
 }
 
 /// `iocInit`'s `init_record` walks, which C runs with no `dbScanLock`
@@ -1206,8 +1214,7 @@ impl LockSet {
         unsafe { self.held.get().write(Some(guard)) };
         self.owner.store(me, Ordering::Release);
         self.depth.store(1, Ordering::Relaxed);
-        #[cfg(debug_assertions)]
-        SETS_HELD.with(|n| n.set(n.get() + 1));
+        SETS_HELD.set(SETS_HELD.get() + 1);
         Some(SetGuard::of(self))
     }
 
@@ -1253,8 +1260,7 @@ impl LockSet {
         unsafe { self.held.get().write(Some(guard)) };
         self.owner.store(me, Ordering::Release);
         self.depth.store(1, Ordering::Relaxed);
-        #[cfg(debug_assertions)]
-        SETS_HELD.with(|n| n.set(n.get() + 1));
+        SETS_HELD.set(SETS_HELD.get() + 1);
     }
 
     /// Wait for the mutex linked as a [`Taker`] of this set, for
@@ -1447,8 +1453,7 @@ impl LockSet {
         // could publish itself and be overwritten by this store.
         self.depth.store(0, Ordering::Relaxed);
         self.owner.store(0, Ordering::Release);
-        #[cfg(debug_assertions)]
-        SETS_HELD.with(|n| n.set(n.get() - 1));
+        SETS_HELD.set(SETS_HELD.get() - 1);
         // SAFETY: as in `lock_fresh` — the mutex is still held here.
         let guard = unsafe { (*self.held.get()).take() };
         drop(guard);
@@ -5721,6 +5726,46 @@ mod tests {
         assert_eq!(scan_lock_held(), Some(false));
         assert_eq!(taken.recv().unwrap(), Some(true), "contended take");
         h.join().unwrap();
+    }
+
+    /// [`holds_a_lock_set`] is this thread's own count of sets in every
+    /// build, and a panic under the guards takes it back.
+    #[test]
+    fn holds_a_lock_set_until_the_last_guard_goes() {
+        let db = PvDatabase::new();
+        let [a, b] = ["HS:A", "HS:B"].map(|name| adopted_cell(&db, name));
+        let one = db.lock_instance(&a);
+        let two = db.lock_instance(&b);
+        std::thread::scope(|s| {
+            let other = s.spawn(holds_a_lock_set);
+            assert!(!other.join().unwrap(), "another thread's");
+        });
+        drop(one);
+        assert!(holds_a_lock_set(), "the second set");
+        b.unheld(&db, || assert!(!holds_a_lock_set(), "unheld"));
+        assert!(holds_a_lock_set(), "retaken");
+        drop(two);
+        assert!(!holds_a_lock_set());
+
+        let held = db.lock_records(["HS:A", "HS:B"]);
+        assert!(holds_a_lock_set(), "many");
+        drop(held);
+        assert!(!holds_a_lock_set());
+
+        let under = || {
+            let _one = db.lock_instance(&a);
+            let _again = db.lock_instance(&a);
+            assert!(holds_a_lock_set());
+            std::panic::resume_unwind(Box::new(()));
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(under)).is_err());
+        assert!(!holds_a_lock_set(), "after a panic");
+        {
+            let _init = InitPass::enter();
+            let _held = db.lock_instance(&a);
+            assert!(holds_a_lock_set(), "an init pass's");
+        }
+        assert!(!holds_a_lock_set());
     }
 
     /// Boundary: `f` unwinds out of the park. The set is retaken, so the

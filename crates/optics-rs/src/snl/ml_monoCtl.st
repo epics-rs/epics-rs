@@ -22,6 +22,14 @@ program ml_monoCtl  ("P=xxx:, M_THETA=m9, M_THETA2=m12, M_Y=m10, M_Z=m11, Y_OFF=
  * 03-12-09 tmm   Adapted from kohzuCtl.st for multilayer monochromator
  */
 
+/* The first to be told again. Nobody can write a name, so an event behind the
+ * first one tells of a new connection. */
+string  ours;
+assign  ours to "{P}ml_monoThetaPv.NAME";
+monitor ours;
+evflag	lineCut;
+sync	ours lineCut;
+
 /* General Purpose PV's used by sequence */
 short ml_monoCtlDebug;
 assign  ml_monoCtlDebug to "{P}ml_monoCtlDebug"; 
@@ -47,6 +55,8 @@ monitor opAck;
 short   putVals; 
 assign  putVals to "{P}ml_monoPut";
 monitor putVals;
+short   putCleared;
+assign  putCleared to "{P}ml_monoPut";
 
 /* {P}ml_monoMode is the user's "Manual/Auto" menu.  If {P}ml_monoMode==0,
  * nothing happens to motors until the user sets {P}ml_monoPut=1.  If
@@ -883,7 +893,7 @@ state waitForCmnd {
 		LOOK;
 	} state request
 
-	when (cut && OURS_HERE && delay(.1)) {
+	when (CUT && OURS_HERE && delay(.1)) {
 		LINE_BACK;
 	} state waitForCmndReady
 
@@ -1280,6 +1290,7 @@ state move_ml_mono {
 
 	when (1) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono\n");
+		TAKEN_WITH_PUT;
 	} state waitForCmndEnter
 }
 
@@ -1539,12 +1550,13 @@ state stopped_ml_monoWait {
 ss updatePsuedo {
 state init {
 	when () {
+		efClear(lineCut);
 	} state update
 }
 
 state update {
-	when (!cut && !OURS_HERE) {
-		cut = 1;
+	when (!efTest(lineCut) && !OURS_HERE) {
+		efSet(lineCut);
 	} state update
 
 	when (efTestAndClear(thetaMotRdbkPseudo_mon)) {

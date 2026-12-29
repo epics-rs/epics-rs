@@ -40,11 +40,17 @@ fn ioc_child() {
     } else {
         epics_base_rs::runtime::task::test_block_on(ioc.run_with_pva(&stcmd))
     };
-    run.expect("the IOC runs");
+    // As `softioc-rs` prints it, for `rs_ioc_port_was_taken`.
+    run.unwrap_or_else(|e| panic!("the IOC runs: {e}"));
 }
 
-/// stdout and stderr of an IOC on `script`, typed `input`.
+/// stdout and stderr of an IOC on `script`, typed `input`. A port taken
+/// before the IOC bound it is drawn again.
 fn run_ioc(script: &str, input: &[u8], ca_only: bool) -> (String, String) {
+    named_port::on_a_named_port(|port| run_ioc_on(script, input, ca_only, port)).1
+}
+
+fn run_ioc_on(script: &str, input: &[u8], ca_only: bool, port: u16) -> Option<(String, String)> {
     let dir = tempfile::tempdir().unwrap();
     let stcmd = dir.path().join("st.cmd");
     std::fs::write(&stcmd, script).unwrap();
@@ -54,7 +60,7 @@ fn run_ioc(script: &str, input: &[u8], ca_only: bool) -> (String, String) {
         cmd.env(CA_ONLY, "1");
     }
     cmd.env(CHILD, &stcmd)
-        .env("EPICS_CAS_SERVER_PORT", "0")
+        .env("EPICS_CAS_SERVER_PORT", port.to_string())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_BROADCAST_PORT", "0")
@@ -75,10 +81,11 @@ fn run_ioc(script: &str, input: &[u8], ca_only: bool) -> (String, String) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let out = child.wait_with_output();
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if named_port::verdict::rs_ioc_port_was_taken(&stderr, port) {
+        return None;
+    }
+    Some((String::from_utf8_lossy(&out.stdout).into_owned(), stderr))
 }
 
 /// The `pvxsr 1` source and PV lines of `stdout`.

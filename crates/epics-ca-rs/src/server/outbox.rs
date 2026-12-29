@@ -222,13 +222,15 @@ impl MonitorGate {
 
     /// Whether the client was last told the opposite of the read right `read`,
     /// which the caller answers by posting one event: a second call finds
-    /// nothing left to answer.
-    pub(crate) fn take_owed(&self, read: bool) -> bool {
+    /// nothing left to answer. `settle` is told it before the next delivery.
+    pub(crate) fn take_owed(&self, read: bool, settle: impl FnOnce(bool)) -> bool {
         let want = LastSent::under(read);
-        self.last
-            .lock()
-            .as_mut()
-            .is_some_and(|last| std::mem::replace(last, want) != want)
+        self.deliver(|last| {
+            let owed = std::mem::replace(last, want) != want;
+            settle(owed);
+            owed
+        })
+        .unwrap_or(false)
     }
 
     /// Retire this subscription. After this returns, no further

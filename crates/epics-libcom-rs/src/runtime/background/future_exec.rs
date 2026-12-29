@@ -103,10 +103,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::callback_executor::{
-    Callback, CallbackError, CallbackHandle, CallbackPriority, Run, TaskEntry,
+    Callback, CallbackError, CallbackHandle, CallbackPriority, FACILITY, Run, TaskEntry,
 };
 use super::delayed_timer::TimerHandle;
-use super::facility::contain;
+use super::facility::{contain, run_isolated};
 use crate::runtime::offload::{OffloadJob, OffloadPool};
 use crate::runtime::turn;
 
@@ -349,6 +349,8 @@ impl<T> Shared<T> {
     }
 }
 
+type TaskFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
 /// A spawned future plus everything needed to re-schedule it: the executor's
 /// unit of work, and the [`Waker`] handed to its own polls.
 struct Task<T> {
@@ -356,7 +358,7 @@ struct Task<T> {
     state: AtomicU8,
     /// The future, taken out for the duration of a poll and put back on
     /// `Pending`. `None` means "consumed" — completed, cancelled, or panicked.
-    future: Mutex<Option<Pin<Box<dyn Future<Output = T> + Send>>>>,
+    future: Mutex<Option<TaskFuture<T>>>,
     shared: Arc<Shared<T>>,
     /// Where to push ourselves on wake.
     callbacks: CallbackHandle,
@@ -392,21 +394,29 @@ impl<T: Send + 'static> Task<T> {
         TaskEntry::new(Arc::clone(self) as Arc<dyn Run>)
     }
 
-    /// End the task, for the caller that claimed `DONE` and dropped its
-    /// future: take it off its band's list, then publish `result`.
-    fn finish(&self, result: Result<T, JoinError>) {
+    /// End the task, for its poller or whoever claimed `DONE`: drop its future,
+    /// take it off its band's list, then publish `result`. A panic of the
+    /// future's destructor ends here, or nobody would publish, and takes the
+    /// result's place, as in tokio.
+    fn finish(&self, fut: Option<TaskFuture<T>>, result: Result<T, JoinError>) {
+        let dropped = run_isolated(FACILITY, || drop(fut));
+        self.state.store(DONE, Ordering::Release);
         let key = self.list_key.load(Ordering::Relaxed);
         if key != UNLISTED {
             self.callbacks.owned_tasks(self.priority).release(key);
         }
-        self.shared.finalize(result);
+        self.shared.finalize(if dropped {
+            result
+        } else {
+            Err(JoinError::panicked())
+        });
     }
 
     /// [`Self::finish`] as cancelled, for a claimant other than the poller,
     /// which finds the future still stored.
     fn cancel(&self) {
-        drop(self.future.lock().unwrap().take());
-        self.finish(Err(JoinError::cancelled()));
+        let fut = self.future.lock().unwrap().take();
+        self.finish(fut, Err(JoinError::cancelled()));
     }
 
     /// List the task the first time it is about to park, when nothing else
@@ -438,8 +448,7 @@ impl<T: Send + 'static> Task<T> {
 
         let Some(mut fut) = self.future.lock().unwrap().take() else {
             // Already consumed by a terminal path.
-            self.state.store(DONE, Ordering::Release);
-            self.finish(Err(JoinError::cancelled()));
+            self.finish(None, Err(JoinError::cancelled()));
             return;
         };
 
@@ -448,9 +457,7 @@ impl<T: Send + 'static> Task<T> {
         // suspension point" is unchanged. Dropping `fut` here runs its
         // destructors, exactly as a cancelled tokio task's does.
         if self.shared.control.abort.load(Ordering::Acquire) {
-            drop(fut);
-            self.state.store(DONE, Ordering::Release);
-            self.finish(Err(JoinError::cancelled()));
+            self.finish(Some(fut), Err(JoinError::cancelled()));
             return;
         }
 
@@ -463,24 +470,14 @@ impl<T: Send + 'static> Task<T> {
         }));
 
         match polled {
-            Ok(Poll::Ready(value)) => {
-                drop(fut);
-                self.state.store(DONE, Ordering::Release);
-                self.finish(Ok(value));
-            }
-            Err(_panic) => {
-                drop(fut);
-                self.state.store(DONE, Ordering::Release);
-                self.finish(Err(JoinError::panicked()));
-            }
+            Ok(Poll::Ready(value)) => self.finish(Some(fut), Ok(value)),
+            Err(_panic) => self.finish(Some(fut), Err(JoinError::panicked())),
             Ok(Poll::Pending) => {
                 // A task a wake has already deferred to this poll re-queues
                 // instead of parking.
                 if self.state.load(Ordering::Acquire) == RUNNING && !self.bind() {
                     // Its band has shut down and refuses the park.
-                    drop(fut);
-                    self.state.store(DONE, Ordering::Release);
-                    self.finish(Err(JoinError::cancelled()));
+                    self.finish(Some(fut), Err(JoinError::cancelled()));
                     return;
                 }
                 // Put the future back BEFORE announcing we are schedulable
@@ -1744,6 +1741,83 @@ mod tests {
             "the cancelled task's future was not dropped"
         );
         shutdown.join().unwrap();
+    }
+
+    /// Panics as it is dropped.
+    struct Breaks;
+
+    impl Drop for Breaks {
+        fn drop(&mut self) {
+            panic!("a destructor's panic");
+        }
+    }
+
+    #[test]
+    fn a_destructors_panic_leaves_a_shutdown_the_tasks_behind_it() {
+        let mut pool = CallbackPool::new();
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+        let tasks: Vec<_> = (0..3)
+            .map(|at| {
+                let parked = parked_tx.clone();
+                spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
+                    let _breaks = (at == 0).then(|| Breaks);
+                    parked.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                })
+            })
+            .collect();
+        for _ in &tasks {
+            parked_rx.recv_timeout(T).unwrap();
+        }
+        pool.shutdown();
+        let finished: Vec<bool> = tasks.iter().map(JoinFuture::is_finished).collect();
+        assert_eq!(finished, [true, true, true]);
+        let ends = tasks.into_iter().map(|task| join(task).unwrap_err());
+        let cancelled: Vec<bool> = ends.map(|end| end.is_cancelled()).collect();
+        assert_eq!(cancelled, [false, true, true]);
+    }
+
+    /// Ready with 7 once `ends`, else never.
+    struct EndsOrParks {
+        ends: bool,
+        polled: Option<mpsc::Sender<()>>,
+        _breaks: Breaks,
+    }
+
+    impl Future for EndsOrParks {
+        type Output = u32;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u32> {
+            self.polled.take().unwrap().send(()).unwrap();
+            if self.ends {
+                Poll::Ready(7)
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    /// The build's own `spawn`: the tokio build holds this to tokio's answer.
+    #[epics_macros_rs::epics_test]
+    async fn a_destructors_panic_reads_as_the_tasks_whether_it_finished_or_was_aborted() {
+        use crate::runtime::task;
+        let reactor = task::Reactor::current().expect("inside the test runtime");
+        for ends in [true, false] {
+            let (polled_tx, polled_rx) = mpsc::channel();
+            let task = reactor.spawn(EndsOrParks {
+                ends,
+                polled: Some(polled_tx),
+                _breaks: Breaks,
+            });
+            while polled_rx.try_recv().is_err() {
+                task::yield_now().await;
+            }
+            if !ends {
+                task.abort();
+            }
+            let end = task::timeout(T, task).await.expect("resolved");
+            assert!(!end.expect_err("no value").is_cancelled());
+        }
     }
 
     #[test]

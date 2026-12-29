@@ -29,9 +29,9 @@ const RECONNECTED: f64 = 1003.0;
 const INVALID: f64 = 3.0;
 
 /// Behind each reconnect it sends the CP event [`RECONNECTED`], in one
-/// segment.
+/// segment. The client gives up no circuit that is stalled.
 fn server() -> Option<Arc<Server>> {
-    Server::start(Some((CP, RECONNECTED)))
+    Server::start_with(&[("EPICS_CA_CONN_TMO", "600")], Some((CP, RECONNECTED)))
 }
 
 /// Runs `body` on an IOC's runtime: on the one thread of `epics_test` the

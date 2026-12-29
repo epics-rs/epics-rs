@@ -19,3 +19,4 @@ libc = "0.2"
 [dev-dependencies]
 ctor = { workspace = true }
 own-process = { path = "../own-process" }
+socket2 = "0.5"

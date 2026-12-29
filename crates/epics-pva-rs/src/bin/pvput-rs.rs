@@ -1,6 +1,7 @@
 use clap::Parser;
 use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::client_native::ops_v2::CommandError;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure};
 use epics_pva_rs::{cli, format};
@@ -199,6 +200,11 @@ async fn main() {
         // tools/put.cpp:167-169.
         Err(epics_pva_rs::error::PvaError::Timeout) => {
             epics_libcom_rs::stderr_println!("Timeout");
+            std::process::exit(1);
+        }
+        Err(epics_pva_rs::error::PvaError::Disconnected) => {
+            let e = CommandError::Sent(epics_pva_rs::error::PvaError::Disconnected);
+            epics_libcom_rs::stderr_println!("error: {e}");
             std::process::exit(1);
         }
         Err(e) => {

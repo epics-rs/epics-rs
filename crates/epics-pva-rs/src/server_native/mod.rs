@@ -75,6 +75,7 @@ mod closed_errors;
 mod crossed_exec;
 #[cfg(test)]
 mod generated_orders;
+pub(crate) mod kept_search;
 #[cfg(test)]
 mod large_writes;
 #[cfg(test)]

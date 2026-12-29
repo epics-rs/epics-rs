@@ -2,12 +2,20 @@
 //! names. `told` is set only once it waits there, and ends the wait.
 
 use epics_seq_rs::c::*;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
 
 macro_rules! seqg_escaped {
+    (r#"static double upTime(void) { return epicsMonotonicGet() / 1e9; }"#) => {};
     (r#"static double delayDo_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
 }
 epics_seq_rs::include_program!("delayDoHeld");
+
+#[allow(non_snake_case)]
+fn upTime() -> f64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_secs_f64()
+}
 
 #[allow(non_snake_case)]
 fn delayDo_seconds(at: epics_base_rs::types::WallTime) -> f64 {

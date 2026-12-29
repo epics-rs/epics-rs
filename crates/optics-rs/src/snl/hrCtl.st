@@ -39,6 +39,14 @@ option +r;
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define MIN(a,b) ((a)<(b)?(a):(b))
 
+/* The first to be told again. Nobody can write a name, so an event behind the
+ * first one tells of a new connection. */
+string  ours;
+assign  ours to "{P}HR{N}_phi1PvSI.NAME";
+monitor ours;
+evflag	lineCut;
+sync	ours lineCut;
+
 /* General Purpose PV's used by sequence */
 short hrCtlDebug;
 assign  hrCtlDebug to "{P}HR{N}CtlDebug"; 
@@ -60,6 +68,8 @@ monitor opAck;
 short   putVals; 
 assign  putVals to "{P}HR{N}_PutBO";
 monitor putVals;
+short   putCleared;
+assign  putCleared to "{P}HR{N}_PutBO";
 
 short   autoMode;
 assign  autoMode to "{P}HR{N}_ModeBO";
@@ -1047,7 +1057,7 @@ ss hr_Ctl
 			LOOK;
 		} state request
 
-		when (cut && OURS_HERE && delay(.1)) {
+		when (CUT && OURS_HERE && delay(.1)) {
 			LINE_BACK;
 			if (opMode != 0) {
 				pvPut(phi2MotDesired);
@@ -1607,6 +1617,7 @@ ss hr_Ctl
 
 		when (1) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: NOT putting to motors\n");
+			TAKEN_WITH_PUT;
 		} state waitForCmndEnter
 	}
 
@@ -1835,6 +1846,7 @@ ss updatePsuedo
 			if (hrCtlDebug) %%printf("hrCtl:updatePsuedo:init: entry\n");
 		}
 		when () {
+			efClear(lineCut);
 		} state update
 	}
 
@@ -1842,8 +1854,8 @@ ss updatePsuedo
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:updatePsuedo:update: entry\n");
 		}
-		when (!cut && !OURS_HERE) {
-			cut = 1;
+		when (!efTest(lineCut) && !OURS_HERE) {
+			efSet(lineCut);
 		} state update
 
 		when (efTestAndClear(phi1MotRdbkPseudo_mon)) {

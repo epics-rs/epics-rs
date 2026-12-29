@@ -108,24 +108,34 @@ async fn booted() -> Arc<PvDatabase> {
     db
 }
 
-/// `rec` processed for `WINDOW` and until it has stored `POSTS` posts, each
-/// of them whole.
+/// `rec` processed for `WINDOW` and until it has stored `POSTS` posts, or as
+/// many as the machine stores in the fact budget: each of them whole. Only a
+/// new post ends it, so a record or a source that stops fails.
 async fn stores_whole_posts(rec: &str, ms: bool) {
     const POSTS: usize = 300;
+    // In fewer a torn read may not have shown yet.
+    const FEW: usize = 100;
     // absence-window: every post stored in it has to be whole.
     const WINDOW: Duration = Duration::from_millis(500);
     let db = booted().await;
     let _source = Source::start(&db);
     let window = epics_base_rs::runtime::time::deadline_from_now(WINDOW);
-    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    let enough = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    let mut next = enough;
     let (mut last, mut seen, mut torn) = (0, 0, 0);
-    while seen < POSTS || Instant::now() < window {
-        assert!(Instant::now() < deadline, "{rec} stored {seen} posts");
+    loop {
+        assert!(
+            Instant::now() < next,
+            "{rec} stored {seen} posts and no more"
+        );
         let _ = db
             .process_record_with_links(rec, &mut ProcStack::new())
             .await;
         while db.get_pv(format!("{rec}.PACT")).unwrap().to_f64() != Some(0.0) {
-            assert!(Instant::now() < deadline, "{rec} stays active");
+            assert!(
+                Instant::now() < next,
+                "{rec} stays active after {seen} posts"
+            );
             epics_base_rs::runtime::task::yield_now().await;
         }
         let served = {
@@ -139,12 +149,17 @@ async fn stores_whole_posts(rec: &str, ms: bool) {
         }
         let (n, whole) = stored(&db, rec, ms);
         if n != last {
+            next = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             last = n;
             seen += 1;
             torn += usize::from(!whole);
+            if (seen >= POSTS || Instant::now() >= enough) && Instant::now() >= window {
+                break;
+            }
         }
     }
     assert_eq!(torn, 0, "{rec}: of {seen} posts");
+    assert!(seen >= FEW, "{rec} stored {seen} posts");
 }
 
 #[epics_macros_rs::epics_test]

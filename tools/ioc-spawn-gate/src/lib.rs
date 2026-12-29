@@ -35,6 +35,7 @@
 //! `package(ad-plugins-rs) and test(file_magick::)` is unevaluable but can
 //! never claim a binary outside `ad-plugins-rs`, so it shadows nothing.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -85,9 +86,9 @@ pub fn ioc_program_tokens(root: &Path) -> BTreeSet<String> {
 }
 
 fn builds_an_ioc_application(text: &str) -> bool {
-    let mut in_block = false;
+    let mut within = Within::default();
     text.lines()
-        .any(|raw| code_only(raw, &mut in_block).contains("IocApplication"))
+        .any(|raw| code_only(raw, &mut within).contains("IocApplication"))
 }
 
 /// One bin target, and the source cargo compiles for it.
@@ -158,57 +159,103 @@ fn bin_targets(crate_dir: &Path) -> Vec<BinTarget> {
     out
 }
 
-/// Strip `//` line comments and `/* */` blocks, leaving string literals alone.
+/// What a line of source starts in: a literal or a block comment may go on
+/// from the line before.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Within {
+    #[default]
+    Code,
+    /// `/*`, this many deep.
+    Comment(usize),
+    Str,
+    /// `r"…"`, closed by a quote and this many `#`s.
+    RawStr(usize),
+}
+
+/// Strip `//` line comments and `/* */` blocks, leaving literals alone.
 ///
 /// Without this the gate reports on its own doc comments, and on every file
 /// that merely *mentions* softIoc in prose — `epics-ca-rs/src/cli.rs` does.
-fn code_only(line: &str, in_block: &mut bool) -> String {
+fn code_only(line: &str, within: &mut Within) -> String {
     let mut out = String::with_capacity(line.len());
-    let bytes: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if *in_block {
-            if c == '*' && next == Some('/') {
-                *in_block = false;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_str {
-            out.push(c);
-            if c == '\\' {
-                if let Some(n) = next {
-                    out.push(n);
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        let mut keep = true;
+        match *within {
+            Within::Comment(depth) => {
+                keep = false;
+                if rest.starts_with("*/") {
+                    len = 2;
+                    *within = match depth {
+                        1 => Within::Code,
+                        _ => Within::Comment(depth - 1),
+                    };
+                } else if rest.starts_with("/*") {
+                    len = 2;
+                    *within = Within::Comment(depth + 1);
                 }
-                i += 2;
-                continue;
             }
-            if c == '"' {
-                in_str = false;
+            Within::Str => match c {
+                '\\' => len += rest[1..].chars().next().map_or(0, char::len_utf8),
+                '"' => *within = Within::Code,
+                _ => {}
+            },
+            Within::RawStr(hashes) => {
+                if c == '"' && leading_hashes(&rest[1..]) >= hashes {
+                    len += hashes;
+                    *within = Within::Code;
+                }
             }
-            i += 1;
-            continue;
+            Within::Code => match c {
+                '/' if rest.starts_with("//") => break,
+                '/' if rest.starts_with("/*") => {
+                    keep = false;
+                    len = 2;
+                    *within = Within::Comment(1);
+                }
+                '"' => *within = Within::Str,
+                '\'' => len = char_literal_len(rest).unwrap_or(len),
+                'r' if starts_a_prefix(&out) => {
+                    let hashes = leading_hashes(&rest[1..]);
+                    if rest[1 + hashes..].starts_with('"') {
+                        len = 2 + hashes;
+                        *within = Within::RawStr(hashes);
+                    }
+                }
+                _ => {}
+            },
         }
-        if c == '/' && next == Some('/') {
-            break;
+        if keep {
+            out.push_str(&rest[..len]);
         }
-        if c == '/' && next == Some('*') {
-            *in_block = true;
-            i += 2;
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-        }
-        out.push(c);
-        i += 1;
+        rest = &rest[len..];
     }
     out
+}
+
+fn leading_hashes(text: &str) -> usize {
+    text.len() - text.trim_start_matches('#').len()
+}
+
+/// Can an `r` behind `before` start a raw literal, `br"…"` included?
+fn starts_a_prefix(before: &str) -> bool {
+    !before
+        .strip_suffix(['b', 'c'])
+        .unwrap_or(before)
+        .ends_with(is_ident_char)
+}
+
+/// The length of the `'x'`, `'\''` or `'\u{7d}'` that `text` starts with;
+/// `None` for a lifetime, which has no quote after its first character.
+fn char_literal_len(text: &str) -> Option<usize> {
+    let rest = &text[1..];
+    let content = if rest.starts_with('\\') {
+        rest.get(2..)?.find('\'')? + 2
+    } else {
+        rest.chars().next()?.len_utf8()
+    };
+    rest[content..].starts_with('\'').then_some(content + 2)
 }
 
 /// Does this line of code name an IOC executable?
@@ -300,6 +347,11 @@ struct ProcessNames {
     /// which covers both the fully-qualified `std::process::Command::new`
     /// and a plain `use std::process;`, then extended by each `as` alias.
     module: BTreeSet<String>,
+    /// Calls to a function of another file that starts what it is handed
+    /// (see [`starters`]), as this file can spell them: `::command(`, and
+    /// `command(` if a `use` brings it in, by its name or by a glob, and no
+    /// other function of this file has that name.
+    starter: BTreeSet<String>,
 }
 
 /// Collapse a source fragment to its token text: whitespace runs become one
@@ -343,13 +395,54 @@ fn use_items(code: &str) -> Vec<String> {
     out
 }
 
-/// Which of this file's names denote a process item.
-fn resolve_process_names(code: &str) -> ProcessNames {
+/// Which of this file's names denote a process item, or one of the `known`
+/// [`starters`] or of the file's `own`.
+fn resolve_process_names(
+    code: &str,
+    fns: &Functions<'_>,
+    known: &BTreeSet<String>,
+    own: &BTreeSet<String>,
+) -> ProcessNames {
     let mut names = ProcessNames {
         module: ["process".to_string()].into_iter().collect(),
         ..Default::default()
     };
-    for item in use_items(code) {
+    let items = use_items(code);
+    for path in known.union(own) {
+        let (head, rest) = path.split_at(head_of(path).len());
+        if !code.contains(head) {
+            continue;
+        }
+        if rest.starts_with('.') {
+            names.starter.insert(format!("{rest}("));
+            continue;
+        }
+        names.starter.insert(format!("::{path}("));
+        let another =
+            rest.is_empty() && fns.sigs.iter().any(|f| f.name == head && f.owner.is_none());
+        let imported = || {
+            items
+                .iter()
+                .any(|item| item.contains('*') || has_word(item, head))
+        };
+        if own.contains(path) || !another && imported() {
+            names.starter.insert(format!("{path}("));
+        }
+        if own.contains(path) && !rest.is_empty() {
+            names.starter.insert(format!("Self{rest}("));
+        }
+        let renamed = format!("{head} as ");
+        for item in &items {
+            for (at, _) in item.match_indices(&renamed) {
+                if !item[..at].ends_with(is_ident_char) {
+                    let alias = leading_ident(&item[at + renamed.len()..]);
+                    names.starter.insert(format!("{alias}{rest}("));
+                }
+            }
+        }
+    }
+    names.starter.retain(|call| code.contains(call.as_str()));
+    for item in items {
         let Some(at) = item.find("process") else {
             continue;
         };
@@ -433,16 +526,65 @@ fn has_qualified(hay: &str, needle: &str) -> bool {
     has_path_where(hay, needle, false)
 }
 
-/// Is a resolved `process::Command` being constructed in this statement?
-fn constructs_command(stmt: &str, names: &ProcessNames) -> bool {
-    names
-        .command
-        .iter()
-        .any(|c| has_path(stmt, &format!("{c}::new(")))
-        || names
-            .module
+/// Does the call whose `(` ends `head` make a `Command` or start one?
+///
+/// A module may stand in front of a starter's path, another type may not:
+/// `other::launch(` is one, `Other::launch(` is not.
+fn starts_a_program(head: &str, names: &ProcessNames) -> bool {
+    let before = |call: &str| head.strip_suffix(call);
+    let whole = |before: &str| !before.ends_with(is_ident_char);
+    let Some(callee) = before("(") else {
+        return false;
+    };
+    if let Some(ty) = callee.strip_suffix("::new") {
+        let command = names
+            .command
             .iter()
-            .any(|m| has_qualified(stmt, &format!("{m}::Command::new(")))
+            .filter_map(|c| ty.strip_suffix(c.as_str()));
+        let module = names.module.iter().filter_map(|m| {
+            let path = ty.strip_suffix("::Command")?;
+            path.strip_suffix(m.as_str())
+        });
+        if command.into_iter().any(|b| whole(b) && !b.ends_with(':'))
+            || module.into_iter().any(whole)
+        {
+            return true;
+        }
+    }
+    names.starter.iter().any(|call| {
+        before(call).is_some_and(|b| {
+            if call.starts_with('.') {
+                true
+            } else if call.starts_with("::") {
+                let module = b.rsplit(|c| !is_ident_char(c)).next().unwrap_or("");
+                // `thread::spawn` and its like start no program.
+                !module.starts_with(char::is_uppercase)
+                    && !["thread", "task", "tokio"].contains(&module)
+            } else {
+                whole(b) && !b.ends_with([':', '.'])
+            }
+        })
+    })
+}
+
+/// Is a resolved `process::Command` being constructed in this statement, by
+/// its own constructor or by a [`starters`] function?
+fn constructs_command(stmt: &str, names: &ProcessNames) -> bool {
+    stmt.match_indices('(')
+        .any(|(at, _)| starts_a_program(&stmt[..=at], names))
+}
+
+/// What a statement that starts a program hands it: the program itself, and
+/// the arguments, for `taskset`, `sh -c` and the like start a program they
+/// are handed.
+fn program_and_args<'a>(stmt: &'a str, names: &ProcessNames) -> Vec<&'a str> {
+    stmt.match_indices('(')
+        .filter(|&(at, _)| {
+            let head = &stmt[..=at];
+            head.ends_with(".arg(") || head.ends_with(".args(") || starts_a_program(head, names)
+        })
+        .flat_map(|(at, _)| bracket_items(&stmt[at + 1..], false))
+        .collect()
 }
 
 /// Does this statement name a resolved `Stdio` / `Child`?
@@ -516,7 +658,8 @@ fn command_bindings(stmt: &str, names: &ProcessNames, out: &mut BTreeSet<String>
 /// `clap::Command::new` all wear one — so it counts only when the statement
 /// it sits in also holds a resolved `Command` (built here, or bound to a
 /// name typed as one) or a resolved `Stdio`/`Child`, which nothing but a
-/// child process uses.
+/// child process uses. Handing a bound `Command` an argument counts as well:
+/// `cmd.arg(ioc)` may be all that names the program a wrapper starts.
 ///
 /// Constructing a resolved `Command` counts on its own, with no marker: a
 /// builder that hands the `Command` back spawns through its caller, and the
@@ -534,9 +677,11 @@ fn spawn_statements<'a>(stmts: &[Statement<'a>], names: &ProcessNames) -> Vec<St
     for &stmt in stmts {
         command_bindings(stmt.text, names, &mut bound);
         let starts = constructs_command(stmt.text, names)
-            || (SPAWN_METHODS.iter().any(|m| stmt.text.contains(m))
+            || bound.iter().any(|b| has_path(stmt.text, b))
+                && [".arg(", ".args("].iter().any(|m| stmt.text.contains(m))
+            || SPAWN_METHODS.iter().any(|m| stmt.text.contains(m))
                 && (names_child_side(stmt.text, names)
-                    || bound.iter().any(|b| has_path(stmt.text, b))));
+                    || bound.iter().any(|b| has_path(stmt.text, b)));
         if starts {
             out.push(stmt);
         }
@@ -544,12 +689,13 @@ fn spawn_statements<'a>(stmts: &[Statement<'a>], names: &ProcessNames) -> Vec<St
     out
 }
 
-/// One statement of a de-commented file: where it starts in the file, and
-/// the index of its first line among the file's code lines.
+/// One statement of a de-commented file: the index of its first line
+/// among the file's code lines, and
 #[derive(Debug, Clone, Copy)]
 struct Statement<'a> {
-    start: usize,
     first_line: usize,
+    /// The function it stands in.
+    scope: Option<usize>,
     text: &'a str,
 }
 
@@ -575,8 +721,8 @@ fn statements<'a>(code: &'a str, fns: &Functions<'_>) -> Vec<Statement<'a>> {
         let at = at.max(start);
         let text = &code[start..at];
         out.push(Statement {
-            start,
             first_line,
+            scope: fns.scope_at(start),
             text,
         });
         first_line += text.matches('\n').count();
@@ -669,7 +815,7 @@ fn bracket_items(after_open: &str, angle: bool) -> Vec<&str> {
             '>' if prev == '-' || prev == '=' => {}
             '(' | '[' | '{' | '<' => depth += 1,
             ')' | ']' | '}' | '>' if depth > 0 => depth -= 1,
-            ')' | ']' | '}' => {
+            ')' | ']' | '}' | '>' => {
                 items.push(&after_open[start..i]);
                 return items;
             }
@@ -731,20 +877,9 @@ fn literal_structure(code: &str) -> Option<LiteralStructure> {
                 continue;
             }
             b'\'' => {
-                // `'x'`, `'\''`, `'\u{7d}'`; a lifetime `'a` has no closing
-                // quote after its first character.
-                let rest = &code[i + 1..];
-                let content = if rest.starts_with('\\') {
-                    rest.get(2..).and_then(|r| r.find('\'')).map(|k| k + 2)
-                } else {
-                    rest.chars()
-                        .next()
-                        .map(char::len_utf8)
-                        .filter(|&n| rest[n..].starts_with('\''))
-                };
-                if let Some(n) = content {
-                    literals.push((i, i + n + 2));
-                    i += n + 2;
+                if let Some(n) = char_literal_len(&code[i..]) {
+                    literals.push((i, i + n));
+                    i += n;
                     continue;
                 }
             }
@@ -774,6 +909,12 @@ struct FnSig<'a> {
     /// Where its `fn` keyword starts.
     at: usize,
     name: &'a str,
+    /// It is called on a value, as `value.name(`.
+    takes_self: bool,
+    /// It carries a `pub`.
+    public: bool,
+    /// The type whose `impl` block it is in.
+    owner: Option<&'a str>,
     /// The identifier each non-`self` parameter binds, in order; `""` for a
     /// parameter that binds a pattern instead of one name.
     params: Vec<String>,
@@ -794,8 +935,13 @@ impl<'a> Functions<'a> {
         let mut sigs = fn_signatures(code);
         sigs.retain(|f| !in_literal(f.at));
         if let Some(st) = &structure {
+            let impls = impl_blocks(code, &st.ends);
             for f in &mut sigs {
                 f.close = f.open.and_then(|o| st.ends.get(&o).copied());
+                f.owner = impls
+                    .iter()
+                    .rfind(|(open, close, _)| (open..close).contains(&&f.at))
+                    .map(|&(_, _, ty)| ty);
             }
         }
         Functions {
@@ -820,6 +966,43 @@ impl<'a> Functions<'a> {
     fn param_scope(&self, i: usize) -> Option<usize> {
         self.scoped.then_some(i)
     }
+}
+
+/// Where the body of each `impl` block opens and closes, and its type's name.
+fn impl_blocks<'a>(code: &'a str, ends: &BTreeMap<usize, usize>) -> Vec<(usize, usize, &'a str)> {
+    let mut out = Vec::new();
+    for (at, keyword) in code.match_indices("impl") {
+        // `x: impl Trait` is no item, and what stands before an item is the
+        // end of another one, an attribute or `unsafe`.
+        let before = code[..at].trim_end();
+        let before = before.strip_suffix("unsafe").unwrap_or(before).trim_end();
+        let header = &code[at + keyword.len()..];
+        if !before.is_empty() && !before.ends_with(['}', '{', ';', ']'])
+            || header.starts_with(is_ident_char)
+        {
+            continue;
+        }
+        let Some((open, &close)) = header
+            .find('{')
+            .and_then(|o| Some((o, ends.get(&(at + keyword.len() + o))?)))
+        else {
+            continue;
+        };
+        let header = &header[..open];
+        let ty = match header.rsplit_once(" for ") {
+            Some((_, ty)) => ty,
+            None => match header.strip_prefix('<') {
+                Some(rest) => rest
+                    .get(bracket_len(&bracket_items(rest, true))..)
+                    .unwrap_or(header),
+                None => header,
+            },
+        };
+        let path = ty.trim_start().split(['<', ' ', '\n']).next().unwrap_or(ty);
+        let name = path.rsplit("::").next().unwrap_or(path);
+        out.push((at + keyword.len() + open, close, name));
+    }
+    out
 }
 
 fn fn_signatures(code: &str) -> Vec<FnSig<'_>> {
@@ -848,15 +1031,16 @@ fn fn_signatures(code: &str) -> Vec<FnSig<'_>> {
         }
         let items = bracket_items(&code[pos + 1..], true);
         let params_end = pos + 1 + bracket_len(&items);
+        let is_self = |p: &str| {
+            let p = p.trim_start_matches('&').trim_start();
+            let p = p.strip_prefix("mut ").unwrap_or(p).trim_start();
+            leading_ident(p) == "self" || p.starts_with('\'')
+        };
+        let takes_self = items.first().is_some_and(|p| is_self(p.trim()));
         let params = items
             .into_iter()
             .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .filter(|p| {
-                let p = p.trim_start_matches('&').trim_start();
-                let p = p.strip_prefix("mut ").unwrap_or(p).trim_start();
-                leading_ident(p) != "self" && !p.starts_with('\'')
-            })
+            .filter(|p| !p.is_empty() && !is_self(p))
             .map(|p| {
                 let p = p.strip_prefix("mut ").unwrap_or(p);
                 let ident = leading_ident(p);
@@ -876,6 +1060,12 @@ fn fn_signatures(code: &str) -> Vec<FnSig<'_>> {
         out.push(FnSig {
             at,
             name,
+            takes_self,
+            public: code[..at]
+                .rsplit(['{', '}', ';', ']'])
+                .next()
+                .is_some_and(|words| words.split_whitespace().any(|w| w.starts_with("pub"))),
+            owner: None,
             params,
             open,
             close: None,
@@ -950,9 +1140,13 @@ type Reached = BTreeSet<(Option<usize>, String)>;
 
 /// The reached names a statement in `scope` can see.
 fn visible_in(reached: &Reached, scope: Option<usize>) -> BTreeSet<&str> {
-    reached
-        .iter()
-        .filter(|(s, _)| s.is_none() || *s == scope)
+    let of = |scope| {
+        reached
+            .range((scope, String::new())..)
+            .take_while(move |(s, _)| *s == scope)
+    };
+    of(None)
+        .chain(of(scope))
         .map(|(_, name)| name.as_str())
         .collect()
 }
@@ -961,21 +1155,21 @@ fn visible_in(reached: &Reached, scope: Option<usize>) -> BTreeSet<&str> {
 /// `static` whose statement names one or a binding already reached, and a
 /// parameter of this file's function that a call hands one to. A name is
 /// local to the function that binds it; within one, it is not tracked by
-/// block, so a reach over-approximates.
+/// block, so a reach over-approximates. `reached` is what to start from.
 fn reached_bindings(
     stmts: &[Statement<'_>],
     fns: &Functions<'_>,
     tokens: &BTreeSet<String>,
+    mut reached: Reached,
 ) -> Reached {
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, sig) in fns.sigs.iter().enumerate() {
         by_name.entry(sig.name).or_default().push(i);
     }
-    let mut reached = Reached::new();
     loop {
         let before = reached.len();
         for stmt in stmts {
-            let scope = fns.scope_at(stmt.start);
+            let scope = stmt.scope;
             let mut found = Vec::new();
             {
                 let visible = visible_in(&reached, scope);
@@ -1000,19 +1194,14 @@ fn reached_bindings(
     }
 }
 
-/// Where this file hands an IOC executable to a process it starts.
-///
-/// Naming an IOC and starting a process are not enough apart: a file that
-/// relaunches its own test binary and reads an IOC's source as text does both
-/// and starts no IOC. The name has to reach a statement that builds or starts
-/// a resolved `Command` — written there, or through a binding or parameter it
-/// reached. The evidence is that statement's line where it arrives.
-pub fn spawn_evidence(text: &str, tokens: &BTreeSet<String>) -> Option<String> {
+/// `text` without its comments and blank lines, and the number and the source
+/// of each line that is left.
+fn code_lines(text: &str) -> (String, Vec<(usize, &str)>) {
     let mut code = String::with_capacity(text.len());
-    let mut lines: Vec<(usize, &str)> = Vec::new();
-    let mut in_block = false;
+    let mut lines = Vec::new();
+    let mut within = Within::default();
     for (i, raw) in text.lines().enumerate() {
-        let line = code_only(raw, &mut in_block);
+        let line = code_only(raw, &mut within);
         if line.trim().is_empty() {
             continue;
         }
@@ -1020,15 +1209,155 @@ pub fn spawn_evidence(text: &str, tokens: &BTreeSet<String>) -> Option<String> {
         code.push('\n');
         lines.push((i + 1, raw));
     }
+    (code, lines)
+}
+
+/// `known` and every function of `files` that starts what it is handed: a
+/// statement of its body that builds or starts a process uses one of its
+/// parameters, or a binding made from one. A free function is listed by its
+/// name, one of an `impl` as `Type::name`, and as `.name` if it takes `self`.
+/// With `private`, one without a `pub` is listed too: for files of one crate,
+/// where a module below calls it as `super::name`.
+///
+/// A call to one of them is a constructed `Command` to the file that makes it
+/// (see [`constructs_command`]), so a program handed to
+/// `own_process::command` counts as one handed to `Command::new` does.
+fn starters(files: &[PathBuf], known: &BTreeSet<String>, private: bool) -> BTreeSet<String> {
+    let texts: Vec<String> = files.iter().map(|f| read(f)).collect();
+    let mut out = known.clone();
+    // A file starts nothing without one of these, and few have one.
+    let mut fresh: BTreeSet<String> = known.iter().map(|path| head_of(path).to_string()).collect();
+    fresh.insert("Command".to_string());
+    while !fresh.is_empty() {
+        let before = out.clone();
+        for (file, text) in files.iter().zip(&texts) {
+            if fresh.iter().any(|name| has_word(text, name)) {
+                let found = starters_in(&code_lines(text).0, &before, private);
+                // Not to be told apart by function, and a silent miss if left.
+                out.extend(found.unwrap_or_else(|| {
+                    panic!(
+                        "{}: starts a program it is handed, in a function whose end \
+                         this gate cannot find",
+                        file.display()
+                    )
+                }));
+            }
+        }
+        fresh = out
+            .difference(&before)
+            .map(|path| head_of(path).to_string())
+            .collect();
+    }
+    out
+}
+
+/// The first name of a [`starters`] entry.
+fn head_of(path: &str) -> &str {
+    path.split([':', '.']).next().unwrap_or(path)
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].ends_with(is_ident_char) && !text[at + word.len()..].starts_with(is_ident_char)
+    })
+}
+
+/// The [`starters`] of one file; `None` if one of its statements starts what
+/// a function is handed, and the file is not [`Functions::scoped`].
+fn starters_in(code: &str, known: &BTreeSet<String>, private: bool) -> Option<BTreeSet<String>> {
+    let mut own = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let fns = Functions::new(code);
+    let stmts = statements(code, &fns);
+    if spawn_statements(&stmts, &resolve_process_names(code, &fns, known, &own)).is_empty() {
+        return Some(out);
+    }
+    let no_tokens = BTreeSet::new();
+    loop {
+        let before = own.len();
+        let names = resolve_process_names(code, &fns, known, &own);
+        let starting = spawn_statements(&stmts, &names);
+        // Only what these functions make of their parameters matters.
+        let scopes: BTreeSet<_> = starting.iter().map(|stmt| stmt.scope).collect();
+        let mut params = Reached::new();
+        for (i, sig) in fns.sigs.iter().enumerate() {
+            let scope = fns.param_scope(i);
+            if scopes.contains(&scope) || !fns.scoped {
+                let named = sig.params.iter().filter(|p| !p.is_empty());
+                params.extend(named.map(|p| (scope, p.clone())));
+            }
+        }
+        let within: Vec<_> = stmts
+            .iter()
+            .filter(|stmt| scopes.contains(&stmt.scope))
+            .copied()
+            .collect();
+        let handed = reached_bindings(&within, &fns, &no_tokens, params);
+        for stmt in starting {
+            let scope = stmt.scope;
+            let visible = visible_in(&handed, scope);
+            if !program_and_args(stmt.text, &names)
+                .iter()
+                .any(|part| names_ioc(part, &no_tokens, &visible))
+            {
+                continue;
+            }
+            let Some(i) = scope else {
+                if fns.scoped {
+                    continue;
+                }
+                return None;
+            };
+            let sig = &fns.sigs[i];
+            let paths = match sig.owner {
+                Some(ty) if sig.takes_self => {
+                    vec![format!("{ty}::{}", sig.name), format!("{ty}.{}", sig.name)]
+                }
+                Some(ty) => vec![format!("{ty}::{}", sig.name)],
+                None => vec![sig.name.to_string()],
+            };
+            if private || sig.public {
+                out.extend(paths.clone());
+            }
+            own.extend(paths);
+        }
+        if own.len() == before {
+            return Some(out);
+        }
+    }
+}
+
+/// Where this file hands an IOC executable to a process it starts.
+///
+/// Naming an IOC and starting a process are not enough apart: a file that
+/// relaunches its own test binary and reads an IOC's source as text does both
+/// and starts no IOC. The name has to reach a statement that builds or starts
+/// a resolved `Command` — written there, or through a binding or parameter it
+/// reached. The evidence is that statement's line where it arrives. `known`
+/// are the `starters` of other files this one may call.
+pub fn spawn_evidence(
+    text: &str,
+    tokens: &BTreeSet<String>,
+    known: &BTreeSet<String>,
+) -> Option<String> {
+    // Most files name nothing that starts a process, and need no parse.
+    let mut words = ["Command", "Stdio", "Child"]
+        .into_iter()
+        .chain(known.iter().map(|path| head_of(path)));
+    if !words.any(|word| has_word(text, word)) {
+        return None;
+    }
+    let (code, lines) = code_lines(text);
     let fns = Functions::new(&code);
     let stmts = statements(&code, &fns);
-    let spawns = spawn_statements(&stmts, &resolve_process_names(&code));
+    let names = resolve_process_names(&code, &fns, known, &BTreeSet::new());
+    let spawns = spawn_statements(&stmts, &names);
     if spawns.is_empty() {
         return None;
     }
-    let reached = reached_bindings(&stmts, &fns, tokens);
+    let reached = reached_bindings(&stmts, &fns, tokens, Reached::new());
     spawns.iter().find_map(|stmt| {
-        let visible = visible_in(&reached, fns.scope_at(stmt.start));
+        let visible = visible_in(&reached, stmt.scope);
         let k = ioc_line(stmt.text, tokens, &visible)?;
         let (n, raw) = lines[stmt.first_line + k];
         Some(format!("{n}: {}", raw.trim()))
@@ -1223,9 +1552,9 @@ fn crate_root_closure(root: &Path) -> Vec<PathBuf> {
 /// Whether `text` declares a test: an attribute whose last path segment says
 /// `test` — `#[test]`, `#[tokio::test]`, `#[epics_test]`, `#[test_case(..)]`.
 fn declares_a_test(text: &str) -> bool {
-    let mut in_block = false;
+    let mut within = Within::default();
     text.lines().any(|line| {
-        let code = code_only(line, &mut in_block);
+        let code = code_only(line, &mut within);
         code.match_indices("#[").any(|(at, _)| {
             let path: String = code[at + 2..]
                 .trim_start()
@@ -1239,13 +1568,15 @@ fn declares_a_test(text: &str) -> bool {
     })
 }
 
-/// The first path segment of everything `text` names through `crate::`:
-/// `crate::h::f()` and `use crate::{h, g as k};` both name `h` (and `g`).
+/// The first path segment of everything `text` names through `crate::` or
+/// `super::`: `crate::h::f()` and `use super::{h, g as k};` both name `h`
+/// (and `g`). What `super::` names is a top-level module only where the
+/// caller finds one of that name.
 fn crate_refs(text: &str) -> BTreeSet<String> {
-    let mut in_block = false;
+    let mut within = Within::default();
     let code: String = text
         .lines()
-        .map(|l| code_only(l, &mut in_block) + "\n")
+        .map(|l| code_only(l, &mut within) + "\n")
         .collect();
     let ident = |s: &str| -> String {
         s.trim_start()
@@ -1254,7 +1585,10 @@ fn crate_refs(text: &str) -> BTreeSet<String> {
             .collect()
     };
     let mut out = BTreeSet::new();
-    for (at, needle) in code.match_indices("crate::") {
+    let refs = code
+        .match_indices("crate::")
+        .chain(code.match_indices("super::"));
+    for (at, needle) in refs {
         if code[..at]
             .chars()
             .last()
@@ -1299,7 +1633,7 @@ struct TestUnit {
     module: Option<String>,
     /// Every file the unit compiles: its module closure and, for a merged
     /// module, the closures of the sibling modules it reaches through
-    /// `crate::` — the shared helpers `main.rs` declares once.
+    /// `crate::` or `super::` — the shared helpers `main.rs` declares once.
     files: Vec<PathBuf>,
 }
 
@@ -1328,7 +1662,7 @@ fn test_units(crate_dir: &Path) -> Vec<TestUnit> {
 
 /// The units of one merged binary. A top-level module that declares no test
 /// is a helper: it is no unit, and its spawn sites count for every module
-/// that reaches it through `crate::`. `main.rs`'s own tests, if any, are a
+/// that reaches it (see [`crate_refs`]). `main.rs`'s own tests, if any, are a
 /// unit without a module.
 fn merged_units(main: &Path, binary: &str) -> Vec<TestUnit> {
     let dir = main.parent().unwrap_or(main);
@@ -1378,9 +1712,10 @@ fn first_evidence(
     files: &[PathBuf],
     crate_dir: &Path,
     tokens: &BTreeSet<String>,
+    known: &BTreeSet<String>,
 ) -> Option<String> {
     files.iter().find_map(|file| {
-        let ev = spawn_evidence(&read(file), tokens)?;
+        let ev = spawn_evidence(&read(file), tokens, known)?;
         // `/`-joined so the evidence reads the same on every host.
         let rel = match file.strip_prefix(crate_dir) {
             Ok(rel) => rel
@@ -1448,6 +1783,30 @@ fn workspace_dep_dirs(crate_dir: &Path) -> BTreeMap<String, PathBuf> {
     out
 }
 
+/// What the judgement of every crate of a workspace shares.
+#[derive(Default)]
+pub struct Shared {
+    /// The names of its IOC programs, see [`ioc_program_tokens`].
+    tokens: BTreeSet<String>,
+    /// The [`starters`] of its libraries.
+    starters: BTreeSet<String>,
+    /// The first spawn evidence of each library asked for, by its directory:
+    /// one that many crates name is read once.
+    evidence: RefCell<BTreeMap<PathBuf, Option<String>>>,
+}
+
+impl Shared {
+    fn library_evidence(&self, dir: &Path) -> Option<String> {
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let find = || first_evidence(&split_targets(dir).1, dir, &self.tokens, &self.starters);
+        self.evidence
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(find)
+            .clone()
+    }
+}
+
 /// A crate a binary of this package may link through `[dev-dependencies]`:
 /// the identifier code names it by, and its library's spawn evidence.
 struct DevDepSpawner {
@@ -1461,7 +1820,7 @@ struct DevDepSpawner {
 /// A dev-dependency is linked into every test binary of the package, but only
 /// a binary that names it calls it; so the promotion is per binary, by name,
 /// where a spawning library of the package's own is promoted to every binary.
-fn dev_dep_spawners(crate_dir: &Path, tokens: &BTreeSet<String>) -> Vec<DevDepSpawner> {
+fn dev_dep_spawners(crate_dir: &Path, shared: &Shared) -> Vec<DevDepSpawner> {
     let workspace = workspace_dep_dirs(crate_dir);
     let manifest = manifest(&crate_dir.join("Cargo.toml"));
     // `[dev-dependencies]` and every `[target.'cfg(..)'.dev-dependencies]`.
@@ -1487,8 +1846,7 @@ fn dev_dep_spawners(crate_dir: &Path, tokens: &BTreeSet<String>) -> Vec<DevDepSp
             }
             None => continue,
         };
-        let (_, lib_files) = split_targets(&dir);
-        let Some(ev) = first_evidence(&lib_files, &dir, tokens) else {
+        let Some(ev) = shared.library_evidence(&dir) else {
             continue;
         };
         let package = package_name(&dir.join("Cargo.toml")).unwrap_or_else(|| key.to_string());
@@ -1508,10 +1866,10 @@ fn named_dev_dep_evidence(files: &[PathBuf], deps: &[DevDepSpawner]) -> Option<S
         return None;
     }
     files.iter().find_map(|file| {
-        let mut in_block = false;
+        let mut within = Within::default();
         let code: String = read(file)
             .lines()
-            .map(|l| code_only(l, &mut in_block) + "\n")
+            .map(|l| code_only(l, &mut within) + "\n")
             .collect();
         deps.iter()
             .find(|d| has_path(&code, &format!("{}::", d.ident)))
@@ -1538,15 +1896,21 @@ fn named_dev_dep_evidence(files: &[PathBuf], deps: &[DevDepSpawner]) -> Option<S
 /// declarations' worth of coverage and the gate went green over it. Whatever
 /// this function decides, the row set only ever grows; `a_library_spawner_adds
 /// _rows_and_removes_none` is the boundary that says so.
-pub fn spawners_in_crate(crate_dir: &Path, tokens: &BTreeSet<String>) -> Vec<Spawner> {
+///
+/// A test file also calls what the other test files of its crate start a
+/// program with, so those functions join the ones of the libraries.
+pub fn spawners_in_crate(crate_dir: &Path, shared: &Shared) -> Vec<Spawner> {
     let package = match package_name(&crate_dir.join("Cargo.toml")) {
         Some(p) => p,
         None => return Vec::new(),
     };
 
+    let mut test_files = Vec::new();
+    rust_files(&crate_dir.join("tests"), &mut test_files);
+    let known = &starters(&test_files, &shared.starters, true);
     let (bin_closures, lib_files) = split_targets(crate_dir);
-    let lib = first_evidence(&lib_files, crate_dir, tokens);
-    let dev_deps = dev_dep_spawners(crate_dir, tokens);
+    let lib = shared.library_evidence(crate_dir);
+    let dev_deps = dev_dep_spawners(crate_dir, shared);
 
     let through_lib = |ev: &str| format!("{ev} (through the {package} library this binary links)");
 
@@ -1587,7 +1951,7 @@ pub fn spawners_in_crate(crate_dir: &Path, tokens: &BTreeSet<String>) -> Vec<Spa
                 .map(|u| ((Some(u.binary), u.module), u.files)),
         );
     for (key, files) in units {
-        match first_evidence(&files, crate_dir, tokens) {
+        match first_evidence(&files, crate_dir, &shared.tokens, known) {
             Some(ev) => record(key, Some(ev), false),
             None => record(
                 key,
@@ -2241,12 +2605,7 @@ pub fn check(root: &Path) -> Option<String> {
         }
     }
 
-    let tokens = ioc_program_tokens(root);
-    let mut spawners: Vec<Spawner> = Vec::new();
-    for dir in &crates {
-        spawners.extend(spawners_in_crate(dir, &tokens));
-    }
-    spawners.sort();
+    let spawners = census(root);
 
     // The reverse direction of the rule, and what replaces the old floor: the
     // two IOC groups are a list somebody wrote after deciding a binary spawns
@@ -2357,10 +2716,19 @@ pub fn assert_every_ioc_spawner_is_declared(root: &Path) {
 
 /// The census, for the report and for `cargo run --bin ioc-spawn-census`.
 pub fn census(root: &Path) -> Vec<Spawner> {
-    let tokens = ioc_program_tokens(root);
+    let crates = workspace_crates(root);
+    let mut src_files = Vec::new();
+    for dir in &crates {
+        rust_files(&dir.join("src"), &mut src_files);
+    }
+    let shared = Shared {
+        tokens: ioc_program_tokens(root),
+        starters: starters(&src_files, &BTreeSet::new(), false),
+        ..Shared::default()
+    };
     let mut out = Vec::new();
-    for dir in workspace_crates(root) {
-        out.extend(spawners_in_crate(&dir, &tokens));
+    for dir in &crates {
+        out.extend(spawners_in_crate(dir, &shared));
     }
     out.sort();
     out
@@ -2376,6 +2744,18 @@ pub fn census(root: &Path) -> Vec<Spawner> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spawn_evidence(text: &str, tokens: &BTreeSet<String>) -> Option<String> {
+        super::spawn_evidence(text, tokens, &BTreeSet::new())
+    }
+
+    fn spawners_in_crate(crate_dir: &Path, tokens: &BTreeSet<String>) -> Vec<Spawner> {
+        let shared = Shared {
+            tokens: tokens.clone(),
+            ..Shared::default()
+        };
+        super::spawners_in_crate(crate_dir, &shared)
+    }
 
     fn tokens() -> BTreeSet<String> {
         ["softioc", "qsrv-ioc"]
@@ -2617,6 +2997,284 @@ mod tests {
             spawn_call()
         );
         assert_eq!(spawn_evidence(&src, &tokens()), None);
+    }
+
+    /// A library whose functions start what they are handed, one form each,
+    /// and one that hands on a program of its own.
+    fn starter_library(dir: &Path) -> BTreeSet<String> {
+        let file = dir.join("lib.rs");
+        let text = "\
+use std::process::{Child, CMD};
+pub fn launch(program: impl AsRef<OsStr>) -> CMD {
+    let program = program.as_ref();
+    prepared(program)
+}
+fn prepared(program: &OsStr) -> CMD {
+    CMD::new(program)
+}
+pub fn launch_in<P: AsRef<OsStr>>(program: P, args: &[&str]) -> Child {
+    let mut cmd = launch(\"setsid\");
+    cmd.arg(program);
+    cmd.args(args).spawn().unwrap()
+}
+pub fn shell(line: &str) {
+    println!(\"{line}\");
+    let _ = CMD::new(\"sh\").status();
+}
+pub struct Started(CMD);
+impl Started {
+    pub fn at(program: &str) -> Self {
+        Self(launch(program))
+    }
+}
+pub fn spawn(program: &str) -> CMD {
+    launch(program)
+}
+pub struct Runner;
+impl Runner {
+    pub fn run(&self, program: &str) -> CMD {
+        Self::of(program)
+    }
+    fn of(program: &str) -> CMD {
+        CMD::new(program)
+    }
+    pub fn note(&self, file: &str) {
+        let _ = CMD::new(\"cat\").env(\"FILE\", file).status();
+    }
+}
+";
+        fs::write(&file, text.replace("CMD", concat!("Comm", "and"))).unwrap();
+        starters(&[file], &BTreeSet::new(), false)
+    }
+
+    /// What a library's function is handed is started, whichever way the
+    /// function hands it on; what it only prints is not, and a private
+    /// function is not there for another file.
+    #[test]
+    fn a_library_hands_on_the_functions_that_start_their_argument() {
+        let tmp = tempfile::tempdir().unwrap();
+        let known = starter_library(tmp.path());
+        assert_eq!(
+            Vec::from_iter(&known),
+            [
+                "Runner.run",
+                "Runner::run",
+                "Started::at",
+                "launch",
+                "launch_in",
+                "spawn"
+            ],
+            "`prepared` and `of` are private, `shell` and `note` start a program of their own"
+        );
+    }
+
+    /// A literal or a comment may hold a brace, a quote and the other's
+    /// opening, and go on over the line's end.
+    #[test]
+    fn no_literal_hides_a_function_behind_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = [tmp.path().join("lib.rs")];
+        for literal in [
+            "\"http:\n//{\"",
+            "\"\\\"{\\\\\"",
+            "r#\"\"{\n//\"#",
+            "br\"\\\"",
+            "'\"'",
+            "'\\''",
+            "/* { /* \" */ {\n\" */ 0",
+        ] {
+            let text = format!(
+                "{}const X: T<'static> = {literal};\n// {{\n\
+                 pub fn launch(program: &str) {{ let _ = {}(program); }}\n",
+                process_import(),
+                spawn_call()
+            );
+            fs::write(&files[0], text).unwrap();
+            let found = starters(&files, &BTreeSet::new(), false);
+            assert_eq!(Vec::from_iter(&found), ["launch"], "{literal}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "whose end this gate cannot find")]
+    fn a_starter_in_a_file_that_cannot_be_split_is_not_passed_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("lib.rs");
+        let text = format!(
+            "{}pub fn launch(program: &str) {{ let _ = {}(program); }}\n}}\n",
+            process_import(),
+            spawn_call()
+        );
+        fs::write(&file, text).unwrap();
+        starters(&[file], &BTreeSet::new(), false);
+    }
+
+    /// `own_process::command` starts most programs of the tests, and a gate
+    /// that knew `Command::new` alone saw none of them.
+    #[test]
+    fn a_program_handed_to_a_starter_of_a_library_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let known = starter_library(tmp.path());
+        for src in [
+            "fn go() { own::launch(IOC); }",
+            "fn go() {\n    let bin = IOC;\n    let mut c = own::launch(bin);\n}",
+            "use own::launch;\nfn go() { launch(IOC); }",
+            "use own::{Started, launch as start};\nfn go() { start(IOC); }",
+            "use own::*;\nfn go() { launch(IOC); }",
+            "fn go() { own::launch_in(IOC, &[]); }",
+            "fn go() { own::Started::at(IOC); }",
+            "use own::Started;\nfn go() { Started::at(IOC); }",
+            "fn go() {\n    let mut c = own::launch(\"setsid\");\n    c.arg(IOC);\n}",
+            "use own::launch;\nstruct S;\nimpl S { fn launch(&self) {} }\nfn go() { launch(IOC); }",
+            "fn go() { own::Runner.run(IOC); }",
+            "use own::Runner;\nfn go(runner: &Runner) { runner.run(IOC); }",
+            "fn cmd(bin: &str) -> C { own::launch(bin) }\nfn go() { cmd(IOC); }",
+            "fn cmd<P: AsRef<OsStr>>(bin: P) -> C { own::launch(bin) }\nfn go() { cmd(IOC); }",
+        ] {
+            let src = src.replace("IOC", "env!(\"CARGO_BIN_EXE_softioc-rs\")");
+            assert!(
+                super::spawn_evidence(&src, &tokens(), &known).is_some(),
+                "{src}"
+            );
+        }
+    }
+
+    /// The name alone is not the library's function: an attribute, a
+    /// method, an associated function and the file's own function share it.
+    #[test]
+    fn a_starter_s_name_on_something_else_does_not_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let known = starter_library(tmp.path());
+        for src in [
+            "use clap::Parser;\n#[launch(name = IOC)]\nstruct Args;",
+            "fn go() { Args::launch(IOC); }",
+            "use own::launch;\nfn go() { app.launch(IOC); }",
+            "use own::*;\nfn launch(name: &str) {}\nfn go() { launch(IOC); }",
+            "fn go() { own::launch(\"cat\").arg(\"x\"); println!(IOC); }",
+            "fn go() { own::launch(\"cat\"); app.run(IOC); }",
+            "fn go() { thread::spawn(|| print(IOC)); }",
+        ] {
+            let src = src.replace("IOC", "\"softioc-rs\"");
+            assert_eq!(
+                super::spawn_evidence(&src, &tokens(), &known),
+                None,
+                "{src}"
+            );
+        }
+    }
+
+    /// A `Command` built in one statement and handed the IOC in another.
+    #[test]
+    fn a_program_added_to_a_bound_command_counts() {
+        for (before, call) in [
+            ("", "arg(\"softIoc\")"),
+            ("", "args([\"-c\", \"softIoc\"])"),
+            ("env(\"A\", \"b\").", "arg(\"softIoc\")"),
+            ("current_dir(dir)\n        .", "args([\"softIoc\"])"),
+        ] {
+            let src = format!(
+                "{}fn go() {{\n    let mut c = {}(\"setsid\");\n    c.{before}{call};\n}}\n",
+                process_import(),
+                spawn_call()
+            );
+            assert!(spawn_evidence(&src, &tokens()).is_some(), "{before}{call}");
+        }
+    }
+
+    /// The test modules of one binary call each other by `crate::` and by
+    /// `super::`: for the start of an IOC, and for a function that starts
+    /// what it is handed.
+    #[test]
+    fn a_module_that_starts_an_ioc_through_another_one_is_a_spawner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let help = format!(
+            "{}pub fn cmd(bin: &str) {{ let _ = {new}(bin); }}\n\
+             pub fn ioc() {{ let _ = {new}(\"softIoc\"); }}\n",
+            process_import(),
+            new = spawn_call()
+        );
+        write_crate(
+            tmp.path(),
+            "[package]\nname = \"fixture-rs\"\n",
+            &[
+                (
+                    "tests/it/main.rs",
+                    "mod by_crate;\nmod by_super;\nmod none;\nmod parent;\nmod starts;\nmod whole;\nmod whole_help;\n",
+                ),
+                (
+                    "tests/it/parent.rs",
+                    &format!(
+                        "mod child;\n{}",
+                        help.replace("softIoc", "cat")
+                            .replace("pub fn cmd", "fn own")
+                    ),
+                ),
+                (
+                    "tests/it/parent/child.rs",
+                    "#[test]\nfn go() { super::own(\"softIoc\"); }\n",
+                ),
+                ("tests/it/starts.rs", &help.replace("softIoc", "cat")),
+                ("tests/it/whole_help.rs", &help),
+                (
+                    "tests/it/by_crate.rs",
+                    "#[test]\nfn go() { crate::starts::cmd(\"softIoc\"); }\n",
+                ),
+                (
+                    "tests/it/by_super.rs",
+                    "use super::starts::cmd;\n#[test]\nfn go() { cmd(\"softIoc\"); }\n",
+                ),
+                (
+                    "tests/it/whole.rs",
+                    "#[test]\nfn go() { super::whole_help::ioc(); }\n",
+                ),
+                (
+                    "tests/it/none.rs",
+                    "#[test]\nfn go() { super::starts::cmd(\"cat\"); }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            labels(&spawners_in_crate(tmp.path(), &tokens())),
+            [
+                "fixture-rs::it by_crate::",
+                "fixture-rs::it by_super::",
+                "fixture-rs::it parent::",
+                "fixture-rs::it whole::",
+            ]
+        );
+    }
+
+    /// The whole way: the starter is in a crate of the workspace, the IOC in
+    /// another one, and the call in a test of the second.
+    #[test]
+    fn the_census_follows_a_starter_across_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        write_crate(
+            &root.join("crates/own"),
+            "[package]\nname = \"own\"\n",
+            &[("src/lib.rs", "")],
+        );
+        starter_library(&root.join("crates/own/src"));
+        write_crate(
+            &root.join("crates/demo"),
+            "[package]\nname = \"demo\"\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/bin/demo-ioc.rs", "fn main() {}\n"),
+                (
+                    "tests/starts.rs",
+                    "fn go() { own::launch(env!(\"CARGO_BIN_EXE_demo-ioc\")); }\n",
+                ),
+                ("tests/other.rs", "fn go() { own::launch(\"cat\"); }\n"),
+            ],
+        );
+        assert_eq!(labels(&census(root)), ["demo::starts"]);
     }
 
     /// And a module whose name merely ends in `process`.

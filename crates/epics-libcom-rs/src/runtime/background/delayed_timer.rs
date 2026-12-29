@@ -1213,7 +1213,7 @@ mod tests {
     fn asleep_on_the_head(handle: &TimerHandle) {
         drain(handle);
         wait_for("the timer thread sleeps on the head", || {
-            handle.inner.wake.announced_for_test()
+            handle.inner.wake.parked_for_test()
         });
     }
 

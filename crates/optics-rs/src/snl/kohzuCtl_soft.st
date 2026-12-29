@@ -41,6 +41,14 @@ program kohzuCtl_soft("P=xxx:, MONO=Kohzu1:, M_THETA=m9, M_Y=m10, M_Z=m11, GEOM=
  *                the other ss.
  */
 
+/* The first to be told again. Nobody can write a name, so an event behind the
+ * first one tells of a new connection. */
+string  ours;
+assign  ours to "{P}{MONO}ThetaPv.NAME";
+monitor ours;
+evflag	lineCut;
+sync	ours lineCut;
+
 /* General Purpose PV's used by sequence */
 short kohzuCtlDebug;
 assign  kohzuCtlDebug to "{P}{MONO}CtlDebug"; 
@@ -66,6 +74,8 @@ monitor opAck;
 short   putVals; 
 assign  putVals to "{P}{MONO}Put";
 monitor putVals;
+short   putCleared;
+assign  putCleared to "{P}{MONO}Put";
 
 /* {P}{MONO}Mode is the user's "Manual/Auto" menu.  If {P}{MONO}Mode==0,
  * nothing happens to motors until the user sets {P}{MONO}Put=1.  If
@@ -873,7 +883,7 @@ state waitForCmnd {
 		LOOK;
 	} state request
 
-	when (cut && OURS_HERE && delay(.1)) {
+	when (CUT && OURS_HERE && delay(.1)) {
 		LINE_BACK;
 	} state waitForCmndReady
 
@@ -1236,6 +1246,7 @@ state moveKohzu {
 
 	when (1) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu\n");
+		TAKEN_WITH_PUT;
 	} state waitForCmndEnter
 }
 
@@ -1478,12 +1489,13 @@ state stoppedKohzuWait {
 ss updatePsuedo_soft {
 state init {
 	when () {
+		efClear(lineCut);
 	} state update
 }
 
 state update {
-	when (!cut && !OURS_HERE) {
-		cut = 1;
+	when (!efTest(lineCut) && !OURS_HERE) {
+		efSet(lineCut);
 	} state update
 
 	when (efTestAndClear(thetaMotRdbkPseudo_mon)) {

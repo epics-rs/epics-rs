@@ -9,6 +9,7 @@ use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::EpicsValue;
+use epics_libcom_rs::runtime::task::{CallbackPriority, background_arm, request_callback};
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use parking_lot::Mutex;
 
@@ -1926,6 +1927,7 @@ fn served_db() -> &'static PvDatabase {
                     "rv:z",
                     "rv:aa",
                     "rv:ab",
+                    "rv:ac",
                     "order:a",
                     "order:b",
                     "order:c",
@@ -2479,6 +2481,67 @@ fn e2e_an_own_put_monitor_lands_after_the_put_returns() {
         release.send(()).unwrap();
         until("its own monitor", || s.var().n.get() == v);
     }
+}
+
+/// A `SYNC` get and put made with the record's lock held end while
+/// `CAC-event` is on its way to that lock in its turn, to read the record's
+/// precision for a string monitor, and what was posted lands after the lock.
+#[test]
+fn e2e_a_sync_request_under_the_record_s_lock_ends() {
+    background_arm();
+    let p = program_on(table(VarModel::Reentrant, 0, 1), served_db());
+    let s = ss(&p, 0);
+    assert_eq!(s.pv_assign(W, "rv:ac"), PvStat::Ok);
+    until("connect", || s.pv_connected(W));
+    let (landed_tx, landed) = std::sync::mpsc::channel();
+    let landed_tx = Mutex::new(landed_tx);
+    let text = PvVar::create(&p.pv_sys, "rv:ac", |_| {}).unwrap();
+    let on = text.monitor_on(crate::types::PvType::TimeString, 1, move |ev| {
+        let _ = landed_tx.lock().send(ev.value.unwrap().value.clone());
+    });
+    assert_eq!(on, PvStat::Ok);
+    let next = || landed.recv_timeout(fact_budget::FACT_BUDGET);
+    assert_eq!(next(), Ok(EpicsValue::String("2".into())));
+    for (n, put) in [(4, false), (6, true)] {
+        let (_held, release) = hold_cac_event(&p.pv_sys, "rv:p", || {
+            put_from_another_thread("rv:p", f64::from(n))
+        });
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let prog = Arc::clone(&p);
+        std::thread::spawn(move || {
+            let s = ss(&prog, 0);
+            let record = served_db().get_record("rv:ac").unwrap();
+            let held = served_db().lock_instance(&record);
+            s.var().w.set([f64::from(n), 0.0, 0.0, 0.0]);
+            assert_eq!(s.pv_put(W, CompType::Default), PvStat::Ok);
+            release.send(()).unwrap();
+            s.var().w.set([f64::from(n + 1), 0.0, 0.0, 0.0]);
+            let stat = if put {
+                // The answer goes over this callback's band, after it: some
+                // polls into the put, which waits for it by then.
+                let (prog, polls) = (Arc::clone(&prog), AtomicU32::new(0));
+                let waits = move || {
+                    (prog.dynamic.lock())
+                        .pending(W, 0, PvEventType::Put)
+                        .is_some()
+                        && polls.fetch_add(1, Ordering::Relaxed) == 10
+                };
+                request_callback(CallbackPriority::Low, move || until("the put", waits)).unwrap();
+                s.pv_put(W, CompType::Sync)
+            } else {
+                s.pv_get_tmo(W, CompType::Sync, 5.0)
+            };
+            ended_tx.send((stat, s.var().w.get()[0])).unwrap();
+            drop(held);
+        });
+        let last = n + i32::from(put);
+        let ended = ended.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(ended, Ok((PvStat::Ok, f64::from(last))), "SYNC put: {put}");
+        for v in n..=last {
+            assert_eq!(next(), Ok(EpicsValue::String(v.to_string().into())));
+        }
+    }
+    assert!(landed.try_recv().is_err(), "landed twice");
 }
 
 /// Under `+s` a post lands in the shared buffer and marks the channel

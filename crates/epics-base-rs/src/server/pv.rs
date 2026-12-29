@@ -812,11 +812,21 @@ pub(crate) enum LogData {
     /// `dbfl_type_ref` with a `dtor`: a copy a filter made (`arr`), freed
     /// with the log.
     Owned(Box<EpicsValue>),
+    /// What the monitor's next post takes the place of, as it does a
+    /// [`Self::Ref`]'s, and leaves nothing of.
+    Latest(Latest),
+}
+
+/// What a [`LogData::Latest`] is.
+#[derive(Debug, Clone)]
+pub(crate) enum Latest {
     /// A value posted alone, which the field does not hold, to a monitor
-    /// that would read the field at delivery. It stands for the field, so
-    /// the queue keeps the latest one as it keeps one [`Self::Ref`], and
+    /// that would read the field at delivery. It stands for the field, and
     /// every monitor the post reaches holds the one copy.
-    Held(Arc<EpicsValue>),
+    Posted(Arc<EpicsValue>),
+    /// No value: the queue has taken it back ([`EventSink::take_back`]), and
+    /// the entry only keeps its place in the ring.
+    TakenBack,
 }
 
 impl LogData {
@@ -836,7 +846,7 @@ impl LogData {
     /// Whether a later log of the field takes this one's place in the queue
     /// rather than queueing behind it.
     pub(crate) fn latest_only(&self) -> bool {
-        matches!(self, Self::Ref | Self::Held(_))
+        matches!(self, Self::Ref | Self::Latest(_))
     }
 }
 
@@ -939,8 +949,9 @@ pub struct PostLog {
     mask: crate::server::recgbl::EventMask,
     /// Origin writer id; a subscription with the same `ignore_origin`
     /// skips it. Tagged by the `put_*_post` tier and inherited inside a
-    /// `put_*_process` cascade through `AmbientWriteOriginScope`; 0 outside.
-    origin: u64,
+    /// `put_*_process` cascade through `AmbientWriteOriginScope`; 0 outside,
+    /// and where a log read at delivery stands for posts of several writers.
+    pub(crate) origin: u64,
     /// [`Snapshot::place`] of the value, unless it is read at delivery.
     place: Option<NonZeroU64>,
     pub(crate) value: LogData,
@@ -974,6 +985,12 @@ impl PostLog {
         &self.value
     }
 
+    /// Take the value out, and the classes a post in its place would inherit.
+    pub(crate) fn empty(&mut self) -> LogData {
+        self.mask = crate::server::recgbl::EventMask::NONE;
+        std::mem::replace(&mut self.value, LogData::Latest(Latest::TakenBack))
+    }
+
     /// Fold in the classes of a post this log absorbed.
     pub(crate) fn set_mask_or(&mut self, mask: crate::server::recgbl::EventMask) {
         self.mask |= mask;
@@ -999,7 +1016,7 @@ impl LogParts<'_> {
 /// One monitor update as a consumer takes it off the queue: a [`PostLog`].
 #[derive(Debug, Clone)]
 pub struct MonitorEvent {
-    log: PostLog,
+    pub(crate) log: PostLog,
 }
 
 /// A monitor event's value, as C's `db_field_log` holds it
@@ -1065,8 +1082,8 @@ impl MonitorEvent {
         match &self.log.value {
             LogData::Val(v) => LogValue::Val(v.value()),
             LogData::Owned(v) => LogValue::Owned(v),
-            LogData::Held(v) => LogValue::Owned(v),
-            LogData::Ref => LogValue::Ref,
+            LogData::Latest(Latest::Posted(v)) => LogValue::Owned(v),
+            LogData::Ref | LogData::Latest(Latest::TakenBack) => LogValue::Ref,
         }
     }
 
@@ -1105,7 +1122,8 @@ impl MonitorEvent {
         self.log.origin
     }
 
-    pub(crate) fn place(&self) -> Option<NonZeroU64> {
+    /// [`Snapshot::place`] of the post.
+    pub fn place(&self) -> Option<NonZeroU64> {
         self.log.place
     }
 
@@ -1130,8 +1148,8 @@ impl MonitorEvent {
         match std::mem::replace(&mut self.log.value, LogData::holding(value)) {
             LogData::Val(v) => v.value(),
             LogData::Owned(v) => *v,
-            LogData::Held(v) => Arc::unwrap_or_clone(v),
-            LogData::Ref => {
+            LogData::Latest(Latest::Posted(v)) => Arc::unwrap_or_clone(v),
+            LogData::Ref | LogData::Latest(Latest::TakenBack) => {
                 debug_assert!(false, "replace_value on a log read at delivery");
                 EpicsValue::Long(0)
             }
@@ -1188,8 +1206,8 @@ impl MonitorEvent {
         match self.log.value {
             LogData::Val(v) => Some(v.value()),
             LogData::Owned(v) => Some(*v),
-            LogData::Held(v) => Some(Arc::unwrap_or_clone(v)),
-            LogData::Ref => None,
+            LogData::Latest(Latest::Posted(v)) => Some(Arc::unwrap_or_clone(v)),
+            LogData::Ref | LogData::Latest(Latest::TakenBack) => None,
         }
     }
 
@@ -1262,6 +1280,22 @@ pub struct Subscriber {
     /// the same subscriber resumes on re-enable. Atomic so a rights change
     /// flips it in a shared entry, never by replacing the entry.
     active: std::sync::atomic::AtomicBool,
+    /// [`MonitorOpening::shows_metadata`].
+    shows_metadata: bool,
+}
+
+/// What [`ProcessVariable::open_monitor_on`] opens.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorOpening {
+    pub data_type: DbFieldType,
+    pub mask: u16,
+    /// The client may read the PV. Without it no post reaches the monitor, and
+    /// [`ProcessVariable::enable_event`] gives it its first event.
+    pub readable: bool,
+    /// What the client gets of an event depends on the PV's metadata, as a
+    /// text or a `DBR_CTRL_*` does: [`ProcessVariable::post_metadata`]
+    /// reaches it.
+    pub shows_metadata: bool,
 }
 
 impl Subscriber {
@@ -1274,6 +1308,7 @@ impl Subscriber {
             sink,
             filters: crate::server::database::filters::FilterChain::new(),
             active: std::sync::atomic::AtomicBool::new(true),
+            shows_metadata: true,
         }
     }
 
@@ -1375,9 +1410,9 @@ impl Subscriber {
     ) {
         let value = match (self.sink.kind(), NativeValue::of(value)) {
             (crate::server::event_queue::LogKind::Val, Some(v)) => LogData::Val(v),
-            _ => LogData::Held(Arc::clone(
+            _ => LogData::Latest(Latest::Posted(Arc::clone(
                 held.get_or_insert_with(|| Arc::new(value.clone())),
-            )),
+            ))),
         };
         self.post_log(burst, head, value, origin, mask);
     }
@@ -1539,11 +1574,46 @@ struct ShadowMetadata {
 /// value (`sharedpv.cpp:417-432`); to match that, a PV that received a
 /// full posted Value must reflect its alarm/time on every later GET,
 /// not just to the monitor subscribers that saw the post live.
-#[derive(Clone)]
-struct PostedMeta {
+struct Stamp {
     alarm: crate::server::snapshot::AlarmInfo,
     timestamp: WallTime,
     user_tag: i32,
+}
+
+/// What a write leaves beside the value. Every write replaces it whole.
+#[derive(Default)]
+struct PostedMeta {
+    stamp: Option<Stamp>,
+    /// [`ProcessVariable::show_read`]'s.
+    read_ahead: Option<Box<Snapshot>>,
+}
+
+impl PostedMeta {
+    fn of(snapshot: &Snapshot) -> Self {
+        Self {
+            stamp: Some(Stamp {
+                alarm: snapshot.alarm.clone(),
+                timestamp: snapshot.timestamp,
+                user_tag: snapshot.user_tag,
+            }),
+            read_ahead: None,
+        }
+    }
+
+    /// `value` with the metadata of its write (pvxs mailbox parity: a posted
+    /// full Value stays the current value, alarm/time included), or without
+    /// one the bare-PV default of NO_ALARM + wall-clock-now.
+    fn stamped(&self, value: EpicsValue) -> Snapshot {
+        match &self.stamp {
+            Some(stamp) => {
+                let mut snap = Snapshot::new(value, 0, 0, stamp.timestamp);
+                snap.alarm = stamp.alarm.clone();
+                snap.user_tag = stamp.user_tag;
+                snap
+            }
+            None => Snapshot::new(value, 0, 0, crate::runtime::time::now_wall()),
+        }
+    }
 }
 
 /// A process variable hosted by the server.
@@ -1566,14 +1636,11 @@ pub struct ProcessVariable {
     subscribers: SubscriberList<Subscriber>,
     /// The last [`Snapshot::place`] given.
     places: AtomicU64,
-    /// Sticky metadata of the last full-snapshot write. `None` until a
-    /// [`Self::set_snapshot`] lands; a value-only [`Self::set`] clears it
-    /// back to `None` (a plain value write carries no explicit
-    /// alarm/time, so it reverts to NO_ALARM + wall-clock-now). When
-    /// `Some`, [`Self::snapshot`] serves these instead of the defaults.
-    /// Single meaning: the served snapshot reflects the most recent
-    /// write — value always current, metadata from that write.
-    posted_meta: parking_lot::RwLock<Option<PostedMeta>>,
+    /// The `stamp` is the sticky metadata of the last full-snapshot write:
+    /// `None` until a [`Self::set_snapshot`] lands and after a value-only
+    /// [`Self::set`], which carries no alarm/time. A `read_ahead` is what the
+    /// GETs are shown instead of `value` ([`Self::show_read`]).
+    posted_meta: parking_lot::RwLock<PostedMeta>,
     /// Shadow DBR_GR_*/DBR_CTRL_*/enum metadata, installed by a proxy
     /// (CA / PVA gateway) via [`Self::set_metadata`]. Empty for a plain
     /// local PV. Stored under the same sync `parking_lot::RwLock` slot
@@ -1749,7 +1816,7 @@ impl ProcessVariable {
             subscribers: SubscriberList::default(),
             places: AtomicU64::new(0),
             metadata: parking_lot::RwLock::new(ShadowMetadata::default()),
-            posted_meta: parking_lot::RwLock::new(None),
+            posted_meta: Default::default(),
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
             read_source: parking_lot::RwLock::new(None),
@@ -1770,12 +1837,9 @@ impl ProcessVariable {
 
     /// A PV starting from `snapshot`: its value, alarm, time and user tag.
     pub fn from_snapshot(name: impl Into<RecordName>, snapshot: Snapshot) -> Self {
+        let posted = PostedMeta::of(&snapshot);
         let pv = Self::new(name, snapshot.value);
-        *pv.posted_meta.write() = Some(PostedMeta {
-            alarm: snapshot.alarm,
-            timestamp: snapshot.timestamp,
-            user_tag: snapshot.user_tag,
-        });
+        *pv.posted_meta.write() = posted;
         pv
     }
 
@@ -1868,6 +1932,7 @@ impl ProcessVariable {
     /// The metadata stays good.
     pub fn outdate(&self) {
         let _value = self.value.write();
+        self.end_read_ahead();
         self.current.store(false, Ordering::Release);
     }
 
@@ -1913,10 +1978,26 @@ impl ProcessVariable {
     /// (gateVc.cc:553-557, 944-962, 1018-1072): the requests held meanwhile
     /// go to a sender spawned on `reactor`, which sends each once its
     /// upstream admits it and one made before it is sent, then each
-    /// parked GET is answered with `snapshot` and each monitor attached
-    /// meanwhile gets it as its first event. A PV that is not pending ignores
-    /// it.
+    /// parked GET is answered with `snapshot` and each active monitor attached
+    /// meanwhile gets it as its first event; [`Self::enable_event`] gives the
+    /// others theirs. A PV that is not pending ignores it.
     pub fn make_ready(&self, snapshot: Snapshot, reactor: &crate::runtime::task::Reactor) {
+        self.end_pending(snapshot, true, reactor);
+    }
+
+    /// [`Self::make_ready`] with a `snapshot` its source's events do not
+    /// follow yet: the PV is outdated ([`Self::outdate`]) from the start, and
+    /// the post that makes it current is every monitor's first event.
+    pub fn make_ready_outdated(&self, snapshot: Snapshot, reactor: &crate::runtime::task::Reactor) {
+        self.end_pending(snapshot, false, reactor);
+    }
+
+    fn end_pending(
+        &self,
+        snapshot: Snapshot,
+        current: bool,
+        reactor: &crate::runtime::task::Reactor,
+    ) {
         let mut held = self.writes.held.lock();
         if !self.is_pending() {
             return;
@@ -1924,30 +2005,27 @@ impl ProcessVariable {
         // Set in the hold that ends `Serving::Nothing`, so a write that finds
         // the PV ready goes behind the held ones.
         let send = held.start_sending();
-        self.ready(held, snapshot);
+        self.ready(held, snapshot, current);
         if send {
             reactor.spawn(self.writes.clone().send_held());
         }
     }
 
-    /// [`Self::make_ready`]'s end, under the `held` lock.
-    fn ready(&self, held: parking_lot::MutexGuard<'_, Held>, snapshot: Snapshot) {
+    /// [`Self::end_pending`]'s end, under the `held` lock.
+    fn ready(&self, held: parking_lot::MutexGuard<'_, Held>, snapshot: Snapshot, current: bool) {
         let mut value = self.value.write();
-        *self.posted_meta.write() = Some(PostedMeta {
-            alarm: snapshot.alarm.clone(),
-            timestamp: snapshot.timestamp,
-            user_tag: snapshot.user_tag,
-        });
+        *self.posted_meta.write() = PostedMeta::of(&snapshot);
         *value = snapshot.value;
-        self.current.store(true, Ordering::Release);
+        self.current.store(current, Ordering::Release);
         self.serve(Serving::Value);
-        // Loaded in the write hold: a monitor attached after it found the PV
-        // ready and took its own first event.
-        let waiting = self.subscribers.load();
-        let value = parking_lot::RwLockWriteGuard::downgrade(value);
-        let first = Arc::new(self.snapshot_of(value.clone()));
-        for sub in waiting.of(0) {
-            sub.post_single(first.clone());
+        // One write hold to the last post: a monitor attached or enabled after
+        // it finds the PV ready and takes its own first event.
+        if current {
+            let waiting = self.subscribers.load();
+            let first = Arc::new(self.snapshot_of(value.clone()));
+            for sub in waiting.of(0).filter(|sub| sub.is_active()) {
+                sub.post_single(first.clone());
+            }
         }
         drop(value);
         drop(held);
@@ -2159,8 +2237,9 @@ impl ProcessVariable {
     }
 
     /// Give a PV that answers reads with its stored value, which follows its
-    /// source, a way to read that source: `refresh` stores what it reads
-    /// before it answers the [`ReadDone`]. A client's write goes to the source
+    /// source, a way to read that source: `refresh` gives what it reads to
+    /// [`Self::show_read`] before it answers the [`ReadDone`]. A client's
+    /// write goes to the source
     /// and comes back as an update, so a read behind it that must show it or
     /// something newer goes through [`Self::refresh_with`] first. Only a
     /// server that can answer a read later asks.
@@ -2231,9 +2310,11 @@ impl ProcessVariable {
     /// is posted.
     pub(crate) fn time(&self) -> WallTime {
         let posted = self.posted_meta.read();
-        posted
-            .as_ref()
-            .map_or_else(crate::runtime::time::now_wall, |m| m.timestamp)
+        match (&posted.read_ahead, &posted.stamp) {
+            (Some(read), _) => read.timestamp,
+            (None, Some(stamp)) => stamp.timestamp,
+            (None, None) => crate::runtime::time::now_wall(),
+        }
     }
 
     /// Get the current value.
@@ -2241,7 +2322,29 @@ impl ProcessVariable {
     /// Synchronous: a single-expression read-lock clone with no `.await`,
     /// so the value-read path carries no reactor dependency (sans-io).
     pub fn get(&self) -> EpicsValue {
-        self.value.read().clone()
+        let value = self.value.read();
+        match &self.posted_meta.read().read_ahead {
+            Some(read) => read.value.clone(),
+            None => value.clone(),
+        }
+    }
+
+    /// Show the GETs of this PV `read`, which its source answered ahead of the
+    /// updates it sent before ([`Self::set_read_refresh`]). To the monitors it
+    /// is no value: the next store, though it may be of an older one, ends it,
+    /// as an alarm and [`Self::outdate`] do, and [`Self::posted`] leaves it
+    /// out. `read` is given back as it is shown; on `Err` it has no conversion,
+    /// as in [`Self::set`], and is not shown.
+    pub fn show_read(&self, mut read: Snapshot) -> Result<Snapshot, DbStatus> {
+        let value = self.value.write();
+        read.value = self.fitted(&value, read.value)?;
+        self.posted_meta.write().read_ahead = Some(Box::new(read.clone()));
+        Ok(read)
+    }
+
+    /// In a hold of `value`, by a loss of the source.
+    fn end_read_ahead(&self) {
+        self.posted_meta.write().read_ahead = None;
     }
 
     /// Build a Snapshot for this bare PV.
@@ -2260,6 +2363,20 @@ impl ProcessVariable {
     /// adapter to surface upstream disconnect).
     pub fn snapshot(&self) -> Snapshot {
         let value = self.value.read();
+        let posted = self.posted_meta.read();
+        let mut snap = match &posted.read_ahead {
+            Some(read) => (**read).clone(),
+            None => posted.stamped(value.clone()),
+        };
+        drop(posted);
+        self.place(&mut snap);
+        snap
+    }
+
+    /// [`Self::snapshot`] for a monitor: the value of the last store, which
+    /// the next event follows, where [`Self::show_read`] shows a GET another.
+    pub fn posted(&self) -> Snapshot {
+        let value = self.value.read();
         self.snapshot_of(value.clone())
     }
 
@@ -2269,24 +2386,18 @@ impl ProcessVariable {
         NonZeroU64::new(self.places.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
-    /// [`Self::snapshot`] around `value`, in the caller's hold of it.
+    /// [`Self::posted`] around `value`, in the caller's hold of it.
     fn snapshot_of(&self, value: EpicsValue) -> Snapshot {
-        // Serve the sticky metadata of the last full-snapshot write if
-        // one landed (pvxs mailbox parity: a posted full Value stays the
-        // current value, alarm/time included); otherwise the bare-PV
-        // default of NO_ALARM + wall-clock-now.
-        let mut snap = match self.posted_meta.read().clone() {
-            Some(m) => {
-                let mut s = Snapshot::new(value, 0, 0, m.timestamp);
-                s.alarm = m.alarm;
-                s.user_tag = m.user_tag;
-                s
-            }
-            None => Snapshot::new(value, 0, 0, crate::runtime::time::now_wall()),
-        };
-        snap.place = self.next_place();
-        self.apply_metadata(&mut snap);
+        let mut snap = self.posted_meta.read().stamped(value);
+        self.place(&mut snap);
         snap
+    }
+
+    /// Give `snap`, read in the caller's hold of `value`, its place and this
+    /// PV's metadata.
+    fn place(&self, snap: &mut Snapshot) {
+        snap.place = self.next_place();
+        self.apply_metadata(snap);
     }
 
     /// `event` as a GET at delivery reads it: options from this PV now
@@ -2295,13 +2406,13 @@ impl ProcessVariable {
     fn delivered(&self, event: &MonitorEvent) -> Snapshot {
         // A by-reference log holds no value: the stored one is read here.
         let value = match event.value() {
-            LogValue::Ref => self.get(),
+            LogValue::Ref => self.value.read().clone(),
             _ => EpicsValue::Long(0),
         };
         let mut snap = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
-        if let Some(m) = self.posted_meta.read().as_ref() {
-            snap.alarm.ackt = m.alarm.ackt;
-            snap.alarm.acks = m.alarm.acks;
+        if let Some(stamp) = &self.posted_meta.read().stamp {
+            snap.alarm.ackt = stamp.alarm.ackt;
+            snap.alarm.acks = stamp.alarm.acks;
         }
         event.write_log_over(&mut snap);
         // Properties narrow to the value's type, so the log goes in first.
@@ -2323,7 +2434,7 @@ impl ProcessVariable {
     /// so the GET path is unchanged for every record-backed and cached PV.
     ///
     /// Only the GET path calls this; monitor fan-out, the initial monitor
-    /// event, and access-rights re-posts keep using [`Self::snapshot`]
+    /// event, and access-rights re-posts keep using [`Self::posted`]
     /// (the stored value), so a no-cache PV still backs a downstream
     /// monitor with its upstream subscription's events rather than a
     /// per-event upstream get.
@@ -2333,13 +2444,11 @@ impl ProcessVariable {
     /// destroyed first.
     pub async fn read_snapshot(&self, dbr_type: u16) -> Result<Snapshot, CaError> {
         let mut snap = match self.until_readable().await? {
+            None if self.is_current() => return Ok(self.snapshot()),
             None => {
-                if !self.is_current() {
-                    let (done, answered) = ReadDone::to_wait_for();
-                    self.refresh(dbr_type, done).await;
-                    answered.await?;
-                }
-                return Ok(self.snapshot());
+                let (done, answered) = ReadDone::to_wait_for();
+                self.refresh(dbr_type, done).await;
+                answered.await?
             }
             // Never graft the fresh value onto the stored snapshot's
             // alarm/time, which may be stale or the bare-PV default.
@@ -2366,15 +2475,28 @@ impl ProcessVariable {
     /// that order, behind the writes this PV took before them.
     pub async fn read_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
         let source = match self.until_readable().await {
-            Ok(Some(source)) => source,
             Ok(None) if self.is_current() => return done.answer(Ok(self.snapshot())),
-            Ok(None) => {
-                let pv = self.clone();
-                done.map(move |result| result.map(|_| pv.snapshot()));
-                return self.refresh(dbr_type, done).await;
-            }
+            Ok(source) => source,
             Err(e) => return done.answer(Err(e)),
         };
+        self.add_metadata(&done);
+        match source {
+            Some(ReadSource::Fetch(hook)) => done.answer(hook(dbr_type).await),
+            Some(ReadSource::Forward(forward)) => self.forward_read(forward, dbr_type, done).await,
+            None => self.refresh(dbr_type, done).await,
+        }
+    }
+
+    /// Read this PV's source anew ([`Self::set_read_refresh`]), behind every
+    /// write it took so far: the value `done` gets shows all that was marked
+    /// before ([`Self::mark_write`]) or something newer.
+    /// `done` is called and the future resolves as in [`Self::read_with`].
+    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
+        self.add_metadata(&done);
+        self.refresh(dbr_type, done).await
+    }
+
+    fn add_metadata(self: &Arc<Self>, done: &ReadDone) {
         let pv = self.clone();
         done.map(move |result| {
             result.map(|mut snap| {
@@ -2382,18 +2504,6 @@ impl ProcessVariable {
                 snap
             })
         });
-        match source {
-            ReadSource::Fetch(hook) => done.answer(hook(dbr_type).await),
-            ReadSource::Forward(forward) => self.forward_read(forward, dbr_type, done).await,
-        }
-    }
-
-    /// Read this PV's source anew ([`Self::set_read_refresh`]), behind every
-    /// write it took so far: once `done` has a value, [`Self::snapshot`] shows
-    /// all that was marked before ([`Self::mark_write`]) or something newer.
-    /// `done` is called and the future resolves as in [`Self::read_with`].
-    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
-        self.refresh(dbr_type, done).await
     }
 
     async fn refresh(&self, dbr_type: u16, mut done: ReadDone) {
@@ -2501,13 +2611,13 @@ impl ProcessVariable {
     pub fn set_with_origin(&self, new_value: EpicsValue, origin: u64) -> DbResult {
         let mut value = self.value.write();
         let new_value = self.fitted(&value, new_value)?;
-        *value = new_value.clone();
+        *value = new_value;
         self.current.store(true, Ordering::Release);
         // A plain value write carries no explicit alarm/time — revert to
         // the bare-PV default so a stale full-snapshot's metadata does
         // not linger on a value the client never stamped.
-        *self.posted_meta.write() = None;
-        self.notify_subscribers(new_value, origin);
+        *self.posted_meta.write() = PostedMeta::default();
+        self.notify_subscribers(&value, origin);
         Ok(())
     }
 
@@ -2569,8 +2679,7 @@ impl ProcessVariable {
     /// Store `snapshot` and post it in one `value` hold, as every write of
     /// this PV does: a read never pairs one write's value with another's
     /// alarm, and a monitor's last event is the last write. One that posts
-    /// nothing is a read's answer, which no event has to follow, so it does
-    /// not end [`Self::outdate`].
+    /// nothing does not end [`Self::outdate`].
     fn store(
         &self,
         mut value: parking_lot::RwLockWriteGuard<'_, EpicsValue>,
@@ -2581,15 +2690,11 @@ impl ProcessVariable {
         *value = snapshot.value.clone();
         // Persist the posted alarm/time/userTag so a later GET reflects
         // the full posted value, not just the live monitor fan-out.
-        *self.posted_meta.write() = Some(PostedMeta {
-            alarm: snapshot.alarm.clone(),
-            timestamp: snapshot.timestamp,
-            user_tag: snapshot.user_tag,
-        });
+        *self.posted_meta.write() = PostedMeta::of(&snapshot);
         if !post.is_empty() {
             self.current.store(true, Ordering::Release);
         }
-        self.deliver(post, snapshot, 0, Posted::Stored);
+        self.deliver(&value, post, snapshot, 0, Posted::Stored);
         Ok(())
     }
 
@@ -2601,13 +2706,46 @@ impl ProcessVariable {
         mut snapshot: Snapshot,
         post: crate::server::recgbl::EventMask,
     ) -> DbResult {
-        snapshot.value = self.fitted(&self.value.read(), snapshot.value)?;
-        self.deliver(post, snapshot, 0, Posted::Alone);
+        let value = self.value.read();
+        snapshot.value = self.fitted(&value, snapshot.value)?;
+        self.deliver(&value, post, snapshot, 0, Posted::Alone);
         Ok(())
     }
 
+    /// Post the stored value again, as metadata that came late shows it: to
+    /// the monitors that show metadata and to those selecting `DBE_PROPERTY`.
+    /// To another it would be one value sent twice, and so to one whose event
+    /// still waits, which is shown as the metadata is at its delivery.
+    /// `false`: the PV is not [`Self::is_current`], and what makes it so posts
+    /// instead.
+    pub fn post_metadata(&self) -> bool {
+        use crate::server::recgbl::EventMask;
+        let value = self.value.read();
+        if !self.is_current() {
+            return false;
+        }
+        let post = EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY;
+        let snapshot = self.snapshot_of(value.clone());
+        self.deliver_to(&value, post, snapshot, 0, Posted::Stored, |sub| {
+            (sub.shows_metadata || sub.delivered_mask(EventMask::PROPERTY).is_some())
+                && sub.sink.report().npend == 0
+        });
+        true
+    }
+
+    fn deliver(
+        &self,
+        held: &EpicsValue,
+        post: crate::server::recgbl::EventMask,
+        snapshot: Snapshot,
+        origin: u64,
+        posted: Posted,
+    ) {
+        self.deliver_to(held, post, snapshot, origin, posted, |_| true);
+    }
+
     /// Single delivery owner: emit `snapshot` to every live subscriber
-    /// whose `DBE_*` mask intersects `post`.
+    /// that `takes` it and whose `DBE_*` mask intersects `post`.
     ///
     /// Every emission path ([`Self::notify_subscribers`] value posts,
     /// [`Self::post_alarm`], [`Self::set_snapshot_as`] and
@@ -2620,12 +2758,17 @@ impl ProcessVariable {
     /// by the caller (one timestamp per logical event); each subscriber gets
     /// a fixed field log of it, a wide value read at delivery only when it
     /// is the one the PV stores.
-    fn deliver(
+    ///
+    /// `_held` is the caller's hold of [`Self::value`], from the event's place
+    /// to its last monitor: [`Self::disable_event`] waits for it.
+    fn deliver_to(
         &self,
+        _held: &EpicsValue,
         post: crate::server::recgbl::EventMask,
         snapshot: Snapshot,
         origin: u64,
         posted: Posted,
+        takes: impl Fn(&Subscriber) -> bool,
     ) {
         // A pending PV's only event is the one `make_ready` gives.
         if self.is_pending() {
@@ -2658,6 +2801,9 @@ impl ProcessVariable {
             let Some(mask) = sub.delivered_mask(post) else {
                 continue;
             };
+            if !takes(sub) {
+                continue;
+            }
             // The channel-filter chain may suppress this event (e.g.
             // `dbnd` deadband not crossed); the event's mask tells value
             // filters whether to pass through (446e0d4a). The queue appends,
@@ -2688,10 +2834,12 @@ impl ProcessVariable {
     pub fn post_alarm(&self, severity: u16, status: u16) {
         use crate::server::recgbl::EventMask;
         let value = self.value.read();
+        self.end_read_ahead();
         let now = crate::runtime::time::now_wall();
         let snapshot = Snapshot::new(value.clone(), status, severity, now);
         // ALARM|LOG so DBE_LOG (archiver) subscribers receive alarm events.
         self.deliver(
+            &value,
             EventMask::ALARM | EventMask::LOG,
             snapshot,
             0,
@@ -2726,10 +2874,11 @@ impl ProcessVariable {
     /// `snapshot`, whose enum label is one of `metadata`'s. On `Err` the value
     /// has no conversion and the PV keeps the metadata it had.
     pub fn refresh_property(&self, metadata: PvMetadata, snapshot: Snapshot) -> DbResult {
-        let snapshot = self.fitted_with(&metadata, snapshot)?;
+        let value = self.value.read();
+        let snapshot = self.fitted_to(&value, &metadata, snapshot)?;
         self.set_metadata(metadata);
         let post = crate::server::recgbl::EventMask::PROPERTY;
-        self.deliver(post, snapshot, 0, Posted::Alone);
+        self.deliver(&value, post, snapshot, 0, Posted::Alone);
         Ok(())
     }
 
@@ -2740,9 +2889,18 @@ impl ProcessVariable {
     pub fn fitted_with(
         &self,
         metadata: &PvMetadata,
+        snapshot: Snapshot,
+    ) -> Result<Snapshot, DbStatus> {
+        self.fitted_to(&self.value.read(), metadata, snapshot)
+    }
+
+    fn fitted_to(
+        &self,
+        held: &EpicsValue,
+        metadata: &PvMetadata,
         mut snapshot: Snapshot,
     ) -> Result<Snapshot, DbStatus> {
-        let conversion = self.conversion(&self.value.read(), &snapshot.value);
+        let conversion = self.conversion(held, &snapshot.value);
         if let Some((to, shape)) = conversion {
             snapshot.value = put_converted(snapshot.value, to, shape, metadata.enums.as_ref())?;
         }
@@ -2751,11 +2909,12 @@ impl ProcessVariable {
 
     /// Notify all subscribers of a new value, tagged with the writer's
     /// `origin` (0 = untagged).
-    fn notify_subscribers(&self, value: EpicsValue, origin: u64) {
+    fn notify_subscribers(&self, value: &EpicsValue, origin: u64) {
         use crate::server::recgbl::EventMask;
-        let snapshot = Snapshot::new(value, 0, 0, crate::runtime::time::now_wall());
+        let snapshot = Snapshot::new(value.clone(), 0, 0, crate::runtime::time::now_wall());
         // VALUE|LOG so DBE_LOG (archiver) subscribers receive value events.
         self.deliver(
+            value,
             EventMask::VALUE | EventMask::LOG,
             snapshot,
             origin,
@@ -2799,7 +2958,17 @@ impl ProcessVariable {
         mask: u16,
         context: &DeliveryContext,
     ) -> Result<EventReader, SubscribeRefused> {
-        self.attach(user, sid, data_type, mask, context, FilterChain::new())
+        // One value hold, so a `make_ready` finds it enabled or comes before.
+        let _value = self.value.read();
+        let opening = MonitorOpening {
+            data_type,
+            mask,
+            readable: true,
+            shows_metadata: true,
+        };
+        let (sub, reader) = self.attach(user, sid, opening, context, FilterChain::new())?;
+        sub.set_active(true);
+        Ok(reader)
     }
 
     /// CA EVENT_ADD on this PV: [`Self::add_subscriber_on`] with the
@@ -2817,32 +2986,53 @@ impl ProcessVariable {
         context: &DeliveryContext,
         filters: FilterChain,
     ) -> Result<EventReader, SubscribeRefused> {
-        // One value hold over the attach and the first event, so a
-        // `make_ready` either finds this monitor waiting or comes after it.
-        let value = self.value.read();
-        let reader = self.attach(user, sid, data_type, mask, context, filters)?;
-        self.post_single_held(reader.id(), &value);
+        let opening = MonitorOpening {
+            data_type,
+            mask,
+            readable: true,
+            shows_metadata: true,
+        };
+        self.open_monitor_on(user, sid, opening, context, filters)
+    }
+
+    /// [`Self::add_monitor_on`] of a monitor as `opening` has it.
+    pub fn open_monitor_on(
+        self: &Arc<Self>,
+        user: &EventUser,
+        sid: u32,
+        opening: MonitorOpening,
+        context: &DeliveryContext,
+        filters: FilterChain,
+    ) -> Result<EventReader, SubscribeRefused> {
+        let (sub, reader) = self.attach(user, sid, opening, context, filters)?;
+        if opening.readable {
+            self.enable(&sub);
+        }
         Ok(reader)
     }
 
+    /// C `db_add_event`: the monitor is inactive, as `db_event_enable` is still
+    /// to come.
     fn attach(
         self: &Arc<Self>,
         user: &EventUser,
         sid: u32,
-        data_type: DbFieldType,
-        mask: u16,
+        opening: MonitorOpening,
         context: &DeliveryContext,
         filters: FilterChain,
-    ) -> Result<EventReader, SubscribeRefused> {
+    ) -> Result<(Arc<Subscriber>, EventReader), SubscribeRefused> {
         let cap = user.subscriber_cap();
-        // Recursive: `add_monitor_on` attaches under its own value hold.
+        // Recursive: a caller attaches under its own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
         let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
-        let mut sub = Subscriber::new(sid, data_type, mask, sink);
+        let mut sub = Subscriber::new(sid, opening.data_type, opening.mask, sink);
+        sub.shows_metadata = opening.shows_metadata;
         sub.set_filters(filters);
+        sub.set_active(false);
+        let sub = Arc::new(sub);
         self.subscribers.try_add(
             0,
-            Arc::new(sub),
+            sub.clone(),
             // A destroyed PV's list is closed: the list refuses before this.
             |subs| {
                 if subs.len() >= cap {
@@ -2854,7 +3044,7 @@ impl ProcessVariable {
             || (),
         )?;
         let owner: Arc<dyn RowOwner> = self.clone();
-        Ok(reader.owned_by(Arc::downgrade(&owner)))
+        Ok((sub, reader.owned_by(Arc::downgrade(&owner))))
     }
 
     /// C `db_post_single_event` (`dbEvent.c:914-927`) for the subscriber
@@ -2862,19 +3052,29 @@ impl ProcessVariable {
     /// as C's dbScanLock does: a set waits for it, so the monitor's last
     /// value is never older than the PV's.
     pub fn post_single_event(&self, id: AttachId) {
-        self.post_single_held(id, &self.value.read());
+        let value = self.value.read();
+        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+            self.post_single_held(sub, &value);
+        }
     }
 
     /// [`Self::post_single_event`] under the caller's hold of `value`. A PV
     /// that is not [`Self::is_current`] posts nothing: what makes it current
     /// gives the event.
-    fn post_single_held(&self, id: AttachId, value: &EpicsValue) {
-        if !self.is_current() {
-            return;
-        }
-        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+    fn post_single_held(&self, sub: &Subscriber, value: &EpicsValue) {
+        if self.is_current() {
             sub.post_single(Arc::new(self.snapshot_of(value.clone())));
         }
+    }
+
+    /// The one place that gives a monitor its first event on a PV that
+    /// [`Self::is_current`]. On another it is the post that makes it so, which
+    /// reaches the active ones in a write hold of `value`. A write hold here
+    /// too: a post under way in a read hold would reach the monitor as well.
+    fn enable(&self, sub: &Subscriber) {
+        let value = self.value.write();
+        sub.set_active(true);
+        self.post_single_held(sub, &value);
     }
 
     /// [`Subscriber::post_read`] of the value for the subscriber holding
@@ -2902,21 +3102,27 @@ impl ProcessVariable {
 
     /// [`Self::set_subscriber_active`]`(id, true)` and
     /// [`Self::post_single_event`] in one `value` hold, so a value posted
-    /// meanwhile reaches the subscriber once.
+    /// meanwhile, [`Self::make_ready`]'s among them, reaches the subscriber
+    /// once.
     pub fn enable_event(&self, id: AttachId) {
-        let value = self.value.read();
-        self.set_subscriber_active(id, true);
-        self.post_single_held(id, &value);
+        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+            self.enable(sub);
+        }
     }
 
-    /// [`Self::set_subscriber_active`]`(id, false)`. `false` when the PV is
-    /// [`Self::outdate`]d, so that a subscriber added since has had no event
-    /// and gets none before [`Self::enable_event`]; a pending PV still owes it
-    /// [`Self::make_ready`]'s.
-    pub fn disable_event(&self, id: AttachId) -> bool {
-        let _value = self.value.read();
-        self.set_subscriber_active(id, false);
-        self.is_pending() || self.is_current()
+    /// [`Self::set_subscriber_active`]`(id, false)` with no post under way,
+    /// taking back what the monitor was posted: the value of it is among what
+    /// [`Self::enable_event`] gives. An entry still queued is emptied, so no
+    /// later post is merged into it; one its consumer holds has an earlier
+    /// [`MonitorEvent::place`] than the one returned, the first an event can
+    /// have from now on.
+    pub fn disable_event(&self, id: AttachId) -> NonZeroU64 {
+        let _value = self.value.write();
+        if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
+            sub.set_active(false);
+            sub.sink.take_back();
+        }
+        NonZeroU64::MIN.saturating_add(self.places.load(Ordering::Relaxed))
     }
 
     /// Remove the subscriber holding slot `id` (its reader's
@@ -3080,6 +3286,23 @@ impl PvSubscription {
         // the full `Snapshot` and gates only on mask/filters, never on the
         // stored type — `DbSubscription` likewise registers as `Double`.
         let reader = pv.add_subscriber(sid, DbFieldType::Double, mask)?;
+        Ok(Self { reader, pv })
+    }
+
+    /// [`Self::subscribe`] with the PV's value of now as the first update, as
+    /// [`ProcessVariable::add_monitor_on`] gives it: a value read beside the
+    /// subscription can be newer than the updates that follow it.
+    pub fn open(pv: Arc<ProcessVariable>) -> Result<Self, SubscribeRefused> {
+        use crate::server::recgbl::EventMask;
+        let mask = (EventMask::VALUE | EventMask::LOG).bits();
+        let reader = pv.add_monitor_on(
+            &EventUser::new(),
+            next_pv_sub_sid(),
+            DbFieldType::Double,
+            mask,
+            no_context(),
+            FilterChain::new(),
+        )?;
         Ok(Self { reader, pv })
     }
 
@@ -3481,6 +3704,29 @@ mod mask_gate_tests {
         }
     }
 
+    /// The entry that waits is read at delivery: it has the alarm of the last
+    /// post, whichever of a value and an alarm that was.
+    #[epics_macros_rs::epics_test]
+    async fn a_waiting_string_or_array_has_the_alarm_of_the_last_post() {
+        for value in [
+            EpicsValue::String("a".into()),
+            EpicsValue::DoubleArray(vec![1.0].into()),
+        ] {
+            let pv = Arc::new(ProcessVariable::new("test:ref", value.clone()));
+            let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
+            pv.post_alarm(3, 9);
+            pv.set(value.clone()).expect("a value of the PV's type");
+            let over = sub.recv_snapshot().await.unwrap();
+            assert_eq!((over.alarm.severity, over.alarm.status), (0, 0));
+            pv.set(value.clone()).expect("a value of the PV's type");
+            pv.post_alarm(3, 9);
+            let raised = sub.recv_snapshot().await.unwrap();
+            assert_eq!((raised.alarm.severity, raised.alarm.status), (3, 9));
+            assert!(raised.timestamp >= over.timestamp);
+            assert!(sub.try_recv_snapshot().is_err());
+        }
+    }
+
     /// a `DBE_ALARM`-only subscriber must not receive a plain
     /// value set, but must receive an alarm post.
     #[epics_macros_rs::epics_test]
@@ -3717,16 +3963,21 @@ mod mask_gate_tests {
     async fn dbnd_on_a_value_only_subscriber_is_not_bypassed_by_the_alarm_bit() {
         use crate::server::database::filters::parser::parse_filter_chain;
         let pv = pv();
-        let mut rx = pv
+        let (sub, mut rx) = pv
             .attach(
                 &EventUser::new(),
                 1,
-                DbFieldType::Double,
-                DBE_VALUE,
+                MonitorOpening {
+                    data_type: DbFieldType::Double,
+                    mask: DBE_VALUE,
+                    readable: true,
+                    shows_metadata: true,
+                },
                 no_context(),
                 parse_filter_chain(r#"{"dbnd":{"d":10}}"#),
             )
             .expect("subscriber added");
+        sub.set_active(true);
 
         // First event: `dbnd`'s baseline is NaN, so C's `delta > deadband`
         // is INF > 10 and it always passes.
@@ -3768,16 +4019,21 @@ mod mask_gate_tests {
         use crate::server::recgbl::EventMask;
         let text = |s: &str| EpicsValue::String(s.into());
         let pv = Arc::new(ProcessVariable::new("test:si", text("1.0")));
-        let mut rx = pv
+        let (sub, mut rx) = pv
             .attach(
                 &EventUser::new(),
                 1,
-                DbFieldType::String,
-                DBE_LOG,
+                MonitorOpening {
+                    data_type: DbFieldType::String,
+                    mask: DBE_LOG,
+                    readable: true,
+                    shows_metadata: true,
+                },
                 no_context(),
                 parse_filter_chain(r#"{"dbnd":{"abs":5}}"#),
             )
             .expect("subscriber added");
+        sub.set_active(true);
 
         for s in ["1.0", "3.0"] {
             pv.post_snapshot(
@@ -4670,6 +4926,45 @@ mod pending_tests {
         event.value().as_value().cloned().expect("a value event")
     }
 
+    fn queued(monitor: &mut EventReader) -> Vec<f64> {
+        std::iter::from_fn(|| monitor.try_recv().ok().map(value_of))
+            .map(|value| value.to_f64().expect("a number"))
+            .collect()
+    }
+
+    /// Late metadata has the stored value posted again to the monitors that
+    /// show it and have the value without it.
+    #[epics_macros_rs::epics_test]
+    async fn late_metadata_is_posted_to_those_that_show_it() {
+        let pv = Arc::new(ProcessVariable::new("P:late", EpicsValue::Double(1.0)));
+        let user = EventUser::new();
+        let open = |sid, mask, readable, shows_metadata| {
+            let opening = MonitorOpening {
+                data_type: DbFieldType::Double,
+                mask,
+                readable,
+                shows_metadata,
+            };
+            pv.open_monitor_on(&user, sid, opening, no_context(), FilterChain::new())
+                .expect("a monitor")
+        };
+        let mut plain = open(1, DBE_VALUE, true, false);
+        let mut text = open(2, DBE_VALUE, true, true);
+        let mut property = open(3, DBE_VALUE | DBE_PROPERTY, true, false);
+        let mut waiting = open(4, DBE_VALUE, true, true);
+        let mut denied = open(5, DBE_VALUE, false, true);
+        for monitor in [&mut plain, &mut text, &mut property] {
+            assert_eq!(queued(monitor), [1.0]);
+        }
+        assert!(pv.post_metadata());
+        let mut taken = || [&mut plain, &mut text, &mut property, &mut waiting].map(queued);
+        assert_eq!(taken(), [vec![], vec![1.0], vec![1.0], vec![1.0]]);
+        assert!(queued(&mut denied).is_empty());
+        pv.outdate();
+        assert!(!pv.post_metadata());
+        assert!(taken().iter().all(Vec::is_empty));
+    }
+
     /// A GET on a pending PV waits for `make_ready` and is answered with its
     /// snapshot, alarm and time included, never the placeholder.
     #[epics_macros_rs::epics_test]
@@ -5270,11 +5565,11 @@ mod pending_tests {
         let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
         let mut had = monitor_of(&pv, 1);
         assert_eq!(values(&mut had), [EpicsValue::Double(1.0)]);
-        assert!(pv.disable_event(had.id()), "it had its first event");
+        pv.disable_event(had.id());
         pv.outdate();
         assert!(!pv.is_current());
         let mut late = monitor_of(&pv, 2);
-        assert!(!pv.disable_event(late.id()), "it had no event");
+        pv.disable_event(late.id());
         for monitor in [&had, &late] {
             pv.enable_event(monitor.id());
             pv.post_single_event(monitor.id());
@@ -5286,7 +5581,7 @@ mod pending_tests {
         assert!(pv.is_current());
         for monitor in [&mut had, &mut late] {
             assert_eq!(values(monitor), [EpicsValue::Double(2.0)]);
-            assert!(pv.disable_event(monitor.id()));
+            pv.disable_event(monitor.id());
             pv.enable_event(monitor.id());
             assert_eq!(values(monitor), [EpicsValue::Double(2.0)]);
         }
@@ -5302,7 +5597,7 @@ mod pending_tests {
                 pv.outdate();
             }
             assert!(!pv.is_current());
-            assert!(pv.disable_event(monitor.id()), "{outdated}");
+            pv.disable_event(monitor.id());
             pv.enable_event(monitor.id());
             assert!(values(&mut monitor).is_empty(), "{outdated}");
             pv.make_ready(first(9.0), &reactor());
@@ -5311,12 +5606,39 @@ mod pending_tests {
         }
     }
 
+    /// `make_ready_outdated` answers a parked GET and sends a held write as
+    /// `make_ready` does, and gives no monitor its value: the next post is the
+    /// first event of each, attached before it or after.
+    #[epics_macros_rs::epics_test]
+    async fn make_ready_outdated_leaves_the_first_event_to_the_next_post() {
+        let pv = pending();
+        let mut before = monitor_of(&pv, 1);
+        let mut get = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
+        assert!(poll_once(get.as_mut()).await.is_pending());
+        let sent = Sent::default();
+        forward_write_now(&pv, forward(&sent, 1, true), false).expect("held");
+        pv.make_ready_outdated(first(1.0), &reactor());
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(1, false)]);
+        let got = get.await.expect("answered");
+        assert_eq!(got.value, EpicsValue::Double(1.0));
+        assert!(!pv.is_pending() && !pv.is_current());
+        let mut after = monitor_of(&pv, 2);
+        assert_eq!((values(&mut before), values(&mut after)), (vec![], vec![]));
+
+        pv.set_snapshot(first(1.0)).expect("a double");
+        assert!(pv.is_current());
+        for monitor in [&mut before, &mut after] {
+            assert_eq!(values(monitor), [EpicsValue::Double(1.0)]);
+        }
+    }
+
     /// A value that is posted ends [`ProcessVariable::outdate`]; one that is
     /// only stored, and an event that stores none, do not.
     #[epics_macros_rs::epics_test]
     async fn only_a_posted_value_makes_an_outdated_pv_current() {
         type Post = fn(&ProcessVariable);
-        let posts: [(&str, bool, Post); 6] = [
+        let posts: [(&str, bool, Post); 7] = [
             ("a set", true, |pv| {
                 pv.set(EpicsValue::Double(2.0)).expect("a double");
             }),
@@ -5328,9 +5650,12 @@ mod pending_tests {
                 pv.set_snapshot_as(first(2.0), EventMask::LOG)
                     .expect("a double");
             }),
-            ("a stored answer", false, |pv| {
+            ("a store that posts nothing", false, |pv| {
                 pv.set_snapshot_as(first(2.0), EventMask::NONE)
                     .expect("a double");
+            }),
+            ("a read's answer", false, |pv| {
+                pv.show_read(first(2.0)).expect("a double");
             }),
             ("an event alone", false, |pv| {
                 pv.post_snapshot(first(2.0), EventMask::LOG)
@@ -5371,11 +5696,7 @@ mod pending_tests {
             assert!(asked.answers.lock().is_empty());
             for done in std::mem::take(&mut *owed.lock()) {
                 done.answer(match answer {
-                    Some(value) => {
-                        pv.set_snapshot_as(first(value), EventMask::NONE)
-                            .expect("a double");
-                        Ok(first(value))
-                    }
+                    Some(value) => Ok(pv.show_read(first(value)).expect("a double")),
                     None => Err(CaError::Timeout),
                 });
             }
@@ -5401,6 +5722,130 @@ mod pending_tests {
             pv.read_snapshot_local().map(|s| s.value),
             Some(EpicsValue::Double(3.0))
         );
+    }
+
+    /// [`ProcessVariable::show_read`]'s value is the GETs' alone: a monitor
+    /// opened behind it starts with the last store's.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_is_no_monitor_s_value() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+        pv.set_snapshot(first(1.0)).expect("a double");
+        let mut read = first(2.0);
+        read.timestamp = crate::types::WallTime::UNIX_EPOCH;
+        read.alarm.severity = 0;
+        assert_eq!(
+            pv.show_read(read.clone()).expect("a double").value,
+            read.value
+        );
+        for got in [
+            pv.snapshot(),
+            pv.read_snapshot_local().expect("current"),
+            pv.read_snapshot(DBR_TIME_DOUBLE).await.expect("current"),
+        ] {
+            assert_eq!(
+                (got.value, got.timestamp, got.alarm.severity),
+                (EpicsValue::Double(2.0), read.timestamp, 0)
+            );
+        }
+        assert_eq!((pv.get(), pv.time()), (read.value, read.timestamp));
+        let posted = pv.posted();
+        assert_eq!(
+            (posted.value, posted.timestamp, posted.alarm.severity),
+            (EpicsValue::Double(1.0), first(1.0).timestamp, 2)
+        );
+        assert_eq!(
+            values(&mut monitor_of(&pv, 1)),
+            [EpicsValue::Double(1.0)],
+            "a monitor's first value"
+        );
+    }
+
+    /// The next store ends it, and so does a loss of the source. An event
+    /// that stores nothing says nothing of the value.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_lasts_until_the_next_store() {
+        type Event = fn(&Arc<ProcessVariable>);
+        let events: [(&str, f64, Event); 11] = [
+            ("a set", 3.0, |pv| {
+                pv.set(EpicsValue::Double(3.0)).expect("a double");
+            }),
+            ("a put", 3.0, |pv| {
+                pv.put(EpicsValue::Double(3.0)).expect("a double");
+            }),
+            ("a snapshot", 3.0, |pv| {
+                pv.set_snapshot(first(3.0)).expect("a double");
+            }),
+            ("a log event's value", 3.0, |pv| {
+                pv.set_snapshot_as(first(3.0), EventMask::LOG)
+                    .expect("a double");
+            }),
+            ("a store that posts nothing", 3.0, |pv| {
+                pv.set_snapshot_as(first(3.0), EventMask::NONE)
+                    .expect("a double");
+            }),
+            ("an alarm", 1.0, |pv| pv.post_alarm(1, 1)),
+            ("an event alone", 2.0, |pv| {
+                pv.post_snapshot(first(3.0), EventMask::LOG)
+                    .expect("a double");
+            }),
+            ("a property event", 2.0, |pv| {
+                pv.refresh_property(PvMetadata::default(), first(3.0))
+                    .expect("a double");
+            }),
+            ("metadata", 2.0, |pv| {
+                pv.post_metadata();
+            }),
+            ("a loss", 1.0, |pv| pv.outdate()),
+            ("a later read", 3.0, |pv| {
+                pv.show_read(first(3.0)).expect("a double");
+            }),
+        ];
+        for (name, shown, event) in events {
+            let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+            pv.show_read(first(2.0)).expect("a double");
+            assert_eq!(pv.get(), EpicsValue::Double(2.0), "{name}");
+            event(&pv);
+            assert_eq!(pv.snapshot().value, EpicsValue::Double(shown), "{name}");
+            assert_eq!(pv.get(), EpicsValue::Double(shown), "{name}");
+        }
+    }
+
+    /// It is shown with the properties the PV has by then.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_has_the_properties_of_now() {
+        let labels = |labels: [&str; 2]| PvMetadata {
+            enums: Some(EnumInfo::new(labels.map(Into::into).to_vec())),
+            ..PvMetadata::default()
+        };
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Enum(0)));
+        pv.set_metadata(labels(["off", "on"]));
+        let read = Snapshot::new(
+            EpicsValue::Enum(1),
+            0,
+            0,
+            crate::types::WallTime::UNIX_EPOCH,
+        );
+        pv.show_read(read).expect("an enum");
+        pv.refresh_property(labels(["shut", "open"]), first(0.0))
+            .expect("a property event");
+        let shown = pv.snapshot();
+        assert_eq!(shown.value, EpicsValue::Enum(1));
+        assert_eq!(shown.enums.expect("its labels").strings, ["shut", "open"]);
+    }
+
+    /// A read the PV's clients cannot be shown is refused and leaves what was
+    /// shown; one of another number type is shown in the PV's.
+    #[epics_macros_rs::epics_test]
+    async fn a_shown_read_has_the_type_of_the_pv() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(1.0)));
+        let read = |value| Snapshot::new(value, 0, 0, crate::types::WallTime::UNIX_EPOCH);
+        let shown = pv.show_read(read(EpicsValue::Long(2))).expect("a number");
+        assert_eq!(shown.value, EpicsValue::Double(2.0));
+        assert!(
+            pv.show_read(read(EpicsValue::String("two".into())))
+                .is_err()
+        );
+        assert_eq!(pv.get(), EpicsValue::Double(2.0));
     }
 
     /// A PV that has its value keeps it, whether it was made with one or a
@@ -5773,6 +6218,198 @@ mod pending_tests {
             assert!(matches!(reader.try_recv(), Err(TryRecvError::Empty)));
         }
     }
+
+    /// A monitor enabled while `make_ready` runs gets one first event, from
+    /// whichever of the two finds it active on a ready PV.
+    #[epics_macros_rs::epics_test]
+    async fn an_enable_racing_make_ready_gets_one_first_event() {
+        let reactor = reactor();
+        for round in 0..3000 {
+            let pv = pending();
+            let mut monitors: Vec<_> = (0..8).map(|sid| monitor_of(&pv, sid)).collect();
+            for monitor in &monitors {
+                pv.disable_event(monitor.id());
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    pv.make_ready(first(9.0), &reactor)
+                });
+                start.wait();
+                for monitor in monitors.iter().rev() {
+                    pv.enable_event(monitor.id());
+                }
+            });
+            for monitor in &mut monitors {
+                assert_eq!(values(monitor), [EpicsValue::Double(9.0)], "{round}");
+            }
+        }
+    }
+
+    /// What a disabled monitor has queued is older than the place it is told,
+    /// and what the enable gives is not.
+    #[epics_macros_rs::epics_test]
+    async fn a_disabled_monitor_has_only_older_events_queued() {
+        let pv = Arc::new(ProcessVariable::new("P:disable", EpicsValue::Double(1.0)));
+        let user = EventUser::new();
+        for round in 0..3000 {
+            let opening = MonitorOpening {
+                data_type: DbFieldType::Double,
+                mask: DBE_VALUE,
+                readable: true,
+                shows_metadata: true,
+            };
+            let mut monitor = pv
+                .open_monitor_on(&user, 1, opening, no_context(), FilterChain::new())
+                .expect("a monitor");
+            assert_eq!(queued(&mut monitor).len(), 1);
+            let start = std::sync::Barrier::new(2);
+            let mut from = None;
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    pv.post_metadata();
+                    let _ = pv.set_snapshot_as(first(f64::from(round)), EventMask::VALUE);
+                    pv.post_metadata();
+                });
+                start.wait();
+                from = Some(pv.disable_event(monitor.id()));
+            });
+            while let Ok(older) = monitor.try_recv() {
+                assert!(older.place() < from, "{round}");
+            }
+            pv.enable_event(monitor.id());
+            let Ok(given) = monitor.try_recv() else {
+                panic!("no value of now, {round}");
+            };
+            assert!(given.place() >= from, "{round}");
+            assert!(monitor.try_recv().is_err(), "{round}");
+        }
+    }
+
+    /// What a loss empties in the queue is the room of the posts after it: a
+    /// client with its events off is owed no more for each loss.
+    #[epics_macros_rs::epics_test]
+    async fn losses_under_events_off_do_not_fill_the_queue() {
+        for wave in [false, true] {
+            let value = |v: f64| match wave {
+                true => EpicsValue::DoubleArray(vec![v; 3].into()),
+                false => EpicsValue::Double(v),
+            };
+            let pv = Arc::new(ProcessVariable::new("P:losses", value(0.0)));
+            let user = EventUser::new();
+            let mut monitor = pv
+                .add_monitor_on(
+                    &user,
+                    1,
+                    DbFieldType::Double,
+                    DBE_VALUE,
+                    no_context(),
+                    FilterChain::new(),
+                )
+                .unwrap();
+            user.flow_ctrl_on();
+            let mut from = 0;
+            for v in 1..=100 {
+                from = pv.disable_event(monitor.id()).get();
+                pv.enable_event(monitor.id());
+                pv.set(value(v.into())).unwrap();
+            }
+            user.flow_ctrl_off();
+            let places: Vec<_> = std::iter::from_fn(|| monitor.try_recv().ok())
+                .map(|event| event.place().unwrap().get() >= from)
+                .collect();
+            assert_eq!(places, [true], "wave {wave}");
+        }
+    }
+
+    /// The first event of a monitor enabled again is wholly of now, whichever
+    /// of its entries from before the queue puts it in.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_enabled_again_is_told_nothing_of_an_entry_from_before() {
+        const ALL: EventMask = EventMask::from_bits(DBE_VALUE | 2 | 4);
+        type Form = fn(u16) -> EpicsValue;
+        const FORMS: [Form; 4] = [
+            |v| EpicsValue::Double(v.into()),
+            |v| EpicsValue::Enum(v),
+            |v| EpicsValue::String(v.to_string().into()),
+            |v| EpicsValue::DoubleArray(vec![f64::from(v); 3].into()),
+        ];
+        let at = |secs| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Queue {
+            Room,
+            EventsOff,
+            Full,
+        }
+        for (form, queue, entries, outdated) in FORMS.into_iter().flat_map(|form| {
+            [Queue::Room, Queue::EventsOff, Queue::Full]
+                .into_iter()
+                .flat_map(move |queue| {
+                    [(1, false), (1, true), (3, false), (3, true)].map(|(n, o)| (form, queue, n, o))
+                })
+        }) {
+            let case = format!("{:?}, {queue:?}, {entries}, outdated {outdated}", form(0));
+            let pv = Arc::new(ProcessVariable::new("P:again", form(0)));
+            let other = Arc::new(ProcessVariable::new("P:fill", EpicsValue::Double(0.0)));
+            let user = EventUser::new();
+            let open = |pv: &Arc<ProcessVariable>, sid, data_type| {
+                let opening = MonitorOpening {
+                    data_type,
+                    mask: ALL.bits(),
+                    readable: true,
+                    shows_metadata: true,
+                };
+                pv.open_monitor_on(&user, sid, opening, no_context(), FilterChain::new())
+                    .expect("a monitor")
+            };
+            let mut monitor = open(&pv, 1, form(0).db_field_type());
+            let _filler = open(&other, 2, DbFieldType::Double);
+            assert_eq!(monitor.try_recv().map(|e| e.mask()), Ok(ALL), "{case}");
+            for v in 1..=entries {
+                let old = Snapshot::new(form(v), 3, 2, at(7));
+                pv.set_snapshot_as(old, EventMask::ALARM).unwrap();
+            }
+            match queue {
+                Queue::Room => {}
+                Queue::EventsOff => user.flow_ctrl_on(),
+                Queue::Full => {
+                    for v in 0..1000 {
+                        let _ = other.set_snapshot_as(first(v.into()), EventMask::VALUE);
+                    }
+                }
+            }
+
+            let from = pv.disable_event(monitor.id());
+            if outdated {
+                pv.outdate();
+            }
+            pv.enable_event(monitor.id());
+            if outdated {
+                let now = Snapshot::new(form(8), 0, 0, at(9));
+                pv.set_snapshot_as(now, EventMask::VALUE).unwrap();
+            }
+            user.flow_ctrl_off();
+
+            let events: Vec<_> = std::iter::from_fn(|| monitor.try_recv().ok())
+                .filter(|event| event.place() >= Some(from))
+                .collect();
+            let [event] = &events[..] else {
+                panic!("{case}: {} events of now", events.len());
+            };
+            let told = (event.mask(), event.sevr(), event.time());
+            let want = if outdated {
+                (EventMask::VALUE, 0, at(9))
+            } else {
+                (ALL, 2, at(7))
+            };
+            assert_eq!(told, (want.0, want.1, want.2.into()), "{case}");
+            if let Some(value) = event.value().as_value() {
+                assert_eq!(*value, form(if outdated { 8 } else { entries }), "{case}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5813,6 +6450,24 @@ mod subscription_drop_tests {
             pv.subscriber_count() == 0,
             "a monitor dropped off a runtime must not leave its row behind"
         );
+    }
+
+    /// [`PvSubscription::open`]'s first update is the value of now, and the
+    /// later ones follow it.
+    #[epics_macros_rs::epics_test]
+    async fn an_opened_subscription_starts_with_the_value_of_now() {
+        for value in [
+            |v| EpicsValue::Double(v),
+            |v| EpicsValue::DoubleArray(vec![v; 2].into()),
+        ] {
+            let pv = Arc::new(ProcessVariable::new("D:open", value(1.0)));
+            pv.set(value(2.0)).expect("a value of its type");
+            let mut updates = PvSubscription::open(pv.clone()).expect("a subscriber");
+            let mut told = || updates.try_recv_snapshot().map(|update| update.value).ok();
+            assert_eq!([told(), told()], [Some(value(2.0)), None]);
+            pv.set(value(3.0)).expect("a value of its type");
+            assert_eq!([told(), told()], [Some(value(3.0)), None]);
+        }
     }
 
     /// The other boundary: a drop removes one row, not the PV's whole
@@ -5994,6 +6649,171 @@ mod subscriber_list_consumer_tests {
             got.push(pv.delivered(&ev).value);
         }
         assert_eq!(got.last(), Some(&EpicsValue::Double(1.0)), "{got:?}");
+    }
+
+    /// Turns a monitor off and on again in the middle of a post, if the post
+    /// lets it.
+    struct TurnOther {
+        pv: std::sync::Weak<ProcessVariable>,
+        other: StdMutex<Option<AttachId>>,
+        from: StdMutex<Option<NonZeroU64>>,
+    }
+
+    impl SubscriptionFilter for TurnOther {
+        fn name(&self) -> &'static str {
+            "turn-other"
+        }
+        fn apply(&self, ev: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
+            let pv = self.pv.upgrade().unwrap();
+            if pv.value.try_write().is_some()
+                && let Some(other) = self.other.lock().unwrap().take()
+            {
+                *self.from.lock().unwrap() = Some(pv.disable_event(other));
+                pv.enable_event(other);
+            }
+            Some(ev)
+        }
+    }
+
+    /// Enables `other` in the middle of a post and keeps it from its first
+    /// value, for which it needs the metadata, until `posted`.
+    struct EnableOther {
+        pv: std::sync::Weak<ProcessVariable>,
+        other: StdMutex<Option<AttachId>>,
+        posted: Arc<std::sync::Barrier>,
+        enabling: StdMutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl SubscriptionFilter for EnableOther {
+        fn name(&self) -> &'static str {
+            "enable-other"
+        }
+        fn apply(&self, ev: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
+            let pv = self.pv.upgrade().unwrap();
+            if let Some(other) = self.other.lock().unwrap().take() {
+                let (holding, held) = std::sync::mpsc::channel();
+                let (keeper, posted) = (pv.clone(), self.posted.clone());
+                std::thread::spawn(move || {
+                    let _metadata = keeper.metadata.write();
+                    holding.send(()).unwrap();
+                    posted.wait();
+                });
+                held.recv().unwrap();
+                let enabled = pv.clone();
+                *self.enabling.lock().unwrap() =
+                    Some(std::thread::spawn(move || enabled.enable_event(other)));
+                let subs = pv.subscribers.load();
+                let other = subs.of(0).find(|sub| sub.id() == other).unwrap();
+                // No read hold is given while a write hold is waited for.
+                while !other.is_active() && pv.value.try_read().is_some() {
+                    std::thread::yield_now();
+                }
+            }
+            Some(ev)
+        }
+    }
+
+    /// A monitor enabled while metadata is posted gets the value once.
+    #[test]
+    fn a_monitor_enabled_during_a_post_starts_once() {
+        let pv = Arc::new(ProcessVariable::new("P", EpicsValue::Double(1.0)));
+        let enable = Arc::new(EnableOther {
+            pv: Arc::downgrade(&pv),
+            other: StdMutex::new(None),
+            posted: Arc::new(std::sync::Barrier::new(2)),
+            enabling: StdMutex::new(None),
+        });
+        let monitor = |readable, chain| {
+            let opening = MonitorOpening {
+                data_type: DbFieldType::Double,
+                mask: DBE_VALUE,
+                readable,
+                shows_metadata: true,
+            };
+            pv.open_monitor_on(&EventUser::new(), 1, opening, no_context(), chain)
+                .expect("a monitor")
+        };
+        let mut chain = FilterChain::new();
+        chain.push(enable.clone());
+        let (mut first, mut other) = (monitor(true, chain), monitor(false, FilterChain::new()));
+        assert!(first.try_recv().is_ok() && other.try_recv().is_err());
+
+        *enable.other.lock().unwrap() = Some(other.id());
+        assert!(pv.post_metadata());
+        enable.posted.wait();
+        let enabling = enable.enabling.lock().unwrap().take();
+        enabling.expect("enabled in the post").join().unwrap();
+        assert!(other.try_recv().is_ok(), "no value");
+        assert!(other.try_recv().is_err(), "the value twice");
+    }
+
+    /// A monitor that is turned off and on keeps the value it gets with that:
+    /// no post under way puts an event of an earlier place over it.
+    #[test]
+    fn a_post_under_way_replaces_nothing_a_monitor_was_enabled_with() {
+        use crate::server::recgbl::EventMask;
+        type Post = fn(&ProcessVariable, Snapshot);
+        let posts: [(&str, Post); 7] = [
+            ("set", |pv, now| pv.set(now.value).unwrap()),
+            ("set_snapshot", |pv, now| pv.set_snapshot(now).unwrap()),
+            ("post_snapshot", |pv, now| {
+                pv.post_snapshot(now, EventMask::PROPERTY).unwrap()
+            }),
+            ("post_property", |pv, now| {
+                crate::runtime::task::block_on_sync(pv.post_property(now))
+                    .unwrap()
+                    .unwrap()
+            }),
+            ("refresh_property", |pv, now| {
+                pv.refresh_property(PvMetadata::default(), now).unwrap()
+            }),
+            ("post_metadata", |pv, _| assert!(pv.post_metadata())),
+            ("post_alarm", |pv, _| pv.post_alarm(2, 3)),
+        ];
+        const ALL: u16 = DBE_VALUE | 2 | 4 | 8;
+        for value in [
+            EpicsValue::Double(1.0),
+            EpicsValue::String("1".into()),
+            EpicsValue::DoubleArray(vec![1.0; 3].into()),
+        ] {
+            for (name, post) in posts {
+                let case = format!("{name}, {value:?}");
+                let pv = Arc::new(ProcessVariable::new("P", value.clone()));
+                let turn = Arc::new(TurnOther {
+                    pv: Arc::downgrade(&pv),
+                    other: StdMutex::new(None),
+                    from: StdMutex::new(None),
+                });
+                let monitor = |chain| {
+                    let opening = MonitorOpening {
+                        data_type: value.db_field_type(),
+                        mask: ALL,
+                        readable: true,
+                        shows_metadata: true,
+                    };
+                    pv.open_monitor_on(&EventUser::new(), 1, opening, no_context(), chain)
+                        .expect("a monitor")
+                };
+                let mut chain = FilterChain::new();
+                chain.push(turn.clone());
+                let (mut first, mut other) = (monitor(chain), monitor(FilterChain::new()));
+                assert!(
+                    first.try_recv().is_ok() && other.try_recv().is_ok(),
+                    "{case}"
+                );
+
+                *turn.other.lock().unwrap() = Some(other.id());
+                post(
+                    &pv,
+                    Snapshot::new(value.clone(), 0, 0, std::time::SystemTime::now()),
+                );
+                let from = turn.from.lock().unwrap().take();
+                let told: Vec<_> = std::iter::from_fn(|| other.try_recv().ok())
+                    .filter(|event| event.place() >= from)
+                    .collect();
+                assert!(!told.is_empty(), "{case}: no value of now");
+            }
+        }
     }
 
     /// CANCEL: the removed monitor keeps its consumer's stream open until the

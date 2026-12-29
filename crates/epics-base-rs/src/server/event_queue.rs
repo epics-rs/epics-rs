@@ -39,11 +39,12 @@
 //! * MUST: `used < ring.len()` — the `quota` reservation is what guarantees
 //!   the ring can never fill: past the replace threshold each attached
 //!   subscription can add at most one more entry, and attachment is capped so
-//!   that always fits (C asserts the free slot at `dbEvent.c:833`). Behind
-//!   `firstque` that is one before a drain pass counts the queue and one
-//!   after, and the ring is longer by as many entries. A
+//!   that always fits (C asserts the free slot at `dbEvent.c:833`). A
 //!   cancelled subscription keeps its slot and its quota until its entries
 //!   drain (`dbEvent.c:601-640`, `:999-1002`).
+//! * MUST: an entry's number is the place of its first post among all posts to
+//!   its `event_user`, and it keeps it while later posts are taken into it. So
+//!   a ring's entries stand in the order of their numbers.
 //! * MUST: a subscription is reached through the slab slot its [`AttachId`]
 //!   names, never by a search or a hash; a handle whose slot was freed and
 //!   reused finds another `generation` there and is refused (C holds the
@@ -65,10 +66,10 @@
 //!   `*pLastLog` in place; otherwise append and grow the ring.
 //! * **Drain or suspend** — [`EventReader::recv`] / [`EventReader::try_recv`],
 //!   C `event_read` (`dbEvent.c:932-1014`): suspend only while `flowCtrlMode &&
-//!   nDuplicates == 0`; otherwise drain the queue to empty, for the circuit as
-//!   long as its pass stays with the queue. Once started, that runs to its end
-//!   without re-checking the gate (C's `while (evque[getix] != EVENTQEMPTY)`
-//!   loop), which is what `draining` tracks.
+//!   nDuplicates == 0`; otherwise drain the queue to empty, for the circuit to
+//!   the last entry posted before its pass began. Once started, that runs to its
+//!   end without re-checking the gate (C's `while (evque[getix] != EVENTQEMPTY)`
+//!   loop), which is what `draining` tracks for a monitor's own reader.
 //!
 //! Those two are the ONLY ways in and out of the queue: [`EvQue`] hands out no
 //! mutating method of its own, so no caller can enqueue past the replace rule
@@ -77,9 +78,8 @@
 //! # Two consumers
 //!
 //! * [`EventUser::poll_next`] is C's `event_task`: one consumer per circuit
-//!   taking entries in ring order, `firstque` before `nextque` — the order the
-//!   posts were queued in, across every monitor on the circuit. The CA server
-//!   delivers through it.
+//!   taking the oldest entry of all its queues — the order the posts were queued
+//!   in, across every monitor on the circuit. The CA server delivers through it.
 //! * [`EventReader::recv`] takes one monitor's entries only. It is for an
 //!   in-process consumer that owns its `EventUser`, where the queue holds one
 //!   monitor and the two orders coincide.
@@ -91,24 +91,28 @@
 //!   that mask into the survivor so a class-narrowing consumer still learns
 //!   which `DBE_*` classes changed since its last delivery (pre-existing
 //!   deliberate deviation, 446e0d4a); the surviving *value* is C's.
+//! * C's early-drop keeps the alarm and the time of the first post its entry
+//!   stands for beside the value of the last one: an alarm that is over stays
+//!   shown. Here the entry has those of the last post (`LogSource::over`).
 //! * The early-drop raises no `nreplace`, as in C, but the port counts it in
 //!   [`EvQue::ncollapse`] so an operator can see a by-reference monitor
 //!   shedding posts.
 //! * A per-monitor [`EventReader`] on a shared queue may take its oldest
 //!   entry from behind the ring's head; the entries ahead of it move up one
 //!   place, so the ring stays contiguous. C has one reader per queue.
-//! * A circuit's drain pass reads a queue until it is empty, as C does, but
-//!   counts what is in it anew `PASS_RENEWALS` times at most. Behind
-//!   `firstque` a nearly full ring appends the post, not replaces, while
-//!   `*pLastLog` is one of the counted: in its place the value would pass an
-//!   older one of an earlier queue.
+//! * C's `event_task` reads one queue after the other, each until it is empty
+//!   (`dbEvent.c:952`, `:1056-1061`): with more monitors than a queue holds a post
+//!   overtakes an older one, and a queue filled as fast as it is read keeps the
+//!   others waiting for good. Here the queues of one `event_user` are read as one
+//!   ring. What EVENTS_OFF withholds therefore begins with the first post after
+//!   the pass began, not with the queue's next emptiness.
 
 use crate::runtime::sync::{
     CMutex, PinnedPriorityInheritanceMutex, PriorityInheritanceMutex as Mutex,
     PriorityInheritanceMutexGuard, UnlistedPriorityInheritanceMutex,
 };
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::runtime::sync::Arc;
 use crate::runtime::turn;
@@ -183,12 +187,17 @@ pub fn event_que_size() -> usize {
 }
 
 /// C `event_user::flowCtrlMode` (`dbEvent.c:101`) — the circuit-wide EVENTS_OFF
-/// flag — and `ppendsem`, the one wakeup of the circuit consumer. Held behind
-/// its own `Arc` so an [`EvQue`] can reach both without a back-pointer to the
-/// [`EventUser`] that owns the chain.
+/// flag — `ppendsem`, the one wakeup of the circuit consumer, and the numbers of
+/// its entries. Held behind its own `Arc` so an [`EvQue`] can reach them without a
+/// back-pointer to the [`EventUser`] that owns the chain.
 #[derive(Debug)]
 struct FlowCtrl {
+    /// Changed only under the chain lock: a pass begins with it on, or with
+    /// everything listed again that it withheld.
     on: AtomicBool,
+    /// The last number given, to an entry of any of the queues or to a mark
+    /// behind all of them.
+    numbered: AtomicU64,
     /// Unlisted: C's `ppendsem` is an `epicsEvent` (`dbEvent.c:314`), whose
     /// mutex is `osdPosixMutexInit`'s (`posix/osdEvent.c:54`) and is not on
     /// `epicsMutexShowAll`'s list.
@@ -237,18 +246,16 @@ impl Pend {
         }
     }
 
-    /// The last listed place before `end`.
-    fn last_before(&self, end: usize) -> Option<usize> {
-        let mut word = end / 64;
-        let mut bits = match end % 64 {
-            0 => 0,
-            n => self.listed[word] & ((1 << n) - 1),
-        };
-        while bits == 0 {
-            word = word.checked_sub(1)?;
-            bits = self.listed[word];
-        }
-        Some(word * 64 + bits.ilog2() as usize)
+    /// The listed places.
+    fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        self.listed.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut rest = bits;
+            std::iter::from_fn(move || {
+                let at = (rest != 0).then(|| word * 64 + rest.trailing_zeros() as usize)?;
+                rest &= rest - 1;
+                Some(at)
+            })
+        })
     }
 }
 
@@ -256,12 +263,19 @@ impl FlowCtrl {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             on: AtomicBool::new(false),
+            numbered: AtomicU64::new(0),
             ppendsem: UnlistedPriorityInheritanceMutex::new(Pend::default()),
         })
     }
 
     fn is_on(&self) -> bool {
         self.on.load(Ordering::Acquire)
+    }
+
+    /// The number of a post, taken under its queue's lock and before the queue
+    /// is listed, or of a mark behind every post made before.
+    fn number(&self) -> u64 {
+        self.numbered.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn ppendsem(&self) -> PriorityInheritanceMutexGuard<'_, Pend> {
@@ -340,8 +354,8 @@ pub enum PostOutcome {
     /// event (C `nreplace`).
     Replaced,
     /// C early-drop branch (`dbEvent.c:794-800`): this monitor's last entry
-    /// and the post both read the field at delivery, so the post adds
-    /// nothing. Not counted in `nreplace` — C does not count it either.
+    /// and the post both read the field at delivery, so no value is lost.
+    /// Not counted in `nreplace` — C does not count it either.
     Collapsed,
     /// The subscription is gone (reader dropped, or never attached). Nothing was
     /// queued — the `mpsc::Sender::try_send`-on-closed-channel case.
@@ -360,7 +374,7 @@ pub enum PostOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttachId(u64);
 
-static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 impl AttachId {
     const SLOT_BITS: u32 = 16;
@@ -492,6 +506,8 @@ impl SubQ {
 /// One ring entry: C's `evque[i]` and the `valque[i]` it points at.
 struct Entry {
     id: AttachId,
+    /// [`FlowCtrl::number`] of the post that appended it.
+    number: u64,
     log: PostLog,
 }
 
@@ -506,19 +522,30 @@ fn wrap(i: usize, size: usize) -> usize {
 /// built from in place, or a log a pre chain already made.
 pub(crate) trait LogSource {
     fn value(&self) -> &LogData;
-    fn mask(&self) -> EventMask;
     /// Make a copied scalar a reference.
     fn drop_val(&mut self);
     /// The log, its mask widened by `also`.
     fn into_log_or(self, also: EventMask) -> PostLog;
+
+    /// Put this post in the place of `held`, a log read at delivery and not
+    /// delivered yet: the marks are this post's, the classes those of both,
+    /// and it is an echo only if both posts are.
+    #[inline]
+    fn over(self, held: &mut PostLog)
+    where
+        Self: Sized,
+    {
+        let (mask, origin) = (held.mask(), held.origin);
+        *held = self.into_log_or(mask);
+        if held.origin != origin {
+            held.origin = 0;
+        }
+    }
 }
 
 impl LogSource for PostLog {
     fn value(&self) -> &LogData {
         PostLog::value(self)
-    }
-    fn mask(&self) -> EventMask {
-        PostLog::mask(self)
     }
     fn drop_val(&mut self) {
         if matches!(self.value, LogData::Val(_)) {
@@ -535,9 +562,6 @@ impl LogSource for LogParts<'_> {
     fn value(&self) -> &LogData {
         &self.value
     }
-    fn mask(&self) -> EventMask {
-        self.mask
-    }
     fn drop_val(&mut self) {
         if matches!(self.value, LogData::Val(_)) {
             self.value = LogData::Ref;
@@ -553,8 +577,7 @@ impl LogSource for LogParts<'_> {
 /// The queue's mutable state. Everything here moves under one lock — C's
 /// `LOCKEVQUE`.
 struct QueInner {
-    /// C `evque`/`valque`, `size` entries made at queue creation, and behind
-    /// `firstque` one more for each monitor, for [`Self::counted`]; `used` of
+    /// C `evque`/`valque`, `size` entries made at queue creation; `used` of
     /// them from `getix` are occupied, oldest first.
     ring: Box<[Option<Entry>]>,
     getix: usize,
@@ -564,9 +587,9 @@ struct QueInner {
     /// This is what makes a duplicate on subscription B unblock the drain of
     /// subscription A's entry under EVENTS_OFF.
     n_duplicates: usize,
-    /// C `event_read`'s drain loop is in flight: it does not re-consult
-    /// `flowCtrlMode` per entry. It ends with the queue empty, or where the
-    /// circuit's pass leaves the queue.
+    /// C `event_read`'s drain loop is in flight in a monitor's own reader: it
+    /// does not re-consult `flowCtrlMode` per entry, and ends with the queue
+    /// empty.
     draining: bool,
     /// This queue is on a [`PostBurst`]'s chain, owed one wake.
     in_burst: bool,
@@ -596,13 +619,6 @@ struct QueInner {
     /// yet: [`Self::take_ended`] scans the slab only while this is nonzero,
     /// not on every empty poll.
     unreported_ends: usize,
-    /// Entries [`Self::advance`] has retired since the queue was made: the
-    /// clock an [`OwedReply`]'s marks are read against.
-    taken: u64,
-    /// The `taken` count at which the last entry of the circuit's drain pass
-    /// has left. Behind `firstque` no post replaces an entry of the pass: it
-    /// would leave ahead of what an earlier queue was given since the count.
-    counted: u64,
 }
 
 impl QueInner {
@@ -655,7 +671,19 @@ impl QueInner {
         let Some(sub) = self.sub_mut(id) else {
             return Default::default();
         };
-        let (context, npend) = (sub.end_reader(), sub.npend);
+        let (context, drained) = (sub.end_reader(), sub.npend == 0);
+        let values = self.empty_entries(id);
+        if drained {
+            self.free_slot(id);
+        }
+        (context, values)
+    }
+
+    /// Take out what `id`'s entries hold, for the caller to drop after the
+    /// lock. The entries keep their places.
+    #[must_use]
+    fn empty_entries(&mut self, id: AttachId) -> Vec<LogData> {
+        let npend = self.sub(id).map_or(0, |sub| sub.npend);
         let mut values = Vec::with_capacity(npend);
         for k in 0..self.used {
             if values.len() == npend {
@@ -664,13 +692,10 @@ impl QueInner {
             let at = self.ix(k);
             let entry = self.ring[at].as_mut().expect("occupied");
             if entry.id == id {
-                values.push(std::mem::replace(&mut entry.log.value, LogData::Ref));
+                values.push(entry.log.empty());
             }
         }
-        if npend == 0 {
-            self.free_slot(id);
-        }
-        (context, values)
+        values
     }
 
     /// Detach `id`'s subscription, which its reader's end has emptied.
@@ -692,10 +717,9 @@ impl QueInner {
         let id = self.ring[at].as_ref().expect("occupied").id;
         self.getix = self.ix(1);
         self.used -= 1;
-        self.taken += 1;
         self.release(id);
         // C's drain loop ends at `EVENTQEMPTY`.
-        self.draining = self.used > 0;
+        self.draining &= self.used > 0;
         (at, id)
     }
 
@@ -704,20 +728,23 @@ impl QueInner {
         self.ring[at].take().expect("occupied").log
     }
 
-    /// The circuit's drain pass is to read what is queued now.
-    fn count(&mut self) {
-        self.counted = self.taken + self.used as u64;
+    /// The number of the ring's oldest entry; `u64::MAX` if it has none.
+    fn oldest(&self) -> u64 {
+        self.ring[self.getix]
+            .as_ref()
+            .map_or(u64::MAX, |entry| entry.number)
     }
 
-    /// C `event_read`'s `evque[getix]`: the ring's oldest live entry, if it is
-    /// one the pass counted and the EVENTS_OFF gate lets it go; a cancelled
-    /// subscription's entries are dropped on the way, as C frees them
-    /// (`dbEvent.c:969-1002`). Written into `out`; `false` if there is none.
-    fn take_oldest(&mut self, flow_ctrl_on: bool, out: &mut Option<CircuitEvent>) -> bool {
-        if !self.may_drain(flow_ctrl_on) {
-            return false;
-        }
-        while self.taken < self.counted {
+    /// C `event_read`'s `evque[getix]`: the ring's oldest live entry, if its
+    /// number is below `until`; a cancelled subscription's entries are dropped
+    /// on the way, as C frees them (`dbEvent.c:969-1002`). Written into `out`;
+    /// returns its number.
+    fn take_oldest(&mut self, until: u64, out: &mut Option<CircuitEvent>) -> Option<u64> {
+        loop {
+            let number = self.oldest();
+            if number >= until {
+                return None;
+            }
             let (at, id) = self.advance();
             let live = self
                 .sub(id)
@@ -740,9 +767,8 @@ impl QueInner {
                 // monitor's entry included (`dbEvent.c:965`).
                 remaining: self.used > 0,
             });
-            return true;
+            return Some(number);
         }
-        false
     }
 
     /// Monitor `id`'s oldest entry, for its own reader. A cancelled
@@ -862,14 +888,13 @@ impl EvQue {
         let slots = u16::try_from(size / EVENT_ENTRIES)
             .expect("events_per_que() is capped at MAX_EVENTS_PER_QUE");
         let subs: Box<[Option<SubQ>]> = (0..slots).map(|_| None).collect();
-        let spare = if at > 0 { subs.len() } else { 0 };
         flow.ppendsem().hold(at + 1);
         let que = Arc::pin(Self {
             flow,
             at,
             slab: subs.as_ptr().addr(),
             inner: PinnedPriorityInheritanceMutex::new(QueInner {
-                ring: (0..size + spare).map(|_| None).collect(),
+                ring: (0..size).map(|_| None).collect(),
                 getix: 0,
                 used: 0,
                 n_duplicates: 0,
@@ -883,8 +908,6 @@ impl EvQue {
                 size,
                 replace_from: size - threshold,
                 unreported_ends: 0,
-                taken: 0,
-                counted: 0,
             }),
         });
         // SAFETY: nothing moves `inner` out of a pinned `EvQue`.
@@ -952,10 +975,10 @@ impl EvQue {
         let ring_len = q.ring.len();
         let last = q.ring[sub.last].as_mut().filter(|_| npend > 0);
         let outcome = match last {
-            // C's early-drop (`dbEvent.c:794-800`): the queued reference
-            // reads the field at delivery, so the post adds nothing.
+            // C's early-drop (`dbEvent.c:794-800`), which leaves the entry the
+            // marks of its first post.
             Some(last) if log.value().is_ref() && last.log.value.is_ref() => {
-                last.log.set_mask_or(log.mask());
+                log.over(&mut last.log);
                 sub.ncollapse += 1;
                 PostOutcome::Collapsed
             }
@@ -964,10 +987,7 @@ impl EvQue {
             Some(last)
                 if (log.value().latest_only() && last.log.value.latest_only())
                     || flow_on
-                    || used >= q.replace_from
-                        && (self.at == 0
-                            || q.taken + wrap(sub.last + ring_len - q.getix, ring_len) as u64
-                                >= q.counted) =>
+                    || used >= q.replace_from =>
             {
                 last.log = log.into_log_or(last.log.mask());
                 sub.nreplace += 1;
@@ -978,6 +998,7 @@ impl EvQue {
                 debug_assert!(q.ring[at].is_none(), "the ring is contiguous");
                 q.ring[at] = Some(Entry {
                     id,
+                    number: self.flow.number(),
                     log: log.into_log_or(EventMask::NONE),
                 });
                 sub.npend += 1;
@@ -1057,30 +1078,29 @@ impl EvQue {
     }
 
     /// The circuit consumer's read of this queue: the ring's oldest entry
-    /// whichever monitor it belongs to, else a monitor's end of stream, into
-    /// `out`. A queue with nothing the next pass may take is unlisted. `count`
-    /// before the read, for the pass.
+    /// whichever monitor it belongs to, if its number is `last` at most, else a
+    /// monitor's end of stream, into `out`. `from` is the queue's
+    /// [`InPass::from`]: the EVENTS_OFF gate is asked at the pass's first look. A
+    /// queue with nothing the next pass may take is unlisted.
     fn circuit_take<'f>(
         &self,
         flow: &'f FlowCtrl,
-        count: bool,
+        events_off: bool,
+        from: u64,
+        until: u64,
         out: &mut Option<CircuitEvent>,
     ) -> CircuitTake<'f> {
         let mut q = self.lock();
-        let flow_on = flow.is_on();
-        if count {
-            q.count();
-        }
-        if q.take_oldest(flow_on, out) {
-            return CircuitTake::Taken;
+        let open = from > 0 || q.may_drain(events_off);
+        if open && let Some(number) = q.take_oldest(until, out) {
+            return CircuitTake::Taken(number);
         }
         if let Some(ended) = q.take_ended() {
             *out = Some(ended);
-            return CircuitTake::Taken;
+            return CircuitTake::Taken(from);
         }
-        q.counted = 0;
-        if q.used > 0 && q.may_drain(flow_on) {
-            return CircuitTake::PassOver;
+        if open && q.used > 0 {
+            return CircuitTake::Waits(q.oldest());
         }
         q.listed = false;
         let mut pend = flow.ppendsem();
@@ -1267,13 +1287,15 @@ pub struct EventUser {
 /// The queue chain and where the circuit consumer's drain pass stands on it.
 struct QueChain {
     ques: Vec<Pin<Arc<EvQue>>>,
-    /// What is left of the drain pass, its next queue last: each is read as
-    /// far as it was filled when the pass counted it. C's `event_read` has no
-    /// such mark, and there a queue filled as fast as it is read keeps the
-    /// loop from the queues behind it and from its extra labor for good.
-    pass: Vec<usize>,
-    /// How many of its [`PASS_RENEWALS`] the pass has used.
-    renewed: u32,
+    /// The drain pass: the queues it is still to read, the one with the oldest
+    /// entry last. It takes the entries whose number is below `mark`, so it
+    /// ends, however fast its queues are filled.
+    pass: Vec<InPass>,
+    /// The next number to give when the pass began; 0 if it was broken off.
+    mark: u64,
+    /// [`FlowCtrl::on`] when the pass began, for all its queues: withholding the
+    /// older entry of one and not the newer one of the next would turn them round.
+    events_off: bool,
     /// C `putNotifyQue`, the extra labor `event_task` runs: frames owed to
     /// the circuit in the order they were posted.
     replies: std::collections::VecDeque<OwedReply>,
@@ -1287,36 +1309,36 @@ struct QueChain {
     closed: bool,
 }
 
-/// How often a pass that has read a queue to its mark and finds more there
-/// counts that queue and the ones before it again. C goes on until the queue is
-/// empty (`dbEvent.c:952`), and the order between queues needs it: what a later
-/// one delivers can be newer than its count, as a reference reads the field and
-/// EVENTS_OFF replaces in place. Under load 64 keeps it no better than 16.
-const PASS_RENEWALS: u32 = 16;
+/// A queue in the drain pass.
+#[derive(Clone, Copy)]
+struct InPass {
+    at: usize,
+    /// None of the queue's entries has a lower number: that of the one taken
+    /// last, or of the oldest where the pass turned to another queue; 0 before
+    /// the pass has looked.
+    from: u64,
+}
 
-/// What [`EvQue::circuit_take`] found.
+/// What [`EvQue::circuit_take`] found, with the queue's next [`InPass::from`].
 enum CircuitTake<'f> {
-    Taken,
-    /// The pass has had what it counted, and more has come since.
-    PassOver,
+    Taken(u64),
+    /// Its oldest entry is not due yet.
+    Waits(u64),
     Empty(PriorityInheritanceMutexGuard<'f, Pend>),
 }
 
-/// A frame [`EventUser::post_reply`] queued and the entries it waits for.
+/// A frame [`EventUser::post_reply`] queued, due once no entry with a lower
+/// number than `number` is to be taken.
 struct OwedReply {
     frame: Vec<u8>,
     hold: Option<ReplyHold>,
-    ahead: EntriesAhead,
+    number: u64,
 }
-
-/// Per queue that held entries when it was counted: its place in the chain, and
-/// the [`QueInner::taken`] count at which the last of them has left. Queues never
-/// leave the chain, so the place stays valid.
-type EntriesAhead = Vec<(usize, u64)>;
 
 /// What a circuit had queued when [`EventUser::turn`] was called.
 pub struct QueueTurn {
-    entries: EntriesAhead,
+    /// The [`FlowCtrl::number`] behind all its entries.
+    entries: u64,
     /// The [`QueChain::replies_taken`] count at which its last reply has left.
     replies: u64,
 }
@@ -1338,31 +1360,32 @@ impl QueChain {
         Some(reply.into_event())
     }
 
-    /// Nothing the front reply waits for is still to be taken.
-    fn reply_due(&self, flow: &FlowCtrl) -> bool {
-        self.replies
-            .front()
-            .is_some_and(|reply| self.none_to_take(&reply.ahead, flow.is_on()))
+    /// Begin a drain pass over the queues `pend` lists; `false` if there are
+    /// none. A post made before one that has a number below `mark` has listed its
+    /// queue, so the pass has both.
+    fn begin_pass(&mut self, flow: &FlowCtrl, pend: &Pend) -> bool {
+        self.mark = flow.numbered.load(Ordering::Relaxed) + 1;
+        self.events_off = flow.is_on();
+        self.pass
+            .extend(pend.places().map(|at| InPass { at, from: 0 }));
+        !self.pass.is_empty()
     }
 
-    fn entries_queued(&self) -> EntriesAhead {
-        self.ques
-            .iter()
-            .enumerate()
-            .filter_map(|(at, que)| {
-                let q = que.lock();
-                (q.used > 0).then(|| (at, q.taken + q.used as u64))
-            })
-            .collect()
+    /// The queue read last has nothing older than `from`: put it in its place.
+    fn read_to(&mut self, from: u64) {
+        let mut i = self.pass.len() - 1;
+        while i > 0 && self.pass[i - 1].from < from {
+            self.pass.swap(i - 1, i);
+            i -= 1;
+        }
+        self.pass[i].from = from;
     }
 
-    /// Whether each of `entries` has left its queue or is withheld there by
-    /// EVENTS_OFF, which C's extra labor does not wait on.
-    fn none_to_take(&self, entries: &EntriesAhead, flow_ctrl_on: bool) -> bool {
-        entries.iter().all(|&(at, mark)| {
-            let q = self.ques[at].lock();
-            q.taken >= mark || !q.may_drain(flow_ctrl_on)
-        })
+    /// Whether every entry with a number up to `number` has been taken, or is
+    /// withheld by EVENTS_OFF, which C's extra labor does not wait on. Until the
+    /// pass has looked, `false`.
+    fn is_past(&self, number: u64) -> bool {
+        number < self.mark && self.pass.last().is_none_or(|que| que.from > number)
     }
 }
 
@@ -1388,7 +1411,8 @@ impl EventUser {
                 QueChain {
                     ques: vec![EvQue::new(flow.clone(), 0)],
                     pass: Vec::new(),
-                    renewed: 0,
+                    mark: 0,
+                    events_off: false,
                     replies: std::collections::VecDeque::new(),
                     replies_taken: 0,
                     staging: false,
@@ -1440,13 +1464,9 @@ impl EventUser {
         (que, id)
     }
 
-    /// C `event_task` (`dbEvent.c:1056-1061`): the next entry in ring order,
-    /// queue after queue, each until it is empty (`dbEvent.c:952`) or the pass
-    /// has used its `PASS_RENEWALS`: so a busy `firstque` cannot starve the
-    /// queues behind it. No entry overtakes one an earlier queue held before
-    /// it. The pass visits only the queues listed as holding
-    /// something for it, so its cost follows the posts, not the circuit's
-    /// monitor count.
+    /// C `event_task` (`dbEvent.c:1056-1061`): the oldest entry of all queues.
+    /// The pass visits only the queues listed as holding something for it, so its
+    /// cost follows the posts, not the circuit's monitor count.
     ///
     /// The single consumer of a circuit whose monitors are
     /// delivered in the order they were posted; per-monitor
@@ -1490,36 +1510,46 @@ impl EventUser {
     ) -> (std::task::Poll<()>, Option<std::task::Waker>) {
         let mut chain = self.ques.lock();
         chain.staging = false;
-        if chain.reply_due(&self.flow) {
-            *out = chain.take_reply();
-            return (std::task::Poll::Ready(()), None);
-        }
-        let mut count = false;
         let displaced = loop {
-            let mut pend = match chain.pass.last() {
-                None => self.flow.ppendsem(),
-                Some(&at) => match chain.ques[at].circuit_take(&self.flow, count, out) {
-                    CircuitTake::Taken => return (std::task::Poll::Ready(()), None),
-                    CircuitTake::PassOver => {
-                        count = self.read_on(at, &mut chain);
-                        continue;
-                    }
-                    CircuitTake::Empty(pend) => {
-                        chain.pass.pop();
-                        if !chain.pass.is_empty() {
-                            count = false;
+            let owed = chain.replies.front().map_or(u64::MAX, |r| r.number);
+            if chain.is_past(owed) {
+                *out = chain.take_reply();
+                return (std::task::Poll::Ready(()), None);
+            }
+            let mut pend = match *chain.pass {
+                [] => self.flow.ppendsem(),
+                [ref rest @ .., InPass { at, from }] => {
+                    let next = rest.last().map_or(u64::MAX, |que| que.from);
+                    let until = next.min(chain.mark).min(owed);
+                    let off = chain.events_off;
+                    match chain.ques[at].circuit_take(&self.flow, off, from, until, out) {
+                        CircuitTake::Taken(number) => {
+                            if let Some(que) = chain.pass.last_mut() {
+                                que.from = number;
+                            }
+                            return (std::task::Poll::Ready(()), None);
+                        }
+                        CircuitTake::Waits(from) => {
+                            if from < chain.mark {
+                                chain.read_to(from);
+                            } else {
+                                chain.pass.pop();
+                            }
                             continue;
                         }
-                        pend
+                        CircuitTake::Empty(pend) => {
+                            chain.pass.pop();
+                            if !chain.pass.is_empty() {
+                                continue;
+                            }
+                            pend
+                        }
                     }
-                },
+                }
             };
-            let Some(last) = pend.last_before(chain.ques.len()) else {
+            if !chain.begin_pass(&self.flow, &pend) {
                 break pend.park(cx);
-            };
-            drop(pend);
-            chain.renewed = 0;
-            count = self.count_up_to(last, &mut chain);
+            }
         };
         // Nothing listed is left, so nothing a reply could wait for either.
         if let Some(reply) = chain.take_reply() {
@@ -1527,42 +1557,6 @@ impl EventUser {
             return (std::task::Poll::Ready(()), displaced);
         }
         (std::task::Poll::Pending, displaced)
-    }
-
-    /// The pass read queue `at` to its mark and left entries in it.
-    fn read_on(&self, at: usize, chain: &mut QueChain) -> bool {
-        chain.pass.pop();
-        if chain.renewed < PASS_RENEWALS {
-            chain.renewed += 1;
-            return self.count_up_to(at, chain);
-        }
-        chain.ques[at].lock().draining = false;
-        false
-    }
-
-    /// Add queue `at` and the listed ones before it to the pass, for what each
-    /// holds now. None of them may have entries of the pass left: a ring has
-    /// one spare entry per monitor behind those.
-    ///
-    /// They are counted one by one, from the last to the first: every entry
-    /// posted before one that is counted in a later queue is then counted in
-    /// its earlier queue too, so a pass never delivers the second and leaves
-    /// the first for the next. [`EvQue::post`] keeps it so until they are read.
-    ///
-    /// Returns whether the pass begins with `firstque`, which is left to count
-    /// under the lock of its first read.
-    fn count_up_to(&self, mut at: usize, chain: &mut QueChain) -> bool {
-        loop {
-            chain.pass.push(at);
-            if at == 0 {
-                return true;
-            }
-            chain.ques[at].lock().count();
-            let Some(before) = self.flow.ppendsem().last_before(at) else {
-                return false;
-            };
-            at = before;
-        }
     }
 
     /// C `db_post_extra_labor` for a frame the circuit owes, a put
@@ -1577,7 +1571,7 @@ impl EventUser {
     ///
     /// After [`Self::close_replies`] the frame and `hold` are dropped here.
     pub fn post_reply(&self, frame: Vec<u8>, hold: Option<ReplyHold>) {
-        self.queue_reply(frame, hold, QueChain::entries_queued);
+        self.queue_reply(frame, hold, FlowCtrl::number);
     }
 
     /// pcas `casEventSys::addToEventQueue` for an asynchronous I/O's
@@ -1585,7 +1579,7 @@ impl EventUser {
     /// queued now, since `casEventSys::process` empties `ioQue` before
     /// `eventLogQue`. Replies still leave in the order they were posted.
     pub fn post_io_reply(&self, frame: Vec<u8>, hold: Option<ReplyHold>) {
-        self.queue_reply(frame, hold, |_| Vec::new());
+        self.queue_reply(frame, hold, |_| 0);
     }
 
     /// A posted reply has not reached the consumer's send buffer yet. A frame
@@ -1599,23 +1593,31 @@ impl EventUser {
     pub fn turn(&self) -> QueueTurn {
         let chain = self.ques.lock();
         QueueTurn {
-            entries: chain.entries_queued(),
+            entries: self.flow.number(),
             replies: chain.replies_taken + chain.replies.len() as u64,
         }
     }
 
     /// Whether all of `turn` has been taken, but for entries EVENTS_OFF
-    /// withholds.
+    /// withholds. `false` too where [`Self::poll_next`] has yet to look.
     pub fn turn_over(&self, turn: &QueueTurn) -> bool {
-        let chain = self.ques.lock();
-        chain.replies_taken >= turn.replies && chain.none_to_take(&turn.entries, self.flow.is_on())
+        let mut chain = self.ques.lock();
+        if let [.., InPass { at, from }] = *chain.pass
+            && (1..=turn.entries).contains(&from)
+        {
+            let from = chain.ques[at].lock().oldest();
+            chain.read_to(from);
+        }
+        chain.replies_taken >= turn.replies
+            && (chain.is_past(turn.entries)
+                || chain.pass.is_empty() && self.flow.ppendsem().places().next().is_none())
     }
 
     fn queue_reply(
         &self,
         frame: Vec<u8>,
         hold: Option<ReplyHold>,
-        ahead: impl FnOnce(&QueChain) -> EntriesAhead,
+        number: impl FnOnce(&FlowCtrl) -> u64,
     ) {
         {
             let mut chain = self.ques.lock();
@@ -1623,8 +1625,12 @@ impl EventUser {
                 drop(chain);
                 return;
             }
-            let ahead = ahead(&chain);
-            chain.replies.push_back(OwedReply { frame, hold, ahead });
+            let number = number(&self.flow);
+            chain.replies.push_back(OwedReply {
+                frame,
+                hold,
+                number,
+            });
         }
         // After the chain lock: a consumer polling meanwhile parked under it.
         let waker = self.flow.ppendsem().waker.take();
@@ -1664,14 +1670,18 @@ impl EventUser {
     /// monitor's last queued entry in place, and a reader suspends once its
     /// queue holds no duplicates.
     pub fn flow_ctrl_on(&self) {
+        let _chain = self.ques.lock();
         self.flow.on.store(true, Ordering::Release);
     }
 
     /// C `db_event_flow_ctrl_mode_off` — EVENTS_ON. Releases every suspended
     /// reader on this circuit; C posts `ppendsem` for the same reason.
     pub fn flow_ctrl_off(&self) {
+        let mut chain = self.ques.lock();
         self.flow.on.store(false, Ordering::Release);
-        let chain = self.ques.lock();
+        // What was withheld is older than the rest of the pass.
+        chain.pass.clear();
+        chain.mark = 0;
         for que in chain.ques.iter() {
             {
                 let mut q = que.lock();
@@ -1832,6 +1842,12 @@ impl EventSink {
     /// [`Self::post_in`] of a log the queue builds in its ring slot.
     pub(crate) fn post_parts(&self, burst: &mut PostBurst, parts: LogParts<'_>) -> PostOutcome {
         self.que.post(burst, self.id, parts)
+    }
+
+    /// Empty what this monitor has queued and its consumer has yet to take.
+    pub(crate) fn take_back(&self) {
+        let values = self.que.lock().empty_entries(self.id);
+        drop(values);
     }
 
     /// This subscription's slot — what its producer row is removed by.
@@ -3540,6 +3556,101 @@ mod tests {
         }
     }
 
+    /// The consumer reads a waiting reference's value at delivery, so the
+    /// alarm, the message, the time, the tag and the place beside it are the
+    /// last post's, and the classes those of every post the entry holds. A
+    /// copied scalar keeps its own.
+    #[test]
+    fn a_waiting_reference_speaks_for_the_last_post_it_holds() {
+        use crate::server::pv::{LogHead, NativeValue};
+        let at = |n: u16| crate::types::WallTime::from_unix(n.into(), 0);
+        let head = |n: u16| {
+            let mut post = Snapshot::new(EpicsValue::Long(n.into()), 10 + n, n, at(n));
+            post.alarm.amsg = format!("post {n}").into();
+            post.user_tag = n.into();
+            post.place = std::num::NonZeroU64::new(n.into());
+            LogHead::of(&post)
+        };
+        let told = |log: MonitorEvent| {
+            (
+                (log.stat(), log.sevr(), log.amsg().to_string()),
+                (log.time(), log.utag(), log.place()),
+                log.mask(),
+            )
+        };
+        let of = |n: u16, mask| {
+            let place = std::num::NonZeroU64::new(n.into());
+            let alarm = (10 + n, n, format!("post {n}"));
+            (alarm, (at(n), n.into(), place), mask)
+        };
+        let (value, alarm) = (EventMask::VALUE, EventMask::ALARM);
+        let (log, property) = (EventMask::LOG, EventMask::PROPERTY);
+        for held in [false, true] {
+            for masks in [
+                [value, value, value],
+                [value | alarm, value, log],
+                [value, log, value | alarm],
+                [value, alarm, property],
+                [EventMask::READ, value, alarm],
+            ] {
+                for kind in [LogKind::Ref, LogKind::Val] {
+                    let user = EventUser::new();
+                    let (sink, mut reader) = attach(&user, 1, kind);
+                    if held {
+                        user.flow_ctrl_on();
+                    }
+                    for (n, mask) in (1..).zip(masks) {
+                        let value = match kind {
+                            LogKind::Ref => LogData::Ref,
+                            LogKind::Val => LogData::Val(NativeValue::Long(n.into())),
+                        };
+                        let head = &head(n);
+                        let parts = LogParts {
+                            head,
+                            value,
+                            origin: 0,
+                            mask,
+                        };
+                        sink.post_parts(&mut PostBurst::new(), parts);
+                    }
+                    user.flow_ctrl_off();
+                    let got: Vec<_> =
+                        std::iter::from_fn(|| reader.try_recv().ok().map(told)).collect();
+                    let [a, b, c] = masks;
+                    let all = a | b | c;
+                    let expected = match (kind, held) {
+                        (LogKind::Ref, _) | (LogKind::Val, true) => vec![of(3, all)],
+                        (LogKind::Val, false) => vec![of(1, a), of(2, b), of(3, c)],
+                    };
+                    assert_eq!(got, expected, "{kind:?}, held: {held}, {masks:?}");
+                }
+            }
+        }
+    }
+
+    /// An entry is the echo of its reader's own put only where every post it
+    /// holds is one: `DbSubscription` skips an echo, and the other writer's
+    /// post would go with it.
+    #[test]
+    fn a_waiting_reference_is_an_echo_only_where_every_post_is() {
+        for (origins, expected) in [
+            ([7, 7], 7),
+            ([7, 0], 0),
+            ([0, 7], 0),
+            ([7, 9], 0),
+            ([9, 7], 0),
+        ] {
+            let user = EventUser::new();
+            let (sink, mut reader) = attach(&user, 1, LogKind::Ref);
+            for origin in origins {
+                let value = EpicsValue::String("x".into());
+                let post = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
+                sink.post(MonitorEvent::post_log(&post, origin, EventMask::VALUE));
+            }
+            assert_eq!(reader.try_recv().unwrap().origin(), expected, "{origins:?}");
+        }
+    }
+
     /// The memory bound, at the boundary that used to break it: ring space is
     /// ABOVE the replace threshold, which is precisely where a by-value monitor
     /// appends (see `ring_space_above_threshold_appends_distinct_entries`).
@@ -3796,6 +3907,7 @@ mod tests {
         a.post(ev(10));
         let turn = user.turn();
         assert!(!user.owes_reply());
+        assert!(circuit_now(&user).is_pending());
         assert!(user.turn_over(&turn));
         user.flow_ctrl_off();
         assert!(!user.turn_over(&turn));
@@ -3850,9 +3962,9 @@ mod tests {
         user.post_reply(vec![1], None);
         first.post(ev(2));
         assert_eq!(circuit_event(&user), (0, 1));
-        assert_eq!(circuit_event(&user), (0, 2));
         assert_eq!(circuit_event(&user), (cap, 10));
         assert_eq!(circuit_reply(&user), [1]);
+        assert_eq!(circuit_event(&user), (0, 2));
         assert!(circuit_now(&user).is_pending());
     }
 
@@ -4245,8 +4357,7 @@ mod tests {
 
     /// A consumer parked before the quota chained a second queue is not woken
     /// by the chaining (`db_add_event` `dbEvent.c:426-503`) but by the first
-    /// post on the new queue, and then drains `firstque` before `nextque`
-    /// (`dbEvent.c:1056-1061`).
+    /// post on the new queue.
     #[epics_macros_rs::epics_test]
     async fn a_chained_queue_reaches_a_parked_consumer() {
         let user = EventUser::new();
@@ -4273,8 +4384,8 @@ mod tests {
             "the first post on the chained queue wakes it"
         );
         held[0].0.post(ev(1));
-        assert_eq!(circuit_event(&user), (0, 1));
         assert_eq!(circuit_event(&user), (cap as u32, 99));
+        assert_eq!(circuit_event(&user), (0, 1));
     }
 
     /// Monitors `0..=cap` attached: `0..cap` fill `firstque`,
@@ -4291,10 +4402,44 @@ mod tests {
         (cap, held)
     }
 
-    /// A post to `firstque` after the pass moved on to `nextque` waits for
-    /// the next pass (`dbEvent.c:1056-1061`).
+    /// Monitors `0..=2 * cap` attached, `0`, `cap` and `2 * cap` the first of
+    /// three queues.
+    fn three_queues(user: &EventUser) -> (usize, Vec<(EventSink, EventReader)>) {
+        let cap = event_que_size() / EVENT_ENTRIES - 1;
+        let held = (0..=2 * cap)
+            .map(|sid| attach(user, sid as u32, LogKind::Val))
+            .collect();
+        (cap, held)
+    }
+
+    /// What leaves is the oldest of all queues, wherever a queue ends: with
+    /// every monitor posted to twice, in an order that has nothing to do with
+    /// the order they were attached in.
+    #[test]
+    fn the_queues_of_a_user_are_read_in_the_order_of_the_posts() {
+        for monitors in [1, 35, 36, 70, 71, 300] {
+            let user = EventUser::new();
+            let held: Vec<_> = (0..monitors)
+                .map(|sid| attach(&user, sid, LogKind::Val))
+                .collect();
+            let stride = 101;
+            let posts: Vec<_> = (1..=2 * monitors)
+                .map(|k| (k * stride % monitors, k as i32))
+                .collect();
+            for &(sid, v) in &posts {
+                let outcome = held[sid as usize].0.post(ev(v));
+                assert!(matches!(outcome, PostOutcome::Appended { .. }));
+            }
+            let taken: Vec<_> = posts.iter().map(|_| circuit_event(&user)).collect();
+            assert_eq!(taken, posts, "{monitors} monitors");
+            assert!(circuit_now(&user).is_pending());
+        }
+    }
+
+    /// A post made while the pass runs waits for what is older, in the queue
+    /// that is read as in the others.
     #[epics_macros_rs::epics_test]
-    async fn a_pass_drains_nextque_before_returning_to_firstque() {
+    async fn a_post_during_a_pass_waits_for_what_is_older() {
         let user = EventUser::new();
         let (cap, held) = two_queues(&user);
         let (first, late) = (&held[0].0, &held[cap as usize].0);
@@ -4302,11 +4447,103 @@ mod tests {
         late.post(ev(10));
         late.post(ev(11));
         assert_eq!(circuit_event(&user), (0, 1));
-        assert_eq!(circuit_event(&user), (cap, 10));
         first.post(ev(2));
+        assert_eq!(circuit_event(&user), (cap, 10));
         assert_eq!(circuit_event(&user), (cap, 11));
         assert_eq!(circuit_event(&user), (0, 2));
         assert!(circuit_now(&user).is_pending());
+    }
+
+    /// The queue that is read has reached the oldest entry of the other one,
+    /// again and again.
+    #[test]
+    fn a_queue_at_its_limit_yields_to_the_older_entry() {
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let posts = [(0, 1), (0, 2), (cap, 3), (0, 4), (cap, 5), (cap, 6), (0, 7)];
+        for &(sid, v) in &posts {
+            held[sid as usize].0.post(ev(v));
+        }
+        assert_eq!(posts.map(|_| circuit_event(&user)), posts);
+        assert!(circuit_now(&user).is_pending());
+    }
+
+    /// The limit came from an entry that has left with its monitor: the queue
+    /// that is read goes on, whether the other one has a younger entry or none.
+    #[test]
+    fn a_queue_at_its_limit_goes_on_where_nothing_is_older() {
+        for younger in [true, false] {
+            let user = EventUser::new();
+            let (cap, mut held) = two_queues(&user);
+            held.push(attach(&user, cap + 1, LogKind::Val));
+            held[0].0.post(ev(1));
+            held[cap as usize].0.post(ev(2));
+            held[0].0.post(ev(3));
+            if younger {
+                held[cap as usize + 1].0.post(ev(4));
+            }
+            held[0].0.post(ev(5));
+            assert_eq!(circuit_event(&user), (0, 1));
+            drop(held.remove(cap as usize));
+            assert_eq!(circuit_event(&user), (0, 3));
+            if younger {
+                assert_eq!(circuit_event(&user), (cap + 1, 4));
+            }
+            assert_eq!(circuit_event(&user), (0, 5));
+            assert!(circuit_now(&user).is_pending());
+        }
+    }
+
+    /// The queue that is read is empty after its last entry: what is posted to
+    /// it before the next look, or after it was left, waits its turn.
+    #[test]
+    fn a_queue_emptied_just_now_takes_its_turn_anew() {
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let (first, late) = (&held[0].0, &held[cap as usize].0);
+        first.post(ev(1));
+        late.post(ev(2));
+        late.post(ev(3));
+        assert_eq!(circuit_event(&user), (0, 1));
+        first.post(ev(4));
+        assert_eq!(circuit_event(&user), (cap, 2));
+        assert_eq!(circuit_event(&user), (cap, 3));
+        late.post(ev(5));
+        assert_eq!(circuit_event(&user), (0, 4));
+        assert_eq!(circuit_event(&user), (cap, 5));
+        first.post(ev(6));
+        assert_eq!(circuit_event(&user), (0, 6));
+        assert!(circuit_now(&user).is_pending());
+        late.post(ev(7));
+        first.post(ev(8));
+        assert_eq!(circuit_event(&user), (cap, 7));
+        assert_eq!(circuit_event(&user), (0, 8));
+        assert!(circuit_now(&user).is_pending());
+    }
+
+    /// A monitor closed with its events still queued, and one opened in its
+    /// slot: what the others were posted keeps its order.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_closed_and_opened_again_moves_no_other_event() {
+        let user = EventUser::new();
+        let (cap, mut held) = two_queues(&user);
+        held[cap as usize].0.post(ev(1));
+        held[2].0.post(ev(2));
+        held[3].0.post(ev(3));
+        held[cap as usize].0.post(ev(4));
+        assert_eq!(circuit_event(&user), (cap, 1));
+        let slot = held[2].1.id().slot();
+        drop(held.remove(2));
+        held.push(attach(&user, 2 * cap, LogKind::Val));
+        held[cap as usize].0.post(ev(5));
+        held[2].0.post(ev(6));
+        assert_eq!(circuit_event(&user), (3, 3));
+        assert_eq!(circuit_event(&user), (cap, 4));
+        assert_eq!(circuit_event(&user), (2 * cap, 5));
+        assert_eq!(circuit_event(&user), (3, 6));
+        assert!(circuit_now(&user).is_pending());
+        held.push(attach(&user, 2 * cap + 1, LogKind::Val));
+        assert_eq!(held.last().expect("attached").1.id().slot(), slot);
     }
 
     /// A pass reads only the queues something was posted to: an idle queue's
@@ -4333,24 +4570,8 @@ mod tests {
         assert_eq!(read, Ok(((0, 1), true)));
     }
 
-    /// A post to the queue being read is taken before the next queue, as C's
-    /// `event_read` reads until `EVENTQEMPTY` (`dbEvent.c:952`).
-    #[epics_macros_rs::epics_test]
-    async fn a_queue_is_read_until_it_is_empty() {
-        let user = EventUser::new();
-        let (cap, held) = two_queues(&user);
-        let (first, late) = (&held[0].0, &held[cap as usize].0);
-        first.post(ev(1));
-        late.post(ev(10));
-        assert_eq!(circuit_event(&user), (0, 1));
-        first.post(ev(2));
-        assert_eq!(circuit_event(&user), (0, 2));
-        assert_eq!(circuit_event(&user), (cap, 10));
-        assert!(circuit_now(&user).is_pending());
-    }
-
-    /// A queue refilled as fast as it is read holds back what waits in the
-    /// next one, and the reply that waits for both, only so often.
+    /// A queue refilled as fast as it is read holds back neither what waits in
+    /// the next one nor the reply behind both.
     #[test]
     fn a_queue_that_never_empties_does_not_keep_the_pass() {
         let user = EventUser::new();
@@ -4362,96 +4583,179 @@ mod tests {
         late.post(ev(10));
         late.post(ev(11));
         user.post_reply(vec![1], None);
-        let last = PASS_RENEWALS as i32;
-        for v in 0..=last {
-            assert_eq!(circuit_event(&user), (0, v));
-            refill();
-        }
+        assert_eq!(circuit_event(&user), (0, 0));
+        refill();
         assert_eq!(circuit_event(&user), (cap, 10));
         assert_eq!(circuit_event(&user), (cap, 11));
         assert_eq!(circuit_reply(&user), [1]);
         late.post(ev(12));
-        for v in 1..=last + 1 {
-            assert_eq!(circuit_event(&user), (0, last + v));
+        for v in 1..100 {
             refill();
+            assert_eq!(circuit_event(&user), (0, v));
+            if v == 1 {
+                assert_eq!(circuit_event(&user), (cap, 12));
+            }
         }
-        assert_eq!(circuit_event(&user), (cap, 12));
     }
 
-    /// What a later queue delivers can be newer than the entry the pass
-    /// counted there: a reference reads the field, and EVENTS_OFF replaces in
-    /// place. What an earlier queue was given before still leaves first.
+    /// 400 monitors posted to four times as fast as their events are taken, so
+    /// every queue is full. What is not an entry has its turn behind the entries
+    /// queued before it, never behind those that come after: a reply, a turn, the
+    /// end of a monitor, what EVENTS_OFF withheld.
     #[test]
-    fn a_counted_entry_brought_up_to_date_overtakes_nothing_older() {
+    fn what_is_no_entry_has_its_turn_behind_the_full_queues() {
+        let user = EventUser::new();
+        let mut held: Vec<_> = (0..400)
+            .map(|sid| attach(&user, sid, LogKind::Val))
+            .collect();
+        let (ending, _reader) = attach(&user, 400, LogKind::Val);
+        let mut posted = 0..;
+        let mut post = |times: usize| {
+            for v in posted.by_ref().take(times) {
+                held[v as usize * 7 % 400].0.post(ev(v));
+            }
+        };
+        let queued = || {
+            let chain = user.ques.lock();
+            chain.ques.iter().map(|que| que.lock().used).sum::<usize>()
+        };
+        post(20_000);
+        let full = queued();
+        assert!(full > 1000, "{full}");
+        let mut until = |what: &str, bound: usize, done: &mut dyn FnMut(CircuitEvent) -> bool| {
+            for _ in 0..=bound {
+                post(4);
+                let std::task::Poll::Ready(event) = circuit_now(&user) else {
+                    panic!("the queues are full");
+                };
+                if done(event) {
+                    return;
+                }
+            }
+            panic!("{what}: not after {bound} events");
+        };
+
+        user.post_reply(vec![1], None);
+        until("reply", full, &mut |event| {
+            matches!(event, CircuitEvent::Reply { .. })
+        });
+        let turn = user.turn();
+        until("turn", queued(), &mut |_| user.turn_over(&turn));
+        drop(ending);
+        until("end", 2 * queued(), &mut |event| {
+            matches!(event, CircuitEvent::Ended(_))
+        });
+        user.flow_ctrl_on();
+        user.post_reply(vec![2], None);
+        until("reply under EVENTS_OFF", queued(), &mut |event| {
+            matches!(event, CircuitEvent::Reply { .. })
+        });
+        let mut rest = 0;
+        while circuit_now(&user).is_ready() {
+            rest += 1;
+        }
+        assert!(rest <= full, "{rest}");
+        let withheld = queued();
+        assert!(withheld > 0);
+        user.flow_ctrl_off();
+        let last = user.turn();
+        until("what was withheld", withheld, &mut |_| {
+            user.turn_over(&last)
+        });
+        held.clear();
+        user.post_reply(vec![3], None);
+        assert_eq!(circuit_reply(&user), [3]);
+        assert!(circuit_now(&user).is_pending());
+    }
+
+    /// An entry that takes a later post goes out in the turn of its first: a
+    /// reference read at delivery, a properties event, a value under EVENTS_OFF.
+    #[test]
+    fn an_entry_that_takes_a_later_post_keeps_its_turn() {
         let user = EventUser::new();
         let (cap, held) = two_queues(&user);
         let (first, late) = (&held[0].0, &held[cap as usize].0);
         let (reference, _reader) = attach(&user, cap + 1, LogKind::Ref);
         first.post(ev(1));
         reference.post(wide_ref());
-        assert_eq!(circuit_event(&user), (0, 1));
         first.post(ev(2));
         assert_eq!(reference.post(wide_ref()), PostOutcome::Collapsed);
-        assert_eq!(circuit_event(&user), (0, 2));
+        late.post(ev(10));
+        first.post(ev(3));
+        user.flow_ctrl_on();
+        assert_eq!(late.post(ev(11)), PostOutcome::Replaced);
+        user.flow_ctrl_off();
+        assert_eq!(circuit_event(&user), (0, 1));
         assert!(matches!(
             circuit_now(&user),
             std::task::Poll::Ready(CircuitEvent::Event { sid, .. }) if sid == cap + 1
         ));
-
-        first.post(ev(3));
-        late.post(ev(10));
-        assert_eq!(circuit_event(&user), (0, 3));
-        user.flow_ctrl_on();
-        first.post(ev(4));
-        assert_eq!(late.post(ev(11)), PostOutcome::Replaced);
-        user.flow_ctrl_off();
-        assert_eq!(circuit_event(&user), (0, 4));
+        assert_eq!(circuit_event(&user), (0, 2));
         assert_eq!(circuit_event(&user), (cap, 11));
+        assert_eq!(circuit_event(&user), (0, 3));
+        assert!(circuit_now(&user).is_pending());
     }
 
-    /// With its ring nearly full, a queue behind `firstque` takes one more
-    /// entry for each monitor the running pass has still to read, and then
-    /// replaces that one. `firstque` replaces at once, as C does.
+    /// One of two queues nearly full: it alone replaces, in the turn of the
+    /// entry it replaces, and the other queue's events keep their order around
+    /// it. Behind `firstque` as in it.
     #[test]
-    fn a_post_behind_firstque_replaces_nothing_the_pass_counted() {
-        let user = EventUser::new();
-        let (cap, mut held) = two_queues(&user);
-        held.extend((cap + 1..2 * cap).map(|sid| attach(&user, sid, LogKind::Val)));
-        let (first, late) = held.split_at(cap as usize);
-        let mut v = 0;
-        let mut post = |sink: &EventSink| {
-            v += 1;
-            sink.post(ev(v))
-        };
-        for que in [first, late] {
-            while que[1].1.queue().report(que[1].1.id()).ring_space > events_per_que() {
-                post(&que[0].0);
+    fn a_nearly_full_queue_keeps_its_order_with_the_other() {
+        for full in [0, 1] {
+            let user = EventUser::new();
+            let (cap, held) = two_queues(&user);
+            let mut ends = [&held[0], &held[cap as usize]];
+            ends.rotate_left(full);
+            let [(busy, reader), (other, _)] = ends;
+            let mut values = 0..;
+            let mut post = |sink: &EventSink| {
+                let v = values.next().expect("a value");
+                (sink.post(ev(v)), v)
+            };
+            let mut posts = std::collections::VecDeque::new();
+            let [busy_sid, other_sid] = if full == 0 { [0, cap] } else { [cap, 0] };
+            let que = reader.queue();
+            for turn in 0.. {
+                if que.report(reader.id()).ring_space == events_per_que() {
+                    break;
+                }
+                let ends = [(busy, busy_sid), (other, other_sid)];
+                for (sink, sid) in ends.into_iter().take(1 + turn % 2) {
+                    let (outcome, v) = post(sink);
+                    assert!(matches!(outcome, PostOutcome::Appended { .. }));
+                    posts.push_back((sid, v));
+                }
+                if other.que.report(other.id).npend > 3 {
+                    assert_eq!(Some(circuit_event(&user)), posts.pop_front());
+                }
             }
-            assert_eq!(post(&que[0].0), PostOutcome::Replaced);
-            for (sink, _) in &que[1..] {
-                assert!(matches!(post(sink), PostOutcome::Appended { .. }));
+            let (outcome, v) = post(busy);
+            assert_eq!(outcome, PostOutcome::Replaced);
+            let last = posts.iter_mut().rfind(|post| post.0 == busy_sid);
+            last.expect("queued").1 = v;
+            for want in posts {
+                assert_eq!(circuit_event(&user), want);
             }
-        }
-        assert_eq!(circuit_event(&user), (0, 1));
-        for (sink, _) in first {
-            assert_eq!(post(sink), PostOutcome::Replaced);
-        }
-        for outcome in [
-            PostOutcome::Appended { first_event: false },
-            PostOutcome::Replaced,
-        ] {
-            for (sink, _) in late {
-                assert_eq!(post(sink), outcome);
-            }
+            assert!(circuit_now(&user).is_pending());
         }
     }
 
-    /// Posts, attaches and cancels between any two reads, with rings filled
-    /// until a post replaces its monitor's queued entry: what leaves is the
-    /// first of its queue, a replacement in the place of the entry it
-    /// replaced, and never younger than what an earlier queue still holds.
+    /// Posts, replies, attaches, cancels and EVENTS_OFF between any two reads,
+    /// with rings filled until a post replaces its monitor's queued entry,
+    /// against the rule written down as one list: it stands in the order of the
+    /// posts, a replacement in the place of the entry it replaced. A pass marks
+    /// what it may take where it begins, and what leaves is the first it marked.
     #[test]
-    fn nothing_overtakes_an_older_entry_of_an_earlier_queue() {
+    fn what_leaves_is_the_oldest_a_pass_may_take() {
+        #[derive(Debug, PartialEq)]
+        struct Waiting {
+            /// `None` for a reply.
+            que: Option<usize>,
+            sid: u32,
+            v: i32,
+            live: bool,
+            marked: bool,
+        }
         let user = EventUser::new();
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut below = |n: usize| {
@@ -4461,10 +4765,10 @@ mod tests {
             (state % n as u64) as usize
         };
         let mut held: Vec<(u32, EventSink, EventReader)> = Vec::new();
-        let mut waiting: Vec<(usize, u32, i32)> = Vec::new();
-        let (mut replaced, mut last_queue) = (0, 0);
-        for step in 0..40_000 {
-            match below(16) {
+        let mut waiting: Vec<Waiting> = Vec::new();
+        let (mut replaced, mut last_queue, mut withheld) = (0, 0, 0);
+        for step in 0..60_000 {
+            match below(20) {
                 0 if held.len() < 120 => {
                     let (sink, reader) = attach(&user, step, LogKind::Val);
                     held.push((step, sink, reader));
@@ -4472,62 +4776,157 @@ mod tests {
                 1 if held.len() > 90 => {
                     let (sid, _, reader) = held.swap_remove(below(held.len()));
                     drop(reader);
-                    waiting.retain(|entry| entry.1 != sid);
+                    for entry in waiting.iter_mut().filter(|entry| entry.sid == sid) {
+                        entry.live = entry.que.is_none();
+                    }
                 }
                 2 if !held.is_empty() => {
                     for v in 0..below(200) as i32 {
                         let (sid, sink, reader) = &held[below(held.len())];
-                        let entry = (reader.queue().at, *sid, step as i32 * 200 + v);
-                        last_queue = last_queue.max(entry.0);
-                        if sink.post(ev(entry.2)) == PostOutcome::Replaced {
-                            let old = waiting.iter_mut().rfind(|old| old.1 == *sid);
-                            *old.expect("replaced while it waits") = entry;
+                        let (que, v) = (reader.queue().at, step as i32 * 200 + v);
+                        last_queue = last_queue.max(que);
+                        if sink.post(ev(v)) == PostOutcome::Replaced {
+                            let old = waiting.iter_mut().rfind(|old| old.sid == *sid);
+                            old.expect("replaced while it waits").v = v;
                             replaced += 1;
                         } else {
-                            waiting.push(entry);
+                            waiting.push(Waiting {
+                                que: Some(que),
+                                sid: *sid,
+                                v,
+                                live: true,
+                                marked: false,
+                            });
                         }
                     }
                 }
-                _ => match circuit_now(&user) {
-                    std::task::Poll::Ready(CircuitEvent::Event { sid, event, .. }) => {
-                        let nth = waiting
-                            .iter()
-                            .position(|entry| (entry.1, entry.2) == (sid, val(&event)))
-                            .expect("posted, and taken once");
-                        let (at, _, age) = waiting.remove(nth);
-                        assert!(waiting[..nth].iter().all(|ahead| ahead.0 != at));
-                        assert!(waiting.iter().all(|other| other.0 >= at || other.2 > age));
+                3 => {
+                    user.post_reply(step.to_be_bytes().into(), None);
+                    waiting.push(Waiting {
+                        que: None,
+                        sid: u32::MAX,
+                        v: step as i32,
+                        live: true,
+                        marked: false,
+                    });
+                }
+                4 if user.is_flow_ctrl_on() => {
+                    user.flow_ctrl_off();
+                    waiting.iter_mut().for_each(|entry| entry.marked = false);
+                }
+                4 => user.flow_ctrl_on(),
+                _ => {
+                    let taken = match circuit_now(&user) {
+                        std::task::Poll::Ready(CircuitEvent::Event { sid, event, .. }) => {
+                            Some((sid, val(&event)))
+                        }
+                        std::task::Poll::Ready(CircuitEvent::Reply { frame, .. }) => Some((
+                            u32::MAX,
+                            i32::from_be_bytes(frame.try_into().expect("a step")),
+                        )),
+                        std::task::Poll::Ready(CircuitEvent::Ended(_)) => {
+                            panic!("no producer has gone")
+                        }
+                        std::task::Poll::Pending => None,
+                    };
+                    let due = |waiting: &[Waiting]| waiting.iter().position(|e| e.marked && e.live);
+                    if due(&waiting).is_none() {
+                        waiting.retain(|entry| !entry.marked);
+                        let open: Vec<bool> = (0..=last_queue)
+                            .map(|que| {
+                                let mut sids: Vec<_> = waiting
+                                    .iter()
+                                    .filter(|entry| entry.que == Some(que))
+                                    .map(|entry| entry.sid)
+                                    .collect();
+                                let entries = sids.len();
+                                sids.sort_unstable();
+                                sids.dedup();
+                                !user.is_flow_ctrl_on() || entries > sids.len()
+                            })
+                            .collect();
+                        for entry in &mut waiting {
+                            entry.marked = entry.que.is_none_or(|que| open[que]);
+                        }
                     }
-                    std::task::Poll::Ready(_) => panic!("only entries were posted"),
-                    std::task::Poll::Pending => assert_eq!(waiting, []),
-                },
+                    let nth = due(&waiting);
+                    let want = nth.map(|nth| (waiting[nth].sid, waiting[nth].v));
+                    assert_eq!(taken, want, "step {step}");
+                    withheld += usize::from(want.is_none() && !waiting.is_empty());
+                    let end = nth.unwrap_or(waiting.len());
+                    let mut at = 0;
+                    waiting.retain(|entry| {
+                        at += 1;
+                        !entry.marked || at > end + 1
+                    });
+                }
             }
         }
-        assert!(replaced > 0 && last_queue > 2, "{replaced} {last_queue}");
+        assert!(
+            replaced > 0 && last_queue > 2 && withheld > 0,
+            "{replaced} {last_queue} {withheld}"
+        );
     }
 
-    /// The same for posts that land while a pass counts its queues: one that
-    /// is in time for a later queue's count leaves no older one of an earlier
-    /// queue behind. Neither at the pass's begin nor at its last renewal, after
-    /// which it leaves an earlier queue with entries in it.
+    /// Two threads that post by turns, each to its own queue: the numbers of
+    /// their posts tell the turns apart, whatever the consumer does meanwhile.
     #[test]
-    fn posts_while_a_pass_counts_its_queues_keep_their_order() {
-        for renewals in [0, PASS_RENEWALS as i32].repeat(100) {
-            let user = EventUser::new();
-            let cap = event_que_size() / EVENT_ENTRIES - 1;
-            let held: Vec<_> = (0..=2 * cap)
-                .map(|sid| attach(&user, sid as u32, LogKind::Val))
-                .collect();
-            let [first, middle, last] = [0, cap, 2 * cap].map(|at| &held[at]);
-            last.0.post(ev(-renewals));
-            for before in 1 - renewals..=0 {
-                assert_eq!(circuit_event(&user), (2 * cap as u32, before - 1));
-                last.0.post(ev(before));
+    fn posts_of_two_threads_by_turns_keep_their_order() {
+        const TURNS: i32 = 5_000;
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let ends = [(0, &held[0].0), (cap, &held[cap as usize].0)];
+        let (to_second, second) = std::sync::mpsc::channel();
+        let (to_first, first) = std::sync::mpsc::channel();
+        // Behind by less than what makes a queue replace its last entry.
+        let ahead = (event_que_size() - event_que_size() / 2) as i32;
+        let taken = std::sync::atomic::AtomicI32::new(-1);
+        std::thread::scope(|s| {
+            for (odd, turn, next) in [(0, first, to_second), (1, second, to_first.clone())] {
+                let (taken, sink) = (&taken, ends[odd as usize].1);
+                s.spawn(move || {
+                    for v in (odd..TURNS).step_by(2) {
+                        turn.recv().expect("the other thread's post");
+                        while v - taken.load(Ordering::SeqCst) > ahead {
+                            std::thread::yield_now();
+                        }
+                        assert!(matches!(sink.post(ev(v)), PostOutcome::Appended { .. }));
+                        let _ = next.send(());
+                    }
+                });
             }
-            first.0.post(ev(0));
-            middle.0.post(ev(0));
+            to_first.send(()).expect("the first thread waits");
+            let mut last = -1;
+            while last < TURNS - 2 {
+                if let std::task::Poll::Ready(event) = circuit_now(&user) {
+                    let CircuitEvent::Event { sid, event, .. } = event else {
+                        panic!("only entries were posted");
+                    };
+                    let v = val(&event);
+                    assert_eq!(sid, ends[(v % 2) as usize].0);
+                    assert!(v > last, "{v} after {last}");
+                    last = v;
+                    taken.store(v, Ordering::SeqCst);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+    }
+
+    /// Posts that land while a pass looks at its queues: one that is in time for
+    /// a later queue leaves no older one of an earlier queue behind.
+    #[test]
+    fn posts_while_a_pass_begins_keep_their_order() {
+        for _ in 0..200 {
+            let user = EventUser::new();
+            let (cap, held) = three_queues(&user);
+            let [first, middle, last] = [0, cap, 2 * cap].map(|at| &held[at]);
+            for (sink, _) in [last, first, middle] {
+                sink.post(ev(0));
+            }
             let middle = middle.1.queue();
-            let counted = middle.lock();
+            let read = middle.lock();
             let taken = std::thread::scope(|s| {
                 let consumer = s.spawn(|| [(); 5].map(|()| circuit_event(&user)));
                 while user.ques.try_lock().is_some() {
@@ -4535,19 +4934,22 @@ mod tests {
                 }
                 first.0.post(ev(1));
                 last.0.post(ev(1));
-                drop(counted);
+                drop(read);
                 consumer.join().expect("consumer")
             });
-            let place = |sid| taken.iter().position(|&event| event == (sid, 1));
-            assert!(place(0) < place(2 * cap as u32), "{taken:?}");
+            let [first, middle, last] = [0, cap as u32, 2 * cap as u32];
+            assert_eq!(
+                taken,
+                [(last, 0), (first, 0), (middle, 0), (first, 1), (last, 1)]
+            );
         }
     }
 
-    /// An entry that EVENTS_OFF withholds at each pass, the client switching
-    /// it on and off, keeps neither a reply nor a turn waiting while another
-    /// queue never empties.
+    /// An entry that EVENTS_OFF withholds keeps neither a reply nor a turn
+    /// waiting while another queue is read, and is the first to go out at
+    /// EVENTS_ON, ahead of the rest of the pass.
     #[test]
-    fn a_withheld_entry_is_not_waited_for_beside_a_queue_that_never_empties() {
+    fn a_withheld_entry_is_not_waited_for_beside_a_queue_that_is_read() {
         let user = EventUser::new();
         let (cap, held) = two_queues(&user);
         let (withheld, busy) = (&held[0].0, &held[cap as usize].0);
@@ -4556,46 +4958,142 @@ mod tests {
         busy.post(ev(1));
         user.post_reply(vec![1], None);
         let turn = user.turn();
-        user.flow_ctrl_on();
-        assert_eq!(circuit_event(&user), (cap, 0));
-        user.flow_ctrl_off();
         busy.post(ev(2));
         busy.post(ev(3));
-        assert_eq!(circuit_event(&user), (cap, 1));
         user.flow_ctrl_on();
+        assert_eq!(circuit_event(&user), (cap, 0));
+        assert_eq!(circuit_event(&user), (cap, 1));
+        assert!(!user.turn_over(&turn));
         assert_eq!(circuit_reply(&user), [1]);
         assert!(user.turn_over(&turn));
         assert_eq!(circuit_event(&user), (cap, 2));
         user.flow_ctrl_off();
-        assert_eq!(circuit_event(&user), (cap, 3));
         assert_eq!(circuit_event(&user), (0, 10));
+        assert_eq!(circuit_event(&user), (cap, 3));
+        assert!(circuit_now(&user).is_pending());
     }
 
-    /// EVENTS_OFF lets the read of a queue go on to its end, as C does, and
-    /// withholds what comes to a queue that has none once the pass leaves it.
+    /// EVENTS_OFF lets a pass go on to its end, as C does, and withholds what
+    /// was posted after it began.
     #[test]
-    fn events_off_withholds_what_comes_to_a_queue_that_never_empties() {
+    fn events_off_withholds_what_was_posted_after_the_pass_began() {
         let user = EventUser::new();
         let (_, held) = two_queues(&user);
-        let post = |v: i32| held[v as usize % 2].0.post(ev(v));
-        post(0);
-        post(1);
-        let end = 2 * (PASS_RENEWALS as i32 + 1);
-        for v in 0..end {
-            assert_eq!(circuit_event(&user), (v as u32 % 2, v));
-            user.flow_ctrl_on();
-            post(v + 2);
+        let post = |v: i32| held[v as usize % 3].0.post(ev(v));
+        for v in 0..3 {
+            post(v);
+        }
+        assert_eq!(circuit_event(&user), (0, 0));
+        user.flow_ctrl_on();
+        post(3);
+        for v in [1, 2] {
+            assert_eq!(circuit_event(&user), (v as u32, v));
+            post(v + 3);
         }
         assert!(circuit_now(&user).is_pending());
         user.flow_ctrl_off();
-        assert_eq!(circuit_event(&user), (0, end));
-        assert_eq!(circuit_event(&user), (1, end + 1));
+        for v in 3..6 {
+            assert_eq!(circuit_event(&user), (v as u32 % 3, v));
+        }
+        assert!(circuit_now(&user).is_pending());
+    }
+
+    /// EVENTS_OFF before a pass has looked at all its queues, as a monitor's end
+    /// lets it come, leaves the pass to its end like any other.
+    #[test]
+    fn events_off_between_two_looks_of_a_pass_withholds_nothing_of_it() {
+        let user = EventUser::new();
+        let (cap, mut held) = three_queues(&user);
+        let (ending, _ended) = held.remove(cap + 1);
+        let [first, middle, last] = [0, cap, held.len() - 1].map(|at| &held[at]);
+        middle.0.post(ev(1));
+        last.0.post(ev(2));
+        first.0.post(ev(3));
+        drop(ending);
+        assert!(matches!(
+            circuit_now(&user),
+            std::task::Poll::Ready(CircuitEvent::Ended(_))
+        ));
+        user.flow_ctrl_on();
+        let taken = [(); 3].map(|()| circuit_event(&user).1);
+        assert_eq!(taken, [1, 2, 3]);
+        assert!(circuit_now(&user).is_pending());
+    }
+
+    /// EVENTS_ON while the reader looks at its queues: nothing of a queue it has
+    /// yet to look at, or of its next pass, leaves ahead of what it withheld.
+    #[test]
+    fn events_on_while_a_pass_begins_keeps_the_order() {
+        let user = EventUser::new();
+        let (cap, held) = three_queues(&user);
+        let [first, middle, last] = [0, cap, 2 * cap].map(|at| &held[at]);
+        last.0.post(ev(0));
+        middle.0.post(ev(1));
+        user.flow_ctrl_on();
+        let queue = middle.1.queue();
+        let read = queue.lock();
+        let called = AtomicBool::new(false);
+        let taken = std::thread::scope(|s| {
+            let consumer = s.spawn(|| {
+                let mut taken = Vec::new();
+                while taken.len() < 3 {
+                    match circuit_now(&user) {
+                        std::task::Poll::Ready(CircuitEvent::Event { event, .. }) => {
+                            taken.push(val(&event));
+                        }
+                        _ => std::thread::yield_now(),
+                    }
+                }
+                taken
+            });
+            while last.1.queue().lock().listed {
+                std::thread::yield_now();
+            }
+            s.spawn(|| {
+                called.store(true, Ordering::SeqCst);
+                user.flow_ctrl_off();
+            });
+            while !called.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            // It may not take effect before the pass has let go of the chain.
+            for _ in 0..1000 {
+                if !user.is_flow_ctrl_on() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            first.0.post(ev(2));
+            drop(read);
+            consumer.join().expect("consumer")
+        });
+        assert_eq!(taken, [0, 1, 2]);
+    }
+
+    /// Asking whether a turn is over is no look at what EVENTS_OFF withholds.
+    #[test]
+    fn a_turn_asked_about_before_the_look_releases_nothing() {
+        let user = EventUser::new();
+        let (a, _ra) = attach(&user, 1, LogKind::Val);
+        let (b, _rb) = attach(&user, 2, LogKind::Val);
+        user.flow_ctrl_on();
+        a.post(ev(1));
+        drop(b);
+        let turn = user.turn();
+        assert!(matches!(
+            circuit_now(&user),
+            std::task::Poll::Ready(CircuitEvent::Ended(_))
+        ));
+        assert!(!user.turn_over(&turn));
+        assert!(circuit_now(&user).is_pending());
+        assert!(user.turn_over(&turn));
+        user.flow_ctrl_off();
+        assert_eq!(circuit_event(&user), (1, 1));
     }
 
     /// A burst spanning both queues reaches a parked circuit consumer as ONE
-    /// wake, after its last post, and the consumer then takes it in C's
-    /// per-queue pass: all of `firstque`, then `nextque`
-    /// (`dbEvent.c:1056-1061`).
+    /// wake, after its last post, and the consumer then takes it in the order
+    /// of the posts.
     #[epics_macros_rs::epics_test]
     async fn a_burst_across_two_queues_wakes_the_consumer_once() {
         let user = EventUser::new();
@@ -4614,8 +5112,8 @@ mod tests {
         }
         assert_eq!(count.0.load(Ordering::SeqCst), 1, "one wake per burst");
         assert_eq!(circuit_event(&user), (0, 1));
-        assert_eq!(circuit_event(&user), (0, 2));
         assert_eq!(circuit_event(&user), (cap, 10));
+        assert_eq!(circuit_event(&user), (0, 2));
         assert_eq!(circuit_event(&user), (cap, 11));
         assert!(circuit_now(&user).is_pending());
     }
@@ -4775,7 +5273,7 @@ mod tests {
     /// 8000 doubles in a log of their own, and what tells whether it is held.
     fn holding(held: &Arc<EpicsValue>) -> MonitorEvent {
         let mut log = ev(0).into_log();
-        log.value = LogData::Held(held.clone());
+        log.value = LogData::Latest(crate::server::pv::Latest::Posted(held.clone()));
         MonitorEvent::of_log(log)
     }
 

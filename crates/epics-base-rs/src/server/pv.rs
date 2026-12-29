@@ -3273,6 +3273,23 @@ impl PvSubscription {
         Ok(Self { reader, pv })
     }
 
+    /// [`Self::subscribe`] with the PV's value of now as the first update, as
+    /// [`ProcessVariable::add_monitor_on`] gives it: a value read beside the
+    /// subscription can be newer than the updates that follow it.
+    pub fn open(pv: Arc<ProcessVariable>) -> Result<Self, SubscribeRefused> {
+        use crate::server::recgbl::EventMask;
+        let mask = (EventMask::VALUE | EventMask::LOG).bits();
+        let reader = pv.add_monitor_on(
+            &EventUser::new(),
+            next_pv_sub_sid(),
+            DbFieldType::Double,
+            mask,
+            no_context(),
+            FilterChain::new(),
+        )?;
+        Ok(Self { reader, pv })
+    }
+
     /// Await the next value change as a full `Snapshot`. A consumer that falls
     /// behind sees the same thing a C monitor does: its earlier distinct queued
     /// updates, and then — once the queue ran short of room — a tail entry
@@ -6417,6 +6434,24 @@ mod subscription_drop_tests {
             pv.subscriber_count() == 0,
             "a monitor dropped off a runtime must not leave its row behind"
         );
+    }
+
+    /// [`PvSubscription::open`]'s first update is the value of now, and the
+    /// later ones follow it.
+    #[epics_macros_rs::epics_test]
+    async fn an_opened_subscription_starts_with_the_value_of_now() {
+        for value in [
+            |v| EpicsValue::Double(v),
+            |v| EpicsValue::DoubleArray(vec![v; 2].into()),
+        ] {
+            let pv = Arc::new(ProcessVariable::new("D:open", value(1.0)));
+            pv.set(value(2.0)).expect("a value of its type");
+            let mut updates = PvSubscription::open(pv.clone()).expect("a subscriber");
+            let mut told = || updates.try_recv_snapshot().map(|update| update.value).ok();
+            assert_eq!([told(), told()], [Some(value(2.0)), None]);
+            pv.set(value(3.0)).expect("a value of its type");
+            assert_eq!([told(), told()], [Some(value(3.0)), None]);
+        }
     }
 
     /// The other boundary: a drop removes one row, not the PV's whole

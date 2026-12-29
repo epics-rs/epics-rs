@@ -3936,12 +3936,12 @@ impl UpstreamManager {
         let refused = |e: &dyn std::fmt::Display| {
             BridgeError::PutRejected(format!("{} not served: {e}", own.name))
         };
-        // Subscribed before the value it starts from is read, so no update
-        // falls between them.
-        let mut updates = PvSubscription::subscribe(own.clone())
-            .await
-            .map_err(|e| refused(&format_args!("{e:?}")))?;
-        let pv = ProcessVariable::from_snapshot(served_name, own.snapshot());
+        let mut updates =
+            PvSubscription::open(own.clone()).map_err(|e| refused(&format_args!("{e:?}")))?;
+        let Some(first) = updates.recv_snapshot().await else {
+            return Err(refused(&"it is gone"));
+        };
+        let pv = ProcessVariable::from_snapshot(served_name, first);
         // An alias spelled with modifiers names the plain PV: `plain_own`.
         let pv = if parse_channel_name(served_name).record_path == served_name {
             pv
@@ -10471,6 +10471,51 @@ ASG(NewGroup) {
         };
         assert!(Arc::ptr_eq(&channel, &served));
 
+        mgr.shutdown().await;
+    }
+
+    /// An alias of an own PV that changes while the alias is made: its
+    /// monitors get no older value after a newer one.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_alias_of_a_changing_own_pv_goes_back_to_no_older_value() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const LAST: f64 = 1e9;
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        let own = Arc::new(PvDatabase::new());
+        own.add_pv("gw:stat", EpicsValue::Double(0.0))
+            .await
+            .expect("the gateway's own PV");
+        let stat = own.find_pv("gw:stat").expect("just added");
+        mgr.serve_own(own);
+        for alias in 0..100 {
+            let alias = format!("alias{alias}");
+            stat.set(EpicsValue::Double(0.0)).expect("a double");
+            let stop = Arc::new(AtomicBool::new(false));
+            let changing = std::thread::spawn({
+                let (stat, stop) = (stat.clone(), stop.clone());
+                move || {
+                    for value in 1.. {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        stat.set(EpicsValue::Double(value.into()))
+                            .expect("a double");
+                    }
+                }
+            });
+            mgr.ensure_subscribed(alias.as_bytes(), b"gw:stat", None, 0)
+                .await
+                .expect("the gateway's own is served");
+            let mut monitor = shadow_monitor(&db, &alias, 1, DBE_VALUE);
+            stop.store(true, Ordering::Relaxed);
+            changing.join().expect("a double each time");
+            stat.set(EpicsValue::Double(LAST)).expect("a double");
+            let told = values_through(&mut monitor, LAST).await;
+            assert!(told.is_sorted(), "{told:?}");
+        }
         mgr.shutdown().await;
     }
 

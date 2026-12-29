@@ -1954,8 +1954,7 @@ impl PvTask {
         };
         if own {
             self.follow_loss(Some(arrival));
-            // Behind another loss the next return asks again.
-            if self.lost > self.regained || self.is_current() {
+            if !self.reads_itself() {
                 return;
             }
         }
@@ -2486,11 +2485,17 @@ impl PvTask {
         }
     }
 
+    /// Whether the PV's own read has a value to bring. Behind another loss of
+    /// the read right the next return asks for it ([`Self::read_back`]).
+    fn reads_itself(&self) -> bool {
+        self.lost <= self.regained && !self.is_current()
+    }
+
     /// The value monitor brought an error, which gives a PV that is not
     /// current no value: it reads one itself, as C reads each client's first
     /// one whatever its monitor brings (gateVc.cc:1256-1395).
     fn ask_first_value(&mut self) {
-        if self.is_current() {
+        if !self.reads_itself() {
             return;
         }
         if let Some(channel) = self.channel.upgrade()
@@ -15987,6 +15992,52 @@ ASG(NewGroup) {
                         assert!(value.read.is_none(), "{case}, {armed}");
                     }
                 }
+            }
+
+            /// The refused event of a loss asks for no value, though the right
+            /// can be back by the time the task takes it: the return's notice,
+            /// which is behind it, does.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_loss_and_its_return_are_read_once() {
+                let Some(rig) = Rig::start(CacheMode::Cached).await else {
+                    return;
+                };
+                let channel = rig.gateway.channel("A");
+                let mut rights = channel.connection_events();
+                let monitor = channel.subscribe().await.expect("a monitor");
+                let db = Arc::new(PvDatabase::new());
+                let pv = ProcessVariable::new("ONCE", EpicsValue::Double(0.0));
+                let pv = db.add_simple_pv(pv).expect("a new PV");
+                let mut task = played_task(
+                    Arc::downgrade(&channel),
+                    "ONCE",
+                    Arc::new(RwLock::new(PvCache::new())),
+                    db,
+                    ShadowLife::Alive(0, pv),
+                    Follower::new(true, Some(monitor), None),
+                    Follower::new(false, None, None),
+                )
+                .await;
+                let reads = |task: &PvTask| {
+                    let monitor = task.value.monitor.as_ref().expect("armed");
+                    monitor.read.is_some()
+                };
+                rig.gateway.a.hold(true);
+                rig.grant("A", false, false);
+                read_right_comes_to(&mut rights, false).await;
+                rig.grant("A", true, true);
+                read_right_comes_to(&mut rights, true).await;
+                task.follow_loss(None);
+                assert!(!task.is_current());
+                task.ask_first_value();
+                assert!(!reads(&task), "read behind the loss");
+                let event = ConnectionEvent::AccessRightsChanged {
+                    read: true,
+                    write: true,
+                };
+                assert!(task.connection(Ok(event)).await);
+                assert!(reads(&task), "not read behind the return");
             }
 
             /// Archive mode has a monitor upstream for the `DBE_LOG` ones, and

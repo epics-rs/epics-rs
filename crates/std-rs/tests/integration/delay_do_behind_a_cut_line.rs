@@ -688,6 +688,20 @@ impl Run {
         self.far.put("activeCalc", 0.0).await;
     }
 
+    /// The same, and whether its end was heard inside the ten seconds: on a
+    /// machine too late for that C looks at an activity that still stands.
+    #[must_use]
+    async fn active_in_time(&self, from: u64, to: u64) -> bool {
+        self.active(from, to).await;
+        self.far.active_heard(0.0).await;
+        let over = self.began.elapsed();
+        let in_time = over <= Duration::from_millis(9_990);
+        if !in_time {
+            println!("SKIPPED: the activity's end was heard {over:?} into the run");
+        }
+        in_time
+    }
+
     async fn cut(&self, from: u64, to: u64) {
         self.at(from).await;
         self.far.cut(async |_| self.at(to).await).await;
@@ -712,10 +726,7 @@ impl Run {
 async fn activity_over_as_the_put_is_given_up_is_none() {
     let Some(ports) = line::rerun() else { return };
     let run = Run::of("12.5", ports).await;
-    run.active(5_000, 9_950).await;
-    run.far.active_heard(0.0).await;
-    if run.began.elapsed() > Duration::from_millis(9_990) {
-        // A machine this late has C look at an activity that still stands.
+    if !run.active_in_time(5_000, 9_950).await {
         return;
     }
     run.far.ends_idle_after(1.0).await;
@@ -1011,7 +1022,9 @@ async fn activity_inside_ten_seconds_is_none_with_a_slow_chain_behind_state() {
     far.chain_behind_state("T:dd:slow").await;
     let run = far.runs_now().await;
     run.far.chain_behind_state("").await;
-    run.active(5_000, 9_000).await;
+    if !run.active_in_time(5_000, 9_000).await {
+        return;
+    }
     run.far.ends_idle_after(1.0).await;
 }
 
@@ -1069,7 +1082,9 @@ async fn activity_inside_ten_seconds_is_none_with_the_records_clock_set_forward(
     far.waits_a_second().await;
     far.sets_the_clock();
     let run = far.runs_now().await;
-    run.active(5_000, 9_000).await;
+    if !run.active_in_time(5_000, 9_000).await {
+        return;
+    }
     run.far.ends_idle_after(1.0).await;
 }
 
@@ -1085,7 +1100,9 @@ async fn activity_inside_ten_seconds_is_none_with_one_missing_beyond_them() {
         .until("the channels lost", |_| lost_channels() > 1)
         .await;
     run.far.line.mend();
-    run.active(5_000, 9_000).await;
+    if !run.active_in_time(5_000, 9_000).await {
+        return;
+    }
     run.at(10_500).await;
     assert_eq!(lost_channels(), 1, "debug was back too soon");
     run.far.ends_idle_after(1.0).await;

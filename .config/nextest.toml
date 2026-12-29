@@ -186,6 +186,19 @@ default-filter = """
 filter = 'package(seq-validate) and test(=validate::own_flush_queue)'
 success-output = 'immediate'
 
+# On a machine too late for its steps each of these skips the rest and says so,
+# and a passing test shows that nowhere else.
+[[profile.ci.overrides]]
+filter = """
+  package(std-rs) & binary(integration) & (
+    test(=delay_do_behind_a_cut_line::activity_over_as_the_put_is_given_up_is_none) |
+    test(=delay_do_behind_a_cut_line::activity_inside_ten_seconds_is_none_with_a_slow_chain_behind_state) |
+    test(=delay_do_behind_a_cut_line::activity_inside_ten_seconds_is_none_with_the_records_clock_set_forward) |
+    test(=delay_do_behind_a_cut_line::activity_inside_ten_seconds_is_none_with_one_missing_beyond_them)
+  )
+"""
+success-output = 'immediate'
+
 # Test groups — cap per-group parallelism to match the resource the
 # group contends on (network ports, env vars, tempfiles).
 #

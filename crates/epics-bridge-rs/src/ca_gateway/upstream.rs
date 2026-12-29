@@ -2078,7 +2078,8 @@ impl PvTask {
         if !self.cached {
             pv.forward_pending(&self.reactor);
         }
-        if !readable || channel.read_lost() != lost {
+        // In this order: a loss is in the rights before it has its place.
+        if !readable || !channel.access_rights().read || channel.read_lost() != lost {
             return;
         }
         self.regained = lost;

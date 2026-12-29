@@ -1291,12 +1291,13 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// The default polls [`Self::searchable_from`] once and drops it, so
     /// only an answer ready on that poll claims the name. A source whose
     /// answer needs async work (an upstream lookup, a round trip to another
-    /// task) must override this: answer from what it already knows, and
-    /// start the work itself through a
+    /// task) must override this: answer from what it already knows, start
+    /// the work itself through a
     /// [`SearchWork`](crate::server_native::SearchWork) on `search`'s
-    /// reactor, keeping its result for a later SEARCH to find. Otherwise the
-    /// name is never found by SEARCH. A source that wraps another forwards
-    /// this to it.
+    /// reactor, and have the server ask again once its result is known
+    /// ([`SearchContext::ask_again`](crate::server_native::SearchContext::ask_again)).
+    /// Otherwise the name is never found by SEARCH. A source that wraps
+    /// another forwards this to it.
     fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
         let mut answer = std::pin::pin!(self.searchable_from(name, search.requester()));
         crate::server_native::search_work::poll_now(&mut answer) == std::task::Poll::Ready(true)
@@ -3602,8 +3603,10 @@ pub struct SourceShow {
 /// channel's close.
 ///
 /// OWNER: this function and [`contained_future`], reached only through the
-/// [`ChannelSourceObj`] forwarders below. The server holds every source as
-/// [`DynSource`], so that vtable is the only way into user code, and no caller
+/// [`ChannelSourceObj`] forwarders below and
+/// [`SearchContext::ask_again`](crate::server_native::SearchContext::ask_again). The
+/// server holds every source as [`DynSource`], so that vtable and the futures
+/// a source gives `ask_again` are the only ways into user code, and no caller
 /// contains these itself. The methods an operation runs (its access check, its
 /// open, read, write, call and subscription) are not contained there: their
 /// panic is that operation's error, which `catch_handler_panic` makes of it.
@@ -3616,7 +3619,7 @@ fn contained<T: ?Sized, R>(what: &'static str, name: &[u8], f: impl FnOnce() -> 
 /// [`contained`] for a question the source answers with a future: `fut` makes
 /// the source's future as well as polling it, since a method may panic before
 /// it returns one.
-fn contained_future<'a, T: ?Sized, R: Default>(
+pub(super) fn contained_future<'a, T: ?Sized, R: Default>(
     what: &'static str,
     name: &'a [u8],
     fut: impl std::future::Future<Output = R> + Send + 'a,

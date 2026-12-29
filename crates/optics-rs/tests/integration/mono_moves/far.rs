@@ -122,19 +122,31 @@ impl Scene {
         self.there(r, degrees);
     }
 
-    /// An energy typed as soon as the program shows something stays, and Put
-    /// moves there.
-    async fn an_energy_at_the_start(self, ports: [u16; 2]) {
+    /// The start has put its own energy over the one the records came up with. It
+    /// covers one typed before that, as in C, though a readback is shown.
+    async fn started_with_its_energy(&self, ports: [u16; 2]) -> Far {
         let far = self.started(ports).await;
         let r = &far.r;
-        r.until("a readback shown", |r| r.f(r.prog.e_rdbk) > 0.0)
-            .await;
+        r.until("the energy shown", |r| {
+            let at = r.f(r.prog.e_rdbk);
+            at > 0.0 && (r.f(r.prog.e) / at - 1.0).abs() < 1e-3
+        })
+        .await;
+        far
+    }
+
+    /// An energy typed as soon as the program shows its own stays, and Put
+    /// moves there.
+    async fn an_energy_at_the_start(self, ports: [u16; 2]) {
+        let far = self.started_with_its_energy(ports).await;
+        let r = &far.r;
         let mut typed = None;
-        for (later, e) in [(200, 11.8), (400, 11.9), (350, 12.0)] {
+        for (later, e) in [(0, 11.7), (200, 11.8), (400, 11.9), (350, 12.0)] {
             // not-a-wait: how far behind the start it is typed.
             task::sleep(Duration::from_millis(later)).await;
             if let Some(typed) = typed.replace(e) {
                 assert_eq!(r.f(r.prog.e), typed, "{}", r.shown());
+                assert_ne!(r.s(r.prog.msg1), LOST_LINE, "{}", r.shown());
             }
             r.put(r.prog.e, e).await;
         }
@@ -146,13 +158,8 @@ impl Scene {
 
     /// The start is no cut: Put behind the first energy shown moves.
     async fn a_put_at_the_start(self, ports: [u16; 2]) {
-        let far = self.started(ports).await;
+        let far = self.started_with_its_energy(ports).await;
         let r = &far.r;
-        r.until("the energy shown", |r| {
-            let at = r.f(r.prog.e_rdbk);
-            at > 0.0 && (r.f(r.prog.e) / at - 1.0).abs() < 1e-3
-        })
-        .await;
         self.request(r, 10.6).await;
         r.put(r.prog.put, 1.0).await;
         self.ends_there(r, 10.6).await;

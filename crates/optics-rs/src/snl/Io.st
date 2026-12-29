@@ -112,11 +112,23 @@ ASSIGN_MON_FLAG	(double,	airPath,"{P}airPath", airPath_mon)		/* Air path after i
 ASSIGN_MON_FLAG	(double,	Be,"{P}Be", Be_mon)						/* Be after ion chamber (inches) */
 ASSIGN_MON_FLAG	(double,	dEff,"{P}efficiency", dEff_mon)			/* Detector efficiency */
 ASSIGN_MON_FLAG	(short,		ArPcntr,"{P}ArPcntr", ArPcntr_mon)		/* using Argon Proportional counter */
+ASSIGN			(double,	eff_now,"{P}efficiency")				/* efficiency, changed by no event */
+ASSIGN			(short,		box_now,"{P}ArPcntr")
+ASSIGN			(double,	E_now,"{P}E_using")						/* E_using, changed by no event */
 
 char	new_msg[256];  
 double	updateRate;			/* delay time between forced updates */
 char	*SNLtaskName;
 short	Io_debug;
+double	ownEff;				/* the last efficiency this program put */
+double	ownTime;			/* its time, 0: not told yet */
+#define UNSENT	1
+#define SENT	2
+#define REFUSED	3
+int	owed;				/* Emono to E_using: UNSENT, SENT but not confirmed, REFUSED until
+						 * E_using can be read again, 0 when it has it */
+double	stood;				/* what E_using held before it was owed */
+double	given;				/* the energy last SENT */
 
 %% #include <stdlib.h>
 %% #include <math.h>
@@ -141,6 +153,83 @@ short	Io_debug;
 #define _KAPTON_	6
 #define _CO2_		7
 #define CMperINCH	2.54
+
+%{
+/* a time stamp in seconds */
+static double secs(epicsTimeStamp stamp)
+{
+	return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+}%
+
+/* Put the energy of the monochromator.
+ * C defect fixed: one put while E_using was away was lost.  It is put at the
+ * return, unless another energy has been typed by then. */
+void monoEnergy(void)
+{
+	if (owed) {
+		if (pvGet(E_now) == pvStatOK) {
+			owed = 0;
+			if (E_now == Emono) return;
+			if (E_now != stood && E_now != given &&
+				secs(pvTimeStamp(E_now)) != 0) return;	/* typed; 0: restarted */
+		} else if (pvStatus(E_now) == pvStatTIMEOUT) {
+			E_now = Emono;
+			return;
+		}
+	}
+	E_now = Emono;
+	if (pvPut(E_now) == pvStatOK) {
+		owed = SENT;
+		given = E_now;
+	} else {
+		owed = UNSENT;
+	}
+}
+
+void putEfficiency(double eff)
+{
+	dEff = eff;
+	ownEff = eff;
+	ownTime = 0;
+	eff_now = eff;
+	pvPut(eff_now);
+	if (pvGet(eff_now) == pvStatOK && eff_now == eff) ownTime = secs(pvTimeStamp(eff_now));
+}
+
+/* Serve the last put to the efficiency or the check box.  `box`: the event is
+ * the check box's.
+ * C defect fixed: the check box went first, and its efficiency took the place
+ * of one typed after the tick. */
+void efficiency(int box)
+{
+	double	typed;
+	double	ticked;
+	double	eff;
+	int		got;
+
+	/* C defect fixed: an event was lost when its record did not answer in
+	 * time.  One lost with its connection comes again. */
+	got = pvGet(eff_now);
+	if (got == pvStatTIMEOUT || pvGet(box_now) == pvStatTIMEOUT) {
+		if (box) efSet(ArPcntr_mon); else efSet(dEff_mon);
+		return;
+	}
+	typed = secs(pvTimeStamp(eff_now));
+	if (got != pvStatOK) typed = ownTime;		/* pvStatus would be its alarm */
+	else if (ownTime == 0 && eff_now == ownEff) ownTime = typed;
+	ticked = secs(pvTimeStamp(box_now));
+	/* C defect fixed: the event of the efficiency put for the check box comes
+	 * after the efClear that was to drop it, and turned the check box off again. */
+	if (typed != ownTime && (box ? typed > ticked : typed >= ticked)) {
+		PVPUT(ArPcntr,0)					/* set efficiency, turn off check box */
+	} else if (box_now && (box || typed != ownTime)) {
+		eff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
+		eff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
+		putEfficiency(eff);
+	}
+}
+
 /* 
  * state set:  ionChamber
  */
@@ -157,25 +246,9 @@ ss ionChamber {
 			IoDebug=Io_debug;
 			efClear(IoDebug_mon);
 			updateRate = 10.0;				/* forced update time in seconds */
-			pvGet(Emono);
-			pvGet(VperA);
-			pvGet(clock_rate);
-			pvGet(ticks);
-			pvGet(s2);
-			pvGet(s3);
-			pvGet(s4);
-			pvGet(s5);
-			pvGet(s6);
-			pvGet(s7);
-			pvGet(s8);
-			pvGet(s9);
-			pvGet(s10);
-			pvGet(s11);
-			pvGet(s12);
-			pvGet(s13);
-			pvGet(s14);
-			pvGet(s15);
-
+			/* C defect fixed: it asked the scaler and the monochromator here, and a
+			 * setting typed while one was silent was lost to the puts below.  The
+			 * program starts with the first event of each. */
 			PVPUT(icChannel,2)				/* likely scaler channel for ion chamber */
 			PVPUT(VperA,100000000.)			/* likely setting for current gain */
 			PVPUT(v2f,100000.)				/* for Nova V to F (Hz/V) */
@@ -192,15 +265,19 @@ ss ionChamber {
 			PVPUT(HePath,0.)				/* assume no air or He paths */
 			PVPUT(airPath,0.)
 			PVPUT(Be,0.)
-			PVPUT(dEff,1.)					/* assume NaI(Tl) */
+			/* C defect fixed: it cleared the events of the efficiency, the
+			 * check box and the monochromator after these puts, and with them
+			 * that of a change made meanwhile. */
+			efClear(ArPcntr_mon);
 			PVPUT(ArPcntr,0)
 			PVPUT(flux,0.)
 			PVPUT(ionPhotons,0.)
 			PVPUT(ionAbs,1.)
 			PVPUT(detector,0.)
 
-			PVPUT(E_using,Emono);
 			efClear(Emono_mon);
+			stood = E_using;
+			monoEnergy();
 			efClear(E_using_mon);
 			efClear(VperA_mon);
 			efClear(cnt_mon);
@@ -220,8 +297,10 @@ ss ionChamber {
 			efClear(HePath_mon);
 			efClear(airPath_mon);
 			efClear(Be_mon);
+
+			/* the last, as it can wait for its record */
 			efClear(dEff_mon);
-			efClear(ArPcntr_mon);
+			putEfficiency(1.);				/* assume NaI(Tl) */
 
 			DEBUG_PRINT(1, "init complete");
 		} state UpdateDisplay				/* update display */
@@ -241,14 +320,15 @@ ss ionChamber {
 			DEBUG_PRINT(1, "monochromator energy (pretend) changed");
 			pvGet(E_using);
 			efClear(E_using_mon);
+			if (!owed) stood = E_using;
 		} state UpdateDisplay
 
 		when (efTestAndClear(Emono_mon)) {
 			DEBUG_PRINT(2, "monochromator (actual) changed");
-			pvGet(Emono);
-			PVPUT(E_using,Emono);
+			/* C defect fixed: it cleared Emono_mon behind this put, and stayed
+			 * at the old energy when the monochromator had moved on. */
+			monoEnergy();
 			efClear(E_using_mon);
-			efClear(Emono_mon);
 		} state UpdateDisplay
 
 		when (efTestAndClear(VperA_mon)) {
@@ -258,24 +338,14 @@ ss ionChamber {
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
-		when (efTestAndClear(ArPcntr_mon)) {
-			pvGet(ArPcntr);
-			efClear(ArPcntr_mon);
-			if (ArPcntr) {
-				dEff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
-				dEff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
-				pvPut(dEff);
-				efClear(dEff_mon);
-			}
+		when (pvConnected(box_now) && efTestAndClear(ArPcntr_mon)) {
+			efficiency(1);
 			sprintf(new_msg, "changed, ArPcntr=%d,  set dEff = %g", ArPcntr,dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
-		when (efTestAndClear(dEff_mon)) {
-			pvGet(dEff);
-			PVPUT(ArPcntr,0)										/* set efficiency, turn off check box */
-			efClear(ArPcntr_mon);
-			efClear(dEff_mon);
+		when (pvConnected(eff_now) && efTestAndClear(dEff_mon)) {
+			efficiency(0);
 			sprintf(new_msg, "changed, dEff=%g", dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
@@ -335,6 +405,12 @@ ss ionChamber {
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
+		/* Behind the events a silent E_using would hold up. */
+		when (owed == UNSENT && pvConnected(E_now)) {
+			monoEnergy();
+			efClear(E_using_mon);
+		} state UpdateDisplay
+
 		when (efTestAndClear(cnt_mon) || efTestAndClear(ticks_mon)) {
 			efClear(cnt_mon);
 			efClear(ticks_mon);
@@ -350,8 +426,16 @@ ss ionChamber {
 
 	state UpdateDisplay {
 		when() {
-			pvGet(E_using);
 			efClear(E_using_mon);
+			if (pvGet(E_now) != pvStatOK) {
+				if (owed) owed = pvStatus(E_now) == pvStatERROR ? REFUSED : UNSENT;
+			} else if (owed == REFUSED) {
+				owed = UNSENT;
+			} else if (owed != UNSENT) {
+				owed = 0;
+				stood = given = E_now;
+			}
+			E_using = E_now;
 			EvalFlux(activeLen,deadFront,deadRear,HePath,airPath,Be,E_using);
 			if (icChannel==2) { pvGet(nm2); PVPUTSTR(icName,nm2) }
 			if (icChannel==3) { pvGet(nm3); PVPUTSTR(icName,nm3) }

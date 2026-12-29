@@ -4,6 +4,8 @@
 //! of its own through `own_process::rerun_with_env`. Helpers several modules
 //! share are declared once below.
 
+mod c_axis;
+mod cut_line;
 mod guarded_motor;
 mod hsc1_mock;
 #[path = "hsc1_mock/rig.rs"]
@@ -27,6 +29,7 @@ mod mono_moves;
 mod nomod_fields_refused_by_the_gate;
 mod one_declaration_per_record_type;
 mod orient_reads_monitor_vars;
+mod other_ioc;
 mod pf4_runs_the_c_states;
 mod record_seam_gate;
 mod shipped_soft_motors_have_their_device;

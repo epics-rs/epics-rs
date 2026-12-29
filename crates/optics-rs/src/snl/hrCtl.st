@@ -60,6 +60,8 @@ monitor opAck;
 short   putVals; 
 assign  putVals to "{P}HR{N}_PutBO";
 monitor putVals;
+short   putCleared;
+assign  putCleared to "{P}HR{N}_PutBO";
 
 short   autoMode;
 assign  autoMode to "{P}HR{N}_ModeBO";
@@ -1607,6 +1609,7 @@ ss hr_Ctl
 
 		when (1) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: NOT putting to motors\n");
+			TAKEN_WITH_PUT;
 		} state waitForCmndEnter
 	}
 

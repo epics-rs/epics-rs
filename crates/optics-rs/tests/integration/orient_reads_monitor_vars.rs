@@ -1291,11 +1291,12 @@ async fn a_live_put_with_a_bad_matrix_completes() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let (ioc, db, _orient) = boot().await;
+    let (ioc, db, running) = boot().await;
     post(&db, &[(format!("{P}K2"), EpicsValue::Double(0.0))]);
     post(&db, &[(format!("{P}OMTX_Calc"), EpicsValue::Enum(1))]);
     wait_for(&ioc, &format!("{P}OMTX_state"), 2.0).await;
     for (field, v) in [("H", 4.0), ("TTH", 4.0), ("a", 0.0), ("L", 1.0)] {
+        pass_ended(&running).await;
         assert!(put_completes(&db, field, v, FACT_BUDGET).await, "{field}");
         assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0, "{field}");
     }

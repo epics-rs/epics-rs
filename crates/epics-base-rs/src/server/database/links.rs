@@ -9651,17 +9651,17 @@ mod a_dropped_link_takes_no_late_open {
                 })
             });
             is_publishing.recv().unwrap();
+            let begun = || cell.begun.load(std::sync::atomic::Ordering::SeqCst);
+            let before = begun();
             let put = threads.spawn(|| first.finish(&db, b"R"));
             let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            let mut refused = 0;
-            while refused < 10_000 && std::time::Instant::now() < deadline {
-                let free = rec.lock_record().try_acquire().is_some();
-                refused = if free { 0 } else { refused + 1 };
+            while begun() == before && std::time::Instant::now() < deadline {
                 std::thread::yield_now();
             }
+            let held = begun() > before && rec.lock_record().try_acquire().is_none();
             drop(publish);
             put.join().unwrap();
-            refused == 10_000
+            held
         });
         assert!(held, "the edge waits with the record held");
         store("B CP").finish(&db, b"R");

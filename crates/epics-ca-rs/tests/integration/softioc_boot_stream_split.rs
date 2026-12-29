@@ -59,12 +59,8 @@ fn boot(db: &std::path::Path, port: u16) -> Option<(String, String)> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn softioc-rs");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"iocInit\nexit\n")
-        .unwrap();
+    // An IOC that lost its port is gone before it reads; `stderr` says so.
+    let _ = child.stdin.take().unwrap().write_all(b"iocInit\nexit\n");
     let out = child.wait_with_output().expect("softioc-rs output");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();

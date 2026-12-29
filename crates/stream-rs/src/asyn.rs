@@ -509,13 +509,6 @@ impl Inner {
         self.client.upgrade()
     }
 
-    /// The record has input to take which C's driver's thread, being this
-    /// one, has waited for it to take: what comes next is
-    /// [`Self::behind_input`]. Not where this thread is giving it some.
-    fn heard(&self) -> bool {
-        self.state.lock().heard() && self.client().is_some_and(|c| !c.in_entry())
-    }
-
     /// `f` on the state while `run` goes on, nothing once it has ended.
     fn current<R>(&self, run: u64, f: impl FnOnce(&mut State) -> R) -> Option<R> {
         let mut state = self.state.lock();
@@ -524,8 +517,18 @@ impl Inner {
 
     /// The wait that a request of `run` calls back for, and how it stands. A
     /// wait whose own request is still queued gets no other's callback.
-    fn asked(&self, run: u64) -> Option<(IoAction, u64, Wait)> {
-        let asked = self.current(run, |state| (state.io_action, state.waits, state.wait))?;
+    ///
+    /// The last tells that the record has input to take which C's driver's
+    /// thread, being this one, has waited for it to take: what comes next is
+    /// [`Self::behind_input`]. Not where this thread is giving it some. That
+    /// input may have closed the wait only to open it again, so one look tells
+    /// both.
+    fn asked(&self, run: u64) -> Option<(IoAction, u64, Wait, bool)> {
+        let elsewhere = self.client().is_some_and(|c| !c.in_entry());
+        let asked = self.current(run, |state| {
+            let heard = elsewhere && state.heard();
+            (state.io_action, state.waits, state.wait, heard)
+        })?;
         (!self.cell().is_queued()).then_some(asked)
     }
 
@@ -2343,10 +2346,10 @@ impl Inner {
 
     /// `handleRequest()`: the `pasynUser`'s `processUser`.
     fn handle_request(self: &Arc<Self>, run: u64, port: &mut dyn PortCalls) {
-        let Some((io_action, wait, stands)) = self.asked(run) else {
+        let Some((io_action, wait, stands, heard)) = self.asked(run) else {
             return;
         };
-        if (stands == Wait::Closed || io_action.is_read()) && self.heard() {
+        if (stands == Wait::Closed || io_action.is_read()) && heard {
             return self.behind_input(move |me, _| me.read_on(wait));
         }
         if stands == Wait::Closed || io_action == IoAction::ReceiveEvent {
@@ -2443,7 +2446,7 @@ impl Inner {
 
     /// `handleTimeout()`: the `pasynUser`'s `timeoutUser`.
     fn handle_timeout(self: &Arc<Self>, run: u64) {
-        let Some((io_action, wait, stands)) = self.asked(run) else {
+        let Some((io_action, wait, stands, _)) = self.asked(run) else {
             return;
         };
         debug!(format!(
@@ -3140,6 +3143,8 @@ mod tests {
         has_terminator: bool,
         /// Runs once as a driver's callback asks for the terminator.
         asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Runs once as the record takes input.
+        takes: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Reads {
@@ -3152,6 +3157,7 @@ mod tests {
                 hears_end: false,
                 has_terminator: false,
                 asked: Mutex::default(),
+                takes: Mutex::default(),
             };
             (Arc::new(reads), ended)
         }
@@ -3166,6 +3172,8 @@ mod tests {
         }
         fn read_callback(&self, status: StreamIoStatus, _: ReadInput<'_>) -> isize {
             let _ = self.ends.lock().send(status);
+            let takes = self.takes.lock().take();
+            takes.into_iter().for_each(|takes| takes());
             -isize::from(status == StreamIoStatus::StreamIoSuccess)
         }
         fn keeps_old_input(&self) -> bool {
@@ -3525,6 +3533,68 @@ mod tests {
             };
             inner.handle_request(run, &mut NotItsTurn);
         });
+    }
+
+    /// The read of an `in` comes to its turn as the record takes the beginning
+    /// of a line, and goes on as the record is done with it.
+    #[test]
+    fn a_read_whose_turn_comes_as_a_line_begins_reads_its_rest() {
+        let port = "TURN_AS_BEGUN";
+        let handle = connected_port(port, |mut base| {
+            base.octet_interrupt_process = true;
+            Pieces {
+                base,
+                pieces: ["7\n"].into(),
+            }
+        });
+        let (go, gate) = mpsc::channel();
+        let keeps = handle.new_cell(Arc::new(Keeps(Mutex::new(gate))));
+        let first = AsynUser::new(0).with_priority(QueuePriority::High);
+        handle.queue_request(&keeps, &first).unwrap();
+
+        let (mut reads, ended) = Reads::new();
+        // so its driver's callback asks nothing of the port, which is held
+        Arc::get_mut(&mut reads).unwrap().has_terminator = true;
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
+        });
+        assert!(inner.connect_to_bus(port, 0));
+        assert!(inner.supports_async_read());
+        assert!(inner.read_request(1_000_000, 1_000_000, 0, IoAction::Read, |_| ()));
+        inner.intr_callback_octet(&InterruptValue {
+            value: ParamValue::Octet(b"4".as_slice().into()),
+            ..Default::default()
+        });
+        *reads.takes.lock() = Some(Box::new(move || {
+            go.send(()).unwrap();
+            // not-a-wait: the read comes to the lock held below
+            std::thread::sleep(Duration::from_millis(50));
+        }));
+        let next = || reads.behind.lock().pop();
+        let done = || {
+            // refused, but behind the read
+            let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+            let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+        };
+        let mut begins = next().unwrap();
+        {
+            let _requests = inner.bound.get().unwrap().requests.lock();
+            while begins.run() {}
+            drop(begins);
+        }
+        // that it goes on, and what it reads
+        for _ in 0..2 {
+            done();
+            while let Some(mut callback) = next() {
+                while callback.run() {}
+            }
+        }
+        let ends: Vec<_> = ended.try_iter().collect();
+        assert_eq!(
+            ends,
+            [StreamIoStatus::StreamIoSuccess, StreamIoStatus::StreamIoEnd]
+        );
     }
 
     #[test]

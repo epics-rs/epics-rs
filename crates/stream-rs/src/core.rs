@@ -484,10 +484,6 @@ struct Aside {
     since: Instant,
     /// The line begun last there, whose rest is skipped.
     cut: Option<CutLine>,
-    /// A silence longer than `ReadTimeout` came behind the line begun last
-    /// there, so an empty line may be an answer. An end that the port calls
-    /// back alone is still that line's.
-    apart: bool,
 }
 
 impl Aside {
@@ -496,7 +492,6 @@ impl Aside {
             inputs: InputBehind::default(),
             since: Instant::now(),
             cut: None,
-            apart: false,
         }
     }
 }
@@ -3040,17 +3035,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         !self.is_whole() && self.whole_lines(&input) < input.length()
     }
 
-    /// An empty line is the end of the line begun aside, no answer: no silence
-    /// was between, and the `in` that waits has not asked for one.
-    fn goes_on_aside(&self) -> bool {
-        let apart = self
-            .aside
-            .borrow()
-            .as_ref()
-            .is_some_and(|aside| aside.apart);
-        !apart && !self.asks_for_an_end() && self.has_begun_aside()
-    }
-
     /// The `in` that waits reads an empty line and nothing else.
     fn asks_for_an_end(&self) -> bool {
         let code = self.code.borrow();
@@ -3496,16 +3480,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         })
     }
 
-    /// The port called back with an end alone: takes it as the late end of the
-    /// line begun last aside when a silence was between, or tells whether it
-    /// is input of the run. A read of the run's own still brings it an empty
-    /// answer.
+    /// The port called back with an end alone: takes it as the end of the line
+    /// begun last aside, or tells whether it is input of the run. A read of
+    /// the run's own still brings it an empty answer.
     fn hears_end(&self) -> bool {
         if self.is_silent() {
             self.end_cut_line();
         }
         let begun = self.is_all_aside() && self.has_begun_aside();
-        if begun && !self.goes_on_aside() && !self.asks_for_an_end() {
+        if begun && !self.asks_for_an_end() {
             self.leave_to_record(StreamIoStatus::StreamIoEnd, ReadInput::Bytes(&[]));
             return false;
         }
@@ -3518,16 +3501,17 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// A silence is over: whether it ends a line cut. One begun that is aside
-    /// goes on, as its rest may have waited in the port, but stands `apart`.
-    /// With newer input kept, the silence is not behind what is aside.
+    /// goes on, as its rest may have waited in the port. With newer input
+    /// kept, the silence is not behind what is aside.
     fn end_cut_line(&self) -> bool {
-        let ends = self.timeout_ends_input();
-        let mut cut = ends && self.cut_line.take().is_some();
+        if !self.timeout_ends_input() {
+            return false;
+        }
+        let mut cut = self.cut_line.take().is_some();
         if self.is_all_aside()
             && let Some(aside) = &mut *self.aside.borrow_mut()
         {
-            aside.apart = true;
-            cut |= ends && aside.cut.take().is_some();
+            cut |= aside.cut.take().is_some();
         }
         cut
     }
@@ -3654,18 +3638,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.next_input();
     }
 
-    fn stands_apart(&self, apart: bool) {
-        if let Some(aside) = &mut *self.aside.borrow_mut() {
-            aside.apart = apart;
-        }
-    }
-
     /// `input` came behind all that is aside, and goes on with a line begun
     /// there.
     fn add_aside(&self, mut input: KeptInput) {
-        if input.buffer.is_set() {
-            self.stands_apart(false);
-        }
         self.at_aside(|| {
             let cut = self.cut_line.borrow().is_some();
             if input.lost {
@@ -3721,7 +3696,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             && cut.is_some()
         {
             aside.cut = cut;
-            aside.apart = false;
         }
     }
 
@@ -3733,7 +3707,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// `input` came behind what is aside and is no answer to the `@init`.
     fn leave_to_record(&self, status: StreamIoStatus, input: ReadInput<'_>) {
-        self.stands_apart(false);
         self.at_aside(|| {
             if let Some(rest) = self.behind_cut_line(status, input) {
                 self.keep_early_input(status, rest.size(), rest.bytes());
@@ -3769,7 +3742,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             mut inputs,
             since,
             cut,
-            ..
         }) = self.aside.take()
         else {
             return;
@@ -4082,8 +4054,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if self.aside.borrow().is_some() && before_output
             || size == 0
                 && arrived == StreamIoStatus::StreamIoEnd
+                && !waits
                 && self.is_all_aside()
-                && (self.goes_on_aside() || !waits && self.has_begun_aside())
+                && self.has_begun_aside()
         {
             self.leave_kept();
             self.leave_to_record(arrived, given);
@@ -4261,11 +4234,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             .filter(|terminator| self.first_line(terminator, whole.text).is_some());
         let (found, mut refused) = match &terminator {
             Some(terminator) => self.find_input(terminator, whole, &mut look_far(whole.text)),
-            None => {
-                let ends = whole.text == 0 && self.goes_on_aside();
-                let found = !ends && self.is_input(&[], whole);
-                (found, StreamBuffer::new())
-            }
+            None => (self.is_input(&[], whole), StreamBuffer::new()),
         };
         self.ages.borrow_mut().take_off(refused.length());
         if !found {
@@ -4381,17 +4350,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let mut skipped = StreamBuffer::new();
         // what is left at the last line an input can begin with
         let mut last = None;
-        let first = self.first_line(terminator, whole.text);
-        let mut ends = first.is_some_and(|line| line.text == 0) && self.goes_on_aside();
-        if !ends && !self.rest.get() && self.is_one_input(terminator, spelt, whole) {
+        if !self.rest.get() && self.is_one_input(terminator, spelt, whole) {
             return (true, skipped);
         }
         loop {
-            let begins = match std::mem::take(&mut ends) {
-                true => Begins::Other { over: false },
-                false => self.begins_with(terminator, spelt, left, far),
-            };
-            match begins {
+            match self.begins_with(terminator, spelt, left, far) {
                 Begins::Input => return (true, skipped),
                 Begins::Other { over: true } if last.is_none() => {
                     let input = self.input_buffer.borrow();

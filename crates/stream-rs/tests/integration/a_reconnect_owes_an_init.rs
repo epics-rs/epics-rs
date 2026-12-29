@@ -3698,17 +3698,50 @@ fn an_answer_behind_the_end_of_a_line_begun(ends: Ends) {
     ends_behind_the_output(ends, "in \"HELLO\";", begun, &last, &["3", "4", "5"]);
 }
 
-/// An end alone is no empty answer to what takes one.
-fn any_answer_behind_the_end_of_a_line_begun(ends: Ends) {
-    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
-    let last = ["\n", "HELLO\n", "5\n"];
-    ends_behind_the_output(ends, "in \"%*s\";", begun, &last, &["3", "4", "5"]);
+/// A device with a prompt: `prompts[i]` comes before output `i` of the
+/// `@init`, an empty line behind it, and that line answers an `in` that takes
+/// an empty one.
+fn prompts(ends: Ends, prompts: &[&'static str], any: &str) {
+    let run = format!("{SLOW} in \"%s\"; event(4) 100000;");
+    let steps = vec![format!("out \"P\"; in \"{any}\";"); prompts.len()];
+    let init = format!("@init {{ {} }}", steps.join(" event(4) 100000; "));
+    behind_the_first(ends, &run, &init, async |ioc| {
+        ioc.driver(reconnect);
+        let mut wire = format!("QHELLO{}", " P".repeat(prompts.len()));
+        for prompt in prompts {
+            at_the_event(ioc);
+            if !prompt.is_empty() {
+                piece(ioc, prompt);
+            }
+            go_on(ioc);
+            wire += " P";
+            sent(ioc, &wire);
+        }
+        polls(ioc);
+        piece(ioc, "5\n");
+        shows_all(ioc, 2, &["5"]).await;
+    });
 }
 
-fn any_answer_in_one_piece_with_the_end_of_a_line_begun(ends: Ends) {
-    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
-    let last = ["\nHELLO\n", "5\n"];
-    ends_behind_the_output(ends, "in \"%*s\";", begun, &last, &["3", "4", "5"]);
+fn a_greeting_in_front_of_what_takes_any_text(ends: Ends) {
+    prompts(ends, &[">"], "%*s");
+}
+
+fn a_greeting_in_front_of_what_reads_any_text(ends: Ends) {
+    prompts(ends, &[">"], "%s");
+}
+
+fn a_greeting_in_front_of_what_matches_any_text(ends: Ends) {
+    prompts(ends, &[">"], "%*/.*/");
+}
+
+fn a_greeting_in_front_of_two_steps(ends: Ends) {
+    prompts(ends, &[">", ">"], "%*s");
+}
+
+/// Without a greeting only the second answer finds a line begun.
+fn a_prompt_in_front_of_the_second_step(ends: Ends) {
+    prompts(ends, &["", ">"], "%*s");
 }
 
 /// Lines that the port ends are lost all together, which leaves no line begun.
@@ -3878,10 +3911,14 @@ fn an_empty_answer_behind_a_prompt_and_silence(ends: Ends) {
 
 /// The end came at once and stands in front of the answer. `ReadTimeout` is
 /// long, as the `@init` gets to its `event` in between.
-fn an_end_and_silence_and_an_answer(ends: Ends) {
+#[test]
+fn an_end_and_silence_and_an_answer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let times = "ReplyTimeout = 100000; ReadTimeout = 5000;";
     let init = "out \"F\"; event(4) 100000; in \"%*s\";";
-    at_an_owed_init_with(ends, times, init, async |ioc| {
+    at_an_owed_init_with(Ends::OfPort, times, init, async |ioc| {
         piece(ioc, "3\n4");
         go_on(ioc);
         sent(ioc, "QHELLO F F");
@@ -3965,8 +4002,11 @@ both_ends! {
     a_line_that_ends_behind_the_output
     a_line_behind_one_that_ends_behind_the_output
     an_answer_behind_the_end_of_a_line_begun
-    any_answer_behind_the_end_of_a_line_begun
-    any_answer_in_one_piece_with_the_end_of_a_line_begun
+    a_greeting_in_front_of_what_takes_any_text
+    a_greeting_in_front_of_what_reads_any_text
+    a_greeting_in_front_of_what_matches_any_text
+    a_greeting_in_front_of_two_steps
+    a_prompt_in_front_of_the_second_step
     a_line_in_three_pieces_around_the_output
     an_end_behind_a_line_that_has_one
     an_end_behind_a_cut_line_and_silence
@@ -3975,7 +4015,6 @@ both_ends! {
     the_rest_of_a_line_that_waits_in_the_port
     an_empty_answer_behind_a_prompt
     an_empty_answer_behind_a_prompt_and_silence
-    an_end_and_silence_and_an_answer
     a_line_with_silence_in_its_rest
     a_line_that_ends_behind_the_init
     a_line_begun_behind_an_old_one

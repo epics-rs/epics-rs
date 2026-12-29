@@ -337,6 +337,11 @@ fn a_request_made_before_the_bits_come_is_served() {
         let relay = CaRelay::start(way, server);
         relay.cut();
         let (here, task) = start(&(index(3) + GAIN)).await;
+        let lost = || {
+            let stats = seq_gather_stats();
+            stats.n_chans - stats.n_conn == 4 && seq_current_state(task) == Some("idle")
+        };
+        eventually("all but the bits", lost).await;
         // not-a-wait: past the program's first look at the index
         sleep(Duration::from_secs(1)).await;
         ask(&here, 12).await;
@@ -347,10 +352,6 @@ fn a_request_made_before_the_bits_come_is_served() {
         // As in C, a bit that is there already is put as well.
         eventually("four puts", || number(&there, "T:puts") == 4.0).await;
 
-        let lost = || {
-            let stats = seq_gather_stats();
-            stats.n_chans - stats.n_conn == 4 && seq_current_state(task) == Some("idle")
-        };
         relay.cut();
         eventually("the loss", lost).await;
         ask(&here, 9).await;

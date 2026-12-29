@@ -709,6 +709,20 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// Whether our way out prints `line` for a wait past one second. On a loaded
+/// machine any program of ours may print it, so a test that compares all a
+/// program prints leaves it out. What the way out gives up on it says in
+/// another line.
+pub fn is_exit_wait(line: &str) -> bool {
+    line.starts_with("exit: waiting for ")
+}
+
+/// `text` without its lines that are [`is_exit_wait`].
+pub fn without_exit_waits(text: &str) -> String {
+    let lines = text.split_inclusive('\n');
+    lines.filter(|line| !is_exit_wait(line)).collect()
+}
+
 fn on_loopback(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     for key in replaced_by_loopback() {

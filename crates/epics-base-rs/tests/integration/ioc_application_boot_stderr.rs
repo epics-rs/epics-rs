@@ -23,7 +23,7 @@ async fn boot_stderr_is_what_softioc_prints() {
     let stderr = err_sink.finish();
     ran.expect("the IOC booted");
     assert_eq!(
-        stderr,
+        own_process::without_exit_waits(&stderr),
         "Starting iocInit\niocRun: All initialization complete\n"
     );
 }

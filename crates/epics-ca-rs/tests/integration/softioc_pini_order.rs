@@ -91,6 +91,7 @@ fn pini_passes_bracket_every_run_and_pause_line_as_in_soft_ioc() {
     let (server, seen): (Vec<&str>, Vec<&str>) = stderr
         .lines()
         .filter_map(normalized)
+        .filter(|line| !own_process::is_exit_wait(line))
         .partition(|line| line.starts_with("CA server: UDP search on port "));
     assert_eq!(server.len(), 1, "{stderr}");
     assert_eq!(

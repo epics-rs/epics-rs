@@ -131,7 +131,9 @@ fn a_warning_is_on_stderr_and_a_client_that_only_leaves_is_not() {
         "{}",
         warned.err
     );
-    assert_eq!(without_ports(&rest.concat()), without_ports(&quiet.err));
+    let [rest, quiet_err] =
+        [&rest.concat(), &quiet.err].map(|err| own_process::without_exit_waits(err));
+    assert_eq!(without_ports(&rest), without_ports(&quiet_err));
     assert_eq!(warned.out, quiet.out);
     for level in ["INFO", "WARN", "ERROR"] {
         assert!(!quiet.err.contains(level), "{}", quiet.err);

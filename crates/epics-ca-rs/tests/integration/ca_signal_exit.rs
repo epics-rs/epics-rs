@@ -1957,7 +1957,10 @@ mod with_a_save_under_way {
     fn check_past_the_limit(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
         let held_for = exit::CALL_LIMIT + Duration::from_secs(2);
         let printed = check_held(test, end, ended_by, held_for);
-        let waits: Vec<_> = (printed.iter().filter(|l| l.contains("waiting for"))).collect();
+        // A thread that ends late on a loaded machine is not the save.
+        let waits: Vec<_> = (printed.iter())
+            .filter(|l| l.contains("waiting for") && !l.starts_with("exit: waiting for thread '"))
+            .collect();
         assert!(!waits.is_empty(), "{printed:?}");
         for wait in waits {
             assert!(

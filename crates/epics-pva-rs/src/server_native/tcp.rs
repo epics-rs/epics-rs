@@ -28987,12 +28987,43 @@ mod reply_order_tests {
         }
     }
 
+    /// A connection that takes as many bytes as there is room for.
+    struct Pipe<'a>(&'a std::cell::Cell<usize>);
+
+    impl tokio::io::AsyncWrite for Pipe<'_> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let taken = self.0.get().min(buf.len());
+            self.0.set(self.0.get() - taken);
+            match taken {
+                0 => std::task::Poll::Pending,
+                _ => std::task::Poll::Ready(Ok(taken)),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     /// On a slow line each large update takes long: an answer given while one is
     /// written waits for that one alone, unless the client may have most of it
     /// already, however much of a reply behind it is still to be written.
     #[epics_macros_rs::epics_test]
     async fn an_answer_given_while_a_large_update_is_written_waits_for_no_other() {
-        use tokio::io::AsyncReadExt;
         let bound = UPDATES_AHEAD_BYTES as usize;
         for (size, reply, written, expected) in [
             (8 * bound, 0, 1, [9, 2, 3]),
@@ -29016,13 +29047,14 @@ mod reply_order_tests {
                 wire.tx.tx.send(vec![0; reply]).await.unwrap();
             }
             wire.queues.fill(None, &mut batch).await;
-            let (mut near, mut far) = tokio::io::duplex(written);
-            let mut write = Box::pin(batch.write_to(&mut near, None));
+            let room = std::cell::Cell::new(written);
+            let mut pipe = Pipe(&room);
+            let mut write = Box::pin(batch.write_to(&mut pipe, None));
             assert!(polled(write.as_mut()).is_pending());
             let _end = wire.put(9);
-            let mut read = vec![0; size + reply];
-            let (sent, _) = tokio::join!(write, far.read_exact(&mut read));
-            assert_eq!(sent.expect("no stall").expect("an open pipe"), read.len());
+            room.set(usize::MAX);
+            let sent = write.await.expect("no stall").expect("an open pipe");
+            assert_eq!(sent, size + reply);
             let row = format!("{written} of {size} and {reply}");
             assert_eq!(wire.written(3).await, expected, "{row}");
         }
@@ -29032,7 +29064,6 @@ mod reply_order_tests {
     /// waits for as much of small ones as any.
     #[epics_macros_rs::epics_test]
     async fn a_large_update_leaves_the_small_ones_their_bytes() {
-        use tokio::io::AsyncReadExt;
         let bound = UPDATES_AHEAD_BYTES as usize;
         for is_written in [false, true] {
             for (second, expected) in [
@@ -29050,14 +29081,15 @@ mod reply_order_tests {
                     wire.queues.subscribers.take_turns().await;
                     wire.queues.fill(None, &mut batch).await;
                 }
-                let (mut near, mut far) = tokio::io::duplex(1);
-                let mut write = Box::pin(batch.write_to(&mut near, None));
+                let room = std::cell::Cell::new(1);
+                let mut pipe = Pipe(&room);
+                let mut write = Box::pin(batch.write_to(&mut pipe, None));
                 assert_eq!(polled(write.as_mut()).is_pending(), is_written);
                 let _end = wire.put(9);
                 if is_written {
-                    let mut read = vec![0; 2 * bound];
-                    let (sent, _) = tokio::join!(write, far.read_exact(&mut read));
-                    assert_eq!(sent.expect("no stall").expect("an open pipe"), read.len());
+                    room.set(usize::MAX);
+                    let sent = write.await.expect("no stall").expect("an open pipe");
+                    assert_eq!(sent, 2 * bound);
                 } else {
                     assert_eq!(wire.one().await, [1]);
                 }

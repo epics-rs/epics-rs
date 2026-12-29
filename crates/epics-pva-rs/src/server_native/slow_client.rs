@@ -14,7 +14,9 @@ use fact_budget::FACT_BUDGET;
 use super::blocking::tests::isolated_config;
 use super::crossed_exec::op;
 use super::read_race::{Client, nt_scalar, op_reply};
-use super::source::{ChannelSource, DynSource, MonitorStream, OpError};
+use super::source::{
+    ChannelContext, ChannelControl, ChannelSource, DynSource, MonitorStream, OpError,
+};
 use super::{PvaServerConfig, SharedPV, SharedSource};
 use crate::codec::PvaCodec;
 use crate::proto::{ByteOrder, Command, PvaHeader};
@@ -594,6 +596,330 @@ fn a_get_has_its_turn_beside_answers_that_keep_coming<S>(
     }
 }
 
+/// Images on `dut` at once and on `late` once `gate` has a permit, and `knob`, a
+/// number.
+struct Gated {
+    told: parking_lot::Mutex<Sender<Told>>,
+    gate: ::tokio::sync::Semaphore,
+    late: parking_lot::Mutex<Option<ChannelControl>>,
+    updates: parking_lot::Mutex<Option<::tokio::sync::mpsc::Receiver<PvField>>>,
+}
+
+#[derive(PartialEq)]
+enum Told {
+    Late,
+    KnobPut,
+}
+
+/// What `late` answers to [`Late::ask`]; its PUT reads what it changes.
+const LATE_ANSWERS: usize = 5;
+
+impl Gated {
+    async fn pass(&self, name: &[u8], told: Told) {
+        if name == b"late" {
+            drop(self.gate.acquire().await);
+            let _ = self.told.lock().send(Told::Late);
+        } else if told == Told::KnobPut {
+            let _ = self.told.lock().send(told);
+        }
+    }
+
+    fn open(&self) {
+        self.gate.add_permits(1);
+    }
+
+    fn value(name: &[u8]) -> (FieldDesc, PvField) {
+        if name == b"knob" {
+            let value = nt_scalar(0.0);
+            (value.descriptor(), value)
+        } else {
+            image()
+        }
+    }
+}
+
+impl ChannelSource for Gated {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        Vec::new()
+    }
+    async fn has_pv(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
+        Some(Self::value(name).0)
+    }
+    async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+        self.pass(name, Told::Late).await;
+        Some(Self::value(name).1)
+    }
+    async fn put_value(&self, name: &[u8], _: PvField) -> Result<(), OpError> {
+        self.pass(name, Told::KnobPut).await;
+        Ok(())
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+        self.updates.lock().take().map(Into::into)
+    }
+    async fn rpc(&self, name: &[u8], _: FieldDesc, _: PvField) -> Result<RpcReply, OpError> {
+        self.pass(name, Told::Late).await;
+        let (desc, value) = image();
+        Ok(RpcReply::Value(desc, value))
+    }
+    fn notify_channel_open(&self, name: &[u8], _: &ChannelContext, channel: &ChannelControl) {
+        if name == b"late" {
+            *self.late.lock() = Some(channel.clone());
+        }
+    }
+}
+
+/// A client of [`Gated`] that reads nothing unless told to.
+struct Late<S> {
+    _server: S,
+    source: Arc<Gated>,
+    told: Receiver<Told>,
+    client: Client,
+    late: u32,
+    knob: u32,
+}
+
+const LATE_CID: u32 = 2;
+const READBACK: u32 = 10;
+const LATE_PUT: u32 = 11;
+const RPC: u32 = 12;
+const KNOB_PUTS: [u32; 2] = [13, 14];
+
+impl<S> Late<S> {
+    /// With its ops open.
+    fn start(
+        serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+        updates: Option<::tokio::sync::mpsc::Receiver<PvField>>,
+    ) -> Self {
+        let (tell, told) = channel();
+        let source = Arc::new(Gated {
+            told: parking_lot::Mutex::new(tell),
+            gate: ::tokio::sync::Semaphore::new(0),
+            late: Default::default(),
+            updates: parking_lot::Mutex::new(updates),
+        });
+        let (server, addr) = serve(source.clone(), isolated_config(), Some(4096));
+        let mut client = Client::connect_small(addr);
+        let (late, knob) = (client.create(LATE_CID, "late"), client.create(3, "knob"));
+        let request = build_pv_request_value_only(false);
+        for (sid, ioid) in [
+            (late, READBACK),
+            (late, LATE_PUT),
+            (knob, KNOB_PUTS[0]),
+            (knob, KNOB_PUTS[1]),
+        ] {
+            client.send(&PvaCodec::new().build_put_init(sid, ioid, &request));
+            assert!(op_reply(&client.reply(Command::Put)).2);
+        }
+        client.send(&op(Command::Rpc, late, RPC, 0x08, &[&request]));
+        assert!(op_reply(&client.reply(Command::Rpc)).2);
+        open_gets(&mut client, late, GET..GET + 1);
+        let dut = client.sid;
+        open_gets(&mut client, dut, ASKED..ASKED + MORE);
+        Late {
+            _server: server,
+            source,
+            told,
+            client,
+            late,
+            knob,
+        }
+    }
+
+    /// One op of each kind on `late`.
+    fn ask(&mut self) {
+        let (codec, late) = (PvaCodec::new(), self.late);
+        let request = build_pv_request_value_only(false);
+        self.client.send(&codec.build_get(late, GET));
+        self.client.send(&codec.build_put_get(late, READBACK));
+        self.client
+            .send(&codec.build_put(late, LATE_PUT, &[1, 0b10, 0]));
+        self.client
+            .send(&op(Command::Rpc, late, RPC, 0, &[&request]));
+    }
+
+    /// GETs of the other image, more than the server has room for.
+    fn fill_line(&mut self) {
+        for ioid in ASKED..ASKED + MORE {
+            let get = PvaCodec::new().build_get(self.client.sid, ioid);
+            self.client.send(&get);
+        }
+        self.put(KNOB_PUTS[0]);
+    }
+
+    fn put(&mut self, ioid: u32) {
+        let value = [1, 0b10, 0, 0, 0, 0, 0, 0, 0, 0];
+        let put = PvaCodec::new().build_put(self.knob, ioid, &value);
+        self.client.send(&put);
+    }
+
+    fn wait_for(&self, what: Told, times: usize) {
+        for _ in 0..times {
+            while self.told.recv_timeout(FACT_BUDGET).expect("it runs") != what {}
+        }
+    }
+
+    /// All that comes until the images, the last of the PUTs and, if `closed`,
+    /// the end of `late` are there, and until an ECHO asked for then.
+    fn read(&mut self, closed: bool) -> Vec<(u8, u32)> {
+        let mut came = Vec::new();
+        let mut asked = false;
+        loop {
+            let (command, body) = self.client.next();
+            if command == Command::Echo.code() {
+                return came;
+            }
+            let (ioid, _, success) = op_reply(&body);
+            let of_op = [Command::Get, Command::Put, Command::Rpc].map(|c| c.code());
+            assert!(success || !of_op.contains(&command));
+            came.push((command, ioid));
+            let answered = came.contains(&(Command::Put.code(), KNOB_PUTS[1]))
+                && gets(&came).len() == MORE as usize;
+            if answered && (!closed || self.closed_at(&came).is_some()) && !asked {
+                self.client.send(&echo(b"last"));
+                asked = true;
+            }
+        }
+    }
+
+    /// DESTROY_CHANNEL tells the sid where an answer tells its op.
+    fn closed_at(&self, came: &[(u8, u32)]) -> Option<usize> {
+        let closed = (Command::DestroyChannel.code(), self.late);
+        came.iter().position(|&frame| frame == closed)
+    }
+
+    /// A GET of `late` on the op [`GET`], opened anew if it is no more.
+    fn get_again(&mut self, open: bool) {
+        if open {
+            open_gets(&mut self.client, self.late, GET..GET + 1);
+        }
+        let get = PvaCodec::new().build_get(self.late, GET);
+        self.client.send(&get);
+        let answer = self.client.reply(Command::Get);
+        assert_eq!(op_reply(&answer), (GET, 0, true));
+        assert!(answer.len() > LARGE);
+    }
+}
+
+fn gets(came: &[(u8, u32)]) -> Vec<u32> {
+    let of_get = |&&(command, ioid): &&(u8, u32)| {
+        command == Command::Get.code() && (ASKED..ASKED + MORE).contains(&ioid)
+    };
+    came.iter().filter(of_get).map(|frame| frame.1).collect()
+}
+
+/// Whether the source has answered by then or after, and whatever ends the op.
+fn an_op_its_client_ends_holds_up_nothing<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        Cancel,
+        DestroyRequest,
+        DestroyChannel,
+    }
+    for late in [true, false] {
+        for by in [By::Cancel, By::DestroyRequest, By::DestroyChannel] {
+            let mut served = Late::start(&serve, None);
+            served.ask();
+            if !late {
+                served.source.open();
+                served.wait_for(Told::Late, LATE_ANSWERS);
+            }
+            served.fill_line();
+            served.wait_for(Told::KnobPut, 1);
+            if late {
+                served.source.open();
+                served.wait_for(Told::Late, LATE_ANSWERS);
+            }
+            let (codec, sid) = (PvaCodec::new(), served.late);
+            let whole = by == By::DestroyChannel;
+            if whole {
+                let end = codec.build_destroy_channel(sid, LATE_CID);
+                served.client.send(&end);
+            } else {
+                for ioid in [GET, READBACK, LATE_PUT, RPC] {
+                    served.client.send(&match by {
+                        By::Cancel => cancel(sid, ioid),
+                        _ => codec.build_destroy_request(sid, ioid),
+                    });
+                }
+            }
+            served.put(KNOB_PUTS[1]);
+            // DESTROY_CHANNEL has a reply of its own, which waits for room.
+            if !whole {
+                served.wait_for(Told::KnobPut, 1);
+            }
+            let came = served.read(whole);
+            assert_eq!(gets(&came), Vec::from_iter(ASKED..ASKED + MORE), "{by:?}");
+            for (command, ioid) in [
+                (Command::Get, GET),
+                (Command::Put, READBACK),
+                (Command::Put, LATE_PUT),
+                (Command::Rpc, RPC),
+            ] {
+                let answers = came.iter().filter(|&&f| f == (command.code(), ioid));
+                // A value waits for room; of a PUT or RPC the answer is in its place.
+                let most = usize::from(!late || ![GET, READBACK].contains(&ioid));
+                assert!(answers.count() <= most, "{by:?} {late} {ioid}: {came:?}");
+            }
+            if whole {
+                served.late = served.client.create(LATE_CID, "late");
+            }
+            served.get_again(by != By::Cancel);
+        }
+    }
+}
+
+/// The value is sent if the source has given it by then, and ahead of the
+/// channel's end.
+fn a_channel_its_server_closes_sends_the_value_it_was_given<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const MONITOR: u32 = 90;
+    for given in [true, false] {
+        large::wait_for_none();
+        let (post, updates) = ::tokio::sync::mpsc::channel(8);
+        let mut served = Late::start(&serve, Some(updates));
+        let (codec, dut, late) = (PvaCodec::new(), served.client.sid, served.late);
+        let request = build_pv_request_value_only(false);
+        let monitor = codec.build_monitor_init(dut, MONITOR, &request, None);
+        served.client.send(&monitor);
+        assert!(op_reply(&served.client.reply(Command::Monitor)).2);
+        served.client.send(&codec.build_monitor_start(dut, MONITOR));
+        served.client.send(&codec.build_get(late, GET));
+        served.fill_line();
+        served.wait_for(Told::KnobPut, 1);
+        post.try_send(image().1).expect("post");
+        if given {
+            served.source.open();
+            served.wait_for(Told::Late, 1);
+        }
+        served.source.late.lock().take().expect("open").close();
+        post.try_send(image().1).expect("post");
+        served.put(KNOB_PUTS[1]);
+        served.wait_for(Told::KnobPut, 1);
+        let came = served.read(true);
+        assert_eq!(gets(&came), Vec::from_iter(ASKED..ASKED + MORE));
+        let value = |&frame: &(u8, u32)| frame == (Command::Get.code(), GET);
+        assert_eq!(came.iter().filter(|f| value(f)).count(), usize::from(given));
+        let closed = served.closed_at(&came);
+        assert!(came.iter().position(value) < closed, "{came:?}");
+        if !given {
+            served.source.open();
+        }
+        served.late = served.client.create(LATE_CID, "late");
+        served.get_again(true);
+        drop((served.client, post));
+        large::wait_for_none();
+    }
+}
+
 macro_rules! on_every_driver {
     ($($scene:ident)*) => {
         mod blocking {
@@ -636,4 +962,6 @@ on_every_driver! {
     a_get_that_is_next_can_be_given_up
     a_get_that_waited_comes_behind_the_updates_of_then
     a_get_has_its_turn_beside_answers_that_keep_coming
+    an_op_its_client_ends_holds_up_nothing
+    a_channel_its_server_closes_sends_the_value_it_was_given
 }

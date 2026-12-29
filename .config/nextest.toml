@@ -312,11 +312,16 @@ test-group = 'ca_softioc'
 # test(/^an_open_file_is_closed_at_the_exit::/)) — 0 failures in 20 runs of all
 # four tests, 10 runs at a time at host load 96-99; the test holds the UDP
 # ports it names to the IOC.
+# (binary(integration) & test(/^acf_hot_reload::/)) (binary(integration) &
+# test(/^discovery_dns_update::/)) (binary(integration) &
+# test(/^ca_signal_exit::/)) — 0 failures in 20 runs of all 151 tests at once at
+# host load 143-147; every IOC takes `--port 0`. The last one starts none: it
+# uses a type of discovery_dns_update.
 # (binary(integration) & test(/^interop_pvxs::/)) — fix-db measured 3 failures
 # in 20 runs with ONE test alone in the run on an idle host: not a concurrency
 # effect, so a cap would cost wall time and buy nothing.
 [[profile.default.overrides]]
-filter = 'package(epics-oracle-rs) | package(qsrv-ioc) | package(c-ca-tools) | (binary(integration) & test(/^realtime_ca_ioc_boots::/)) | (binary(integration) & test(/^realtime_pva_ioc_boots::/)) | (binary(integration) & test(/^cli_tcp_port_fallback::/)) | (binary(integration) & test(/^cli_monitor_disconnect_stderr::/)) | (binary(integration) & test(/^cli_monitor_stalled_stdout::/)) | (binary(integration) & test(/^cli_monitor_separator::/)) | (binary(integration) & test(/^cli_env_double_diagnostics::/)) | (binary(integration) & test(/^softioc_default_is_interactive::/)) | (binary(integration) & test(/^softioc_verbose_brackets_the_script_and_iocinit::/)) | (binary(integration) & test(/^softioc_resolves_a_ca_link::/)) | (binary(integration) & test(/^softioc_db_channel_create_line::/)) | (binary(integration) & test(/^qsrv_rs_group_file::/)) | (binary(integration) & test(/^qsrv_rs_sources::/)) | (binary(integration) & test(/^qsrv_rs_resolves_a_ca_link::/)) | (binary(integration) & test(/^qsrv_rs_resolves_a_pva_link::/)) | (binary(integration) & test(/^dual_ioc_rs_resolves_a_pva_link::/)) | (binary(integration) & test(/^interop_pvxs::/)) | (binary(integration) & test(/^softioc_boot_stream_split::/)) | (binary(integration) & test(/^softioc_iocinit_line_precedes_init_record::/)) | (binary(integration) & test(/^softioc_pini_order::/)) | (binary(integration) & test(/^events_per_chan_clamp_is_reported_at_server_start::/)) | (binary(integration) & test(/^softioc_ioc_init_starts_scanning::/)) | (binary(integration) & test(/^softioc_prompt_ioc_init_starts_the_ca_server::/)) | (binary(integration) & test(/^a_shell_runs_no_line_once_told_to_stop::/)) | (binary(integration) & test(/^a_shell_runs_every_line_it_is_given::/)) | (binary(integration) & test(/^ioc_pause_suspends_the_ca_server::/)) | (binary(integration) & test(/^softioc_outlives_its_terminal::/)) | (binary(integration) & test(/^softioc_shows_its_warnings::/)) | (binary(integration) & test(/^tls_server_setup::/)) | (binary(integration) & test(/^softioc_serves_on_past_a_stalled_console::/)) | (binary(integration) & test(/^system_leaves_the_keys_to_its_command::/)) | (binary(integration) & test(/^an_open_file_is_closed_at_the_exit::/))'
+filter = 'package(epics-oracle-rs) | package(qsrv-ioc) | package(c-ca-tools) | (binary(integration) & test(/^realtime_ca_ioc_boots::/)) | (binary(integration) & test(/^realtime_pva_ioc_boots::/)) | (binary(integration) & test(/^cli_tcp_port_fallback::/)) | (binary(integration) & test(/^cli_monitor_disconnect_stderr::/)) | (binary(integration) & test(/^cli_monitor_stalled_stdout::/)) | (binary(integration) & test(/^cli_monitor_separator::/)) | (binary(integration) & test(/^cli_env_double_diagnostics::/)) | (binary(integration) & test(/^softioc_default_is_interactive::/)) | (binary(integration) & test(/^softioc_verbose_brackets_the_script_and_iocinit::/)) | (binary(integration) & test(/^softioc_resolves_a_ca_link::/)) | (binary(integration) & test(/^softioc_db_channel_create_line::/)) | (binary(integration) & test(/^qsrv_rs_group_file::/)) | (binary(integration) & test(/^qsrv_rs_sources::/)) | (binary(integration) & test(/^qsrv_rs_resolves_a_ca_link::/)) | (binary(integration) & test(/^qsrv_rs_resolves_a_pva_link::/)) | (binary(integration) & test(/^dual_ioc_rs_resolves_a_pva_link::/)) | (binary(integration) & test(/^interop_pvxs::/)) | (binary(integration) & test(/^softioc_boot_stream_split::/)) | (binary(integration) & test(/^softioc_iocinit_line_precedes_init_record::/)) | (binary(integration) & test(/^softioc_pini_order::/)) | (binary(integration) & test(/^events_per_chan_clamp_is_reported_at_server_start::/)) | (binary(integration) & test(/^softioc_ioc_init_starts_scanning::/)) | (binary(integration) & test(/^softioc_prompt_ioc_init_starts_the_ca_server::/)) | (binary(integration) & test(/^a_shell_runs_no_line_once_told_to_stop::/)) | (binary(integration) & test(/^a_shell_runs_every_line_it_is_given::/)) | (binary(integration) & test(/^ioc_pause_suspends_the_ca_server::/)) | (binary(integration) & test(/^softioc_outlives_its_terminal::/)) | (binary(integration) & test(/^softioc_shows_its_warnings::/)) | (binary(integration) & test(/^tls_server_setup::/)) | (binary(integration) & test(/^softioc_serves_on_past_a_stalled_console::/)) | (binary(integration) & test(/^system_leaves_the_keys_to_its_command::/)) | (binary(integration) & test(/^an_open_file_is_closed_at_the_exit::/)) | (binary(integration) & test(/^acf_hot_reload::/)) | (binary(integration) & test(/^discovery_dns_update::/)) | (binary(integration) & test(/^ca_signal_exit::/))'
 test-group = 'ioc_unthrottled'
 
 # Capped because nobody has measured them unthrottled.
@@ -347,6 +352,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [[profile.default.overrides]]
 filter = 'package(epics-seq-rs) & test(=reference_gen_code::upstream_programs_type_check)'
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Up to 740 MB each: three side by side took a macOS runner 10 to 19 s, all seven
+# more than 150. Five of CI's eight slots let one run at a time.
+[[profile.default.overrides]]
+filter = 'package(epics-pva-rs) & test(/_pass_the_servers_ceiling$/)'
+threads-required = 5
 
 [test-groups]
 # PVA listener-binding tests serialise process-wide. With max-threads

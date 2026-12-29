@@ -735,6 +735,17 @@ async fn a_request_put_right_behind_a_change_is_served_with_it() {
     // The second blade gives it at 10 keV, both are needed at 12.
     let one_blade = f64_of(&f.ioc, "F:f:Fi2:Transmission").await * 1.0001;
 
+    // The program's records of the energy and of the outputs follow a put over
+    // a CP link, which a request put to its own record does not wait for.
+    let through = async || {
+        let read_back = async |out, get| {
+            let set = string_of(&f.ioc, out).await == "in";
+            f64_of(&f.ioc, get).await == f64::from(set)
+        };
+        f64_of(&f.ioc, "F:f:Energy").await == f64_of(&f.ioc, "F:kev").await
+            && read_back("F:o1", "F:f:Fi1:OutGet").await
+            && read_back("F:o2", "F:f:Fi2:OutGet").await
+    };
     let out = EpicsValue::String("out".into());
     let mut ends = Vec::new();
     for (change, to, request, value) in [
@@ -762,6 +773,7 @@ async fn a_request_put_right_behind_a_change_is_served_with_it() {
         let reads = async || epics_seq_rs::seq_current_state(f.tid) == Some("request");
         assert!(once(reads).await);
         put(&f.ioc, change, to).await;
+        assert!(once(through).await, "{change}");
         put(&f.ioc, request, EpicsValue::Double(value)).await;
         // not-a-wait: the events of both reach the program, which waits for the lock
         task::sleep(Duration::from_millis(100)).await;

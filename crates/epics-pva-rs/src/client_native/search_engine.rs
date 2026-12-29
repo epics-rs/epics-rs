@@ -7860,12 +7860,10 @@ mod tests {
         let engine = SearchEngine::spawn(&crate::test_reactor(), targets, Vec::new())
             .await
             .expect("spawn engine");
-        let answering: Vec<_> = servers
-            .into_iter()
-            .map(|(s, tcp_port)| {
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 2048];
-                    let (n, from) = s.recv_from(&mut buf).expect("the search arrives");
+        for (s, tcp_port) in servers {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, from)) = s.recv_from(&mut buf) {
                     let request = crate::server_native::search::parse_search_request(&buf[..n])
                         .expect("a SEARCH");
                     let cids: Vec<u32> = request.queries.iter().map(|(cid, _)| *cid).collect();
@@ -7879,22 +7877,27 @@ mod tests {
                     );
                     s.send_to(&reply, SocketAddr::new(from.ip(), request.reply_port))
                         .expect("reply");
-                })
-            })
-            .collect();
-        let hits = tokio::time::timeout(
-            fact_budget::FACT_BUDGET,
-            engine.find_all("TWO:SERVERS", SearchReason::Initial),
-        )
-        .await
-        .expect("find_all returns")
-        .expect("find_all succeeds");
-        for a in answering {
-            a.join().expect("server thread");
+                }
+            });
         }
-        let mut ports: Vec<u16> = hits.iter().map(|h| h.server.port()).collect();
-        ports.sort_unstable();
-        assert_eq!(ports, [5101, 5102]);
+        // The window is 200 ms of real time, which a busy machine can keep a
+        // server from meeting: the search is repeated until one window held both.
+        let mut ports: Vec<u16> = Vec::new();
+        let both = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while ports != [5101, 5102] {
+                let called = std::time::Instant::now();
+                let hits = engine
+                    .find_all("TWO:SERVERS", SearchReason::Initial)
+                    .await
+                    .expect("find_all succeeds");
+                let lasted = called.elapsed();
+                assert!(lasted >= MULTI_SERVER_WINDOW, "ended after {lasted:?}");
+                ports = hits.iter().map(|h| h.server.port()).collect();
+                ports.sort_unstable();
+            }
+        })
+        .await;
+        assert!(both.is_ok(), "the last answer: {ports:?}");
     }
 
     /// A name-server circuit is an ordinary pvxs Connection: a mid-stream

@@ -1,11 +1,12 @@
 //! The line between a program and the IOC its records are in. It can be cut
-//! or fall silent, also at a put of one PV, hold back a read or a put, let a
-//! read overtake the events, and leave the reads of others without a value.
+//! or fall silent, also at a put of one PV, or blink there, hold back a read or
+//! a put, let a read overtake the events, and leave the reads of others without
+//! a value.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_ca_rs::protocol::{
-    CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
-    CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
+    CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ_NOTIFY,
+    CA_PROTO_SEARCH, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -38,6 +39,7 @@ struct State {
 enum End {
     Cut,
     Silent,
+    Blink,
 }
 
 /// The PVs of a circuit, by the client's number and by the server's.
@@ -93,6 +95,12 @@ impl Line {
     /// The same, but the circuit stays: the server hears nothing more on it.
     pub fn silent_at_a_put_of(&self, pv: &str) {
         self.0.lock().unwrap().ends_at = Some((pv.to_owned(), End::Silent));
+    }
+
+    /// The next put of `pv` is lost and every monitor is told anew, as by a cut
+    /// that is over before the client's program looks at its channels again.
+    pub fn blink_at_a_put_of(&self, pv: &str) {
+        self.0.lock().unwrap().ends_at = Some((pv.to_owned(), End::Blink));
     }
 
     pub fn is_cut(&self) -> bool {
@@ -262,6 +270,7 @@ fn asks(
     names: &Mutex<Names>,
     on: &Mutex<State>,
 ) -> std::io::Result<()> {
+    let mut monitors = Vec::<Vec<u8>>::new();
     loop {
         let (mut header, said) = message(&mut near)?;
         let pv = names.lock().unwrap().served.get(&header.cid).cloned();
@@ -294,6 +303,7 @@ fn asks(
                     continue;
                 }
             }
+            CA_PROTO_EVENT_ADD => monitors.push(said.clone()),
             CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY => {
                 let mut state = on.lock().unwrap();
                 if let Some((at, end)) = &state.ends_at
@@ -303,6 +313,17 @@ fn asks(
                     match end {
                         End::Cut => state.cut(),
                         End::Silent => state.ends_at = None,
+                        End::Blink => {
+                            state.ends_at = None;
+                            for monitor in &monitors {
+                                let mut cancel = CaHeader::from_bytes(monitor).unwrap();
+                                cancel.cmmd = CA_PROTO_EVENT_CANCEL;
+                                cancel.postsize = 0;
+                                far.write_all(&cancel.to_bytes())?;
+                                far.write_all(monitor)?;
+                            }
+                            continue;
+                        }
                     }
                     return Ok(());
                 }

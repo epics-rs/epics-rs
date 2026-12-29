@@ -29,6 +29,8 @@ struct Prog {
     #[cfg(tokio_backend)]
     source: &'static str,
     start: fn(&PvDatabase) -> Option<SeqThreadId>,
+    /// Its event marks a cut of the line.
+    name: &'static str,
     moving: &'static str,
     mode: &'static str,
     put: &'static str,
@@ -58,6 +60,7 @@ static KOHZU: Prog = Prog {
             db,
         )
     },
+    name: "M:KohzuThetaPvSI.NAME",
     moving: "M:KohzuMoving",
     mode: "M:KohzuModeBO",
     put: "M:KohzuPutBO",
@@ -93,6 +96,7 @@ static SOFT: Prog = Prog {
             db,
         )
     },
+    name: "M:m:ThetaPv.NAME",
     moving: "M:m:Moving",
     mode: "M:m:Mode",
     put: "M:m:Put",
@@ -121,6 +125,7 @@ static ML: Prog = Prog {
             db,
         )
     },
+    name: "M:ml_monoThetaPv.NAME",
     moving: "M:ml_monoMoving",
     mode: "M:ml_monoMode",
     put: "M:ml_monoPut",
@@ -149,6 +154,7 @@ static HR: Prog = Prog {
             db,
         )
     },
+    name: "M:HR1_phi1PvSI.NAME",
     moving: "M:HR1_Moving",
     mode: "M:HR1_ModeBO",
     put: "M:HR1_PutBO",

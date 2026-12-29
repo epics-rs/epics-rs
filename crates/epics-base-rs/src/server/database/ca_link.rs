@@ -709,7 +709,7 @@ impl LinkSet for CaLinks {
 /// What a local link's monitors share with the link: C `caLink`'s
 /// cached value and its `CA_DBPROCESS` request.
 struct LocalState {
-    store: LinkEventStore,
+    store: Arc<LinkEventStore>,
     process: ExternalCpProcess,
     /// Events delivered, counted under [`LocalEvents::delivery`].
     taken: AtomicU64,
@@ -805,7 +805,7 @@ impl LocalLink {
     ) -> Option<Arc<Self>> {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
-            store: LinkEventStore::default(),
+            store: link.latch().events().clone(),
             process: ExternalCpProcess::awaiting_first_event(link).with_source(
                 match &channel.chan.target {
                     ChannelTarget::RecordField { record, .. } => Some(record),
@@ -984,7 +984,11 @@ impl LocalLink {
     /// subscriptions it is.
     fn link_monitor(&self, feed: Feed) -> (Arc<LinkMonitor>, FilterChain, Slot) {
         let (dbr_type, slot) = match feed {
-            Feed::Native(_) => (self.channel.native_type().time_dbr_type(), Slot::Native),
+            Feed::Native(_) => {
+                let asked = self.state.store.asked();
+                let dbf = asked.unwrap_or_else(|| self.channel.native_type());
+                (dbf.time_dbr_type(), Slot::Native)
+            }
             Feed::String => (DBR_TIME_STRING, Slot::String),
         };
         let (pre_chain, notify) = self.channel.state_notify(dbr_type);
@@ -1327,7 +1331,7 @@ impl LinkMonitor {
                             state.process.request();
                         }
                     }
-                    // `ECA_GETFAIL`: dbCa keeps the last value.
+                    Some(Err(GetFailed)) if state.store.note_failed() => state.process.request(),
                     Some(Err(GetFailed)) | None => {
                         tracing::debug!("local CA link event not deliverable, keeping last value")
                     }

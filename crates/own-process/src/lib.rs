@@ -1136,18 +1136,14 @@ mod tests {
     #[test]
     fn a_child_reads_none_of_its_parents_stdin() {
         let verdict = tempfile::NamedTempFile::new().unwrap();
-        let mut parent = command(std::env::current_exe().unwrap())
+        let stdin = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(stdin.path(), "a line\n").unwrap();
+        let out = command(std::env::current_exe().unwrap())
             .args(["--exact", "tests::reads_no_stdin_in_the_child"])
             .env(VERDICT, verdict.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stdin(stdin.reopen().unwrap())
+            .output()
             .unwrap();
-        let mut stdin = parent.stdin.take().unwrap();
-        std::io::Write::write_all(&mut stdin, b"a line\n").unwrap();
-        drop(stdin);
-        let out = parent.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(std::fs::read_to_string(verdict.path()).unwrap(), "passed");
     }

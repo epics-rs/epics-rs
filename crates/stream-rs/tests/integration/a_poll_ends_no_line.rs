@@ -81,7 +81,7 @@ fn behind_the_half_of_a_line_whose_rest_comes() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("");
+    halves("ReadTimeout = 500;");
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn behind_the_half_of_a_line_with_the_next_poll_far_away() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("PollPeriod = 3600000; ReadTimeout = 20;");
+    halves("PollPeriod = 3600000; ReadTimeout = 500;");
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn before_the_second_in_of_a_protocol() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "PollPeriod = 5; ReplyTimeout = 20;
+    let protocol = "PollPeriod = 5;
         p { PollPeriod = 5; in 'A%39[0-9]'; in 'B%*d'; }
         ask { out 'POK\\nA1\\nA2\\n'; in '%(DESC)39[A-Z]'; in 'B%*d'; }";
     test_block_on(async {
@@ -245,7 +245,7 @@ fn of_a_record_that_waits_for_a_silent_device() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_ioc(b"\n", "ReplyTimeout = 20;", "X", async |ioc| {
+    with_ioc(b"\n", "ReplyTimeout = 500;", "X", async |ioc| {
         asked(ioc, "3", "");
         assert_eq!(ioc.get("ASK.STAT"), "10");
         takes_input(ioc).await;

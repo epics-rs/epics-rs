@@ -3562,7 +3562,7 @@ mod tests {
         // running by the close, paces the claim that the channel's ended.
         let control = quiet_client(&sink);
         let _control = control.connect(CONTROL).exec().await.unwrap();
-        let (named, controls) = (Cell::new(false), Cell::new(0));
+        let (named, controls, late) = (Cell::new(false), Cell::new(0), Cell::new(false));
         #[cfg(tokio_backend)]
         let served = matches!(held, Held::BoundOutsideCache).then(|| serve_one(NAME));
         let (mut active, _handle) = match held {
@@ -3597,15 +3597,13 @@ mod tests {
                 (None, Some(handle))
             }
         };
-        let count = |&(name, control): &(bool, bool)| {
-            named.set(named.get() || name);
-            controls.set(controls.get() + usize::from(control));
-        };
+        let unsent = named.get();
         fact_budget::barrier::until_async(
             "the first searches",
             |_| false,
-            |s| {
-                count(s);
+            |&(name, control)| {
+                named.set(named.get() || name);
+                controls.set(controls.get() + usize::from(control));
                 named.get() && controls.get() > 0
             },
             next,
@@ -3629,13 +3627,14 @@ mod tests {
             #[cfg(tokio_backend)]
             Held::BoundOutsideCache => client.close(),
         }
-        // The control's second retry comes a backoff step after the
-        // channel's first would have.
+        // Those sent before the close. One more may be on its way out.
+        while sink.recv(&mut [0; 2048]).is_ok() {}
+        controls.set(0);
         fact_budget::barrier::until_async(
             "the closed client's search ending",
-            |&(name, _)| name,
-            |s| {
-                count(s);
+            |&(name, _)| name && (unsent || late.replace(true)),
+            |&(_, control)| {
+                controls.set(controls.get() + usize::from(control));
                 controls.get() >= 3
             },
             next,

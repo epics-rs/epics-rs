@@ -12,6 +12,7 @@ use bitflags::bitflags;
 use epics_libcom_rs::runtime::log::{
     StagedLine, StagedStderr, errlog_printf_bytes, errlog_vprintf,
 };
+use epics_libcom_rs::runtime::stdio::ProcessStdout;
 use epics_libcom_rs::runtime::stdlib::{long_to_int, strtol};
 
 use crate::exception::{AsynException, ExceptionEvent, ExceptionManager};
@@ -240,7 +241,7 @@ impl TraceFile {
                 let _ = StagedStderr.write_all(line);
             }
             TraceFile::Stdout => {
-                let _ = std::io::stdout().write_all(line);
+                let _ = ProcessStdout.write_all(line);
             }
             TraceFile::File(f) => {
                 if let Ok(mut f) = f.lock() {
@@ -261,9 +262,7 @@ impl TraceFile {
                 let _ = f(&mut Printer::Errlog);
             }
             TraceFile::Stderr => stream(&mut StagedStderr, |o| f(&mut Printer::Stream(o))),
-            TraceFile::Stdout => stream(&mut std::io::stdout().lock(), |o| {
-                f(&mut Printer::Stream(o))
-            }),
+            TraceFile::Stdout => stream(&mut ProcessStdout, |o| f(&mut Printer::Stream(o))),
             TraceFile::File(file) => {
                 if let Ok(mut file) = file.lock() {
                     stream(&mut *file, |o| f(&mut Printer::Stream(o)));

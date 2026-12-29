@@ -4,7 +4,7 @@ use crate::error::{CaError, CaResult, CalcSaid, LinkRefusal, LinkWhy};
 use crate::json5::name_text;
 use crate::runtime::json_string::{decode_json_string, decode_json_string_token};
 use crate::runtime::stdlib::{c_isspace, scanf_long};
-use crate::server::database::LinkSerial;
+use crate::server::database::{LinkEventStore, LinkSerial};
 use crate::server::recgbl::ReportString;
 use crate::server::record::AlarmSeverity;
 use crate::types::{DbFieldType, DbfLinkClass, EpicsValue, PvString};
@@ -950,6 +950,8 @@ struct LinkCell {
     input: bool,
     /// Of a link that made a put.
     put_target: std::sync::OnceLock<crate::server::database::PutTarget>,
+    /// What the link's monitors delivered.
+    events: std::sync::OnceLock<std::sync::Arc<LinkEventStore>>,
 }
 
 impl LinkCell {
@@ -1033,6 +1035,12 @@ impl OpenLatch {
 
     pub fn serial(&self) -> LinkSerial {
         self.0.serial
+    }
+
+    /// The link's one event store, there before and after its open: its lset
+    /// writes it, and whoever goes by the link's events listens to it.
+    pub fn events(&self) -> &std::sync::Arc<LinkEventStore> {
+        self.0.events.get_or_init(Default::default)
     }
 
     /// `dbCaRemoveLink` ran: an lset that keeps state per link must not

@@ -37,7 +37,7 @@ pub use ca_client::{
     on_client_callback_thread,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
-pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp, LinkString};
+pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkListener, LinkStamp, LinkString};
 pub use field_io::{
     ClientPutStarted, HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget,
     UnheldLinkPut,

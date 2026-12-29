@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::DbFieldType;
-use crate::client::{CaChannel, CaClient, CallbackMonitor, ConnState, EnumReadback};
+use crate::client::{
+    CaChannel, CaClient, CallbackMonitor, ConnState, DbrType, EnumReadback, SubscribeType,
+};
 use crate::protocol::{ECA_DISCONN, ECA_NORDACCESS};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use epics_base_rs::error::{CaError, CaOp, CaResult};
@@ -51,15 +53,15 @@ struct StringMonitor {
 /// What dbCa's two monitors write: `pgetNative`, the string monitor, and
 /// the stamp both overwrite.
 struct LinkEvents {
-    store: LinkEventStore,
+    store: Arc<LinkEventStore>,
     /// `Some` is C `pvlOptInpString`.
     string: parking_lot::Mutex<Option<Arc<StringMonitor>>>,
 }
 
 impl LinkEvents {
-    fn new() -> Self {
+    fn new(store: Arc<LinkEventStore>) -> Self {
         Self {
-            store: LinkEventStore::default(),
+            store,
             string: parking_lot::Mutex::new(None),
         }
     }
@@ -724,8 +726,14 @@ impl CaLinkGet for CaLink {
     fn monitor_native(&self) {
         self.connected.note_input_native();
         self.monitor.get_or_init(|| {
+            let asked = self.events.store.asked();
+            let kind = match asked.map(|dbf| DbrType::new(dbf.time_dbr_type())) {
+                Some(Ok(dbr_type)) => SubscribeType::Fixed { dbr_type, count: 0 },
+                _ => SubscribeType::derived(EnumReadback::Native, false, None),
+            };
             AbortOnDrop(self.reactor.spawn(run_monitor(
                 self.channel.clone(),
+                kind,
                 Arc::downgrade(&self.intake),
                 self.pv_name.clone(),
                 self.processes_holder,
@@ -963,7 +971,7 @@ impl CaLinkResolver {
     /// The link over a network channel. MUST NOT block: it runs under the
     /// `links` lock.
     fn start_net(&self, client: &CaClient, pv_name: RecordName, link: LinkRef<'_>) -> Arc<CaLink> {
-        let events = Arc::new(LinkEvents::new());
+        let events = Arc::new(LinkEvents::new(link.latch().events().clone()));
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));
         let attributes = Arc::new(LinkAttributes::new());
         let (fetches, fetches_rx) = mpsc::unbounded_channel();
@@ -1155,6 +1163,23 @@ impl LinkIntake {
         self.connected.sync(state);
     }
 
+    /// One event of the native monitor. One without a value fails the reads of
+    /// a link whose type was asked for, whatever its status: RSRV has
+    /// `ECA_GETFAIL` for a value that does not convert, a C gateway
+    /// `ECA_NOCONVERT`. An outage and a lost read right are not judged here,
+    /// they come to [`Self::connection`].
+    fn event(&self, event: CaResult<Snapshot>, pv_name: &RecordName) {
+        let elsewhere = matches!(
+            event,
+            Err(CaError::Disconnected | CaError::ServerError(ECA_NORDACCESS))
+        );
+        if let Some(snapshot) = good_event(event, &self.connected, pv_name) {
+            self.value(snapshot);
+        } else if !elsewhere && self.events.store.note_failed() {
+            self.connected.note_value();
+        }
+    }
+
     /// One good monitor event: C `dbCa.c eventCallback` refreshes the cached
     /// value, then adds `CA_DBPROCESS` (`dbCa.c:891`, `:958-962`). The cache
     /// is stored first, so the holder's INP read sees the fresh value.
@@ -1171,9 +1196,8 @@ impl LinkIntake {
     }
 }
 
-/// A monitor's event for `store`. An error (e.g. a transient server-side
-/// problem) leaves the last cached value in place, as C `dbCa.c` keeps it;
-/// the next good event refreshes it.
+/// The value of a monitor's event. By itself an error leaves the last cached
+/// value in place, as C `dbCa.c` keeps it; the next good event refreshes it.
 fn good_event(
     event: CaResult<Snapshot>,
     connected: &LinkConnState,
@@ -1187,17 +1211,18 @@ fn good_event(
             tracing::debug!(
                 pv = %pv_name,
                 error = %e,
-                "calink: monitor error event ignored, keeping last cached value"
+                "calink: monitor event without a value"
             );
         })
         .ok()
 }
 
 /// C `evidNative` (`dbCa.c:1225-1229`): the subscription, held until the
-/// link drops the task. Each event goes to [`LinkIntake::value`] on the
+/// link drops the task. Each event goes to [`LinkIntake::event`] on the
 /// thread that reads it off the circuit.
 async fn run_monitor(
     channel: Arc<CaChannel>,
+    kind: SubscribeType,
     intake: Weak<LinkIntake>,
     pv_name: RecordName,
     processes_holder: bool,
@@ -1213,14 +1238,11 @@ async fn run_monitor(
     let monitor = channel
         .subscribe_direct(
             CALINK_EVENT_MASK,
-            EnumReadback::Native,
-            None,
+            kind,
             processes_holder,
             Box::new(move |event| {
-                if let Some(intake) = intake.upgrade()
-                    && let Some(event) = good_event(event, &intake.connected, &pv)
-                {
-                    intake.value(event);
+                if let Some(intake) = intake.upgrade() {
+                    intake.event(event, &pv);
                 }
             }),
         )
@@ -1242,8 +1264,7 @@ async fn run_string_monitor(
     let monitor = channel
         .subscribe_direct(
             CALINK_EVENT_MASK,
-            EnumReadback::Label,
-            Some(1),
+            SubscribeType::derived(EnumReadback::Label, false, Some(1)),
             processes_holder,
             Box::new(move |event| {
                 if let (Some(intake), Some(this)) = (intake.upgrade(), this.upgrade())
@@ -1753,7 +1774,7 @@ mod tests {
         let (fetches, connections) = mpsc::unbounded_channel();
         let intake = LinkIntake {
             connected: state.clone(),
-            events: Arc::new(LinkEvents::new()),
+            events: Arc::new(LinkEvents::new(Arc::default())),
             attributes: Arc::new(LinkAttributes::new()),
             fetches,
         };
@@ -2546,7 +2567,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_read_that_adds_the_string_monitor_fails_whatever_it_delivers() {
         let reactor = task::Reactor::current().expect("test runtime");
-        let events = LinkEvents::new();
+        let events = LinkEvents::new(Arc::default());
         let native = (DbFieldType::Enum, 1);
         let delivers_at_once = |monitor: std::sync::Weak<StringMonitor>| {
             let monitor = monitor.upgrade().expect("the monitor being opened");

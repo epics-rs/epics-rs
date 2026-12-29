@@ -449,6 +449,8 @@ pub(crate) struct Pos {
     /// Where the positioner stood when the scan started, if its link had
     /// brought that on the connection it then had.
     pub start: Option<f64>,
+    /// The place of the point at hand: `dv` without its last digit.
+    pub at: f64,
     pub cv: f64,
     pub dv: f64,
     pub lv: f64,
@@ -480,6 +482,21 @@ impl Pos {
             Some(at)
         } else {
             self.start.map(|start| start + at)
+        }
+    }
+
+    /// The place `steps` on from `at` in a linear scan of `npts` points: the
+    /// end, where only the rounding of its steps goes past that.
+    pub(crate) fn stepped(&self, at: f64, steps: f64, npts: i32) -> f64 {
+        let at = at + steps * self.si;
+        let ends = self.driven_to(self.sp).zip(self.driven_to(self.ep));
+        let Some((first, end)) = ends else { return at };
+        let past = (at - end) * self.si.signum();
+        let rounding = f64::from(npts) * f64::EPSILON * first.abs().max(end.abs());
+        if past > 0.0 && past <= rounding {
+            end
+        } else {
+            at
         }
     }
 }
@@ -1135,7 +1152,10 @@ impl SscanRecord {
                 match off {
                     p::PP => q.pp = f64_of(o, v)?,
                     p::CV => q.cv = f64_of(o, v)?,
-                    p::DV => q.dv = f64_of(o, v)?,
+                    p::DV => {
+                        q.dv = f64_of(o, v)?;
+                        q.at = q.dv;
+                    }
                     p::LV => q.lv = f64_of(o, v)?,
                     p::SP => q.sp = f64_of(o, v)?,
                     p::SI => q.si = f64_of(o, v)?,

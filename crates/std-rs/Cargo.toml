@@ -33,3 +33,4 @@ tempfile = "3"
 own-process = { path = "../own-process" }
 fact-budget = { path = "../fact-budget" }
 raw-ca = { path = "../raw-ca" }
+seq-validate = { path = "../seq-validate" }

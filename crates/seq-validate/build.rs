@@ -5,7 +5,8 @@
 //! is a template; none of them is built. Nor is a program snc-rs does not
 //! translate yet. `own/` holds this crate's programs, each with the TAP it
 //! must print: C's `seqMain` prints it too, but where the program is for a
-//! defect C's run-time has.
+//! defect C's run-time has. `held/` has a program of `std-rs` for a test
+//! there, since a published crate compiles none for its tests.
 //!
 //! It also derives this crate's own `exec_backend` / `tokio_backend` cfg, as
 //! `std-rs`'s build script explains: the CA-remote cases need a CA server,
@@ -43,6 +44,7 @@ fn main() {
         epics_seq_rs::snc::build::compile(format!("validate/{program}.st"));
     }
     epics_seq_rs::snc::build::compile_dir("own");
+    epics_seq_rs::snc::build::compile("held/delayDoHeld.st");
 }
 
 fn seq_validate_programs() -> &'static [&'static str] {

@@ -348,6 +348,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_ca_links_events_reach_its_listener.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_cancelled_subscribe_is_cancelled_on_the_server.rs",
     ),
     (

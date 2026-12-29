@@ -403,7 +403,7 @@ impl IocBuilder {
         let (db, autosave_config, _, held) =
             self.build_through(begin_unsequenced, link_init).await?;
         drop(held);
-        db.wait_for_starting_rec_dyn_links().await;
+        db.wait_for_starting_links().await;
         Ok((db, autosave_config))
     }
 

@@ -98,6 +98,20 @@ pub trait ClientChannel: Send + Sync {
         handler: Box<dyn Fn(Connection) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
 
+    /// `ca_replace_access_rights_event`: `handler` is called with the
+    /// [`access`](Self::access) a connected channel has now each time it
+    /// changes, until the returned subscription drops, where and in the order
+    /// [`subscribe_connection`](Self::subscribe_connection)'s is called. That
+    /// one is told what a connect found; subscribed first, this one misses no
+    /// change behind it. This default is for a channel whose rights are for
+    /// good.
+    fn subscribe_access(
+        &self,
+        _handler: Box<dyn Fn((bool, bool)) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        Ok(ClientSubscription::new(()))
+    }
+
     /// Until the channel connects, as `ca_pend_io` waits for a search: what
     /// the connect found, `None` when the channel refuses the handler or
     /// drops it unconnected. A channel that never connects is waited on for

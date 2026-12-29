@@ -63,13 +63,24 @@ pub(super) fn piece(ioc: &Ioc, text: &'static str) {
     ioc.driver(move |port| input(port, text));
 }
 
+/// Until `pv`, one of the `SEEN`, has the values `seen`.
+async fn gathers(ioc: &Ioc, pv: &str, seen: &str) {
+    wait_until(seen, || {
+        let now = ioc.get(pv);
+        if now != "0" && !seen.starts_with(&now) {
+            ioc.has_skipped(seen);
+        }
+        now == seen
+    });
+}
+
 /// The piece comes twice.
 fn twice(protocol: &str, text: &'static str, seen: u64) {
     with_ioc(&format!("p {{ {protocol} }}"), "", async |ioc| {
         piece(ioc, text);
-        ioc.until("SEEN", &seen.to_string()).await;
+        gathers(ioc, "SEEN", &seen.to_string()).await;
         piece(ioc, text);
-        ioc.until("SEEN", &format!("{seen}{seen}")).await;
+        gathers(ioc, "SEEN", &format!("{seen}{seen}")).await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -92,7 +103,7 @@ fn each(protocol: &str, pieces: &[&'static str], seen: &str) {
         for text in pieces {
             piece(ioc, text);
         }
-        ioc.until("SEEN", seen).await;
+        gathers(ioc, "SEEN", seen).await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -195,7 +206,7 @@ mod that_does_not_match_is_an_input_a_line {
 
 /// A format that reads over the end of a line when it has the piece.
 mod of_a_format_that_skips_white_space_is_an_input_a_line {
-    use super::{S, piece, with_ioc};
+    use super::{S, gathers, piece, with_ioc};
 
     /// `S` or else `REC` reads six lines.
     fn six(record: &str, protocol: &str) {
@@ -209,7 +220,7 @@ mod of_a_format_that_skips_white_space_is_an_input_a_line {
             async |ioc| {
                 piece(ioc, "11\n12\n13\n14\n15\n16\n");
                 let seen = if record == "S" { "SSEEN" } else { "SEEN" };
-                ioc.until(seen, "111213141516").await;
+                gathers(ioc, seen, "111213141516").await;
             },
         );
     }
@@ -431,8 +442,8 @@ fn of_texts_of_two_records_is_whole_blocks() {
     with_ioc(protocol, &records, async |ioc| {
         piece(ioc, "11\n21;\nxx\n12\n22;\n");
         piece(ioc, "13\n23:\nxx\n14\n24:\n");
-        ioc.until("SEEN", "1112").await;
-        ioc.until("SSEEN", "1314").await;
+        gathers(ioc, "SEEN", "1112").await;
+        gathers(ioc, "SSEEN", "1314").await;
     });
 }
 
@@ -449,7 +460,7 @@ fn of_texts_behind_a_loss_is_whole_blocks() {
         });
         ioc.until("AL", "1").await;
         piece(ioc, "1;45\n11\n21;\n12\n22;\n");
-        ioc.until("SEEN", "1112").await;
+        gathers(ioc, "SEEN", "1112").await;
     });
 }
 
@@ -461,10 +472,10 @@ fn of_texts_behind_a_reconnect_is_whole_blocks() {
     with_ioc("p { in '%d%*39[^;];'; }", "", async |ioc| {
         piece(ioc, "11\n21;\n12\n22;\n13\n2");
         ioc.driver(reconnect);
-        ioc.until("SEEN", "1112").await;
+        gathers(ioc, "SEEN", "1112").await;
         wait_until("the I/O Intr run", || polls(ioc));
         piece(ioc, "14\n24;\n15\n25;\n");
-        ioc.until("SEEN", "11121415").await;
+        gathers(ioc, "SEEN", "11121415").await;
     });
 }
 
@@ -476,13 +487,13 @@ fn of_texts_behind_a_reload_is_whole_blocks() {
     let reload = "record(sub, \"R\") { field(SNAM, \"streamReload\") }";
     with_ioc("p { in '%d%*39[^;];'; }", reload, async |ioc| {
         piece(ioc, "11\n21;\n12\n22;\n");
-        ioc.until("SEEN", "1112").await;
+        gathers(ioc, "SEEN", "1112").await;
         piece(ioc, "13\n2");
         ioc.put("R", "PROC", "1");
         ioc.until("AL", "1").await;
         wait_until("the I/O Intr run", || polls(ioc));
         piece(ioc, "14\n24;\n15\n25;\n");
-        ioc.until("SEEN", "1112121415").await;
+        gathers(ioc, "SEEN", "1112121415").await;
     });
 }
 
@@ -520,7 +531,8 @@ fn blocks_of_many_lines(protocol: &str, end: &'static str) {
 record(longin, "MANY") { field(DTYP, "stream") field(INP, "@p.proto many DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "COUNT") }
 record(calc, "COUNT") { field(INPA, "MANY") field(CALC, "B:=B+A;VAL+1") field(FLNK, "SUM") }
-record(int64in, "SUM") { field(INP, "COUNT.B") }
+record(int64in, "SUM") { field(INP, "COUNT.B") field(FLNK, "LAST") }
+record(longin, "LAST") { field(INP, "MANY") }
 "#;
     let protocol = format!("p {{ in 'E%d'; }} many {{ {protocol} }}");
     with_ioc(&protocol, records, async |ioc| {
@@ -537,7 +549,12 @@ record(int64in, "SUM") { field(INP, "COUNT.B") }
                 input(port, "E11\n");
             }
         });
-        ioc.until("SEEN", "11").await;
+        gathers(ioc, "SEEN", "11").await;
+        ioc.until("LAST", &blocks[blocks.len() - 1].to_string())
+            .await;
+        if ioc.get("COUNT").parse::<usize>().unwrap() < blocks.len() {
+            ioc.has_skipped("a block");
+        }
         ioc.until("COUNT", &blocks.len().to_string()).await;
         ioc.until("SUM", &blocks.iter().sum::<usize>().to_string())
             .await;
@@ -552,7 +569,7 @@ fn whose_last_line_goes_on_with_the_next_piece() {
     with_ioc("p { in 'E%d'; }", "", async |ioc| {
         piece(ioc, "E11\nE1");
         piece(ioc, "2\nE13\n");
-        ioc.until("SEEN", "111213").await;
+        gathers(ioc, "SEEN", "111213").await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -576,9 +593,9 @@ record(int64in, "BOTHSEEN") { field(INP, "BOTHJOIN") }
     with_ioc(protocol, records, async |ioc| {
         piece(ioc, "A11\nB12\nA13\n");
         piece(ioc, "B14\nA15\n");
-        ioc.until("SEEN", "111315").await;
-        ioc.until("BSEEN", "1214").await;
-        ioc.until("BOTHSEEN", "1112131415").await;
+        gathers(ioc, "SEEN", "111315").await;
+        gathers(ioc, "BSEEN", "1214").await;
+        gathers(ioc, "BOTHSEEN", "1112131415").await;
     });
 }
 
@@ -590,11 +607,11 @@ fn puts_a_line_to_a_field_once() {
     }
     with_ioc("p { in '%(X)d;%d'; }", X, async |ioc| {
         piece(ioc, "11;12\n13;14\n");
-        ioc.until("SEEN", "1214").await;
-        ioc.until("XSEEN", "1113").await;
+        gathers(ioc, "SEEN", "1214").await;
+        gathers(ioc, "XSEEN", "1113").await;
         piece(ioc, "15\n16;17\n");
-        ioc.until("SEEN", "121417").await;
-        ioc.until("XSEEN", "111316").await;
+        gathers(ioc, "SEEN", "121417").await;
+        gathers(ioc, "XSEEN", "111316").await;
     });
 }
 
@@ -610,9 +627,9 @@ fn puts_the_values_before_a_late_mismatch() {
         piece(ioc, "X=11\nY=12\nN=--\n");
         piece(ioc, "X=13\nY=14\nN=2 !\n");
         piece(ioc, "X=15\nY=16\nN=17\nX=18\nY=19\nN=20\n");
-        ioc.until("SEEN", "1720").await;
-        ioc.until("XSEEN", "11131518").await;
-        ioc.until("YSEEN", "12141619").await;
+        gathers(ioc, "SEEN", "1720").await;
+        gathers(ioc, "XSEEN", "11131518").await;
+        gathers(ioc, "YSEEN", "12141619").await;
     });
 }
 
@@ -627,8 +644,8 @@ fn puts_nothing_from_a_trailer() {
         piece(ioc, "11;12\n5\n6;\n");
         piece(ioc, "13;14\nOK\n");
         piece(ioc, "15;16\n");
-        ioc.until("SEEN", "121416").await;
-        ioc.until("XSEEN", "111315").await;
+        gathers(ioc, "SEEN", "121416").await;
+        gathers(ioc, "XSEEN", "111315").await;
         assert_eq!(ioc.get("XAL"), "0");
         assert_eq!(ioc.get("AL"), "0");
     });
@@ -643,11 +660,11 @@ fn alarms_a_field_once() {
     with_ioc("p { in '%(X)d,OK'; }", X, async |ioc| {
         piece(ioc, "11,OK\nERR\n");
         piece(ioc, "ERR\n12,OK\n");
-        ioc.until("XSEEN", "1112").await;
+        gathers(ioc, "XSEEN", "1112").await;
         assert_eq!(ioc.get("XAL"), "0");
         piece(ioc, "ERR\nEVT\nFOO\n");
         piece(ioc, "13,OK\n");
-        ioc.until("XSEEN", "11121213").await;
+        gathers(ioc, "XSEEN", "11121213").await;
         ioc.until("XAL", "1").await;
     });
 }
@@ -662,7 +679,7 @@ fn puts_a_value_once_before_a_comparison() {
         piece(ioc, "\n34,E5\nE1\n");
         piece(ioc, "\n35,E5\n");
         piece(ioc, "36,E0\n");
-        ioc.until("XSEEN", "343536").await;
+        gathers(ioc, "XSEEN", "343536").await;
         assert_eq!(ioc.get("XAL"), "0");
     });
 }
@@ -698,7 +715,7 @@ record(ao, "DISABLED") {{ field(DISP, "1") }}
         piece(ioc, "BNO ON 17\nB6\n");
         piece(ioc, "L17;@refused 5\nB6\n");
         piece(ioc, "L19\n");
-        ioc.until("XSEEN", "1719").await;
+        gathers(ioc, "XSEEN", "1719").await;
         assert_eq!(ioc.get("SEEN"), "0");
         assert_eq!(ioc.get("B"), "0");
         assert!(ioc.get("LINK.OUT").starts_with("T1"));
@@ -713,8 +730,8 @@ fn puts_a_line_behind_an_empty_one_to_a_field_once() {
     }
     with_ioc("p { in '%(X)d;%d'; }", X, async |ioc| {
         piece(ioc, "\n15\n16;17\n");
-        ioc.until("SEEN", "17").await;
-        ioc.until("XSEEN", "16").await;
+        gathers(ioc, "SEEN", "17").await;
+        gathers(ioc, "XSEEN", "16").await;
     });
 }
 
@@ -728,8 +745,8 @@ fn gives_a_text_up_to_the_end_of_its_line() {
     let protocol = "p { in 'NONE'; } s { in '%(X)d,%[^,]'; }";
     with_ioc(protocol, &format!("{X}{S}"), async |ioc| {
         piece(ioc, "21,11\n22,12\n");
-        ioc.until("SSEEN", "1112").await;
-        ioc.until("XSEEN", "2122").await;
+        gathers(ioc, "SSEEN", "1112").await;
+        gathers(ioc, "XSEEN", "2122").await;
         assert_eq!(ioc.get("XAL"), "0");
     });
 }
@@ -750,7 +767,7 @@ record(int64in, "AISEEN") { field(INP, "AIJOIN") }
     with_ioc(protocol, records, async |ioc| {
         piece(ioc, "E10\n");
         piece(ioc, "E12\nE14\n");
-        ioc.until("AISEEN", "100110125").await;
+        gathers(ioc, "AISEEN", "100110125").await;
     });
 }
 
@@ -778,9 +795,9 @@ record(int64in, "{kind}SEEN") {{ field(INP, "{kind}JOIN") }}
         + &record("mbbo", "OUT", states);
     let protocol = "p { in 'NONE'; } state { in '%[^,]'; }";
     with_ioc(protocol, &records, async |ioc| {
-        piece(ioc, "ON\nOFF\nON\n");
+        piece(ioc, "ON\nON\nOFF\n");
         for seen in ["biSEEN", "boSEEN", "mbbiSEEN", "mbboSEEN"] {
-            ioc.until(seen, "212").await;
+            gathers(ioc, seen, "221").await;
         }
     });
 }
@@ -793,8 +810,8 @@ fn puts_a_line_with_its_end_to_a_field_once() {
     }
     with_ioc("p { in '%(X)d;%d\\_'; }", X, async |ioc| {
         piece(ioc, "11;12\n13;14\n");
-        ioc.until("SEEN", "1214").await;
-        ioc.until("XSEEN", "1113").await;
+        gathers(ioc, "SEEN", "1214").await;
+        gathers(ioc, "XSEEN", "1113").await;
     });
 }
 
@@ -806,10 +823,10 @@ fn compares_with_what_it_has_put_to_a_field() {
     }
     with_ioc("p { in 'A%(X)d\\nB%(X)=d;%d'; }", X, async |ioc| {
         piece(ioc, "A11\nB11;12\n");
-        ioc.until("SEEN", "12").await;
+        gathers(ioc, "SEEN", "12").await;
         piece(ioc, "A13\nB13;14\nA15\nB15;16\n");
-        ioc.until("SEEN", "121416").await;
-        ioc.until("XSEEN", "111315").await;
+        gathers(ioc, "SEEN", "121416").await;
+        gathers(ioc, "XSEEN", "111315").await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -822,7 +839,7 @@ fn puts_a_line_where_the_piece_has_put_nothing() {
     }
     with_ioc("p { in '%(X).1/^E([0-9]+)$/'; }", X, async |ioc| {
         piece(ioc, "E11\nE12\n");
-        ioc.until("XSEEN", "1112").await;
+        gathers(ioc, "XSEEN", "1112").await;
         assert_eq!(ioc.get("XAL"), "0");
     });
 }
@@ -835,10 +852,10 @@ fn compares_a_line_with_what_it_has_put_to_a_field() {
     }
     with_ioc("p { in '%(X)d,%(X)=d %d%*[^,]'; }", X, async |ioc| {
         piece(ioc, "11,11 31;\n12,12 32;\n");
-        ioc.until("SEEN", "3132").await;
+        gathers(ioc, "SEEN", "3132").await;
         piece(ioc, "13,14 33;\n15,15 35;\n");
-        ioc.until("SEEN", "313235").await;
-        ioc.until("XSEEN", "11121315").await;
+        gathers(ioc, "SEEN", "313235").await;
+        gathers(ioc, "XSEEN", "11121315").await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -857,9 +874,9 @@ record(int64in, "BSEEN") {{ field(INP, "BJOIN") }}
 "#
     );
     with_ioc("p { in '%(X)d %(B.VAL)[^,]'; }", &records, async |ioc| {
-        piece(ioc, "11 ON\n12 OFF\n13 ON\n");
-        ioc.until("BSEEN", "212").await;
-        ioc.until("XSEEN", "111213").await;
+        piece(ioc, "11 ON\n12 ON\n13 OFF\n");
+        gathers(ioc, "BSEEN", "221").await;
+        gathers(ioc, "XSEEN", "111213").await;
         assert_eq!(ioc.get("XAL"), "0");
     });
 }
@@ -873,8 +890,8 @@ fn puts_a_value_once_before_a_compare_that_fails() {
     with_ioc("p { in 'A%(X)d\\nB%(X)=d;%d'; }", X, async |ioc| {
         piece(ioc, "A11\nB12;1\n");
         piece(ioc, "A14\nB14;31\n");
-        ioc.until("SEEN", "31").await;
-        ioc.until("XSEEN", "1114").await;
+        gathers(ioc, "SEEN", "31").await;
+        gathers(ioc, "XSEEN", "1114").await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -890,8 +907,8 @@ record(int64in, "BSEEN") {{ field(INP, "B") }}
         for &lines in pieces {
             piece(ioc, lines);
         }
-        ioc.until("BSEEN", "1").await;
-        ioc.until("XSEEN", "1112").await;
+        gathers(ioc, "BSEEN", "1").await;
+        gathers(ioc, "XSEEN", "1112").await;
         assert_eq!(ioc.get("XAL"), "0");
     });
 }
@@ -938,10 +955,10 @@ record(ao, "ELSE") {{ field(OUT, "T1") }}
         other { in 'B%f %(ELSE.OUT)[^,]'; }";
     with_ioc(protocol, &records, async |ioc| {
         piece(ioc, "AT2,11,11 31;\nAT1,12,12 32;\nA@refused,13,13 33;\n");
-        ioc.until("SEEN", "3132").await;
+        gathers(ioc, "SEEN", "3132").await;
         piece(ioc, "B1 @refused\nB2 T2\nAT2,14,14 34;\n");
-        ioc.until("SEEN", "313234").await;
-        ioc.until("XSEEN", "111214").await;
+        gathers(ioc, "SEEN", "313234").await;
+        gathers(ioc, "XSEEN", "111214").await;
         wait_until("the put to ELSE", || ioc.get("ELSE.OUT").starts_with("T2"));
         ioc.until("OTHER", "2").await;
         assert!(ioc.get("LINK.OUT").starts_with("T2"));
@@ -988,10 +1005,10 @@ record(int64in, "{name}{size}SEEN") {{ field(INP, "{name}{size}JOIN") }}
     let protocol = r"p { in '%(OTHER15)/(?s).+/'; } to100 { in '%(OTHER100)/(?s).+/'; }
         text { in '%/(?s).+/'; }";
     with_ioc(protocol, &records, async |ioc| {
-        piece(ioc, "aaaaaaaaa\nbbbbbbbbb\nccccccccc\n");
+        piece(ioc, "aaaaaaaa\nbbbbbbbbb\ncccccccccc\n");
         for name in ["lsi", "lso", "waveform", "aai", "aao", "OTHER"] {
-            ioc.until(&format!("{name}15SEEN"), "101010").await;
-            ioc.until(&format!("{name}100SEEN"), "30").await;
+            gathers(ioc, &format!("{name}15SEEN"), "91011").await;
+            gathers(ioc, &format!("{name}100SEEN"), "30").await;
         }
     });
 }
@@ -1010,7 +1027,7 @@ fn is_not_joined_to_the_one_before() {
                 }
             });
         });
-        ioc.until("SEEN", "11121314").await;
+        gathers(ioc, "SEEN", "11121314").await;
         ioc.while_held("REC", || {
             ioc.driver(|port| {
                 input(port, "E15\nE16\n");
@@ -1018,7 +1035,7 @@ fn is_not_joined_to_the_one_before() {
                 input(port, "E17\n");
             });
         });
-        ioc.until("SEEN", "11121314151617").await;
+        gathers(ioc, "SEEN", "11121314151617").await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -1035,7 +1052,7 @@ fn lines_before_one(
         let lines = line.repeat(length / line.len()) + end;
         ioc.driver(move |port| input(port, &lines));
         piece(ioc, last);
-        ioc.until("SEEN", seen).await;
+        gathers(ioc, "SEEN", seen).await;
         let time = begin.elapsed();
         assert!(time < Duration::from_secs(60), "{time:?}");
     });
@@ -1107,7 +1124,7 @@ record(int64in, "SUM") { field(INP, "COUNT.B") }
         wait_until("the last line", || {
             ioc.get("SUM").parse::<i64>().unwrap() % 12345 == 1
         });
-        ioc.until("SEEN", "11").await;
+        gathers(ioc, "SEEN", "11").await;
         let time = begin.elapsed();
         assert!(time < Duration::from_secs(60), "{time:?}");
     });
@@ -1133,7 +1150,7 @@ record(int64in, "NORDS") { field(INP, "COUNT") }
             input(port, "7\n8\n");
         });
         ioc.until("NORDS", "10000002").await;
-        ioc.until("SEEN", "1112").await;
+        gathers(ioc, "SEEN", "1112").await;
     });
 }
 
@@ -1153,7 +1170,7 @@ record(int64in, "ARRAYS") { field(INP, "JOINED") }
     let protocol = r#"p { in 'E%d'; } array { Separator = "\n"; in '%d'; }"#;
     with_ioc(protocol, records, async |ioc| {
         piece(ioc, "5\n6\n7\n8\n9\n");
-        ioc.until("ARRAYS", "527291").await;
+        gathers(ioc, "ARRAYS", "527291").await;
     });
 }
 
@@ -1349,7 +1366,7 @@ fn after_a_loss(held: bool, last: &'static str, seen: &str) {
             waits();
             ioc.driver(event);
         }
-        ioc.until("SEEN", seen).await;
+        gathers(&ioc, "SEEN", seen).await;
     });
 }
 
@@ -1409,7 +1426,7 @@ fn hears_a_device_that_was_silent_while_the_record_was_held() {
         });
         ioc.until("AL", "1").await;
         piece(ioc, "12\n");
-        ioc.until("SEEN", "12").await;
+        gathers(ioc, "SEEN", "12").await;
     });
 }
 
@@ -1418,23 +1435,47 @@ fn skips_the_end_of_a_cut_line_that_waited_for_the_record() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "ReadTimeout = 2000; p { in '%*d;%d'; event(4); }";
-    with_ioc(protocol, "", async |ioc| {
+    let protocol = |timeout| {
+        format!("ReadTimeout = {timeout}; PollPeriod = 100000; p {{ in '%*d;%d'; event(4); }}")
+    };
+    let mut timeout = 2000;
+    with_ioc(&protocol(timeout), "", async |ioc| {
         let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
-        piece(ioc, "9;10\n");
+        loop {
+            piece(ioc, "9;10\n");
+            waits();
+            let begin = Instant::now();
+            ioc.driver(flood);
+            ioc.driver(event);
+            ioc.until("AL", "1").await;
+            wait_until("the I/O Intr run", || polls(ioc));
+            let held = Duration::from_millis(timeout);
+            let mut in_time = false;
+            ioc.while_held("REC", || {
+                piece(ioc, "1;45\n11;12\n");
+                in_time = begin.elapsed() < held;
+                if in_time {
+                    // not-a-wait: the record is held for longer than ReadTimeout
+                    std::thread::sleep(held + Duration::from_millis(100));
+                }
+            });
+            if in_time {
+                break;
+            }
+            // the silence was the device's
+            timeout *= 2;
+            ioc.reload("REC", &protocol(timeout), "").output();
+            wait_until("the I/O Intr run", || polls(ioc));
+            ioc.db_put("JOIN", "VAL", "0");
+            ioc.db_put("AL", "VAL", "0");
+        }
         waits();
-        ioc.driver(flood);
         ioc.driver(event);
-        ioc.until("AL", "1").await;
-        wait_until("the I/O Intr run", || polls(ioc));
-        ioc.while_held("REC", || {
-            piece(ioc, "1;45\n11;12\n");
-            // not-a-wait: the record is held for longer than ReadTimeout
-            std::thread::sleep(Duration::from_millis(2100));
-        });
+        gathers(ioc, "SEEN", "101012").await;
+        piece(ioc, "13;14\n");
         waits();
         ioc.driver(event);
-        ioc.until("SEEN", "101012").await;
+        gathers(ioc, "SEEN", "10101214").await;
     });
 }
 
@@ -1458,7 +1499,7 @@ fn messages_with_an_end(settings: &str) {
             waits();
             ioc.driver(event);
         }
-        ioc.until("SEEN", "1020304").await;
+        gathers(ioc, "SEEN", "1020304").await;
         assert_eq!(ioc.get("AL"), "0");
     });
 }

@@ -13,7 +13,7 @@ record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "N") }
 record(calc, "N") { field(CALC, "VAL+1") }
 "#;
-const LINE: &str = "Terminator = LF; p { in \"%d\"; }";
+const LINE: &str = "Terminator = LF; ReadTimeout = 100000; p { in \"%d\"; }";
 /// What is kept of a driver's input while the record is held.
 const KEPT: usize = 1 << 20;
 
@@ -137,6 +137,7 @@ async fn loses_after_init(commands: &str, first: &'static str, kept: &'static st
     });
     wait_until("@init", || ioc.report("REC", WAITS));
     ioc.until("REC", "7").await;
+    ioc.until("REC.SEVR", "0").await;
     ioc.while_held("REC", || {
         driver(&ioc, move |port| {
             event(port);
@@ -285,14 +286,17 @@ fn the_end_of_a_cut_line_is_no_value() {
                 input(port, "12");
             });
         });
-        ioc.until("REC.SEVR", "3").await;
-        assert_eq!(ioc.get("REC"), "1");
+        ioc.until("N", "2").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("1".into(), "3".into())
+        );
         wait_until("the I/O Intr run", || polls(&ioc));
-        let next: u32 = ioc.get("N").parse::<u32>().unwrap() + 1;
         driver(&ioc, |port| input(port, "34\n8\n"));
         ioc.until("REC", "8").await;
-        ioc.until("REC.SEVR", "0").await;
-        assert_eq!(ioc.get("N"), next.to_string(), "the end of 1234 is read");
+        wait_until("the I/O Intr run", || polls(&ioc));
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+        assert_eq!(ioc.get("N"), "3", "the end of 1234 is read");
     });
 }
 

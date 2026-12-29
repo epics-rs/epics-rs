@@ -147,12 +147,14 @@ ss delayDoMain
     when ( efTest(told) && (efTest(active_mon) || resumeWaiting) )
     {
       efClear(active_mon);
+      /* C defect: waited past an activity that began since the first when. */
+      if (active) efSet(active_mon);
       DEBUG_PRINT(3, "maybeWait -> waiting\n");
       PVPUTSTR(seqState, "waiting");
     } state waiting
 
-    /* active calc wasn't high during standby */
-    when ( efTest(told) && ! efTest(active_mon) )
+    /* active calc wasn't high during standby. told may be new since the when above. */
+    when ( efTest(told) && !resumeWaiting && ! efTest(active_mon) )
     {
       DEBUG_PRINT(3, "maybeWait -> idle\n");
       PVPUTSTR(seqState, "idle");
@@ -203,7 +205,9 @@ ss delayDoMain
       PVPUTSTR(seqState, "active");
     } state active
 
-    when ( delay( owed ? 0. : delayPeriod ) && LINE_UP )
+    /* LINE_UP first: activeLine reads all three inputs before it sets told. */
+    when ( delay( owed ? 0. : delayPeriod ) && LINE_UP
+        && !efTest(enable_mon) && !efTest(standby_mon) && !efTest(active_mon) )
     {
       resumeWaiting = 0;
       DEBUG_PRINT(3, "waiting -> action\n");

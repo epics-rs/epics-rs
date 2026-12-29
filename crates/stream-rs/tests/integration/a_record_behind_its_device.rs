@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
+use epics_libcom_rs::runtime::time::deadline_from_now;
+use fact_budget::FACT_BUDGET;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
 use super::a_piece_of_many_lines::{RECORDS, S, piece, with_ioc};
+use super::an_owed_cycle_comes_first::LowBand;
 use super::asyn::ip_port;
 use super::the_end_of_init_brings_io_intr_back::{WAITS, event, polls};
 
@@ -22,36 +25,36 @@ const OLD: Duration = Duration::from_secs(1);
 /// Its run takes an input and lasts until the event.
 const P: &str = "p { in 'E%d'; event(4); }";
 
+/// The record has taken what the port has given it: an event or a piece under
+/// way ends the wait it still reports.
+fn handed_over(ioc: &Ioc) {
+    ioc.driver(Ioc::port_idle);
+    drop(LowBand::all(1));
+}
+
 fn waits(ioc: &Ioc) {
+    handed_over(ioc);
     wait_until("the event's wait", || ioc.report("REC", WAITS));
 }
 
 /// The runs that take what is kept, and the one that waits for more.
 fn caught_up(ioc: &Ioc) {
-    loop {
-        let at_in = std::cell::Cell::new(false);
-        wait_until("the next wait", || {
-            at_in.set(polls(ioc));
-            at_in.get() || ioc.report("REC", WAITS)
-        });
-        if !at_in.get() {
+    wait_until("the wait for more", || {
+        handed_over(ioc);
+        if ioc.report("REC", WAITS) {
             ioc.driver(event);
-            continue;
+            return false;
         }
-        ioc.driver(Ioc::port_idle);
-        if polls(ioc) {
-            return;
+        polls(ioc) && {
+            handed_over(ioc);
+            polls(ioc)
         }
-    }
+    });
 }
 
-/// The runs give `seen`. [`caught_up`] alone may be before a run that takes
-/// what a thread is still to hand over.
 fn takes(ioc: &Ioc, seen: &str) {
-    wait_until(seen, || {
-        caught_up(ioc);
-        ioc.get("SEEN") == seen
-    });
+    caught_up(ioc);
+    assert_eq!(ioc.get("SEEN"), seen);
 }
 
 /// The device's next read finds `text` there.
@@ -218,6 +221,7 @@ fn until_the_line(ioc: &Ioc, last: &str) {
     wait_until("the last line", || {
         if ioc.report("REC", WAITS) {
             ioc.driver(event);
+            drop(LowBand::all(1));
         }
         ioc.get("SEEN").ends_with(last)
     });
@@ -252,6 +256,9 @@ fn loses_nothing_while_it_waits_for_an_end() {
         waits(ioc);
         piece(ioc, "E12\nE13");
         until_the_line(ioc, "13");
+        if ioc.get("SEEN") == "1113" {
+            ioc.has_skipped("12");
+        }
         assert_eq!(ioc.get("SEEN"), "111213");
         assert_eq!(ioc.get("AL"), "0");
     });
@@ -334,25 +341,28 @@ fn loses_nothing_behind_a_line_cut_in_two() {
         return;
     }
     with_ioc(P, "", async |ioc| {
+        let end = deadline_from_now(FACT_BUDGET);
         loop {
             caught_up(ioc);
             ioc.db_put("JOIN", "VAL", "0");
             piece(ioc, "E11\n");
             waits(ioc);
-            piece(ioc, "E12\nE1");
             let begun = Instant::now();
+            piece(ioc, "E12\nE1");
             wait_until("a while", || begun.elapsed() >= OLD * 7 / 10);
             let ended = Instant::now();
             piece(ioc, "3\nE14\n");
             ioc.driver(event);
             ioc.until("SEEN", "11").await;
             waits(ioc);
-            wait_until("a second", || begun.elapsed() >= OLD);
+            let in_time = begun.elapsed() < OLD;
+            wait_until("more than a second", || begun.elapsed() >= OLD * 11 / 10);
             caught_up(ioc);
-            if ended.elapsed() < OLD {
+            if in_time && ended.elapsed() < OLD {
                 takes(ioc, "11121314");
                 return;
             }
+            assert!(Instant::now() < end, "no try was over within a second");
         }
     });
 }
@@ -675,7 +685,7 @@ fn loses_nothing_during_the_init_of_a_record_that_was_behind() {
         ioc.driver(event);
         ioc.until("SEEN", "1113").await;
         wait_until("the @init", || {
-            ioc.report("REC", "InitRun") && ioc.report("REC", "AcceptEvent")
+            ioc.report("REC", "InitRun") && ioc.report("REC", "active command=event ")
         });
         piece(ioc, "E14\n");
         piece(ioc, "E15\n");

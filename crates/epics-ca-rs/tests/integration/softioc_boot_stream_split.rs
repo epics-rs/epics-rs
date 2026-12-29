@@ -42,7 +42,8 @@ fn mask_vcs_stamp(lines: &[&str]) -> Vec<String> {
 }
 
 /// `softioc-rs -d <db>` on `port` fed `iocInit`, `exit`; its stdout and
-/// stderr, or `None` when it names `port` as taken by someone else.
+/// stderr but for the waits of its exit, or `None` when it names `port` as
+/// taken by someone else.
 fn boot(db: &std::path::Path, port: u16) -> Option<(String, String)> {
     let repeater = named_port::HeldPort::udp();
     let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
@@ -64,7 +65,8 @@ fn boot(db: &std::path::Path, port: u16) -> Option<(String, String)> {
     let out = child.wait_with_output().expect("softioc-rs output");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    (!softioc_verdict::rs_ioc_port_was_taken(&stderr, port)).then_some((stdout, stderr))
+    (!softioc_verdict::rs_ioc_port_was_taken(&stderr, port))
+        .then(|| (stdout, own_process::without_exit_waits(&stderr)))
 }
 
 #[test]

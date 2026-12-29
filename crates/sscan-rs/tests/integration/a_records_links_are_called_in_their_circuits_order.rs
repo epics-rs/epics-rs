@@ -26,6 +26,7 @@ use raw_ca::scripted::{Server, Stall};
 
 const PV_OK: f64 = 0.0;
 const NO_PV: f64 = 1.0;
+const PV_NC: f64 = 6.0;
 const IDLE: f64 = 0.0;
 const INIT_SCAN: f64 = 1.0;
 const SCAN_PENDING: f64 = 13.0;
@@ -148,18 +149,24 @@ impl Ioc {
         self.outage(positions).await
     }
 
-    /// The server of `positions` goes, until the [`Stall`] drops.
+    /// The server of `positions` goes, until the [`Stall`] drops. Both links
+    /// of each were connected and are told: with one still connecting, its
+    /// state is not `PV_OK` ahead of the outage too.
     async fn outage(&self, positions: &[(&str, &str)]) -> Stall<'_> {
         let names: String = positions.iter().map(|(_, name)| *name).collect();
+        let all_are = async |state: f64| {
+            for (positioner, _) in positions {
+                self.until(&format!("{positioner}NV"), |nv| nv == state)
+                    .await;
+            }
+        };
+        all_are(PV_OK).await;
         let stall = self.server.stall('A');
         {
             let circuit = self.server.monitored(&names).await;
             circuit.segment(positions.iter().map(|(_, name)| circuit.disconnect(name)));
         }
-        for (positioner, _) in positions {
-            let state = format!("{positioner}NV");
-            self.until(&state, |nv| nv != PV_OK).await;
-        }
+        all_are(PV_NC).await;
         stall
     }
 
@@ -1067,7 +1074,7 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
     const RECORDS: &str = r#"
         record(sscan, "S") {
           field(NPTS, "1") field(D01PV, "A") field(P1PV, "B") field(T1PV, "P")
-          field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1")
+          field(P1AR, "RELATIVE") field(P1SP, "1") field(P1EP, "1") field(P2PV, "D")
         }
     "#;
     const RIGHTS: [(&str, u32); 3] = [("A", 2), ("B", 2), ("P", 1)];
@@ -1075,7 +1082,6 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
     const PV_OK: f64 = 0.0;
     const PV_NO_READ: f64 = 2.0;
     const PV_NO_WRITE: f64 = 4.0;
-    const PV_NC: f64 = 6.0;
     const SCAN_PENDING: f64 = 13.0;
     with_server(async |server| {
         let leave = || RIGHTS.map(|(name, bits)| server.leave(name, bits));
@@ -1085,6 +1091,7 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
         }
         let ioc = Ioc::new(server.clone(), &[RECORDS, LAST].concat()).await;
         ioc.until("LAST.INAV", |v| v == PV_OK).await;
+        ioc.reads("D", 0.0).await;
         if !from_the_start {
             for field in FIELDS {
                 ioc.until(field, |v| v == PV_OK).await;
@@ -1096,14 +1103,22 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
             Lacking::FromTheStart => {}
             Lacking::AfterAReconnect => {
                 leave();
-                let circuit = ioc.server.monitored("L").await;
-                circuit.segment(RIGHTS.map(|(name, _)| circuit.disconnect(name)));
+                {
+                    let circuit = ioc.server.monitored("L").await;
+                    circuit.segment(RIGHTS.map(|(name, _)| circuit.disconnect(name)));
+                }
+                // Theirs show the same when lost and when back: links that go
+                // behind them are back when they are.
+                drop(ioc.server.made('D', 7 + 4).await);
+                drop(ioc.outage(&[("S.P2", "D")]).await);
+                ioc.until("S.P2NV", |v| v == PV_OK).await;
+                ioc.reads("D", 0.0).await;
             }
             Lacking::TakenAway => change_rights(&ioc, &RIGHTS).await,
         }
         {
-            // A, L, P and both of the positioner's, and all but L again.
-            let made = 5 + 4 * u32::from(matches!(lacking, Lacking::AfterAReconnect));
+            // A, L, P and both of each positioner's, and all but L again.
+            let made = 7 + 6 * u32::from(matches!(lacking, Lacking::AfterAReconnect));
             drop(ioc.server.made('L', made).await);
             let circuit = ioc.server.monitored("L").await;
             circuit.segment([circuit.event("L", 1.0)]);
@@ -1138,7 +1153,7 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
             }
             ioc.until(field, |v| v == PV_OK).await;
         }
-        for name in ["B", "P"] {
+        for name in ["B", "D", "P"] {
             let mut circuit = ioc.server.written(name).await;
             let put = circuit.written(name, ECA_NORMAL);
             circuit.segment([put]);
@@ -1346,7 +1361,7 @@ fn a_relative_scan_ends_without_the_right_to_read_its_positioner() {
         for (positioner, _) in positions {
             ioc.until(&format!("{positioner}CV"), |v| v == 500.0).await;
         }
-        scan(&ioc, &["S.BSNV"]).await;
+        scan(&ioc, &["S.BSNV", "S.P1NV"]).await;
         drop(ioc.server.written("b").await);
         {
             let circuit = ioc.server.monitored("A").await;

@@ -331,7 +331,7 @@ fn qsrv2_info_precedes_iocinit_as_softiocpvx_prints() {
 }
 
 /// softIocPVX 1.5.3 prints nothing between `iocRun: All initialization
-/// complete` and its exit on SIGTERM.
+/// complete` and its exit on SIGTERM; ours names a wait past one second.
 #[test]
 fn sigterm_prints_nothing_after_iocrun() {
     let dir = tempfile::tempdir().unwrap();
@@ -358,5 +358,5 @@ fn sigterm_prints_nothing_after_iocrun() {
     let _ = child.wait();
     let output = std::fs::read_to_string(&log).unwrap();
     let tail = &output[output.find(READY).unwrap() + READY.len()..];
-    assert_eq!(tail, "", "{output}");
+    assert_eq!(own_process::without_exit_waits(tail), "", "{output}");
 }

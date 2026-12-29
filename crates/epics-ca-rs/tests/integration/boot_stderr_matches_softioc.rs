@@ -91,8 +91,9 @@ fn boot_stderr(mut child: Child, dir: &std::path::Path, settle: Duration) -> Str
     read()
 }
 
-/// [`boot_stderr`] of `bin` on `port`, or `None` when the IOC reports that
-/// port taken.
+/// [`boot_stderr`] of `bin` on `port` but for the waits of its exit, which it
+/// may reach before it is killed, or `None` when the IOC reports that port
+/// taken.
 fn boot_stderr_on(
     bin: &str,
     args: &[&std::ffi::OsStr],
@@ -100,7 +101,8 @@ fn boot_stderr_on(
     port: u16,
 ) -> Option<String> {
     let stderr = boot_stderr(spawn(bin, args, dir, port), dir, Duration::from_millis(500));
-    (!softioc_verdict::rs_ioc_port_was_taken(&stderr, port)).then_some(stderr)
+    (!softioc_verdict::rs_ioc_port_was_taken(&stderr, port))
+        .then(|| own_process::without_exit_waits(&stderr))
 }
 
 /// [`boot_stderr`] of `bin` on a port it is named, retried on a fresh one

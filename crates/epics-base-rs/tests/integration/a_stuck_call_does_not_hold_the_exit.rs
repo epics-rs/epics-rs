@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use epics_base_rs::runtime::exit::{self, Closer};
 use epics_base_rs::server::ioc_app::IocApplication;
@@ -58,7 +57,7 @@ async fn signals_are_caught() {
         if [libc::SIGTERM, libc::SIGINT].map(|sig| caught >> (sig - 1) & 1) == [1, 1] {
             return;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 

@@ -2474,11 +2474,9 @@ impl PvTask {
         }
     }
 
-    /// Whether what arrived `at` is from before the return of a read right the
-    /// PV was outdated for the loss of: everything is until the task sees the
-    /// return ([`Self::regain`]), which an IOC's events of it can overtake. A
-    /// first arrival behind another loss, whose notice it can overtake,
-    /// outdates the PV.
+    /// Whether what arrived `at` came between a loss of the read right, which
+    /// outdates the PV, and the task's sight of the return: an IOC's events of
+    /// it can overtake both notices.
     fn predates_return(&mut self, at: Arrival) -> bool {
         self.follow_loss(Some(at));
         self.lost > self.regained

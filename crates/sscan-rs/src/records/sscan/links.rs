@@ -112,13 +112,15 @@ impl SscanRecord {
             LinkEvent::Ctrl(meta) => Some(meta.clone()),
             _ => None,
         };
+        let cut = matches!(&event, LinkEvent::PutDone(Err(e))
+            if *e == CaError::Disconnected.to_string());
         let value = event.monitored();
         let first = !self.links[li].is_valued();
         match self.links[li].apply(generation, event) {
             Some(Cb::Search) => self.pv_search_callback(own, li, found),
             Some(Cb::PosMon) => self.pos_mon_callback(li, value, first),
             Some(Cb::PosMonGet) => self.pos_mon_get_cb(li),
-            Some(Cb::Notify) => self.notify_callback(li),
+            Some(Cb::Notify) => self.notify_callback(li, cut),
             Some(Cb::UserGet) => self.user_get_callback(li),
             None => {}
         }
@@ -367,6 +369,7 @@ impl SscanRecord {
         if local {
             st = PV_OK;
         } else if found.is_none() {
+            self.link_lost(pv);
             st |= if input { PV_NO_READ } else { PV_NO_WRITE };
         } else {
             self.lpvt[li].announced_at = Some(Instant::now());
@@ -506,19 +509,18 @@ impl SscanRecord {
     /// start.
     fn go_on(&mut self, called_by: u16) {
         match self.faze {
+            _ if self.timer == Some(Timer::Link) => {
+                if self.awaits_links() {
+                    return;
+                }
+            }
             faze::SCAN_PENDING => {
                 if !self.links_up() || self.awaits_position() {
                     return;
                 }
                 self.scan_by_search = true;
             }
-            // The timer stays set, which holds the scan.
-            faze::BEFORE_SCAN_WAIT if self.timer == Some(Timer::Position) => {
-                if self.missing_links() != (false, false) {
-                    self.set_smsg("Waiting for PV's to connect");
-                    return;
-                }
-            }
+            faze::INIT_SCAN | faze::BEFORE_SCAN_WAIT if self.timer == Some(Timer::Position) => {}
             _ => return,
         }
         self.cancel_delay();
@@ -619,8 +621,9 @@ impl SscanRecord {
         self.go_on(called_by::POSMON);
     }
 
-    /// C `notifyCallback`: a put-callback on link `li` completed.
-    fn notify_callback(&mut self, li: usize) {
+    /// C `notifyCallback`: a put-callback on link `li` completed, or was `cut`
+    /// off with its connection.
+    fn notify_callback(&mut self, li: usize, cut: bool) {
         if self.faze == faze::IDLE {
             self.set_smsg("callback while scan record is idle");
             return;
@@ -629,13 +632,8 @@ impl SscanRecord {
         if status != 0 {
             self.errlog(&format!("{}: notifyCallback: error {status}", self.name));
         }
-        if status == FATAL_ERROR {
-            self.xsc = 0;
-            self.post(XSC);
-            self.exsc = 0;
-            self.post(EXSC);
-            self.set_smsg("Scan aborted by notifyCallback");
-            self.set_alrt(1);
+        if status == FATAL_ERROR && !(cut && self.put_cut(li)) {
+            self.put_failed("Scan aborted by notifyCallback");
         }
         match link_type(li) {
             LinkType::Trigger => {
@@ -676,13 +674,34 @@ impl SscanRecord {
                     return;
                 }
                 self.called_by = called_by::NOTIFY;
-                if self.faze == faze::RETRACE_WAIT {
-                    self.set_faze(faze::AFTER_SCAN_DO);
-                } else if self.faze == faze::AFTER_SCAN_WAIT {
-                    self.faze = faze::SCAN_DONE;
+                if !self.misses_link() {
+                    self.put_is_over();
                 }
                 self.scan_once();
             }
+        }
+    }
+
+    /// A put the scan waits for has failed: that ends it.
+    pub(crate) fn put_failed(&mut self, why: &str) {
+        if self.xsc != 0 {
+            self.losses = None;
+        }
+        self.xsc = 0;
+        self.post(XSC);
+        self.exsc = 0;
+        self.post(EXSC);
+        self.set_smsg(why);
+        self.set_alrt(1);
+    }
+
+    /// The scan goes on from the put of its return move or its after-scan
+    /// link.
+    pub(crate) fn put_is_over(&mut self) {
+        if self.faze == faze::RETRACE_WAIT {
+            self.set_faze(faze::AFTER_SCAN_DO);
+        } else if self.faze == faze::AFTER_SCAN_WAIT {
+            self.faze = faze::SCAN_DONE;
         }
     }
 
@@ -691,8 +710,12 @@ impl SscanRecord {
         let status = self.links[li].status;
         let get = self.lpvt[li].get;
         match get {
-            UserGet::Out(n) | UserGet::Refused { n, asked: true } if status != 0 => {
-                if !get.is_refused() {
+            UserGet::Out(n) | UserGet::Refused { n, asked: true, .. } if status != 0 => {
+                let since = match get {
+                    UserGet::Refused { since, .. } => since,
+                    _ => Instant::now(),
+                };
+                if !get.is_refused() && !self.lpvt[li].given_up {
                     self.errlog(&format!(
                         "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
                         self.name,
@@ -702,16 +725,18 @@ impl SscanRecord {
                 // C asks again at once, for as long as it is refused.
                 if !self.links[li].is_found() {
                     self.send_get(li, n, get);
-                } else if self.xsc == 0 {
+                } else if self.xsc == 0 || self.goes_without(li, since) {
                     self.set_get(li, UserGet::None);
                 } else {
-                    self.set_get(li, UserGet::Refused { n, asked: false });
+                    let asked = false;
+                    self.set_get(li, UserGet::Refused { n, asked, since });
                     if let Some(cell) = &self.retry {
                         self.start_cell(cell, ASK_AGAIN);
                     }
                 }
             }
-            UserGet::Out(n) | UserGet::Refused { n, asked: true } => {
+            UserGet::Out(n) | UserGet::Refused { n, asked: true, .. } => {
+                self.lpvt[li].given_up = false;
                 self.set_get(li, UserGet::Answered(n));
             }
             UserGet::Again(n) => self.send_get(li, n, UserGet::Out(n)),
@@ -758,10 +783,16 @@ impl SscanRecord {
             return given_up;
         }
         for li in links {
-            let UserGet::Refused { n, asked: false } = self.lpvt[li].get else {
+            let UserGet::Refused {
+                n,
+                asked: false,
+                since,
+            } = self.lpvt[li].get
+            else {
                 continue;
             };
-            self.send_get(li, n, UserGet::Refused { n, asked: true });
+            let asked = true;
+            self.send_get(li, n, UserGet::Refused { n, asked, since });
             given_up |= !self.lpvt[li].get.is_refused();
         }
         given_up
@@ -790,11 +821,15 @@ impl SscanRecord {
     }
 
     /// C `delayCallback`: a `DDLY`/`PDLY`/`RDLY` wait ran out, or the one for
-    /// a position.
+    /// a position or a lost link.
     pub(crate) fn delay_callback(&mut self) {
         self.called_by |= called_by::DELAY;
         if self.timer == Some(Timer::Position) {
             self.go_on(self.called_by);
+            return;
+        }
+        if self.timer == Some(Timer::Link) {
+            self.link_wait_over();
             return;
         }
         let resumed = self.timer.take() == Some(Timer::Resume);
@@ -855,6 +890,7 @@ impl SscanRecord {
     pub(crate) fn set_nv(&mut self, k: usize, st: u16) {
         self.nv[k] = st;
         self.lpvt[k].in_use = st == PV_OK;
+        self.lpvt[k].given_up = false;
     }
 
     /// The state of PV `k` by the rights its links have now.
@@ -872,11 +908,6 @@ impl SscanRecord {
 
     /// C `checkConnections`: recompute `badOutputPv` / `badInputPv`.
     pub(crate) fn check_connections(&mut self) {
-        (self.bad_output, self.bad_input) = self.missing_links();
-    }
-
-    /// Whether an output and whether an input is missing.
-    fn missing_links(&mut self) -> (bool, bool) {
         let (mut bad_out, mut bad_in) = (false, false);
         for j in 0..NUM_PVS {
             if self.nv[j] == NO_PV {
@@ -893,7 +924,7 @@ impl SscanRecord {
                 _ => bad_out |= self.check_link(j, ACCESS_WRITE, j),
             }
         }
-        (bad_out, bad_in)
+        (self.bad_output, self.bad_input) = (bad_out, bad_in);
     }
 }
 

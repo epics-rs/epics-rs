@@ -358,6 +358,7 @@ Command lines
 - optics `orient`: a `caput -c` to `H`, `K`, `L` or an angle returns also when the matrix is bad; it hung, as in C, and the busy records stayed on.
 - optics `orient`: a good A0 typed after a failed one is taken; only writing the lattice again helped. A failed A0 shows nine zeros, where C shows the identity. When it comes good in Auto the mode goes to Manual, so no motor moves before you set Auto again.
 - optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
+- mca `SIS38XX_SNL`: an acquisition started while the program reads the spectra of the one before keeps `Acquiring` at 1. `DoReadAll` set again during the reads reads the arrays once more; it went back to Done unserved, as in C.
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `femto`: a gain asked for during the start, or right after a refused one, is taken; the program put its own index over it, as in C.
 - std `femto`: with the amplifier's bits in another IOC, the index and `gain` follow the bits at the start, after an outage and when an access rule is lifted, and a gain asked for while the bits are away is driven when they come; it was overwritten, as in C.

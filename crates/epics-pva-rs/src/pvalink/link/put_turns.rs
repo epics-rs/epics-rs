@@ -5,7 +5,8 @@ use super::tests::new_link;
 use super::*;
 
 use epics_base_rs::runtime::sync::mpsc;
-use epics_base_rs::server::database::LinkRef;
+use epics_base_rs::server::database::{LinkHolder, LinkPutOp, LinkRef, LinkSet};
+use epics_base_rs::types::EpicsValue;
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
@@ -19,7 +20,7 @@ use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
 };
-use crate::pvalink::LinkDirection;
+use crate::pvalink::{LinkDirection, PvaLinkResolver};
 use crate::pvdata::encode::encode_type_desc;
 use fact_budget::FACT_BUDGET;
 
@@ -432,6 +433,9 @@ struct Bench {
     server: Server,
     client: PvaClient,
     links: Vec<PvaLink>,
+    /// Held as each link's monitor holds its own: the client sweeps a channel
+    /// that nobody has used for 10 to 20 s from its cache.
+    _channels: Vec<Arc<crate::client_native::channel::Channel>>,
 }
 
 /// `channels` up on one circuit of a client whose timeout is `bound`.
@@ -465,9 +469,9 @@ async fn searching(nobody: &std::net::UdpSocket, channels: usize) -> Bench {
 }
 
 async fn of(server: Server, client: PvaClient, channels: usize) -> Bench {
-    let mut links = Vec::new();
+    let (mut links, mut held) = (Vec::new(), Vec::new());
     for pv in (0..channels).map(pv_name) {
-        client.channel(&pv).await.unwrap();
+        held.push(client.channel(&pv).await.unwrap());
         let config = PvaLinkConfig::defaults_for(&pv, LinkDirection::Out);
         links.push(PvaLink::for_test_with_client(config, client.clone()));
     }
@@ -475,6 +479,7 @@ async fn of(server: Server, client: PvaClient, channels: usize) -> Bench {
         server,
         client,
         links,
+        _channels: held,
     }
 }
 
@@ -949,8 +954,11 @@ async fn a_channel_the_server_ends_takes_the_request_that_waits() {
     for step in STEPS {
         let mut bench = up(2, NEVER).await;
         let (a, b) = bench.waiting_at(step).await;
+        let (server, _) = bench.channel(B).await.try_get_active().unwrap();
+        let places = server.places();
         bench.server.destroy(B);
-        b.woken().await;
+        // A wake may be a late one of the reply before.
+        until("end", || server.places() < places).await;
         let a = a.let_go();
         bench.finish(A, step).await;
         done(a).await;
@@ -2030,5 +2038,30 @@ async fn a_create_waits_for_an_older_put_of_another_channel_for_the_timeout() {
             let expected = [(A, Step::Init), (B, Step::Create)];
             bench.server.read_of(expected).await;
         }
+    }
+}
+
+/// The client's second sweep takes a channel that nobody holds. A link that
+/// only puts holds its own between its puts, however far apart they are.
+#[epics_macros_rs::epics_test]
+async fn a_link_keeps_its_channel_between_its_puts() {
+    let mut server = Server::start(true);
+    let client = PvaClient::builder().server_addr(server.addr);
+    let client = client.timeout(NEVER).build();
+    let links = PvaLinkResolver::on_client(crate::test_reactor(), client.clone());
+    let link = LinkRef::new(b"T0?retry=true", Box::leak(Box::default()));
+    links.ioc_building();
+    LinkSet::open_link(&links, LinkHolder::new("ao", b"SRC", "OUT"), link);
+    links.ioc_built();
+    let first = [(NO_PV, Step::Login), (A, Step::Create)];
+    for (value, opens) in [(1.0, &first[..]), (2.0, &[])] {
+        let put = links.put_value(link, EpicsValue::Double(value), LinkPutOp::Plain);
+        put.await.unwrap();
+        for step in opens.iter().copied().chain(STEPS.map(|step| (A, step))) {
+            let [request] = server.read_of([step]).await;
+            server.answer(&request);
+        }
+        server.read_of([(A, Step::Destroy)]).await;
+        client.cache_clear("").await;
     }
 }

@@ -1043,11 +1043,11 @@ enum Fate {
     Unknown,
 }
 
-/// A write by its order, and whether a reply says the server had it.
-#[derive(Clone, Copy, Default)]
+/// A write by its order, and itself while no reply says the server had it.
+#[derive(Default)]
 struct Newest {
     order: u64,
-    stored: bool,
+    unsure: Option<Arc<Wrote>>,
 }
 
 /// A DATA a build queued: its op, and its place in build order, which is
@@ -1326,13 +1326,25 @@ impl<'a> Next<'a> {
         let mut present = put.present_marks();
         mark_members(intro, 0, &mut present);
         // The readback may be older than those on their way to what may go
-        // back. One that a target of this type does not take it cannot come to
-        // hold: what was read goes back there.
-        let mut returns: Vec<Carried> = (self.over.iter().chain(&self.live))
+        // back, or than a newer one out since whose DATA is over. One that a
+        // target of this type does not take it cannot come to hold: what was
+        // read goes back there.
+        let mut returns: Vec<Carried> = Vec::new();
+        for c in (self.over.iter().chain(&self.live))
             .flat_map(|u| u.carries.iter().chain(&u.returns))
             .map(|c| Carried::new(c.wrote.clone(), c.unsure()))
             .filter(|c| meet(&c.bits, &may_go_back))
-            .collect();
+        {
+            let newer = |bit| self.went.get(&bit).filter(|n| n.order > c.wrote.order);
+            for (bit, newest) in c.bits.iter().filter_map(|bit| Some((bit, newer(bit)?))) {
+                if let Some(wrote) = &newest.unsure {
+                    let mut at = BitSet::new();
+                    at.set(bit);
+                    returns.push(Carried::new(wrote.clone(), at));
+                }
+            }
+            returns.push(c);
+        }
         returns.sort_unstable_by_key(|c| c.wrote.order);
         returns.dedup_by(|same, c| {
             let one = same.wrote.order == c.wrote.order;
@@ -1488,8 +1500,9 @@ impl Outbox {
                     let newest = self.went.entry(bit).or_default();
                     let order = c.wrote.order;
                     if order >= newest.order {
-                        let stored = stored || order == newest.order && newest.stored;
-                        *newest = Newest { order, stored };
+                        let had = order == newest.order && newest.unsure.is_none();
+                        let unsure = (!stored && !had).then(|| c.wrote.clone());
+                        *newest = Newest { order, unsure };
                     }
                 }
             }
@@ -1500,7 +1513,7 @@ impl Outbox {
     /// Whether a reply says the server had the newest write that went out to
     /// `bit`.
     fn has_newest(&self, bit: usize) -> bool {
-        self.went.get(&bit).is_some_and(|newest| newest.stored)
+        (self.went.get(&bit)).is_some_and(|newest| newest.unsure.is_none())
     }
 
     /// Each write lost with its circuit that has no value left to send and asks

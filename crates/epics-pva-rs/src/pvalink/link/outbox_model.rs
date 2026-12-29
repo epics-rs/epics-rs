@@ -193,8 +193,8 @@ struct Model {
     /// The unanswered DATAs.
     datas: BTreeMap<u64, MData>,
     /// The newest write to each leaf in a DATA no longer out and not refused,
-    /// and whether a reply says it is stored.
-    went: BTreeMap<&'static str, (u64, bool)>,
+    /// with its value while no reply says it is stored.
+    went: BTreeMap<&'static str, (u64, Option<String>)>,
     /// The newest write to each leaf that converted and whose writer a reply
     /// told done.
     done: BTreeMap<&'static str, u64>,
@@ -416,17 +416,15 @@ impl Model {
     fn retire(&mut self, at: u64, outcome: &Outcome) -> Option<MData> {
         let data = self.datas.remove(&at)?;
         if !matches!(outcome, Outcome::Refused(_)) {
-            let returns = data
-                .returns
-                .iter()
-                .map(|(leaf, (order, _))| (*leaf, *order));
-            let carries =
-                (data.carries.iter()).flat_map(|c| c.leaves.iter().map(|l| (*l, c.order)));
-            for (leaf, order) in carries.chain(returns) {
-                let (newest, stored) = self.went.entry(leaf).or_default();
-                *stored =
-                    *outcome == Outcome::Ok && order >= *newest || *stored && order <= *newest;
-                *newest = order.max(*newest);
+            let returns = (data.returns.iter()).map(|(leaf, sent)| (*leaf, sent.clone()));
+            let carries = (data.carries.iter())
+                .flat_map(|c| c.leaves.iter().map(|l| (*l, (c.order, c.value.clone()))));
+            for (leaf, (order, value)) in carries.chain(returns) {
+                let unsure = (*outcome != Outcome::Ok).then_some(value);
+                let (newest, was) = (self.went.entry(leaf)).or_insert((order, unsure.clone()));
+                if order > *newest || order == *newest && unsure.is_none() {
+                    (*newest, *was) = (order, unsure);
+                }
             }
         }
         Some(data)
@@ -436,7 +434,7 @@ impl Model {
     fn finish_over(&mut self) {
         for g in self.going() {
             if g.w.proc == ProcMode::Npp && g.is_over() {
-                let stored = g.over.iter().all(|leaf| self.went[leaf].1);
+                let stored = g.over.iter().all(|leaf| self.went[leaf].1.is_none());
                 let why = if stored {
                     Outcome::Ok
                 } else {
@@ -715,7 +713,13 @@ impl Model {
         });
         let mut on_the_way: BTreeMap<&str, (u64, String)> = BTreeMap::new();
         for (_, data) in self.in_the_way() {
-            for (leaf, newer) in data.unsure() {
+            for (leaf, mut newer) in data.unsure() {
+                if let Some((order, unsure)) = self.went.get(leaf)
+                    && *order > newer.0
+                {
+                    let value = unsure.as_ref().unwrap_or(&newer.1);
+                    newer = (*order, value.clone());
+                }
                 let has = on_the_way.entry(leaf).or_insert_with(|| newer.clone());
                 if has.0 < newer.0 {
                     *has = newer;
@@ -768,7 +772,7 @@ impl Model {
         let at = self.built;
         // No reply tells of these but one to a newer write's DATA.
         for g in &going {
-            let told = |leaf: &&str| written.contains_key(leaf) || self.went[leaf].1;
+            let told = |leaf: &&str| written.contains_key(leaf) || self.went[leaf].1.is_none();
             if !g.over.iter().all(told) {
                 let taken = self.links.get_mut(&g.link).unwrap().taken.as_mut();
                 Self::end(
@@ -3458,6 +3462,25 @@ fn a_lost_write_goes_again_where_a_newer_one_was_refused() {
     driver.tells(2);
     let again = driver.goes_out();
     assert_eq!(driver.world.lock().data(again).values["value"], "1");
+}
+
+/// What goes back over an older write still out is the newest that went out,
+/// though its DATA was ended for one the server refused.
+#[test]
+fn an_unanswered_write_does_not_go_back_over_a_newer_one() {
+    let mut driver = Driver::scripted();
+    let npp = |v: &str| a_write("value", Some(v.into()), ProcMode::Npp, true);
+    driver.writes_so(npp("1"), false, true);
+    driver.writes_so(a_write("", None, ProcMode::Pp, false), false, false);
+    driver.goes_out();
+    driver.writes_so(npp("2"), false, false);
+    driver.goes_out();
+    driver.writes_so(npp("3"), false, false);
+    let refused = driver.goes_out();
+    driver.told(refused, Outcome::Refused("no".into()));
+    driver.writes_so(a_write("", None, ProcMode::Pp, false), false, false);
+    let back = driver.goes_out();
+    assert_eq!(driver.world.lock().data(back).values["value"], "2");
 }
 
 /// Such a reply that cannot be read tells nothing of what the target has.

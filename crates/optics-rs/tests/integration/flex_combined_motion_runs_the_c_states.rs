@@ -545,11 +545,16 @@ impl Told {
         })
     }
 
-    /// The records are away and `setPoints` has seen it: a loss that ends sooner is none to the
-    /// program.
+    /// The records are away and `setPoints` has seen it.
     async fn away(&self) {
-        let reads = task::thread_by_name("flexCombinedMotion_1").expect("setPoints runs");
         self.records.away();
+        self.loss_seen().await;
+    }
+
+    /// `setPoints` has seen that it cannot read the set point: a loss that ends sooner is none
+    /// to the program.
+    async fn loss_seen(&self) {
+        let reads = task::thread_by_name("flexCombinedMotion_1").expect("setPoints runs");
         let deadline = task::deadline_from_now(FACT_BUDGET);
         while seq_current_state(SeqThreadId(reads.id())) != Some("away") {
             assert!(task::Instant::now() < deadline, "the loss not seen");
@@ -3439,6 +3444,7 @@ async fn a_set_point_put_while_it_may_not_be_read_is_told() {
     t.stands_at(5.0).await;
     let out = own_process::FdCapture::new(1);
     rights(&t.f.ioc, "WRITE", "NONE");
+    t.loss_seen().await;
     put(&t.f.ioc, "X:flex:setPoint", 15.0).await;
     holds(&t.f.ioc, "X:flex:busy", 1.0).await;
     rights(&t.f.ioc, "WRITE", "WRITE");

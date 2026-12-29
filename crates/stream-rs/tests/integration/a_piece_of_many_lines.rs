@@ -1422,7 +1422,7 @@ fn hears_a_device_that_was_silent_while_the_record_was_held() {
         ioc.while_held("REC", || {
             ioc.driver(|port| (0..17).for_each(|_| input(port, &"0".repeat(1 << 16))));
             // not-a-wait: the device pauses, for longer than ReadTimeout
-            std::thread::sleep(Duration::from_millis(550));
+            std::thread::sleep(Duration::from_millis(1500));
         });
         ioc.until("AL", "1").await;
         piece(ioc, "12\n");

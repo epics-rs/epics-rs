@@ -1252,7 +1252,7 @@ fn a_line_left_open_during_a_run_and_a_new_one() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let run = "p { ReadTimeout = 100; in \"%s\"; event(4) 100000; @init { out \"I\"; } }";
+    let run = "p { ReadTimeout = 2000; in \"%s\"; event(4) 100000; @init { out \"I\"; } }";
     with_lines(Ends::OfPort, run, async |ioc| {
         listens(ioc);
         piece(ioc, "1\n");
@@ -3903,7 +3903,7 @@ pub(super) fn silence() {
     silence_of(Duration::from_millis(200));
 }
 
-fn silence_of(age: Duration) {
+pub(super) fn silence_of(age: Duration) {
     let since = Instant::now();
     // not-a-wait: the age at which a line begun is over
     wait_until("silence", || since.elapsed() >= age);
@@ -3912,13 +3912,13 @@ fn silence_of(age: Duration) {
 /// A line cut is over with the device's silence, so an end alone that comes
 /// later is not its end.
 fn an_end_behind_a_cut_line_and_silence(ends: Ends) {
-    let protocol = format!("p {{ {SHORT} in \"%s\"; event(4) 100000; }}");
-    with_lines_and(ends, IO_INTR, &protocol, async |ioc| {
+    let protocol = "p { ReplyTimeout = 100000; ReadTimeout = 2000; in \"%s\"; event(4) 100000; }";
+    with_lines_and(ends, IO_INTR, protocol, async |ioc| {
         polls(ioc);
         held(ioc, || ioc.driver(|port| too_much(port, "x", "x")));
         ioc.until("N", "1").await;
         polls(ioc);
-        silence();
+        silence_of(Duration::from_millis(2200));
         pieces(ioc, &["\n", "5\n"]);
         shows_all(ioc, 2, &["5"]).await;
     });

@@ -1,6 +1,8 @@
 //! Input refused while no `in` accepts any is a gap: the piece of a line kept
 //! from before it is not joined with what comes after it.
 
+use std::time::Duration;
+
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
@@ -17,7 +19,7 @@ use stream_rs::protocol;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, event, ioc, ioc_on, octet, wait_until};
 use super::a_loss_of_input_waits_its_turn::{held, too_much};
-use super::a_reconnect_owes_an_init::silence;
+use super::a_reconnect_owes_an_init::silence_of;
 use super::common::{self, Core, MOCK};
 
 const RECORD: &str = r#"
@@ -235,11 +237,11 @@ fn a_line_begun_behind_a_cut_one_and_silence() {
     }
     let refused = |ioc: &Ioc| {
         piece("2")(ioc);
-        silence();
+        silence_of(Duration::from_millis(1100));
         piece("3")(ioc);
     };
     let value = async |ioc: &Ioc| ioc.until("REC", "3").await;
-    test_block_on(ended_by_with(100, OF_PORT, ["7\n1", ""], refused, value));
+    test_block_on(ended_by_with(1000, OF_PORT, ["7\n1", ""], refused, value));
 }
 
 /// The whole line before it is an input of its own.

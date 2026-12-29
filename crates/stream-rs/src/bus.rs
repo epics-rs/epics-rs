@@ -138,6 +138,8 @@ pub struct DriverCallback {
     pub(crate) called: Option<Instant>,
     /// The output asked for was still to be written then.
     pub(crate) unsent: bool,
+    /// The port was asked behind the input before, and had nothing.
+    pub(crate) silence: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +169,11 @@ impl DriverCallback {
 
     pub(crate) fn unsent(mut self, unsent: bool) -> Self {
         self.unsent = unsent;
+        self
+    }
+
+    pub(crate) fn silence(mut self, silence: bool) -> Self {
+        self.silence = silence;
         self
     }
 
@@ -201,6 +208,7 @@ impl DriverCallback {
             step: Box::new(step),
             called: None,
             unsent: false,
+            silence: false,
         }
     }
 
@@ -301,6 +309,11 @@ pub trait Client: Send + Sync {
     fn in_terminator_defined(&self) -> bool {
         self.get_in_terminator().is_some()
     }
+    /// Whether the port may be read for the client beside its own reads. Asked
+    /// as [`Self::in_terminator_defined`] is.
+    fn accepts_input(&self) -> bool {
+        false
+    }
     /// `getOutTerminator`: `None` when no terminator is defined.
     fn get_out_terminator(&self) -> Option<Vec<u8>>;
     fn name(&self) -> String;
@@ -350,6 +363,9 @@ pub trait StreamBusInterface: Send + Sync {
     fn found_at_once(&self) -> bool {
         false
     }
+    /// The protocol's `ReadTimeout`, whatever a request asks for: how long
+    /// nothing comes between two inputs that are not one.
+    fn set_silence(&self, _readtimeout_ms: u64) {}
     /// Implement when `supports_event` returns true.
     fn accept_event(&self, _mask: u64, _replytimeout_ms: u64) -> bool {
         false
@@ -487,6 +503,7 @@ pub trait ClientBus {
     fn bus_found_at_once(&self) -> bool {
         false
     }
+    fn bus_set_silence(&self, _readtimeout_ms: u64) {}
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool;
     /// `busRelease`: release the bus, handing it back to drop.
     fn bus_release(&mut self) -> Released;
@@ -528,6 +545,11 @@ impl ClientBus for Option<Arc<BusInterface>> {
     }
     fn bus_found_at_once(&self) -> bool {
         self.as_ref().is_some_and(|b| b.bus.found_at_once())
+    }
+    fn bus_set_silence(&self, readtimeout_ms: u64) {
+        if let Some(b) = self {
+            b.bus.set_silence(readtimeout_ms);
+        }
     }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.as_ref()

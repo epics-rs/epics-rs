@@ -66,6 +66,20 @@ struct Calls {
     behind: Behind,
 }
 
+impl Calls {
+    /// What waits for the busy record, which stays so.
+    fn kept(&self) -> Vec<DriverCallback> {
+        std::mem::take(self.behind.lock().unwrap().as_mut().unwrap())
+    }
+    /// The record is busy no longer.
+    fn go_on(&self) {
+        let behind = self.behind.lock().unwrap().take();
+        for mut callback in behind.unwrap() {
+            while callback.run() {}
+        }
+    }
+}
+
 impl Client for Rec {
     fn driver_callback(&self, mut callback: DriverCallback) {
         if let Some(behind) = &mut *self.behind.lock().unwrap() {
@@ -73,8 +87,16 @@ impl Client for Rec {
         }
         while callback.run() {}
     }
+    fn timer_expired(&self, expire: &bus::Expiry) {
+        let expire = expire.clone();
+        self.driver_callback(DriverCallback::event(move || expire.run()));
+    }
     fn in_entry(&self) -> bool {
         self.behind.lock().unwrap().is_none()
+    }
+    /// A busy record is one in its `in`.
+    fn accepts_input(&self) -> bool {
+        self.behind.lock().unwrap().is_some()
     }
     fn lock_callback(&self, status: StreamIoStatus) {
         let _ = self.locks.lock().unwrap().send(status);
@@ -390,6 +412,9 @@ fn attach(client: &Arc<dyn Client>, portname: &str) -> (Option<bus::BusInterface
     capture_stderr();
     set_stream_debug(1);
     let found = bus::find(client, portname, 0, "");
+    if let Some(bus) = &found {
+        bus.bus().set_silence(100);
+    }
     set_stream_debug(0);
     (found, bus_lines(&take_captured()))
 }
@@ -1988,6 +2013,73 @@ fn an_async_read_polls_until_the_interface_goes() {
     assert_eq!(book.lock().unwrap().read_sizes.len(), polls);
 }
 
+/// A poll timer that has gone off by the time its interface is released
+/// asks the port nothing, whoever still keeps the interface.
+#[test]
+fn a_released_interface_polls_no_more() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const REPLY_MS: u64 = 20;
+    stream_rs::asyn::register();
+    let (handle, book) = script("RQ");
+    let (bus, _calls, _client) = locked("RQ", None);
+    assert!(bus.bus().unlock());
+    let polls = || {
+        let reads = &book.lock().unwrap().read_sizes;
+        reads.iter().filter(|&&n| n == 63).count()
+    };
+    let (release, held) = channel::<()>();
+    let (busy, is_busy) = channel();
+    let hold = spawn_background(CallbackPriority::Low, async move {
+        busy.send(()).unwrap();
+        let _ = held.recv_timeout(WAIT);
+    });
+    is_busy.recv_timeout(WAIT).unwrap();
+    assert!(bus.bus().read_request(REPLY_MS, 100, 0, true));
+    idle(&handle);
+    let due = Duration::from_millis(REPLY_MS) + duration_from_secs(thread_sleep_quantum());
+    test_block_on(spawn_background_after(CallbackPriority::High, due, async {})).unwrap();
+    drop(bus.bus().release());
+    release.send(()).unwrap();
+    test_block_on(hold).unwrap();
+    // behind the timer's end on the band's one worker
+    test_block_on(spawn_background(CallbackPriority::Low, async {})).unwrap();
+    idle(&handle);
+    assert_eq!(polls(), 1);
+}
+
+/// The look is due after the release, and the record still has the input.
+#[test]
+fn a_released_interface_looks_no_more() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const READ_MS: u64 = 300;
+    stream_rs::asyn::register();
+    let (handle, book, bus, calls, _client) =
+        intr_rec_on(script_with("RL", true, false), "RL", Some(b"\r"));
+    let reads = || book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(100_000, READ_MS, 0, true));
+    until("no poll", || reads() == 1);
+    *calls.behind.lock().unwrap() = Some(Vec::new());
+    input(&handle, &book, b"1", EomReason::empty());
+    drop(bus.bus().release());
+    idle(&handle);
+    let before = reads();
+    let past = Duration::from_millis(READ_MS + 100);
+    test_block_on(spawn_background_after(
+        CallbackPriority::High,
+        past,
+        async {},
+    ))
+    .unwrap();
+    test_block_on(spawn_background(CallbackPriority::Low, async {})).unwrap();
+    idle(&handle);
+    // `idle`'s own
+    assert_eq!(reads(), before + 1);
+}
+
 /// What an async poll reads is not handed on, asynReadHandler has had it
 /// (:925-938); it reads on until the read timeout, which ends no line, C
 /// reports one (:1010-1014), and polls again. A poll's timeout with bytes is a
@@ -2794,6 +2886,84 @@ fn a_refused_device_terminator_leaves_the_input_as_read() {
             vec![(Success, OwnedReadInput::Bytes(b"12\r\n".to_vec()), -1)],
             (IoTimeout, OwnedReadInput::Bytes(Vec::new()), 0)
         )
+    );
+}
+
+/// So it does where the port is asked for the rest while the callback that
+/// began the line is still to return.
+#[test]
+fn input_wanting_more_times_out_behind_a_slow_callback() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let (handle, book, bus, calls, _client) =
+        intr_rec_on(script_with("IS", true, false), "IS", Some(b"\r"));
+    let reads = || book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(100_000, 300, 0, true));
+    until("no poll", || reads() == 1);
+    *calls.behind.lock().unwrap() = Some(Vec::new());
+    input(&handle, &book, b"12", EomReason::empty());
+    let mut callback = calls.kept().remove(0);
+    while callback.run() {}
+    until("the port not asked", || reads() == 3);
+    idle(&handle);
+    drop(callback);
+    calls.go_on();
+    assert_eq!(
+        reads_then_timeout(&calls),
+        (
+            vec![(Success, OwnedReadInput::Bytes(b"12".to_vec()), -1)],
+            (IoTimeout, OwnedReadInput::Bytes(Vec::new()), 0)
+        )
+    );
+}
+
+/// Input in time that a busy record has still to take is the rest of the line,
+/// also where the end of the line's time is told first.
+#[test]
+fn input_wanting_more_has_what_waits_for_the_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let (handle, book, bus, calls, _client) =
+        intr_rec_on(script_with("IW", true, false), "IW", Some(b"\r"));
+    let reads = || book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(100_000, 300, 0, true));
+    until("no poll", || reads() == 1);
+    input(&handle, &book, b"1", EomReason::empty());
+    *calls.behind.lock().unwrap() = Some(Vec::new());
+    input(&handle, &book, b"2", EomReason::empty());
+    until("the port not asked", || reads() == 4);
+    idle(&handle);
+    until("no end of the time", || {
+        calls.behind.lock().unwrap().as_ref().unwrap().len() > 1
+    });
+    let mut kept = calls.kept();
+    for mut end in kept.split_off(1) {
+        while end.run() {}
+    }
+    idle(&handle);
+    while kept[0].run() {}
+    drop(kept);
+    calls.go_on();
+    assert_eq!(
+        reads_then_timeout(&calls),
+        (
+            [b"1", b"2"]
+                .map(|piece| (Success, OwnedReadInput::Bytes(piece.to_vec()), -1))
+                .to_vec(),
+            (IoTimeout, OwnedReadInput::Bytes(Vec::new()), 0)
+        )
+    );
+}
+
+/// What was asked of `handle`'s port before has been done.
+fn idle(handle: &asyn_rs::port_handle::PortHandle) {
+    let _ = handle.submit_octet_read_blocking(
+        OctetReadOp::Read { buf_size: 1 },
+        AsynUser::new(0).with_priority(asyn_rs::port::QueuePriority::Low),
     );
 }
 

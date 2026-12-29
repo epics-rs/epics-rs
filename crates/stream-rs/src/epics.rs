@@ -2126,7 +2126,7 @@ impl StreamCoreHooks for StreamHooks {
         let next_run = ended && io_intr && self.shared.interrupt_accept();
         if next_run {
             // re-enable early input
-            core.flags.set(core.flags.get() | ACCEPT_INPUT);
+            core.set_flags(ACCEPT_INPUT);
         }
         let terminating = TERMINATING.load(Ordering::Acquire);
         if init {

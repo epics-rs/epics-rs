@@ -82,11 +82,13 @@ mod reload_from_a_record;
 mod reload_keeps_the_record;
 mod reload_stale_reply;
 mod runtime;
+mod silence_parts_messages;
 mod std_converters;
 mod stream_init_after;
 mod stream_init_in_dev_sup_passes;
 mod stringout_posts;
 mod the_end_of_init_brings_io_intr_back;
+mod the_port_is_looked_at_beside_the_record;
 mod timestamp_converter;
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
+use fact_budget::FACT_BUDGET;
 use stream_rs::bus::StreamIoStatus::{StreamIoEnd, StreamIoSuccess};
 use stream_rs::bus::{Client, ReadInput};
 use stream_rs::core::ProtocolResult::{self, Fault, Success};
@@ -427,10 +428,14 @@ record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0") fie
 record(calc, "DONE") { field(INPA, "REC.STAT") field(INPB, "DONE") field(CALC, "B*100+A") }
 record(longin, "NEXT") { field(DTYP, "stream") field(INP, "@p.proto next DEV 0") }
 "#;
-    let protocol = "ReplyTimeout = 100000; ReadTimeout = 1000; LockTimeout = 100000;
-        p { out 'QLONG|6\\n'; in '%d'; } next { out 'Q12\\n'; in '%d'; }";
+    // NEXT waits for the port while each MiB takes the time it is given below
+    let turn = FACT_BUDGET.as_millis() * (LONG / MIB) as u128;
+    let protocol = format!(
+        "ReplyTimeout = 100000; ReadTimeout = 1000; LockTimeout = {turn};
+        p {{ out 'QLONG|6\\n'; in '%d'; }} next {{ out 'Q12\\n'; in '%d'; }}"
+    );
     test_block_on(async {
-        let ioc = ioc(protocol, records, true, |_| {}).await;
+        let ioc = ioc(&protocol, records, true, |_| {}).await;
         let eos = RequestOp::SetInputEos { eos: b"\n".into() };
         ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
         ioc.put("REC", "PROC", "1");

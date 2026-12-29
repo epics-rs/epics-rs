@@ -22,6 +22,7 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pv_request::PvRequestBuilder;
 use epics_pva_rs::pvdata::{PvField, ScalarValue};
 use epics_pva_rs::server::PvDatabaseSource;
+use epics_pva_rs::server_native::ChannelSource;
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::blocking::BlockingPvaServer;
@@ -59,7 +60,10 @@ impl Driver {
     ];
 
     pub(crate) fn serve(self, db: &Arc<PvDatabase>) -> Serving {
-        let source = Arc::new(PvDatabaseSource::new(db.clone()));
+        self.serve_source(Arc::new(PvDatabaseSource::new(db.clone())))
+    }
+
+    pub(crate) fn serve_source(self, source: Arc<impl ChannelSource + 'static>) -> Serving {
         let bind = (Ipv4Addr::LOCALHOST, 0);
         let config = PvaServerConfig::isolated();
         let reactor = Reactor::current().expect("inside the test runtime");

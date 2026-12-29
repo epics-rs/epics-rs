@@ -243,11 +243,8 @@ impl WireBatch {
     /// The batch as it goes on the wire.
     #[cfg(test)]
     pub(crate) fn wire(&self) -> Vec<u8> {
-        self.parts
-            .iter()
-            .flat_map(|p| self.part(p))
-            .copied()
-            .collect()
+        let parts: Vec<_> = self.parts.iter().map(|p| self.part(p)).collect();
+        parts.concat()
     }
 }
 

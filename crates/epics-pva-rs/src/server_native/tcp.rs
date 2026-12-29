@@ -6533,7 +6533,7 @@ const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 #[derive(Clone)]
 enum TxSink {
     /// The writer's `rx`, whose push wakes the writer.
-    Writer(tokio::sync::mpsc::Sender<Outbound>),
+    Writer(mpsc::Sender<Outbound>),
     /// The [`HostQueue`]: the producer is a subscriber the writer is
     /// polling right now, and the writer takes the frame when that poll
     /// returns.
@@ -6567,13 +6567,8 @@ impl SrvTx {
     fn channel(
         depth: usize,
         tx_limit_bytes: usize,
-    ) -> (
-        Self,
-        tokio::sync::mpsc::Receiver<Outbound>,
-        TxBudget,
-        SubscriberSet,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::channel(depth);
+    ) -> (Self, mpsc::Receiver<Outbound>, TxBudget, SubscriberSet) {
+        let (tx, rx) = mpsc::channel(depth);
         // Shares apart: a reply waiting for its bytes never waits for a monitor
         // waiting for its turn, nor for an answer laid in the line behind it.
         let updates = (tx_limit_bytes / 2).clamp(1, WRITER_COALESCE_BYTES);
@@ -6780,7 +6775,7 @@ impl SrvTx {
     }
 
     /// The sender of `rx`, which a hosted producer has none of.
-    fn rx_sender(&self) -> Option<&tokio::sync::mpsc::Sender<Outbound>> {
+    fn rx_sender(&self) -> Option<&mpsc::Sender<Outbound>> {
         match &self.sink {
             TxSink::Writer(tx) => Some(tx),
             TxSink::Hosted(_) => None,
@@ -6849,10 +6844,7 @@ impl SrvTx {
             _ => None,
         };
         match (slot, body) {
-            (Some(slot), AnswerBody::Encoded(reply)) => {
-                line.queued += 1;
-                slot.send(reply.frame.into(), |queued| Outbound::Reply(queued, None));
-            }
+            (Some(slot), AnswerBody::Encoded(reply)) => slot.send_next(line, reply.frame.into()),
             (_, body) => {
                 let answer = Answer {
                     sid,
@@ -6878,14 +6870,11 @@ impl SrvTx {
         self.send_in_turn(AnswersOf::Channel(sid), frame).await;
     }
 
-    async fn send(
-        &self,
-        buf: impl Into<TxFrame>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+    async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let permit = self
             .reserve(buf.into())
             .await
-            .map_err(tokio::sync::mpsc::error::SendError)?;
+            .map_err(mpsc::error::SendError)?;
         permit.send();
         Ok(())
     }
@@ -7969,7 +7958,7 @@ impl SubscriberSet {
     async fn run(
         mut self,
         mut adopt: mpsc::UnboundedReceiver<HostedSubscriber>,
-        out: tokio::sync::mpsc::WeakSender<Outbound>,
+        out: mpsc::WeakSender<Outbound>,
     ) {
         while Arc::strong_count(&self.host) > 1 || self.live() > 0 {
             tokio::select! {
@@ -8036,7 +8025,7 @@ fn poll_unbudgeted<T>(
 /// The writer task's inputs: `rx`, and the MONITOR subscribers it adopted
 /// from `rx`.
 struct WriterQueues {
-    rx: tokio::sync::mpsc::Receiver<Outbound>,
+    rx: mpsc::Receiver<Outbound>,
     subscribers: SubscriberSet,
     answers: AnswerIntake,
     /// The entry taken from `rx` last, until it is in a batch.
@@ -8049,7 +8038,7 @@ struct WriterQueues {
 }
 
 impl WriterQueues {
-    fn new(rx: tokio::sync::mpsc::Receiver<Outbound>, subscribers: SubscriberSet) -> Self {
+    fn new(rx: mpsc::Receiver<Outbound>, subscribers: SubscriberSet) -> Self {
         Self {
             rx,
             answers: AnswerIntake {
@@ -8392,13 +8381,27 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<W
 /// ([`SrvTx::reserve_rx`]). Dropping it unused returns both.
 struct RxSlot<'a> {
     bytes: TxBytes,
-    permit: tokio::sync::mpsc::Permit<'a, Outbound>,
+    permit: mpsc::Permit<'a, Outbound>,
 }
 
 impl RxSlot<'_> {
-    fn send(self, frame: TxFrame, entry: impl FnOnce(Queued) -> Outbound) {
+    /// The entry comes back once the writer is gone.
+    fn send(
+        self,
+        frame: TxFrame,
+        entry: impl FnOnce(Queued) -> Outbound,
+    ) -> Result<(), mpsc::error::SendError<Outbound>> {
         self.permit
-            .send(entry(Queued(frame, FrameHold::Rx(self.bytes))));
+            .send(entry(Queued(frame, FrameHold::Rx(self.bytes))))
+    }
+
+    /// Send the reply that goes next in `line`. The bytes of one that comes back
+    /// wake whoever waits for room, who may take the line where it is woken.
+    fn send_next(self, mut line: parking_lot::MutexGuard<'_, WaitingReplies>, frame: TxFrame) {
+        line.queued += 1;
+        let refused = self.send(frame, |queued| Outbound::Reply(queued, None));
+        drop(line);
+        drop(refused);
     }
 }
 
@@ -8418,7 +8421,7 @@ enum TxSlot<'a> {
 impl TxPermit<'_> {
     fn send(self) {
         match self.slot {
-            TxSlot::Writer(slot) => slot.send(self.frame, Outbound::Frame),
+            TxSlot::Writer(slot) => drop(slot.send(self.frame, Outbound::Frame)),
             TxSlot::Hosted(host, end) => {
                 end.sent.fetch_add(1, Ordering::Relaxed);
                 host.push(end.ioid, self.frame);
@@ -8442,7 +8445,7 @@ impl ReplyPermit<'_> {
             frame,
             mut turn,
         } = self;
-        slot.send(frame.into(), |queued| Outbound::Reply(queued, opens));
+        let _ = slot.send(frame.into(), |queued| Outbound::Reply(queued, opens));
         turn.left = Left::Queued;
     }
 }
@@ -8514,10 +8517,7 @@ impl ChannelTx {
     /// Emit a per-channel frame, charging its length to the channel's
     /// `statTx` first so the report stays exact even if the send races
     /// a writer-task shutdown.
-    async fn send(
-        &self,
-        buf: impl Into<TxFrame>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+    async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.tx.send(buf).await
@@ -9761,7 +9761,7 @@ pub(super) async fn handle_connection_io(
                     // Behind a full queue it would prove nothing: what stands
                     // there already asks the peer to take bytes.
                     if let Some(slot) = tx.reserve_rx_now(buf.len()) {
-                        slot.send(buf.into(), Outbound::Frame);
+                        let _ = slot.send(buf.into(), Outbound::Frame);
                     }
                     continue;
                 }
@@ -13251,17 +13251,13 @@ fn test_srv_tx(depth: usize) -> (SrvTx, TestRx) {
 /// frames then queue behind it.
 #[cfg(test)]
 struct TestRx {
-    rx: tokio::sync::mpsc::Receiver<Outbound>,
+    rx: mpsc::Receiver<Outbound>,
     adopt: mpsc::UnboundedSender<HostedSubscriber>,
 }
 
 #[cfg(test)]
 impl TestRx {
-    fn new(
-        rx: tokio::sync::mpsc::Receiver<Outbound>,
-        subscribers: SubscriberSet,
-        tx: &SrvTx,
-    ) -> Self {
+    fn new(rx: mpsc::Receiver<Outbound>, subscribers: SubscriberSet, tx: &SrvTx) -> Self {
         let (adopt, adopted) = mpsc::unbounded_channel();
         let out = tx.rx_sender().expect("the writer's handle").downgrade();
         crate::test_reactor().spawn(subscribers.run(adopted, out));
@@ -13289,7 +13285,7 @@ impl TestRx {
         Some(self.take(item))
     }
 
-    fn try_recv(&mut self) -> Result<Vec<u8>, tokio::sync::mpsc::error::TryRecvError> {
+    fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
         let item = self.rx.try_recv()?;
         Ok(self.take(item))
     }
@@ -28747,6 +28743,17 @@ mod reply_order_tests {
             [true, true],
             "a reply laid in a line that has closed"
         );
+
+        let mut wire = Wire::new(8);
+        let tx = wire.tx.tx.clone();
+        let slot = tx.reserve_rx_now(usize::MAX).expect("an empty queue");
+        wire.queues = Wire::new(1).queues;
+        let (reply, seen) = watch(&wire);
+        let mut room = std::pin::pin!(tx.budget.acquire(1));
+        let mut cx = Context::from_waker(&reply);
+        assert!(room.as_mut().poll(&mut cx).is_pending());
+        slot.send_next(tx.host.replies.waiting.lock(), frame(1).into());
+        assert_eq!(seen(), [true, true], "a reply that finds the writer gone");
     }
 
     /// The task of the reply 3 has no worker: it is polled no second time.
@@ -32937,7 +32944,7 @@ mod tx_byte_budget_tests {
         );
         drop(TxBudgetCloseGuard(budget));
         match futures_util::future::poll_immediate(parked.as_mut()).await {
-            Some(Err(tokio::sync::mpsc::error::SendError(frame))) => {
+            Some(Err(mpsc::error::SendError(frame))) => {
                 assert_eq!(frame.len(), 1, "the unsent frame comes back to the caller");
             }
             Some(Ok(())) => panic!("a closed budget must not admit new frames"),
@@ -33766,9 +33773,11 @@ mod hosted_subscriber_tests {
                 let end = super::OpEnd(subscriber.hosted.end.0.clone());
                 let slot = tx.reserve_rx_now(0).expect("room for the INIT reply");
                 drop(writer.take());
-                slot.send(Vec::new().into(), |reply| {
+                let sent = slot.send(Vec::new().into(), |reply| {
                     Outbound::Reply(reply, Some(subscriber))
                 });
+                assert!(sent.is_err(), "the writer is gone");
+                drop(sent);
                 end
             } else {
                 if ends_at == "before" {

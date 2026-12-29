@@ -2205,6 +2205,7 @@ fn outcome_of(r: &PvaResult<()>) -> Outcome {
 
 /// Past every run's end.
 fn in_a_day() -> task::Instant {
+    // not-a-wait: a deadline past every run's end, no run reaches it
     task::deadline_from_now(Duration::from_secs(24 * 3600))
 }
 

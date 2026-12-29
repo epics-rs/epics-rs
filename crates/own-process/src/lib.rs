@@ -46,6 +46,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 #[cfg(unix)]
@@ -61,6 +62,17 @@ const CHILD: &str = "OWN_PROCESS_TEST";
 /// libtest's stdout cannot be once a thread of the test prints into it. A
 /// process the child starts the same way inherits it and adds its own line.
 const RAN: &str = "OWN_PROCESS_RAN";
+
+/// Runs `f`, which opens a socket or starts a program, while no other thread
+/// is in here; [`Child::spawn`] is. macOS makes a socket close-on-exec by a
+/// second call: a program started between the two keeps a copy, and with it
+/// the socket's port, until it ends. The lock does not nest: `f` starts no
+/// [`Child`] and draws no port itself.
+pub fn between_spawns<T>(f: impl FnOnce() -> T) -> T {
+    static SPAWN: Mutex<()> = Mutex::new(());
+    let _spawn = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    f()
+}
 
 /// One test of this binary run alone in a child process on [`LOOPBACK`], as
 /// [`rerun_with_env`] runs one, for a test whose parent judges what the child
@@ -133,14 +145,12 @@ impl Child {
     pub fn spawn(mut self) -> Running {
         // `--nocapture`: the parent holds the child's streams already, and a test
         // that reads its own fds 1 and 2 needs `print!` to reach them.
-        let process = self
-            .cmd
-            .arg(if self.captured {
-                "--show-output"
-            } else {
-                "--nocapture"
-            })
-            .spawn()
+        self.cmd.arg(if self.captured {
+            "--show-output"
+        } else {
+            "--nocapture"
+        });
+        let process = between_spawns(|| self.cmd.spawn())
             .unwrap_or_else(|e| panic!("spawn the child for {}: {e}", self.name));
         Running {
             name: self.name,

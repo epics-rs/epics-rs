@@ -45,23 +45,20 @@ fn said_until(
     let text = |name: &str| std::fs::read_to_string(path(name)).unwrap();
     std::fs::write(path("x.db"), "record(ai, \"X\") {}\n").unwrap();
     let repeater = named_port::HeldPort::udp();
-    let mut ioc = Killed(
-        own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
-            .args(["--port", "0"])
-            .args(args)
-            .arg("-d")
-            .arg(path("x.db"))
-            .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
-            .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-            .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
-            .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
-            .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(std::fs::File::create(path("out")).unwrap())
-            .stderr(std::fs::File::create(path("err")).unwrap())
-            .spawn()
-            .unwrap(),
-    );
+    let mut ioc = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
+    ioc.args(["--port", "0"])
+        .args(args)
+        .arg("-d")
+        .arg(path("x.db"))
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
+        .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
+        .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+        .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(path("out")).unwrap())
+        .stderr(std::fs::File::create(path("err")).unwrap());
+    let mut ioc = Killed(own_process::between_spawns(|| ioc.spawn()).unwrap());
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     let port = loop {
         let err = text("err");

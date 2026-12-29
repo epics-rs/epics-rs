@@ -197,7 +197,8 @@ pub fn udp_port_is_held(port: u16) -> bool {
 /// A wildcard bind of `port` that only another socket on the number, or on
 /// Windows an excluded port range, refuses.
 fn port_is_held(ty: Type, port: u16) -> bool {
-    matches!(probe_bind(ty, port), Err(e) if port_held(&e))
+    let probe = own_process::between_spawns(|| probe_bind(ty, port));
+    matches!(probe, Err(e) if port_held(&e))
 }
 
 /// The probe's wildcard bind; `Ok` is a number free on `ty`.
@@ -478,10 +479,12 @@ impl HeldPort {
             let run = port..port + width;
             let leases = run.clone().map(try_lease).collect::<Option<Vec<_>>>()?;
             let free = |ty| run.clone().try_for_each(|p| probe_bind(ty, p));
-            match free(Type::STREAM)
-                .and_then(|()| free(Type::DGRAM))
-                .and_then(|()| hold(port))
-            {
+            let hold = || {
+                free(Type::STREAM)
+                    .and_then(|()| free(Type::DGRAM))
+                    .and_then(|()| hold(port))
+            };
+            match own_process::between_spawns(hold) {
                 Ok(holds) => Some(Self {
                     _holds: holds,
                     _leases: leases,
@@ -778,6 +781,46 @@ mod tests {
                 assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{at}: {e}");
             }
         }
+    }
+
+    /// The draw opens a socket as macOS does, not close-on-exec at first.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_started_in_a_draw_keeps_no_port_of_it() {
+        use std::os::fd::AsRawFd;
+        if own_process::is_child() {
+            // It lives until the parent has bound the number.
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+        let mut child = own_process::Child::of_this_test();
+        child.command().stdin(std::process::Stdio::piped());
+        let (opened, open) = std::sync::mpsc::channel();
+        let (spawns, spawn) = std::sync::mpsc::channel();
+        let starts = std::thread::spawn(move || {
+            open.recv().unwrap();
+            let _ = spawns.send(());
+            let child = child.spawn();
+            let _ = spawns.send(());
+            child
+        });
+        let drawn = HeldPort::draw(1, |port| {
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+            // SAFETY: the descriptor is `sock`'s, and no pointer goes in.
+            let rc = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, 0) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            let _ = opened.send(());
+            let _ = spawn.recv();
+            // absence-window: a child that does not wait for the draw starts at once.
+            let _ = spawn.recv_timeout(Duration::from_millis(500));
+            sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+            Ok(Vec::new())
+        });
+        let mut child = starts.join().unwrap();
+        let bound = UdpSocket::bind((Ipv4Addr::LOCALHOST, drawn.port));
+        drop(child.process().stdin.take());
+        assert!(child.wait_with_output().status.success());
+        bound.unwrap();
     }
 
     /// The winning attempt's value comes back, and no further candidate is

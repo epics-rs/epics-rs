@@ -58,6 +58,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::runtime::background::facility::run_isolated;
+use crate::runtime::log::{self, LAST_LINES};
 use crate::runtime::sync::Notify;
 use crate::runtime::time::deadline_after;
 
@@ -654,6 +655,35 @@ fn wait_while(held: impl Fn(&Exits) -> bool) -> MutexGuard<'static, Exits> {
     }
 }
 
+/// Whether the process ends no sooner than this thread goes on.
+pub(super) fn waits_for_this_thread() -> bool {
+    let this = thread::current().id();
+    let exits = exits();
+    let ends = matches!(exits.way_out, WayOut::Over { by, .. } if by == this);
+    ends || EXITING.get() == Some(&this) || exits.running.contains(&this)
+}
+
+/// `wait` for a console until the instant it is given: on the way out by what
+/// its other waits leave of [`CALL_LIMIT`], `least` at the least. It `counts`
+/// among those unless the process does not wait for this thread.
+pub(super) fn waits_for_the_console<R>(
+    least: Duration,
+    counts: bool,
+    wait: impl FnOnce(Instant) -> R,
+) -> R {
+    let (began, on_the_way_out) = (Instant::now(), under_way());
+    let has = if on_the_way_out {
+        exits().time.unused().clamp(least, LAST_LINES)
+    } else {
+        LAST_LINES
+    };
+    let waited = wait(deadline_after(began, has));
+    if on_the_way_out && counts {
+        exits().time.count(began, Instant::now());
+    }
+    waited
+}
+
 /// This thread ends the process next: what closes now closes to its end, and
 /// so do, `with_callbacks`, the exit callbacks other threads run.
 fn over(with_callbacks: bool) {
@@ -685,6 +715,7 @@ pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Outp
                 crate::stderr_println!(
                     "exit: a call on the runtime has not ended, not waiting for it"
                 );
+                exits().time.count(asked, Instant::now());
             }
             over(true);
             // The status is that of the thread that ends the process.
@@ -694,6 +725,7 @@ pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Outp
             {
                 thread::park();
             }
+            log::last_lines();
         }
     }
     let ends = Ends(Some(runtime));
@@ -785,6 +817,7 @@ pub fn call_at_exits() {
     }
     let begun = exits().begun;
     drop(wait_while(|exits| exits.closes_elsewhere(begun)));
+    log::queued_lines();
 }
 
 /// Run the exit callbacks and end the process — C `epicsExit`
@@ -800,6 +833,7 @@ pub fn exit(status: i32) -> ! {
     call_at_exits();
     over(false);
     thread::sleep(Duration::from_millis(100));
+    log::last_lines();
     std::process::exit(status)
 }
 
@@ -825,8 +859,7 @@ pub fn exit_by_signal(signo: i32) -> ! {
     call_at_exits();
     over(true);
     thread::sleep(Duration::from_millis(100));
-    // A process a signal ends runs no `atexit` list, where errlog drains.
-    crate::runtime::log::errlog_exit_handler();
+    log::last_lines();
     // SAFETY: plain libc calls on a valid signal number and a local set.
     unsafe {
         libc::signal(signo, libc::SIG_DFL);

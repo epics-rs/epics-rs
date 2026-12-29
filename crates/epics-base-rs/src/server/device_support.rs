@@ -1,4 +1,5 @@
 use crate::error::CaResult;
+use crate::server::rec_dyn_link::CaType;
 use crate::server::record::{
     AlarmSeverity, CommonFields, ProcessAction, Record, RecordInstance, ScanType,
 };
@@ -969,6 +970,23 @@ pub trait DeviceSupport: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The record's link `field` is another one now: a device that listens to
+    /// the link
+    /// ([`AsyncDbHandle::listen_link`](crate::server::database::AsyncDbHandle::listen_link))
+    /// or monitors its PV itself begins again. Called under the record's hold,
+    /// once the link is open; for a device out for a call of its own, when that
+    /// ends.
+    fn link_changed(&mut self, _field: &str) {}
+
+    /// The type the events of a link field come in when the device listens to
+    /// it
+    /// ([`AsyncDbHandle::listen_link`](crate::server::database::AsyncDbHandle::listen_link)),
+    /// and with them the record's reads of the link; the PV's own for a field
+    /// not named.
+    fn link_event_types(&self) -> &'static [(&'static str, CaType)] {
+        &[]
+    }
+
     /// Whether the C dset this ports leaves `prec->dpvt` set: this object
     /// then stands for it, and `dbpr` prints its address.
     fn holds_dpvt(&self) -> bool {
@@ -1514,7 +1532,7 @@ pub fn attach_device_to_record(instance: &mut RecordInstance, mut dev: Box<dyn D
     let name = instance.name.to_str_lossy().into_owned();
     dev.set_record_info(&name, instance.common.scan);
     dev.apply_record_info(instance.info());
-    instance.device = DeviceSlot::Here(dev);
+    instance.bind_device(dev);
     // `CycleFacts::device_posts` is the device's.
     instance.invalidate_plan();
 }
@@ -1527,8 +1545,9 @@ pub enum DeviceSlot {
     #[default]
     Empty,
     Here(Box<dyn DeviceSupport>),
-    /// Taken out for a call of its own, which puts it back.
-    Lent(LentTo),
+    /// Taken out for a call of its own, which puts it back, and owed the
+    /// links changed meanwhile.
+    Lent(LentTo, Vec<&'static str>),
 }
 
 /// The call a device object is out for.
@@ -1554,20 +1573,20 @@ impl DeviceSlot {
     pub fn here(&self) -> Option<&dyn DeviceSupport> {
         match self {
             Self::Here(dev) => Some(&**dev),
-            Self::Empty | Self::Lent(_) => None,
+            Self::Empty | Self::Lent(..) => None,
         }
     }
 
     pub fn here_mut(&mut self) -> Option<&mut (dyn DeviceSupport + 'static)> {
         match self {
             Self::Here(dev) => Some(&mut **dev),
-            Self::Empty | Self::Lent(_) => None,
+            Self::Empty | Self::Lent(..) => None,
         }
     }
 
     pub fn lent(&self) -> Option<LentTo> {
         match self {
-            Self::Lent(to) => Some(*to),
+            Self::Lent(to, _) => Some(*to),
             Self::Empty | Self::Here(_) => None,
         }
     }
@@ -1579,7 +1598,7 @@ impl DeviceSlot {
     /// Take the device out for a call, after which [`Self::give_back`] owes
     /// it. `None`, with nothing moved, when it is not here.
     pub(crate) fn lend(&mut self, to: LentTo) -> Option<Box<dyn DeviceSupport>> {
-        match std::mem::replace(self, Self::Lent(to)) {
+        match std::mem::replace(self, Self::Lent(to, Vec::new())) {
             Self::Here(dev) => Some(dev),
             other => {
                 *self = other;
@@ -1592,10 +1611,24 @@ impl DeviceSlot {
     /// place for the device, whose C dset is `del_record`ed instead.
     pub(crate) fn give_back(&mut self, mut dev: Box<dyn DeviceSupport>) {
         match self {
-            Self::Lent(_) => *self = Self::Here(dev),
+            Self::Lent(_, relinked) => {
+                for field in std::mem::take(relinked) {
+                    dev.link_changed(field);
+                }
+                *self = Self::Here(dev);
+            }
             Self::Empty | Self::Here(_) => {
                 let _ = dev.del_record();
             }
+        }
+    }
+
+    /// [`DeviceSupport::link_changed`], for a lent device when it is back.
+    pub(crate) fn link_changed(&mut self, field: &'static str) {
+        match self {
+            Self::Here(dev) => dev.link_changed(field),
+            Self::Lent(_, relinked) => relinked.push(field),
+            Self::Empty => {}
         }
     }
 

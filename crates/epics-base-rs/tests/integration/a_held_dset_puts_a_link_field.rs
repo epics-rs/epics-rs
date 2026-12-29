@@ -6,6 +6,9 @@
 //!
 //! And one putting through a link of its own record, as motor's `devSoft.cc`
 //! does with `dbPutLink(&mr->stoo, ...)`.
+//!
+//! And one putting a link field of its own record, which it is told of once
+//! its call is over.
 
 use crate::calink_ioc;
 
@@ -24,7 +27,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, Record};
 use epics_base_rs::types::EpicsValue;
 
-/// Each put's status, as the dset saw it.
+/// Each put's status, as the dset saw it, and what it was told.
 static PUTS: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
 
 struct Held {
@@ -37,6 +40,9 @@ impl DeviceSupport for Held {
     }
     fn lends_held(&self) -> bool {
         true
+    }
+    fn link_changed(&mut self, field: &str) {
+        PUTS.lock().unwrap().push(("told", field == "SDIS"));
     }
     fn write_begin_held(
         &mut self,
@@ -58,6 +64,13 @@ impl DeviceSupport for Held {
                 "dbPutField C.INPA",
                 matches!(
                     held.db_put_field(&addr("C.INPA"), text("T2 CP")),
+                    FieldPut::Done(Ok(()))
+                ),
+            ),
+            (
+                "dbPutField O.SDIS",
+                matches!(
+                    held.db_put_field(&addr("O.SDIS"), text("T2")),
                     FieldPut::Done(Ok(()))
                 ),
             ),
@@ -138,7 +151,9 @@ async fn a_held_db_put_field_rewires_a_link_and_db_put_refuses_it() {
         [
             ("dbPutField L.OUT", true),
             ("dbPutField C.INPA", true),
+            ("dbPutField O.SDIS", true),
             ("dbPut L.FLNK", false),
+            ("told", true),
         ]
     );
     assert_eq!(get(&db, "L.OUT"), "T2 PP NMS");

@@ -16,7 +16,9 @@ use std::time::Duration;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::interrupt_accept::{EdgeDone, Outstanding};
 use epics_base_rs::runtime::sync::mpsc;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_blocking_background};
+use epics_base_rs::runtime::task::{
+    BackgroundTaskHandle, CallbackPriority, spawn_blocking_background,
+};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -127,6 +129,19 @@ record(ai, "SRC") {
 record(calc, "HOLD") { field(INPA, "SRC CP MS") field(CALC, "A") }
 "#;
 
+/// The pump of a `PRIO` HIGH record runs on that band: holding it keeps the
+/// record's interrupts queued, with the record unlocked.
+fn hold_the_pumps_band() -> (std::sync::mpsc::Sender<()>, BackgroundTaskHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel();
+    let (busy, is_busy) = std::sync::mpsc::channel();
+    let hold = spawn_blocking_background(CallbackPriority::High, move |_| {
+        busy.send(()).unwrap();
+        let _ = held.recv_timeout(fact_budget::FACT_BUDGET);
+    });
+    is_busy.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    (release, hold)
+}
+
 /// Boundary — an I/O Intr source with an interrupt pending on its pump when
 /// `dbCaRun` releases the link: the first event reads it processed.
 #[epics_macros_rs::epics_test]
@@ -138,15 +153,7 @@ async fn a_pending_interrupt_processes_before_the_first_event() {
     db.initialize_link_locality().await;
     setup_cp_links(&db, 1).await;
     db.scan_control().run();
-    // The pump runs on SRC's band: holding it keeps both interrupts queued,
-    // with SRC unlocked, until after the link is released.
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let (busy, is_busy) = std::sync::mpsc::channel();
-    let hold = spawn_blocking_background(CallbackPriority::High, move |_| {
-        busy.send(()).unwrap();
-        let _ = held.recv_timeout(Duration::from_secs(30));
-    });
-    is_busy.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    let (release, hold) = hold_the_pumps_band();
     pulse.try_send(()).unwrap();
     pulse.try_send(()).unwrap();
     let releaser = std::thread::spawn(move || {
@@ -229,17 +236,22 @@ record(calc, "HOLD") { field(INPA, "SRC CP") field(CALC, "A") }
 }
 
 /// Boundary — a link opened after `iocRun` to an I/O Intr source with
-/// interrupts pending behind one in flight: the same turn on the source's
-/// pump, so neither its first event nor a later one reads the undefined
-/// pass between them.
+/// interrupts pending: the same turn on the source's pump, so neither its
+/// first event nor a later one reads the undefined pass between them.
 #[epics_macros_rs::epics_test]
 async fn a_link_opened_after_ioc_run_takes_the_pumps_turn() {
-    let (db, pulse) = build_reading(
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (db, pulse) = build(
         r#"
-record(ai, "SRC") { field(DTYP, "Pulse") field(INP, "@x") field(SCAN, "I/O Intr") }
+record(ai, "SRC") {
+    field(DTYP, "Pulse") field(INP, "@x") field(SCAN, "I/O Intr") field(PRIO, "HIGH")
+}
 record(calc, "HOLD") { field(CALC, "A") }
+record(ao, "OTHER") { field(VAL, "3") }
+record(calc, "BEHIND") { field(CALC, "A") }
 "#,
-        &[1.0, f64::NAN, 1.0],
     )
     .await;
     db.initialize_link_locality().await;
@@ -247,13 +259,21 @@ record(calc, "HOLD") { field(CALC, "A") }
     db.scan_control().run();
     db.process_cp_links_on_connect().await;
 
-    // The open waits out the read in flight; two more are queued by then.
-    pulse.try_send(()).unwrap();
-    db.put_record_field_from_ca("HOLD", "INPA", EpicsValue::String("SRC CP MS".into()))
-        .await
-        .unwrap();
+    let (release, held) = hold_the_pumps_band();
     pulse.try_send(()).unwrap();
     pulse.try_send(()).unwrap();
+    for (holder, link) in [("HOLD", "SRC CP MS"), ("BEHIND", "OTHER CP")] {
+        db.put_record_field_from_ca(holder, "INPA", EpicsValue::String(link.into()))
+            .await
+            .unwrap();
+    }
+    calink_ioc::until("the first event of the link opened behind", || {
+        num(&db, "BEHIND.UDF") == 0.0
+    })
+    .await;
+    assert_eq!(num(&db, "HOLD.UDF"), 1.0, "no first event before its turn");
+    release.send(()).unwrap();
+    held.await.unwrap();
     calink_ioc::until("the source and the holder process", || {
         num(&db, "SRC.SEVR") == 0.0 && num(&db, "HOLD.UDF") == 0.0
     })

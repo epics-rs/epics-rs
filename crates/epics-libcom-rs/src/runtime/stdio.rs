@@ -10,7 +10,10 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
-use crate::runtime::log::{Dropped, StagedLine, StagedStderr, queued_lines_first, write_whole};
+use crate::runtime::log::{
+    Dropped, LogStream, StagedLine, StagedStderr, left_to_the_worker, queued_lines_first,
+    write_whole,
+};
 
 thread_local! {
     static STDIN: RefCell<Option<Box<dyn BufRead>>> = const { RefCell::new(None) };
@@ -75,16 +78,21 @@ pub struct ProcessStdout;
 
 impl Write for ProcessStdout {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        queued_lines_first();
-        std::io::stdout().write(buf)
+        self.write_all(buf).map(|()| buf.len())
     }
 
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if left_to_the_worker(LogStream::Stdout, buf) {
+            return Ok(());
+        }
         queued_lines_first();
         std::io::stdout().write_all(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if left_to_the_worker(LogStream::Stdout, &[]) {
+            return Ok(());
+        }
         std::io::stdout().flush()
     }
 }
@@ -140,12 +148,16 @@ pub fn stdout_bytes_or_exit(bytes: &[u8]) {
 #[doc(hidden)]
 pub fn process_stdout_whole(args: std::fmt::Arguments<'_>) {
     let staged = StagedLine::of(args);
+    let bytes = staged.bytes();
+    if left_to_the_worker(LogStream::Stdout, bytes) {
+        return;
+    }
     #[expect(
         clippy::print_stdout,
         reason = "the one `print!` an IOC keeps: its argument drops a failed write"
     )]
     {
-        std::print!("{}", Dropped(&String::from_utf8_lossy(staged.bytes())));
+        std::print!("{}", Dropped(&String::from_utf8_lossy(bytes)));
     }
 }
 

@@ -1854,9 +1854,9 @@ impl PvTask {
     /// `Connected` is sent, and lets it be read before it wakes the monitors,
     /// whose first deliveries these are, and may answer a read meanwhile.
     ///
-    /// An event from before a loss of the read right the clients were told of
-    /// is dropped: stored, it would make the shadow PV current again. A
-    /// property event leaves its metadata, which nothing sends again.
+    /// An event from before the return of a read right the clients were told
+    /// the loss of is dropped: stored, it would make the shadow PV current
+    /// again. A property event leaves its metadata.
     fn next_arrived(&mut self, due: &mut Due) -> Option<Input> {
         let monitor = loop {
             let mut arriving = self.first_taken(due)?;
@@ -1867,7 +1867,7 @@ impl PvTask {
                 arriving = self.first_taken(due)?;
             }
             match arriving {
-                Arriving::Event(monitor, Turn::At(at)) if self.predates_loss(at) => {
+                Arriving::Event(monitor, Turn::At(at)) if self.predates_return(at) => {
                     let dropped = self.follower(monitor).drop_taken();
                     if let (Monitor::Property, Some(event)) = (monitor, dropped) {
                         return Some(Input::Metadata(event));
@@ -2429,11 +2429,9 @@ impl PvTask {
 
     /// The read right is back upstream after the PV was `lost` to it. An IOC
     /// sends its monitors an event then, a CA gateway or another server of
-    /// pcas none until the value changes, so a PV that no event made current
-    /// asks for one.
+    /// pcas none until the value changes, so the PV asks for one.
     async fn regain(&mut self, lost: Option<Arrival>) {
-        let current = lost <= self.lost && self.is_current();
-        if std::mem::replace(&mut self.regained, lost) < lost && !current {
+        if std::mem::replace(&mut self.regained, lost) < lost {
             self.open_anew().await;
         }
     }
@@ -2441,14 +2439,10 @@ impl PvTask {
     /// The value monitor brought an error, which gives a PV that is not
     /// current no value: it asks for one again, as C reads each client's first
     /// one whatever its monitor brings (gateVc.cc:1256-1395), but not for the
-    /// refusal of what it asked. Behind another loss of the read right the
-    /// next return asks ([`Self::regain`]).
+    /// refusal of what it asked.
     async fn refused(&mut self) {
         let asked = self.value.monitor.as_mut();
-        if asked.is_none_or(|asked| std::mem::take(&mut asked.asks_again))
-            || self.lost > self.regained
-            || self.is_current()
-        {
+        if asked.is_none_or(|asked| std::mem::take(&mut asked.asks_again)) || self.is_current() {
             return;
         }
         self.open_anew().await;
@@ -2480,12 +2474,14 @@ impl PvTask {
         }
     }
 
-    /// Whether what arrived `at` is from before a loss of the read right the
-    /// PV was outdated for. A first arrival behind another loss, whose notice
-    /// it can overtake, outdates the PV.
-    fn predates_loss(&mut self, at: Arrival) -> bool {
+    /// Whether what arrived `at` is from before the return of a read right the
+    /// PV was outdated for the loss of: everything is until the task sees the
+    /// return ([`Self::regain`]), which an IOC's events of it can overtake. A
+    /// first arrival behind another loss, whose notice it can overtake,
+    /// outdates the PV.
+    fn predates_return(&mut self, at: Arrival) -> bool {
         self.follow_loss(Some(at));
-        Some(at) < self.lost
+        self.lost > self.regained
     }
 
     /// Set [`Self::log_in_step`] to whether the monitors a post reached or
@@ -16057,55 +16053,6 @@ ASG(NewGroup) {
                 }
             }
 
-            /// The refused event of a loss opens no monitor anew, though the
-            /// right can be back by the time the task takes it: the return's
-            /// notice, which is behind it, does.
-            #[cfg(tokio_backend)]
-            #[tokio::test(flavor = "multi_thread")]
-            async fn a_loss_and_its_return_open_one_monitor() {
-                let Some(rig) = Rig::start(CacheMode::Cached).await else {
-                    return;
-                };
-                let channel = rig.gateway.channel("A");
-                let mut rights = channel.connection_events();
-                let monitor = channel.subscribe().await.expect("a monitor");
-                let db = Arc::new(PvDatabase::new());
-                let pv = ProcessVariable::new("ONCE", EpicsValue::Double(0.0));
-                let pv = db.add_simple_pv(pv).expect("a new PV");
-                let mut task = played_task(
-                    Arc::downgrade(&channel),
-                    "ONCE",
-                    Arc::new(RwLock::new(PvCache::new())),
-                    db,
-                    ShadowLife::Alive(0, pv),
-                    Follower::new(true, Some(monitor), None),
-                    Follower::new(false, None, None),
-                )
-                .await;
-                rig.caught_up("A").await;
-                let source = &rig.gateway.a;
-                let before = source.opened();
-                rig.grant("A", false, false);
-                read_right_comes_to(&mut rights, false).await;
-                source.pv.outdate();
-                rig.grant("A", true, true);
-                read_right_comes_to(&mut rights, true).await;
-                let gateway_s = || source.opened() == before + 2;
-                until("the rig's own monitors of it", gateway_s).await;
-                task.follow_loss(None);
-                assert!(!task.is_current());
-                task.refused().await;
-                rig.caught_up("A").await;
-                assert_eq!(source.opened(), before + 2, "behind the loss");
-                let event = ConnectionEvent::AccessRightsChanged {
-                    read: true,
-                    write: true,
-                };
-                assert!(task.connection(Ok(event)).await);
-                rig.caught_up("A").await;
-                assert_eq!(source.opened(), before + 3, "behind the return");
-            }
-
             /// Archive mode has a monitor upstream for the `DBE_LOG` ones, and
             /// each of the three upstream sends the event of the return.
             #[cfg(tokio_backend)]
@@ -18443,14 +18390,14 @@ ASG(NewGroup) {
         go: std::sync::mpsc::Sender<()>,
         /// Command and type of each request read.
         read: Arc<parking_lot::Mutex<Vec<(u16, u16)>>>,
-        /// The circuit of the last value monitor, and its request.
-        monitor: Arc<parking_lot::Mutex<Option<ValueMonitor>>>,
+        /// The last monitor of each type asked for: its circuit and request.
+        monitors: Arc<parking_lot::Mutex<std::collections::BTreeMap<u16, IocMonitor>>>,
         /// How many value monitors it is still to refuse the first event of.
         refused: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[cfg(tokio_backend)]
-    type ValueMonitor = (std::net::TcpStream, epics_ca_rs::protocol::CaHeader);
+    type IocMonitor = (std::net::TcpStream, epics_ca_rs::protocol::CaHeader);
 
     #[cfg(tokio_backend)]
     impl StallingIoc {
@@ -18464,8 +18411,8 @@ ASG(NewGroup) {
             let leave = Arc::new(parking_lot::Mutex::new(leave));
             let read = Arc::<parking_lot::Mutex<Vec<_>>>::default();
             let seen = read.clone();
-            let monitor = Arc::<parking_lot::Mutex<_>>::default();
-            let armed = monitor.clone();
+            let monitors = Arc::<parking_lot::Mutex<_>>::default();
+            let armed = monitors.clone();
             let refused = Arc::<std::sync::atomic::AtomicUsize>::default();
             let refuses = refused.clone();
             std::thread::spawn(move || {
@@ -18484,30 +18431,34 @@ ASG(NewGroup) {
             Self {
                 go,
                 read,
-                monitor,
+                monitors,
                 refused,
             }
         }
 
         fn send(&self, message: impl FnOnce(&epics_ca_rs::protocol::CaHeader) -> Vec<u8>) {
-            let mut monitor = self.monitor.lock();
-            Self::send_on(monitor.as_mut().expect("a value monitor"), message);
+            let mut monitors = self.monitors.lock();
+            let value = monitors.get_mut(&Self::VALUE_MONITOR.1);
+            Self::send_on(value.expect("a value monitor"), message);
         }
 
         fn send_on(
-            (circuit, asked): &mut ValueMonitor,
+            (circuit, asked): &mut IocMonitor,
             message: impl FnOnce(&epics_ca_rs::protocol::CaHeader) -> Vec<u8>,
         ) {
             use std::io::Write;
             circuit.write_all(&message(asked)).expect("the circuit");
         }
 
-        /// The monitor the gateway has now, which [`Self::send_on`] can still
-        /// send an event of when another took its place.
-        fn value_monitor(&self) -> ValueMonitor {
-            let monitor = self.monitor.lock();
-            let (circuit, asked) = monitor.as_ref().expect("a value monitor");
-            (circuit.try_clone().expect("a handle"), *asked)
+        /// The value and the property monitor the gateway has now, which
+        /// [`Self::send_on`] can still send an event of when others took their
+        /// place.
+        fn its_monitors(&self) -> [IocMonitor; 2] {
+            let monitors = self.monitors.lock();
+            [Self::VALUE_MONITOR, Self::PROPERTY_MONITOR].map(|(_, kind)| {
+                let (circuit, asked) = &monitors[&kind];
+                (circuit.try_clone().expect("a handle"), *asked)
+            })
         }
 
         /// How many requests of `command` it has read.
@@ -18557,7 +18508,7 @@ ASG(NewGroup) {
             digits: i16,
             leave: &parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
             seen: &parking_lot::Mutex<Vec<(u16, u16)>>,
-            armed: &parking_lot::Mutex<Option<ValueMonitor>>,
+            armed: &parking_lot::Mutex<std::collections::BTreeMap<u16, IocMonitor>>,
             refuses: &std::sync::atomic::AtomicUsize,
         ) -> std::io::Result<()> {
             use epics_ca_rs::protocol::*;
@@ -18631,8 +18582,9 @@ ASG(NewGroup) {
                 }
                 circuit.write_all(&answer.to_bytes_extended())?;
                 circuit.write_all(&payload)?;
-                if (asked.cmmd, asked.data_type) == Self::VALUE_MONITOR {
-                    *armed.lock() = Some((circuit.try_clone()?, asked));
+                if asked.cmmd == CA_PROTO_EVENT_ADD {
+                    let monitor = (circuit.try_clone()?, asked);
+                    armed.lock().insert(asked.data_type, monitor);
                 }
                 if control {
                     let _ = leave.lock().recv();
@@ -18648,6 +18600,10 @@ ASG(NewGroup) {
             epics_ca_rs::protocol::CA_PROTO_EVENT_ADD,
             epics_base_rs::types::DBR_TIME_DOUBLE,
         );
+        const PROPERTY_MONITOR: (u16, u16) = (
+            epics_ca_rs::protocol::CA_PROTO_EVENT_ADD,
+            epics_base_rs::types::DBR_CTRL_DOUBLE,
+        );
 
         async fn reads(&self, request: (u16, u16)) {
             until(&format!("the IOC reads {request:?}"), || {
@@ -18657,12 +18613,14 @@ ASG(NewGroup) {
         }
     }
 
-    /// An IOC's event can come ahead of its message of the read right: the PV
-    /// is current by then, and the gateway asks for nothing at the message.
+    /// What an IOC's monitors bring at the return of the read right can come
+    /// ahead of its message of the right, all of it or a part, or be the
+    /// refusal of the loss: none of it is told beside the first event of the
+    /// monitors opened at the message.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_event_ahead_of_the_read_right_leaves_nothing_to_ask() {
-        use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY};
+    async fn an_event_ahead_of_the_read_right_is_told_once() {
+        use epics_ca_rs::protocol::*;
         let Some([port]) = named_port::rerun_holding_ports(
             [named_port::HeldPort::tcp],
             own_process::ca_name_servers,
@@ -18671,36 +18629,58 @@ ASG(NewGroup) {
         };
         let mut ioc = StallingIoc::start(port, 3);
         ioc.go = std::sync::mpsc::channel().0;
-        let db = Arc::new(PvDatabase::new());
-        let cache = Arc::new(RwLock::new(PvCache::new()));
-        let mode = CacheMode::Cached;
-        let mgr = pinned_manager_full(db.clone(), cache, mode, NO_CONNECT_DEADLINE).await;
-        let name = "S:pv";
-        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
-            .await
-            .expect("the IOC has it");
-        let pv = db.find_pv(name).expect("a shadow PV");
-        until("the monitor is armed", || ioc.monitor.lock().is_some()).await;
-        let shows = async |value: f64| {
-            until("the event is stored", || {
-                pv.is_current() && pv.snapshot().value == EpicsValue::Double(value)
-            })
-            .await;
-        };
-        shows(1.0).await;
-        let asked = || [CA_PROTO_READ_NOTIFY, CA_PROTO_EVENT_ADD].map(|command| ioc.asked(command));
-        upstream_caught_up(&mgr, name).await;
-        let [reads, monitors] = asked();
-        ioc.rights(0);
-        until("the loss is told", || !pv.is_current()).await;
-        ioc.event(2.0);
-        shows(2.0).await;
-        ioc.rights(3);
-        ioc.event(3.0);
-        shows(3.0).await;
-        upstream_caught_up(&mgr, name).await;
-        assert_eq!(asked(), [reads + 1, monitors], "but for the test's own");
-        mgr.shutdown().await;
+        for mode in [CacheMode::Cached, CacheMode::NoCache] {
+            let db = Arc::new(PvDatabase::new());
+            let cache = Arc::new(RwLock::new(PvCache::new()));
+            let mgr = pinned_manager_full(db.clone(), cache, mode, NO_CONNECT_DEADLINE).await;
+            let name = &format!("S:{mode:?}");
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("the IOC has it");
+            let pv = db.find_pv(name).expect("a shadow PV");
+            let masks = [DBE_VALUE, DBE_PROPERTY];
+            let mut clients = masks.map(|mask| shadow_monitor(&db, name, u32::from(mask), mask));
+            let _open = masks.map(|mask| open_monitor(&db, name, mask));
+            until("the first value", || pv.is_current()).await;
+            upstream_caught_up(&mgr, name).await;
+            assert_eq!(clients.each_mut().map(taken), [[1.0], [1.0]], "{mode:?}");
+            let channel = mgr
+                .slots
+                .live(name.as_bytes(), |sub| sub.channel.clone())
+                .flatten()
+                .expect("subscribed");
+            for (ahead, status) in [
+                (0, ECA_NORMAL),
+                (1, ECA_NORMAL),
+                (2, ECA_NORMAL),
+                (1, ECA_GETFAIL),
+            ] {
+                let case = format!("{mode:?}, {ahead} ahead, status {status}");
+                let monitors = ioc.asked(CA_PROTO_EVENT_ADD);
+                let mut its_events = ioc.its_monitors();
+                let (first, behind) = its_events.split_at_mut(ahead);
+                let send = |monitors: &mut [IocMonitor], value: f64, status: u32| {
+                    for monitor in monitors {
+                        StallingIoc::send_on(monitor, |asked| {
+                            StallingIoc::event_of(asked, value, status)
+                        });
+                    }
+                };
+                ioc.rights(0);
+                until(&case, || !pv.is_current()).await;
+                send(first, 1.0, status);
+                ioc.rights(3);
+                send(behind, 1.0, ECA_NORMAL);
+                until(&case, || channel.access_rights().read && pv.is_current()).await;
+                upstream_caught_up(&mgr, name).await;
+                send(&mut ioc.its_monitors(), 2.0, ECA_NORMAL);
+                for client in &mut clients {
+                    assert_eq!(values_through(client, 2.0).await, [1.0, 2.0], "{case}");
+                }
+                assert_eq!(ioc.asked(CA_PROTO_EVENT_ADD), monitors + 2, "{case}");
+            }
+            mgr.shutdown().await;
+        }
     }
 
     /// The upstream sends an event of the monitor from before the read right
@@ -18733,7 +18713,7 @@ ASG(NewGroup) {
             upstream_caught_up(&mgr, name).await;
             assert_eq!(values_through(&mut value, 1.0).await, [1.0], "{mode:?}");
             for late in [0.5, 1.0] {
-                let mut from_before = ioc.value_monitor();
+                let [mut from_before, _] = ioc.its_monitors();
                 ioc.rights(0);
                 until("the loss is told", || !pv.is_current()).await;
                 ioc.rights(3);

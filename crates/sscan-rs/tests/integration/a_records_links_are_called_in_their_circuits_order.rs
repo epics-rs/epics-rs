@@ -26,6 +26,7 @@ use raw_ca::scripted::{Server, Stall};
 
 const PV_OK: f64 = 0.0;
 const NO_PV: f64 = 1.0;
+const PV_NC: f64 = 6.0;
 const IDLE: f64 = 0.0;
 const INIT_SCAN: f64 = 1.0;
 const SCAN_PENDING: f64 = 13.0;
@@ -148,18 +149,24 @@ impl Ioc {
         self.outage(positions).await
     }
 
-    /// The server of `positions` goes, until the [`Stall`] drops.
+    /// The server of `positions` goes, until the [`Stall`] drops. Both links
+    /// of each were connected and are told: with one still connecting, its
+    /// state is not `PV_OK` ahead of the outage too.
     async fn outage(&self, positions: &[(&str, &str)]) -> Stall<'_> {
         let names: String = positions.iter().map(|(_, name)| *name).collect();
+        let all_are = async |state: f64| {
+            for (positioner, _) in positions {
+                self.until(&format!("{positioner}NV"), |nv| nv == state)
+                    .await;
+            }
+        };
+        all_are(PV_OK).await;
         let stall = self.server.stall('A');
         {
             let circuit = self.server.monitored(&names).await;
             circuit.segment(positions.iter().map(|(_, name)| circuit.disconnect(name)));
         }
-        for (positioner, _) in positions {
-            let state = format!("{positioner}NV");
-            self.until(&state, |nv| nv != PV_OK).await;
-        }
+        all_are(PV_NC).await;
         stall
     }
 
@@ -1075,7 +1082,6 @@ fn a_scan_waits_for_its_rights(lacking: Lacking) {
     const PV_OK: f64 = 0.0;
     const PV_NO_READ: f64 = 2.0;
     const PV_NO_WRITE: f64 = 4.0;
-    const PV_NC: f64 = 6.0;
     const SCAN_PENDING: f64 = 13.0;
     with_server(async |server| {
         let leave = || RIGHTS.map(|(name, bits)| server.leave(name, bits));
@@ -1346,7 +1352,7 @@ fn a_relative_scan_ends_without_the_right_to_read_its_positioner() {
         for (positioner, _) in positions {
             ioc.until(&format!("{positioner}CV"), |v| v == 500.0).await;
         }
-        scan(&ioc, &["S.BSNV"]).await;
+        scan(&ioc, &["S.BSNV", "S.P1NV"]).await;
         drop(ioc.server.written("b").await);
         {
             let circuit = ioc.server.monitored("A").await;

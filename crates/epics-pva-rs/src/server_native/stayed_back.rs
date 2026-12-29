@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
@@ -37,7 +37,7 @@ use crate::test_alloc::large;
 
 const LE: ByteOrder = ByteOrder::Little;
 /// The PVs of one large update and of `TICKS` small ones, which together may go
-/// ahead of an answer and are more than one write and the sockets take.
+/// ahead of an answer.
 const FRAME: &str = "frame";
 const TICK: &str = "tick";
 const TICKS: u32 = 10;
@@ -47,10 +47,15 @@ const IMAGES: [&str; 4] = ["ring", "raw ring", "stream", "raw stream"];
 const QUEUE: usize = 4;
 /// Those of them whose updates the server encodes.
 const DECODED: [&str; 2] = ["ring", "stream"];
-/// The ioids: of the monitors of `FRAME`, the image and `TICK`, and of the RPC.
-const IOIDS: [u32; 4] = [1, 2, 3, 4];
+/// The ioids: of the monitors of `FRAME`, the image and `TICK`, and of the RPCs.
+/// An op with an answer in the line may run no other.
+const IOIDS: [u32; 3] = [1, 2, 3];
 const IMAGE: u32 = IOIDS[1];
-const CALL: u32 = IOIDS[3];
+const FILLS: [u32; 2] = [4, 5];
+const CALL: u32 = 6;
+const LATER: u32 = 7;
+/// The bytes of an answer, first and at most.
+const ANSWER: [usize; 2] = [256 << 10, 16 << 20];
 /// The rounds of a test in which the image stayed back.
 const STAYS: usize = 3;
 
@@ -119,6 +124,7 @@ struct Images {
     served: std::sync::mpsc::Sender<()>,
     gate: AccessGate,
     denies_images: AtomicBool,
+    fill: AtomicUsize,
 }
 
 impl ChannelSource for Images {
@@ -165,7 +171,8 @@ impl ChannelSource for Images {
         _: ChannelContext,
     ) -> Result<RpcReply, OpError> {
         let _ = self.served.send(());
-        Ok(RpcReply::Value(desc(), image(8, 0.0)))
+        let fill = self.fill.load(Ordering::Relaxed);
+        Ok(RpcReply::Value(desc(), image(fill, 0.0)))
     }
 }
 
@@ -286,8 +293,10 @@ impl Viewer {
             let init = op_reply(&client.reply(Command::Monitor));
             assert_eq!(init, (ioid, 0x08, true));
         }
-        client.send(&op(Command::Rpc, client.sid, CALL, 0x08, &[&req]));
-        assert_eq!(op_reply(&client.reply(Command::Rpc)), (CALL, 0x08, true));
+        for call in FILLS.into_iter().chain([CALL, LATER]) {
+            client.send(&op(Command::Rpc, client.sid, call, 0x08, &[&req]));
+            assert_eq!(op_reply(&client.reply(Command::Rpc)), (call, 0x08, true));
+        }
         for (ioid, sid) in IOIDS.into_iter().zip(sids) {
             client.send(&codec.build_monitor_start(sid, ioid));
         }
@@ -306,13 +315,16 @@ impl Viewer {
         viewer
     }
 
-    /// The next message, and its body.
+    /// The next message but an answer of `FILLS`, and its body.
     fn next(&mut self) -> (Got, Vec<u8>) {
         let (command, body) = self.client.next();
         let (ioid, subcmd, ok) = op_reply(&body);
         if command == Command::Rpc.code() {
-            assert_eq!((ioid, subcmd, ok), (CALL, 0, true));
-            return (Got::Answer, body);
+            assert_eq!((subcmd, ok), (0, true));
+            return match FILLS.contains(&ioid) {
+                true => self.next(),
+                false => (Got::Answer, body),
+            };
         }
         if command == Command::DestroyChannel.code() {
             return (Got::Closed, body);
@@ -341,16 +353,16 @@ impl Viewer {
         (Got::Update(ioid, post), body)
     }
 
-    fn call(&mut self) {
+    fn call(&mut self, call: u32) {
         let request = build_pv_request_fields(&["value"], false);
         let sid = self.client.sid;
         self.client
-            .send(&op(Command::Rpc, sid, CALL, 0x00, &[&request]));
+            .send(&op(Command::Rpc, sid, call, 0x00, &[&request]));
     }
 
     /// Up to the answer of one more RPC.
     fn rest(&mut self) -> Vec<Got> {
-        self.call();
+        self.call(CALL);
         let mut got = Vec::new();
         while got.last() != Some(&Got::Answer) {
             got.push(self.next().0);
@@ -377,8 +389,8 @@ impl<S> Scene<S> {
             served: tx,
             gate: AccessGate::open(),
             denies_images: AtomicBool::new(false),
+            fill: AtomicUsize::new(ANSWER[0]),
         });
-        // Little is unwritten before a small client is held up.
         let (server, addr) = serve(source.clone(), isolated_config(), Some(4096));
         Scene {
             _server: server,
@@ -389,10 +401,32 @@ impl<S> Scene<S> {
         }
     }
 
+    /// An RPC that has run.
+    fn call(&self, viewer: &mut Viewer, call: u32) {
+        viewer.call(call);
+        self.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+    }
+
+    /// Whether the image stayed back, as `seen` by the test. If not, the sockets
+    /// have taken what was to fill the line.
+    fn stays(&self, seen: bool) -> usize {
+        if !seen {
+            let fill = self.source.fill.load(Ordering::Relaxed);
+            let more = ANSWER[1].min(2 * fill);
+            self.source.fill.store(more, Ordering::Relaxed);
+        }
+        usize::from(seen)
+    }
+
     /// An update of `FRAME`, those of the image and the ones of `TICK`, then an RPC
-    /// that has run. The client has read none of them.
+    /// that has run. The client has read none of them. One answer fills the line ahead
+    /// of `FRAME`. Another holds it behind the small ones: some sockets take whatever
+    /// is written at once as long as they are not full.
     fn ask(&self, viewer: &mut Viewer, round: u32, images: &[f64]) {
         assert!(Instant::now() < self.deadline, "the image never stays back");
+        self.call(viewer, FILLS[0]);
+        let begun = viewer.client.stream.peek(&mut [0]);
+        assert_eq!(begun.expect("an answer"), 1);
         self.source.post(FRAME, round.into());
         images
             .iter()
@@ -400,12 +434,12 @@ impl<S> Scene<S> {
         for tick in 1..=TICKS {
             self.source.post(TICK, (round * TICKS + tick).into());
         }
-        viewer.call();
-        self.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+        self.call(viewer, FILLS[1]);
+        self.call(viewer, CALL);
     }
 
     /// The same with `image` alone, up to where the client has read `FRAME` and
-    /// the image has had its turn, while those of `TICK` hold the line up.
+    /// the image has had its turn, while the answers hold the line up.
     fn ask_and_take(&self, viewer: &mut Viewer, round: u32, image: f64) {
         self.ask(viewer, round, &[image]);
         assert_eq!(viewer.next().0, Got::Update(IOIDS[0], round.into()));
@@ -443,7 +477,7 @@ fn it_is_what_it_was<S>(
             let (got, bodies): (Vec<_>, Vec<_>) = (0..count).map(|_| viewer.next()).unzip();
             let (shown, stayed) = images(&got);
             assert_eq!(shown, [f64::from(round)], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            stays += scene.stays(stayed);
             for _ in 1..count {
                 let (update, body) = other.next();
                 let same = got.iter().position(|got| *got == update).expect("the same");
@@ -469,7 +503,7 @@ fn it_uses_its_window_once<S>(
             let got: Vec<_> = (0..count).map(|_| viewer.next().0).collect();
             let (shown, stayed) = images(&got);
             assert_eq!(shown, posts[..2], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            stays += scene.stays(stayed);
             assert_eq!(viewer.rest(), [Got::Answer], "{image}");
             scene.served.recv_timeout(FACT_BUDGET).expect("it has run");
             let ack = PvaCodec::new().build_monitor_ack(viewer.sids[1], IMAGE, 3);
@@ -504,9 +538,14 @@ fn newer_ones_queue_behind_it<S>(
                 got.push(viewer.next().0);
             }
             let (shown, stayed) = images(&got);
-            assert!(shown.is_sorted(), "{image}: {shown:?}");
-            if stayed {
-                stays += 1;
+            assert!(
+                shown.is_sorted() && shown.len() > QUEUE,
+                "{image}: {shown:?}"
+            );
+            // With more of them it had left before the newer ones were posted.
+            let seen = stayed && shown.len() == QUEUE + 1;
+            stays += scene.stays(seen);
+            if seen {
                 let queued = (first..first + QUEUE as u32).map(f64::from);
                 assert_eq!(shown, queued.chain([last]).collect::<Vec<_>>(), "{image}");
             }
@@ -574,6 +613,7 @@ fn it_goes_with_its_monitor<S>(
             } else {
                 stayed = shown.is_empty();
             }
+            scene.stays(stayed);
             assert_eq!(viewer.rest(), [Got::Answer], "{image}, {end:?}");
             large::wait_for_none();
             for name in [FRAME, image, TICK] {
@@ -601,8 +641,7 @@ fn a_stop_holds_none_but_newer_ones<S>(
             scene.ask_and_take(&mut viewer, round, due);
             viewer.client.send(&codec.build_monitor_pause(sid, IMAGE));
             // It runs once the server has read the STOP.
-            viewer.call();
-            scene.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+            scene.call(&mut viewer, LATER);
             scene.source.post(image, newer);
             let mut got = Vec::new();
             while got.iter().filter(|got| **got == Got::Answer).count() < 2 {
@@ -614,7 +653,7 @@ fn a_stop_holds_none_but_newer_ones<S>(
             }
             let (shown, stayed) = images(&got);
             assert_eq!(shown, [due], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            stays += scene.stays(stayed);
             viewer.client.send(&codec.build_monitor_resume(sid, IMAGE));
             assert_eq!(viewer.next().0, Got::Update(IMAGE, newer), "{image}");
         }
@@ -633,8 +672,7 @@ fn it_keeps_its_place<S>(
             round += 1;
             let [older, newer] = [2 * round - 1, 2 * round].map(f64::from);
             scene.ask_and_take(&mut viewer, round, older);
-            viewer.call();
-            scene.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+            scene.call(&mut viewer, LATER);
             scene.source.post(image, newer);
             let mut got = Vec::new();
             while got.iter().filter(|got| **got == Got::Answer).count() < 2 {
@@ -650,7 +688,7 @@ fn it_keeps_its_place<S>(
             let answers = got[..later.expect("it is shown")].iter();
             let answers = answers.filter(|got| **got == Got::Answer).count();
             assert!(answers <= 1, "{image}: {got:?}");
-            stays += usize::from(stayed);
+            stays += scene.stays(stayed);
         }
     }
 }
@@ -673,13 +711,11 @@ fn it_is_not_told_once_denied<S>(
             {
                 got.push(viewer.next().0);
                 // What went before the denial is followed by no other.
-                if got.contains(&Got::Answer) && images(&got) == (vec![1.0], false) {
+                if got.contains(&Got::Answer) && images(&got).0 == [1.0] {
                     break;
                 }
             }
-            let (shown, stayed) = images(&got);
-            assert!(!stayed || shown.is_empty(), "{image}: {got:?}");
-            stays += usize::from(stayed);
+            stays += scene.stays(images(&got).0.is_empty());
             scene.source.deny_images(false);
             for name in [FRAME, image, TICK] {
                 scene.source.end(name);
@@ -704,7 +740,7 @@ fn it_passes_its_filter_once<S>(
             let got: Vec<_> = (0..count).map(|_| viewer.next().0).collect();
             let (shown, stayed) = images(&got);
             assert_eq!(shown, [passed], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            stays += scene.stays(stayed);
         }
     }
 }

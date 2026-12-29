@@ -22,7 +22,7 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - these run and pass in the exec-backend
 // suite.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2148,7 +2148,7 @@ impl std::task::Wake for PutWatch {
 /// - Once so many small ones have gone, the answer goes, whatever is left.
 /// - Once its large one has gone, the next large one stays back, and the small ones
 ///   of the other monitors still go first, however many monitors have a large one
-///   ([`HostedTurns::barred`]). Its monitor waits with the value, which it shares
+///   ([`SeatList::Barred`]). Its monitor waits with the value, which it shares
 ///   with its source, and encodes it again for its turn, if it is still to go then,
 ///   so nothing encoded is kept but the frames of one write.
 /// - A read's reply waits for no update that stays back, which may do so for an
@@ -2253,7 +2253,7 @@ struct WaitingReplies {
     last: u64,
     /// The replies that have left the line for `rx`.
     queued: u64,
-    /// Some monitor is [`HostedTurns::barred`]: the writer looks at every change
+    /// Some monitor is [`SeatList::Barred`]: the writer looks at every change
     /// here.
     bars: bool,
     /// The writer is gone.
@@ -7002,8 +7002,8 @@ struct SeatKey {
 struct Ages {
     /// Nearly all have the latest wake's.
     newest: (u64, usize),
-    /// Those before it, the oldest first.
-    before: VecDeque<(u64, usize)>,
+    /// Those before it.
+    before: BTreeMap<u64, usize>,
 }
 
 impl Ages {
@@ -7017,17 +7017,12 @@ impl Ages {
     }
 
     fn add_other(&mut self, age: u64) {
+        let mut before = (age, 1);
         if age > self.newest.0 {
-            let newest = std::mem::replace(&mut self.newest, (age, 1));
-            if newest.1 > 0 {
-                self.before.push_back(newest);
-            }
-            return;
+            std::mem::swap(&mut self.newest, &mut before);
         }
-        let at = self.before.partition_point(|of| of.0 < age);
-        match self.before.get_mut(at) {
-            Some(of) if of.0 == age => of.1 += 1,
-            _ => self.before.insert(at, (age, 1)),
+        if before.1 > 0 {
+            *self.before.entry(before.0).or_default() += before.1;
         }
     }
 
@@ -7041,42 +7036,175 @@ impl Ages {
     }
 
     fn take_other(&mut self, age: u64) {
-        let at = self.before.partition_point(|of| of.0 < age);
-        self.before[at].1 -= 1;
-        if self.before[at].1 == 0 {
-            self.before.remove(at);
+        let left = self.before[&age] - 1;
+        if left == 0 {
+            self.before.remove(&age);
+        } else {
+            self.before.insert(age, left);
         }
     }
 
     fn oldest(&self) -> Option<u64> {
-        let newest = Some(&self.newest).filter(|of| of.1 > 0);
-        self.before.front().or(newest).map(|of| of.0)
+        let newest = (self.newest.1 > 0).then_some(self.newest.0);
+        self.before.keys().next().copied().or(newest)
+    }
+}
+
+/// One of the [`SeatLists`].
+#[derive(Clone, Copy, Default, PartialEq)]
+enum SeatList {
+    /// The woken subscribers in the order they are polled.
+    #[default]
+    Line,
+    /// Those whose next update, older than every reply that waits, is a large one
+    /// that stays back ([`ReplyLine`]), the first barred first. Nothing wakes them
+    /// but [`HostedTurns::unbar`].
+    Barred,
+    /// Those whose next update stands behind the reply of this number, which waits.
+    /// A post does not wake them.
+    Held(u64),
+}
+
+/// The first and the last of a [`SeatList`], by their [`SeatKey::at`], and how many
+/// it has.
+#[derive(Clone, Copy, Default)]
+struct Ends {
+    first: Option<usize>,
+    last: Option<usize>,
+    len: usize,
+}
+
+/// Where a subscriber stands, and the two it stands between.
+#[derive(Default)]
+struct Standing {
+    seat: Option<Arc<Seat>>,
+    list: SeatList,
+    before: Option<usize>,
+    behind: Option<usize>,
+}
+
+/// The subscribers that are [`Seat::queued`] and whose op goes on, each in one list.
+/// Whoever ends leaves it in the same steps however many are there, so its place is
+/// free before another subscriber has its [`SeatKey::at`].
+#[derive(Default)]
+struct SeatLists {
+    /// Each at its [`SeatKey::at`].
+    standing: Vec<Standing>,
+    line: Ends,
+    barred: Ends,
+    held: BTreeMap<u64, Ends>,
+    #[cfg(test)]
+    steps: std::cell::Cell<usize>,
+}
+
+impl SeatLists {
+    fn ends(&mut self, list: SeatList) -> &mut Ends {
+        match list {
+            SeatList::Line => &mut self.line,
+            SeatList::Barred => &mut self.barred,
+            SeatList::Held(behind) => self.held.entry(behind).or_default(),
+        }
+    }
+
+    /// One step of the work on the lists.
+    fn step(&self) {
+        #[cfg(test)]
+        self.steps.set(self.steps.get() + 1);
+    }
+
+    fn at(&mut self, at: usize) -> &mut Standing {
+        self.step();
+        &mut self.standing[at]
+    }
+
+    /// `behind` comes next after `before`; `None` is the end of the list.
+    fn join(&mut self, list: SeatList, before: Option<usize>, behind: Option<usize>) {
+        match before {
+            Some(before) => self.at(before).behind = behind,
+            None => self.ends(list).first = behind,
+        }
+        match behind {
+            Some(behind) => self.at(behind).before = before,
+            None => self.ends(list).last = before,
+        }
+    }
+
+    fn put(
+        &mut self,
+        seat: Arc<Seat>,
+        list: SeatList,
+        before: Option<usize>,
+        behind: Option<usize>,
+    ) {
+        let at = seat.key.at;
+        if self.standing.len() <= at {
+            self.standing.resize_with(at + 1, Standing::default);
+        }
+        let place = self.at(at);
+        debug_assert!(place.seat.is_none(), "it stands in one list");
+        place.seat = Some(seat);
+        place.list = list;
+        self.join(list, before, Some(at));
+        self.join(list, Some(at), behind);
+        self.ends(list).len += 1;
+    }
+
+    fn push_back(&mut self, list: SeatList, seat: Arc<Seat>) {
+        let last = self.ends(list).last;
+        self.put(seat, list, last, None);
+    }
+
+    fn push_front(&mut self, list: SeatList, seat: Arc<Seat>) {
+        let first = self.ends(list).first;
+        self.put(seat, list, None, first);
+    }
+
+    /// Take the one with this [`SeatKey::at`] out of its list, if it is in one.
+    fn take(&mut self, at: usize) -> Option<Arc<Seat>> {
+        let place = std::mem::take(self.at(at));
+        let seat = place.seat?;
+        self.join(place.list, place.before, place.behind);
+        let ends = self.ends(place.list);
+        ends.len -= 1;
+        if let (SeatList::Held(behind), 0) = (place.list, ends.len) {
+            self.held.remove(&behind);
+        }
+        Some(seat)
+    }
+
+    /// The first of those held, if it `is_due`.
+    fn take_held(&mut self, is_due: impl FnOnce(&u64) -> bool) -> Option<Arc<Seat>> {
+        let first = self.held.first_key_value();
+        let (_, ends) = first.filter(|(behind, _)| is_due(behind))?;
+        self.take(ends.first?)
+    }
+
+    fn iter(&self, ends: Ends) -> impl Iterator<Item = &Arc<Seat>> {
+        let place = |at: usize| {
+            self.step();
+            &self.standing[at]
+        };
+        let places = std::iter::successors(ends.first.map(place), move |of| of.behind.map(place));
+        places.filter_map(|of| of.seat.as_ref())
     }
 }
 
 struct HostedTurns {
-    /// The woken subscribers in the order they are polled, each once
-    /// ([`Seat::queued`]).
-    line: VecDeque<Arc<Seat>>,
+    lists: SeatLists,
     /// Subscribers whose op has ended and that may still send; polled ahead
-    /// of `line`.
+    /// of the line.
     ended: VecDeque<Arc<Seat>>,
-    /// The [`Seat::oldest`] of those in `line` and of those held whose op goes on.
+    /// The [`Seat::oldest`] of those in the line and of those held whose op goes on.
     ages: Ages,
     /// The [`Seat::oldest`] of the one whose turn it is, of when it began.
     polling: Option<u64>,
-    /// Those whose next update stands behind a reply that waits, by its number,
-    /// and whether their op has ended. A post does not wake them.
-    held: VecDeque<(u64, Arc<Seat>, bool)>,
+    /// Those held as in [`SeatList::Held`] whose op has ended.
+    held_ended: BTreeMap<u64, Vec<Arc<Seat>>>,
     /// Some of `frames`, or of those the writer took, have no place in the
     /// [`ReplyLine`] yet.
     unplaced: bool,
     /// The frames queued since the writer last took them, by their ops' ioids.
     frames: VecDeque<(u32, TxFrame)>,
-    /// Those whose next update, older than every reply that waits, is a large one
-    /// that stays back ([`ReplyLine`]), the first barred first. They are
-    /// [`Seat::queued`], so nothing wakes them but [`Self::unbar`].
-    barred: VecDeque<Arc<Seat>>,
     /// Frames queued and not written yet, and their bytes.
     unwritten: (usize, usize),
     /// The bytes of `unwritten` that leave no room for another frame.
@@ -7094,7 +7222,7 @@ impl HostedTurns {
     }
 
     fn has_turn(&self) -> bool {
-        self.has_room() && !(self.line.is_empty() && self.ended.is_empty())
+        self.has_room() && !(self.lists.line.len == 0 && self.ended.is_empty())
     }
 
     /// Put `seat`, with an update behind the reply `latest`, in the line, unless
@@ -7106,7 +7234,7 @@ impl HostedTurns {
         let age = seat.age(latest);
         seat.oldest.store(age, Ordering::Relaxed);
         self.ages.add(age);
-        self.line.push_back(seat.clone());
+        self.lists.push_back(SeatList::Line, seat.clone());
         self.writer.take()
     }
 
@@ -7126,16 +7254,11 @@ impl HostedTurns {
                 return;
             }
         }
-        self.place(seat, ended, behind, replies);
-    }
-
-    fn place(&mut self, seat: Arc<Seat>, ended: bool, behind: u64, replies: &ReplyMarks) {
-        if !replies.is_due(behind) {
-            self.held.push_back((behind, seat, ended));
-        } else if ended {
-            self.ended.push_back(seat);
-        } else {
-            self.line.push_back(seat);
+        match (ended, replies.is_due(behind)) {
+            (false, true) => self.lists.push_back(SeatList::Line, seat),
+            (false, false) => self.lists.push_back(SeatList::Held(behind), seat),
+            (true, true) => self.ended.push_back(seat),
+            (true, false) => self.held_ended.entry(behind).or_default().push(seat),
         }
     }
 
@@ -7145,33 +7268,32 @@ impl HostedTurns {
         let age = seat.oldest.swap(u64::MAX, Ordering::Relaxed);
         if seat.queued.swap(true, Ordering::AcqRel) {
             self.ages.take(age);
-            self.line.retain(|of| !Arc::ptr_eq(of, seat));
-            self.held
-                .retain(|(_, of, ended)| *ended || !Arc::ptr_eq(of, seat));
-            self.barred.retain(|of| !Arc::ptr_eq(of, seat));
+            self.lists.take(seat.key.at);
         }
     }
 
     /// `seat` has no turn until [`Self::unbar`] or the end of its op.
     fn bar(&mut self, seat: Arc<Seat>) {
         self.forget(&seat);
-        self.barred.push_back(seat);
+        self.lists.push_back(SeatList::Barred, seat);
     }
 
     /// Those barred have the next turns, in their order; `asks` each.
     fn unbar(&mut self, mut asks: impl FnMut(&Seat)) {
-        while let Some(seat) = self.barred.pop_back() {
+        while let Some(seat) = self.lists.barred.last.and_then(|at| self.lists.take(at)) {
             seat.oldest.store(0, Ordering::Relaxed);
             self.ages.add(0);
             asks(&seat);
-            self.line.push_front(seat);
+            self.lists.push_front(SeatList::Line, seat);
         }
     }
 
     /// Those that are woken and whose op goes on.
     fn woken(&self) -> impl Iterator<Item = &Arc<Seat>> {
-        let held = self.held.iter().filter(|(.., ended)| !ended);
-        self.line.iter().chain(held.map(|(_, seat, _)| seat))
+        let lists = [&self.lists.line]
+            .into_iter()
+            .chain(self.lists.held.values());
+        lists.flat_map(|ends| self.lists.iter(*ends))
     }
 
     /// Whom to poll next, and whether its op has ended; `None` with no room
@@ -7184,7 +7306,7 @@ impl HostedTurns {
             Some(seat) => (seat, true),
             None => {
                 *left = left.checked_sub(1)?;
-                (self.line.pop_front()?, false)
+                (self.lists.take(self.lists.line.first?)?, false)
             }
         };
         let oldest = seat.oldest.load(Ordering::Relaxed);
@@ -7197,9 +7319,10 @@ impl HostedTurns {
 
     /// Whether `seat`, being polled, has the next turn as well.
     fn goes_on(&self, seat: Option<&Arc<Seat>>) -> bool {
-        let alone = match self.line.len() {
+        let line = &self.lists.line;
+        let alone = match line.len {
             0 => true,
-            1 => self.line.front().map(|first| first.key) == seat.map(|seat| seat.key),
+            1 => line.first == seat.map(|seat| seat.key.at),
             _ => false,
         };
         alone && self.ended.is_empty() && self.has_room()
@@ -7210,14 +7333,13 @@ impl HostQueue {
     fn new(share: usize, answers: usize) -> Self {
         Self {
             turns: std::sync::Mutex::new(HostedTurns {
-                line: VecDeque::new(),
+                lists: SeatLists::default(),
                 ended: VecDeque::new(),
                 ages: Ages::default(),
                 polling: None,
-                held: VecDeque::new(),
+                held_ended: BTreeMap::new(),
                 unplaced: false,
                 frames: VecDeque::new(),
-                barred: VecDeque::new(),
                 unwritten: (0, 0),
                 share,
                 writer: None,
@@ -7268,9 +7390,9 @@ impl HostQueue {
             || is_paid && (!barred || self.had_large(since))
     }
 
-    /// Whether some monitor is [`HostedTurns::barred`].
+    /// Whether some monitor is [`SeatList::Barred`].
     fn bars(&self) -> bool {
-        !self.lock().barred.is_empty()
+        self.lock().lists.barred.len > 0
     }
 
     /// Whether a large update has to stay back for an answer that has had its one.
@@ -7294,15 +7416,17 @@ impl HostQueue {
     /// The first of the line has changed: queue those that were held for it.
     fn let_go(&self) {
         let mut turns = self.lock();
-        if turns.held.is_empty() {
-            return;
+        let is_due = |behind: &u64| self.replies.updates.replies.is_due(*behind);
+        let mut some = false;
+        while let Some(held) = turns.held_ended.first_entry().filter(|of| is_due(of.key())) {
+            let held = held.remove();
+            turns.ended.extend(held);
+            some = true;
         }
-        let held = std::mem::take(&mut turns.held);
-        let before = held.len();
-        for (behind, seat, ended) in held {
-            turns.place(seat, ended, behind, &self.replies.updates.replies);
+        while let Some(seat) = turns.lists.take_held(is_due) {
+            turns.lists.push_back(SeatList::Line, seat);
+            some = true;
         }
-        let some = turns.held.len() < before;
         let writer = some.then(|| turns.writer.take()).flatten();
         drop(turns);
         if let Some(writer) = writer {
@@ -7326,7 +7450,7 @@ impl std::fmt::Debug for HostQueue {
     }
 }
 
-/// A hosted subscriber's waker: puts it in [`HostedTurns::line`].
+/// A hosted subscriber's waker: puts it in [`SeatList::Line`].
 #[derive(Debug)]
 struct Seat {
     host: std::sync::Weak<HostQueue>,
@@ -7758,7 +7882,7 @@ impl SubscriberSet {
             let mut turns = host.lock();
             turns.writer = None;
             loop {
-                let (mut left, before) = (turns.line.len(), turns.frames.len());
+                let (mut left, before) = (turns.lists.line.len, turns.frames.len());
                 while let Some((seat, ended)) = turns.next(&mut left) {
                     drop(turns);
                     any = true;
@@ -7783,7 +7907,7 @@ impl SubscriberSet {
                 }
                 // Subscribers that only woke themselves get their next turn
                 // in the writer's next poll.
-                if turns.line.is_empty() || turns.frames.len() == before || !turns.has_room() {
+                if turns.lists.line.len == 0 || turns.frames.len() == before || !turns.has_room() {
                     break;
                 }
             }
@@ -27936,19 +28060,194 @@ mod reply_order_tests {
         assert_eq!(wire.written(2).await, [1, 2]);
     }
 
+    fn seat_of(host: &Arc<HostQueue>, at: usize) -> Arc<Seat> {
+        Arc::new(Seat {
+            host: Arc::downgrade(host),
+            key: SeatKey { at, adoption: 0 },
+            queued: false.into(),
+            unasked: false.into(),
+            oldest: 0.into(),
+            places_posts: Default::default(),
+        })
+    }
+
+    /// Each list, forwards and backwards, against a queue that is searched.
+    #[test]
+    fn each_subscriber_stands_in_the_list_it_was_put_in() {
+        let host = Arc::new(HostQueue::new(1, 1));
+        let seats: Vec<_> = (0..8).map(|at| seat_of(&host, at)).collect();
+        let mut dice = Dice(460);
+        let mut lists = SeatLists::default();
+        let kinds = [0, 1, 2].map(SeatList::Held);
+        let kinds = [[SeatList::Line, SeatList::Barred].as_slice(), &kinds].concat();
+        let mut model = vec![VecDeque::new(); kinds.len()];
+        for _ in 0..20_000 {
+            let at = dice.below(8) as usize;
+            let stands = model.iter_mut().find(|list| list.contains(&at));
+            match (stands, dice.below(3)) {
+                (None, side) => {
+                    let of = dice.below(kinds.len() as u64) as usize;
+                    if side == 0 {
+                        lists.push_front(kinds[of], seats[at].clone());
+                        model[of].push_front(at);
+                    } else {
+                        lists.push_back(kinds[of], seats[at].clone());
+                        model[of].push_back(at);
+                    }
+                }
+                (Some(list), 0 | 1) => {
+                    list.retain(|of| *of != at);
+                    assert_eq!(lists.take(at).map(|seat| seat.key.at), Some(at));
+                    assert!(lists.take(at).is_none());
+                }
+                (Some(_), _) => {
+                    let due = dice.below(3);
+                    let held = lists.take_held(|behind| *behind <= due);
+                    let mut first = model[2..].iter_mut().take(1 + due as usize);
+                    let first = first.find_map(VecDeque::pop_front);
+                    assert_eq!(held.map(|seat| seat.key.at), first);
+                }
+            }
+            for (list, model) in kinds.iter().zip(&model) {
+                let ends = match list {
+                    SeatList::Line => lists.line,
+                    SeatList::Barred => lists.barred,
+                    SeatList::Held(behind) => {
+                        assert_eq!(lists.held.contains_key(behind), !model.is_empty());
+                        lists.held.get(behind).copied().unwrap_or_default()
+                    }
+                };
+                let forwards = lists.iter(ends).map(|seat| seat.key.at);
+                assert!(forwards.eq(model.iter().copied()));
+                let backwards = std::iter::successors(ends.last, |at| lists.standing[*at].before);
+                assert!(backwards.eq(model.iter().rev().copied()));
+                assert_eq!(ends.len, model.len());
+            }
+        }
+    }
+
+    /// A client that leaves ends all its monitors at once, wherever they stand: each
+    /// takes itself and the two beside it.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_ends_in_the_same_steps_however_many_there_are() {
+        for list in [SeatList::Line, SeatList::Held(0), SeatList::Barred] {
+            for many in [20, 400] {
+                let mut wire = Wire::new(8);
+                let mut monitors = Vec::new();
+                for id in 0..many {
+                    monitors.push(wire.monitor(id as u16).await);
+                }
+                let host = wire.tx.tx.host.clone();
+                let read = (list == SeatList::Held(0)).then(|| wire.read());
+                for (monitor, post) in &monitors {
+                    if list == SeatList::Barred {
+                        let seat = monitor.0.seat.get().unwrap();
+                        host.lock().bar(seat.clone());
+                    } else {
+                        post.send(0).unwrap();
+                    }
+                }
+                if read.is_some() {
+                    wire.queues.subscribers.take_turns().await;
+                }
+                let stand = |list: SeatList| {
+                    let turns = host.lock();
+                    let held = turns.lists.held.values().map(|ends| ends.len).sum();
+                    match list {
+                        SeatList::Line => turns.lists.line.len,
+                        SeatList::Barred => turns.lists.barred.len,
+                        SeatList::Held(_) => held,
+                    }
+                };
+                assert_eq!(stand(list), many);
+                // Those in the middle first.
+                let (even, odd): (Vec<_>, Vec<_>) = monitors
+                    .into_iter()
+                    .enumerate()
+                    .partition(|(at, _)| at % 2 == 0);
+                let before = host.lock().lists.steps.get();
+                drop(odd);
+                drop(even);
+                wire.queues.subscribers.take_turns().await;
+                drop(read);
+                wire.written_now().await;
+                assert_eq!((stand(list), wire.queues.subscribers.live()), (0, 0));
+                let steps = host.lock().lists.steps.get() - before;
+                assert!(steps <= 10 * many, "{many}: {steps}");
+            }
+        }
+    }
+
+    /// Each monitor is held behind a read of its own, and the reads go one by one.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_that_leaves_looks_at_no_monitor_held_behind_another() {
+        for many in [20, 400] {
+            let mut wire = Wire::new(8);
+            let (mut monitors, mut reads) = (Vec::new(), Vec::new());
+            for id in 0..many {
+                monitors.push(wire.monitor(id as u16).await);
+            }
+            for (_, post) in &monitors {
+                reads.push(wire.read());
+                post.send(0).unwrap();
+            }
+            wire.queues.subscribers.take_turns().await;
+            let host = wire.tx.tx.host.clone();
+            assert_eq!(host.lock().lists.held.len(), many);
+            let before = host.lock().lists.steps.get();
+            for (at, read) in reads.into_iter().enumerate() {
+                drop(read);
+                assert_eq!(host.lock().lists.line.len, at + 1);
+            }
+            let steps = host.lock().lists.steps.get() - before;
+            assert!(steps <= 10 * many, "{many}: {steps}");
+        }
+    }
+
+    /// Its last updates go before the turns of the line.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_monitor_that_was_held_has_the_next_turn() {
+        let mut wire = Wire::new(8);
+        let host = wire.tx.tx.host.clone();
+        let (monitor, post) = wire.monitor(0).await;
+        let read = wire.read();
+        post.send(1).unwrap();
+        drop(monitor);
+        wire.queues.subscribers.take_turns().await;
+        assert!(host.lock().ended.is_empty());
+        drop(read);
+        assert_eq!(host.lock().ended.len(), 1);
+        assert_eq!(wire.written_now().await, [1]);
+    }
+
+    /// The waker of the one that is over is still with its source.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_has_no_turn_of_the_one_whose_place_it_has() {
+        let mut wire = Wire::new(8);
+        let host = wire.tx.tx.host.clone();
+        let (gone, _post) = wire.monitor(0).await;
+        let old = gone.0.seat.get().unwrap().clone();
+        old.wake_by_ref();
+        host.lock().bar(old.clone());
+        assert_eq!(host.lock().lists.barred.len, 1);
+        drop(gone);
+        wire.queues.subscribers.take_turns().await;
+        assert_eq!(host.lock().lists.barred.len, 0);
+        let (monitor, post) = wire.monitor(1).await;
+        assert_eq!(monitor.0.seat.get().unwrap().key.at, old.key.at);
+        old.wake_by_ref();
+        assert_eq!(host.lock().lists.line.len, 0);
+        post.send(2).unwrap();
+        assert_eq!(host.lock().lists.line.len, 1);
+        assert_eq!(wire.written_now().await, [2]);
+    }
+
     /// A poster gives its PUT's answer once its wake has returned: the monitor
     /// is in the line then, also when another poster's wake was first.
     #[test]
     fn a_wake_returns_with_the_monitor_in_the_line() {
         let host = Arc::new(HostQueue::new(1, 1));
-        let seat = Arc::new(Seat {
-            host: Arc::downgrade(&host),
-            key: SeatKey { at: 0, adoption: 0 },
-            queued: false.into(),
-            unasked: false.into(),
-            oldest: 0.into(),
-            places_posts: Default::default(),
-        });
+        let seat = seat_of(&host, 0);
         let at_the_line = |wakes: usize| Arc::strong_count(&host) == 1 + wakes;
         std::thread::scope(|threads| {
             let turns = host.lock();
@@ -27963,7 +28262,7 @@ mod reply_order_tests {
             assert!(!first.is_finished() && !second.is_finished());
             drop(turns);
         });
-        assert_eq!(host.lock().line.len(), 1);
+        assert_eq!(host.lock().lists.line.len, 1);
     }
 
     /// Reads that go on beginning keep no event from the client: it waits for
@@ -28598,8 +28897,9 @@ mod reply_order_tests {
         let mut walked: Vec<_> = walked.collect();
         walked.sort_unstable();
         let ages = &turns.ages;
-        let counted = ages.before.iter().chain([&ages.newest]);
-        let counted = counted.flat_map(|(age, seats)| vec![*age; *seats]);
+        let before = ages.before.iter().map(|(age, seats)| (*age, *seats));
+        let counted = before.chain([ages.newest]);
+        let counted = counted.flat_map(|(age, seats)| vec![age; seats]);
         assert_eq!(counted.collect::<Vec<_>>(), walked);
     }
 
@@ -28613,7 +28913,7 @@ mod reply_order_tests {
         wire.get(2);
         post.send(3).unwrap();
         wire.queues.subscribers.take_turns().await;
-        assert_eq!(wire.tx.tx.host.lock().held.len(), 1);
+        assert_eq!(wire.tx.tx.host.lock().lists.held.len(), 1);
         wire.tx.tx.host.take_back(2);
         wire.get(4);
         assert_eq!(wire.written_now().await, [1, 3, 4]);
@@ -28821,7 +29121,7 @@ mod reply_order_tests {
             for id in [1, 3, 4] {
                 assert_eq!(wire.one().await, [id]);
             }
-            assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+            assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
             if is_killed {
                 end.kill();
             }
@@ -28848,7 +29148,7 @@ mod reply_order_tests {
             if ends_while_kept {
                 assert_eq!(wire.one().await, [5]);
                 assert_eq!(wire.one().await, [6]);
-                assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+                assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
             }
             let mut ended = std::pin::pin!(all_ended(vec![end.end()]));
             assert!(polled(ended.as_mut()).is_pending());
@@ -28902,7 +29202,7 @@ mod reply_order_tests {
         (1..=2).for_each(|id| a.send_large(id, large));
         let read = wire.read();
         assert_eq!(wire.written_now().await, [1]);
-        assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
         drop(read);
         let written =
             epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, wire.written(1));
@@ -28919,7 +29219,7 @@ mod reply_order_tests {
         let read = wire.read();
         assert_eq!(wire.one().await, [1]);
         wire.queues.subscribers.take_turns().await;
-        assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
         assert!(read.has_come());
         assert!(wire.written_now().await.is_empty());
         let _end = wire.reply(read, 9);
@@ -28940,7 +29240,7 @@ mod reply_order_tests {
         let after_poll = &wire.tx.tx.host.replies.after_poll;
         after_poll.store(false, Ordering::Relaxed);
         let told = polled(std::pin::pin!(wire.queues.subscribers.drive())).is_ready();
-        assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
         assert!(told);
     }
 
@@ -28953,7 +29253,7 @@ mod reply_order_tests {
         (1..=2).for_each(|id| a.send_large(id, large));
         let read = wire.read();
         assert_eq!(wire.written_now().await, [1]);
-        assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
         (3..=6).for_each(|id| b.send_large(id, large));
         drop(read);
         assert_eq!(wire.written(5).await, [3, 2, 4, 5, 6]);
@@ -28976,7 +29276,7 @@ mod reply_order_tests {
             written.extend(wire.one().await);
         }
         assert_eq!(written, [1, 5, 6, 7]);
-        assert_eq!(wire.tx.tx.host.lock().barred.len(), 3);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 3);
         let _put = wire.put(8);
         assert!(wire.written_now().await.is_empty());
         let _end = wire.reply(read, 9);
@@ -29052,7 +29352,7 @@ mod reply_order_tests {
             wire.give_room();
             let _full = wire.fill_line();
             wire.queues.subscribers.take_turns().await;
-            assert_eq!(wire.tx.tx.host.lock().barred.len(), 1);
+            assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
             let read = wire.read();
             b.send(3).unwrap();
             assert!(wire.batch(None).await.is_empty());
@@ -29216,7 +29516,7 @@ mod reply_order_tests {
 
     fn assert_idle(host: &HostQueue) {
         let turns = host.lock();
-        assert_eq!((turns.barred.len(), turns.unwritten), (0, (0, 0)));
+        assert_eq!((turns.lists.barred.len, turns.unwritten), (0, (0, 0)));
     }
 
     /// What the bound allows an answer, beside what it did.

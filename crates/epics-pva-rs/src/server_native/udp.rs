@@ -4,7 +4,7 @@
 //! SEARCH_RESPONSE messages naming our TCP endpoint. Beacons are emitted
 //! periodically to advertise our presence.
 
-// RTEMS-EXEC-MODEL-ALLOW(15): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(16): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] pub mod udp;.
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
@@ -21,6 +21,7 @@ use crate::proto::{
     ip_to_bytes,
 };
 
+use super::kept_search::Kept;
 use super::report::{Liveness, LivenessGuard};
 use super::source::DynSource;
 // The SEARCH protocol proper — frame parsing, name matching, response
@@ -280,10 +281,11 @@ async fn answer_searches(
     started: SearchStarted,
 ) -> PvaResult<()> {
     let mut ignored = IgnoreList::new(ignore_addrs);
+    let kept = Kept::default();
     let mut answered = 0;
     while let Some(search) = listener.recv().await {
         let replier = started.borrow().clone();
-        answer_search(&listener, &search, &mut ignored, replier.as_ref());
+        answer_search(&listener, &search, &mut ignored, replier.as_ref(), &kept);
         answered += search.frame.len();
         if answered >= SEARCH_TURN {
             answered = 0;
@@ -1101,14 +1103,15 @@ mod tests {
             guid: [0u8; 12],
         };
         let replies = process_search_datagram(
-            Some(&replier),
+            &replier,
+            &Kept::default(),
             &[],
             frame,
             udp_src,
             &reply_iface_ip.into(),
             origin,
         );
-        for reply in replies {
+        for reply in replies.now {
             socket
                 .send_to(&reply.bytes, reply.dest)
                 .await
@@ -1187,7 +1190,8 @@ mod tests {
         };
 
         let outputs = process_search_datagram(
-            Some(&replier),
+            &replier,
+            &Kept::default(),
             &[],
             &frame,
             udp_src,
@@ -1197,7 +1201,7 @@ mod tests {
 
         let golden = build_search_response_proto(guid, 7, 5075, &[42], ByteOrder::Little, "tcp");
         assert_eq!(
-            outputs,
+            outputs.now,
             vec![SearchReply {
                 dest: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9999)),
                 bytes: golden,
@@ -1212,13 +1216,15 @@ mod tests {
         let body = SocketAddr::from((Ipv4Addr::LOCALHOST, 9999));
         let answered = |origin, src: SocketAddr, ignored: SocketAddr| {
             !process_search_datagram(
-                Some(&replier),
+                &replier,
+                &Kept::default(),
                 &[ignored.into()],
                 &frame,
                 src,
                 &Ipv4Addr::UNSPECIFIED.into(),
                 origin,
             )
+            .now
             .is_empty()
         };
         let any_port = SocketAddr::new(udp_src.ip(), 0);
@@ -1253,14 +1259,15 @@ mod tests {
             let announced: std::net::Ipv6Addr = announced.parse().unwrap();
             frame[PvaHeader::SIZE + 8..][..16].copy_from_slice(&announced.octets());
             let replies = process_search_datagram(
-                Some(&replier),
+                &replier,
+                &Kept::default(),
                 &[],
                 &frame,
                 "[fe80::1%7]:40000".parse().unwrap(),
                 &from,
                 Origin::Direct,
             );
-            let to: Vec<_> = replies.iter().map(|r| r.dest).collect();
+            let to: Vec<_> = replies.now.iter().map(|r| r.dest).collect();
             assert_eq!(to, [dest.parse().unwrap()], "announced {announced}");
         }
     }
@@ -1692,7 +1699,7 @@ mod tests {
 
         let ask = |transports: Transports, offered: &[&[u8]]| {
             let offered = offered.iter().map(|p| p.to_vec()).collect();
-            let (transport, cids) =
+            let (transport, cids, _) =
                 search_matched_cids(&claims, &req(offered), transports, requester, &reactor);
             (transport.protocol, transport.port, cids)
         };
@@ -2327,8 +2334,9 @@ mod tests {
         assert_eq!(beacon_groups(&dests), ["224.0.7.7"]);
     }
 
-    /// A responder answers only what it can answer while handling a SEARCH:
-    /// a name found later is answered by the requester's next SEARCH.
+    /// A responder answers what it can answer while handling a SEARCH; a name
+    /// found later is answered then if its source said when to ask again, and
+    /// else by the requester's next SEARCH.
     #[cfg(target_os = "linux")]
     mod answered_on_the_spot {
         use super::*;
@@ -2497,6 +2505,33 @@ mod tests {
             source.release.send_replace(true);
             send(&client, lease.port, &frame).await;
             assert_eq!(next_reply(&client).await, [1]);
+        }
+
+        /// A name its source is asked for again is answered to its SEARCH, by
+        /// one reply however often it was searched; what the server keeps for
+        /// that ends with it.
+        #[tokio::test]
+        async fn a_name_asked_for_again_is_answered_without_another_search() {
+            let (source, server, lease, client) = held_server().await;
+            let mut frame = search_frame(&client, &[(1, "LATER:X"), (2, "A"), (3, "LATER:Y")]);
+            for _ in 0..3 {
+                send(&client, lease.port, &frame).await;
+                assert_eq!(next_reply(&client).await, [2]);
+            }
+            source.looked_up(&["LATER:X"], true);
+            assert_eq!(next_reply(&client).await, [1]);
+
+            frame[PvaHeader::SIZE + 4] |= 0x01;
+            source.known.send_modify(|known| known.clear());
+            send(&client, lease.port, &frame).await;
+            assert_eq!(next_reply(&client).await, [2]);
+            source.looked_up(&["LATER:Y"], true);
+            assert_eq!(next_reply(&client).await, [3]);
+
+            assert!(source.known.receiver_count() > 0, "LATER:X is kept");
+            drop(server);
+            let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, source.known.closed());
+            ended.await.expect("LATER:X is still kept");
         }
 
         /// Each SEARCH of a name not found yet asks the source again and

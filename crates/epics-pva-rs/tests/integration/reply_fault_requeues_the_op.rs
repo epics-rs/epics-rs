@@ -11,7 +11,7 @@
 //! The scripted server corrupts one reply on its first circuit and answers
 //! everything on later ones.
 
-// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(9): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -46,6 +46,12 @@ enum Fault {
     PutExecWrongKind,
     /// The RPC exec is answered with an INIT reply.
     RpcExecWrongKind,
+    /// The PUT exec reply ends in its status.
+    PutExecCutStatus,
+    /// The RPC exec reply ends in its value's type.
+    RpcExecCutType,
+    /// The RPC exec reply ends in its value.
+    RpcExecCutValue,
 }
 
 fn app_frame(cmd: u8, payload: Vec<u8>) -> Vec<u8> {
@@ -155,6 +161,13 @@ async fn serve_conn(
                         reply_head(ioid, 0x08)
                     }
                     Some(Fault::PutExecWrongKind) if subcmd & 0x48 == 0 => reply_head(ioid, 0x08),
+                    Some(Fault::PutExecCutStatus) if subcmd & 0x48 == 0 => {
+                        let mut p = Vec::new();
+                        p.put_u32(ioid, ORDER);
+                        p.put_u8(subcmd);
+                        p.put_u8(0x01); // a warning without its two strings
+                        p
+                    }
                     _ if subcmd & 0x40 != 0 => {
                         // The present value a PUT may read before its exec.
                         let mut p = reply_head(ioid, subcmd);
@@ -178,7 +191,14 @@ async fn serve_conn(
                     p.put_u8(subcmd);
                     Status::ok().write_into(ORDER, &mut p);
                     if subcmd & 0x08 == 0 {
-                        p.put_u8(0xFF); // the NULL type: an empty reply
+                        match fault {
+                            Some(Fault::RpcExecCutType) => p.put_u8(0x80), // a structure
+                            Some(Fault::RpcExecCutValue) => {
+                                p.put_u8(0x43); // a double
+                                p.put_u8(0x01);
+                            }
+                            _ => p.put_u8(0xFF), // the NULL type: an empty reply
+                        }
                     }
                 }
                 app_frame(Command::Rpc.code(), p)
@@ -294,9 +314,32 @@ async fn a_put_whose_exec_reply_is_of_the_wrong_kind_is_sent_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_rpc_whose_exec_reply_is_of_the_wrong_kind_is_sent_once() {
-    let (client, circuits) = faulting_server(Fault::RpcExecWrongKind).await;
+    rpc_is_sent_once(Fault::RpcExecWrongKind).await;
+}
+
+async fn rpc_is_sent_once(fault: Fault) {
+    let (client, circuits) = faulting_server(fault).await;
     let got = tokio::time::timeout(FACT_BUDGET, client.pvrpc_null("F:PV"))
         .await
         .expect("the RPC timed out");
+    assert_sent_once(got, &circuits);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_whose_exec_reply_ends_in_its_type_is_sent_once() {
+    rpc_is_sent_once(Fault::RpcExecCutType).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_whose_exec_reply_ends_in_its_value_is_sent_once() {
+    rpc_is_sent_once(Fault::RpcExecCutValue).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_whose_exec_reply_ends_in_its_status_is_sent_once() {
+    let (client, circuits) = faulting_server(Fault::PutExecCutStatus).await;
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvput("F:PV", "1.0"))
+        .await
+        .expect("the PUT timed out");
     assert_sent_once(got, &circuits);
 }

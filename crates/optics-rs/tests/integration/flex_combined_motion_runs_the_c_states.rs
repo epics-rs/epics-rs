@@ -1681,15 +1681,16 @@ async fn a_second_stop_voids_the_set_point_before_it() {
 
 /// A CA put on this thread, which may hold the record's lock.
 fn put_now(ioc: &PvDatabase, pv: &str, v: f64) {
+    let (record, field) = pv.split_once('.').unwrap_or((pv, "VAL"));
     let v = EpicsValue::Double(v);
-    let held = ioc.lock_for_put(pv, "VAL", &v);
+    let held = ioc.lock_for_put(record, field, &v);
     let put = ioc.put_record_field_from_ca_no_notify_already_locked(held, v);
     put.unwrap();
 }
 
-fn waits_in(f: &Flex, state: &str) {
+fn waits_in(tid: SeqThreadId, state: &str) {
     let deadline = task::deadline_from_now(FACT_BUDGET);
-    while seq_current_state(f.tid) != Some(state) {
+    while seq_current_state(tid) != Some(state) {
         assert!(task::Instant::now() < deadline, "no {state}");
         std::thread::yield_now();
     }
@@ -1702,7 +1703,7 @@ fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
         let stop = f.ioc.get_record("X:flex:stop").unwrap();
         let held = f.ioc.lock_instance(&stop);
         put_now(&f.ioc, "X:flex:stop", 1.0);
-        waits_in(f, "resetStop");
+        waits_in(f.tid, "resetStop");
         for (pv, v) in puts {
             put_now(&f.ioc, pv, *v);
         }
@@ -1721,11 +1722,11 @@ fn press_after_the_reset(f: &Flex, sp: f64) {
     });
     let held = f.ioc.lock_instance(&stop);
     put_now(&f.ioc, "X:flex:stop", 1.0);
-    waits_in(f, "resetStop");
+    waits_in(f.tid, "resetStop");
     put_now(&f.ioc, "X:flex:setPoint", sp);
     let busy = f.ioc.lock_instance(&set_point);
     drop(held);
-    waits_in(f, "resetBusy");
+    waits_in(f.tid, "resetBusy");
     assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 0.0);
     put_now(&f.ioc, "X:flex:stop", 1.0);
     drop(busy);
@@ -3019,9 +3020,8 @@ async fn a_set_point_put_in_the_reset_of_busy_keeps_it() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot(&[("X:fm.VELO", 2.0)]).await;
-    command(&f, 1.0).await;
-    put_in_the_reset(&f, 5.0).await;
+    let f = boot_to_hold_busy().await;
+    put_in_the_reset(&f, &[("X:flex:setPoint", 5.0)]).await;
     done(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:fm.RBV"), 5.0);
     seq_stop(f.tid);
@@ -3033,10 +3033,9 @@ async fn a_set_point_keeps_busy_before_its_event_comes() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot(&[("X:fm.VELO", 2.0)]).await;
-    command(&f, 1.0).await;
-    put(&f.ioc, "X:flex:setPoint.MDEL", 1e30).await;
-    put_in_the_reset(&f, 5.0).await;
+    let f = boot_to_hold_busy().await;
+    let unheard = [("X:flex:setPoint.MDEL", 1e30), ("X:flex:setPoint", 5.0)];
+    put_in_the_reset(&f, &unheard).await;
     in_state(&f, "idle").await;
     holds(&f.ioc, "X:flex:busy", 1.0).await;
     put(&f.ioc, "X:flex:setPoint.MDEL", -1.0).await;
@@ -3069,27 +3068,33 @@ async fn a_set_point_with_the_stamp_of_the_last_keeps_busy() {
     seq_stop(f.tid);
 }
 
-/// Put `sp` at the end of the fine move under way to 1, as the program is about to put busy to 0.
-async fn put_in_the_reset(f: &Flex, sp: f64) {
-    reaches(&f.ioc, "X:fm.DMOV", 0.0).await;
-    let (ioc, tid) = (f.ioc.clone(), f.tid);
-    let late = std::thread::spawn(move || {
-        while f64_of(&ioc, "X:fm.DMOV") == 0.0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+/// Without the combined motor, whose links bring the position into the lock set of busy, and
+/// past the resets of busy that belong to the start.
+async fn boot_to_hold_busy() -> Flex {
+    let f = boot_without(&["X:flex"], &[]).await;
+    command(&f, 0.0).await;
+    done(&f).await;
+    in_state(&f, "idle").await;
+    f
+}
+
+/// Move to 1 with busy locked from before that set point, and make `puts` at the end of the
+/// move, as the program is about to put busy to 0.
+async fn put_in_the_reset(f: &Flex, puts: &[(&'static str, f64)]) {
+    let (ioc, tid, puts) = (f.ioc.clone(), f.tid, puts.to_vec());
+    let held = move || {
         let _held = ioc.lock_instance(&ioc.get_record("X:flex:busy").unwrap());
-        while seq_current_state(tid) != Some("resetBusy") {
-            std::thread::yield_now();
-        }
+        put_now(&ioc, "X:flex:setPoint", 1.0);
+        waits_in(tid, "resetBusy");
         // not-a-wait: the program goes on to the record that is held
         std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(f64_of(&ioc, "X:fm.RBV"), 1.0);
         put_now(&ioc, "X:cap:pos", 1.0);
-        put_now(&ioc, "X:flex:setPoint", sp);
-    });
-    while !late.is_finished() {
-        task::sleep(Duration::from_millis(5)).await;
-    }
-    late.join().unwrap();
+        for (pv, v) in puts {
+            put_now(&ioc, pv, v);
+        }
+    };
+    task::spawn_blocking(held).await.unwrap();
 }
 
 /// A set point given while an older one is owed takes its place.

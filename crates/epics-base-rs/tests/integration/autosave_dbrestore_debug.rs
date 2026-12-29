@@ -27,6 +27,9 @@ async fn child_debug() {
     if !own_process::is_child() {
         return;
     }
+    // Level 5 prints more than the default buffer holds, and its writer may
+    // not run before the flush.
+    epics_base_rs::runtime::log::errlog_init(16 * 1024);
     let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let (db, _) = IocBuilder::new()
         .db_string(DB, &Default::default())

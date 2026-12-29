@@ -1701,6 +1701,7 @@ mod tests {
     use super::*;
     use crate::channel::AccessRights;
     use crate::client::{ChannelState, TestCircuit};
+    use crate::protocol::ECA_GETFAIL;
     use epics_base_rs::runtime::log::ErrlogCapture;
     use fact_budget::FACT_BUDGET;
     use source_guard::{Comments, production};
@@ -2456,6 +2457,16 @@ mod tests {
             intake.connection(up(RW));
             assert_eq!(passes(), 0, "{link}: no value came");
         }
+
+        // An event that fails the reads of a typed link waits for the right too.
+        intake.events.store.ask_for(DbFieldType::Double);
+        intake.connection(up(NONE));
+        assert_eq!(passes(), one);
+        let failed = Err(CaError::ServerError(ECA_GETFAIL));
+        intake.event(failed, &RecordName::from("UP:PV"));
+        assert_eq!(passes(), 0, "{link}: no right to read yet");
+        intake.connection(up(RW));
+        assert_eq!(passes(), one, "{link}: the failed read, once");
     }
 
     /// The circuit's thread brings the value, the coordinator the right: one

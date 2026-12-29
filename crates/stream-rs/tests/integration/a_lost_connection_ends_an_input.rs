@@ -61,6 +61,16 @@ fn read(ioc: &Ioc, pieces: &'static str) {
     });
 }
 
+/// The event that every record waits for.
+fn go_on(ioc: &Ioc) {
+    for record in ["R1", "R2", "R3"] {
+        wait_until("the event's wait", || {
+            ioc.report(record, "active command=event ")
+        });
+    }
+    ioc.driver(|port| port.interrupts().notify(event(4)));
+}
+
 /// Every record has `value`, the first after `cycles`.
 async fn every(ioc: &Ioc, value: &str, cycles: &str) {
     for record in ["R1", "R2", "R3"] {
@@ -111,7 +121,7 @@ fn a_line_begun_behind_others_during_another_command() {
         for (input, value, cycles) in [("A\n5\n12", "5", "1"), ("A\n12", "34", "2")] {
             piece(ioc, input);
             ioc.driver(reconnect);
-            ioc.driver(|port| port.interrupts().notify(event(4)));
+            go_on(ioc);
             piece(ioc, "34\n");
             every(ioc, value, cycles).await;
         }
@@ -208,7 +218,7 @@ fn the_last_input_of_a_connection_during_another_command() {
     with_ioc(LONG, protocol, async |ioc| {
         read(ioc, "A\n1|2EOF");
         read(ioc, "34\n");
-        ioc.driver(|port| port.interrupts().notify(event(4)));
+        go_on(ioc);
         every(ioc, "34", "1").await;
     });
 }

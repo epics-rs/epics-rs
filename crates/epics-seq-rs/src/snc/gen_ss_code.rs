@@ -8,7 +8,7 @@
 //! arithmetic conversions, truth values and conversions on assignment are
 //! written out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
 
 use crate::snc::builtin::{
@@ -475,6 +475,7 @@ fn gen_action_func(snc: &mut Snc, ast: &Ast, name: String, whens: Option<NodeId>
     let mut arms = Vec::new();
     for (trans_num, tp) in ast.list(whens).enumerate() {
         let block = ast[tp].child(child::WHEN_BLOCK).expect("when block");
+        g.loops.clear();
         arms.push(Arm {
             pat: trans_num.to_string(),
             body: g.block_body(block, &None),
@@ -611,6 +612,11 @@ struct Gen<'a> {
     uses: Uses,
     /// what a `break` or `continue` binds to, innermost last
     loops: Vec<Frame>,
+    /// what the escaped C so far has of a statement without its end
+    begun: String,
+    escaped_at: EscapedAt,
+    /// [`brace_macros`]
+    brace_macros: BTreeSet<Vec<u8>>,
     /// the result type of the function definition being translated, if
     /// it has one
     ret: Option<TypeId>,
@@ -619,7 +625,7 @@ struct Gen<'a> {
 }
 
 /// What a `break` or `continue` binds to.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Frame {
     /// an SNL loop
     Loop,
@@ -629,28 +635,188 @@ enum Frame {
     EscapedLoop { continues: bool },
     /// a `switch` in escaped C, which a Rust `break` cannot leave
     EscapedSwitch,
+    /// escaped C, by its text, that may be a loop around what follows it in
+    /// the `when`, but for the bodies of SNL loops
+    Unclear(String),
 }
 
-/// The frames escaped C `text` leaves open, outermost first: an `if`,
-/// `else` or bare block binds neither jump in C, so it has none.
-fn escaped_frames(text: &str) -> Vec<Frame> {
-    let code = c_code(text);
+/// Where the escaped C so far stands.
+#[derive(Clone, Copy, Default)]
+struct EscapedAt {
+    /// how many `#if`s are open
+    ifs: usize,
+    /// the fewest open since the statement began
+    stmt_ifs: usize,
+    /// whether an `else` next belongs to an `if` inside of another statement
+    inner_if: bool,
+}
+
+/// What [`escaped_code`] has for an `#if` and for its `#endif`, and both for
+/// an `#else`.
+const IF: u8 = 1;
+const ENDIF: u8 = 2;
+/// The end of a `seqg_escaped!` call: a `{` of the next one is not around
+/// this one's code.
+const CALL_END: char = '\x03';
+
+/// The frames escaped C `text` leaves open, outermost first, and what it has
+/// of a statement after them: an `if`, `else` or bare block binds neither
+/// jump in C, so it has none.
+fn escaped_frames(
+    text: &str,
+    macros: &BTreeSet<Vec<u8>>,
+    at: &mut EscapedAt,
+) -> (Vec<Frame>, String) {
+    let code = escaped_code(text);
+    // where the statement at `i` starts
+    let mut start = 0;
     let mut open = Vec::new();
+    let mut unclear = None;
     let mut parens = Vec::new();
     // the last `(`...`)` closed, by index
     let mut closed = None;
     for (i, &b) in code.iter().enumerate() {
+        let head = &code[start..i];
         match b {
             b'(' => parens.push(i),
             b')' => closed = parens.pop().map(|o| (o, i)),
-            b'{' => open.push(escaped_frame(&code[..i], closed)),
-            b'}' => {
-                open.pop();
+            b'{' => {
+                let frame = if at.ifs > 0 || !parens.is_empty() {
+                    Some(Frame::Unclear(code_text(&code[start..=i])))
+                } else {
+                    escaped_frame(&code[..i], start, closed, at.inner_if)
+                };
+                open.push((at.ifs, frame, inner_if(head, at.inner_if)));
             }
-            _ => {}
+            b'}' => {
+                if let Some((ifs, _, inner_if)) = open.pop() {
+                    if ifs != at.ifs {
+                        unclear = Some("} under #if".into());
+                    }
+                    at.inner_if = inner_if;
+                }
+            }
+            IF => at.ifs += 1,
+            ENDIF => {
+                at.ifs = at.ifs.saturating_sub(1);
+                at.stmt_ifs = at.stmt_ifs.min(at.ifs);
+            }
+            b';' if parens.is_empty() => {
+                if at.ifs > at.stmt_ifs {
+                    unclear = Some(code_text(head));
+                }
+                at.inner_if = inner_if(head, at.inner_if);
+            }
+            b':' if is_label(head) => {}
+            _ => continue,
+        }
+        let goes_on = matches!(b, IF | ENDIF) && !code_text(head).is_empty();
+        if parens.is_empty() && b != b')' && !goes_on {
+            (start, at.stmt_ifs) = (i + 1, at.ifs);
         }
     }
-    open.into_iter().flatten().collect()
+    if let Some(name) = words(&code).find(|&w| macros.contains(w)) {
+        unclear = Some(code_text(name));
+    }
+    let frames = open.into_iter().filter_map(|(_, frame, _)| frame);
+    let frames = frames.chain(unclear.map(Frame::Unclear)).collect();
+    (frames, code_text(&code[start..]))
+}
+
+/// [`EscapedAt::inner_if`] after a statement that starts with `head`,
+/// `before` it.
+fn inner_if(head: &[u8], before: bool) -> bool {
+    let head = outside_parens(head);
+    let mut words = words(&head).peekable();
+    let first = words.peek().copied();
+    first.is_none()
+        || first != Some(b"if") && before
+        || words
+            .skip_while(|w| matches!(*w, b"if" | b"else"))
+            .any(|w| w == b"if")
+}
+
+/// `code` with its parentheses and what is in them blanked.
+fn outside_parens(code: &[u8]) -> Vec<u8> {
+    let mut depth = 0;
+    let blanked = code.iter().map(|&b| {
+        depth += i32::from(b == b'(');
+        let inside = depth > 0;
+        depth -= i32::from(b == b')');
+        if inside { b' ' } else { b }
+    });
+    blanked.collect()
+}
+
+/// Whether `code` before a `:` makes it a label.
+fn is_label(code: &[u8]) -> bool {
+    words(code).next() == Some(b"case") || code.trim_ascii().iter().all(is_word)
+}
+
+/// The code of escaped C `text`, its preprocessor lines blanked but for
+/// [`IF`] and [`ENDIF`].
+fn escaped_code(text: &str) -> Vec<u8> {
+    let mut code = joined_lines(text);
+    for line in code.split_mut(|&b| b == b'\n') {
+        let Some(directive) = line.trim_ascii().strip_prefix(b"#") else {
+            continue;
+        };
+        let marks: &[u8] = match words(directive).next() {
+            Some(w) if w.starts_with(b"if") => &[IF],
+            Some(w) if w.starts_with(b"el") => &[ENDIF, IF],
+            Some(b"endif") => &[ENDIF],
+            _ => &[],
+        };
+        line.fill(b' ');
+        line[..marks.len()].copy_from_slice(marks);
+    }
+    code
+}
+
+/// `code` in one line, for a message.
+fn code_text(code: &[u8]) -> String {
+    let text = String::from_utf8_lossy(code).replace(char::is_control, " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn words(code: &[u8]) -> impl Iterator<Item = &[u8]> {
+    code.split(|b| !is_word(b)).filter(|w| !w.is_empty())
+}
+
+fn is_word(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || *b == b'_'
+}
+
+/// The macros of the program's escaped C that open or close a brace, by
+/// their own text or by another such macro.
+fn brace_macros(ast: &Ast) -> BTreeSet<Vec<u8>> {
+    let defines = escaped_directives(ast);
+    // the lowest and the last depth of braces in each
+    let mut depths = BTreeMap::new();
+    for _ in &defines {
+        let mut next = BTreeMap::new();
+        for (_, name, value) in defines.iter().filter(|d| d.0 == b"define") {
+            let (mut low, mut last) = (0, 0_i32);
+            for part in value.chunk_by(|a, b| is_word(a) && is_word(b)) {
+                let (l, d) = match part {
+                    b"{" => (0, 1),
+                    b"}" => (-1, -1),
+                    // goes on in the next `%%` line
+                    b"\\" => (-1, 0),
+                    _ => depths.get(part).copied().unwrap_or_default(),
+                };
+                low = low.min(last.saturating_add(l));
+                last = last.saturating_add(d);
+            }
+            let depth = next.entry(name.clone()).or_default();
+            if *depth == (0, 0) {
+                *depth = (low, last);
+            }
+        }
+        depths = next;
+    }
+    depths.retain(|_, depth| *depth != (0, 0));
+    depths.into_keys().collect()
 }
 
 /// C text with its literals and comments blanked.
@@ -660,6 +826,22 @@ fn c_code(text: &str) -> Vec<u8> {
         .zip(classes)
         .map(|(b, c)| if c == CClass::Code { b } else { b' ' })
         .collect()
+}
+
+/// [`c_code`] with the lines that end in a `\\`, blanks after it or not,
+/// joined to the next as gcc does.
+fn joined_lines(text: &str) -> Vec<u8> {
+    let mut code = c_code(text);
+    for i in 0..code.len() {
+        if code[i] == b'\n' {
+            let line = code[..i].trim_ascii_end();
+            if line.ends_with(b"\\") {
+                let end = line.len() - 1;
+                code[end..=i].fill(b' ');
+            }
+        }
+    }
+    code
 }
 
 /// Every `name (...)` in the program's escaped C: the code of its
@@ -703,6 +885,24 @@ fn escaped_fn_uses(ast: &Ast, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// What each `#define` of `name` in the program's escaped C makes it, without
 /// blanks and parentheses; `None` for an `#undef`.
 fn escaped_defines(ast: &Ast, name: &str) -> Vec<Option<Vec<u8>>> {
+    let named = escaped_directives(ast)
+        .into_iter()
+        .filter(|(_, defined, _)| defined == name.as_bytes());
+    named
+        .filter_map(|(directive, _, mut value)| {
+            value.retain(|b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')'));
+            match &*directive {
+                b"define" => Some(Some(value)),
+                b"undef" => Some(None),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The preprocessor lines of the program's escaped C: the directive, the
+/// word after it and the rest.
+fn escaped_directives(ast: &Ast) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let word = |s: &[u8]| {
         let s = s.trim_ascii_start();
         let end = s
@@ -711,28 +911,17 @@ fn escaped_defines(ast: &Ast, name: &str) -> Vec<Option<Vec<u8>>> {
         let (word, rest) = s.split_at(end.unwrap_or(s.len()));
         (word.to_vec(), rest.to_vec())
     };
-    let mut values = Vec::new();
+    let mut directives = Vec::new();
     for n in ast.nodes.iter().filter(|n| n.tag == NodeTag::TText) {
-        for line in c_code(n.token.text()).split(|&b| b == b'\n') {
-            let Some(line) = line.trim_ascii_start().strip_prefix(b"#") else {
-                continue;
-            };
-            let (directive, rest) = word(line);
-            let (defined, mut value) = word(&rest);
-            if defined != name.as_bytes() {
-                continue;
-            }
-            match &*directive {
-                b"define" => {
-                    value.retain(|b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')'));
-                    values.push(Some(value));
-                }
-                b"undef" => values.push(None),
-                _ => {}
+        for line in joined_lines(n.token.text()).split(|&b| b == b'\n') {
+            if let Some(line) = line.trim_ascii_start().strip_prefix(b"#") {
+                let (directive, rest) = word(line);
+                let (name, value) = word(&rest);
+                directives.push((directive, name, value));
             }
         }
     }
-    values
+    directives
 }
 
 /// A function's declaration in the program's escaped C, in the Rust types
@@ -980,8 +1169,22 @@ fn c_spec_type(words: &[&str]) -> Option<&'static str> {
     })
 }
 
-/// The frame of the construct whose `{` follows `code`.
-fn escaped_frame(code: &[u8], closed: Option<(usize, usize)>) -> Option<Frame> {
+/// The frame of the construct whose `{` follows `code`, a statement from
+/// `start` on.
+fn escaped_frame(
+    code: &[u8],
+    start: usize,
+    closed: Option<(usize, usize)>,
+    inner_if: bool,
+) -> Option<Frame> {
+    let other = || {
+        let head = outside_parens(&code[start..]);
+        let binds_no_jump = head
+            .split(|b| b.is_ascii_whitespace())
+            .all(|w| matches!(w, b"" | b"if" | b"else"));
+        let of_inner_if = inner_if && words(&head).next() == Some(b"else");
+        (!binds_no_jump || of_inner_if).then(|| Frame::Unclear(code_text(&code[start..]) + " {"))
+    };
     let trim = |s: &[u8]| s.trim_ascii_end().len();
     let word = |s: &[u8]| {
         let s = s.trim_ascii_end();
@@ -1000,10 +1203,10 @@ fn escaped_frame(code: &[u8], closed: Option<(usize, usize)>) -> Option<Frame> {
                 Some(Frame::EscapedLoop { continues })
             }
             b"switch" => Some(Frame::EscapedSwitch),
-            _ => None,
+            _ => other(),
         },
         _ if word(code) == b"do" => Some(Frame::EscapedLoop { continues: false }),
-        _ => None,
+        _ => other(),
     }
 }
 
@@ -1016,6 +1219,9 @@ impl<'a> Gen<'a> {
             has_env: true,
             uses: Uses::default(),
             loops: Vec::new(),
+            begun: String::new(),
+            escaped_at: EscapedAt::default(),
+            brace_macros: brace_macros(ast),
             ret: None,
             globals: assigned_globals(ast),
         }
@@ -1423,6 +1629,7 @@ impl<'a> Gen<'a> {
         }
         list.extend(ast.list(ast[cmpnd].child(child::CMPND_STMTS)));
         out.extend(self.stmts(&list, ctx));
+        self.begun.clear();
         out
     }
 
@@ -1477,6 +1684,7 @@ impl<'a> Gen<'a> {
         while i < list.len() {
             if ast[list[i]].tag != NodeTag::TText {
                 self.stmt(list[i], ctx, &mut out);
+                self.escaped_at.inner_if = true;
                 i += 1;
                 continue;
             }
@@ -1484,7 +1692,13 @@ impl<'a> Gen<'a> {
             let run_ctx = line_comment(self.snc, &ast[list[i]]);
             let mut args = vec![Arg::from(self.env())];
             let mut balance = 0;
-            let mut run_text = String::new();
+            let mut run_text = std::mem::take(&mut self.begun);
+            if !run_text.is_empty() {
+                run_text.extend([CALL_END, '\n']);
+            }
+            let at = self.escaped_at;
+            // what the SNL blocks of this call leave unclear
+            let mut unclear = Vec::new();
             while i < list.len() {
                 if ast[list[i]].tag == NodeTag::TText {
                     let text = ast[list[i]].token.text();
@@ -1498,19 +1712,45 @@ impl<'a> Gen<'a> {
                     }
                 } else {
                     let depth = self.loops.len();
-                    self.loops.extend(escaped_frames(&run_text));
+                    let frames = self.escaped_scan(&run_text, at);
+                    let own = depth + frames.len();
+                    self.loops.extend(frames);
+                    self.loops.append(&mut unclear);
                     let mut block = Vec::new();
                     while i < list.len() && ast[list[i]].tag != NodeTag::TText {
                         self.stmt(list[i], &run_ctx, &mut block);
                         i += 1;
                     }
+                    unclear = self.loops.split_off(own);
                     self.loops.truncate(depth);
+                    run_text.push_str(";\n");
                     args.push(Expr::Block(block).into());
                 }
             }
+            let frames = self.escaped_scan(&run_text, at);
+            self.loops.extend(frames.into_iter().map(|f| match f {
+                Frame::Unclear(_) => f,
+                _ => Frame::Unclear("{".into()),
+            }));
+            self.loops.append(&mut unclear);
             out.push(Stmt::Expr(Expr::Macro("seqg_escaped".into(), args)));
         }
         out
+    }
+
+    /// [`escaped_frames`] of a call's `text`, `at` its start.
+    fn escaped_scan(&mut self, text: &str, at: EscapedAt) -> Vec<Frame> {
+        self.escaped_at = at;
+        let (frames, begun) = escaped_frames(text, &self.brace_macros, &mut self.escaped_at);
+        self.begun = begun;
+        frames
+    }
+
+    /// Ends the loop pushed at `depth`; what is unclear in it stays so.
+    fn end_loop(&mut self, depth: usize) {
+        let inner = self.loops.split_off(depth).into_iter();
+        self.loops
+            .extend(inner.filter(|f| matches!(f, Frame::Unclear(_))));
     }
 
     /// C `gen_expr` for a statement: its Rust after its line comment.
@@ -1518,6 +1758,10 @@ impl<'a> Gen<'a> {
         let ast = self.ast;
         let node = &ast[sp];
         let c = |i| node.child(i).expect("statement part");
+        if !self.begun.is_empty() {
+            let begun = std::mem::take(&mut self.begun);
+            self.loops.push(Frame::Unclear(begun));
+        }
         match node.tag {
             NodeTag::SStmt => {
                 // an empty statement is dropped
@@ -1541,9 +1785,10 @@ impl<'a> Gen<'a> {
                 self.comment(sp, ctx, out);
                 let line = line_comment(self.snc, node);
                 let cond = self.truth(c(child::WHILE_COND));
+                let depth = self.loops.len();
                 self.loops.push(Frame::Loop);
                 let body = self.branch(c(child::WHILE_STMT), &line);
-                self.loops.pop();
+                self.end_loop(depth);
                 out.push(Stmt::Expr(if is_true(&cond) {
                     Expr::Loop(body)
                 } else {
@@ -1579,9 +1824,10 @@ impl<'a> Gen<'a> {
                     )));
                 }
                 let cond = node.child(child::FOR_COND).map(|cond| self.truth(cond));
+                let depth = self.loops.len();
                 self.loops.push(Frame::Loop);
                 let body = self.branch(c(child::FOR_STMT), &line);
-                self.loops.pop();
+                self.end_loop(depth);
                 out.push(Stmt::Expr(match cond.filter(|c| !is_true(c)) {
                     Some(cond) if head.is_empty() => Expr::While(Box::new(cond), body),
                     Some(cond) => {
@@ -1599,9 +1845,9 @@ impl<'a> Gen<'a> {
                 let frame = if is_continue {
                     // C's continue passes through a switch
                     let mut loops = self.loops.iter().rev();
-                    loops.find(|f| !matches!(f, Frame::EscapedSwitch)).copied()
+                    loops.find(|f| !matches!(f, Frame::EscapedSwitch)).cloned()
                 } else {
-                    self.loops.last().copied()
+                    self.loops.last().cloned()
                 };
                 self.comment(sp, ctx, out);
                 let jump = match frame {
@@ -1609,6 +1855,17 @@ impl<'a> Gen<'a> {
                         self.refuse(
                             sp,
                             "a continue of an escaped C loop that runs code before its next test",
+                        );
+                        return;
+                    }
+                    Some(Frame::Unclear(text)) => {
+                        let jump = if is_continue { "continue" } else { "break" };
+                        self.refuse(
+                            sp,
+                            &format!(
+                                "a {jump} after escaped C '{text}', which may be a loop: \
+                                 write the loop in SNL, or the {jump} in the escaped C"
+                            ),
                         );
                         return;
                     }
@@ -1694,7 +1951,16 @@ impl<'a> Gen<'a> {
         if self.ast[sp].tag == NodeTag::SCmpnd {
             self.block_body(sp, ctx)
         } else {
-            self.stmts(&[sp], ctx)
+            let code = self.stmts(&[sp], ctx);
+            let text = self.ast[sp].token.text();
+            // C goes on with the next statement if this is not a whole one
+            let whole = c_bracket_balance(text) == 0
+                && matches!(escaped_code(text).trim_ascii().last(), Some(b';' | b'}'));
+            if self.ast[sp].tag == NodeTag::TText && !whole {
+                self.begun.clear();
+                self.loops.push(Frame::Unclear(code_text(&c_code(text))));
+            }
+            code
         }
     }
 
@@ -5270,6 +5536,266 @@ mod tests {
             code.contains("{ // t.st:8 break; // t.st:9 continue; }"),
             "{code}"
         );
+    }
+
+    /// `body` in a `when` of a program with the escaped C `defs`: its Rust in
+    /// one line, its diagnostics and the line of its `jump`.
+    fn jump_in(defs: &str, body: &str, jump: &str) -> (String, String, usize) {
+        let src = format!(
+            "program p\n{defs}\nint n;\nss a {{\nstate s {{\nwhen () {{\n{body}\n}} state s\n}}\n}}\n"
+        );
+        let line = src.lines().position(|l| l.contains(jump)).unwrap() + 1;
+        let (code, diag) = translate(&src);
+        (words(&code), diag, line)
+    }
+
+    /// The program's own macros, a statement head cut from its body and a
+    /// brace under an `#if`: snc-rs does not know what they are in C.
+    #[test]
+    fn a_jump_after_escaped_c_that_may_be_a_loop_is_refused() {
+        let cases = [
+            (
+                "%%#define FOREVER for (;;)",
+                "%{ FOREVER { }%\nn++;\nJUMP;\n%{ } }%",
+                "FOREVER {",
+            ),
+            (
+                "%%#define LOCK if (1)",
+                "%{ LOCK { }%\nn++;\nif (n) JUMP;\n%{ } }%",
+                "LOCK {",
+            ),
+            (
+                "",
+                "%{ while (1) if (1) { }%\nJUMP;\n%{ } }%",
+                "while (1) if (1) {",
+            ),
+            ("", "%%FOREACH (n)\n%%{\nJUMP;\n%%}", "FOREACH (n) {"),
+            (
+                "%%#define BEGIN while (1) {\n%%#define END }",
+                "%%BEGIN;\nJUMP;\n%%END",
+                "BEGIN",
+            ),
+            (
+                "%%#define BEGIN if (1) { \\\n%%  f();",
+                "%%BEGIN;\nJUMP;\n%%}",
+                "BEGIN",
+            ),
+            (
+                "%{\n#define BEGIN if (1) \\\n {\n}%",
+                "%%BEGIN;\nJUMP;\n%%}",
+                "BEGIN",
+            ),
+            (
+                "%%#define NEXT } while (1) {",
+                "%%if (n) {\nn++;\n%%NEXT;\nJUMP;\n%%}",
+                "NEXT",
+            ),
+            (
+                "%%#define A B\n%%#define B {",
+                "%%while (1) A;\nJUMP;\n%%}",
+                "A",
+            ),
+            ("", "%{ while (1) }%\n{ n++; JUMP; }", "while (1)"),
+            ("", "%{ if (n > 3) }%\nJUMP;", "if (n > 3)"),
+            ("%%#define LOCK f();", "%%LOCK\nn++;\nJUMP;", "LOCK"),
+            (
+                "",
+                "%%#if 1\n%%while (1) {\n%%#endif\nJUMP;\n%%}",
+                "while (1) {",
+            ),
+            (
+                "",
+                "%%while (1) {\nn++;\n%%#if 0\n%%}\n%%#endif\nJUMP;\n%%}",
+                "} under #if",
+            ),
+            (
+                "",
+                "%%while (1)\n%%#if 1\n%%{\n%%#endif\nJUMP;\n%%}",
+                "while (1) {",
+            ),
+            ("", "while (n) %{ if (n) }%\nJUMP;", "if (n)"),
+            (
+                "",
+                "while (n) %{ while (1) { }%\nJUMP;\n%{ } }%",
+                "while (1) {",
+            ),
+            (
+                "",
+                "for (;;) { if (n) %{ f(); if (n) }%\nJUMP; }",
+                "f(); if (n)",
+            ),
+            (
+                "",
+                "%{ while (1) if (n) { }%\nn++;\n%{ } else { }%\nJUMP;\n%{ } }%",
+                "else {",
+            ),
+            (
+                "",
+                "%{ while (1) if (n) do f(); while (n); }%\n%%else if (n) {\nJUMP;\n%%}",
+                "else if (n) {",
+            ),
+            (
+                "",
+                "while (n) if (n > 1) n++;\n%%else {\nJUMP;\n%%}",
+                "else {",
+            ),
+            (
+                "",
+                "%{ FOREACH (n, (int[]){1, 2}) { }%\nJUMP;\n%{ } }%",
+                "FOREACH (n, (int[]){1, 2}) {",
+            ),
+            (
+                "",
+                "%{ while (1) if (({ f(); n; })) { }%\nJUMP;\n%{ } }%",
+                "while (1) if (({ f(); n; })) {",
+            ),
+            (
+                "",
+                "%{ FOREACH (n\n#if 1\n, n\n#endif\n) { }%\nJUMP;\n%{ } }%",
+                "FOREACH (n , n ) {",
+            ),
+            (
+                "",
+                "%%while (1)\n%%#if 0\n%%f();\n%%#endif\n%%{\nJUMP;\n%%}",
+                "while (1) f()",
+            ),
+            (
+                "",
+                "%%#if 1\n%%while (1)\n%%#else\n%%f();\n%%#endif\n%%{\nJUMP;\n%%}",
+                "while (1) f()",
+            ),
+            (
+                "%{\n#define BEGIN \\ \n while (1) {\n}%",
+                "%%BEGIN;\nJUMP;\n%%}",
+                "BEGIN",
+            ),
+            (
+                "%%#define BEGIN \\\n%% while (1) {",
+                "%%BEGIN;\nJUMP;\n%%}",
+                "BEGIN",
+            ),
+            (
+                "",
+                "%{ while(1)again: { }%\nJUMP;\n%{ } }%",
+                "while(1)again: {",
+            ),
+        ];
+        for (defs, body, text) in cases {
+            for jump in ["break", "continue"] {
+                let body = body.replace("JUMP", jump);
+                let (code, diag, line) = jump_in(defs, &body, &format!("{jump};"));
+                assert_eq!(
+                    diag,
+                    format!(
+                        "t.st:{line}: error: snc-rs does not support a {jump} after escaped C \
+                         '{text}', which may be a loop: write the loop in SNL, or the {jump} \
+                         in the escaped C\n"
+                    ),
+                    "{body}\n{code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_after_escaped_c_that_is_clear_binds_as_in_c() {
+        let lock = "%%#define LOCK if (1)";
+        let cases = [
+            ("", "%{ while (1) { }%\nbreak;\n%{ } }%", "break;"),
+            (
+                "",
+                "%{ while (1) { if (n) { }%\nbreak;\n%{ } } }%",
+                "break;",
+            ),
+            (
+                "",
+                "%{ if (n) while (1) { }%\ncontinue;\n%{ } }%",
+                "continue;",
+            ),
+            ("", "%{ if (n) { }%\nbreak;\n%{ } }%", "return;"),
+            (
+                "",
+                "%{ if (n) { f(); } else if (f(n)) { }%\nbreak;\n%{ } }%",
+                "return;",
+            ),
+            (
+                "",
+                "%{ if (n) { f(); } else { }%\nbreak;\n%{ } }%",
+                "return;",
+            ),
+            ("", "%{ { }%\nbreak;\n%{ } }%", "return;"),
+            ("", "%{ again: { }%\nbreak;\n%{ } }%", "return;"),
+            ("", "%{ /* FOREVER */ { }%\nbreak;\n%{ } }%", "return;"),
+            ("", "%{ f(\"FOREVER {\"); }%\nbreak;", "return;"),
+            ("", "%%#if 1\n%%f();\n%%#endif\nbreak;", "return;"),
+            (lock, "%%LOCK;\nbreak;", "return;"),
+            (lock, "%{ LOCK { }%\nn++;\n%{ } }%\nbreak;", "return;"),
+            (
+                lock,
+                "while (n) { %{ LOCK { }%\nn++;\n%{ } }%\nbreak; }",
+                "break;",
+            ),
+            (
+                lock,
+                "%{ LOCK { }%\nwhile (n) {\ncontinue;\n}\n%{ } }%",
+                "continue;",
+            ),
+            (
+                "%%#define F() do { f(); } while (0)",
+                "%%F();\nbreak;",
+                "return;",
+            ),
+            (
+                "",
+                "%%if (n) {\nn++;\n%%}\n%%else {\nbreak;\n%%}",
+                "return;",
+            ),
+            (
+                "",
+                "%{ while (1) if (n) f(); if (n) while (1) { } else { }%\nbreak;\n%{ } }%",
+                "return;",
+            ),
+            (
+                "",
+                "%{ if(n)if(({ f(n); })){ }%\nbreak;\n%{ } }%",
+                "return;",
+            ),
+            (
+                "",
+                "%{ static int t[] = { 0,\n#ifdef D\n1,\n#else\n3,\n#endif\n2 }; }%\nbreak;",
+                "return;",
+            ),
+            (
+                "",
+                "%{ f(n\n#ifdef D\n+ 2\n#endif\n), n\n#ifdef D\n++\n#endif\n; }%\nbreak;",
+                "return;",
+            ),
+            (
+                "%%#define SAFE(x) LOCK x; UNLOCK\n%%#define LOCK do { f();\n%%#define UNLOCK } while (0)",
+                "%%SAFE(f());\nbreak;",
+                "return;",
+            ),
+            (
+                "%%#define BEGIN {",
+                "%%BEGIN;\nn++;\n%%}\n} state s\nwhen () {\nbreak;",
+                "return;",
+            ),
+        ];
+        for (defs, body, jump) in cases {
+            let (code, diag, line) = jump_in(defs, body, jump_word(body));
+            assert_eq!(diag, "", "{body}");
+            assert!(
+                code.contains(&format!("// t.st:{line} {jump}")),
+                "{body}\n{code}"
+            );
+        }
+    }
+
+    fn jump_word(body: &str) -> &str {
+        ["break;", "continue;"]
+            .into_iter()
+            .find(|j| body.contains(j))
+            .unwrap()
     }
 
     #[test]

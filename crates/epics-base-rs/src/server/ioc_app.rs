@@ -2246,7 +2246,7 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
     } else {
         // The links ran through the pause, and the edge's jobs may hang on a
         // device: C's `iocRun` waits for neither.
-        db.wait_for_starting_rec_dyn_links().await;
+        db.wait_for_starting_links().await;
     }
     running.finish();
     true

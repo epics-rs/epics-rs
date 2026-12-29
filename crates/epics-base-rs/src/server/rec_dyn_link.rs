@@ -35,9 +35,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::error::CaError;
 use epics_base_rs::runtime::env_table::EPICS_CA_CONN_TMO;
-use epics_base_rs::runtime::interrupt_accept::{
-    EdgeDone, InterruptGate, Outstanding, OutstandingClaim,
-};
+use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate, OutstandingClaim};
 use epics_base_rs::runtime::stdlib::epics_parse_double;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::sync::{Event, EventWaiter, UnlistedPriorityInheritanceMutex};
@@ -51,8 +49,9 @@ use epics_base_rs::server::database::{
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::c_cast::{f64_to_i16, f64_to_i32};
 use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_TIME_DOUBLE, DBR_TIME_FLOAT};
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::types::{DBR_TIME_LONG, DBR_TIME_SHORT, DbFieldType, EpicsValue};
 
 /// iocsh `recDynLinkDebug`. Stored for an `st.cmd` that sets it; nothing
 /// here prints by level.
@@ -98,18 +97,21 @@ pub const FATAL_ERROR: i16 = 3;
 pub const ACCESS_READ: i32 = 1;
 pub const ACCESS_WRITE: i32 = 2;
 
-/// The `dbrType` a link carries, `DBR_FLOAT` or `DBR_DOUBLE`: the only two
-/// sscan asks for. A float link's values are rounded through `f32`, as
-/// libca's conversion to `DBR_FLOAT` rounds them.
+/// The `dbrType` a link carries. A float link's values are rounded through
+/// `f32`, as libca's conversion to `DBR_FLOAT` rounds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaType {
+    Short,
+    Long,
     Float,
     Double,
 }
 
 impl CaType {
-    fn dbf(self) -> DbFieldType {
+    pub(crate) fn dbf(self) -> DbFieldType {
         match self {
+            CaType::Short => DbFieldType::Short,
+            CaType::Long => DbFieldType::Long,
             CaType::Float => DbFieldType::Float,
             CaType::Double => DbFieldType::Double,
         }
@@ -117,6 +119,8 @@ impl CaType {
 
     fn time_dbr(self) -> u16 {
         match self {
+            CaType::Short => DBR_TIME_SHORT,
+            CaType::Long => DBR_TIME_LONG,
             CaType::Float => DBR_TIME_FLOAT,
             CaType::Double => DBR_TIME_DOUBLE,
         }
@@ -124,6 +128,8 @@ impl CaType {
 
     fn value(self, v: f64) -> EpicsValue {
         match self {
+            CaType::Short => EpicsValue::Short(f64_to_i16(v)),
+            CaType::Long => EpicsValue::Long(f64_to_i32(v)),
             CaType::Float => EpicsValue::Float(v as f32),
             CaType::Double => EpicsValue::Double(v),
         }
@@ -135,6 +141,8 @@ impl CaType {
         match value.into_type(self.dbf()) {
             EpicsValue::DoubleArray(a) => a.iter().copied().collect(),
             EpicsValue::FloatArray(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            EpicsValue::LongArray(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            EpicsValue::ShortArray(a) => a.iter().map(|&v| f64::from(v)).collect(),
             v => v.to_f64().into_iter().collect(),
         }
     }
@@ -402,8 +410,6 @@ impl Drop for Ended<'_> {
 pub(crate) struct RecDynLinks {
     inp: Arc<CmdQueue>,
     out: Arc<CmdQueue>,
-    gate: Arc<InterruptGate>,
-    starting: Arc<Outstanding>,
 }
 
 impl RecDynLinks {
@@ -433,16 +439,7 @@ impl RecDynLinks {
         Self {
             inp: start("recDynInp"),
             out: start("recDynOut"),
-            gate: gate.clone(),
-            starting: Arc::default(),
         }
-    }
-
-    /// The links added while the gate was closed that its opener still waits
-    /// for: each until its record has applied the connection and, for an
-    /// input, the first value. Not one to another IOC's record.
-    pub(crate) fn starting(&self) -> &Arc<Outstanding> {
-        &self.starting
     }
 
     fn queue(&self, io: Io) -> &CmdQueue {
@@ -483,7 +480,8 @@ struct LinkChan {
     order: Arc<InOrder>,
     /// Set by the search, before the record can learn of a connect.
     route: OnceLock<Route>,
-    /// Its place among [`RecDynLinks::starting`].
+    /// Until its record has applied the connection and, for an input, the
+    /// first value; not for a link to another IOC's record.
     starting: Mutex<Option<OutstandingClaim>>,
     /// When, if the gate was closed.
     added: Option<Instant>,
@@ -866,6 +864,22 @@ impl<K: Copy> RecDynLink<K> {
         spec: LinkSpec<K>,
         deliver: Deliver,
     ) -> i64 {
+        self.add_at_start(host, pvname, spec, deliver, None)
+    }
+
+    /// [`Self::add`] for what `start` was claimed for
+    /// ([`AsyncDbHandle::claim_start`]), the gate open by now or not. Behind a
+    /// closed gate a link is claimed for without it too.
+    ///
+    /// [`AsyncDbHandle::claim_start`]: crate::server::database::AsyncDbHandle::claim_start
+    pub fn add_at_start(
+        &mut self,
+        host: LinkHost<'_>,
+        pvname: &str,
+        spec: LinkSpec<K>,
+        deliver: Deliver,
+        start: Option<OutstandingClaim>,
+    ) -> i64 {
         if pvname.is_empty() {
             return -1;
         }
@@ -877,8 +891,8 @@ impl<K: Copy> RecDynLink<K> {
         }
         self.generation += 1;
         let generation = self.generation;
-        let starting = (!links.gate.is_open()).then(|| links.starting.claim());
-        let first_due = starting.is_some() && spec.io == Io::Input;
+        let start = start.or_else(|| host.handle.claim_start());
+        let first_due = start.is_some() && spec.io == Io::Input;
         let learned = Learned::new(spec.scalar);
         let void = learned.void.clone();
         let learned = Arc::new(UnlistedPriorityInheritanceMutex::new(learned));
@@ -901,9 +915,9 @@ impl<K: Copy> RecDynLink<K> {
             },
             order,
             route: OnceLock::new(),
-            added: starting.is_some().then(Instant::now),
+            added: start.is_some().then(Instant::now),
             searched: OnceLock::new(),
-            starting: Mutex::new(starting),
+            starting: Mutex::new(start),
         });
         let search = Entry::Cmd(chan.clone(), Cmd::Search);
         if !links.queue(spec.io).push(search) {

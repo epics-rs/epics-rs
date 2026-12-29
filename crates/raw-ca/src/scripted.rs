@@ -14,7 +14,7 @@ use epics_base_rs::server::database::{
     CaClientContext, ClientChannel, ClientSubscription, GetSlot, IssuedGet,
 };
 use epics_base_rs::server::snapshot::Snapshot;
-use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT, DBR_TIME_LONG};
+use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT, DBR_TIME_LONG, DBR_TIME_SHORT};
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO,
@@ -82,7 +82,13 @@ fn rights(cid: u32, bits: u32) -> Vec<u8> {
 }
 
 fn is_time(dbr_type: u16) -> bool {
-    [DBR_TIME_FLOAT, DBR_TIME_DOUBLE, DBR_TIME_LONG].contains(&dbr_type)
+    [
+        DBR_TIME_FLOAT,
+        DBR_TIME_DOUBLE,
+        DBR_TIME_LONG,
+        DBR_TIME_SHORT,
+    ]
+    .contains(&dbr_type)
 }
 
 /// RSRV's `no_read_access_event` to `request`, with `status`.
@@ -108,6 +114,10 @@ fn answer_with(request: &CaHeader, status: u32, value: f64) -> Vec<u8> {
     match request.data_type {
         DBR_TIME_FLOAT => body.extend((value as f32).to_be_bytes().repeat(count.into())),
         DBR_TIME_LONG => body.extend((value as i32).to_be_bytes().repeat(count.into())),
+        DBR_TIME_SHORT => {
+            body.extend_from_slice(&[0; 2]);
+            body.extend((value as i16).to_be_bytes().repeat(count.into()));
+        }
         _ => {
             body.extend_from_slice(&[0; 4]);
             body.extend(value.to_be_bytes().repeat(count.into()));

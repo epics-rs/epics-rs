@@ -120,6 +120,13 @@ impl Outstanding {
 /// ends, a panic included, or when the thread never started.
 pub struct OutstandingClaim(Arc<Outstanding>);
 
+impl OutstandingClaim {
+    /// The count it is one of.
+    pub fn outstanding(&self) -> &Arc<Outstanding> {
+        &self.0
+    }
+}
+
 impl Drop for OutstandingClaim {
     fn drop(&mut self) {
         if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {

@@ -4,6 +4,7 @@
 #define is_allTold	0
 #define is_enable_mon	0
 #define is_standby_mon	0
+#define is_stateAt_mon	0
 #define efTest(ef)	(look(__LINE__) && efTest(ef))
 #define efTestAndClear(ef)	(efTestAndClear(ef) && cleared(is_##ef))
 #define efClear(ef)	(efClear(ef), clears(is_##ef))

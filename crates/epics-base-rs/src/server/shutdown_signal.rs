@@ -34,7 +34,7 @@
 use crate::runtime::exit;
 use crate::runtime::sync::{Notify, oneshot};
 use crate::runtime::task::Reactor;
-#[cfg(tokio_backend)]
+#[cfg(all(unix, tokio_backend))]
 use crate::runtime::task::own_runtime;
 use crate::runtime::time::{deadline_after, deadline_from_now};
 use std::convert::Infallible;
@@ -403,7 +403,7 @@ impl Drop for UnderWay {
 pub const TAKES_UP: Duration = Duration::from_secs(3);
 
 /// Signals this close together are one request: `timeout` signals its child
-/// and then the child's group.
+/// and then the child's group. `turn` has it for another reason, as a bound.
 pub const ONE_REQUEST: Duration = Duration::from_secs(1);
 
 /// A server run alone, for as long as this is held: while there is no
@@ -411,7 +411,10 @@ pub const ONE_REQUEST: Duration = Duration::from_secs(1);
 ///
 /// Dropped, it leaves the signals that have arrived to its caller, which may
 /// have dropped it for one, unless [`Self::over`] says otherwise or the end of
-/// the process has begun.
+/// the process has begun. A caller that waits for a signal itself, by any
+/// means, is in time to drop it if it waits in the task that polls
+/// [`Self::signal`], no poll there takes [`TAKES_UP`], and the thread that tells
+/// of the signal is not held for more than [`ONE_REQUEST`] meanwhile.
 pub struct RunAlone {
     run: Arc<Run>,
     _under_way: UnderWay,
@@ -523,8 +526,7 @@ impl RunAlone {
     }
 
     /// [`recv`] of a signal this answers, or of one that ends the process and
-    /// that nobody answers, or the end of the drain. A caller that waits for it
-    /// in the same task, by any means, can drop this first.
+    /// that nobody answers, or the end of the drain.
     pub async fn signal(&self) -> ShutdownSignal {
         let run = &*self.run;
         let drained = async {
@@ -532,8 +534,9 @@ impl RunAlone {
                 return pending().await;
             };
             recv_claimed(claim).await;
-            callers_turn().await;
-            run.begin_drain(drain, deadline_from_now(drain.grace));
+            let at = deadline_from_now(drain.grace);
+            callers_turn(ShutdownSignal::Terminate).await;
+            run.begin_drain(drain, at);
             let by = run.end(Duration::ZERO).await;
             tracing::info!("drain grace expired; exiting");
             by
@@ -542,7 +545,7 @@ impl RunAlone {
             if run.answers.contains(&sig) {
                 caught::install(sig);
                 let before = answered(sig).load(Ordering::Acquire);
-                answer(sig, before, callers_turn()).await;
+                answer(sig, before, callers_turn(sig)).await;
             } else if run.ends.contains(&sig) {
                 nobody_answers(sig, |runs| runs.answering[sig as usize] == 0, CALLERS_TURN).await;
             } else {
@@ -672,7 +675,7 @@ impl Run {
             pending::<()>().await;
         }
         let before = answered(sig).load(Ordering::Acquire);
-        answer(sig, before, turn(TAKES_UP)).await;
+        answer(sig, before, turn(sig, TAKES_UP)).await;
     }
 
     /// Wait for a `sig` after the run that nobody else answers, or that those
@@ -692,7 +695,7 @@ impl Run {
         if let Some(drain) = &self.drain {
             caught::arrived(ShutdownSignal::Terminate, drain.before).await;
             let at = deadline_from_now(drain.grace);
-            turn(TAKES_UP).await;
+            turn(ShutdownSignal::Terminate, TAKES_UP).await;
             if self.begin_drain(drain, at) {
                 take_claimed(drain.before);
             }
@@ -734,7 +737,7 @@ async fn exit_off_task(by: ShutdownSignal) -> std::io::Error {
 
 /// Where a wait for a signal goes on beside the program's calls: without a
 /// descriptor for `own_runtime`, only where the caller is.
-#[cfg(tokio_backend)]
+#[cfg(all(unix, tokio_backend))]
 fn beside() -> Option<tokio::runtime::Handle> {
     let own = own_runtime().map(|own| own.handle().clone());
     own.or_else(|_| tokio::runtime::Handle::try_current()).ok()
@@ -751,26 +754,35 @@ fn spawn_beside(task: impl Future<Output = ()> + Send + 'static) {
     drop(task);
 }
 
-/// The turn of a caller that waits for a signal itself, beside a server's run,
-/// and drops that run: whichever runtime tells the listeners of a signal, it
-/// tells them all before it fires a timer or runs a task, and the yield lets
-/// the caller look.
-async fn callers_turn() {
-    turn(CALLERS_TURN).await;
+/// The turn of a caller that waits for `sig` itself, beside a server's run, and
+/// drops that run. The run ends the process only after the runtime that told it
+/// of the signal has told every other listener too, and the caller's task has
+/// then had its turn.
+async fn callers_turn(sig: ShutdownSignal) {
+    turn(sig, CALLERS_TURN).await;
 }
 
 const CALLERS_TURN: Duration = Duration::from_millis(1);
 
-async fn turn(within: Duration) {
+async fn turn(sig: ShutdownSignal, within: Duration) {
     #[cfg(tokio_backend)]
     {
-        tokio::time::sleep(within).await;
-        if let Some(beside) = beside() {
-            let _ = beside.spawn(ready(())).await;
-        }
+        // On the heap: a run has several, and a debug build copies the run about
+        // on the stack of its caller.
+        Box::pin(async move {
+            // Together with the exit callbacks' `CALL_LIMIT` within the 10 s
+            // that `docker stop` gives, and over before the watcher's
+            // [`TAKES_UP`].
+            let told = tokio::time::timeout(ONE_REQUEST, caught::told_to_all(sig));
+            let _ = tokio::join!(tokio::time::sleep(within), told);
+        })
+        .await;
     }
     #[cfg(not(tokio_backend))]
-    let _ = within;
+    let _ = (sig, within);
+    // Two: the caller may have looked before it was told in the poll of its
+    // task that this resumes in, and the next may come here first.
+    crate::runtime::task::yield_now().await;
     crate::runtime::task::yield_now().await;
 }
 
@@ -802,7 +814,7 @@ async fn nobody_answers(sig: ShutdownSignal, nobody: impl Fn(&Runs) -> bool, wit
         caught::arrived(sig, before).await;
         unclaimed(sig).await;
         let _ = runs.wait_for(&nobody).await;
-        turn(within).await;
+        turn(sig, within).await;
         if !is_claimed(sig)
             && nobody(&RUNS.borrow())
             && answered(sig).load(Ordering::Acquire) == before
@@ -892,7 +904,10 @@ mod caught {
     use std::pin::pin;
     use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
     use std::task::{Context, Wake, Waker};
+    use tokio::net::UnixStream;
+    use tokio::runtime::Handle;
     use tokio::signal::unix::{Signal, SignalKind};
+    use tokio::sync::watch;
 
     /// What this process does with one signal.
     enum Catch {
@@ -907,7 +922,10 @@ mod caught {
             fresh: Option<Signal>,
             /// The one last looked at in vain, for its waker, and for the next
             /// look when no fresh one could be opened.
-            parked: Option<Signal>,
+            parked: Option<(Signal, watch::Receiver<()>)>,
+            /// Those parked when an arrival was counted, for tokio to wake if it
+            /// has yet to, each until its [`Teller`] is gone.
+            telling: Vec<(Signal, watch::Receiver<()>)>,
             seen: Seen,
             arrivals: usize,
         },
@@ -956,6 +974,7 @@ mod caught {
                 *state = Catch::Installed {
                     fresh: Some(stream),
                     parked: None,
+                    telling: Vec::new(),
                     // One that came first may find no stream.
                     arrivals: usize::from(seen.more()),
                     seen,
@@ -963,6 +982,8 @@ mod caught {
                 // No waker runs under the lock: it may look itself.
                 drop(state);
                 ARRIVED.notify_waiters();
+                // Parks one, which the next arrival has its teller from.
+                arrivals(sig);
                 static FIRST: Once = Once::new();
                 FIRST.call_once(|| {
                     super::spawn_beside(super::leave_the_next_its_default_action());
@@ -975,12 +996,50 @@ mod caught {
     /// count, or was found to have one.
     static ARRIVED: Notify = Notify::const_new();
 
-    /// Wakes every wait: a stream keeps the waker of its last look only.
-    struct WakeAll;
+    /// Wakes every wait: a stream keeps the waker of its last look only. Gone
+    /// once the runtime whose driver woke it has told all the listeners.
+    struct Teller {
+        sig: ShutdownSignal,
+        _telling: watch::Sender<()>,
+    }
 
-    impl Wake for WakeAll {
+    impl Wake for Teller {
         fn wake(self: Arc<Self>) {
+            // Parks another: this one tells no second time.
+            arrivals(self.sig);
             ARRIVED.notify_waiters();
+            if let Ok(tells) = Handle::try_current() {
+                tells.spawn(async move {
+                    another_turn().await;
+                    drop(self);
+                });
+            }
+        }
+    }
+
+    /// The driver of the runtime sees the other end closed in a turn after the
+    /// one it tells in; timers it need not have. With no descriptor left, the
+    /// task alone still waits out the turn of a runtime with one thread.
+    async fn another_turn() {
+        if let Ok(end) = UnixStream::pair().map(|(end, _)| end) {
+            let _ = end.readable().await;
+        }
+    }
+
+    /// Return once every listener has been told of each arrival of `sig`
+    /// counted, or the runtime that tells is gone. Never, if nothing drives it.
+    pub(super) async fn told_to_all(sig: ShutdownSignal) {
+        let telling: Vec<_> = match &*catch(sig) {
+            Catch::Installed { telling, .. } => telling.iter().map(|(_, it)| it.clone()).collect(),
+            _ => Vec::new(),
+        };
+        for mut it in telling {
+            // Nothing is sent: it has closed.
+            let _ = it.changed().await;
+        }
+        // Of an arrival from before the first look, this may be what tells.
+        if let Some(beside) = beside() {
+            let _ = beside.spawn(another_turn()).await;
         }
     }
 
@@ -1003,39 +1062,48 @@ mod caught {
         let Catch::Installed {
             fresh,
             parked,
+            telling,
             seen,
             arrivals,
         } = &mut *state
         else {
             return 0;
         };
-        let waker = Waker::from(Arc::new(WakeAll));
-        let mut look = Context::from_waker(&waker);
+        if untold(seen) {
+            *arrivals += 1;
+            // Who tells of it wakes this one, and the loop parks the next.
+            if fresh.is_some() {
+                telling.extend(parked.take());
+            }
+        }
         let mut found = false;
         loop {
             // Opened before the look, so that neither misses an arrival. After
             // a parked one, which may be behind it, it could.
             let next = fresh.as_ref().and_then(|_| open(sig).ok());
-            let Some(mut stream) = fresh.take().or_else(|| parked.take()) else {
+            let Some(mut stream) = fresh.take().or_else(|| Some(parked.take()?.0)) else {
                 break;
             };
+            let (_telling, it) = watch::channel(());
+            let waker = Waker::from(Arc::new(Teller { sig, _telling }));
             // A task out of budget is told nothing has arrived.
             if pin!(tokio::task::unconstrained(stream.recv()))
-                .poll(&mut look)
+                .poll(&mut Context::from_waker(&waker))
                 .is_pending()
             {
-                (*fresh, *parked) = (next, Some(stream));
+                (*fresh, *parked) = (next, Some((stream, it)));
                 break;
             }
+            telling.extend(parked.take());
             *fresh = Some(stream);
             *arrivals += usize::from(seen.is_new());
             found = true;
         }
-        *arrivals += usize::from(untold(seen));
+        telling.retain(|(_, it)| it.has_changed().is_ok());
         let arrivals = *arrivals;
         drop(state);
         if found {
-            // tokio may have had yet to wake the parked one, which is gone.
+            // tokio may have yet to wake the one that was parked.
             ARRIVED.notify_waiters();
         }
         arrivals
@@ -1089,6 +1157,8 @@ mod caught {
             LEFT_ALONE.close();
         }
     }
+
+    pub(super) async fn told_to_all(_sig: ShutdownSignal) {}
 
     pub(super) async fn arrived(sig: ShutdownSignal, _before: usize) {
         if sig == ShutdownSignal::Interrupt {
@@ -1605,6 +1675,381 @@ mod tests {
         }
     }
 
+    /// `own_runtime`, whose one thread this takes, tells of no signal until what
+    /// this returns is dropped.
+    fn hold_own_runtime() -> mpsc::Sender<Infallible> {
+        let (frees, freed) = mpsc::channel();
+        let (holds, held) = mpsc::channel();
+        beside().unwrap().spawn(async move {
+            let _ = holds.send(());
+            let _ = freed.recv();
+        });
+        held.recv_timeout(FACT_BUDGET).expect("own_runtime");
+        frees
+    }
+
+    fn callers_runtime() -> tokio::runtime::Runtime {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all().build().unwrap()
+    }
+
+    /// The program's own listeners, which a runtime is slow to tell.
+    struct Slow {
+        listeners: Mutex<Vec<tokio::signal::unix::Signal>>,
+        told: AtomicUsize,
+        begins: mpsc::Sender<()>,
+        /// The last is told once the other end is gone.
+        last: Mutex<mpsc::Receiver<Infallible>>,
+    }
+
+    impl std::task::Wake for Slow {
+        fn wake(self: Arc<Self>) {
+            let _ = self.begins.send(());
+            // absence-window: a run that does not wait for the rest ends in it.
+            std::thread::sleep(Duration::from_millis(2));
+            if self.told() == Self::ALL - 1 {
+                let _ = self.last.lock().unwrap().recv();
+            }
+            self.told.fetch_add(1, Ordering::AcqRel);
+            // As a task there that listens.
+            if let Ok(tells) = tokio::runtime::Handle::try_current() {
+                tells.spawn(ready(()));
+            }
+        }
+    }
+
+    impl Slow {
+        const ALL: usize = 32;
+
+        fn told(&self) -> usize {
+            self.told.load(Ordering::Acquire)
+        }
+
+        /// With what hears of the first told, and what holds the last.
+        fn listen() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<Infallible>) {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (begins, begun) = mpsc::channel();
+            let (holds, last) = mpsc::channel();
+            let listeners = (0..Self::ALL).map(|_| signal(SignalKind::terminate()).unwrap());
+            let this = Arc::new(Slow {
+                listeners: Mutex::new(listeners.collect()),
+                told: AtomicUsize::new(0),
+                begins,
+                last: Mutex::new(last),
+            });
+            let waker = Waker::from(this.clone());
+            for listener in &mut *this.listeners.lock().unwrap() {
+                assert!(
+                    listener
+                        .poll_recv(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            (this, begun, holds)
+        }
+
+        /// Raise a SIGTERM that only a third runtime can tell of, and return
+        /// once it has begun to.
+        fn sigterm() -> (Arc<Self>, mpsc::Sender<Infallible>) {
+            let (this, begun, holds) = Self::listen();
+            let _held = hold_own_runtime();
+            sigterm();
+            begun.recv_timeout(FACT_BUDGET).expect("a third runtime");
+            (this, holds)
+        }
+    }
+
+    /// It tells with one of its threads and has another to spare, and no timers.
+    fn a_third_runtime() -> tokio::runtime::Runtime {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2).enable_io().build().unwrap()
+    }
+
+    #[test]
+    fn a_run_ends_once_the_runtime_that_told_it_has_told_all() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        callers_runtime().block_on(async {
+            let alone = server();
+            alone.catch();
+            for begun_meanwhile in [false, true] {
+                let third = a_third_runtime();
+                // Neither of its threads sleeps while the other tells.
+                for _ in 0..2 {
+                    third.spawn(async {
+                        loop {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                }
+                let mut run = pin!(async { _ = alone.signal().await });
+                if !begun_meanwhile {
+                    assert!(is_waiting(&mut run).await);
+                }
+                let (slow, _) = Slow::sigterm();
+                let at = Instant::now();
+                assert!(is_waiting(&mut run).await);
+                ends(run, "the server").await;
+                if at.elapsed() < ONE_REQUEST {
+                    assert_eq!(slow.told(), Slow::ALL, "{begun_meanwhile}");
+                }
+                // Its threads tell of no later one.
+                std::thread::spawn(|| drop(third)).join().unwrap();
+            }
+        });
+    }
+
+    /// Two polls of the caller's task: one looks at its own listener, computes
+    /// until that has been told, and comes to the run; the next comes to the run
+    /// first.
+    #[test]
+    fn a_caller_told_while_it_computes_has_its_turn_before_the_run_ends() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let _third = a_third_runtime();
+        callers_runtime().block_on(async {
+            let alone = server();
+            let mut run = pin!(async { _ = alone.signal().await });
+            assert!(is_waiting(&mut run).await);
+            let (slow, holds_last) = Slow::sigterm();
+            let at = Instant::now();
+            let mut waits = async || {
+                let waits = is_waiting(&mut run).await;
+                assert!(waits || at.elapsed() >= ONE_REQUEST, "{}", slow.told());
+                waits
+            };
+            // The run's is the first of an eighth of the listeners, at least.
+            while slow.told() < Slow::ALL - 1 {
+                if !waits().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(holds_last);
+            while slow.told() < Slow::ALL {
+                std::hint::spin_loop();
+            }
+            // absence-window: the runtime that told goes on in it.
+            std::thread::sleep(Duration::from_millis(50));
+            // The caller looks in the second, at the latest.
+            if waits().await && waits().await {
+                ends(run, "the server").await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_ends_when_the_runtime_that_told_it_is_gone_or_stands() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use tokio::signal::unix::{SignalKind, signal};
+        callers_runtime().block_on(async {
+            let alone = server();
+            for stands in [false, true] {
+                let mut run = pin!(async { _ = alone.signal().await });
+                assert!(is_waiting(&mut run).await);
+                let held = hold_own_runtime();
+                let (says, said) = mpsc::channel();
+                let (frees, freed) = mpsc::channel::<Infallible>();
+                let third = std::thread::spawn(move || {
+                    let third = callers_runtime();
+                    third.block_on(async {
+                        let mut told = signal(SignalKind::terminate()).unwrap();
+                        says.send(()).unwrap();
+                        told.recv().await;
+                    });
+                    let third = stands.then_some(third);
+                    says.send(()).unwrap();
+                    let _ = freed.recv();
+                    drop(third);
+                });
+                said.recv_timeout(FACT_BUDGET).unwrap();
+                sigterm();
+                said.recv_timeout(FACT_BUDGET).expect("the third runtime");
+                drop(held);
+                let told = Instant::now();
+                ends(run, "the server").await;
+                assert!(!stands || told.elapsed() >= ONE_REQUEST);
+                drop(frees);
+                third.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_waits_one_request_for_a_thread_that_is_held_while_it_tells() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use tokio::signal::unix::{SignalKind, signal};
+        let _third = a_third_runtime();
+        callers_runtime().block_on(async {
+            let alone = server();
+            for long in [ONE_REQUEST * 9 / 10, FACT_BUDGET] {
+                let mut run = pin!(async { _ = alone.signal().await });
+                assert!(is_waiting(&mut run).await);
+                let (stops, stopped) = mpsc::channel();
+                let (goes, go) = mpsc::channel();
+                let stop = Waker::from(Arc::new(StopsTokio {
+                    stops,
+                    go: Mutex::new(go),
+                }));
+                let mut own = signal(SignalKind::terminate()).unwrap();
+                assert!(own.poll_recv(&mut Context::from_waker(&stop)).is_pending());
+                let _held = hold_own_runtime();
+                sigterm();
+                stopped.recv_timeout(FACT_BUDGET).expect("a third runtime");
+                // It may have stopped before it told us.
+                let _ = caught::arrivals(Terminate);
+                let begun = Instant::now();
+                let (over, is_over) = mpsc::channel::<Infallible>();
+                let holds = std::thread::spawn(move || {
+                    let _ = is_over.recv_timeout(long);
+                    drop(goes);
+                });
+                ends(run, "the server").await;
+                let took = begun.elapsed();
+                assert!(took >= long.min(ONE_REQUEST), "{took:?}");
+                drop(over);
+                holds.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_waits_for_the_runtime_that_told_it_with_no_descriptor_left() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let third = callers_runtime();
+        std::thread::spawn(move || third.block_on(std::future::pending::<()>()));
+        callers_runtime().block_on(async {
+            let alone = server();
+            let mut run = pin!(async { _ = alone.signal().await });
+            assert!(is_waiting(&mut run).await);
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: reads `none`.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) }, 0);
+            let (slow, _) = Slow::sigterm();
+            let at = Instant::now();
+            ends(run, "the server").await;
+            if at.elapsed() < ONE_REQUEST {
+                assert_eq!(slow.told(), Slow::ALL);
+            }
+        });
+    }
+
+    /// The handler has counted it, and tokio tells of it later.
+    #[test]
+    fn a_run_that_goes_by_the_count_ends_once_all_have_been_told() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        callers_runtime().block_on(async {
+            let alone = server();
+            alone.catch();
+            let (slow, begun, _) = Slow::listen();
+            let held = hold_own_runtime();
+            sigterm();
+            assert_eq!(caught::arrivals_so_far(Terminate), 1);
+            let mut run = pin!(async { _ = alone.signal().await });
+            assert!(is_waiting(&mut run).await);
+            let third = a_third_runtime();
+            begun.recv_timeout(FACT_BUDGET).expect("a third runtime");
+            drop(held);
+            let at = Instant::now();
+            ends(run, "the server").await;
+            if at.elapsed() < ONE_REQUEST {
+                assert_eq!(slow.told(), Slow::ALL);
+            }
+            third.shutdown_background();
+        });
+    }
+
+    /// One is held while it tells of the first SIGTERM, the caller's tells of
+    /// the next.
+    #[test]
+    fn a_run_waits_for_each_of_two_runtimes_that_tell() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use tokio::signal::unix::{SignalKind, signal};
+        callers_runtime().block_on(async {
+            let alone = server();
+            alone.catch();
+            // tokio tells in no fixed order: until one has told us and is held.
+            for _ in 0..64 {
+                let third = a_third_runtime();
+                arrived_are_answered(&[Terminate]);
+                let mut run = pin!(async { _ = alone.signal().await });
+                let told_us = Arc::new(Woken(AtomicBool::new(false)));
+                let waker = Waker::from(told_us.clone());
+                let mut under_way = Context::from_waker(&waker);
+                assert!(run.as_mut().poll(&mut under_way).is_pending());
+                let (stops, stopped) = mpsc::channel();
+                let (goes, go) = mpsc::channel();
+                let stop = Waker::from(Arc::new(StopsTokio {
+                    stops,
+                    go: Mutex::new(go),
+                }));
+                let mut held = signal(SignalKind::terminate()).unwrap();
+                assert!(held.poll_recv(&mut Context::from_waker(&stop)).is_pending());
+                let own = hold_own_runtime();
+                sigterm();
+                stopped.recv_timeout(FACT_BUDGET).expect("a third runtime");
+                let told_us = told_us.0.load(Ordering::Acquire);
+                let mut next = signal(SignalKind::terminate()).unwrap();
+                sigterm();
+                next.recv().await;
+                drop(own);
+                let at = Instant::now();
+                // absence-window: a run that goes by the last alone ends in it.
+                let ended = tokio::time::timeout(Duration::from_millis(50), &mut run).await;
+                let waits = ended.is_err();
+                assert!(waits || !told_us || at.elapsed() >= ONE_REQUEST);
+                drop(goes);
+                if waits {
+                    ends(run, "the server").await;
+                }
+                // It tells the next round of nothing.
+                std::thread::spawn(|| drop(third)).join().unwrap();
+                if told_us {
+                    return;
+                }
+            }
+            panic!("the third runtime told us last each time");
+        });
+    }
+
+    #[test]
+    fn own_runtime_is_waited_for_when_nobody_knows_what_told() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        callers_runtime().block_on(async {
+            let held = hold_own_runtime();
+            let at = Instant::now();
+            let mut turn = pin!(callers_turn(Terminate));
+            let mut waits = async || is_waiting(&mut turn).await || at.elapsed() >= ONE_REQUEST;
+            assert!(waits().await);
+            // absence-window: a turn of the time alone ends in it.
+            tokio::time::sleep(CALLERS_TURN * 5).await;
+            assert!(waits().await, "own_runtime has yet to tell");
+            drop(held);
+            // absence-window: own_runtime goes on in it, as if the caller, which
+            // has looked, computed. It looks again in the second, at the latest.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(waits().await, "first");
+            assert!(waits().await, "second");
+        });
+    }
+
     #[epics_macros_rs::epics_test]
     async fn a_server_that_ended_by_itself_leaves_the_sigterm_to_the_next() {
         if own_process::rerun_with_env::<&str>(&[]) {
@@ -1648,11 +2093,11 @@ mod tests {
         sigterm();
         delivered().await;
         assert!(is_waiting(&mut server).await);
-        callers_turn().await;
+        callers_turn(Terminate).await;
         assert!(is_waiting(&mut server).await, "the other's");
         ends(async { _ = other.signal().await }, "the other").await;
         drop(other);
-        callers_turn().await;
+        callers_turn(Terminate).await;
         assert!(is_waiting(&mut server).await, "answered already");
         sigterm();
         ends(server, "the server").await;
@@ -1692,7 +2137,7 @@ mod tests {
         // A turn that began before the claim went has ended by the last.
         for _ in 0..3 {
             assert!(is_waiting(&mut left).await, "the claim's");
-            callers_turn().await;
+            callers_turn(Terminate).await;
         }
         drop(claim);
         assert!(is_waiting(&mut left).await, "no turn after the claim");

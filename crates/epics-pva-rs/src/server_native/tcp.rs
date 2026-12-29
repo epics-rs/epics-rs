@@ -1171,8 +1171,9 @@ impl ExecReply {
             head.extend_from_slice(&message);
         }
         if !head.is_empty() {
-            head.append(&mut self.frame);
-            self.frame = head;
+            // In place: a copy would hold a large reply twice.
+            self.frame.reserve_exact(head.len());
+            self.frame.splice(0..0, head);
         }
         self
     }
@@ -28032,6 +28033,25 @@ mod reply_order_tests {
             assert!(reply.as_mut().poll(&mut cx).is_ready());
             drop((line, queue));
             assert_eq!(wire.written_now().await, [1]);
+        }
+    }
+
+    #[test]
+    fn a_message_goes_ahead_of_its_reply_without_a_copy() {
+        const LEN: usize = 1 << 16;
+        let log = crate::server_native::source::RemoteLog::default();
+        for spare in [0, 64] {
+            log.warn("served");
+            let mut expected = message_frames(&log, 1, ByteOrder::Little).next().unwrap();
+            expected.extend([7; LEN]);
+            let mut frame = Vec::with_capacity(LEN + spare);
+            frame.resize(LEN, 7);
+            log.warn("served");
+            let (reply, held) = crate::test_alloc::peak_bytes(|| {
+                ExecReply::done(frame).after(&log, 1, ByteOrder::Little)
+            });
+            assert!(reply.frame == expected);
+            assert!(held < LEN / 2, "{held} bytes held beside the reply");
         }
     }
 

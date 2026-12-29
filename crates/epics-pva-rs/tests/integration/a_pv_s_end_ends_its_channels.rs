@@ -18,6 +18,7 @@ use epics_base_rs::server::records::stringin::StringinRecord;
 use epics_base_rs::types::EpicsValue;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pv_request::PvRequestBuilder;
 use epics_pva_rs::pvdata::{PvField, ScalarValue};
 use epics_pva_rs::server::PvDatabaseSource;
@@ -403,10 +404,10 @@ async fn a_put_under_way_when_its_alias_moves_runs_once() {
     }
 }
 
-/// The record a PUT runs in is deleted after the alias it came by: the client
-/// sends it again to what the alias finds next.
+/// The record a PUT runs in is deleted after the alias it came by: the PUT
+/// ends with its channel, and what the alias finds next is not written.
 #[epics_macros_rs::epics_test]
-async fn a_put_whose_record_goes_after_its_alias_is_sent_again() {
+async fn a_put_whose_record_goes_after_its_alias_ends_with_its_channel() {
     let records = format!(
         r#"record(calcout, "{PV}") {{ alias("{ALIAS}") field(CALC, "A") field(ODLY, "3600") }}
            record(calcout, "OTHER") {{ field(CALC, "A") }}"#
@@ -441,8 +442,13 @@ async fn a_put_whose_record_goes_after_its_alias_is_sent_again() {
         let (put, ()) = epics_base_rs::runtime::task::timeout(FACT_BUDGET, both)
             .await
             .unwrap_or_else(|_| panic!("{driver:?}: no answer"));
-        put.unwrap_or_else(|e| panic!("{driver:?}: {e}"));
-        let held = db.get_pv("OTHER.A").expect("field");
-        assert_eq!(held, EpicsValue::Double(5.0), "{driver:?}");
+        assert!(
+            matches!(put, Err(PvaError::Disconnected)),
+            "{driver:?}: {put:?}"
+        );
+        let held = || db.get_pv("OTHER.A").expect("field");
+        assert_eq!(held(), EpicsValue::Double(0.0), "{driver:?}");
+        client.pvput(&channel, "6").await.expect("PUT after");
+        assert_eq!(held(), EpicsValue::Double(6.0), "{driver:?}");
     }
 }

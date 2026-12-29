@@ -128,6 +128,8 @@ struct Undecided {
     searcher: std::sync::Weak<dyn LaneSearch>,
     name: Box<[u8]>,
     host: PolicyHost,
+    /// Changes once it is searched.
+    searched: tokio::sync::watch::Sender<()>,
 }
 
 #[cfg(feature = "pva-gateway")]
@@ -180,18 +182,22 @@ struct Backlog {
 
 #[cfg(feature = "pva-gateway")]
 impl Backlog {
-    /// Leave `undecided` waiting; `false` while it waits already, or when
+    /// Leave `undecided` waiting, if it does not already; `None` when
     /// [`SEARCH_BACKLOG_BYTES`] leave no room for it.
-    fn push(&mut self, undecided: Undecided) -> bool {
-        let bytes = undecided.bytes();
-        if self.bytes + bytes > SEARCH_BACKLOG_BYTES || self.queued.contains(&undecided) {
-            return false;
+    fn push(&mut self, undecided: Undecided) -> Option<tokio::sync::watch::Receiver<()>> {
+        if let Some(waiting) = self.queued.get(&undecided) {
+            return Some(waiting.searched.subscribe());
         }
+        let bytes = undecided.bytes();
+        if self.bytes + bytes > SEARCH_BACKLOG_BYTES {
+            return None;
+        }
+        let searched = undecided.searched.subscribe();
         let undecided = Arc::new(undecided);
         self.queued.insert(Arc::clone(&undecided));
         self.waiting.push_back(undecided);
         self.bytes += bytes;
-        true
+        Some(searched)
     }
 
     fn pop(&mut self) -> Option<Arc<Undecided>> {
@@ -238,23 +244,29 @@ impl SearchLane {
     }
 
     /// Leave `searcher` to search `name` for `host` on the lane, after the
-    /// searches waiting already. Nothing is left while the same search
-    /// waits, or past [`SEARCH_BACKLOG_BYTES`].
-    pub(crate) fn search<S: LaneSearch>(self, searcher: &Arc<S>, name: &[u8], host: PolicyHost) {
+    /// searches waiting already, unless the same search waits; the future
+    /// tells when it has run, or `false` when it never will. `None`, with
+    /// nothing left, past [`SEARCH_BACKLOG_BYTES`].
+    pub(crate) fn search<S: LaneSearch>(
+        self,
+        searcher: &Arc<S>,
+        name: &[u8],
+        host: PolicyHost,
+    ) -> Option<impl Future<Output = bool> + Send + 'static> {
         let searcher: std::sync::Weak<dyn LaneSearch> = Arc::downgrade(searcher) as _;
         let undecided = Undecided {
             searcher,
             name: name.into(),
             host,
+            searched: Default::default(),
         };
         let mut backlog = self.backlog.lock();
-        if !backlog.push(undecided) {
-            return;
-        }
+        let mut searched = backlog.push(undecided)?;
         if !std::mem::replace(&mut backlog.on_lane, true) {
             drop(backlog);
             self.queue_turn();
         }
+        Some(async move { searched.changed().await.is_ok() })
     }
 
     /// Queue a turn at the lane's tail that runs the next waiting search.
@@ -293,6 +305,7 @@ impl Turn {
             && let Some(searcher) = next.searcher.upgrade()
         {
             searcher.search(&next.name, &next.host);
+            next.searched.send_replace(());
         }
     }
 }
@@ -429,8 +442,8 @@ mod tests {
             assert_eq!(order, ["WAIT:0", "admission", "WAIT:1", "WAIT:2"]);
         }
 
-        /// A search waiting already is left once; a host or a searcher of
-        /// its own is not the same search.
+        /// A search waiting already is left once, and each who left it learns
+        /// that it ran; a host or a searcher of its own is not the same search.
         #[test]
         fn a_search_waiting_already_is_not_left_again() {
             if own_process::rerun_with_env::<&str>(&[]) {
@@ -439,14 +452,17 @@ mod tests {
             let lane = SearchLane::pva_gateway();
             let ((first, ran), (second, _)) = (recorder(), recorder());
             let held = lane.lane.hold();
-            lane.search(&first, b"TWICE", host(1));
-            lane.search(&first, b"TWICE", host(1));
+            let ran_for = [(); 2].map(|()| lane.search(&first, b"TWICE", host(1)));
             assert_eq!(lane.waiting(), 1);
             lane.search(&first, b"TWICE", host(2));
             lane.search(&second, b"TWICE", host(1));
             assert_eq!(lane.waiting(), 3);
             drop(held);
             assert_eq!([next(&ran), next(&ran)], ["TWICE", "TWICE"]);
+            let rt = ioc_runtime_builder().worker_threads(1).build().unwrap();
+            for ran in ran_for {
+                assert!(rt.block_on(ran.expect("it was waiting")));
+            }
         }
 
         /// Searches `searcher` leaves on `lane` for `name(i)`, from `i = 0`,

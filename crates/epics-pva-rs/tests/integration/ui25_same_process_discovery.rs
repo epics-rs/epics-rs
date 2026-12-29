@@ -247,6 +247,7 @@ async fn same_host_other_process_client_reaches_the_server_under_pvxs200_env() {
     // under the `client` feature this test target already builds with, so
     // an absent path is a broken build, not an unmet prerequisite.
     let out = Command::new(env!("CARGO_BIN_EXE_pvget-rs"))
+        .args(["-w", &fact_budget::FACT_BUDGET.as_secs().to_string()])
         .arg(pv_name)
         .env("EPICS_PVA_ADDR_LIST", &addr_list)
         .env("EPICS_PVA_AUTO_ADDR_LIST", "NO")

@@ -1174,6 +1174,12 @@ pub struct SearchListener {
 /// `None` once one of them has let go of it.
 type SearchHold = Arc<Mutex<Option<Listener>>>;
 
+/// Answers the SEARCHes of a [`SearchListener`] from its collector's socket.
+#[derive(Clone)]
+pub(crate) struct SearchAnswers {
+    hold: SearchHold,
+}
+
 /// The last listener of a collector closes its socket, and does so inside
 /// the lock, so that whoever finds `hold` empty finds the port free too.
 fn let_go(hold: &SearchHold) {
@@ -1213,6 +1219,14 @@ impl SearchListener {
         self.rx.len()
     }
 
+    pub(crate) fn answers(&self) -> SearchAnswers {
+        SearchAnswers {
+            hold: Arc::clone(&self.hold),
+        }
+    }
+}
+
+impl SearchAnswers {
     /// Answer a SEARCH from the collector's socket, as pvxs's
     /// `UDPManager::Search::reply` does, leaving from the first of `from`
     /// the host still has where Linux lets it be named
@@ -1276,7 +1290,9 @@ impl SearchListener {
             Err(unsent.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
         }
     }
+}
 
+impl SearchListener {
     /// A [`SearchStop`] for this listener.
     pub fn stop(&self) -> SearchStop {
         SearchStop {
@@ -2836,6 +2852,7 @@ pub(crate) mod tests {
         use crate::config::Endpoint;
         use crate::config::env::{IgnoreList, seed_env_overrides};
         use crate::server_native::driver::DRIVER_ENV;
+        use crate::server_native::kept_search::Kept;
         use crate::server_native::report::ServerReport;
         use crate::server_native::search::Claims;
         use crate::server_native::search_engine::{
@@ -2885,6 +2902,7 @@ pub(crate) mod tests {
                         &search,
                         &mut IgnoreList::new(Vec::new()),
                         Some(&replier()),
+                        &Kept::default(),
                     );
                 }
                 while let Ok(n) = client.recv(&mut buf) {
@@ -3016,6 +3034,7 @@ pub(crate) mod tests {
                         &search,
                         &mut IgnoreList::new(Vec::new()),
                         Some(&replier),
+                        &Kept::default(),
                     );
                 }
                 while let Ok((n, from)) = client.recv_from(&mut buf) {
@@ -3064,6 +3083,7 @@ pub(crate) mod tests {
                             &search,
                             &mut IgnoreList::new(Vec::new()),
                             Some(replier),
+                            &Kept::default(),
                         );
                     }
                 }
@@ -4267,7 +4287,10 @@ pub(crate) mod tests {
                     ips: vec![ip.parse().expect("an address")],
                     ifindex: on(SERVER, "s0", 0).scope_id(),
                 };
-                listener.reply(&[7; 8], dest, &from).expect("a route by s1");
+                listener
+                    .answers()
+                    .reply(&[7; 8], dest, &from)
+                    .expect("a route by s1");
                 let refused = &collector_of(&listener).doubts.refused;
                 assert!(!refused.load(Ordering::Acquire), "from {ip}");
             }
@@ -4540,11 +4563,13 @@ pub(crate) mod tests {
         let mut buf = [0u8; 8];
         let pinned = Ipv4Addr::new(127, 0, 0, 2);
         listener
+            .answers()
             .reply(b"pinned", to, &pinned.into())
             .expect("a pinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the pinned reply");
         assert_eq!((&buf[..n], from.ip()), (&b"pinned"[..], IpAddr::V4(pinned)));
         listener
+            .answers()
             .reply(b"routed", to, &Ipv4Addr::UNSPECIFIED.into())
             .expect("an unpinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the routed reply");
@@ -4571,7 +4596,9 @@ pub(crate) mod tests {
         let reply = |bytes: &[u8], ips: &[Ipv4Addr]| {
             collector.doubts.refused.store(false, Ordering::Release);
             let ips = ips.iter().copied().map(IpAddr::V4).collect();
-            let sent = listener.reply(bytes, to, &ReplyFrom { ips, ifindex: 0 });
+            let sent = listener
+                .answers()
+                .reply(bytes, to, &ReplyFrom { ips, ifindex: 0 });
             (sent, collector.doubts.refused.load(Ordering::Acquire))
         };
         let [first, second] = [2, 3].map(|n| Ipv4Addr::new(127, 0, 0, n));

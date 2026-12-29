@@ -1,12 +1,15 @@
 //! C keeps each list's last `get_channel_values` in the list: its
 //! `not_connected` count (save_restore.c:1001, :1217, :1376) and the values.
-//! The expected lines are the C oracle IOC's for each st.cmd.
+//! The expected lines are the C oracle IOC's for each st.cmd, with a sleep
+//! for each wait.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
+
+use crate::autosave_wait;
 
 const CHILD: &str = "AUTOSAVE_FETCHED_VALUES_DIR";
 
@@ -18,9 +21,12 @@ async fn child_ioc() {
     let dir = std::env::var_os(CHILD)
         .map(std::path::PathBuf::from)
         .unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder.clone()))
+        .register_startup_command(autosave_wait::wait_pass(holder))
         .startup_script(dir.join("st.cmd").to_str().unwrap())
         // The script's lines after iocInit run beside this; returning ends
         // the IOC, so it waits for the script's last put.
@@ -46,6 +52,7 @@ const RECORDS: &str = "record(ao, \"A\") { field(VAL, \"3\") }\n\
     record(bo, \"P:DONE\") {}\n\
     record(longout, \"X:SR_heartbeat\") { field(DISP, \"1\") }\n\
     record(stringout, \"X:SR_recentlyStr\") {}\n\
+    record(stringout, \"Y:SR_recentlyStr\") {}\n\
     record(lso, \"L\") { field(SIZV, \"80\") }\n\
     alias(\"A\", \"AL\")\n";
 
@@ -120,14 +127,15 @@ fn not_connected_after(lines: &[String], marker: &str) -> String {
 /// save after it fetches every member, and the list's count says so.
 #[test]
 fn a_manual_save_updates_the_lists_not_connected() {
-    let (lines, _dir) = run("create_manual_set(\"a.req\")\n\
-         epicsThreadSleep 2\n\
+    let (lines, _dir) = run("save_restoreSet_status_prefix(\"Y:\")\n\
+         create_manual_set(\"a.req\")\n\
+         wait_ops_served\n\
          iocInit\n\
-         epicsThreadSleep 2\n\
+         wait_pass Y:SR_recentlyStr\n\
          echo ==show1\n\
          save_restoreShow\n\
          manual_save(\"a.req\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          echo ==show2\n\
          save_restoreShow\n");
     assert_eq!(
@@ -153,9 +161,9 @@ fn a_restore_of_the_lists_last_save_uses_the_fetched_values() {
          create_manual_set(\"s.req\")\n\
          iocInit\n\
          dbpf W.VAL \"[1,2,3]\"\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          manual_save(\"s.req\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf A 7\n\
          dbpf W.VAL \"[4,5]\"\n\
          dbpf S \"x\"\n\
@@ -166,7 +174,7 @@ fn a_restore_of_the_lists_last_save_uses_the_fetched_values() {
          echo ==mem\n\
          save_restoreSet_Debug(5)\n\
          fdbrestore(\"s.sav\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          save_restoreSet_Debug(0)\n\
          echo ==values\n\
          dbgf A\n\
@@ -232,20 +240,20 @@ fn a_restore_of_an_incomplete_fetch_puts_or_refuses_as_c() {
     let (lines, _dir) = run("save_restoreSet_IncompleteSetsOk(1)\n\
          create_manual_set(\"n.req\")\n\
          iocInit\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          manual_save(\"n.req\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf A 7\n\
          echo ==ok\n\
          fdbrestore(\"n.sav\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          dbgf A\n\
          echo ==set\n\
          dbpf A 7\n\
          save_restoreSet_IncompleteSetsOk(0)\n\
          echo ==refused\n\
          fdbrestore(\"n.sav\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          dbgf A\n\
          echo ==end\n");
     let section = |from: &str, to: &str| -> Vec<String> {
@@ -301,18 +309,19 @@ fn write_exceptions(lines: &[String]) -> Vec<String> {
 /// empty, is a `DBR_STRING` put of "" the waveform cannot convert.
 #[test]
 fn a_refused_restore_put_prints_cs_write_exception() {
-    let (lines, _dir) = run("create_manual_set(\"a.req\")\n\
+    let (lines, _dir) = run("save_restoreSet_status_prefix(\"Y:\")\n\
+         create_manual_set(\"a.req\")\n\
          create_manual_set(\"s.req\")\n\
          iocInit\n\
-         epicsThreadSleep 2\n\
+         wait_pass Y:SR_recentlyStr\n\
          manual_save(\"s.req\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf A 7\n\
          dbpf A.DISP 1\n\
          dbpf S.DISP 1\n\
          echo ==mem\n\
          fdbrestore(\"s.sav\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          echo ==values\n\
          dbgf A\n\
          dbgf S\n\
@@ -350,14 +359,14 @@ fn a_refused_restore_put_prints_cs_write_exception() {
 fn a_refused_put_names_the_channels_record_in_ctx() {
     let (lines, _dir) = run("create_manual_set(\"f.req\")\n\
          iocInit\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf A.DESC hello\n\
          manual_save(\"f.req\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf A.DISP 1\n\
          echo ==mem\n\
          fdbrestore(\"f.sav\")\n\
-         epicsThreadSleep 1\n");
+         wait_ops_served\n");
     assert_eq!(
         write_exceptions(&lines),
         [
@@ -378,7 +387,7 @@ fn a_refused_put_names_the_channels_record_in_ctx() {
 fn a_refused_put_from_a_file_prints_nothing() {
     let (lines, _dir) = run("create_manual_set(\"a.req\")\n\
          iocInit\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf S.DISP 1\n\
          eraseFile(\"f.sav\")\n\
          appendToFile(\"f.sav\", \"# h\")\n\
@@ -387,7 +396,7 @@ fn a_refused_put_from_a_file_prints_nothing() {
          appendToFile(\"f.sav\", \"<END>\")\n\
          echo ==mem\n\
          fdbrestore(\"f.sav\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          echo ==values\n\
          dbgf A\n\
          dbgf S\n\
@@ -414,7 +423,7 @@ fn a_refused_status_put_prints_cs_write_exception() {
          create_manual_set(\"a.req\")\n\
          iocInit\n\
          echo ==mem\n\
-         epicsThreadSleep 3\n");
+         wait_pass X:SR_recentlyStr\n");
     let blocks = write_exceptions(&lines);
     assert!(
         blocks.len() >= 2
@@ -469,20 +478,20 @@ fn a_refused_put_reports_by_the_tasks_ca_context() {
              {before}\
              iocInit\n\
              {after}\
-             epicsThreadSleep 2\n\
+             wait_ops_served\n\
              dbpf A 4\n\
              manual_save(\"a.req\")\n\
-             epicsThreadSleep 2\n\
+             wait_ops_served\n\
              dbpf A.DISP 1\n\
              dbpf S.DISP 1\n\
              dbpf W.DISP 1\n\
              dbpf L.DISP 1\n\
              echo ==mem\n\
              fdbrestore(\"a.sav\")\n\
-             epicsThreadSleep 6\n\
+             wait_pass X:SR_recentlyStr\n\
              dbgf X:SR_recentlyStr\n\
              fdbrestore(\"k.sav\")\n\
-             epicsThreadSleep 6\n\
+             wait_pass X:SR_recentlyStr\n\
              dbgf X:SR_recentlyStr\n\
              echo ==end\n"
         )
@@ -531,12 +540,12 @@ fn a_one_element_array_restores_the_double_fmt_text() {
          create_manual_set(\"d.req\")\n\
          iocInit\n\
          dbpf WD.VAL \"[0.30000000000000004]\"\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          manual_save(\"d.req\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          dbpf WD.VAL \"[4,5]\"\n\
          fdbrestore(\"d.sav\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          dbpf EQ.PROC 1\n\
          echo ==values\n\
          dbgf WD.NORD\n\

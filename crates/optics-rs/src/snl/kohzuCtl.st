@@ -45,6 +45,14 @@ program kohzuCtl  ("P=nda, M_THETA=m9, M_Y=m10, M_Z=m11, GEOM=1")
  *                of the control hadn't changed so busy would never be unset.
  */
 
+/* The first to be told again. Nobody can write a name, so an event behind the
+ * first one tells of a new connection. */
+string  ours;
+assign  ours to "{P}KohzuThetaPvSI.NAME";
+monitor ours;
+evflag	lineCut;
+sync	ours lineCut;
+
 /* General Purpose PV's used by sequence */
 short kohzuCtlDebug;
 assign  kohzuCtlDebug to "{P}KohzuCtlDebug"; 
@@ -899,12 +907,12 @@ state waitForCmnd {
 		LOOK;
 	} state request
 
-	when (cut && OURS_HERE && delay(.1)) {
+	when (CUT && OURS_HERE && delay(.1)) {
 		LINE_BACK;
 		efClear(kMbusy);
 	} state waitForCmndReady
 
-	when (!cut && efTestAndClear(kMbusy)) {
+	when (!CUT && efTestAndClear(kMbusy)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:kMbusy\n");
 		movingNow = MOVING; pvGet(movingNow);
 		LOOK;
@@ -1616,12 +1624,13 @@ state stoppedKohzuWait {
 ss updatePsuedo {
 state init {
 	when () {
+		efClear(lineCut);
 	} state update
 }
 
 state update {
-	when (!cut && !OURS_HERE) {
-		cut = 1;
+	when (!efTest(lineCut) && !OURS_HERE) {
+		efSet(lineCut);
 	} state update
 
 	when (efTestAndClear(thetaMotRdbkPseudo_mon)) {

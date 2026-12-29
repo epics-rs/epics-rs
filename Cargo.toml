@@ -141,6 +141,10 @@ strip = "symbols"
 [profile.dev]
 debug = 0
 
+# Its tests read every source of the workspace.
+[profile.dev.package.ioc-spawn-gate]
+opt-level = 2
+
 [profile.debugging]
 inherits = "dev"
 debug = true

@@ -9918,11 +9918,11 @@ ASG(NewGroup) {
             },
         )
         .await;
-        assert_eq!(
-            db.find_pv(name).map(|pv| pv.snapshot().value),
-            Some(EpicsValue::Double(2.0)),
-            "the flood is read"
-        );
+        until("the flood is read", || {
+            db.find_pv(name)
+                .is_some_and(|pv| pv.snapshot().value == EpicsValue::Double(2.0))
+        })
+        .await;
 
         task.abort();
         mgr.shutdown().await;

@@ -31,6 +31,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+use fact_budget::with_read_timeout;
+
 /// What the child is told: the whole handshake.
 const READY_PORT: &str = "MQ4_READY_PORT";
 const SCRIPT: &str = "MQ4_SCRIPT";
@@ -146,11 +148,11 @@ fn broker_session(
 ) -> Result<Vec<u8>, String> {
     // Both listeners' ephemeral ports are open to every process on the box: a
     // connection that ends before its first byte is someone else's, skipped.
+    let left = || deadline.saturating_duration_since(Instant::now());
     let mut sock = loop {
-        let mut sock = accept_before(broker, deadline)?;
-        sock.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
-            .map_err(|e| format!("set_read_timeout: {e}"))?;
-        match next_packet(&mut sock) {
+        let sock = accept_before(broker, deadline)?;
+        let first = next_packet(with_read_timeout(&sock, left()));
+        match first {
             Ok(CONNECT) => break sock,
             Ok(other) => return Err(format!("first packet was type {other}, expected CONNECT")),
             Err(e) if e == END => {}
@@ -179,7 +181,7 @@ fn broker_session(
 
     let mut seen = Vec::new();
     loop {
-        match next_packet(&mut sock) {
+        match next_packet(with_read_timeout(&sock, left())) {
             Ok(t) => seen.push(t),
             // Both endings are "the session is over": a clean FIN, or the
             // socket dying with the process. Neither carries a DISCONNECT.
@@ -233,16 +235,16 @@ fn accept_before(listener: &TcpListener, deadline: Instant) -> Result<TcpStream,
 /// Read one whole MQTT control packet and return its type nibble. The body is
 /// consumed and discarded: this test is about which packets arrive, not what
 /// they carry.
-fn next_packet(sock: &mut TcpStream) -> Result<u8, String> {
+fn next_packet(mut sock: impl Read) -> Result<u8, String> {
     let mut header = [0u8; 1];
-    fill(sock, &mut header)?;
+    fill(&mut sock, &mut header)?;
 
     // Remaining Length: a 1..=4 byte varint (v5 §1.5.5).
     let mut remaining = 0usize;
     let mut shift = 0u32;
     loop {
         let mut b = [0u8; 1];
-        fill(sock, &mut b)?;
+        fill(&mut sock, &mut b)?;
         remaining |= ((b[0] & 0x7f) as usize) << shift;
         if b[0] & 0x80 == 0 {
             break;
@@ -255,7 +257,7 @@ fn next_packet(sock: &mut TcpStream) -> Result<u8, String> {
 
     if remaining > 0 {
         let mut body = vec![0u8; remaining];
-        fill(sock, &mut body)?;
+        fill(&mut sock, &mut body)?;
     }
     Ok(header[0] >> 4)
 }
@@ -263,13 +265,16 @@ fn next_packet(sock: &mut TcpStream) -> Result<u8, String> {
 /// [`fill`]'s error for a peer that closed.
 const END: &str = "end of session";
 
-fn fill(sock: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
+fn fill(sock: &mut impl Read, buf: &mut [u8]) -> Result<(), String> {
     let mut done = 0;
     while done < buf.len() {
         match sock.read(&mut buf[done..]) {
             Ok(0) => return Err(END.to_string()),
             Ok(n) => done += n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(END.to_string());
+            }
             Err(e) => return Err(format!("read: {e}")),
         }
     }

@@ -1448,12 +1448,14 @@ struct RunnerStop {
 /// signal that another server in this process catches; without one, a signal
 /// ends the process as it ends a C IOC until the runner or the prompt of
 /// [`run_uninitialized_tail`] is about to start. There it is caught, because a
-/// death by a signal gives the terminal back only from the exit callbacks.
+/// death by a signal gives the terminal back only from the exit callbacks. The
+/// caller of the run has its turn first, with the servers still up.
 async fn told_to_stop(
     signals: &ApplicationSignals,
     mut starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
 ) -> RunOutcome {
     let signal = signals.told().await;
+    signals.callers_turn().await;
     exit::begin();
     tracing::debug!(target: "epics_base_rs::ioc_app", ?signal, "shutting down IOC");
     // From here on the runner has either started or never will.
@@ -3044,7 +3046,14 @@ impl IocApplication {
     ///
     /// A SIGTERM or SIGINT does not return: once the callbacks have run, the
     /// process is killed by that signal, as a C IOC with no handler is. Before
-    /// the protocol runner starts it is killed at once, with no callback run.
+    /// the protocol runner starts it is killed at once, with no callback run,
+    /// unless something in the process catches the signal.
+    ///
+    /// A future that waits for the signal itself, in the task that polls this
+    /// one, has its turn before anything ends, and may drop this one: the end is
+    /// the program's then. No line of a script or prompt runs meanwhile. What
+    /// that turn asks of the program is in the doc of
+    /// [`RunAlone`](crate::server::shutdown_signal::RunAlone).
     ///
     /// This wrapper is where that becomes structural rather than remembered:
     /// the whole lifecycle sits in `Self::run_to_completion`, whose every
@@ -3113,6 +3122,8 @@ impl IocApplication {
         let signals = Arc::new(ApplicationSignals::of(&application));
         let result = self.run_to_completion(protocol_runner, &signals).await;
         application_ends();
+        // The runner may have ended by the signal before `told_to_stop`.
+        signals.callers_turn().await;
         crate::runtime::exit::call_at_exits();
         unless_exiting().await;
         #[cfg(unix)]

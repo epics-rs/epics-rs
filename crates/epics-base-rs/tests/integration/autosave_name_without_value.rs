@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_NAME_WITHOUT_VALUE_SCRIPT";
 
 const DB: &str = r#"
@@ -29,9 +31,11 @@ async fn child_script() {
         return;
     }
     let script = std::env::var_os(CHILD).unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder))
         .startup_script(script.to_str().unwrap())
         .run(|config| async move {
             if let Some(mgr) = config.autosave_manager {
@@ -61,11 +65,11 @@ fn console() -> Vec<String> {
          echo ==boot\n\
          {dbgf}\
          create_manual_set(\"x.req\")\n\
-         epicsThreadSleep 1\n\
+         wait_ops_served\n\
          dbpf S1 y\ndbpf S2 y\ndbpf S3 y\n\
          echo ==manual\n\
          fdbrestore(\"m.sav\")\n\
-         epicsThreadSleep 2\n\
+         wait_ops_served\n\
          {dbgf}\
          echo ==end\n",
         d = d.display()

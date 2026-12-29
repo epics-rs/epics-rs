@@ -348,6 +348,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'package(epics-seq-rs) & test(=reference_gen_code::upstream_programs_type_check)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# Up to 740 MB each: three side by side took a macOS runner 10 to 19 s, all seven
+# more than 150. Five of CI's eight slots let one run at a time.
+[[profile.default.overrides]]
+filter = 'package(epics-pva-rs) & test(/_pass_the_servers_ceiling$/)'
+threads-required = 5
+
 [test-groups]
 # PVA listener-binding tests serialise process-wide. With max-threads
 # higher than 1 we observed flakes in `stability` (auto-reconnect,

@@ -5476,6 +5476,17 @@ mod tests {
         .expect("manager builds")
     }
 
+    /// The search ports of an IOC and of the gateway in front of it, of which
+    /// the gateway searches the IOC's alone: on its own it finds itself for a
+    /// PV that is gone at the IOC and not yet at the gateway.
+    #[cfg(tokio_backend)]
+    fn ioc_and_gateway_ports() -> Option<[u16; 2]> {
+        named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            |[ioc, _]| own_process::ca_search([ioc]),
+        )
+    }
+
     // `UpstreamManager::new` constructs the gateway's upstream `CaClient`.
     // Under this feature that client's search engine is name-servers-only
     // (`epics-ca-rs` `search::SearchTransport` has no `Udp` variant on the
@@ -14881,10 +14892,7 @@ ASG(NewGroup) {
             }
 
             async fn start_archiving(mode: CacheMode, archive: bool) -> Option<Self> {
-                let [up, down] = named_port::rerun_holding_ports(
-                    [named_port::HeldPort::udp, named_port::HeldPort::udp],
-                    own_process::ca_search,
-                )?;
+                let [up, down] = ioc_and_gateway_ports()?;
                 let server = CaServer::builder()
                     .port(up)
                     .tcp_port(0)
@@ -14938,8 +14946,7 @@ ASG(NewGroup) {
                 })
             }
 
-            /// The gateway's own upstream channel: a new one may find the
-            /// gateway itself.
+            /// The gateway's own upstream channel.
             fn channel(&self, name: &str) -> Arc<CaChannel> {
                 let channel = self
                     .mgr
@@ -18808,10 +18815,7 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_digits_outlive_a_disconnect() {
-        let Some(ports) = named_port::rerun_holding_ports(
-            [named_port::HeldPort::udp, named_port::HeldPort::udp],
-            own_process::ca_search,
-        ) else {
+        let Some(ports) = ioc_and_gateway_ports() else {
             return;
         };
         let name = "D:asked";

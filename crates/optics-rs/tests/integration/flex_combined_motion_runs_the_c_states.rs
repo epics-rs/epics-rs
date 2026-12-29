@@ -133,9 +133,12 @@ impl Record for Place {
     }
 }
 
-/// The sensor sees where the two axes have taken the stage.
+/// The sensor sees where the two axes have taken the stage: on the way by the CP links, and
+/// before the put that moved an axis is answered by its forward link.
 const FOLLOW: &str = r#"
-record(calcout, "X:place") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP") field(CALC, "A+B") field(OUT, "X:cap:pos PP") }
+record(calcout, "X:place") { field(INPA, "X:cm.RBV") field(INPB, "X:fm.RBV") field(INPC, "X:cm.RBV CP") field(INPD, "X:fm.RBV CP") field(CALC, "A+B") field(OUT, "X:cap:pos PP") }
+record(motor, "X:cm") { field(FLNK, "X:place") }
+record(motor, "X:fm") { field(FLNK, "X:place") }
 "#;
 
 /// The template, with its combined soft motor ahead of the program's records.
@@ -1501,7 +1504,7 @@ async fn a_stop_spares_other_moves_while_the_programs_put_is_held() {
         return;
     }
     let extra = format!(
-        r#"{FOLLOW} record(busy, "X:hold") {{ }} record(motor, "X:cm") {{ field(FLNK, "X:hold") }}"#
+        r#"{FOLLOW} record(busy, "X:hold") {{ field(FLNK, "X:place") }} record(motor, "X:cm") {{ field(FLNK, "X:hold") }}"#
     );
     let f = boot_with(&[("X:flex:mode", 2.0), ("X:hold", 1.0)], &extra).await;
     command(&f, 150.0).await;
@@ -2195,16 +2198,17 @@ async fn a_failed_reading_after_a_coarse_move_only_delays() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let follow = r#"
-record(ao, "X:gain") { field(VAL, "1") field(PINI, "YES") }
-record(calcout, "X:place") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP") field(INPC, "X:gain CP") field(CALC, "A*C+B") field(OUT, "X:cap:pos PP") }
+    let gain = r#"
+record(ao, "X:gain") { field(VAL, "1") field(PINI, "YES") field(FLNK, "X:place") }
+record(calcout, "X:place") { field(INPE, "X:gain") }
 "#;
+    let follow = FOLLOW.replace("A+B", "A*E+B") + gain;
     let presets = [
         ("X:cm.VELO", 200.0),
         ("X:cm.ACCL", 0.1),
         ("X:flex:deadband", 0.01),
     ];
-    let f = boot_on(&AXES.replace(POSITION, ALARMING), &presets, follow).await;
+    let f = boot_on(&AXES.replace(POSITION, ALARMING), &presets, &follow).await;
     let (pv, bad) = TIMEOUT;
     for (gain, mode, retries) in [
         (1.0, 0.0, 0.0),

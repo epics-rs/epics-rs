@@ -2154,12 +2154,14 @@ impl std::task::Wake for PutWatch {
 /// - A read's reply waits for no update that stays back, which may do so for an
 ///   answer that has its place behind the read.
 ///
-/// An update older than the answer may so go out behind it: that of a PUT itself
-/// where so much of its own PV waits ahead of it, and for a read one posted between
-/// its number and its value, or a large one that stays back for an older answer, with
-/// what its monitor has behind it. So a client that is further behind and shows what
-/// it received last may see the old value once more, as with pvxs, where an answer
-/// waits for no monitor's queue (`serverget.cpp:196-331`).
+/// An update older than the answer may so go out behind it, that of a PUT itself too:
+/// once one large update or [`UPDATES_AHEAD_BYTES`] of small ones of the connection,
+/// whatever their PV and also of a monitor just closed, were written since the answer
+/// was ready. For a read it may also be one posted between its number and its value,
+/// or a large one that stays back for an older answer, with what its monitor has
+/// behind it. So a client that is further behind and shows what it received last may
+/// see the old value once more, as with pvxs, where an answer waits for no monitor's
+/// queue (`serverget.cpp:196-331`).
 ///
 /// An [`Answer`] waits in the line itself, and the writer takes it off: giving
 /// one never waits, since a callback thread does it. A read's reply is left there

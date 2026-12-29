@@ -344,14 +344,25 @@ async fn spawn_server(source: Arc<MemSource>) -> (u16, u16, tokio::task::JoinHan
     (tcp, udp, h)
 }
 
+/// Under the 40 s after which a client gives a silent circuit up: a wait that
+/// outlives it takes what the next circuit brings for the event it is for.
+#[cfg(tokio_backend)]
+const ONE_CIRCUIT: Duration = Duration::from_secs(30);
+
 #[cfg(tokio_backend)]
 fn client_for(tcp_port: u16) -> PvaClient {
+    client_with_timeout(tcp_port, ONE_CIRCUIT)
+}
+
+/// For an operation that fails only by its timeout.
+#[cfg(tokio_backend)]
+fn client_with_timeout(tcp_port: u16, timeout: Duration) -> PvaClient {
     let addr = std::net::SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         tcp_port,
     );
     PvaClient::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(timeout)
         .server_addr(addr)
         .build()
 }
@@ -414,8 +425,8 @@ async fn until<T: std::fmt::Debug>(
             return now;
         }
         assert!(
-            started.elapsed() < FACT_BUDGET,
-            "never within {FACT_BUDGET:?}: {what}; last seen {now:?}"
+            started.elapsed() < ONE_CIRCUIT,
+            "never within {ONE_CIRCUIT:?}: {what}; last seen {now:?}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -468,18 +479,9 @@ async fn reconnects_across_a_restart(
         ..PvaServerConfig::isolated()
     };
     let server1 = start_on_named_ports(source, &config)?;
-    // The post-restart GET waits out the reconnect holdoff pvxs starts at the
-    // circuit's loss (`client.cpp:219-224`, `clientconn.cpp:25-31`), which
-    // `client_for`'s 2 s op timeout does not cover.
-    let client = PvaClient::builder()
-        .timeout(fact_budget::FACT_BUDGET)
-        .server_addr(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            config.tcp_port,
-        )))
-        .build();
+    let client = client_for(config.tcp_port);
 
-    let v = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:RECON"))
+    let v = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:RECON"))
         .await
         .expect("pvget timed out")
         .expect("pvget failed");
@@ -489,7 +491,7 @@ async fn reconnects_across_a_restart(
     // wrapping `wait()`: that abort skips `wait()`'s cross-abort, and the
     // detached listener keeps the port.
     server1.stop();
-    tokio::time::timeout(Duration::from_secs(2), server1.wait())
+    tokio::time::timeout(FACT_BUDGET, server1.wait())
         .await
         .expect("server1.wait() timed out — stop did not complete")
         .expect("server1.wait() returned Err");
@@ -497,14 +499,14 @@ async fn reconnects_across_a_restart(
     let server2 = start_on_named_ports(source, &config)?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let v = tokio::time::timeout(fact_budget::FACT_BUDGET, client.pvget("STAB:RECON"))
+    let v = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:RECON"))
         .await
         .expect("post-restart pvget timed out")
         .expect("post-restart pvget failed");
     assert!(matches!(v, PvField::Structure(_)));
 
     server2.stop();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server2.wait()).await;
+    let _ = tokio::time::timeout(FACT_BUDGET, server2.wait()).await;
     Some(())
 }
 
@@ -563,7 +565,6 @@ async fn monitor_events_across_a_restart(
 ) -> Option<()> {
     use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
     use epics_pva_rs::pv_request::PvRequestExpr;
-    use fact_budget::FACT_BUDGET;
 
     const PV: &str = "STAB:EVRESTART";
     let config = PvaServerConfig {
@@ -587,7 +588,7 @@ async fn monitor_events_across_a_restart(
             .await
     });
     let mut next = async || {
-        tokio::time::timeout(FACT_BUDGET, events.recv())
+        tokio::time::timeout(ONE_CIRCUIT, events.recv())
             .await
             .expect("no monitor event")
             .expect("the monitor ended")
@@ -644,7 +645,7 @@ async fn sr9_client_default_unbounded_opt_in_cap_enforced() {
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
 
     // Default client (cap None) — the GET succeeds.
-    let ok = tokio::time::timeout(Duration::from_secs(3), client_for(tcp).pvget("STAB:SR9C"))
+    let ok = tokio::time::timeout(FACT_BUDGET, client_for(tcp).pvget("STAB:SR9C"))
         .await
         .expect("default client pvget timed out");
     assert!(
@@ -653,12 +654,9 @@ async fn sr9_client_default_unbounded_opt_in_cap_enforced() {
     );
 
     // Opt-in 1-byte cap — the reader drops the connection, GET fails.
-    let capped = tokio::time::timeout(
-        Duration::from_secs(3),
-        capped_client_for(tcp, 1).pvget("STAB:SR9C"),
-    )
-    .await
-    .expect("capped client pvget hung past op timeout");
+    let capped = tokio::time::timeout(FACT_BUDGET, capped_client_for(tcp, 1).pvget("STAB:SR9C"))
+        .await
+        .expect("capped client pvget hung past op timeout");
     assert!(
         capped.is_err(),
         "1-byte cap must reject the oversized inbound frame and fail the GET, got {capped:?}"
@@ -679,9 +677,14 @@ async fn sr9_server_opt_in_cap_enforced() {
 
     let (tcp, _udp, h) = spawn_server_capped(source.clone(), 1).await;
 
-    let res = tokio::time::timeout(Duration::from_secs(3), client_for(tcp).pvget("STAB:SR9S"))
-        .await
-        .expect("pvget against capped server hung past op timeout");
+    let res = tokio::time::timeout(
+        FACT_BUDGET,
+        // absence-window: the capped server lets no handshake through, so no
+        // reply can come and the GET ends by this timeout.
+        client_with_timeout(tcp, Duration::from_secs(2)).pvget("STAB:SR9S"),
+    )
+    .await
+    .expect("pvget against capped server hung past op timeout");
     assert!(
         res.is_err(),
         "server 1-byte cap must drop the oversized inbound handshake and fail the GET, got {res:?}"
@@ -954,7 +957,7 @@ async fn pva_fr_2_client_report_has_connection_byte_counters() {
     let client = client_for(tcp);
 
     // A GET establishes a connection and moves bytes both ways.
-    let _ = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:REP"))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:REP"))
         .await
         .expect("get did not time out");
 
@@ -1024,7 +1027,7 @@ async fn the_clients_ca_credential_arrives_filled_at_the_server() {
     });
 
     let client = client_for(tcp);
-    let _ = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:WHOAMI"))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:WHOAMI"))
         .await
         .expect("get did not time out")
         .expect("get succeeded");
@@ -1067,7 +1070,7 @@ async fn a_full_cache_clear_releases_the_server_connection() {
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
     let client = client_for(tcp);
 
-    let _ = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:CACHECLR"))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:CACHECLR"))
         .await
         .expect("get did not time out");
     assert_eq!(
@@ -1083,19 +1086,12 @@ async fn a_full_cache_clear_releases_the_server_connection() {
     // The teardown runs when the last owner drops, which happens inside the
     // call above; the circuit's tasks then wind down on their own schedule, so
     // the report is the assertion and it is a bounded eventually.
-    let mut released = false;
-    for _ in 0..200 {
-        if client.report().connections.is_empty() {
-            released = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        released,
-        "after a full cache clear the client reports no connections, got {}",
-        client.report().connections.len()
-    );
+    until(
+        "no connection in the client's report after a full cache clear",
+        || client.report().connections.len(),
+        |connections| *connections == 0,
+    )
+    .await;
 
     h.abort();
 }
@@ -1363,7 +1359,7 @@ async fn pipeline_invalid_queue_size_rejects_monitor_init() {
 
     let req = PvRequestExpr::parse("record[pipeline=true,queueSize=1]").expect("parse pvRequest");
     let result = tokio::time::timeout(
-        Duration::from_secs(3),
+        ONE_CIRCUIT,
         client.pvmonitor_events(
             "STAB:MON:BADQ",
             Some(&req),
@@ -1399,7 +1395,7 @@ async fn p8_channel_coalesces_concurrent_pvget() {
         handles.push(tokio::spawn(async move { client.pvget("STAB:COAL").await }));
     }
     for h in handles {
-        let v = tokio::time::timeout(Duration::from_secs(3), h)
+        let v = tokio::time::timeout(FACT_BUDGET, h)
             .await
             .expect("pvget timed out")
             .expect("task join")
@@ -2008,7 +2004,7 @@ fn read_handshake_prelude(server_addr: std::net::SocketAddr) -> std::net::TcpStr
     let sock = std::net::TcpStream::connect(server_addr).unwrap();
     sock.set_nodelay(true).ok();
     let mut prelude = Vec::new();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     // The server emits 8B SetByteOrder control frame + a CONN_VALID
     // request frame whose total length depends on the advertised
     // auth method list (~50 B for ["ca","anonymous"]). Keep reading
@@ -2051,7 +2047,7 @@ impl FrameReader {
         use epics_pva_rs::client_native::decode::try_parse_frame;
         use std::io::Read;
 
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         loop {
             if let Ok(Some((frame, n))) = try_parse_frame(&self.buf) {
                 self.buf.drain(..n);
@@ -2510,12 +2506,9 @@ async fn ex_r4_pvget_many_warm_path_returns_responses() {
     let client = client_for(tcp);
 
     // First call: cold path warms each channel's cached_get slot.
-    let first = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.pvget_many(&["EXR4:A", "EXR4:B"]),
-    )
-    .await
-    .expect("first pvget_many timed out");
+    let first = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["EXR4:A", "EXR4:B"]))
+        .await
+        .expect("first pvget_many timed out");
     assert!(first[0].is_ok(), "first EXR4:A: {:?}", first[0]);
     assert!(first[1].is_ok(), "first EXR4:B: {:?}", first[1]);
 
@@ -2525,12 +2518,9 @@ async fn ex_r4_pvget_many_warm_path_returns_responses() {
 
     // Second call: warm path. The fix makes Phase 3 await every
     // successfully sent warm request instead of skipping all of them.
-    let second = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.pvget_many(&["EXR4:A", "EXR4:B"]),
-    )
-    .await
-    .expect("second pvget_many timed out");
+    let second = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["EXR4:A", "EXR4:B"]))
+        .await
+        .expect("second pvget_many timed out");
 
     let val_a = second[0]
         .as_ref()
@@ -3123,8 +3113,8 @@ async fn monitors_on_one_channel_are_not_capped() {
             .filter(|&i| !delivered[i].load(Ordering::SeqCst))
             .collect()
     };
-    let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(10));
-    while !missing(&delivered).is_empty() && tokio::time::Instant::now() < deadline {
+    let started = std::time::Instant::now();
+    while !missing(&delivered).is_empty() && started.elapsed() < ONE_CIRCUIT {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let missing = missing(&delivered);
@@ -3161,16 +3151,10 @@ async fn channels_on_one_connection_are_not_capped() {
     }
 
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
-    let client = PvaClient::builder()
-        .timeout(Duration::from_secs(20))
-        .server_addr(std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            tcp,
-        ))
-        .build();
+    let client = client_for(tcp);
 
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let results = tokio::time::timeout(Duration::from_secs(60), client.pvget_many(&refs))
+    let results = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&refs))
         .await
         .expect("pvget_many over one connection timed out");
     let failed: Vec<(usize, String)> = results

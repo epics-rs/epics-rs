@@ -183,7 +183,8 @@ fn a_start_over_a_run_that_has_the_port() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with("out \"P1\"; in \"%s\";", async |ioc, _| {
+    let run = "ReplyTimeout = 100000; out \"P1\"; in \"%s\";";
+    with(run, async |ioc, _| {
         let (go, wait) = channel();
         *ioc.go.lock().unwrap() = Some(wait);
         ioc.put("REC", "PROC", "1");

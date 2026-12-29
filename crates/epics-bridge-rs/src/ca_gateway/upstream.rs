@@ -14046,11 +14046,22 @@ ASG(NewGroup) {
             if name == "LOST:right" {
                 let channel = mgr.slots.live(name.as_bytes(), |sub| sub.channel.clone());
                 let channel = channel.flatten().expect("subscribed");
+                // Behind the gateway's two, it takes each event after them.
+                let mut probe = channel.subscribe().await.expect("a monitor");
+                let mut told = async |allowed: bool| {
+                    let event = tokio::time::timeout(fact_budget::FACT_BUDGET, probe.recv()).await;
+                    let event = event.expect("upstream's event").expect("the monitor lives");
+                    assert_eq!(event.is_ok(), allowed);
+                };
+                told(true).await;
                 for read in [false, true] {
                     let granted = AccessDecision { read, write: true };
                     upstream.set_access_hook(Arc::new(move |_, _| granted));
                     rights.notify();
                     until("the right changes", || channel.access_rights().read == read).await;
+                    if !read {
+                        told(false).await;
+                    }
                     let unsent = upstream.set_snapshot_as(no_alarm(8.0), EventMask::NONE);
                     unsent.expect("a double");
                 }
@@ -14079,12 +14090,7 @@ ASG(NewGroup) {
             upstream.set_snapshot(no_alarm(9.0)).expect("a double");
             let [value, log, alarm, property] = &mut monitors;
             for monitor in [value, log] {
-                let mut values = values_through(monitor, 9.0).await;
-                if name == "LOST:right" {
-                    // Upstream's event of the loss can go out behind the return.
-                    values.dedup();
-                }
-                assert_eq!(values, [8.0, 9.0], "{name}");
+                assert_eq!(values_through(monitor, 9.0).await, [8.0, 9.0], "{name}");
             }
             assert_eq!(values_through(alarm, 8.0).await, [8.0], "{name}");
             assert!(alarm.try_recv().is_err(), "{name}: twice");
@@ -15655,6 +15661,10 @@ ASG(NewGroup) {
                 async fn lose<const N: usize>(&self, name: &str, clients: [&mut Client; N]) {
                     let channel = self.gateway.channel(name);
                     let mut last = channel.subscribe().await.expect("a monitor");
+                    // Its first event, which only a current value gives.
+                    if self.source(name).pv.is_current() {
+                        assert!(arrived(&mut last).await.is_some());
+                    }
                     self.grant(name, false, false);
                     while arrived(&mut last).await.is_some() {}
                     for client in clients {

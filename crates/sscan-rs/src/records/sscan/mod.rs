@@ -36,7 +36,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName, WallTi
 use super::dbd_generated::{
     MENU_SSCAN_DSTATE, MENU_SSCAN_FAZE, MENU_SSCAN_PASM, SSCAN_DBADDR, SSCAN_FIELDS, SSCAN_NOACCESS,
 };
-use crate::rec_dyn_link::RecDynLink;
+use crate::rec_dyn_link::{Metadata, RecDynLink};
 
 /// C `#define VERSION 5.53`, stored into VERS by `init_record` pass 0.
 const VERSION: f64 = 5.53;
@@ -56,6 +56,8 @@ pub(crate) const AS_OUT: usize = 84;
 pub(crate) const P1_OUT: usize = 85;
 /// The links the scan reads: read-backs, then detectors.
 pub(crate) const INPUTS: std::ops::Range<usize> = R1_IN..T1_OUT;
+/// Seconds from a refusal to the next try, for a link that may be read.
+const ASK_AGAIN: f32 = 1.0;
 /// C `DEF_WF_SIZE`, the least MPTS `init_record` accepts.
 const DEF_WF_SIZE: i32 = 10;
 /// C `MIN_MON`: seconds between the value posts `checkMonitors` makes.
@@ -447,6 +449,8 @@ pub(crate) struct Pos {
     /// Where the positioner stood when the scan started, if its link had
     /// brought that on the connection it then had.
     pub start: Option<f64>,
+    /// The place of the point at hand: `dv` without its last digit.
+    pub at: f64,
     pub cv: f64,
     pub dv: f64,
     pub lv: f64,
@@ -480,6 +484,21 @@ impl Pos {
             self.start.map(|start| start + at)
         }
     }
+
+    /// The place `steps` on from `at` in a linear scan of `npts` points: the
+    /// end, where only the rounding of its steps goes past that.
+    pub(crate) fn stepped(&self, at: f64, steps: f64, npts: i32) -> f64 {
+        let at = at + steps * self.si;
+        let ends = self.driven_to(self.sp).zip(self.driven_to(self.ep));
+        let Some((first, end)) = ends else { return at };
+        let past = (at - end) * self.si.signum();
+        let rounding = f64::from(npts) * f64::EPSILON * first.abs().max(end.abs());
+        if past > 0.0 && past <= rounding {
+            end
+        } else {
+            at
+        }
+    }
 }
 
 /// C `detFields`.
@@ -506,7 +525,13 @@ pub(crate) struct LinkPvt {
     pub lookup_time: Option<Instant>,
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
-    /// When the search callback last found the link.
+    /// The metadata the record's fields were last filled from, of the
+    /// connection the link has.
+    pub shown: Option<Metadata>,
+    /// C's `PV_OK` of the PV by this index, which a right taken away leaves
+    /// standing: see [`SscanRecord::in_use`].
+    pub in_use: bool,
+    /// When the search callback last found the link, since that connected.
     pub announced_at: Option<Instant>,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
     /// link not `useDynLinkAlways`), read by `dbGet`.
@@ -524,12 +549,24 @@ pub(crate) enum UserGet {
     Abandoned,
     /// An earlier get is out; this one is sent when it is answered.
     Again(usize),
+    /// Refused, for want of the read right or by the server: the scan holds
+    /// until it is answered. `asked` while it is out once more, see
+    /// [`SscanRecord::ask_refused`].
+    Refused {
+        n: usize,
+        asked: bool,
+    },
     Answered(usize),
 }
 
 impl UserGet {
     fn is_waited_for(self) -> bool {
-        matches!(self, UserGet::Out(_) | UserGet::Again(_))
+        matches!(self, UserGet::Out(_) | UserGet::Again(_)) || self.is_refused()
+    }
+
+    /// Whether the scan holds because its link gives it no value now.
+    pub(crate) fn is_refused(self) -> bool {
+        matches!(self, UserGet::Refused { .. })
     }
 }
 
@@ -730,8 +767,9 @@ pub struct SscanRecord {
     /// once a scan is running).
     pub(crate) time: WallTime,
     /// C `dlyCallback`'s one timer, made with the async context.
-    pub(crate) dly:
-        Option<std::sync::Arc<epics_base_rs::runtime::background::CallbackCell<DelayExpiry>>>,
+    pub(crate) dly: Option<DelayCell>,
+    /// The pause before a refused get is sent again.
+    pub(crate) retry: Option<DelayCell>,
     /// `psscan->udf = 0` from an acquisition (`sscanRecord.c:3549`, `:3813`),
     /// for the pass's `check_alarms`: C writes nothing else to UDF, so a
     /// client's UDF put stands until data is next taken.
@@ -841,6 +879,7 @@ impl Default for SscanRecord {
             band: RecordBand::default(),
             time: WallTime::now(),
             dly: None,
+            retry: None,
             udf_clear: false,
             fire_fwd: false,
             stamp: false,
@@ -1093,7 +1132,7 @@ impl SscanRecord {
             DSTATE => self.dstate = u16_of(o, v)?,
             COPYTO => self.copyto = i32_of(o, v)?,
             _ if (PV0..PV0 + NUM_PVS).contains(&o) => self.pvn[o - PV0] = str_of(o, v)?,
-            _ if (NV0..NV0 + NUM_PVS).contains(&o) => self.nv[o - NV0] = u16_of(o, v)?,
+            _ if (NV0..NV0 + NUM_PVS).contains(&o) => self.set_nv(o - NV0, u16_of(o, v)?),
             _ if (POS0..DET0).contains(&o) => {
                 let (i, off) = ((o - POS0) / POS_SIZE, (o - POS0) % POS_SIZE);
                 match off {
@@ -1113,7 +1152,10 @@ impl SscanRecord {
                 match off {
                     p::PP => q.pp = f64_of(o, v)?,
                     p::CV => q.cv = f64_of(o, v)?,
-                    p::DV => q.dv = f64_of(o, v)?,
+                    p::DV => {
+                        q.dv = f64_of(o, v)?;
+                        q.at = q.dv;
+                    }
                     p::LV => q.lv = f64_of(o, v)?,
                     p::SP => q.sp = f64_of(o, v)?,
                     p::SI => q.si = f64_of(o, v)?,
@@ -1365,13 +1407,16 @@ impl SscanRecord {
     /// record no `iocBuild` ran on arms bands still in `cbInit`, or the
     /// expiry would be refused.
     pub(crate) fn request_delay(&mut self, timer: Timer, secs: f32) {
-        let Some(cell) = self.dly.as_ref() else {
-            return;
-        };
+        if let Some(cell) = &self.dly {
+            self.start_cell(cell, secs);
+            self.timer = Some(timer);
+        }
+    }
+
+    fn start_cell(&self, cell: &DelayCell, secs: f32) {
         let wait = epics_base_rs::runtime::time::duration_from_secs(f64::from(secs));
         epics_base_rs::runtime::task::background_arm();
         epics_base_rs::runtime::task::start_cell_background(self.band.priority(), wait, cell);
-        self.timer = Some(timer);
     }
 
     /// C `epicsTimerCancel(precPvt->dlyCallback.timer)`.
@@ -1398,6 +1443,9 @@ pub(crate) struct DelayExpiry {
     name: String,
 }
 
+pub(crate) type DelayCell =
+    std::sync::Arc<epics_base_rs::runtime::background::CallbackCell<DelayExpiry>>;
+
 impl epics_base_rs::runtime::background::CallbackBody for DelayExpiry {
     fn admits(&self) -> bool {
         self.h.admits_callback_request()
@@ -1405,9 +1453,14 @@ impl epics_base_rs::runtime::background::CallbackBody for DelayExpiry {
 
     fn run(&self) {
         with_sscan(&self.h, &self.name, |s, _| {
-            let mine = s.dly.as_ref().filter(|c| std::ptr::eq(c.body(), self));
-            if mine.is_some_and(|c| c.take_due()) {
+            let due = |cell: &Option<DelayCell>| {
+                let mine = cell.as_ref().filter(|c| std::ptr::eq(c.body(), self));
+                mine.is_some_and(|c| c.take_due())
+            };
+            if due(&s.dly) {
                 s.delay_callback();
+            } else if due(&s.retry) && s.ask_refused(INPUTS) {
+                s.get_settled();
             }
         });
     }
@@ -1549,12 +1602,14 @@ impl Record for SscanRecord {
             name: self.name.clone(),
             inbox: self.inbox.clone(),
         }));
-        self.dly = Some(epics_base_rs::runtime::background::CallbackCell::new(
-            DelayExpiry {
+        let cell = || {
+            epics_base_rs::runtime::background::CallbackCell::new(DelayExpiry {
                 h: db.clone(),
                 name: self.name.clone(),
-            },
-        ));
+            })
+        };
+        self.dly = Some(cell());
+        self.retry = Some(cell());
         self.handle = Some(db);
     }
 
@@ -1658,12 +1713,12 @@ impl SscanRecord {
         for i in 0..NUM_PVS {
             if is_blank(&self.pvn[i]) {
                 self.pvn[i] = PvString::default();
-                self.nv[i] = NO_PV;
+                self.set_nv(i, NO_PV);
             } else if !self.pvn[i].as_bytes().is_empty() {
-                self.nv[i] = PV_NC;
+                self.set_nv(i, PV_NC);
                 self.lookup_pv(own, i);
             } else {
-                self.nv[i] = NO_PV;
+                self.set_nv(i, NO_PV);
             }
         }
         self.dstate = dstate::UNPACKED;

@@ -257,7 +257,7 @@ mod told_by_a_signal {
     use fact_budget::FACT_BUDGET;
     use libc::SIGTERM;
 
-    const SECOND: &str = "exit: a second SIGINT or SIGTERM ends the process at once, \
+    const SECOND: &str = "exit: a second SIGINT or SIGTERM ends the process within 8 s, \
                           and what is not saved or closed by then is lost";
 
     fn forward(out: impl Read + Send + 'static, lines: Sender<String>) {
@@ -335,37 +335,31 @@ mod told_by_a_signal {
         });
     }
 
-    /// Wherever the way out is, and whatever it was begun by.
+    /// Whatever the way out was begun by, and what closes then gets no further.
     #[cfg(tokio_backend)]
     #[test]
-    fn twice_it_ends_at_once() {
+    fn twice_it_ends_at_the_limit() {
         if is_the_ioc() {
             return;
         }
         let alone = r#"record(sub, "S") {field(SNAM, "slow")}"#;
-        let waits = "exit: waiting for a call of record 'S'";
-        let [stuck, closing] = [[FOREVER, 0], [FOREVER, FOREVER]];
         std::thread::scope(|all| {
-            for (serves, records, times, first, second) in [
-                (true, LINKED, stuck, IN_ITS_CALL, waits),
-                (true, alone, closing, IN_ITS_CALL, FILES_CLOSE),
-                (false, LINKED, stuck, waits, waits),
-                (false, alone, closing, FILES_CLOSE, FILES_CLOSE),
-            ] {
+            for (serves, first) in [(true, IN_ITS_CALL), (false, FILES_CLOSE)] {
                 all.spawn(move || {
                     on_one_and_on_four(|workers| {
                         let dir = tempfile::tempdir().unwrap();
-                        let test = "told_by_a_signal::twice_it_ends_at_once";
-                        let mut child = child(test, workers, dir.path(), records, times);
+                        let test = "told_by_a_signal::twice_it_ends_at_the_limit";
+                        let mut child = child(test, workers, dir.path(), alone, [FOREVER, FOREVER]);
                         if serves {
                             child.command().env(SERVES, "");
                         }
                         let signals: [(&[&str], _); 2] =
-                            [(&[first], SIGTERM), (&[SECOND, second], libc::SIGINT)];
+                            [(&[first], SIGTERM), (&[SECOND, FILES_CLOSE], libc::SIGINT)];
+                        let begun = Instant::now();
                         let (said, by) = ended_by(child, &signals);
                         assert_eq!(by, libc::SIGINT);
-                        let ended = ["has not ended", "the files are closed"];
-                        assert!(!said.iter().any(|l| ended.iter().any(|e| l.contains(e))));
+                        assert!(begun.elapsed() >= exit::CALL_LIMIT);
+                        assert!(!said.iter().any(|l| l.contains("the files are closed")));
                     })
                 });
             }

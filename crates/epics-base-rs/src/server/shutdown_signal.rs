@@ -21,7 +21,8 @@
 //!
 //! What waits here for a signal is on `own_runtime`: a device call that does
 //! not return may hold every worker of the program's. Once the way out has
-//! begun, the signal after the first has its default action, as in C.
+//! taken [`exit::CALL_LIMIT`], the signal after the first has its default
+//! action, as in C.
 //!
 //! Each arrival is answered once. A process may answer one and go on, so
 //! [`received`] is for a `main` that waits as long as its process runs. Whoever
@@ -855,42 +856,109 @@ async fn nobody_answers(sig: ShutdownSignal, nobody: impl Fn(&Runs) -> bool, wit
     }
 }
 
+/// Returns once the process is on its way out, the caller's turn before it
+/// being part of that, or, not `is`, once it is not.
+#[cfg(all(unix, tokio_backend))]
+async fn ending(is: bool) {
+    let callers_turn = |held: &Held| matches!(held, Held::CallersTurn);
+    let mut held = HELD.subscribe();
+    if is {
+        tokio::select! {
+            () = exit::turns_to(exit::under_way) => {}
+            _ = held.wait_for(callers_turn) => {}
+        }
+    } else {
+        let _ = held.wait_for(|held| !callers_turn(held)).await;
+        exit::turns_to(|| !exit::under_way()).await;
+    }
+}
+
+/// Returns once that has taken `long`, what `main` does in between not counted.
+#[cfg(all(unix, tokio_backend))]
+async fn ending_for(mut long: Duration) {
+    use tokio::time::Instant;
+    loop {
+        ending(true).await;
+        let began = Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(long) => return,
+            () = ending(false) => long = long.saturating_sub(began.elapsed()),
+        }
+    }
+}
+
 /// Once a signal has come and the process is on its way out, or its
 /// [`Application`] does not take the signal up, leave the next one its default
-/// action: what is waited for may never end.
+/// action: what is waited for may never end. The way out has
+/// [`exit::CALL_LIMIT`] first, for a callback or a save that does end; one that
+/// comes in that time, a second or more after the first, ends it then.
 #[cfg(all(unix, tokio_backend))]
 async fn leave_the_next_its_default_action() {
-    tokio::select! {
-        () = caught::arrived(ShutdownSignal::Terminate, 0) => {}
-        () = caught::arrived(ShutdownSignal::Interrupt, 0) => {}
-    }
-    let on_its_way_out = async {
-        let callers_turn = |held: &Held| matches!(held, Held::CallersTurn);
-        loop {
-            let mut held = HELD.subscribe();
-            tokio::select! {
-                () = exit::gets_under_way() => {}
-                _ = held.wait_for(callers_turn) => {}
+    use crate::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
+    use tokio::time::sleep;
+    const SIGNALS: [ShutdownSignal; 2] = [ShutdownSignal::Terminate, ShutdownSignal::Interrupt];
+    let arrivals = || SIGNALS.map(caught::arrivals_so_far);
+    // Until the way out has begun, a console that nobody reads holds the
+    // thread that writes to it.
+    let say = |when: String| {
+        let line = move || {
+            crate::stderr_println!(
+                "exit: a second SIGINT or SIGTERM ends the process {when}, \
+                 and what is not saved or closed by then is lost"
+            );
+        };
+        let (low, small) = (ThreadPriority::Low, StackSizeClass::Small);
+        let _ = spawn_dedicated_thread("exitNotice".into(), low, small, line);
+    };
+    let before = loop {
+        let iocs = exit::iocs_before();
+        let second = async {
+            ending(true).await;
+            // Else the first is the one that told the process to end.
+            if received().is_none() {
+                let [terminate, interrupt] =
+                    SIGNALS.map(|sig| answered(sig).load(Ordering::Acquire));
+                tokio::select! {
+                    () = caught::arrived(ShutdownSignal::Terminate, terminate) => {}
+                    () = caught::arrived(ShutdownSignal::Interrupt, interrupt) => {}
+                }
             }
-            tokio::time::sleep(ONE_REQUEST).await;
-            if exit::under_way() || callers_turn(&HELD.borrow()) {
-                return;
+            // One sent twice at once is one.
+            sleep(ONE_REQUEST).await;
+            let before = arrivals();
+            ending(true).await;
+            say(format!("within {} s", exit::CALL_LIMIT.as_secs()));
+            before
+        };
+        let limit = async { tokio::join!(second, ending_for(exit::CALL_LIMIT)).0 };
+        let not_taken_up = async {
+            loop {
+                ending(false).await;
+                tokio::select! {
+                    biased;
+                    () = ending(true) => {}
+                    _ = first_while(true, |sig| nobody_answers(sig, |_| true, TAKES_UP)) => break,
+                }
             }
+            sleep(ONE_REQUEST).await;
+            let before = arrivals();
+            ending(false).await;
+            say("at once".into());
+            before
+        };
+        tokio::select! {
+            before = limit => break before,
+            before = not_taken_up => break before,
+            () = exit::turns_to(|| exit::iocs_before() != iocs) => {}
         }
     };
-    let not_taken_up = async {
-        first_while(true, |sig| nobody_answers(sig, |_| true, TAKES_UP)).await;
-        tokio::time::sleep(ONE_REQUEST).await;
-    };
-    tokio::select! {
-        () = on_its_way_out => {}
-        () = not_taken_up => {}
-    }
     restore_default_action();
-    crate::stderr_println!(
-        "exit: a second SIGINT or SIGTERM ends the process at once, \
-         and what is not saved or closed by then is lost"
-    );
+    for (sig, before) in SIGNALS.into_iter().zip(before) {
+        if caught::arrivals_so_far(sig) > before {
+            // SAFETY: a signal to ourselves.
+            unsafe { libc::kill(libc::getpid(), sig.number()) };
+        }
+    }
 }
 
 /// The SIGTERM and SIGINT one [`IocApplication`] goes by: those not answered
@@ -2547,7 +2615,7 @@ mod tests {
                 biased;
                 ended = run => panic!("the run ended first: {ended:?}"),
                 _ = own.recv(), if case == "beside" => println!("{ITS_TURN}"),
-                () = exit::gets_under_way(), if case == "too late" => println!("{ITS_TURN}"),
+                () = exit::turns_to(exit::under_way), if case == "too late" => println!("{ITS_TURN}"),
             }
         });
     }
@@ -2578,6 +2646,214 @@ mod tests {
             }
             sigterm();
         });
+    }
+
+    /// On a clock that goes on by itself. An [`Application`] that does not take
+    /// the signals up is not to end the way out sooner; none is held once `main`
+    /// goes on.
+    #[test]
+    fn the_way_out_has_its_limit_before_a_second_signal_ends_it() {
+        const KEPT: &str = "it is caught";
+        const GIVEN: &str = "it has its default action";
+        const ENDS: &str = "the process goes on";
+        #[derive(Clone, Copy, PartialEq)]
+        enum Step {
+            Signal,
+            Taken,
+            TheProgramsOwn,
+            CallersTurn,
+            Begins,
+            MainGoesOn,
+            AnotherIoc,
+            Ms(u64),
+        }
+        use Step::*;
+        let one = &[Signal, Begins, Ms(1500)][..];
+        let early = &[Signal, Begins, Ms(1500), Signal][..];
+        let cases = [
+            ("one", one, None, &[KEPT, GIVEN, ENDS][..]),
+            (
+                "a doubled one",
+                &[Signal, Begins, Ms(500), Signal, Ms(1000)],
+                None,
+                &[KEPT, GIVEN, ENDS],
+            ),
+            ("early", early, Some(libc::SIGTERM), &[KEPT]),
+            (
+                "in the caller's turn, nobody reads",
+                &[Signal, CallersTurn, Ms(1500), Signal],
+                Some(libc::SIGTERM),
+                &[KEPT],
+            ),
+            ("late", one, Some(libc::SIGTERM), &[KEPT, GIVEN]),
+            (
+                "typed first",
+                &[Begins, Ms(4000), Signal, Ms(1500)],
+                None,
+                &[KEPT, GIVEN, ENDS],
+            ),
+            (
+                "taken up late",
+                &[Signal, Ms(3500), Begins, Ms(1500)],
+                None,
+                &[KEPT, GIVEN, ENDS],
+            ),
+            (
+                "taken up late, early, main goes on",
+                &[
+                    Signal,
+                    Ms(3500),
+                    Begins,
+                    Ms(1500),
+                    Signal,
+                    MainGoesOn,
+                    Ms(1),
+                ],
+                Some(libc::SIGTERM),
+                &[],
+            ),
+            (
+                "one before was the program's",
+                &[Signal, TheProgramsOwn, Ms(9000), Signal, Begins, Ms(1500)],
+                None,
+                &[KEPT, GIVEN, ENDS],
+            ),
+            (
+                "early, main goes on",
+                &[Signal, Begins, Ms(1500), Signal, MainGoesOn, Ms(9000)],
+                Some(libc::SIGTERM),
+                &[KEPT],
+            ),
+            (
+                "main goes on after the limit",
+                &[Begins, Ms(9000), MainGoesOn, Signal, Ms(2000)],
+                None,
+                &[KEPT, GIVEN, ENDS],
+            ),
+            (
+                "early, another IOC",
+                &[
+                    Signal,
+                    Begins,
+                    Ms(1500),
+                    Signal,
+                    MainGoesOn,
+                    AnotherIoc,
+                    Ms(9000),
+                    Signal,
+                    Begins,
+                ],
+                None,
+                &[KEPT, GIVEN, ENDS],
+            ),
+            (
+                "early, another IOC ends by the one before it",
+                &[
+                    Begins,
+                    Ms(100),
+                    MainGoesOn,
+                    Signal,
+                    AnotherIoc,
+                    Taken,
+                    Begins,
+                    Ms(1500),
+                    Signal,
+                ],
+                Some(libc::SIGTERM),
+                &[KEPT],
+            ),
+        ];
+        if !own_process::is_child() {
+            for (case, _, by, expected) in cases {
+                case_of_this_test(case, b"", &[KEPT, GIVEN, ENDS], (by, expected));
+            }
+            return;
+        }
+        let case = case();
+        let (_, steps, ..) = cases.into_iter().find(|(name, ..)| *name == case).unwrap();
+        if case.ends_with("nobody reads") {
+            stderr_that_nobody_reads();
+        }
+        let taken_up_late = case.starts_with("taken up late");
+        let _application =
+            (taken_up_late || !steps.contains(&MainGoesOn)).then(|| Application::begin().unwrap());
+        let mut clock = tokio::runtime::Builder::new_current_thread();
+        let clock = clock.enable_all().start_paused(true).build().unwrap();
+        clock.block_on(async {
+            // not-a-wait: the paused clock goes on by it.
+            let pass = |by| tokio::time::sleep(by);
+            let is_default = || disposition(libc::SIGTERM) == Some(libc::SIG_DFL);
+            catch(Terminate);
+            let meanwhile = async {
+                let (mut out, mut left) = (false, exit::CALL_LIMIT);
+                for step in steps {
+                    match *step {
+                        Signal => {
+                            sigterm();
+                            // The clock stands still in it.
+                            let seen = || beside().unwrap().block_on(delivered());
+                            tokio::task::spawn_blocking(seen).await.unwrap();
+                        }
+                        Taken => take(Terminate, answered(Terminate).load(Ordering::Acquire)),
+                        TheProgramsOwn => arrived_are_answered(ShutdownSignal::BOTH),
+                        CallersTurn => {
+                            HELD.send_replace(Held::CallersTurn);
+                            out = true;
+                        }
+                        Begins => {
+                            exit::begin();
+                            out = true;
+                        }
+                        MainGoesOn => {
+                            exit::call_at_exits();
+                            out = false;
+                        }
+                        AnotherIoc => {
+                            exit::at_exit("another's", || {});
+                            left = exit::CALL_LIMIT;
+                        }
+                        Ms(ms) => {
+                            let by = Duration::from_millis(ms);
+                            pass(by).await;
+                            left = left.saturating_sub(if out { by } else { Duration::ZERO });
+                        }
+                    }
+                }
+                if !left.is_zero() {
+                    exit::begin();
+                    pass(left - Duration::from_millis(1)).await;
+                }
+                assert!(!is_default());
+                // How the process ends is not theirs.
+                let taken = taken_up_late || steps.contains(&Taken);
+                assert_eq!(received().is_some(), taken);
+                println!("{KEPT}");
+                exit::begin();
+                pass(ONE_REQUEST).await;
+                assert!(is_default());
+                println!("{GIVEN}");
+                if case == "late" {
+                    sigterm();
+                }
+                println!("{ENDS}");
+            };
+            tokio::join!(leave_the_next_its_default_action(), meanwhile);
+        });
+    }
+
+    /// As a terminal stopped by Ctrl-S.
+    fn stderr_that_nobody_reads() {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for both; they stay open to the end.
+        unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            let [_, full] = ends;
+            let flags = libc::fcntl(full, libc::F_GETFL);
+            libc::fcntl(full, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            while libc::write(full, [0u8; 4096].as_ptr().cast(), 4096) > 0 {}
+            libc::fcntl(full, libc::F_SETFL, flags);
+            assert_eq!(libc::dup2(full, 2), 2);
+        }
     }
 
     /// While the caller has its turn, with a listener that is never told. A

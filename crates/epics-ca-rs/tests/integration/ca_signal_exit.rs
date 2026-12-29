@@ -1963,7 +1963,7 @@ mod with_a_save_under_way {
             assert!(
                 wait.starts_with("exit: still waiting for save file '")
                     && wait.contains("/x.sav' to close; ")
-                    && wait.ends_with("SIGINT or SIGTERM ends the process at once"),
+                    && wait.contains("SIGINT or SIGTERM ends the process "),
                 "{printed:?}"
             );
         }

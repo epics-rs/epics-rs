@@ -105,6 +105,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 # the dependency chain without `epics-ca-rs` already being on crates.io.
 [dev-dependencies]
 ctor = { workspace = true }
+# `start_paused`, for the time a second signal has in `shutdown_signal`.
+tokio = { version = "1", features = ["test-util"] }
 # Dev-only and `path`-only, so `cargo package` drops it from the uploaded
 # manifest: the source guards in this crate share one production-slice rule.
 source-guard = { path = "../source-guard" }

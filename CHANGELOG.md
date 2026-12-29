@@ -411,6 +411,7 @@ Command lines
 - PVA gateway: every condition of a p4p rule must hold: `UAG(A) UAG(B)` asks for both.
 - PVA gateway: a string `INP` that goes from a number to a word no longer keeps for a rule's CALC what the number was.
 - PVA gateway: `<prefix>:reload` called without an argument by pvxcall, p4p or pvcall-rs reads the configured files again, with only a pvlist too; it took the PV's name for the ACF's path and failed.
+- PVA gateway: a search by UDP for a PV it does not hold yet is answered as soon as the upstream has the PV, up to 30 s later. Since 0.37.0 only the client's next search found it: with the IOC about 40 ms ping or more behind the gateway, or with two gateways in a row, the first read, write or monitor gave up after the tools' 5 s.
 - PVA server: updates queued before a close reach the client, and it is told Finished only if the source ended the stream before the close. A monitor's first value comes once, filters apply to whole updates, and a large PUT on a slow line is not cut off. The ports of a server are free when its stop returns.
 - PVA server: a client that reads nothing, or a source slow to answer, no longer costs memory without limit or holds other clients. A burst of more than 128 connections is accepted; of 5,000 at once, 619 were never served.
 - PVA server on Windows: a client that does not read for a while no longer gets some bytes twice, which gave it a reply it had not asked for or ended its connection.
@@ -528,6 +529,7 @@ Command lines
 - PVA gateway: `AuditSink::audits`, with which a sink asks for GET, MONITOR and RPC as well as PUT.
 - PVA client: `PvaClient::pvinfo_timeout`, `pvput_args_bytes`, `pvrpc_open` (whose `CommandError` tells whether the call was sent), `pvrpc_with_request_value` and `with_anonymous_identity`; `PutOp::send_fields_onto_present`; `with_asserted_identity` shares its parent's search engine.
 - PVA server: `PvaServerConfig::tcp_listeners`, `ChannelSource::notify_channel_operation` and `ChannelControl::close_when_answered`.
+- PVA server: `SearchContext::ask_again`, with which a source of your own that has to look for a name first has the search answered once it has found it.
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - CA: `CaClientContext::client_installed`, which waits until the program's CA client is installed.

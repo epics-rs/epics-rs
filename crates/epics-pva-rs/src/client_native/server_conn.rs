@@ -201,8 +201,9 @@ enum ReplyTo {
     Each(VecDeque<oneshot::Sender<Reply>>),
     /// A two-phase PUT's, whose requests share one IOID.
     Stream(mpsc::UnboundedSender<Reply>),
-    /// A link's two-phase PUT's, whose requests go out in their [`Turns`].
-    InTurn(mpsc::UnboundedSender<Reply>),
+    /// A link's two-phase PUT's, whose requests go out in their [`Turns`], with
+    /// when the last one but its exec did.
+    InTurn(mpsc::UnboundedSender<Reply>, Option<Instant>),
     /// A warm GET's: the sender of the GET in flight, armed by
     /// [`ServerConn::arm_ioid_reusable`] before each send. Like every slot,
     /// the entry is the sender's only owner, so whatever removes the op's
@@ -229,6 +230,11 @@ impl GprOp {
         } else {
             GprState::Exec
         };
+        if let ReplyTo::InTurn(_, asked) = &mut self.to
+            && self.state != GprState::Exec
+        {
+            *asked = Some(Instant::now());
+        }
     }
 
     /// Take a reply with `subcmd` and a status that is `ok`, or refuse it
@@ -264,7 +270,7 @@ impl GprOp {
     fn recipient(&mut self) -> Option<Recipient> {
         match &mut self.to {
             ReplyTo::Each(q) => q.pop_front().map(Recipient::Once),
-            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx) => Some(Recipient::Stream(tx.clone())),
+            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx, _) => Some(Recipient::Stream(tx.clone())),
             ReplyTo::Armed(slot) => slot.take().map(Recipient::Once),
         }
     }
@@ -2109,7 +2115,7 @@ impl ServerConn {
         let ioid = self.claim_ioid(
             sid,
             expected_cmd,
-            IoidSlot::Gpr(GprOp::new(false, ReplyTo::InTurn(tx))),
+            IoidSlot::Gpr(GprOp::new(false, ReplyTo::InTurn(tx, None))),
         );
         (ioid, rx)
     }
@@ -2125,6 +2131,19 @@ impl ServerConn {
         let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
         self.circuit.hand_turn_over(from, ioid);
         (ioid, rx)
+    }
+
+    /// When the INIT or readback request of the link put on `ioid` went out,
+    /// while that has no answer.
+    pub(super) fn asked(&self, ioid: u32) -> Option<Instant> {
+        match self.circuit.by_ioid.get(&ioid)?.value() {
+            IoidSlot::Gpr(GprOp {
+                state: GprState::Creating | GprState::GetOPut,
+                to: ReplyTo::InTurn(_, asked),
+                ..
+            }) => *asked,
+            _ => None,
+        }
     }
 
     /// Register the bounded backlog for one MONITOR ioid.
@@ -3218,7 +3237,7 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
         IoidSlot::Ended | IoidSlot::Retired => None,
     };
     // The INIT's and the readback's: another request of the op follows.
-    let opens = matches!(entry.value(), IoidSlot::Gpr(op) if matches!(op.to, ReplyTo::InTurn(_)));
+    let opens = matches!(entry.value(), IoidSlot::Gpr(op) if matches!(op.to, ReplyTo::InTurn(..)));
     let opens = gpr.filter(|(subcmd, ok)| opens && *ok && subcmd & 0x48 != 0);
     drop(entry);
     if let Some(to) = recipient {
@@ -7647,6 +7666,34 @@ pub(crate) mod tests {
     /// A link's put on SID 1, its first request's place at `order`.
     fn put_at(conn: &ServerConn, order: u64) -> (u32, mpsc::UnboundedReceiver<Reply>) {
         conn.register_ioid_in_turn(1, Command::Put.code(), Some(Number::of(order)))
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_puts_request_counts_from_when_it_left_and_until_its_answer() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let (ioid, _replies) = put_at(&conn, 1);
+        let asked_after = |step: &dyn Fn(&mut GprOp)| {
+            match conn.circuit.by_ioid.get_mut(&ioid).unwrap().value_mut() {
+                IoidSlot::Gpr(op) => step(op),
+                _ => unreachable!("a put's op"),
+            }
+            conn.asked(ioid)
+        };
+        let put = Command::Put.code();
+        assert_eq!(conn.asked(ioid), None);
+        for init_then_readback in [0x08, 0x40] {
+            let now = Instant::now();
+            let asked = asked_after(&|op| op.requested(put, init_then_readback));
+            assert!(asked >= Some(now), "{init_then_readback:#x}");
+            let asked = asked_after(&|op| {
+                assert!(op.answer(ioid, init_then_readback, true).unwrap());
+            });
+            assert_eq!(asked, None, "{init_then_readback:#x}");
+        }
+        assert_eq!(asked_after(&|op| op.requested(put, 0)), None);
     }
 
     fn later() -> Option<Instant> {

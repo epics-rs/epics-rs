@@ -1779,6 +1779,11 @@ impl PvaClient {
         Ok(super::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await?)
     }
 
+    /// How long an op may take.
+    pub(crate) fn op_timeout(&self) -> Duration {
+        self.inner.config.timeout
+    }
+
     /// The op of a link's put starting now, if its channel is connected. Puts
     /// claimed one after another on one circuit reach the server in that
     /// order: each request in the place its op claimed here or got with the

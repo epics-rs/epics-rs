@@ -391,8 +391,8 @@ enum Turn {
     /// ahead of it once it waited this long.
     Next(Duration),
     /// As [`Self::Next`], from a new place that [`PutOp::goes_first`] opens:
-    /// it gave its own back, to wait for the put before it until this.
-    Last(Duration, Instant),
+    /// it gave its own back, to wait for the put before it.
+    Last(Duration),
     /// At once, the op's place kept for its DATA.
     Data(Duration),
 }
@@ -424,7 +424,7 @@ impl IoidGuard {
         #[cfg(test)]
         REQUESTS_MADE.set(REQUESTS_MADE.get() + 1);
         match self.turn {
-            Turn::Next(bound) | Turn::Last(bound, _) => {
+            Turn::Next(bound) | Turn::Last(bound) => {
                 let due = deadline_from_now(bound);
                 let waits = (self.server).send_in_turn(sid, self.ioid, frame, Some(due))?;
                 Ok(waits.then_some(due))
@@ -441,7 +441,7 @@ impl IoidGuard {
     fn overdue(&mut self) {
         match self.turn {
             Turn::None => {}
-            Turn::Next(_) | Turn::Last(..) => self.server.pass_turns(self.ioid),
+            Turn::Next(_) | Turn::Last(_) => self.server.pass_turns(self.ioid),
             Turn::Data(bound) => {
                 self.server.leave_turn(self.ioid);
                 self.turn = Turn::Next(bound);
@@ -2265,7 +2265,7 @@ impl PutOp {
     /// It is the channel's first put, with its next request ahead of that of
     /// the `second`: behind all others now if it gave its place back.
     pub(crate) fn goes_first(&mut self, second: Option<&OwedPut>) {
-        if let Turn::Last(bound, _) = self.held.op.turn {
+        if let Turn::Last(bound) = self.held.op.turn {
             self.server.open_last(self.ioid);
             self.held.op.turn = Turn::Next(bound);
         }
@@ -2274,9 +2274,9 @@ impl PutOp {
         }
     }
 
-    /// Until when to wait for `first`: while [`OwedPut::is_ahead`] and, unless
-    /// this one `passes` it, for as long as a request waits its turn. For that
-    /// it gives its place back: nothing else waits for the two.
+    /// Until when to wait for `first`, whose request [`OwedPut::holds`] this one
+    /// while [`OwedPut::is_ahead`] and unless this one `passes` it. For the
+    /// latter it gives its place back: nothing else waits for the two.
     pub(crate) fn is_behind(
         &mut self,
         first: &OwedPut,
@@ -2284,19 +2284,19 @@ impl PutOp {
         gone: &Arc<Notify>,
     ) -> Option<Instant> {
         let turn = &mut self.held.op.turn;
+        let (Turn::Next(bound) | Turn::Last(bound)) = *turn else {
+            return None;
+        };
         let is_ahead = first.is_ahead((&self.server, self.ioid), gone);
-        match *turn {
-            Turn::Next(bound) | Turn::Last(bound, _) if is_ahead => Some(deadline_from_now(bound)),
-            _ if passes => None,
-            Turn::Next(bound) => {
-                let until = deadline_from_now(bound);
-                self.server.leave_turn(self.ioid);
-                *turn = Turn::Last(bound, until);
-                Some(until)
-            }
-            Turn::Last(_, until) => (Instant::now() < until).then_some(until),
-            Turn::None | Turn::Data(_) => None,
+        if passes && !is_ahead {
+            return None;
         }
+        let until = first.holds(bound)?;
+        if let (Turn::Next(_), false) = (*turn, is_ahead) {
+            self.server.leave_turn(self.ioid);
+            *turn = Turn::Last(bound);
+        }
+        Some(until)
     }
 
     /// The claim to ask this link's put again in a new op. It is late by as
@@ -2310,7 +2310,7 @@ impl PutOp {
         let (turn, late, op, stream) = owed.goes_by(|| {
             let (turn, late, (ioid, stream)) = match self.held.op.turn {
                 Turn::None => (Turn::None, None, server.register_ioid_stream(sid, cmd)),
-                Turn::Next(bound) | Turn::Last(bound, _) | Turn::Data(bound) => {
+                Turn::Next(bound) | Turn::Last(bound) | Turn::Data(bound) => {
                     let late = Some(deadline_from_now(bound / 10));
                     if self.binding.readback_owed.swap(true, Ordering::Relaxed) {
                         let op = server.register_ioid_in_turn(sid, cmd, None);

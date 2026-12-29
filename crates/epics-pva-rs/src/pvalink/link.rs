@@ -333,7 +333,9 @@ impl Connection {
         let sending = if defer {
             Sendings::default()
         } else {
-            self.start(&mut out, !self.is_up())
+            let sending = self.start(&mut out, !self.is_up());
+            out.newer_waits();
+            sending
         };
         Ok(Written { sending, waited })
     }
@@ -375,7 +377,7 @@ impl Connection {
         if out.put.is_none() && out.going().next().is_some() {
             return self.start(out, false);
         }
-        out.tell(PutState::Sending);
+        out.tell();
         self.left(out)
     }
 
@@ -489,6 +491,18 @@ impl Connection {
         })
     }
 
+    /// A newer write waited its time for the answer to the request of `asked`:
+    /// `op`'s put asks anew if that is still out and the channel's newest. An
+    /// older one is given up on the newer's answer ([`Self::build`]). Its place
+    /// is still right, so [`Self::goes_on`] would keep the op. Every new op, of
+    /// whichever reason, is [`Self::begin`]'s, under the lock that ends the old.
+    fn overdue(self: &Arc<Self>, op: &Arc<ChannelPut>, asked: task::Instant) -> Option<Sending> {
+        let mut out = self.outbox.lock();
+        let second = out.second.is_some();
+        let is_newest = out.slot(second).is_some_and(|slot| slot.is_of(op));
+        (is_newest && op.owed.asked() == Some(asked)).then(|| self.begin(&mut out, second))?
+    }
+
     /// `op` asks for its readback, which has what every reply before it told
     /// of. Nothing that waits for the outbox to change waits for this.
     fn reads(&self, op: &Arc<ChannelPut>) {
@@ -505,7 +519,7 @@ impl Connection {
     /// op ends there, this one takes its writes, and the second's go by a new
     /// one. If this one did not ask for what those need, a new op for them
     /// could be behind the second's new one, and so on for ever: it waits for
-    /// the first's to go, and if that takes too long the two are one put.
+    /// the first's to go, and once that holds it no longer the two are one put.
     fn build<P: PutWire>(
         self: &Arc<Self>,
         op: &Arc<ChannelPut>,
@@ -833,6 +847,8 @@ trait PutClient: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Op, PutEnd>> + Send;
     /// [`send_put`] of `next`, in a task of its own.
     fn spawn_next(&self, pv: &str, next: Sending);
+    /// [`PvaClient::op_timeout`].
+    fn timeout(&self) -> Duration;
 }
 
 impl PutClient for PvaClient {
@@ -855,6 +871,10 @@ impl PutClient for PvaClient {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("a channel put runs on the IOC's reactor");
         spawn_put(&reactor, self, pv, [Some(next), None]);
+    }
+
+    fn timeout(&self) -> Duration {
+        self.op_timeout()
     }
 }
 
@@ -1735,12 +1755,11 @@ impl Outbox {
 
     /// The one owner of when there is a second put: whether that changed.
     fn arrange(&mut self) -> bool {
-        let Some(second) = &self.second else {
+        if self.second.is_none() {
             return false;
-        };
+        }
         if self.writes.values().all(|w| w.next.is_none()) {
-            second.end();
-            self.second = None;
+            self.end_second();
         } else if self.put.is_none() || self.going().next().is_none() {
             self.promote();
         } else {
@@ -1761,9 +1780,28 @@ impl Outbox {
         self.renumber(false);
     }
 
-    fn tell(&self, state: PutState) {
+    /// The first is the channel's newest put again, and looks what waits for it.
+    fn end_second(&mut self) {
+        if let Some(second) = self.second.take() {
+            second.end();
+            self.tell();
+        }
+    }
+
+    /// The puts look again.
+    fn tell(&self) {
         for slot in self.put.iter().chain(&self.second) {
-            slot.op.state.send_replace(state);
+            slot.op.state.send_modify(|_| {});
+        }
+    }
+
+    /// A write came: it is newer than what the channel's puts have asked.
+    fn newer_waits(&self) {
+        for slot in self.put.iter().chain(&self.second) {
+            if let Some(asked) = slot.op.owed.asked() {
+                let waits = PutState::NewerWaits(asked);
+                (slot.op.state).send_if_modified(|s| std::mem::replace(s, waits) != waits);
+            }
         }
     }
 
@@ -1952,9 +1990,7 @@ impl Outbox {
             }
         }
         self.writes.retain(|_, w| !w.is_empty());
-        if let Some(second) = self.second.take() {
-            second.end();
-        }
+        self.end_second();
         left
     }
 
@@ -2292,7 +2328,7 @@ impl Outbox {
     /// The monitor saw the channel's connection lost: the one transition
     /// that keeps its put. A `retry` link's writes stay, a forward that has
     /// gone out until its op ends ([`Connection::lost`]), and a put owing one
-    /// goes out again on the next circuit ([`PutState::Kept`]); any other
+    /// goes out again on the next circuit; any other
     /// write is dropped, its writer's wait with it, and [`Connection::left`]
     /// ends a put left owing nothing, pvxs's `onDisconnect` and
     /// `op_put.reset()`
@@ -2303,7 +2339,7 @@ impl Outbox {
         self.drop_writes(pv_name, |w, _| !w.put.retry);
         self.regroup();
         if self.owes() {
-            self.tell(PutState::Kept);
+            self.tell();
         }
     }
 
@@ -2617,25 +2653,15 @@ struct ChannelPut {
     owed: OwedPut,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum PutState {
     #[default]
     Sending,
-    /// A lost connection kept it for its `retry` writes.
-    Kept,
+    /// A newer write waits for the answer to its request of then.
+    NewerWaits(task::Instant),
     /// No longer the channel's: replaced, done, or cancelled by a lost
     /// connection, a leaving link, its channel or its sender dropping.
     Ended,
-}
-
-impl ChannelPut {
-    async fn ended(&self) {
-        let _ = self
-            .state
-            .subscribe()
-            .wait_for(|s| matches!(s, PutState::Ended))
-            .await;
-    }
 }
 
 /// `e` again for another waiter: its variant and text.
@@ -2697,7 +2723,7 @@ async fn send_put<C: PutClient>(
         // the attempt, which destroys its op on the wire.
         let attempt = tokio::select! {
             biased;
-            () = sending.op.ended() => return,
+            () = ended(client, pv_name, &sending) => return,
             attempt = put_once(client, pv_name, &sending, &mut claimed) => attempt,
         };
         match attempt {
@@ -2723,6 +2749,28 @@ async fn send_put<C: PutClient>(
     };
     let next = sending.channel.land(&sending.op, landing, pv_name);
     spawn_nexts(client, pv_name, next);
+}
+
+/// The put's end, which it brings about itself when the server owes its request
+/// an answer for longer than an op may take and a newer write waits for that.
+async fn ended(client: &impl PutClient, pv_name: &str, sending: &Sending) {
+    let mut state = sending.op.state.subscribe();
+    loop {
+        let now = *state.borrow_and_update();
+        match now {
+            PutState::Ended => return,
+            PutState::NewerWaits(asked) => {
+                let until = OwedPut::held_until(asked, client.timeout());
+                if task::timeout_at(until, state.changed()).await.is_ok() {
+                    continue;
+                }
+                let anew = sending.channel.overdue(&sending.op, asked);
+                spawn_nexts(client, pv_name, [anew]);
+            }
+            PutState::Sending => {}
+        }
+        let _ = state.changed().await;
+    }
 }
 
 fn spawn_nexts<const N: usize>(client: &impl PutClient, pv_name: &str, next: [Option<Sending>; N]) {

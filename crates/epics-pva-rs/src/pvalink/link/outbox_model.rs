@@ -259,6 +259,8 @@ struct Model {
     ended: bool,
     alive: Vec<bool>,
     written: u64,
+    /// How many writes there were at the last that started a put.
+    started: u64,
     built: u64,
     /// The puts that asked again for a readback older than those.
     older: usize,
@@ -291,6 +293,12 @@ struct MPut {
     /// No newer write joins it: it asked again for an older readback, or began
     /// behind such a one.
     is_closed: bool,
+    /// How many writes there were when it asked what it waits for an answer to.
+    asked: Option<u64>,
+    /// One that starts a put came since.
+    newer_waits: bool,
+    /// The client's timeout passed for that answer.
+    is_overdue: bool,
 }
 
 #[derive(Clone)]
@@ -603,6 +611,24 @@ impl Model {
         .collect()
     }
 
+    /// `op` waits for an answer it asked for with `asked` writes made, or for
+    /// none.
+    fn waits_for(&mut self, op: usize, asked: Option<u64>) {
+        if let Some(second) = self.is_second(op) {
+            let put = self.slot(second).as_mut().unwrap();
+            (put.asked, put.newer_waits, put.is_overdue) = (asked, false, false);
+        }
+    }
+
+    /// The channel's newest put asks anew if `op` is that, its answer overdue
+    /// and a newer write there.
+    fn overdue(&mut self, op: usize) -> Option<usize> {
+        let second = self.second.is_some();
+        let put = self.slot(second).as_ref()?;
+        let is_due = put.op == op && put.newer_waits && put.is_overdue;
+        is_due.then(|| self.begin(second))?
+    }
+
     fn queue_staged(&mut self, away: bool) {
         let writes_again =
             |l: &MLink| l.staged.is_some() && matches!(l.taken, Some((_, State::Queued)));
@@ -708,6 +734,9 @@ impl Model {
             answered: BTreeMap::new(),
             asked_for: Vec::new(),
             is_closed,
+            asked: None,
+            newer_waits: false,
+            is_overdue: false,
         });
         Some(op)
     }
@@ -788,6 +817,12 @@ impl Model {
             true => Vec::new(),
             false => self.start(!self.up),
         };
+        if !defer {
+            self.started = self.written;
+            for put in self.put.iter_mut().chain(&mut self.second) {
+                put.newer_waits = put.asked.is_some();
+            }
+        }
         Ok((ops, waiter))
     }
 
@@ -1135,6 +1170,7 @@ impl Model {
         if let Some(second) = self.is_second(op) {
             self.slot(second).as_mut().unwrap().answered.clear();
         }
+        self.waits_for(op, Some(self.written));
     }
 
     /// The channel's put fails before its DATA: the waits of the writes of
@@ -1695,6 +1731,8 @@ enum Held {
 /// What an op did in its task's poll.
 enum Event {
     Began(Asked),
+    /// Its INIT goes out.
+    Asks(u32),
     /// It asks for its readback.
     Reads,
     /// Its INIT or readback failed with its binding.
@@ -1733,10 +1771,9 @@ struct World {
     bindings: Vec<Binding>,
     /// Those of the INITs waiting for a binding.
     waiting: Vec<Waker>,
-    /// The channel's put has a place ahead of the second's, the second waited
-    /// long enough for one it may not pass, and who waits for either.
+    /// The channel's put has a place ahead of the second's, and who waits for
+    /// that or for one it may not pass.
     ahead: bool,
-    late: bool,
     gone: Vec<Arc<Notify>>,
     ops: BTreeMap<u32, ClientOp>,
     ioid: u32,
@@ -1791,9 +1828,9 @@ impl World {
         on.shut || !on.alive.load(Ordering::SeqCst)
     }
 
-    /// Whether the second put waits for the channel's.
+    /// Whether the second put waits for the channel's while that holds it.
     fn waits(&self, passes: bool) -> bool {
-        self.ahead || !passes && !self.late
+        self.ahead || !passes
     }
 
     fn wake_waiting(&mut self) {
@@ -1944,7 +1981,7 @@ impl PutClient for Client {
         &self,
         _pv: &str,
         asked: Asked,
-        _owed: &OwedPut,
+        owed: &OwedPut,
         _claimed: Option<()>,
         reads: impl FnOnce() + Send,
     ) -> Result<ReadOp, PutEnd> {
@@ -1975,6 +2012,8 @@ impl PutClient for Client {
             };
             world.ops.insert(op, client);
             (world.bindings[binding].to_server).push_back(Msg::Init(op));
+            world.events.push(Event::Asks(op));
+            owed.asks(Some(in_a_day()));
             Hold {
                 world: self.0.clone(),
                 op,
@@ -1982,6 +2021,7 @@ impl PutClient for Client {
         };
         let mut read = hold.reply().await;
         if let Some(Reply::Read(Ok(None))) = read {
+            owed.asks(Some(in_a_day()));
             reads();
             {
                 let mut world = self.0.lock();
@@ -1990,6 +2030,7 @@ impl PutClient for Client {
             }
             read = hold.reply().await;
         }
+        owed.asks(None);
         let mut world = self.0.lock();
         let present = match read {
             Some(Reply::Read(Ok(present))) => present.expect("a readback"),
@@ -2023,6 +2064,11 @@ impl PutClient for Client {
 
     fn spawn_next(&self, _pv: &str, next: Sending) {
         self.0.lock().events.push(Event::Spawned(next));
+    }
+
+    /// Over when the driver says that what an op asked was asked a timeout ago.
+    fn timeout(&self) -> Duration {
+        Duration::ZERO
     }
 }
 
@@ -2107,16 +2153,16 @@ impl PutWire for ReadOp {
 
     fn is_behind(
         &mut self,
-        _: &OwedPut,
+        first: &OwedPut,
         passes: bool,
         gone: &Arc<Notify>,
     ) -> Option<task::Instant> {
         let mut world = self.hold.world.lock();
-        let waits = world.waits(passes);
+        let waits = world.waits(passes) && first.holds(Duration::ZERO).is_some();
         world.events.push(Event::Behind(waits));
         waits.then(|| {
             world.gone.push(gone.clone());
-            task::deadline_from_now(Duration::from_secs(24 * 3600))
+            in_a_day()
         })
     }
 
@@ -2157,6 +2203,11 @@ fn outcome_of(r: &PvaResult<()>) -> Outcome {
     }
 }
 
+/// Past every run's end.
+fn in_a_day() -> task::Instant {
+    task::deadline_from_now(Duration::from_secs(24 * 3600))
+}
+
 struct Woken(AtomicBool);
 
 impl Wake for Woken {
@@ -2193,6 +2244,8 @@ struct Task {
     run: Pin<Box<dyn Future<Output = ()>>>,
     woken: Arc<Woken>,
     phase: Phase,
+    /// The INIT of what it asked, once it is out.
+    init: Option<u32>,
     /// What it asked, on which binding, and its readback.
     read: Option<(Asked, usize, Values)>,
 }
@@ -2231,11 +2284,12 @@ enum Step {
     Race,
     Pass,
     Elsewhere,
+    Overdue,
 }
 
 /// How often each step comes: what goes wrong does so in some runs only, or
 /// few DATAs are ever sent.
-fn weights(rng: &mut Rng) -> [(Step, usize); 23] {
+fn weights(rng: &mut Rng) -> [(Step, usize); 24] {
     let mut up_to = |most: usize| rng.below(most + 1);
     [
         (Step::Write, 4 + 4 * up_to(3)),
@@ -2261,6 +2315,7 @@ fn weights(rng: &mut Rng) -> [(Step, usize); 23] {
         (Step::Race, up_to(2)),
         (Step::Pass, 6),
         (Step::Elsewhere, 6 * up_to(2)),
+        (Step::Overdue, 3 * up_to(2)),
     ]
 }
 
@@ -2317,7 +2372,7 @@ struct Driver {
     channel: Arc<Connection>,
     world: Shared,
     model: Model,
-    weights: [(Step, usize); 23],
+    weights: [(Step, usize); 24],
     /// The options of every link's writes, or each write its own.
     proc: Option<ProcMode>,
     /// How many writes in five wait.
@@ -2340,6 +2395,11 @@ struct Driver {
     told: BTreeSet<(usize, &'static str, u64)>,
     /// Every DATA sent.
     sent: BTreeMap<u64, MData>,
+    /// Of each write only stored that waited for an answer as another channel
+    /// wrote, the newest INIT out then: that channel's went behind it. And all
+    /// its put held: once one leaves, the put may ask anew. Forgotten when the
+    /// connection is lost, as what it owes is sent again.
+    written_first: BTreeMap<u64, (u32, Vec<u64>)>,
     trace: Vec<String>,
 }
 
@@ -2371,7 +2431,6 @@ impl Driver {
             bindings: Vec::new(),
             waiting: Vec::new(),
             ahead: rng.one_in(2),
-            late: false,
             gone: Vec::new(),
             ops: BTreeMap::new(),
             ioid: 0,
@@ -2405,6 +2464,7 @@ impl Driver {
             answers: BTreeMap::new(),
             told: BTreeSet::new(),
             sent: BTreeMap::new(),
+            written_first: BTreeMap::new(),
             trace: Vec::new(),
         }
     }
@@ -2452,6 +2512,7 @@ impl Driver {
                 run: Box::pin(async move { send_put(&client, "PV", sending, None).await }),
                 woken: Arc::new(Woken(AtomicBool::new(true))),
                 phase: Phase::Idle,
+                init: None,
                 read: None,
             });
         }
@@ -2477,11 +2538,19 @@ impl Driver {
         let events = std::mem::take(&mut self.world.lock().events);
         let mut events = events.into_iter().peekable();
         self.model.arrange();
+        if let Some(anew) = self.model.overdue(op) {
+            self.trace.push("  asks anew".into());
+            self.written_first.clear();
+            self.spawned(started(&mut events), vec![anew], "overdue");
+        }
         let mut phase = self.tasks[i].phase;
         if phase == Phase::Waits {
             phase = self.builds(i, &mut events);
         }
         while let Some(event) = events.next() {
+            if matches!(event, Event::Lost | Event::Refused(_) | Event::Read { .. }) {
+                self.model.waits_for(op, None);
+            }
             match event {
                 Event::Began(asked) => {
                     self.trace.push(format!("  asks {asked:?}"));
@@ -2490,6 +2559,11 @@ impl Driver {
                         format!("op {op}: real request {asked:?}, model {model:?}")
                     });
                     phase = Phase::Initing;
+                    self.tasks[i].init = None;
+                }
+                Event::Asks(init) => {
+                    self.tasks[i].init = Some(init);
+                    self.model.waits_for(op, Some(self.model.written));
                 }
                 Event::Reads => {
                     self.trace.push("  asks for its readback".into());
@@ -2497,10 +2571,12 @@ impl Driver {
                 }
                 Event::Lost => {
                     self.trace.push("  its INIT is lost".into());
+                    self.written_first.clear();
                     phase = Phase::Idle;
                 }
                 Event::Refused(why) => {
                     self.trace.push(format!("  {why:?}"));
+                    self.written_first.clear();
                     let model = self.model.land(op, why, false);
                     self.spawned(started(&mut events), model, "INIT refused");
                     phase = Phase::Idle;
@@ -2518,7 +2594,10 @@ impl Driver {
                     self.trace.push(format!("  DATA {at}: {answer:?}"));
                     let model = match answer {
                         Some(outcome) => self.model.land(op, outcome, true),
-                        None if self.model.owed(at) => self.model.lost(at),
+                        None if self.model.owed(at) => {
+                            self.written_first.clear();
+                            self.model.lost(at)
+                        }
                         // What it sent went again with the DATA that ended it.
                         None => Vec::new(),
                     };
@@ -2542,6 +2621,13 @@ impl Driver {
         }
     }
 
+    /// Whether the second put waits for the channel's, however often it began
+    /// anew since that one asked.
+    fn waits(&self, passes: bool) -> bool {
+        let first = self.model.put.as_ref();
+        self.world.lock().waits(passes) && first.is_none_or(|first| !first.is_overdue)
+    }
+
     /// The task's op builds its DATA of its readback, or waits to.
     fn builds(&mut self, i: usize, events: &mut Events) -> Phase {
         let op = self.tasks[i].op;
@@ -2550,9 +2636,12 @@ impl Driver {
             return Phase::Idle;
         };
         if second && self.model.alive[binding] {
-            let waits = self.world.lock().waits(self.model.passes(asked));
+            let waits = self.waits(self.model.passes(asked));
             match events.next() {
-                Some(Event::Behind(false)) if !waits => self.trace.push("  goes first".into()),
+                Some(Event::Behind(false)) if !waits => {
+                    self.trace.push("  goes first".into());
+                    self.written_first.clear();
+                }
                 Some(Event::Behind(true)) if waits => {
                     self.trace.push("  waits".into());
                     self.tasks[i].read = Some((asked, binding, present));
@@ -2573,6 +2662,9 @@ impl Driver {
             superseded,
         } = built
         else {
+            // It may ask anew: for more than it asked before, or of a target
+            // that has a newer value.
+            self.written_first.clear();
             self.spawned(started(events), ops, "nothing built");
             return Phase::Idle;
         };
@@ -2599,6 +2691,7 @@ impl Driver {
             });
         }
         self.check_ends(at, &superseded);
+        self.check_first(at);
         self.spawned(started(events), ops, "DATA sent");
         Phase::Sent(at)
     }
@@ -2635,6 +2728,22 @@ impl Driver {
             });
         }
         self.sent.insert(at, self.model.datas[&at].clone());
+    }
+
+    /// Another channel's write went behind the INITs out: no write that waited
+    /// with one of them is stored behind it.
+    fn check_first(&mut self, at: u64) {
+        let init = self.world.lock().data(at).op;
+        let carries = &self.model.datas[&at].carries;
+        for order in carries.iter().map(|c| c.order) {
+            let Some((last, held)) = self.written_first.remove(&order) else {
+                continue;
+            };
+            let left = (held.iter()).any(|held| carries.iter().all(|c| c.order != *held));
+            self.check(init <= last || left, || {
+                format!("write {order} goes by INIT {init}, behind another channel's {last}")
+            });
+        }
     }
 
     fn real_view(&self) -> BTreeMap<usize, View> {
@@ -2774,7 +2883,7 @@ impl Driver {
             if let Some(second) = &self.model.second {
                 let waits = (self.tasks.iter()).any(|t| {
                     let passes = (t.read.as_ref()).is_none_or(|(a, ..)| self.model.passes(*a));
-                    let waits = t.phase == Phase::Waits && self.world.lock().waits(passes);
+                    let waits = t.phase == Phase::Waits && self.waits(passes);
                     t.op == second.op && waits
                 });
                 self.check(waits || phase(second.op) == Some(Phase::Initing), || {
@@ -2790,6 +2899,18 @@ impl Driver {
             let kept = self.model.kept_back();
             self.check(kept.is_none() || self.model.aborted, || {
                 format!("{kept:?} is kept back behind no put")
+            });
+        }
+        // An older put's overdue request is given up on the newer's answer.
+        let newest = self.model.second.as_ref().or(self.model.put.as_ref());
+        if let Some(put) = newest.filter(|put| put.is_overdue) {
+            let mut left = [false, true].map(|second| self.model.going_of(second));
+            let going = left.iter_mut().flatten().map(|g| &g.w);
+            let started = Some(self.model.started);
+            let mut waiting = going.chain(self.model.kept_back());
+            let later = waiting.find(|w| Some(w.order) > put.asked && Some(w.order) <= started);
+            self.check(later.is_none(), || {
+                format!("{later:?} waits for what op {} asked before it", put.op)
             });
         }
         let mut replaced = 0;
@@ -3223,6 +3344,7 @@ impl Driver {
             return false;
         };
         self.trace.push(format!("binding {binding} ends"));
+        self.written_first.clear();
         self.model.alive[binding] = false;
         let unread = {
             let mut world = self.world.lock();
@@ -3281,6 +3403,7 @@ impl Driver {
             return false;
         }
         self.trace.push("monitor down".into());
+        self.written_first.clear();
         let real = self.channel.down("PV").expect("the channel was up");
         let model = self.model.down();
         self.spawned(real.into_iter().flatten(), model, "monitor down");
@@ -3289,6 +3412,7 @@ impl Driver {
 
     fn monitor_end(&mut self) {
         self.trace.push("monitor end".into());
+        self.written_first.clear();
         let real = self.channel.ended("PV");
         let model = self.model.end_monitor();
         self.spawned(real.into_iter().flatten(), model, "monitor end");
@@ -3297,6 +3421,7 @@ impl Driver {
     /// The task that watches the channel's server looks at it.
     fn lost_early(&mut self) {
         self.trace.push("server looked at".into());
+        self.written_first.clear();
         let found = self.model.found;
         let real = self.channel.lose_early("PV", || found);
         let model = self.model.lose_early();
@@ -3326,6 +3451,7 @@ impl Driver {
         let op = self.tasks[i].op;
         self.trace
             .push(format!("op {}: task dropped", self.tasks[i].op));
+        self.written_first.clear();
         drop(self.tasks.remove(i));
         self.model.drop_holder(op);
         true
@@ -3345,20 +3471,60 @@ impl Driver {
     fn leave(&mut self, link: usize) {
         self.links[link].here = false;
         self.trace.push(format!("detach link {link}"));
+        self.written_first.clear();
         let real = self.channel.detach(self.links[link].serial);
         let model = self.model.detach(link);
         self.spawned(real.into_iter().flatten(), model, "detach");
     }
 
-    /// Whether the channel's put has a place ahead of the second's.
-    fn is_ahead(&mut self, ahead: bool) {
-        self.stands(ahead, false);
+    /// The client's timeout passes for what one of the channel's puts asked.
+    fn overdue(&mut self, second: bool) -> bool {
+        let put = self.model.slot(second).as_mut();
+        let Some(put) = put.filter(|put| put.asked.is_some() && !put.is_overdue) else {
+            return false;
+        };
+        put.is_overdue = true;
+        self.trace.push(format!("op {} is overdue", put.op));
+        let op = &self.ops[put.op];
+        let asked = op.owed.asked().map(PutState::NewerWaits);
+        let now = task::Instant::now();
+        op.owed.asks(Some(now));
+        op.state.send_if_modified(|state| {
+            let waits = Some(*state) == asked;
+            if waits {
+                *state = PutState::NewerWaits(now);
+            }
+            waits
+        });
+        self.world.lock().wake_waiting();
+        true
     }
 
-    fn stands(&mut self, ahead: bool, late: bool) {
-        self.trace.push(format!("ahead {ahead}, late {late}"));
+    /// Another channel writes.
+    fn elsewhere(&mut self) {
+        self.trace.push("another channel writes".into());
+        WRITES.fetch_add(1, Ordering::Relaxed);
+        let last = self.world.lock().ioid;
+        for task in self.tasks.iter().filter(|_| self.model.up) {
+            let waits = matches!(task.phase, Phase::Initing | Phase::Waits);
+            let Some(second) = self.model.is_second(task.op).filter(|_| waits) else {
+                continue;
+            };
+            let going = self.model.going_of(second);
+            let held: Vec<_> = going.iter().map(|g| g.w.order).collect();
+            let stored = |g: &&MGoing| g.w.proc == ProcMode::Npp && !g.is_over();
+            for g in going.iter().filter(stored).filter(|_| task.init.is_some()) {
+                let first = (last, held.clone());
+                self.written_first.entry(g.w.order).or_insert(first);
+            }
+        }
+    }
+
+    /// Whether the channel's put has a place ahead of the second's.
+    fn is_ahead(&mut self, ahead: bool) {
+        self.trace.push(format!("ahead {ahead}"));
         let mut world = self.world.lock();
-        (world.ahead, world.late) = (ahead, late);
+        world.ahead = ahead;
         if !ahead {
             world.wake_waiting();
         }
@@ -3427,14 +3593,14 @@ impl Driver {
                 }
                 Step::Pass => {
                     let ahead = self.world.lock().ahead;
-                    self.stands(!ahead, ahead && rng.one_in(2));
+                    self.is_ahead(!ahead);
                     true
                 }
                 Step::Elsewhere => {
-                    self.trace.push("another channel writes".into());
-                    WRITES.fetch_add(1, Ordering::Relaxed);
+                    self.elsewhere();
                     true
                 }
+                Step::Overdue => self.overdue(rng.one_in(2)),
             };
             if done {
                 break;
@@ -3736,6 +3902,63 @@ fn a_second_put_whose_circuit_ends_asks_again() {
         driver.loses();
         driver.drain(&mut Rng(0));
     }
+}
+
+/// A write only stored goes ahead of one another channel makes after it,
+/// whatever joins it since.
+#[test]
+fn a_write_that_joins_leaves_a_stored_one_its_place() {
+    let mut driver = Driver::scripted();
+    let stores = |field| a_write(field, Some("1".into()), ProcMode::Npp, true);
+    driver.writes_so(stores("value"), false, false);
+    driver.poll(driver.holder_task());
+    driver.elsewhere();
+    driver.writes_so(stores("control"), false, false);
+    while driver.sent.is_empty() {
+        while driver.run_one(&mut Rng(0)) {}
+        while driver.read(&mut Rng(0)) {}
+        while !driver.world.lock().reading.is_empty() {
+            driver.answer_read(0, None);
+        }
+        while driver.deliver() {}
+    }
+    driver.drain(&mut Rng(0));
+}
+
+/// The server never answers the channel's put. The second, which does not ask
+/// for what that one's writes need, waits for it until its request is overdue,
+/// and so does no op a newer write has the second begin anew.
+#[test]
+fn no_newer_write_waits_anew_for_a_put_the_server_does_not_answer() {
+    let mut driver = Driver::scripted();
+    let stores = |value: &str| a_write("value", Some(value.into()), ProcMode::Npp, true);
+    let link = driver.writes_so(stores("1"), false, false);
+    driver.poll(driver.holder_task());
+    while driver.read(&mut Rng(0)) {}
+    let lost = driver.world.lock().reading.remove(0);
+    driver.put(link, stores("2"), false, false);
+    let answers = |driver: &mut Driver| {
+        for _ in ["INIT", "readback"] {
+            while driver.run_one(&mut Rng(0)) {}
+            while driver.read(&mut Rng(0)) {}
+            while !driver.world.lock().reading.is_empty() {
+                driver.answer_read(0, None);
+            }
+            while driver.deliver() {}
+        }
+        while driver.run_one(&mut Rng(0)) {}
+    };
+    let processed = |value: &str| a_write("control", Some(value.into()), ProcMode::Pp, true);
+    let link = driver.writes_so(processed("3"), false, false);
+    answers(&mut driver);
+    assert_eq!(driver.world.lock().datas.len(), 0, "the second waits");
+    driver.put(link, processed("4"), false, false);
+    assert!(driver.overdue(false));
+    answers(&mut driver);
+    while driver.read(&mut Rng(0)) {}
+    assert_eq!(driver.world.lock().datas.len(), 1, "one put of both");
+    driver.world.lock().reading.push(lost);
+    driver.drain(&mut Rng(0));
 }
 
 /// Links that write in turn, one each tick, each `rounds` times: the most ticks

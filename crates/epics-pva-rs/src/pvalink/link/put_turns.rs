@@ -266,6 +266,16 @@ impl Server {
         within("request", self.requests.recv()).await.unwrap()
     }
 
+    /// The next request that ends no op.
+    async fn read_live(&mut self) -> Request {
+        loop {
+            let request = self.read().await;
+            if request.step != Step::Destroy {
+                return request;
+            }
+        }
+    }
+
     /// The next requests, which must be `expected`.
     #[track_caller]
     fn read_of<const N: usize>(
@@ -2091,6 +2101,27 @@ async fn a_second_put_read_back_before_the_first_stays_behind_it() {
     assert_eq!(datas(&mut bench).await, [(A, 1.0), (A, 2.0)]);
 }
 
+/// Another channel's newer DATA waits in line behind the two.
+#[epics_macros_rs::epics_test]
+async fn a_second_put_keeps_its_place_while_it_waits_for_the_first_to_go() {
+    let mut bench = up(2, NEVER).await;
+    let [mut first, mut second] = two_puts(&bench);
+    let mut other = bench.start(B);
+    for step in [Step::Init, Step::Get] {
+        let puts = [(A, &mut first), (A, &mut second), (B, &mut other)];
+        bench.step(step, puts).await;
+    }
+    for put in [&mut other, &mut second] {
+        put.woken().await;
+        put.run();
+    }
+    for put in [first, second, other] {
+        put.let_go();
+    }
+    let sent = datas(&mut bench).await;
+    assert_eq!(sent, [(A, 1.0), (A, 2.0), (B, 5.0)]);
+}
+
 /// Its own place holds other puts back, which an unanswered request must not.
 #[epics_macros_rs::epics_test]
 async fn a_second_put_waits_for_the_firsts_request_to_go_and_not_for_its_answer() {
@@ -2205,6 +2236,189 @@ async fn a_second_put_of_another_kind_waits_for_the_first() {
         };
         let newest = (A, Step::Data, false);
         assert_eq!(sent, [(B, Step::Data, false), (A, end, true), newest]);
+    }
+}
+
+const STORED: [fn() -> StagedPut; 3] = [
+    || valued(1, ProcMode::Npp),
+    || valued(2, ProcMode::Npp),
+    || valued(3, ProcMode::Npp),
+];
+
+/// The request the server does not answer, and of how many puts of the channel.
+const OWES: [(Step, usize); 4] = [
+    (Step::Init, 1),
+    (Step::Init, 2),
+    (Step::Get, 1),
+    (Step::Get, 2),
+];
+
+/// The puts, their results and what the server owes them. The first link writes
+/// again for the second put; the other's write is the last and joins.
+async fn owes_answers(
+    links: &[LinkRef<'_>],
+    lost: Step,
+    puts: usize,
+) -> (Bench, Vec<oneshot::Receiver<Told>>, Vec<Request>) {
+    let mut bench = up(1, Duration::from_millis(50)).await;
+    let mut results = Vec::new();
+    let mut owed = Vec::new();
+    for staged in &STORED[..puts] {
+        for put in bench.write(links, &[(0, A, *staged)], true) {
+            results.push(put.let_go());
+        }
+        owed.extend(bench.server.read_of([(A, Step::Init)]).await);
+    }
+    if lost == Step::Get {
+        owed.iter().for_each(|init| bench.server.answer(init));
+        for owes in &mut owed {
+            [*owes] = bench.server.read_of([(A, Step::Get)]).await;
+        }
+    }
+    assert!(bench.write(links, &[(1, A, STORED[2])], true).is_empty());
+    (bench, results, owed)
+}
+
+#[test]
+fn a_request_holds_what_is_behind_it_until_it_is_the_timeout_old() {
+    let asked = task::Instant::now();
+    let owed = OwedPut::new(1);
+    owed.asks(Some(asked));
+    let lasts = |timeout| owed.holds(timeout).map(|until| until - asked);
+    assert_eq!(lasts(NEVER), Some(NEVER));
+    assert_eq!(lasts(Duration::ZERO), None);
+}
+
+/// The server answers no INIT, or no readback, of the channel's one put or of
+/// its two: the last write goes out once the client's timeout is over, though
+/// none follows it, where pvxs's `put()` begins a new op with each.
+#[epics_macros_rs::epics_test]
+async fn a_write_waits_for_no_put_the_server_does_not_answer() {
+    for (lost, puts) in OWES {
+        let links = [new_link(), new_link()];
+        let (mut bench, results, owed) = owes_answers(&links, lost, puts).await;
+        let mut newest = 0.0;
+        while newest < 3.0 {
+            let request = bench.server.read_live().await;
+            let is_new = owed.iter().all(|owes| owes.ioid != request.ioid);
+            assert!(is_new, "{lost:?} of {puts}: a put given up");
+            bench.server.answer(&request);
+            if request.step == Step::Data {
+                assert!(request.values[0] > newest, "{lost:?} of {puts}: older");
+                newest = request.values[0];
+            }
+        }
+        owes_nothing(&bench, A).await;
+        drop(results);
+    }
+}
+
+/// The server answers no INIT, or no readback, of a write only stored: that
+/// write goes out once its request is the client's timeout old, however often
+/// a newer one begins the channel's second put anew.
+#[epics_macros_rs::epics_test]
+async fn a_put_the_server_does_not_answer_is_left_while_writes_go_on() {
+    for lost in [Step::Init, Step::Get] {
+        let mut bench = up(1, Duration::from_millis(50)).await;
+        let links = [new_link(), new_link()];
+        let store = |bench: &mut Bench, value: fn() -> StagedPut| {
+            let link = Writer::Link(links[0]);
+            bench.hand_over(A, link, "b", value(), false).unwrap()
+        };
+        let stored = store(&mut bench, STORED[0]).let_go();
+        let [init] = bench.server.read_of([(A, Step::Init)]).await;
+        if lost == Step::Get {
+            bench.server.answer(&init);
+            bench.server.read_of([(A, Step::Get)]).await;
+        }
+        let mut second = store(&mut bench, STORED[1]);
+        let data = within("the DATA while the writes go on", async {
+            loop {
+                let written = bench.write(&links, &[(1, A, || valued(3, ProcMode::Pp))], true);
+                second = written.into_iter().next().unwrap();
+                for step in [Step::Init, Step::Get] {
+                    second.ask().await;
+                    let request = bench.server.read_live().await;
+                    assert_eq!(request.step, step, "{lost:?}");
+                    bench.server.answer(&request);
+                }
+                second.woken().await;
+                let made = REQUESTS_MADE.get();
+                second.run();
+                if REQUESTS_MADE.get() > made {
+                    break bench.server.read_live().await;
+                }
+            }
+        });
+        let data = data.await;
+        assert_eq!((data.step, data.values), (Step::Data, [3.0, 2.0, 0.0]));
+        bench.server.answer(&data);
+        second.over().await;
+        owes_nothing(&bench, A).await;
+        drop(stored);
+    }
+}
+
+/// The newer write leaves with its link while the put's answer is still out:
+/// the put asks anew once, and what it carries goes once.
+#[epics_macros_rs::epics_test]
+async fn a_put_asks_anew_once_for_a_write_whose_link_left() {
+    for (lost, puts) in OWES {
+        let links = [new_link(), new_link()];
+        let (mut bench, mut results, owed) = owes_answers(&links, lost, puts).await;
+        bench.links[A].detach(links[1].serial(), &crate::test_reactor());
+        let mut asked = 0;
+        let mut stored = Vec::new();
+        while stored.len() <= puts {
+            let request = bench.server.read_live().await;
+            bench.server.answer(&request);
+            if request.step == Step::Init {
+                asked += 1;
+                // Of the put given up, late.
+                bench.server.answer(&owed[puts - 1]);
+            }
+            if request.step == Step::Data {
+                stored.push(request.values[0] as usize);
+                if stored.len() == puts {
+                    owes_nothing(&bench, A).await;
+                    for put in bench.write(&links, &[(0, A, STORED[puts])], true) {
+                        results.push(put.let_go());
+                    }
+                }
+            }
+        }
+        let each_once: Vec<_> = (1..=puts + 1).collect();
+        assert_eq!((stored, asked), (each_once, puts + 1), "{lost:?} of {puts}");
+        drop(results);
+    }
+}
+
+/// Its request is its place among the channels' puts: B is processed after A
+/// has the first of its values, also when more join that.
+#[epics_macros_rs::epics_test]
+async fn a_put_that_others_join_keeps_its_place_before_another_channels() {
+    for asked in [Step::Init, Step::Get] {
+        let mut bench = up(2, NEVER).await;
+        let links = [(); 3].map(|()| new_link());
+        let writes: [Written; 2] = [(0, A, STORED[0]), FORWARD];
+        let mut results = Vec::new();
+        for put in bench.write(&links, &writes, true) {
+            results.push(put.let_go());
+        }
+        let mut out = bench
+            .server
+            .read_of([(A, Step::Init), (B, Step::Init)])
+            .await;
+        if asked == Step::Get {
+            bench.server.answer(&out[0]);
+            [out[0]] = bench.server.read_of([(A, Step::Get)]).await;
+        }
+        let joins: Written = (2, A, STORED[1]);
+        assert!(bench.write(&links, &[joins], true).is_empty(), "{asked:?}");
+        out.iter().for_each(|request| bench.server.answer(request));
+        let sent: [_; 2] = datas(&mut bench).await;
+        assert_eq!(sent.map(|(pv, _)| pv), [A, B], "{asked:?}");
+        drop(results);
     }
 }
 

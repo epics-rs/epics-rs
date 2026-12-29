@@ -722,6 +722,10 @@ impl PutClient for OneInit {
     fn spawn_next(&self, _pv: &str, next: Sending) {
         *self.next.lock() = Some(next);
     }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(5)
+    }
 }
 
 /// A write staged behind a put goes out when the put's INIT shows that it has

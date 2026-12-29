@@ -24,7 +24,9 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
-use epics_base_rs::runtime::task::{Instant, Reactor, deadline_from_now, timeout_at};
+use epics_base_rs::runtime::task::{
+    Instant, Reactor, deadline_after, deadline_from_now, timeout_at,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -314,6 +316,9 @@ struct Link {
 pub(crate) struct OwedPut(
     parking_lot::Mutex<(Number, With)>,
     parking_lot::Mutex<Option<OpAt>>,
+    /// [`Self::asked`] of a test's op, which is on no circuit.
+    #[cfg(test)]
+    parking_lot::Mutex<Option<Instant>>,
 );
 
 /// An op's circuit and ioid.
@@ -337,7 +342,12 @@ impl OwedPut {
     /// ([`super::turns::next_order`]).
     pub(crate) fn new(order: u64) -> Self {
         let stands = (Number::of(order), With::None);
-        Self(parking_lot::Mutex::new(stands), Default::default())
+        Self(
+            parking_lot::Mutex::new(stands),
+            Default::default(),
+            #[cfg(test)]
+            Default::default(),
+        )
     }
 
     /// Each of its requests waits its turn for `bound` at most.
@@ -428,6 +438,39 @@ impl OwedPut {
         if let Some((server, ioid)) = op.and_then(|(on, ioid)| Some((on.upgrade()?, ioid))) {
             server.end_in_turn(ioid, ServerConn::cancel_op);
         }
+    }
+
+    /// [`ServerConn::asked`] of its op.
+    pub(crate) fn asked(&self) -> Option<Instant> {
+        #[cfg(test)]
+        if let Some(asked) = *self.2.lock() {
+            return Some(asked);
+        }
+        let (on, ioid) = self.1.lock().clone()?;
+        on.upgrade()?.asked(ioid)
+    }
+
+    /// Until when a request sent at `asked`, an INIT or a readback, holds what
+    /// stands behind it on its channel: the other put or, with none, a newer
+    /// write. It is the request's own time, as those that wait for its answer
+    /// are replaced by newer ones.
+    pub(crate) fn held_until(asked: Instant, timeout: std::time::Duration) -> Instant {
+        deadline_after(asked, timeout)
+    }
+
+    /// [`Self::held_until`] for its op, while that is to come. With no request
+    /// out there is none to count from yet: until one looks again.
+    pub(crate) fn holds(&self, timeout: std::time::Duration) -> Option<Instant> {
+        let Some(asked) = self.asked() else {
+            return Some(deadline_from_now(timeout));
+        };
+        let until = Self::held_until(asked, timeout);
+        (Instant::now() < until).then_some(until)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asks(&self, asked: Option<Instant>) {
+        *self.2.lock() = asked;
     }
 
     /// An op that has claimed its place keeps it.

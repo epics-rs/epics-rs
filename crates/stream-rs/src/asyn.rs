@@ -1921,10 +1921,10 @@ impl Inner {
             awaited: None,
             _landing: landing,
         };
-        if !data.is_empty() {
+        let cut_off = value.eom_reason.contains(EomReason::EOS);
+        if cut_off || !data.is_empty() {
             let port = &self.bound.get().expect("a live interface is bound").port;
             let user = self.user_on_port();
-            let cut_off = value.eom_reason.contains(EomReason::EOS);
             // Asked here, not where the callback runs: a read of another
             // client sets its own terminator for as long as it lasts.
             let deveos = || port.get_input_eos(&user).ok();
@@ -1996,16 +1996,18 @@ impl Inner {
             awaited
         });
         let buffer = &input.buffer[..input.received];
-        if let Some(eos) = input.terminator.take() {
+        let ends = input.end || input.terminator.is_some();
+        let read_more = if input.buffer.is_empty() && !(ends && client.hears_end()) {
+            awaited.into()
+        } else if let Some(eos) = input.terminator.take() {
             // We can't just append the terminator: first process the received
             // data, then add the terminator.
-            client.read_callback(StreamIoStatus::StreamIoSuccess, ReadInput::Bytes(buffer));
+            if !buffer.is_empty() {
+                client.read_callback(StreamIoStatus::StreamIoSuccess, ReadInput::Bytes(buffer));
+            }
             input.received = eos.len();
             input.buffer = eos.into();
             return true;
-        }
-        let read_more = if input.buffer.is_empty() {
-            awaited.into()
         } else {
             client.read_callback(
                 if input.end {
@@ -2640,6 +2642,7 @@ mod tests {
     use asyn_rs::error::AsynResult;
     use asyn_rs::interfaces::InterfaceMask;
     use asyn_rs::interpose::OctetReadResult;
+    use asyn_rs::interpose::eos::EosInterpose;
     use asyn_rs::manager::{PortManager, claim_port_driver};
     use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
     use asyn_rs::request::RequestResult;
@@ -2942,6 +2945,8 @@ mod tests {
         ends: Mutex<mpsc::Sender<StreamIoStatus>>,
         behind: Mutex<Vec<DriverCallback>>,
         keeps_old_input: bool,
+        hears_end: bool,
+        has_terminator: bool,
         /// Runs once as a driver's callback asks for the terminator.
         asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -2953,6 +2958,8 @@ mod tests {
                 ends: Mutex::new(ends),
                 behind: Mutex::default(),
                 keeps_old_input: false,
+                hears_end: false,
+                has_terminator: false,
                 asked: Mutex::default(),
             };
             (Arc::new(reads), ended)
@@ -2973,10 +2980,13 @@ mod tests {
         fn keeps_old_input(&self) -> bool {
             self.keeps_old_input
         }
+        fn hears_end(&self) -> bool {
+            self.hears_end
+        }
         fn in_terminator_defined(&self) -> bool {
             let asked = self.asked.lock().take();
             asked.into_iter().for_each(|asked| asked());
-            false
+            self.has_terminator
         }
         fn lock_callback(&self, _: StreamIoStatus) {}
         fn interrupt_accept(&self) -> bool {
@@ -3128,6 +3138,50 @@ mod tests {
         goes_on();
         let ends: Vec<_> = ended.try_iter().collect();
         assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
+    }
+
+    /// A callback of no byte is the end of the line begun, if the device tells
+    /// an end: a datagram of no byte does not. A record with a terminator of its
+    /// own gets that of the port, which the read has cut off.
+    #[test]
+    fn an_end_alone_is_told_of_a_line_begun() {
+        const PORT: &str = "END_ALONE";
+        let port = connected_port(PORT, |mut base| {
+            base.install_octet_interpose(Box::new(EosInterpose::default()));
+            Replies(base, b"7")
+        });
+        let user = AsynUser::new(0).with_addr(0);
+        port.set_input_eos_blocking(user, b"\n").unwrap();
+        let told = |hears_end, eom_reason, has_terminator| {
+            let (mut reads, ended) = Reads::new();
+            let record = Arc::get_mut(&mut reads).unwrap();
+            record.hears_end = hears_end;
+            record.has_terminator = has_terminator;
+            let client: Arc<dyn Client> = reads.clone();
+            let inner = Arc::new_cyclic(|me| {
+                Inner::new(me, Arc::downgrade(&client), "rec".into(), PORT.into())
+            });
+            assert!(inner.connect_to_bus(PORT, 0));
+            inner.intr_callback_octet(&InterruptValue {
+                value: ParamValue::Octet(b"".as_slice().into()),
+                eom_reason,
+                ..Default::default()
+            });
+            let behind = std::mem::take(&mut *reads.behind.lock());
+            for mut callback in behind {
+                while callback.run() {}
+            }
+            ended.try_iter().collect::<Vec<_>>()
+        };
+        for end in [EomReason::END, EomReason::EOS] {
+            assert_eq!(told(true, end, false), [StreamIoStatus::StreamIoEnd]);
+            assert_eq!(told(false, end, false), []);
+        }
+        let cut_off = told(true, EomReason::EOS, true);
+        assert_eq!(cut_off, [StreamIoStatus::StreamIoSuccess]);
+        for none in [EomReason::empty(), EomReason::CNT] {
+            assert_eq!(told(true, none, false), []);
+        }
     }
 
     /// A record that hears how its commands end.

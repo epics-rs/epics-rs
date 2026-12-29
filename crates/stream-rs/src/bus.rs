@@ -253,6 +253,11 @@ pub trait Client: Send + Sync {
     fn keeps_old_input(&self) -> bool {
         false
     }
+    /// The port called back with the end of a line and no byte: whether that is
+    /// input of the run.
+    fn hears_end(&self) -> bool {
+        false
+    }
     fn connect_callback(&self, _status: StreamIoStatus) {}
     /// `connectCallback()` for a connect the run did not ask for
     /// (AsynDriverInterface.cc:1283-1284), whether one is under way or not.

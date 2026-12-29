@@ -17,6 +17,7 @@ use stream_rs::protocol;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, event, ioc, ioc_on, octet, wait_until};
 use super::a_loss_of_input_waits_its_turn::{held, too_much};
+use super::a_reconnect_owes_an_init::silence;
 use super::common::{self, Core, MOCK};
 
 const RECORD: &str = r#"
@@ -53,6 +54,16 @@ async fn kept_then(terminator: &str, pieces: (usize, &'static str), go: impl Asy
 
 async fn ended_by(
     terminator: &str,
+    texts: [&'static str; 2],
+    refuse: impl FnOnce(&Ioc),
+    go: impl AsyncFnOnce(&Ioc),
+) {
+    ended_by_with(100000, terminator, texts, refuse, go).await;
+}
+
+async fn ended_by_with(
+    read_timeout: u32,
+    terminator: &str,
     [before, after]: [&'static str; 2],
     refuse: impl FnOnce(&Ioc),
     go: impl AsyncFnOnce(&Ioc),
@@ -62,7 +73,8 @@ async fn ended_by(
         true => ("OutTerminator = LF".into(), "event(4);"),
         false => (format!("Terminator = {terminator}"), ""),
     };
-    let protocol = format!("{ends}; ReadTimeout = 100000; p {{ event(4); in \"%d\"; {waits_on} }}");
+    let protocol =
+        format!("{ends}; ReadTimeout = {read_timeout}; p {{ event(4); in \"%d\"; {waits_on} }}");
     let ioc = ioc(&protocol, RECORD, false, |port| {
         if of_port {
             let eos = b"\n".into();
@@ -213,6 +225,21 @@ fn a_line_begun_behind_a_refused_terminator() {
 #[test]
 fn a_line_begun_behind_a_refused_terminator_of_the_port() {
     reads(OF_PORT, ["7\n1", "8\n"], piece("0\n2"), "28");
+}
+
+/// The cut line ended in the silence, as nothing names its end.
+#[test]
+fn a_line_begun_behind_a_cut_one_and_silence() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let refused = |ioc: &Ioc| {
+        piece("2")(ioc);
+        silence();
+        piece("3")(ioc);
+    };
+    let value = async |ioc: &Ioc| ioc.until("REC", "3").await;
+    test_block_on(ended_by_with(100, OF_PORT, ["7\n1", ""], refused, value));
 }
 
 /// The whole line before it is an input of its own.

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
+use asyn_rs::interpose::EomReason;
+use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
@@ -3358,7 +3360,11 @@ both_ends! {
 
 /// The owed `@init` is at its first event, behind the cycle of "0".
 fn at_an_owed_init(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
-    let run = format!("{SLOW} in \"%s\"; event(4) 100000;");
+    at_an_owed_init_with(ends, SLOW, init, go);
+}
+
+fn at_an_owed_init_with(ends: Ends, times: &str, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let run = format!("{times} in \"%s\"; event(4) 100000;");
     let init = format!("@init {{ event(4) 100000; {init} }}");
     behind_the_first(ends, &run, &init, async |ioc| {
         ioc.driver(reconnect);
@@ -3551,6 +3557,12 @@ fn a_line_begun_in_an_init_that_goes_on(ends: Ends) {
     goes_on_behind_a_line_begun(ends, "HELLO");
 }
 
+/// The read of an `in` brings no more than the end of the line begun.
+fn a_read_of_the_end_of_a_line_begun(ends: Ends) {
+    let pieces = "4\n5|\n|HELLO\n6\n";
+    gives(ends, "in \"HELLO\";", pieces, &["4", "5", "6"]);
+}
+
 /// The time of the line begun ends without an input, not with an empty one.
 #[test]
 fn a_line_begun_is_no_empty_answer() {
@@ -3578,11 +3590,11 @@ fn a_line_begun_with_no_reply_timeout() {
 }
 
 /// `H` has the bus as the `@init` is owed; `begin` comes before its output.
-fn begun_before_the_lock(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
+fn begun_before_the_lock(ends: Ends, times: &str, init: &str, go: impl AsyncFnOnce(&Ioc)) {
     let records = format!("{IO_INTR} {H}");
     let protocol = format!(
         "h {{ out \"H\"; event(5) 100000; }}
-         p {{ in \"%s\"; @init {{ out \"F\"; {init} }} }}"
+         p {{ {times} in \"%s\"; @init {{ out \"F\"; {init} }} }}"
     );
     with_lines_and(ends, &records, &protocol, async |ioc| {
         no_auto_connect(ioc);
@@ -3600,7 +3612,7 @@ fn begun_before_the_lock(ends: Ends, init: &str, go: impl AsyncFnOnce(&Ioc)) {
 }
 
 fn a_line_before_the_lock(ends: Ends) {
-    begun_before_the_lock(ends, "", async |ioc| {
+    begun_before_the_lock(ends, "", "", async |ioc| {
         piece(ioc, "\n");
         release(ioc);
     });
@@ -3634,7 +3646,7 @@ fn a_line_that_ends_before_the_lock(ends: Ends) {
 }
 
 fn a_line_that_ends_behind_the_output(ends: Ends) {
-    begun_before_the_lock(ends, "event(4) 100000;", async |ioc| {
+    begun_before_the_lock(ends, SLOW, "event(4) 100000;", async |ioc| {
         release(ioc);
         sent(ioc, "F H F");
         at_the_init(ioc);
@@ -3643,8 +3655,264 @@ fn a_line_that_ends_behind_the_output(ends: Ends) {
     });
 }
 
+/// `begun` comes before the output of the `@init`, `last` behind it: with an
+/// end of its own, which is no input of that and no part of the next line.
+fn ends_behind_the_output(
+    ends: Ends,
+    init: &str,
+    begun: impl FnOnce(&Ioc),
+    last: &[&'static str],
+    values: &[&str],
+) {
+    ends_behind_the_output_with(ends, SLOW, init, begun, last, values);
+}
+
+fn ends_behind_the_output_with(
+    ends: Ends,
+    times: &str,
+    init: &str,
+    begun: impl FnOnce(&Ioc),
+    last: &[&'static str],
+    values: &[&str],
+) {
+    let init = format!("out \"F\"; event(4) 100000; {init}");
+    at_an_owed_init_with(ends, times, &init, async |ioc| {
+        begun(ioc);
+        go_on(ioc);
+        sent(ioc, "QHELLO F F");
+        at_the_init(ioc);
+        pieces(ioc, last);
+        go_on(ioc);
+        shows_all(ioc, 2, values).await;
+    });
+}
+
+fn a_line_behind_one_that_ends_behind_the_output(ends: Ends) {
+    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
+    ends_behind_the_output(ends, "", begun, &["\n", "5\n"], &["3", "4", "5"]);
+}
+
+fn an_answer_behind_the_end_of_a_line_begun(ends: Ends) {
+    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
+    let last = ["\n", "HELLO\n", "5\n"];
+    ends_behind_the_output(ends, "in \"HELLO\";", begun, &last, &["3", "4", "5"]);
+}
+
+/// An end alone is no empty answer to what takes one.
+fn any_answer_behind_the_end_of_a_line_begun(ends: Ends) {
+    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
+    let last = ["\n", "HELLO\n", "5\n"];
+    ends_behind_the_output(ends, "in \"%*s\";", begun, &last, &["3", "4", "5"]);
+}
+
+fn any_answer_in_one_piece_with_the_end_of_a_line_begun(ends: Ends) {
+    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
+    let last = ["\nHELLO\n", "5\n"];
+    ends_behind_the_output(ends, "in \"%*s\";", begun, &last, &["3", "4", "5"]);
+}
+
+/// Lines that the port ends are lost all together, which leaves no line begun.
+#[test]
+fn a_line_behind_the_end_of_one_too_long() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let begun = |ioc: &Ioc| held(ioc, || ioc.driver(|port| too_much(port, "3\n4", "x")));
+    let values = ["3", "LOST", "5"];
+    ends_behind_the_output(Ends::OfProtocol, "", begun, &["\n", "5\n"], &values);
+}
+
+fn a_line_in_three_pieces_around_the_output(ends: Ends) {
+    let begun = |ioc: &Ioc| piece(ioc, "3\n4");
+    let last = ["5", "\n", "HELLO\n", "6\n"];
+    ends_behind_the_output(ends, "in \"HELLO\";", begun, &last, &["3", "45", "6"]);
+}
+
+/// With no line begun an end alone ends none: that before it has its own.
+fn an_end_behind_a_line_that_has_one(ends: Ends) {
+    let begun = |ioc: &Ioc| piece(ioc, "3\n4\n");
+    let values: &[&str] = match ends {
+        Ends::OfProtocol => &["3", "4", "", "5"],
+        Ends::OfPort => &["3", "4", "5"],
+    };
+    ends_behind_the_output(ends, "", begun, &["\n", "5\n"], values);
+}
+
+const SHORT: &str = "ReplyTimeout = 100000; ReadTimeout = 100;";
+
+/// The ReadTimeout of [`SHORT`] goes by with no input.
+pub(super) fn silence() {
+    silence_of(Duration::from_millis(200));
+}
+
+fn silence_of(age: Duration) {
+    let since = Instant::now();
+    // not-a-wait: the age at which a line begun is over
+    wait_until("silence", || since.elapsed() >= age);
+}
+
+/// A line cut is over with the device's silence, so an end alone that comes
+/// later is not its end.
+fn an_end_behind_a_cut_line_and_silence(ends: Ends) {
+    let protocol = format!("p {{ {SHORT} in \"%s\"; event(4) 100000; }}");
+    with_lines_and(ends, IO_INTR, &protocol, async |ioc| {
+        polls(ioc);
+        held(ioc, || ioc.driver(|port| too_much(port, "x", "x")));
+        ioc.until("N", "1").await;
+        polls(ioc);
+        silence();
+        pieces(ioc, &["\n", "5\n"]);
+        shows_all(ioc, 2, &["5"]).await;
+    });
+}
+
+fn an_end_behind_a_line_begun_and_silence(ends: Ends) {
+    let begun = |ioc: &Ioc| {
+        piece(ioc, "3\n4");
+        silence();
+    };
+    let last = ["\n", "5\n"];
+    ends_behind_the_output_with(ends, SHORT, "", begun, &last, &["3", "4", "5"]);
+}
+
+fn a_line_behind_a_line_begun_and_silence(ends: Ends) {
+    let begun = |ioc: &Ioc| {
+        piece(ioc, "3\n4");
+        silence();
+    };
+    ends_behind_the_output_with(ends, SHORT, "", begun, &["5\n"], &["3", "45"]);
+}
+
+/// The rest came at once, but nobody read the port.
+fn the_rest_of_a_line_that_waits_in_the_port(ends: Ends) {
+    let init = "out \"F\"; event(4) 100000; out \"QHELLO\"; in \"HELLO\";";
+    at_an_owed_init_with(ends, SHORT, init, async |ioc| {
+        piece(ioc, "3\n4");
+        let data = b"P5\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        silence();
+        go_on(ioc);
+        sent(ioc, "QHELLO F QHELLO P5 F");
+        at_the_init(ioc);
+        go_on(ioc);
+        shows_all(ioc, 2, &["3", "45"]).await;
+        polls(ioc);
+        piece(ioc, "6\n");
+        shows_all(ioc, 4, &["6"]).await;
+    });
+}
+
+/// `begun`, silence, and an end alone, called back while the `@init` waits
+/// with a read held.
+fn an_end_behind_silence(init: &str, begun: &'static str, then: impl AsyncFnOnce(&Ioc)) {
+    at_an_owed_init_with(Ends::OfPort, SHORT, init, async |ioc| {
+        piece(ioc, begun);
+        silence();
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        ioc.driver(|port| {
+            port.interrupts().notify(InterruptValue {
+                eom_reason: EomReason::END,
+                ..octet("")
+            })
+        });
+        read.send(()).unwrap();
+        then(ioc).await;
+    });
+}
+
+/// The end comes late, while the `@init` waits for an answer that may be empty.
+#[test]
+fn an_end_behind_silence_ahead_of_the_answer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "out \"PHELLO\"; in \"%*s\";";
+    an_end_behind_silence(init, "3\n4", async |ioc| {
+        shows_all(ioc, 2, &["3", "4"]).await;
+        polls(ioc);
+        piece(ioc, "5\n");
+        shows_all(ioc, 4, &["5"]).await;
+    });
+}
+
+/// The `in` asks for an empty line, so the end is its answer.
+#[test]
+fn an_end_behind_a_prompt_and_silence() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_end_behind_silence("out \"Q\"; in \"\";", ">", async |ioc| {
+        polls(ioc);
+        piece(ioc, "5\n");
+        shows_all(ioc, 2, &["5"]).await;
+    });
+}
+
+/// The answer without text comes behind a prompt without an end: the `in` asks
+/// for an empty line.
+fn an_empty_answer_behind_a_prompt(ends: Ends) {
+    at_an_owed_init(ends, "out \"P\"; in \"\";", async |ioc| {
+        piece(ioc, ">");
+        go_on(ioc);
+        polls(ioc);
+        piece(ioc, "5\n");
+        ioc.until("REC", "5").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+fn an_empty_answer_behind_a_prompt_and_silence(ends: Ends) {
+    let init = "out \"Q\"; in \"\";";
+    at_an_owed_init_with(ends, SHORT, init, async |ioc| {
+        piece(ioc, ">");
+        silence();
+        go_on(ioc);
+        polls(ioc);
+        piece(ioc, "5\n");
+        ioc.until("REC", "5").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+/// The end came at once and stands in front of the answer. `ReadTimeout` is
+/// long, as the `@init` gets to its `event` in between.
+fn an_end_and_silence_and_an_answer(ends: Ends) {
+    let times = "ReplyTimeout = 100000; ReadTimeout = 5000;";
+    let init = "out \"F\"; event(4) 100000; in \"%*s\";";
+    at_an_owed_init_with(ends, times, init, async |ioc| {
+        piece(ioc, "3\n4");
+        go_on(ioc);
+        sent(ioc, "QHELLO F F");
+        at_the_init(ioc);
+        piece(ioc, "\n");
+        silence_of(Duration::from_millis(5100));
+        pieces(ioc, &["HELLO\n", "5\n"]);
+        go_on(ioc);
+        shows_all(ioc, 2, &["3", "4", "5"]).await;
+    });
+}
+
+/// What came behind the output may be asked for: it stays one input, and the
+/// line begun before it is not over.
+fn a_line_with_silence_in_its_rest(ends: Ends) {
+    let init = "out \"F\"; event(4) 100000;";
+    at_an_owed_init_with(ends, SHORT, init, async |ioc| {
+        piece(ioc, "3\n4");
+        go_on(ioc);
+        sent(ioc, "QHELLO F F");
+        at_the_init(ioc);
+        piece(ioc, "5");
+        silence();
+        piece(ioc, "6\n");
+        go_on(ioc);
+        shows_all(ioc, 2, &["3", "456"]).await;
+    });
+}
+
 fn a_line_that_ends_behind_the_init(ends: Ends) {
-    begun_before_the_lock(ends, "", async |ioc| {
+    begun_before_the_lock(ends, "", "", async |ioc| {
         release(ioc);
         sent(ioc, "F H F");
         polls(ioc);
@@ -3690,10 +3958,25 @@ both_ends! {
     a_reconnect_behind_a_line_begun
     no_answer_after_a_reconnect_behind_a_line_begun
     a_line_begun_in_an_init_that_goes_on
+    a_read_of_the_end_of_a_line_begun
     too_much_around_an_output
     a_line_before_the_lock
     a_line_that_ends_before_the_lock
     a_line_that_ends_behind_the_output
+    a_line_behind_one_that_ends_behind_the_output
+    an_answer_behind_the_end_of_a_line_begun
+    any_answer_behind_the_end_of_a_line_begun
+    any_answer_in_one_piece_with_the_end_of_a_line_begun
+    a_line_in_three_pieces_around_the_output
+    an_end_behind_a_line_that_has_one
+    an_end_behind_a_cut_line_and_silence
+    an_end_behind_a_line_begun_and_silence
+    a_line_behind_a_line_begun_and_silence
+    the_rest_of_a_line_that_waits_in_the_port
+    an_empty_answer_behind_a_prompt
+    an_empty_answer_behind_a_prompt_and_silence
+    an_end_and_silence_and_an_answer
+    a_line_with_silence_in_its_rest
     a_line_that_ends_behind_the_init
     a_line_begun_behind_an_old_one
     a_poll_behind_unread_lines

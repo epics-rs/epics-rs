@@ -28,7 +28,11 @@ const OK: [&str; 2] = ["0", "0"];
 const LOST: [&str; 2] = ["9", "3"];
 
 fn with_ioc(poll_period: u32, can_block: bool, go: impl AsyncFnOnce(&Ioc)) {
-    with_protocol(&format!("PollPeriod = {poll_period}; {READ}"), can_block, go);
+    with_protocol(
+        &format!("PollPeriod = {poll_period}; {READ}"),
+        can_block,
+        go,
+    );
 }
 
 fn with_protocol(protocol: &str, can_block: bool, go: impl AsyncFnOnce(&Ioc)) {

@@ -147,6 +147,23 @@ fn readable(sock: &TcpStream, wait: Duration) -> io::Result<bool> {
     }
 }
 
+/// Asserts that `sock`'s peer sent `sent`, and nothing else, before its end of
+/// the connection. A reset is such an end: macOS once refused an option on a
+/// connection whose peer had only closed it, and its kernel does that after a
+/// reset alone. What a reset took with it is missing, and the message names it.
+#[track_caller]
+pub fn assert_sent_then_closed(sock: &TcpStream, sent: &[u8]) {
+    let mut got = Vec::new();
+    let end = match with_read_timeout(sock, FACT_BUDGET).read_to_end(&mut got) {
+        Ok(_) => "a close".to_string(),
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => format!("a reset, {e},"),
+        Err(e) => panic!("no end of the connection after {} bytes: {e}", got.len()),
+    };
+    let end = format!("{end} after {} of {} bytes", got.len(), sent.len());
+    println!("the connection ended with {end}");
+    assert_eq!(got, sent, "the connection ended with {end}");
+}
+
 impl Write for Polled<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
@@ -308,6 +325,40 @@ mod tests {
         let mut buf = [0; 8];
         let got = with_read_timeout(&sock, FACT_BUDGET).read(&mut buf);
         assert_eq!(got.unwrap(), 0);
+    }
+
+    fn reset(sock: TcpStream) {
+        socket2::SockRef::from(&sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_close_and_a_reset_both_end_what_the_peer_sent() {
+        type End = fn(TcpStream);
+        let ends: &[(End, &[u8])] = &[
+            (drop, b""),
+            (drop, b"abc"),
+            (reset, b""),
+            // A reset takes what is not yet read with it on Windows.
+            #[cfg(unix)]
+            (reset, b"abc"),
+        ];
+        for &(end, sent) in ends {
+            let (sock, mut peer) = pair();
+            peer.write_all(sent).unwrap();
+            end(peer);
+            assert_sent_then_closed(&sock, sent);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a reset, ")]
+    fn a_byte_missing_at_a_reset_names_the_reset() {
+        let (sock, mut peer) = pair();
+        peer.write_all(b"ab").unwrap();
+        reset(peer);
+        assert_sent_then_closed(&sock, b"abc");
     }
 
     #[test]

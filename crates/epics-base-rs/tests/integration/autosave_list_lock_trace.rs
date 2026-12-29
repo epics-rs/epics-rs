@@ -8,6 +8,8 @@ use std::time::Duration;
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_LIST_LOCK_TRACE_DIR";
 
 const LOCK: &str = "lockList: listLock=1";
@@ -21,9 +23,12 @@ async fn child_ioc() {
     let dir = std::env::var_os(CHILD)
         .map(std::path::PathBuf::from)
         .unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder.clone()))
+        .register_startup_command(autosave_wait::wait_pass(holder))
         .startup_script(dir.join("st.cmd").to_str().unwrap())
         // The script's lines after iocInit run beside this; returning ends
         // the IOC, so it waits for the script's last put.
@@ -62,15 +67,15 @@ fn stdout() -> Vec<String> {
          create_manual_set(\"s.req\")\n\
          save_restoreSet_Debug(0)\n\
          iocInit\n\
-         epicsThreadSleep 2.5\n\
+         wait_pass P:SR_heartbeat\n\
          echo ==pass\n\
          save_restoreSet_Debug(15)\n\
-         epicsThreadSleep 1\n\
+         wait_pass P:SR_heartbeat\n\
          save_restoreSet_Debug(0)\n\
          echo ==save\n\
          save_restoreSet_Debug(15)\n\
          manual_save(\"s.req\")\n\
-         epicsThreadSleep 0.2\n\
+         wait_ops_served\n\
          echo ==name\n\
          create_manual_set(\"s.req\")\n\
          set_savefile_name(\"s.req\",\"t.sav\")\n\
@@ -79,11 +84,11 @@ fn stdout() -> Vec<String> {
          save_restoreShow(0)\n\
          echo ==ops\n\
          fdbrestore(\"u.sav\")\n\
-         epicsThreadSleep 0.5\n\
+         wait_ops_served\n\
          remove_data_set(\"x.req\")\n\
-         epicsThreadSleep 0.5\n\
+         wait_ops_served\n\
          remove_data_set(\"s.req\")\n\
-         epicsThreadSleep 0.5\n\
+         wait_ops_served\n\
          save_restoreSet_Debug(0)\n\
          echo ==end\n\
          dbpf P:DONE 1\n",

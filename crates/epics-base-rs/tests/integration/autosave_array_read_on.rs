@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_ARRAY_READ_ON_SCRIPT";
 
 const DB: &str = r#"
@@ -52,9 +54,11 @@ async fn child_script() {
         return;
     }
     let script = std::env::var_os(CHILD).unwrap();
+    let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     IocApplication::new()
         .port(0)
-        .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder))
         .startup_script(script.to_str().unwrap())
         .run(|config| async move {
             if let Some(mgr) = config.autosave_manager {
@@ -86,14 +90,14 @@ fn script(dir: &std::path::Path, boot: &str) -> String {
     if boot != "u.sav" {
         lines.extend([
             "create_manual_set(\"x.req\")".into(),
-            "epicsThreadSleep 1".into(),
+            "wait_ops_served".into(),
         ]);
         lines.extend("WXYZ".chars().map(|r| format!("dbpf {r} 9")));
         lines.extend("BCDE".chars().map(|r| format!("dbpf {r} 0")));
         lines.extend([
             "echo ==manual".into(),
             format!("fdbrestore(\"{boot}\")"),
-            "epicsThreadSleep 2".into(),
+            "wait_ops_served".into(),
         ]);
         lines.extend(dbgf("WXYZBCDE"));
     }
@@ -103,7 +107,7 @@ fn script(dir: &std::path::Path, boot: &str) -> String {
             "dbpf B 0".into(),
             "echo ==manualeof".into(),
             "fdbrestore(\"u.sav\")".into(),
-            "epicsThreadSleep 2".into(),
+            "wait_ops_served".into(),
         ]);
         lines.extend(dbgf("WBE"));
     }

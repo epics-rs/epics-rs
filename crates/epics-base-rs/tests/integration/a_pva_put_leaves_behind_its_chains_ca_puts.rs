@@ -390,6 +390,15 @@ record(calc, "T#") {{ field(CALC, "A") }}
                 targets.len() == SOURCES
             })
             .await;
+            // The next round's forward to a record still at its steps would be
+            // dropped, as in C.
+            until("every record idle", || {
+                db.all_record_names().iter().all(|name| {
+                    let pact = db.get_pv(format!("{name}.PACT")).unwrap();
+                    pact.to_f64() == Some(0.0)
+                })
+            })
+            .await;
             db.sync_external_link_puts().await;
             let mut last = HashMap::new();
             for (target, a) in std::mem::take(&mut *reached.lock().unwrap()) {

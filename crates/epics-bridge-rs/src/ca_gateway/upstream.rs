@@ -18393,6 +18393,7 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     struct StallingIoc {
         go: std::sync::mpsc::Sender<()>,
+        digits: i16,
         /// Command and type of each request read.
         read: Arc<parking_lot::Mutex<Vec<(u16, u16)>>>,
         /// The last monitor of each type asked for: its circuit and request.
@@ -18435,10 +18436,22 @@ ASG(NewGroup) {
             });
             Self {
                 go,
+                digits,
                 read,
                 monitors,
                 refused,
             }
+        }
+
+        fn shown(digits: i16, value: f64) -> Snapshot {
+            let mut shown = no_alarm(value);
+            shown.display = Some(epics_base_rs::server::snapshot::DisplayInfo {
+                precision: digits,
+                ..Default::default()
+            });
+            shown.control = Some(Default::default());
+            shown.properties.precision = true;
+            shown
         }
 
         fn send(&self, message: impl FnOnce(&epics_ca_rs::protocol::CaHeader) -> Vec<u8>) {
@@ -18493,17 +18506,23 @@ ASG(NewGroup) {
         }
 
         fn event_as(&self, value: f64, status: u32) {
-            self.send(|asked| Self::event_of(asked, value, status));
+            self.send(|asked| self.event_of(asked, value, status));
         }
 
-        fn event_of(asked: &epics_ca_rs::protocol::CaHeader, value: f64, status: u32) -> Vec<u8> {
+        fn event_of(
+            &self,
+            asked: &epics_ca_rs::protocol::CaHeader,
+            value: f64,
+            status: u32,
+        ) -> Vec<u8> {
             use epics_ca_rs::protocol::*;
             let mut told = CaHeader::new(CA_PROTO_EVENT_ADD);
             told.data_type = asked.data_type;
             told.count = 1;
             told.cid = status;
             told.available = asked.available;
-            let value = epics_base_rs::types::encode_dbr(asked.data_type, &no_alarm(value));
+            let shown = Self::shown(self.digits, value);
+            let value = epics_base_rs::types::encode_dbr(asked.data_type, &shown);
             let value = value.expect("a double's type");
             told.postsize = value.len() as u16;
             [told.to_bytes().as_slice(), &value].concat()
@@ -18521,13 +18540,7 @@ ASG(NewGroup) {
             use epics_ca_rs::protocol::*;
             use std::io::{Read, Write};
             use std::sync::atomic::Ordering;
-            let mut shown = no_alarm(1.0);
-            shown.display = Some(epics_base_rs::server::snapshot::DisplayInfo {
-                precision: digits,
-                ..Default::default()
-            });
-            shown.control = Some(Default::default());
-            shown.properties.precision = true;
+            let shown = Self::shown(digits, 1.0);
             loop {
                 let mut head = [0; CaHeader::SIZE];
                 circuit.read_exact(&mut head)?;
@@ -18671,9 +18684,7 @@ ASG(NewGroup) {
                 let (first, behind) = its_events.split_at_mut(ahead);
                 let send = |monitors: &mut [IocMonitor], value: f64, status: u32| {
                     for monitor in monitors {
-                        StallingIoc::send_on(monitor, |asked| {
-                            StallingIoc::event_of(asked, value, status)
-                        });
+                        StallingIoc::send_on(monitor, |asked| ioc.event_of(asked, value, status));
                     }
                 };
                 ioc.rights(0);
@@ -18732,7 +18743,7 @@ ASG(NewGroup) {
         };
         let mut send = |message: Vec<u8>| circuit.write_all(&message).expect("the circuit");
         for _ in 0..2 * FULL_QUEUE {
-            send(StallingIoc::event_of(&asked, 1.0, ECA_NORMAL));
+            send(ioc.event_of(&asked, 1.0, ECA_NORMAL));
         }
         before.await;
         let lost = channel.read_lost();
@@ -18882,7 +18893,7 @@ ASG(NewGroup) {
                 until("the value of the return", || pv.is_current()).await;
                 upstream_caught_up(&mgr, name).await;
                 StallingIoc::send_on(&mut from_before, |asked| {
-                    StallingIoc::event_of(asked, late, ECA_NORMAL)
+                    ioc.event_of(asked, late, ECA_NORMAL)
                 });
                 ioc.event(2.0);
                 let told = values_through(&mut value, 2.0).await;

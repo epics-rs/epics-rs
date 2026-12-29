@@ -12,6 +12,7 @@ use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, event, ioc, octet, reconnect, wait_until};
+use super::an_owed_cycle_comes_first::LowBand;
 
 /// `LOG` gets two digits of each cycle of `REC`: its value and its `SEVR`.
 const RECORDS: &str = r#"
@@ -25,7 +26,8 @@ record(stringin, "CMD") { field(VAL, "P1\n") }
 "#;
 
 fn with_ioc(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
-    let protocol = format!("Terminator = LF; PollPeriod = 100000; {protocol}");
+    let protocol =
+        format!("Terminator = LF; ReadTimeout = 100000; PollPeriod = 100000; {protocol}");
     test_block_on(async {
         go(&ioc(&protocol, RECORDS, true, |_| {}).await).await;
     });
@@ -62,7 +64,7 @@ fn give(ioc: &Ioc, text: &'static str) {
 }
 
 fn go_on(ioc: &Ioc) {
-    waits_in(ioc, "AcceptEvent");
+    waits_in(ioc, "active command=event ");
     ioc.driver(|port| port.interrupts().notify(event(4)));
 }
 
@@ -172,13 +174,16 @@ fn without_a_terminator() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_ioc("Terminator = \"\"; p { in \"%d\"; }", async |ioc| {
-        waits_in(ioc, "AsyncMode");
-        held(ioc, |port| too_much(port, "1", "2"));
-        shows(ioc, "03");
-        give(ioc, "9");
-        shows(ioc, "03 90");
-    });
+    with_ioc(
+        "Terminator = \"\"; ReadTimeout = 100; p { in \"%d\"; }",
+        async |ioc| {
+            waits_in(ioc, "AsyncMode");
+            held(ioc, |port| too_much(port, "1", "2"));
+            shows(ioc, "03");
+            give(ioc, "9");
+            shows(ioc, "03 90");
+        },
+    );
 }
 
 /// No run pairs a line before a loss with one behind it.
@@ -208,8 +213,9 @@ fn twice_before_an_in() {
     with_ioc(AT_AN_EVENT, async |ioc| {
         waits_in(ioc, "AsyncMode");
         give(ioc, "1\n");
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         held(ioc, |port| too_much(port, "2\n", "0\n"));
+        drop(LowBand::all(1));
         held(ioc, |port| too_much(port, "3\n", "0"));
         go_on(ioc);
         // the next run meets the first loss at its first `in`, the one after
@@ -233,7 +239,7 @@ fn twice_with_nothing_between() {
     with_ioc(AT_AN_EVENT, async |ioc| {
         waits_in(ioc, "AsyncMode");
         give(ioc, "1\n");
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         held(ioc, |port| too_much(port, "2\n", "0"));
         held(ioc, |port| too_much(port, "0", "0\n"));
         go_on(ioc);
@@ -254,7 +260,7 @@ fn during_an_init() {
     with_ioc(&format!("p {{ {init} in \"%d\"; }}"), async |ioc| {
         waits_in(ioc, "AsyncMode");
         ioc.driver(reconnect);
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         held(ioc, |port| too_much(port, "2\n3", "0"));
         go_on(ioc);
         shows(ioc, "20 23");
@@ -303,7 +309,7 @@ fn before_a_read_of_its_own(terminator: &str, whole: &'static str) {
         shows(ioc, "03");
         pieces(ioc, whole);
         ioc.put("REC", "PROC", "1");
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         held(ioc, |port| too_much(port, "2", "3"));
         go_on(ioc);
         shows(ioc, "03 03");
@@ -379,7 +385,11 @@ fn inside_a_frame(terminator: &str, next: Vec<String>) {
         waits_in(ioc, "AsyncMode");
         held(ioc, |port| too_much(port, "0", "0"));
         shows(ioc, "03");
-        ioc.driver(move |port| next.iter().for_each(|next| piece(port, next)));
+        for next in next {
+            // two frames at once are more than is kept for a record
+            drop(LowBand::all(1));
+            ioc.driver(move |port| piece(port, &next));
+        }
         shows(ioc, "03 50");
     });
 }
@@ -462,7 +472,7 @@ fn in_an_init_before_a_run_that_waits_for_an_event() {
     let protocol = "ReplyTimeout = 100000;
         p { @init { out \"B\"; in \"HELLO\"; } event(4) 100000; in \"%d\"; }";
     with_ioc(protocol, async |ioc| {
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         // it still hears a piece that no read of its own has asked for
         ioc.db_put("REC", "SCAN", "Passive");
         go_on(ioc);
@@ -490,7 +500,7 @@ fn an_init_before_a_run(asks: &str, first: &str, cycles: &str) {
             {first} out \"P7\"; in \"%{{4|7|HELLO}}\"; event(4); }}"
     );
     with_ioc(&protocol, async |ioc| {
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         // it still hears a piece that no read of its own has asked for
         ioc.db_put("REC", "SCAN", "Passive");
         go_on(ioc);
@@ -537,7 +547,7 @@ fn before_an_output() {
     with_ioc(protocol, async |ioc| {
         waits_in(ioc, "AsyncMode");
         give(ioc, "1\n");
-        waits_in(ioc, "AcceptEvent");
+        waits_in(ioc, "active command=event ");
         held(ioc, |port| too_much(port, "2\n", "0"));
         go_on(ioc);
         waits_in(ioc, "active command=in ");

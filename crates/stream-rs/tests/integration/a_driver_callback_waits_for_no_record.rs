@@ -41,6 +41,7 @@ pub(super) const LONG: usize = 96 << 20;
 
 /// A port that calls `HELLO` back inside an asynInt32 write of 1, by another
 /// thread inside the first of 2, and `4` by another thread inside each of 4;
+/// event 8 inside each new connection;
 /// `GOOD` inside every octet write of `?` but the first; event 4 inside each of
 /// `E` but the first; `HELLO;` inside the read of its reply to `A;`. In its
 /// write of `R` every callback thread is given `REC` to take, and the read
@@ -96,7 +97,11 @@ impl PortDriver for Dev {
         if std::mem::take(&mut self.refuses) {
             return Err(gone(AsynStatus::Error));
         }
+        let anew = !self.base.is_connected();
         self.base.set_addr_connected(user.addr, true);
+        if anew {
+            self.base.interrupts.notify(event(8));
+        }
         Ok(())
     }
     fn write_octet(&mut self, _: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
@@ -340,6 +345,20 @@ pub(super) struct Ioc {
     /// How much of `LONG` has been read.
     pub(super) long: Arc<AtomicUsize>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    begun: Instant,
+}
+
+/// The time of a request is also how long it may wait for the port: none runs
+/// out unless `protocol` says its own.
+fn patient(protocol: &str) -> String {
+    let times = "LockTimeout = 100000; WriteTimeout = 100000; ReplyTimeout = 100000;";
+    format!("{times} {protocol}")
+}
+
+/// The text of the protocol file from here on.
+pub(super) fn protocol(text: &str) {
+    let dir = std::env::var_os("STREAM_PROTOCOL_PATH").unwrap();
+    std::fs::write(std::path::Path::new(&dir).join("p.proto"), patient(text)).unwrap();
 }
 
 /// Records on [`PORT`], `beside` called with the port before their
@@ -364,7 +383,7 @@ pub(super) async fn ioc_on(
     beside: impl FnOnce(&PortHandle),
 ) -> Ioc {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("p.proto"), protocol).unwrap();
+    std::fs::write(dir.path().join("p.proto"), patient(protocol)).unwrap();
     // SAFETY: this process runs this test alone, no other thread of it yet.
     unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
     stream_rs::asyn::register();
@@ -436,6 +455,7 @@ pub(super) async fn ioc_on(
         reads,
         long,
         writes,
+        begun: Instant::now(),
     }
 }
 
@@ -486,7 +506,7 @@ impl Ioc {
     /// own, and its output once it is done; back when the record's report
     /// shows `flag`.
     pub(super) fn reload(&self, record: &'static str, protocol: &str, flag: &str) -> Reload {
-        std::fs::write(self.dir.path().join("p.proto"), protocol).unwrap();
+        std::fs::write(self.dir.path().join("p.proto"), patient(protocol)).unwrap();
         let (done, output) = channel();
         std::thread::spawn(move || {
             let mut out = Vec::new();
@@ -512,6 +532,16 @@ impl Ioc {
             assert!(Instant::now() < deadline, "{pv} stays {}", self.get(pv));
             sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// The record has gone on at a newer line than `value`, as it may once
+    /// that has waited for a second.
+    pub(super) fn has_skipped(&self, value: &str) -> ! {
+        // not-a-wait: no line is older than the scene
+        if self.begun.elapsed() >= Duration::from_secs(1) {
+            panic!("{value} skipped: {}", crate::common::TOO_LATE);
+        }
+        panic!("{value} skipped");
     }
 }
 
@@ -750,6 +780,12 @@ const NUMBER: &str = r#"
 record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "N") }
 record(calc, "N") { field(CALC, "VAL+1") }
+"#;
+
+/// Strings the values of [`NUMBER`]'s cycles together.
+const TAKEN: &str = r#"
+record(calc, "N") { field(FLNK, "TAKEN") }
+record(calc, "TAKEN") { field(INPA, "REC") field(CALC, "VAL*10+A") }
 "#;
 
 /// `SEVR` as [`Ioc::get`] reads it.
@@ -1310,7 +1346,7 @@ fn a_process_in_the_init_of_a_reload() {
     }
     test_block_on(async {
         let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
-        let reload = ioc.reload("REC", WAITS, "AcceptEvent");
+        let reload = ioc.reload("REC", WAITS, "active command=event ");
         ioc.put("REC", "VAL", "7");
         assert_eq!(reload.output(), "REC: Protocol reloaded\n");
         wait_until("REC's write", || *ioc.writes.lock().unwrap() == [b"7"]);
@@ -1405,7 +1441,7 @@ fn scan_io_intr_in_the_init_of_a_reload() {
         let records = RECORDS.replace("field(SCAN, \"I/O Intr\")", "");
         let ioc = ioc("p { in \"%5c\"; }", &records, false, |_| {}).await;
         let protocol = "p { @init { event(4); } in \"%5c\"; }";
-        let reload = ioc.reload("REC", protocol, "AcceptEvent");
+        let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "SCAN", "I/O Intr");
         assert_eq!(reload.output(), "REC: Protocol reloaded\n");
         ioc.driver(|port| port.interrupts().notify(octet("HELLO")));
@@ -1423,7 +1459,7 @@ fn scan_passive_in_the_init_of_a_reload() {
     test_block_on(async {
         let ioc = ioc("p { in \"%5c\"; }", RECORDS, false, |_| {}).await;
         let protocol = "p { @init { event(4); } in \"%5c\"; }";
-        let reload = ioc.reload("REC", protocol, "AcceptEvent");
+        let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "SCAN", "Passive");
         assert_eq!(reload.output(), "");
         assert_eq!(ioc.get("REC.STAT"), UDF_ALARM);
@@ -1440,7 +1476,7 @@ fn proc_2_of_a_disabled_record_in_the_init_of_a_reload() {
     test_block_on(async {
         let ioc = ioc("p { out \"%d\"; }", PASSIVE, false, |_| {}).await;
         ioc.put("REC", "DISV", "0");
-        let reload = ioc.reload("REC", WAITS, "AcceptEvent");
+        let reload = ioc.reload("REC", WAITS, "active command=event ");
         ioc.put("REC", "PROC", "2");
         assert_eq!(ioc.get("REC.PROC"), "2");
         ioc.driver(|port| port.interrupts().notify(event(4)));
@@ -1933,28 +1969,31 @@ fn polls_go_on(ioc: &Ioc, what: &str) {
     });
 }
 
-/// the line comes from REC's own poll, as a TCP port's does.
+/// The line comes from REC's own poll, as a TCP port's does, and the turn of
+/// the poll it asks for behind the line comes before it is done with the line.
 #[test]
 fn a_poll_queued_while_its_input_runs_is_not_lost() {
     if crate::common::ran_in_own_process() {
         return;
     }
     test_block_on(async {
-        let protocol = "Terminator = LF; PollPeriod = 2; ReadTimeout = 100; p { in \"A%s\"; }";
+        let protocol = "Terminator = LF; PollPeriod = 2; p { in \"A%s\"; }";
         let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
         polls_go_on(&ioc, "init");
-        let n = 1500;
-        for i in 0..n {
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            write_pieces(&ioc, b"PB\n");
-            ioc.in_a_read();
-            ioc.while_held("REC", || {
-                go.send(()).unwrap();
-                ioc.driver(Ioc::port_idle);
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        write_pieces(&ioc, b"PB\n");
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+            let port = ioc.port.clone();
+            debug_until("queueTimeout=-1 sec) = asynSuccess", move || {
+                Ioc::port_idle(&port)
             });
-            polls_go_on(&ioc, &format!("own line {i}"));
-        }
+        });
+        wait_until("the poll's turn", || stream_rs::error::stream_debug() == 0);
+        polls_go_on(&ioc, "its own line");
     });
 }
 
@@ -2156,7 +2195,7 @@ async fn a_poll_queued_behind(write: i32, multi_device: bool, commands: &str) ->
     };
     let debug = Debug::on();
     stream_rs::error::set_stream_debug(2);
-    let ioc = ioc_on(flags, &protocol, NUMBER, |port| {
+    let ioc = ioc_on(flags, &protocol, &format!("{NUMBER}{TAKEN}"), |port| {
         let off = RequestOp::SetAutoConnect { yes: false };
         port.submit_blocking(off, AsynUser::new(0).with_addr(0))
             .unwrap();
@@ -2192,22 +2231,33 @@ fn a_message_begun_beside_a_queued_poll() {
     });
 }
 
-/// Calls `34` back at the line of the debug output, between the end of a poll
-/// and the start of the next one's clock.
-struct CalledBackAt(&'static str, PortHandle);
+/// Runs at the line of the debug output.
+struct AtLine<F>(&'static str, F);
 
-impl Write for CalledBackAt {
+impl<F: Fn() + Send> Write for AtLine<F> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if String::from_utf8_lossy(bytes).contains(self.0) {
-            // the input's own lines would wait for this one
+            // the lines of what it runs would wait for this one
             stream_rs::error::set_stream_debug(0);
-            self.1.interrupts().notify(octet("34"));
+            self.1();
         }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+fn debug_until(line: &'static str, then: impl Fn() + Send + 'static) {
+    stream_rs::error::set_stream_debug_file(Some(Box::new(AtLine(line, then))));
+    stream_rs::error::set_stream_debug(2);
+}
+
+/// Calls `34` back at `line`, between the end of a poll and the start of the
+/// next one's clock.
+fn called_back_at(line: &'static str, port: &PortHandle) {
+    let port = port.clone();
+    debug_until(line, move || port.interrupts().notify(octet("34")));
 }
 
 #[test]
@@ -2218,9 +2268,7 @@ fn a_message_begun_as_a_poll_ends() {
     test_block_on(async {
         let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
         let ioc = ioc_on(PortFlags::default(), protocol, NUMBER, |port| {
-            let writer = CalledBackAt("no async input", port.clone());
-            stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
-            stream_rs::error::set_stream_debug(2);
+            called_back_at("no async input", port);
         })
         .await;
         ioc.until("REC", "34").await;
@@ -2248,9 +2296,7 @@ record(calc, "DONE") { field(CALC, "VAL+1") }
         ioc.port
             .submit_blocking(RequestOp::SetEnable { yes: false }, AsynUser::new(0))
             .unwrap();
-        let writer = CalledBackAt("timerExpired", ioc.port.clone());
-        stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
-        stream_rs::error::set_stream_debug(2);
+        called_back_at("timerExpired", &ioc.port);
         wait_until("the refused poll", || stream_rs::error::stream_debug() == 0);
         ioc.put("LATER", "PROC", "1");
         ioc.until("DONE", "1").await;
@@ -2303,16 +2349,18 @@ fn a_command_beside_a_queued_poll(command: &str) {
     let connect = command.starts_with("connect");
     let write = if connect { 5 } else { 3 };
     test_block_on(async {
-        let commands = format!("in \"%d\"; {command}");
+        let commands = format!("LockTimeout = 100000; WriteTimeout = 100000; in \"%d\"; {command}");
         let (ioc, go) = a_poll_queued_behind(write, connect, &commands).await;
         ioc.driver(|port| port.interrupts().notify(octet("5\n")));
         go.send(()).unwrap();
-        ioc.until("N", "1").await;
+        ioc.until("TAKEN", "5").await;
         assert_eq!(ioc.get("REC.STAT"), NO_ALARM);
         let out = ioc.writes.lock().unwrap().contains(&b"A\n".to_vec());
         assert_eq!(out, command.starts_with("out"));
         let connected = ioc.port.is_connected_blocking(0).unwrap();
         assert_eq!(connected, command != "disconnect;");
+        ioc.driver(|port| port.interrupts().notify(octet("6\n")));
+        ioc.until("TAKEN", "56").await;
     });
 }
 
@@ -2400,7 +2448,7 @@ fn an_output_beside_a_queued_poll() {
 #[test]
 fn a_connect_beside_a_queued_poll() {
     if !crate::common::ran_in_own_process() {
-        a_command_beside_a_queued_poll("connect 1000;");
+        a_command_beside_a_queued_poll("connect 100000;");
     }
 }
 

@@ -2422,6 +2422,23 @@ async fn a_put_that_others_join_keeps_its_place_before_another_channels() {
     }
 }
 
+/// pvxs's `~pvaLinkChannel` ends the op it has: here both.
+#[epics_macros_rs::epics_test]
+async fn a_channel_that_closes_ends_its_second_put_with_the_first() {
+    let mut bench = up(1, NEVER).await;
+    let results = two_puts(&bench).map(Task::let_go);
+    let ioids = |mut requests: [Request; 2]| {
+        requests.sort_by_key(|request| request.ioid);
+        requests.map(|request| request.ioid)
+    };
+    let asked = ioids(bench.server.read_of([(A, Step::Init); 2]).await);
+    bench.links[A].channel.outbox.lock().close();
+    let ended = ioids(bench.server.read_of([(A, Step::Destroy); 2]).await);
+    assert_eq!(ended, asked);
+    owes_nothing(&bench, A).await;
+    drop(results);
+}
+
 /// It was to be processed after a forward whose DATA is yet to go.
 #[epics_macros_rs::epics_test]
 async fn a_second_put_that_waited_for_the_first_passes_no_other() {

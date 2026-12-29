@@ -32,8 +32,6 @@ struct Put {
     number: Number,
     /// How long a request of it may wait its turn.
     bound: Duration,
-    /// Its op has taken the place opened for it here, and gives it back.
-    claimed: bool,
 }
 
 #[derive(Default)]
@@ -65,11 +63,7 @@ impl Owed {
     fn enter_beside(&mut self, was: Option<Number>, number: Number, bound: Duration) {
         let oldest = self.oldest();
         let second = self.has_older(was, number);
-        self.puts.push(Put {
-            number,
-            bound,
-            claimed: false,
-        });
+        self.puts.push(Put { number, bound });
         match &self.stand {
             Stand::Up { line, .. } => line.open(number, second),
             _ => self.moved(oldest),
@@ -87,19 +81,15 @@ impl Owed {
         let here = matches!(&self.stand, Stand::Up { line, sid, .. }
             if *sid == at.1 && Arc::ptr_eq(line, at.0));
         let second = self.has_older(None, number);
-        match self.puts.iter_mut().find(|put| put.number == number) {
-            Some(put) => put.claimed |= here,
-            None if here => {
-                self.puts.push(Put {
-                    number,
-                    bound,
-                    claimed: true,
-                });
-                if second {
-                    at.0.open(number, second);
-                }
-            }
-            None => self.enter(number, bound),
+        if self.puts.iter().any(|put| put.number == number) {
+            return;
+        }
+        if !here {
+            return self.enter(number, bound);
+        }
+        self.puts.push(Put { number, bound });
+        if second {
+            at.0.open(number, second);
         }
     }
 
@@ -108,9 +98,9 @@ impl Owed {
         let Some(at) = self.puts.iter().position(|put| put.number == number) else {
             return;
         };
-        let put = self.puts.swap_remove(at);
+        self.puts.swap_remove(at);
         match &self.stand {
-            Stand::Up { line, .. } if !put.claimed => line.give_back(number),
+            Stand::Up { line, .. } => line.give_back(number),
             _ => self.moved(oldest),
         }
     }
@@ -130,9 +120,8 @@ impl Owed {
             return;
         };
         put.number = to;
-        let claimed = put.claimed;
         match &self.stand {
-            Stand::Up { line, .. } if !claimed => line.renumber(from, to),
+            Stand::Up { line, .. } => line.renumber(from, to),
             _ => self.moved(oldest),
         }
     }
@@ -226,8 +215,7 @@ impl Owed {
         if !matches!(self.stand, Stand::Creating(..)) {
             self.part();
         }
-        for put in &mut self.puts {
-            put.claimed = false;
+        for put in &self.puts {
             line.open(put.number, Some(put.number) != oldest);
         }
         // What waited for the reply goes behind the places.
@@ -350,23 +338,47 @@ mod tests {
         assert_eq!(line.places(), []);
     }
 
-    /// What gives it back is the op, or the end of the SID.
+    /// A place has one owner: the op that took it, and until then the channel.
+    /// An op that claims while its SID ends takes none.
     #[test]
-    fn a_place_an_op_claimed_is_not_the_channels_to_give_back() {
-        let [third, first, second] = numbers();
-        let line = Arc::default();
+    fn a_place_no_op_took_is_the_channels_to_give_back() {
+        let [first, second, third, fourth] = numbers();
+        let (line, binding): (Arc<Line>, _) = (Arc::default(), Arc::default());
         let mut owed = owed(&[first, second]);
-        owed.created(&line, 1, &Arc::default());
-        owed.claim(first, BOUND, (&line, 2));
-        owed.claim(second, BOUND, (&line, 1));
-        owed.claim(third, BOUND, (&line, 1));
-        assert_eq!(line.places(), [first, second], "a claim opens none");
-        owed.leave(first);
-        assert_eq!(line.places(), [second], "one claimed on another SID");
-        line.open(third, false);
+        owed.created(&line, 1, &binding);
+        for (put, takes) in [(first, true), (second, false), (third, false)] {
+            owed.claim(put, BOUND, (&line, 1));
+            if takes {
+                line.take(7, put);
+            }
+        }
+        assert_eq!(line.places(), [first, second, third]);
+        owed.renumber(third, fourth);
+        assert_eq!(line.places(), [first, second, fourth]);
         owed.leave(second);
-        owed.leave(third);
-        assert_eq!(line.places(), [third, second]);
+        owed.leave(fourth);
+        owed.leave(first);
+        assert_eq!(line.places(), [first], "the op's");
+        owed.ended(&binding);
+        assert_eq!(line.places(), [first]);
+    }
+
+    #[test]
+    fn a_put_that_claimed_alone_leaves_no_place() {
+        for renumbered in [false, true] {
+            let [put, later] = numbers();
+            let (line, binding) = (Arc::default(), Arc::default());
+            let mut owed = owed(&[put]);
+            owed.created(&line, 1, &binding);
+            owed.claim(put, BOUND, (&line, 1));
+            if renumbered {
+                owed.renumber(put, later);
+            } else {
+                owed.leave(put);
+            }
+            owed.ended(&binding);
+            assert_eq!(line.places(), [], "{renumbered}");
+        }
     }
 
     /// Whether a second put at `number` of another channel would go out now.

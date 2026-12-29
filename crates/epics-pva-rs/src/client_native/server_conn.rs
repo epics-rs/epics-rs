@@ -2579,6 +2579,11 @@ impl Line {
         self.change(|turns| turns.renumber(from, to));
     }
 
+    #[cfg(test)]
+    pub(super) fn take(&self, ioid: u32, number: Number) {
+        self.change(|turns| turns.claim(ioid, number));
+    }
+
     fn change(&self, change: impl FnOnce(&mut Turns)) {
         let circuit = self.circuit.get().and_then(std::sync::Weak::upgrade);
         let Some(mut turns) = self.turns() else {

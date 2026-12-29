@@ -478,6 +478,44 @@ fn a_get_takes_its_value_when_there_is_room<S>(
     }
 }
 
+/// Every GET that waits is cancelled or destroyed, the one that is next with
+/// them. Those cancelled are answered when asked again.
+fn a_get_that_is_next_can_be_given_up<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
+    const GET_OPS: std::ops::Range<u32> = 10..26;
+    let (ran, runs) = channel();
+    let ran = parking_lot::Mutex::new(ran);
+    let after = Duration::ZERO;
+    let source = Arc::new(Anew { ran, after });
+    let (_server, addr) = serve(source, isolated_config(), Some(4096));
+    let mut client = Client::connect_small(addr);
+    let (codec, dut) = (PvaCodec::new(), client.sid);
+    let request = build_pv_request_value_only(false);
+    client.send(&codec.build_put_init(dut, PUT, &request));
+    assert!(op_reply(&client.reply(Command::Put)).2);
+    open_gets(&mut client, dut, GET_OPS);
+    for ioid in GET_OPS {
+        client.send(&codec.build_get(dut, ioid));
+    }
+    client.send(&codec.build_put(dut, PUT, &[1, 0b10, 0]));
+    while runs.recv_timeout(FACT_BUDGET).expect("the PUT") != Command::Put {}
+    let (mut again, destroyed): (Vec<u32>, Vec<u32>) = GET_OPS.partition(|ioid| ioid % 2 == 0);
+    for ioid in destroyed {
+        client.send(&codec.build_destroy_request(dut, ioid));
+    }
+    for &ioid in &again {
+        client.send(&cancel(dut, ioid));
+        client.send(&codec.build_get(dut, ioid));
+    }
+    while !again.is_empty() {
+        let (command, body) = client.next();
+        let (ioid, _, success) = op_reply(&body);
+        assert!(success);
+        again.retain(|asked| command != Command::Get.code() || *asked != ioid);
+    }
+}
+
 /// The value is as new as its place, so the updates posted while it waited come
 /// before it.
 fn a_get_that_waited_comes_behind_the_updates_of_then<S>(
@@ -595,6 +633,7 @@ on_every_driver! {
     a_channel_ends_while_nothing_is_read
     a_client_outlives_a_source_that_blocks
     a_get_takes_its_value_when_there_is_room
+    a_get_that_is_next_can_be_given_up
     a_get_that_waited_comes_behind_the_updates_of_then
     a_get_has_its_turn_beside_answers_that_keep_coming
 }

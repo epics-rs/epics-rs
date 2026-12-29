@@ -2789,11 +2789,14 @@ struct ReplyTurn {
     host: Arc<HostQueue>,
     number: u64,
     left: Left,
+    /// Has the permit of [`HeldBytes::next`], of a read that waited for room.
+    has_permit: bool,
 }
 
+#[derive(Default)]
 enum Left {
-    /// With the permit of a read that waited for room ([`HeldBytes::wait_to_read`]).
-    Nothing(Option<tokio::sync::OwnedSemaphorePermit>),
+    #[default]
+    Nothing,
     /// The reply is in `rx`.
     Queued,
     /// The reply of a read, laid in the line at this place: the writer takes it
@@ -2831,7 +2834,14 @@ impl ReplyTurn {
         Self {
             host: host.clone(),
             number,
-            left: Left::Nothing(None),
+            left: Left::Nothing,
+            has_permit: false,
+        }
+    }
+
+    fn start_next(&mut self) {
+        if std::mem::take(&mut self.has_permit) {
+            self.host.replies.held.next.add_permits(1);
         }
     }
 
@@ -2897,9 +2907,9 @@ impl Drop for ReplyTurn {
             .turns
             .binary_search_by_key(&self.number, |turn| turn.number);
         let turn = at.ok().and_then(|at| line.turns.remove(at));
-        let (mut started, mut unsent) = (None, None);
-        match std::mem::replace(&mut self.left, Left::Nothing(None)) {
-            Left::Nothing(permit) => started = permit,
+        let mut unsent = None;
+        match std::mem::take(&mut self.left) {
+            Left::Nothing => {}
             Left::Queued => line.queued += 1,
             Left::Answer(answer) if line.closed => unsent = Some(answer),
             Left::Answer(answer) => {
@@ -2911,7 +2921,8 @@ impl Drop for ReplyTurn {
             }
         }
         self.host.settle(line);
-        drop((turn, unsent, started));
+        self.start_next();
+        drop((turn, unsent));
     }
 }
 
@@ -2927,19 +2938,21 @@ async fn read_in_turn<T>(
     let mut read = std::pin::pin!(read);
     let host = &tx.tx.host;
     let held = &host.replies.held;
-    let started = if held.starts_read() {
-        None
-    } else {
-        // Boxed, so that the other reads carry nothing of it.
-        Box::pin(held.wait_to_read()).await
+    // Boxed, so that the other reads carry nothing of it.
+    let next = match held.starts_read() {
+        true => None,
+        false => Box::pin(held.wait_to_read()).await,
     };
     let mut turn = ReplyTurn::take_to_read(host, ioid);
+    if let Some(next) = next {
+        next.forget();
+        turn.has_permit = true;
+    }
     let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
     if let Poll::Ready(got) = first {
-        turn.left = Left::Nothing(started);
         return (got, turn);
     }
-    drop(started);
+    turn.start_next();
     let waiting = UntilRead(Arc::new(WaitingRead {
         host: Arc::downgrade(host),
         ioid,
@@ -28737,6 +28750,67 @@ mod reply_order_tests {
         assert!(polled.is_pending());
         drop(line);
         assert_eq!(woken.map(|flag| flag.load(Ordering::Relaxed)), [true; 2]);
+    }
+
+    /// However a read that waited for room ends, the next one has its turn, and
+    /// that one alone.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_that_waited_gives_its_turn_on_once() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum EndsBy {
+            BeforeItReads,
+            InItsSource,
+            BeforeItsPlace,
+            Answered,
+            Panicked,
+            PanickedLater,
+        }
+        use EndsBy::*;
+        for ends in [
+            BeforeItReads,
+            InItsSource,
+            BeforeItsPlace,
+            Answered,
+            Panicked,
+            PanickedLater,
+        ] {
+            let wire = Wire::new(8);
+            let turns = || wire.tx.tx.host.replies.held.next.available_permits();
+            let older = wire.read();
+            let (line, full) = (wire.fill_line(), std::cell::OnceCell::new());
+            let source = async {
+                match ends {
+                    InItsSource => std::future::pending().await,
+                    BeforeItsPlace => assert!(full.set(wire.fill_line()).is_ok()),
+                    Panicked => panic!("{ends:?}"),
+                    PanickedLater => {
+                        epics_base_rs::runtime::task::yield_now().await;
+                        panic!("{ends:?}")
+                    }
+                    BeforeItReads | Answered => {}
+                }
+            };
+            let mut get = Box::pin(async {
+                let (_, turn) = read_in_turn(&wire.tx, 1, source).await;
+                let guard = wire.guard(1);
+                guard
+                    .reply(&wire.tx, turn, |_| ExecReply::done(frame(1)))
+                    .await
+            });
+            assert!(polled(get.as_mut()).is_pending());
+            assert_eq!(turns(), 0, "{ends:?}");
+            if ends != BeforeItReads {
+                drop(line);
+                let twice = || (0..2).any(|_| polled(get.as_mut()).is_ready());
+                let twice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(twice));
+                let panicked = matches!(ends, Panicked | PanickedLater);
+                assert_eq!(twice.is_err(), panicked, "{ends:?}");
+                assert_eq!(turns(), usize::from(ends != BeforeItsPlace), "{ends:?}");
+            }
+            drop(get);
+            assert_eq!(turns(), 1, "{ends:?}");
+            drop(older);
+        }
     }
 
     /// The result of an RPC waits as it is while the writer's queue is full.

@@ -6826,6 +6826,37 @@ mod tests {
     use crate::pvdata::encode::{decode_pv_field, encode_pv_field, encode_pv_field_with_bitset};
     use std::io::Cursor;
 
+    /// `op_timeout` bounds the whole operation: an attempt after a lost one
+    /// gets what is left of it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn attempts_after_a_loss_share_one_deadline() {
+        let channel = Arc::new(Channel::new_direct(
+            crate::test_reactor(),
+            "PV".into(),
+            "user".into(),
+            "host".into(),
+            Duration::from_secs(1),
+            crate::client_native::channel::ConnectionPool::new(),
+            "127.0.0.1:5075".parse().unwrap(),
+        ));
+        let attempts = std::cell::Cell::new(0);
+        let begun = tokio::time::Instant::now();
+        let ended = requeue_on_disconnect(&channel, Duration::from_secs(10), || async {
+            attempts.set(attempts.get() + 1);
+            // not-a-wait: virtual time, how long this attempt takes to be lost
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if attempts.get() > 3 {
+                return Ok(());
+            }
+            Err(PvaError::Disconnected)
+        })
+        .await;
+        assert!(matches!(ended, Err(PvaError::Timeout)), "{ended:?}");
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(begun.elapsed(), Duration::from_secs(10));
+    }
+
     /// Monitor `-F delta` must mark only the leaves the server flagged
     /// changed in *this* update. `changed_bitset_to_marked_paths` resolves
     /// the decoded changed `BitSet` to the dotted leaf paths

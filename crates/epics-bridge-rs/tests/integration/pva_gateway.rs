@@ -5142,13 +5142,33 @@ async fn an_rpc_on_an_upstream_that_never_connects_ends_at_rpc_timeout() {
     );
 }
 
+/// The next frame `from` sends, header and payload, or `None` at its end.
+async fn next_frame(from: &mut tokio::net::tcp::OwnedReadHalf) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut frame = vec![0u8; 8];
+    from.read_exact(&mut frame).await.ok()?;
+    let size: [u8; 4] = frame[4..].try_into().unwrap();
+    let size = match (frame[2] & 0x01 != 0, frame[2] & 0x80 != 0) {
+        (true, _) => 0,
+        (false, true) => u32::from_be_bytes(size),
+        (false, false) => u32::from_le_bytes(size),
+    };
+    frame.resize(8 + size as usize, 0);
+    from.read_exact(&mut frame[8..]).await.ok()?;
+    Some(frame)
+}
+
+fn is_app(frame: &[u8], command: epics_pva_rs::proto::Command) -> bool {
+    frame[2] & 0x01 == 0 && frame[3] == command.code()
+}
+
 /// Forwards connections to `upstream` and reports the pvRequest bytes of
 /// each RPC INIT a client sends over them.
 async fn rpc_init_recorder(
     upstream: SocketAddr,
 ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
     use epics_pva_rs::proto::Command;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (init, inits) = tokio::sync::mpsc::unbounded_channel();
@@ -5162,28 +5182,81 @@ async fn rpc_init_recorder(
                 tokio::spawn(async move {
                     let _ = tokio::io::copy(&mut from_up, &mut to_down).await;
                 });
-                let mut header = [0u8; 8];
-                while from_down.read_exact(&mut header).await.is_ok() {
-                    let size: [u8; 4] = header[4..].try_into().unwrap();
-                    let (control, big_endian) = (header[2] & 0x01 != 0, header[2] & 0x80 != 0);
-                    let size = match (control, big_endian) {
-                        (true, _) => 0,
-                        (false, true) => u32::from_be_bytes(size),
-                        (false, false) => u32::from_le_bytes(size),
-                    };
-                    let mut payload = vec![0u8; size as usize];
-                    from_down.read_exact(&mut payload).await.unwrap();
+                while let Some(frame) = next_frame(&mut from_down).await {
                     // sid, ioid, subcommand, then an INIT's pvRequest.
-                    if !control && header[3] == Command::Rpc.code() && payload[8] & 0x08 != 0 {
-                        let _ = init.send(payload[9..].to_vec());
+                    if is_app(&frame, Command::Rpc) && frame[16] & 0x08 != 0 {
+                        let _ = init.send(frame[17..].to_vec());
                     }
-                    to_up.write_all(&header).await.unwrap();
-                    to_up.write_all(&payload).await.unwrap();
+                    to_up.write_all(&frame).await.unwrap();
                 }
             });
         }
     });
     (addr, inits)
+}
+
+/// Forwards connections to `upstream`, and has the channel of the first RPC
+/// INIT destroyed in the very write that answers that INIT.
+async fn first_rpc_channel_destroyer(upstream: SocketAddr) -> SocketAddr {
+    use epics_pva_rs::proto::Command;
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut destroys = true;
+        while let Ok((down, _)) = listener.accept().await {
+            let up = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            let (mut from_up, mut to_up) = up.into_split();
+            let (mut from_down, mut to_down) = down.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_down, &mut to_up).await;
+            });
+            let mut destroys = std::mem::take(&mut destroys);
+            tokio::spawn(async move {
+                // sid, cid
+                let mut channel = Vec::new();
+                while let Some(mut frame) = next_frame(&mut from_up).await {
+                    if is_app(&frame, Command::CreateChannel) {
+                        channel = [&frame[12..16], &frame[8..12]].concat();
+                    }
+                    if is_app(&frame, Command::Rpc) && std::mem::take(&mut destroys) {
+                        let size = match frame[2] & 0x80 != 0 {
+                            true => 8u32.to_be_bytes(),
+                            false => 8u32.to_le_bytes(),
+                        };
+                        let head = [frame[0], frame[1], frame[2]];
+                        frame.extend(head);
+                        frame.push(Command::DestroyChannel.code());
+                        frame.extend(size);
+                        frame.extend(&channel);
+                    }
+                    if to_down.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// An RPC whose upstream channel is lost between the INIT's answer and the
+/// argument is opened anew, and runs once.
+// One thread: the client reads the answer and the loss before the RPC goes on.
+#[tokio::test]
+async fn an_rpc_whose_channel_is_lost_before_its_argument_is_opened_anew() {
+    let (us, mut calls, answer) = rpc_upstream();
+    let (recorder, mut inits) = rpc_init_recorder(us.tcp_addr()).await;
+    let upstream = PvaClient::builder()
+        .server_addr(first_rpc_channel_destroyer(recorder).await)
+        .timeout(FACT_BUDGET)
+        .build();
+    let paths = RpcPaths::new(upstream, FACT_BUDGET);
+    answer.notify_one();
+    paths.call("no peer", SLOW_RPC).await.unwrap();
+    assert!(inits.try_recv().is_ok() && inits.try_recv().is_ok());
+    assert!(calls.try_recv().is_ok());
+    assert!(calls.try_recv().is_err(), "it ran twice");
 }
 
 /// An RPC whose downstream sent no pvRequest goes upstream with the very

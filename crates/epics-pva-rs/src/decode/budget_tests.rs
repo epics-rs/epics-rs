@@ -11,6 +11,7 @@ use fact_budget::FACT_BUDGET;
 
 use crate::client_native::context::PvaClient;
 use crate::decode::{decode_connection_validation_request, try_parse_frame};
+use crate::error::PvaError;
 use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
@@ -251,6 +252,10 @@ async fn reply(op: Op, value: Vec<u8>) -> (Outcome, usize) {
                 Ok(())
             }
         };
+        if matches!(done, Err(PvaError::Disconnected)) {
+            // An RPC is not sent again; `serve` tells of the reset.
+            std::future::pending::<()>().await;
+        }
         done.expect("the reply is the operation's answer");
         Outcome::Took
     };

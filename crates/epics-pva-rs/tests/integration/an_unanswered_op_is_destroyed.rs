@@ -157,6 +157,7 @@ async fn serve_conn(
 
 pub(crate) struct Rig {
     pub(crate) client: PvaClient,
+    pub(crate) addr: std::net::SocketAddr,
     seen: mpsc::UnboundedReceiver<Seen>,
     pokes: mpsc::UnboundedSender<Poke>,
 }
@@ -183,6 +184,7 @@ impl Rig {
         let client = configure(PvaClient::builder().server_addr(addr).timeout(FACT_BUDGET)).build();
         Self {
             client,
+            addr,
             seen,
             pokes,
         }

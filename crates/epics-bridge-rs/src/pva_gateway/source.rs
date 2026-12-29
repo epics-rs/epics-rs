@@ -33,7 +33,7 @@ use epics_base_rs::server::access_security::{AccessSecurityConfig, AcfPairCell, 
 #[cfg(test)]
 use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
-use epics_pva_rs::client_native::ops_v2::{PutError, PutSession, RpcArg, RpcError};
+use epics_pva_rs::client_native::ops_v2::{CommandError, PutError, PutSession, RpcArg};
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::{PvRequest, PvRequestBuilder};
@@ -732,10 +732,11 @@ impl LaneSearch for LaneHold {
 ///
 /// Anything else (a timeout, a dropped circuit, a decode error) is OUR
 /// failure, not a forwarded one, and is authored here as a local error.
-pub(super) fn upstream_op_error(e: epics_pva_rs::error::PvaError) -> OpError {
-    match e {
-        epics_pva_rs::error::PvaError::RemoteError(status) => OpError::remote(status),
-        other => OpError::failed(other.to_string()),
+pub(super) fn upstream_op_error<E: std::fmt::Display + Into<PvaError>>(e: E) -> OpError {
+    let text = e.to_string();
+    match e.into() {
+        PvaError::RemoteError(status) => OpError::remote(status),
+        _ => OpError::failed(text),
     }
 }
 
@@ -1625,8 +1626,8 @@ impl GatewayChannelSource {
     /// One upstream RPC under the peer's own identity, or as anonymous,
     /// limited by [`Self::rpc_timeout`] alone. The policy in force as the
     /// argument is sent decides whether and where it goes; one that was sent
-    /// is not taken back. A lost channel has it opened and sent again, as
-    /// pvxs re-queues its one-call RPC, and each sending asks the policy.
+    /// is not taken back, nor sent again: only a channel lost before that has
+    /// the call opened anew, and the policy asked anew.
     async fn forward_rpc(
         &self,
         checked: AccessChecked,
@@ -1650,11 +1651,8 @@ impl GatewayChannelSource {
                 };
                 let op = self.policy.follow(&mut call, opened).await?;
                 match op.execute(RpcArg::Typed { desc, value }).await {
-                    Err(
-                        RpcError::NotSent(PvaError::Disconnected)
-                        | RpcError::Sent(PvaError::Disconnected),
-                    ) => {}
-                    answer => return answer.map_err(|e| upstream_op_error(e.into())),
+                    Err(CommandError::NotSent(PvaError::Disconnected)) => {}
+                    answer => return answer.map_err(upstream_op_error),
                 }
             }
         };
@@ -2010,7 +2008,7 @@ impl GatewayPutSink {
         if let Err(PutError::NotSent(_) | PutError::Sent(PvaError::Disconnected)) = &result {
             self.session = None;
         }
-        result.map_err(|e| upstream_op_error(e.into()))
+        result.map_err(upstream_op_error)
     }
 
     /// Sends `call`, the put of the leaves `changed` marks in `delta`. A put
@@ -3247,7 +3245,8 @@ mod tests {
     /// A GET, a PUT, an RPC and a put on a held session that reach a channel
     /// a reload moved, ahead of the reload's own close: the channel ends
     /// instead of running them with the old PV's type, so the client's next
-    /// channel gives each the new PV's, once, and the held put runs nowhere.
+    /// channel gives the GET and the PUT the new PV's, once, and the RPC and
+    /// the held put, sent already, run nowhere.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream() {
@@ -3320,6 +3319,9 @@ mod tests {
                 "PUT" => ds.pvput("GW:N", "text").await.expect("a put"),
                 "RPC" => {
                     let (desc, arg) = typed(ScalarType::Double, ScalarValue::Double(3.0));
+                    let ended = ds.pvrpc("GW:N", &desc, &arg).await;
+                    assert!(matches!(ended, Err(PvaError::Disconnected)), "{ended:?}");
+                    assert!(ran.lock().is_empty());
                     let reply = ds.pvrpc("GW:N", &desc, &arg).await.expect("an RPC");
                     assert_eq!(value_in(reply.into_value().unwrap().1), new);
                 }
@@ -4710,32 +4712,6 @@ ASG(LOCKED) {
                 .unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
             assert_eq!(*upstream.made.lock(), ["SLOW"], "{op:?}");
         }
-    }
-
-    /// An RPC whose upstream is lost while it runs there is sent again only
-    /// while the policy lets it go.
-    #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_lost_rpc_the_acf_refuses_by_then_is_not_sent_again() {
-        let (upstream, us, mut src) = late_ops(0);
-        let log = tempfile::NamedTempFile::new().unwrap();
-        Reloaded::before(&mut src, "SLOW", log.path()).await;
-        let ctx = make_ctx("h", "alice", "ca");
-        let checked = check(&src, "GW", &ctx).await;
-        let src = Arc::new(src);
-        let call = tokio::spawn({
-            let src = src.clone();
-            async move { Sent::Rpc.through(&src, checked, ctx).await }
-        });
-        upstream.asked_reaches(1).await;
-        Reloaded::Ungranted.reload(&src).await;
-        drop(us);
-        let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, call)
-            .await
-            .expect("the RPC still waits")
-            .unwrap();
-        let refused = ended.expect_err("the ACF refuses it");
-        assert_eq!(refused.kind, OpErrorKind::Denied, "{refused:?}");
     }
 
     /// A put that waits for the answer an earlier, given-up put on its op

@@ -13983,11 +13983,11 @@ ASG(NewGroup) {
             until("upstream's event is stored", || pv.is_current()).await;
             let third = shadow_monitor(&db, name, 3, *mask);
             let gets = [got(get).await, got(shadow_get(&db, name)).await];
-            assert_eq!(
-                gets.map(|got| got.expect("answered")),
-                [4.0, now].map(EpicsValue::Double),
-                "{name}"
-            );
+            let [first, second_get] = gets.map(|got| got.expect("answered"));
+            // The IOC answers it behind the connect read, so maybe with 5.0.
+            let either = [4.0, now].map(EpicsValue::Double);
+            assert!(either.contains(&first), "{name}: {first:?}");
+            assert_eq!(second_get, EpicsValue::Double(now), "{name}");
             upstream_caught_up(&mgr, name).await;
             for mut monitor in [early, second, third] {
                 let first = monitor.try_recv().expect("a first value");

@@ -2,6 +2,7 @@
 //! server says takes [`LAG`] to arrive, and what the client says if asked for.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::deadline_from_now;
 use epics_ca_rs::protocol::{
     CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
@@ -14,7 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 

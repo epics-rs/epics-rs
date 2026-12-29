@@ -74,6 +74,9 @@
 //! does this one: raised that late, it silences the next episode's report
 //! until a slot comes back, and refuses nothing.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
@@ -637,7 +640,8 @@ pub(super) trait Run: Send + Sync {
 /// A task's run-queue entry. The task's state stays `SCHEDULED` while the
 /// entry exists, so no later wake re-queues it: dropped un-run — queued past
 /// shutdown, left in a band that is torn down, refused by an exhausted arena —
-/// the entry cancels the task, or its handle would never resolve.
+/// the entry cancels the task ([`cancel_refused`]), or its handle would never
+/// resolve.
 pub(super) struct TaskEntry(Option<Arc<dyn Run>>);
 
 impl TaskEntry {
@@ -655,9 +659,67 @@ impl TaskEntry {
 impl Drop for TaskEntry {
     fn drop(&mut self) {
         if let Some(task) = self.0.take() {
-            task.cancel_unrun();
+            cancel_refused(task);
         }
     }
+}
+
+/// The refused tasks that wait for the cancel in progress; `None` outside one.
+type Waiting = Option<VecDeque<Arc<dyn Run>>>;
+
+thread_local! {
+    /// This thread's. Without a destructor, so that a cancel made by another
+    /// local's destructor still finds it.
+    static REFUSED: RefCell<ManuallyDrop<Waiting>> =
+        const { RefCell::new(ManuallyDrop::new(None)) };
+}
+
+/// Cancel a task whose band dropped its entry, behind the cancel in progress
+/// on this thread if there is one: a cancelled task may wake the next as it is
+/// dropped, and a chain of them would otherwise nest once per task. So a
+/// destructor must not wait for a task that a stopped band refuses it.
+#[cold]
+fn cancel_refused(task: Arc<dyn Run>) {
+    let mut task = Some(task);
+    let _ = REFUSED.try_with(|refused| {
+        if let Some(waiting) = refused.borrow_mut().as_mut() {
+            waiting.extend(task.take());
+        }
+    });
+    if let Some(task) = task {
+        cancel_in_turn(move || task.cancel_unrun());
+    }
+}
+
+/// Run `cancel`, and after it each task refused meanwhile. Inside another
+/// `cancel_in_turn` those are left to the outer one.
+fn cancel_in_turn(cancel: impl FnOnce()) {
+    let outermost = REFUSED.try_with(|refused| {
+        let mut refused = refused.borrow_mut();
+        let outermost = refused.is_none();
+        if outermost {
+            **refused = Some(VecDeque::new());
+        }
+        outermost
+    });
+    run_isolated(FACILITY, cancel);
+    if outermost != Ok(true) {
+        return;
+    }
+    while let Some(task) = next_refused() {
+        run_isolated(FACILITY, move || task.cancel_unrun());
+    }
+}
+
+/// The next task to cancel; the turn is over when there is none.
+fn next_refused() -> Option<Arc<dyn Run>> {
+    REFUSED.with_borrow_mut(|refused| {
+        let next = refused.as_mut().and_then(VecDeque::pop_front);
+        if next.is_none() {
+            **refused = None;
+        }
+        next
+    })
 }
 
 /// One priority band: a bounded lock-free FIFO plus the park slots its workers
@@ -1049,7 +1111,7 @@ impl PriorityQueue {
     fn request_shutdown(&self) {
         self.word.fetch_or(band_state::SHUTDOWN, Ordering::SeqCst);
         self.parking.wake_all();
-        self.tasks.close();
+        cancel_in_turn(|| self.tasks.close());
     }
 
     /// A worker's loop unwound: shut the band down, its drain no longer
@@ -4266,5 +4328,282 @@ mod rv_stop_race {
             late_total += late.load(Ordering::SeqCst);
         }
         assert_eq!(late_total, 0, "callbacks ran after callbackStop returned");
+    }
+}
+
+#[cfg(test)]
+mod cancelled_in_turn {
+    use super::*;
+    use crate::runtime::background::{JoinFuture, spawn_future};
+    use std::pin::Pin;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll};
+    use std::time::Instant;
+
+    /// What the [`Parks`] tasks of one test have been through.
+    struct Dropped {
+        times: Vec<AtomicUsize>,
+        /// The most drops open at once on one thread.
+        deepest: AtomicUsize,
+        wakers: Vec<std::sync::OnceLock<std::task::Waker>>,
+    }
+
+    impl Dropped {
+        fn new(tasks: usize) -> Arc<Self> {
+            Arc::new(Dropped {
+                times: (0..tasks).map(|_| AtomicUsize::new(0)).collect(),
+                deepest: AtomicUsize::new(0),
+                wakers: (0..tasks).map(|_| std::sync::OnceLock::new()).collect(),
+            })
+        }
+
+        fn times(&self) -> Vec<usize> {
+            let times = self.times.iter();
+            times.map(|t| t.load(Ordering::SeqCst)).collect()
+        }
+
+        /// Each task dropped once, none inside another's drop.
+        fn assert_in_turn(&self) {
+            let wrong = self.times().into_iter().filter(|t| *t != 1).count();
+            assert_eq!(wrong, 0, "tasks not dropped exactly once");
+            assert_eq!(self.deepest.load(Ordering::SeqCst), 1, "drops nested");
+        }
+    }
+
+    thread_local! {
+        static OPEN_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A task that never ends by itself; its drop is counted and runs `last`.
+    struct Parks {
+        dropped: Arc<Dropped>,
+        at: usize,
+        joins: Option<JoinFuture<()>>,
+        last: Option<Callback>,
+    }
+
+    impl Parks {
+        fn new(dropped: &Arc<Dropped>, at: usize, last: impl FnOnce() + Send + 'static) -> Self {
+            Parks {
+                dropped: Arc::clone(dropped),
+                at,
+                joins: None,
+                last: Some(Box::new(last)),
+            }
+        }
+    }
+
+    impl Future for Parks {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let _ = self.dropped.wakers[self.at].set(cx.waker().clone());
+            match &mut self.joins {
+                Some(joins) => Pin::new(joins).poll(cx).map(|_| ()),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl Drop for Parks {
+        fn drop(&mut self) {
+            struct Open;
+            impl Drop for Open {
+                fn drop(&mut self) {
+                    OPEN_DROPS.with(|open| open.set(open.get() - 1));
+                }
+            }
+            let open = OPEN_DROPS.with(|open| {
+                open.set(open.get() + 1);
+                open.get()
+            });
+            let _open = Open;
+            self.dropped.deepest.fetch_max(open, Ordering::SeqCst);
+            self.dropped.times[self.at].fetch_add(1, Ordering::SeqCst);
+            if let Some(last) = self.last.take() {
+                last();
+            }
+        }
+    }
+
+    fn one_worker(name: &str) -> DedicatedExecutor {
+        DedicatedExecutor::new(name, ThreadPriority::Custom(18), 1).expect("executor starts")
+    }
+
+    fn until_idle(exec: &DedicatedExecutor) {
+        let by = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !exec.queue.is_idle() {
+            assert!(Instant::now() < by, "the band never went idle");
+            std::thread::yield_now();
+        }
+    }
+
+    const CHAIN: usize = 100_000;
+
+    fn on_a_small_stack(body: impl FnOnce() + Send + 'static) {
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        small.spawn(body).unwrap().join().unwrap();
+    }
+
+    /// Spawn the chain's `at`th task on a band that is shut down; its drop
+    /// spawns the next.
+    fn spawn_refused(band: CallbackHandle, dropped: Arc<Dropped>, at: usize) {
+        let (next, seen) = (band.clone(), Arc::clone(&dropped));
+        let parks = Parks::new(&dropped, at, move || {
+            if at + 1 < seen.times.len() {
+                spawn_refused(next, seen, at + 1);
+            }
+        });
+        spawn_future(&band, CallbackPriority::Medium, parks);
+    }
+
+    #[test]
+    fn a_shutdown_ends_a_long_chain_of_tasks_that_each_wake_the_next() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut exec = one_worker("WAKECHAIN");
+        let dropped = Dropped::new(CHAIN);
+        for at in 0..CHAIN {
+            let seen = Arc::clone(&dropped);
+            let parks = Parks::new(&dropped, at, move || {
+                if let Some(next) = seen.wakers.get(at + 1) {
+                    next.get().expect("polled").wake_by_ref();
+                }
+            });
+            spawn_future(&exec.handle(), CallbackPriority::Medium, parks);
+        }
+        until_idle(&exec);
+        on_a_small_stack(move || exec.shutdown());
+        dropped.assert_in_turn();
+    }
+
+    #[test]
+    fn a_shutdown_ends_a_long_chain_of_tasks_that_each_join_the_last() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut exec = one_worker("JOINCHAIN");
+        let dropped = Dropped::new(CHAIN);
+        let mut joins = None;
+        for at in 0..CHAIN {
+            let mut parks = Parks::new(&dropped, at, || {});
+            parks.joins = joins.take();
+            let task = spawn_future(&exec.handle(), CallbackPriority::Medium, parks);
+            joins = Some(task);
+        }
+        until_idle(&exec);
+        on_a_small_stack(move || exec.shutdown());
+        dropped.assert_in_turn();
+        assert!(joins.unwrap().is_finished());
+    }
+
+    #[test]
+    fn a_long_chain_of_spawns_refused_in_each_others_drop_ends() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut exec = one_worker("SPAWNCHAIN");
+        exec.shutdown();
+        let dropped = Dropped::new(CHAIN);
+        let (band, seen) = (exec.handle(), Arc::clone(&dropped));
+        on_a_small_stack(move || spawn_refused(band, seen, 0));
+        dropped.assert_in_turn();
+    }
+
+    /// Whether the thread's other locals are registered before the first
+    /// cancel or after it, their destructors may drop a task.
+    #[test]
+    fn a_task_refused_in_a_thread_locals_destructor_is_cancelled_in_turn() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        struct AtExit(Option<(CallbackHandle, Arc<Dropped>)>);
+        impl Drop for AtExit {
+            fn drop(&mut self) {
+                if let Some((band, dropped)) = self.0.take() {
+                    spawn_refused(band, dropped, 0);
+                }
+            }
+        }
+        thread_local! {
+            static AT_EXIT: std::cell::RefCell<AtExit> =
+                const { std::cell::RefCell::new(AtExit(None)) };
+        }
+        let mut exec = one_worker("EXITCHAIN");
+        exec.shutdown();
+        for cancel_first in [false, true] {
+            let (dropped, before) = (Dropped::new(CHAIN), Dropped::new(2));
+            let (band, seen, first) = (exec.handle(), Arc::clone(&dropped), Arc::clone(&before));
+            on_a_small_stack(move || {
+                if cancel_first {
+                    spawn_refused(band.clone(), Arc::clone(&first), 0);
+                }
+                AT_EXIT.with(|at_exit| at_exit.borrow_mut().0 = Some((band.clone(), seen)));
+                if !cancel_first {
+                    spawn_refused(band, first, 0);
+                }
+            });
+            before.assert_in_turn();
+            dropped.assert_in_turn();
+        }
+    }
+
+    /// Only ever refused; tells it by calling the closure.
+    struct Refused<F>(F);
+
+    impl<F: Fn() + Send + Sync> Run for Refused<F> {
+        fn run(self: Arc<Self>) {
+            unreachable!("refused");
+        }
+
+        fn cancel_unrun(&self) {
+            (self.0)();
+        }
+    }
+
+    fn refuse(cancelled: impl Fn() + Send + Sync + 'static) {
+        drop(TaskEntry::new(Arc::new(Refused(cancelled))));
+    }
+
+    #[test]
+    fn a_panicking_cancel_ends_neither_the_turn_nor_the_tasks_behind_it() {
+        let (tx, rx) = mpsc::channel();
+        let tell = tx.clone();
+        refuse(move || {
+            for at in [1, 2] {
+                let tell = tell.clone();
+                refuse(move || {
+                    tell.send(at).unwrap();
+                    assert_ne!(at, 1, "the second's cancel");
+                });
+            }
+            tell.send(0).unwrap();
+            panic!("the first's cancel");
+        });
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+        refuse(move || tx.send(3).unwrap());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [3]);
+    }
+
+    /// An owner that shuts its executor down in its own drop finds the
+    /// executor's tasks gone, as every other caller of `shutdown` does.
+    #[test]
+    fn a_shutdown_inside_a_tasks_drop_leaves_no_task_of_its_band() {
+        let (mut outer, mut inner) = (one_worker("OUTEREXEC"), one_worker("INNEREXEC"));
+        let dropped = Dropped::new(2);
+        let of_inner = Parks::new(&dropped, 1, || {});
+        spawn_future(&inner.handle(), CallbackPriority::Medium, of_inner);
+        until_idle(&inner);
+        let (tx, rx) = mpsc::channel();
+        let seen = Arc::clone(&dropped);
+        let owner = Parks::new(&dropped, 0, move || {
+            inner.shutdown();
+            tx.send(seen.times()).expect("send");
+        });
+        spawn_future(&outer.handle(), CallbackPriority::Medium, owner);
+        until_idle(&outer);
+        outer.shutdown();
+        assert_eq!(rx.try_recv().expect("dropped by the shutdown"), [1, 1]);
     }
 }

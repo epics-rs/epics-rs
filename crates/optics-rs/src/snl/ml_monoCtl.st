@@ -47,6 +47,8 @@ monitor opAck;
 short   putVals; 
 assign  putVals to "{P}ml_monoPut";
 monitor putVals;
+short   putCleared;
+assign  putCleared to "{P}ml_monoPut";
 
 /* {P}ml_monoMode is the user's "Manual/Auto" menu.  If {P}ml_monoMode==0,
  * nothing happens to motors until the user sets {P}ml_monoPut=1.  If
@@ -1280,6 +1282,7 @@ state move_ml_mono {
 
 	when (1) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono\n");
+		TAKEN_WITH_PUT;
 	} state waitForCmndEnter
 }
 

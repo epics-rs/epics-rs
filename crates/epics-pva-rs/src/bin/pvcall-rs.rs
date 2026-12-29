@@ -20,6 +20,7 @@
 use clap::Parser;
 use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::client_native::ops_v2::CommandError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarValue};
 
 #[derive(Parser)]
@@ -191,6 +192,11 @@ async fn main() {
         // tools/call.cpp:151-153.
         Err(epics_pva_rs::error::PvaError::Timeout) => {
             epics_libcom_rs::stderr_println!("Timeout");
+            std::process::exit(1);
+        }
+        Err(epics_pva_rs::error::PvaError::Disconnected) => {
+            let e = CommandError::Sent(epics_pva_rs::error::PvaError::Disconnected);
+            epics_libcom_rs::stderr_println!("pvcall-rs: RPC failed: {e}");
             std::process::exit(1);
         }
         Err(e) => {

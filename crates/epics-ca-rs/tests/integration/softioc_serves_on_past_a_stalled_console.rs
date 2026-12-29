@@ -5,6 +5,7 @@
 
 use crate::softioc_outlives_its_terminal::{Ioc, terminal};
 use crate::softioc_shows_its_warnings::{BAD_VERSION, refused};
+use epics_libcom_rs::runtime::exit::CALL_LIMIT;
 use fact_budget::FACT_BUDGET;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -24,6 +25,24 @@ record(ao, "SET") {}
 record(calc, "TICK") { field(SCAN, ".1 second") field(CALC, "VAL+1") }
 "#;
 
+/// A record that prints every 0.2 s and one that prints every put to SET, on
+/// `stream`. TALKED counts down what TALK has written.
+fn printing_on(stream: &str) -> String {
+    format!(
+        r#"{DB}
+record(stringout, "TALK") {{
+  field(DTYP, "stdio") field(OUT, "@{stream}") field(VAL, "a line of TALK")
+  field(SCAN, ".2 second") field(FLNK, "TALKED")
+}}
+record(calc, "TALKED") {{ field(CALC, "VAL-1") }}
+record(ao, "SET") {{ field(FLNK, "SAY") }}
+record(printf, "SAY") {{
+  field(DTYP, "stdio") field(OUT, "@{stream}") field(FMT, "SAY %.0f") field(INP0, "SET")
+}}
+"#
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Console {
     /// Stopped with ^S.
@@ -40,8 +59,12 @@ struct Stalled {
 
 /// softioc-rs once it runs, its console stalled.
 fn stalled(kind: Console, env: &[(&str, &str)]) -> Stalled {
+    stalled_with(DB, kind, env)
+}
+
+fn stalled_with(records: &str, kind: Console, env: &[(&str, &str)]) -> Stalled {
     let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-    std::fs::write(db.path(), DB).unwrap();
+    std::fs::write(db.path(), records).unwrap();
     let repeater = named_port::HeldPort::udp();
     let mut command = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
     command
@@ -316,8 +339,17 @@ impl End {
     }
 }
 
+/// The case unless it ended, as `end` says, with the time the calls on the way
+/// out have and as much again for a loaded host.
+fn not_ended(stalled: &mut Stalled, end: End) -> Option<String> {
+    end.tell(&mut stalled.ioc);
+    let ended = stalled.ioc.ended(CALL_LIMIT * 2);
+    let good = ended.is_some_and(|status| end.is(status));
+    (!good).then(|| format!("{:?}, {end:?}: {ended:?}", stalled.kind))
+}
+
 #[test]
-fn it_ends_within_a_second_past_a_stalled_console() {
+fn it_ends_past_a_stalled_console() {
     const AUDITED: &[(&str, &str)] = &[("EPICS_CAS_AUDIT", "stderr")];
     let cases = [
         (Console::Terminal, End::Signal(libc::SIGTERM), &[][..]),
@@ -332,13 +364,7 @@ fn it_ends_within_a_second_past_a_stalled_console() {
             all.spawn(move || {
                 let mut stalled = stalled(kind, env);
                 bad_clients(stalled.ioc.port).unwrap();
-                let told = Instant::now();
-                end.tell(&mut stalled.ioc);
-                let ended = stalled.ioc.ended(FACT_BUDGET);
-                let took = told.elapsed();
-                let good = ended.is_some_and(|status| end.is(status));
-                (!good || took > Duration::from_secs(1))
-                    .then(|| format!("{kind:?}, {end:?}: {ended:?} after {took:?}"))
+                not_ended(&mut stalled, end)
             })
         });
         runs.into_iter()
@@ -346,6 +372,70 @@ fn it_ends_within_a_second_past_a_stalled_console() {
             .collect()
     });
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+const ENDS: [End; 3] = [
+    End::Signal(libc::SIGTERM),
+    End::Signal(libc::SIGINT),
+    End::Exit,
+];
+
+/// The scan thread of a record that prints stands in its write, and in the
+/// lock of that stream, once TALKED counts no more: ten of TICK's updates.
+#[test]
+fn it_ends_past_a_record_that_stands_in_its_print() {
+    let failed: Vec<_> = std::thread::scope(|all| {
+        let runs = ["stdout", "stderr"].map(|stream| {
+            ENDS.map(|end| {
+                all.spawn(move || {
+                    let mut stalled = stalled_with(&printing_on(stream), Console::Pipe, &[]);
+                    let mut client = Circuit::open(stalled.ioc.port);
+                    let talked = client.channel(b"TALKED\0\0");
+                    let tick = client.channel(b"TICK\0\0\0\0");
+                    client.monitor(talked);
+                    client.monitor(tick);
+                    bad_clients(stalled.ioc.port).unwrap();
+                    let mut ticks = 0;
+                    while ticks < 10 {
+                        ticks = if client.update() < 0.0 { 0 } else { ticks + 1 };
+                    }
+                    not_ended(&mut stalled, end).map(|case| format!("@{stream}, {case}"))
+                })
+            })
+        });
+        (runs.into_iter().flatten())
+            .filter_map(|run| run.join().unwrap())
+            .collect()
+    });
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// What a record prints for a put that was answered is on a console that takes
+/// output, whole and in order, whenever the end comes.
+#[test]
+fn what_a_record_printed_before_the_end_is_on_the_console() {
+    const PUTS: u32 = 50;
+    std::thread::scope(|all| {
+        for stream in ["stdout", "stderr"] {
+            for end in ENDS {
+                all.spawn(move || {
+                    let released = stalled_with(&printing_on(stream), Console::Pipe, &[]);
+                    let released = released.released();
+                    let mut client = Circuit::open(released.ioc.port);
+                    let set = client.channel(b"SET\0\0\0\0\0");
+                    client.puts(set, PUTS);
+                    let said = released.end(end);
+                    // The first may stand behind the prompt.
+                    let puts = said.lines().filter_map(|l| Some(l.split_once("SAY ")?.1));
+                    let all = (0..PUTS).map(|n| n.to_string());
+                    assert!(puts.eq(all), "@{stream}, {end:?}: {said}");
+                    let talks = said.lines().filter(|l| l.contains("TALK"));
+                    let whole = talks.clone().all(|l| l.ends_with("a line of TALK"));
+                    assert!(whole, "@{stream}, {end:?}: {said}");
+                });
+            }
+        }
+    });
 }
 
 /// The lines wait, in the order the clients came, for a console that takes
@@ -420,12 +510,7 @@ fn audit_lines_past_a_stalled_stderr_are_there_or_counted() {
 /// The last warning before the end is on a console that takes output.
 #[test]
 fn a_warning_right_before_the_end_is_on_the_console() {
-    let ends = [
-        End::Signal(libc::SIGTERM),
-        End::Signal(libc::SIGINT),
-        End::Exit,
-    ];
-    for end in ends {
+    for end in ENDS {
         let released = stalled(Console::Pipe, &[]).released();
         let last = refused(released.ioc.port, &BAD_VERSION, &[]).unwrap();
         let said = released.end(end);

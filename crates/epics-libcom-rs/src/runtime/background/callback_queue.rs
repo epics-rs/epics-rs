@@ -1388,7 +1388,7 @@ impl Parking {
     /// the next wake goes to slot 0.
     #[cfg(test)]
     pub(super) fn every_slot_asleep(&self) -> bool {
-        self.slots.iter().all(|s| s.announced_for_test())
+        self.slots.iter().all(|s| s.parked_for_test())
     }
 
     /// Worker `slot` is parked and no wake is on its way to it.

@@ -2,7 +2,7 @@
 
 /// The stream a [`LogLine`] goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LogStream {
+pub(crate) enum LogStream {
     /// Whatever [`errlog_set_console`](super::errlog_set_console) names.
     Console,
     Stderr,
@@ -13,7 +13,7 @@ pub(super) struct LogLine {
     /// How many errlog messages were admitted before it, which it follows.
     pub(super) after: u64,
     pub(super) to: LogStream,
-    pub(super) text: Box<str>,
+    pub(super) text: Box<[u8]>,
 }
 
 /// Lines no errlog listener hears, kept apart from C's arena: they neither
@@ -33,16 +33,22 @@ impl LogLines {
     /// until the worker takes these lines, so that its count stands exactly
     /// where the missing lines were.
     pub(super) fn push(&mut self, line: LogLine) -> bool {
-        let cost = std::mem::size_of::<LogLine>() + line.text.len();
-        let lost = &mut self.lost[line.to as usize];
-        let full = !self.lines.is_empty() && self.bytes + cost > Self::MAX_BYTES;
-        if full || *lost > 0 {
-            *lost += 1;
+        if !self.takes(line.to, line.text.len()) {
+            self.lost[line.to as usize] += 1;
             return false;
         }
-        self.bytes += cost;
+        self.bytes += Self::cost(line.text.len());
         self.lines.push(line);
         true
+    }
+
+    pub(super) fn takes(&self, to: LogStream, len: usize) -> bool {
+        let has_room = self.lines.is_empty() || self.bytes + Self::cost(len) <= Self::MAX_BYTES;
+        has_room && self.lost[to as usize] == 0
+    }
+
+    fn cost(len: usize) -> usize {
+        std::mem::size_of::<LogLine>() + len
     }
 
     pub(super) fn lost(&self, to: LogStream) -> usize {
@@ -58,7 +64,7 @@ mod tests {
         LogLine {
             after: 0,
             to,
-            text: "x".repeat(len).into(),
+            text: vec![b'x'; len].into(),
         }
     }
 

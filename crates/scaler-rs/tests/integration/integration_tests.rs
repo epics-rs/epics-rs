@@ -717,6 +717,7 @@ record(scaler, "TEST:SC_E2") {
 "#;
     let macros = HashMap::new();
     let server = CaServerBuilder::new()
+        .port(0)
         .register_record_type("scaler", || Box::new(ScalerRecord::default()))
         .db_string(db_str, &macros)
         .unwrap()
@@ -777,6 +778,7 @@ record(scaler, "TEST:SC_E2B") {
 "#;
     let macros = HashMap::new();
     let server = CaServerBuilder::new()
+        .port(0)
         .register_record_type("scaler", || Box::new(ScalerRecord::default()))
         .db_string(db_str, &macros)
         .unwrap()

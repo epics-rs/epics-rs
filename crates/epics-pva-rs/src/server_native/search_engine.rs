@@ -30,11 +30,15 @@ use tracing::debug;
 #[cfg(not(epics_embedded_target))]
 use crate::codec::PvaCodec;
 use crate::config::Endpoint;
+use crate::proto::ByteOrder;
 use crate::proto::PvaHeader;
 #[cfg(not(epics_embedded_target))]
-use crate::proto::{ByteOrder, ip_to_bytes};
+use crate::proto::ip_to_bytes;
 
-use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
+use super::kept_search::{Kept, Waiting};
+use super::search::{
+    Claims, Open, SearchRequest, build_search_response_proto, parse_search_request,
+};
 use crate::udp_collector::{
     Asked, Dest, Family, Listened, McastGroup, SearchListener, Takes, UdpManager,
 };
@@ -256,6 +260,34 @@ pub(crate) struct SearchReply {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// The replies to one datagram: those due now, and those to the names kept.
+#[derive(Default)]
+pub(crate) struct Replies {
+    pub(crate) now: Vec<SearchReply>,
+    pub(crate) later: Vec<(ReplyTo, Waiting)>,
+}
+
+/// What every reply to one SEARCH repeats of it.
+#[derive(Clone, Copy)]
+pub(crate) struct ReplyTo {
+    dest: SocketAddr,
+    guid: [u8; 12],
+    seq: u32,
+    transport: Transport,
+    byte_order: ByteOrder,
+}
+
+impl ReplyTo {
+    fn reply(&self, cids: &[u32]) -> SearchReply {
+        let Transport { protocol, port } = self.transport;
+        let order = self.byte_order;
+        SearchReply {
+            dest: self.dest,
+            bytes: build_search_response_proto(self.guid, self.seq, port, cids, order, protocol),
+        }
+    }
+}
+
 /// Where a SEARCH reply leaves from, pvxs `replySrc` and `srcIface`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReplyFrom {
@@ -473,26 +505,40 @@ pub(crate) struct SearchReplier {
     pub(crate) guid: [u8; 12],
 }
 
-/// Answer one SEARCH a collector delivered, from that collector's socket;
-/// nothing before the server starts.
+/// Answer one SEARCH a collector delivered, from that collector's socket, and
+/// the names `kept` of it once they are claimed; nothing before the server
+/// starts.
 pub(crate) fn answer_search(
     listener: &crate::udp_collector::SearchListener,
     search: &crate::udp_collector::Search,
     ignored: &mut crate::config::env::IgnoreList,
     replier: Option<&SearchReplier>,
+    kept: &Kept,
 ) {
-    let replies = process_search_datagram(
+    let Some(replier) = replier else { return };
+    let Replies { now, later } = process_search_datagram(
         replier,
+        kept,
         ignored.current(),
         &search.frame,
         search.src,
         &search.reply_from,
         search.origin,
     );
-    for SearchReply { dest, bytes } in replies {
-        if let Err(e) = listener.reply(&bytes, dest, &search.reply_from) {
-            debug!(%dest, from = ?search.reply_from, "SEARCH reply: {e}");
+    let (answers, from) = (listener.answers(), search.reply_from.clone());
+    let send = move |SearchReply { dest, bytes }| {
+        if let Err(e) = answers.reply(&bytes, dest, &from) {
+            debug!(%dest, ?from, "SEARCH reply: {e}");
         }
+    };
+    now.into_iter().for_each(&send);
+    for (to, waiting) in later {
+        let send = send.clone();
+        let claimed = move |cids: Vec<u32>| {
+            send(to.reply(&cids));
+            std::future::ready(())
+        };
+        replier.reactor.spawn(waiting.answered(claimed));
     }
 }
 
@@ -502,8 +548,9 @@ pub(crate) fn answer_search(
 /// payload's announced reply addr when present.
 ///
 /// **I/O-free.** It decides *what* to send and returns it; the caller owns
-/// the socket and performs the sends ([`answer_search`]), so every driver
-/// produces byte-identical replies.
+/// the socket and performs the sends ([`answer_search`]), those of the names
+/// `kept` once they are claimed, so every driver produces byte-identical
+/// replies.
 ///
 /// `origin` controls forwarding-related semantics:
 /// - [`Origin::Direct`]: no special handling; reply to the UDP source
@@ -518,26 +565,22 @@ pub(crate) fn answer_search(
 /// sender only in the reply address the forwarder wrote into its body
 /// (`udp_collector.cpp:385-396`); its UDP source is a collector of this
 /// host, so it is checked by that address.
-///
-/// `replier` is `None` until the server starts, and nothing is answered.
 pub(crate) fn process_search_datagram(
-    replier: Option<&SearchReplier>,
+    replier: &SearchReplier,
+    kept: &Kept,
     ignore_addrs: &[Endpoint],
     frame: &[u8],
     udp_src: SocketAddr,
     reply_from: &ReplyFrom,
     origin: Origin,
-) -> Vec<SearchReply> {
-    let mut out_dgs: Vec<SearchReply> = Vec::new();
-    let Some(SearchReplier {
+) -> Replies {
+    let mut out_dgs = Replies::default();
+    let SearchReplier {
         claims,
         reactor,
         transports,
         guid,
-    }) = replier
-    else {
-        return out_dgs;
-    };
+    } = replier;
 
     let mut pos = 0usize;
     while pos + PvaHeader::SIZE <= frame.len() {
@@ -592,8 +635,15 @@ pub(crate) fn process_search_datagram(
                     // The requester endpoint is the resolved reply
                     // destination (pvxs fills Search::source from
                     // msg.replyDest, src/server.cpp:674-704).
-                    let (transport, matched_cids) =
+                    let (transport, matched_cids, open) =
                         search_matched_cids(claims, &req, *transports, reply_dest, reactor);
+                    let to = ReplyTo {
+                        dest: reply_dest,
+                        guid: *guid,
+                        seq: req.seq,
+                        transport,
+                        byte_order: req.byte_order,
+                    };
                     // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
                     // SEARCH header did not set `MustReply`, drop the
                     // SEARCH silently. Honouring `MustReply` even with
@@ -601,19 +651,10 @@ pub(crate) fn process_search_datagram(
                     // list — without this, our server stays invisible to
                     // discovery probes.
                     if !matched_cids.is_empty() || req.must_reply {
-                        let resp = build_search_response_proto(
-                            *guid,
-                            req.seq,
-                            transport.port,
-                            &matched_cids,
-                            req.byte_order,
-                            transport.protocol,
-                        );
-                        out_dgs.push(SearchReply {
-                            dest: reply_dest,
-                            bytes: resp,
-                        });
+                        out_dgs.now.push(to.reply(&matched_cids));
                     }
+                    let waiting = kept.keep(claims, reactor, reply_dest, &req, open);
+                    out_dgs.later.extend(waiting.map(|waiting| (to, waiting)));
                 }
                 consumed
             }
@@ -635,11 +676,12 @@ pub(crate) fn process_search_datagram(
     out_dgs
 }
 
-/// The CIDs in a UDP SEARCH `req` this server claims, and the transport its
-/// reply names. A client is sent only to a transport it offered (pvxs
-/// `udp_collector.cpp:411-441` queues a SEARCH's names only under a protocol
-/// it knows), so a SEARCH that offers none of the server's claims nothing;
-/// MustReply still gets it a `found=0` reply (`server.cpp:715-717`).
+/// The transport the reply to a UDP SEARCH `req` names, the CIDs in it this
+/// server claims, and the names left open. A client is sent only to a
+/// transport it offered (pvxs `udp_collector.cpp:411-441` queues a SEARCH's
+/// names only under a protocol it knows), so a SEARCH that offers none of the
+/// server's claims nothing; MustReply still gets it a `found=0` reply
+/// (`server.cpp:715-717`).
 ///
 /// `requester` is the SEARCH's resolved reply destination; it is forwarded to
 /// [`ChannelSource::claims`](crate::server_native::ChannelSource::claims) so a source can scope
@@ -650,12 +692,13 @@ pub(crate) fn search_matched_cids(
     transports: Transports,
     requester: SocketAddr,
     reactor: &Reactor,
-) -> (Transport, Vec<u32>) {
+) -> (Transport, Vec<u32>, Vec<Open>) {
     match transports.answer(&req.protocols) {
         Some(transport) if transport.offered_in(&req.protocols) => {
-            (transport, claims.of(req, requester, reactor))
+            let (claimed, open) = claims.decide(req, requester, reactor);
+            (transport, claimed, open)
         }
-        _ => (transports.announced(), Vec::new()),
+        _ => (transports.announced(), Vec::new(), Vec::new()),
     }
 }
 
@@ -1168,19 +1211,28 @@ mod tests {
     /// however close to `u32::MAX` its length is.
     #[test]
     fn a_message_longer_than_its_datagram_ends_it() {
+        let replier = SearchReplier {
+            claims: Arc::new(Claims::new(Arc::new(
+                crate::server_native::SharedSource::new(),
+            ))),
+            reactor: crate::server_native::blocking::tests::harness_reactor(),
+            transports: Transports::Tcp(5075),
+            guid: [0; 12],
+        };
         for len in [0xFFFF_FFF8u32, 0xFFFF_FFFF] {
             let mut wire = vec![0xCA, 0x02, 0x00, 0x00];
             wire.extend_from_slice(&len.to_le_bytes());
             wire.extend_from_slice(&[0; 16]);
             let out = process_search_datagram(
-                None,
+                &replier,
+                &Kept::default(),
                 &[],
                 &wire,
                 "127.0.0.1:5076".parse().unwrap(),
                 &Ipv4Addr::LOCALHOST.into(),
                 Origin::Direct,
             );
-            assert!(out.is_empty(), "length {len:#x}");
+            assert!(out.now.is_empty(), "length {len:#x}");
         }
     }
 

@@ -128,6 +128,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::runtime::background::facility::run_isolated;
+use crate::runtime::interrupt_accept::OutstandingClaim;
 use crate::server::device_support::{DeviceSlot, LentTo};
 use crate::server::record::record_instance::{
     ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, PactWait, ScanAdd, ScanMove,
@@ -1834,16 +1835,12 @@ impl AsyncDbHandle {
         links.clone().downcast().ok()
     }
 
-    /// [`RecDynLinks::starting`], where a record has asked for the queues.
-    ///
-    /// [`RecDynLinks::starting`]: crate::server::rec_dyn_link::RecDynLinks::starting
-    pub(super) fn rec_dyn_links_starting(
-        &self,
-    ) -> Option<Arc<crate::runtime::interrupt_accept::Outstanding>> {
-        let inner = self.inner.upgrade()?;
-        let links = inner.rec_dyn_links.get()?.clone();
-        let links = links.downcast::<crate::server::rec_dyn_link::RecDynLinks>();
-        Some(links.ok()?.starting().clone())
+    /// For a link of a record here that device support sets up before
+    /// `iocRun`: `iocRun` waits, for up to a second, until the claim is
+    /// dropped. It is to cover a search or an event already told, not an
+    /// event that may never come. `None` while the database runs.
+    pub fn claim_start(&self) -> Option<OutstandingClaim> {
+        self.inner.upgrade()?.scan_ctl.claim_start()
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
@@ -1886,6 +1883,34 @@ impl AsyncDbHandle {
         let r = f(&mut *instance.record, &mut instance.common);
         super::field_io::emit_cycle_posts(instance);
         Some(r)
+    }
+
+    /// C `dbCaAddLinkCallback` for the link `field` of the record holds:
+    /// `listener` is told the link's value and each event after it, the ones
+    /// a read of the link is served from ([`LinkEventStore::listen`]); a PVA
+    /// link tells nothing. `false` if no lset serves the link, whose reads go
+    /// to the record it names. Not to be called under the record's hold.
+    ///
+    /// [`LinkEventStore::listen`]: super::LinkEventStore::listen
+    pub fn listen_link(
+        &self,
+        name: impl AsRef<[u8]>,
+        field: &str,
+        listener: super::LinkListener,
+    ) -> bool {
+        let Some(db) = self.db() else {
+            return false;
+        };
+        let events = db.get_record(name.as_ref()).and_then(|rec| {
+            let instance = rec.read();
+            let external = db.external_view(instance.stored_link(field)?)?;
+            Some(external.open.events().clone())
+        });
+        let Some(events) = events else {
+            return false;
+        };
+        events.listen(listener);
+        true
     }
 
     /// [`with_record`](Self::with_record) with the [`OwnFrame`] the hold
@@ -7663,7 +7688,7 @@ impl PvDatabase {
                 let instance = guard.hold();
                 match instance.device {
                     DeviceSlot::Here(_) => None,
-                    DeviceSlot::Lent(to) => {
+                    DeviceSlot::Lent(to, _) => {
                         return self.refuse_lent(name, to, resumed, cycle_end, guard, visited);
                     }
                     DeviceSlot::Empty

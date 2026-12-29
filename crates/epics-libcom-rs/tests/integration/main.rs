@@ -16,6 +16,7 @@ mod errlog_exit_drains_the_queue;
 mod errlog_listener_panic_does_not_hang_exit;
 mod errlog_listeners_follow_the_live_list;
 mod errlog_no_console_reaches_only_listeners;
+mod no_end_waits_for_a_console;
 mod rt_priority_default;
 mod rtems_exec_model_gate;
 mod stdlib_strtol_base;

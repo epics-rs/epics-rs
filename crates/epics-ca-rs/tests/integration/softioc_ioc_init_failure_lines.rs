@@ -22,7 +22,8 @@ const DURING: &str = "\x1b[31;1mERROR\x1b[0m during iocInit()";
 const REFUSED: &str =
     "iocBuild: ERROR IOC can only be initialized from uninitialized or stopped state";
 
-/// softioc-rs `args` then `script`, stdin `exit`: its stderr lines, sorted.
+/// softioc-rs `args` then `script`, stdin `exit`: its stderr lines but for the
+/// waits of its exit, sorted.
 /// A port taken before the IOC bound it is drawn again.
 fn stderr_lines(args: &[&str], script: &str) -> Vec<String> {
     named_port::on_a_named_port(|port| stderr_lines_on(args, script, port)).1
@@ -46,13 +47,15 @@ fn stderr_lines_on(args: &[&str], script: &str, port: u16) -> Option<Vec<String>
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn softioc-rs");
-    child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    // An IOC that lost its port is gone before it reads; `stderr` says so.
+    let _ = child.stdin.take().unwrap().write_all(b"exit\n");
     let out = child.wait_with_output().expect("softioc-rs output");
     let stderr = String::from_utf8_lossy(&out.stderr);
     if named_port::verdict::rs_ioc_port_was_taken(&stderr, port) {
         return None;
     }
-    let mut lines: Vec<String> = stderr.lines().map(str::to_owned).collect();
+    let lines = stderr.lines().filter(|l| !own_process::is_exit_wait(l));
+    let mut lines: Vec<String> = lines.map(str::to_owned).collect();
     lines.sort();
     Some(lines)
 }

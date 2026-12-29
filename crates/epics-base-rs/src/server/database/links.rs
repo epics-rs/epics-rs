@@ -2993,12 +2993,7 @@ impl PvDatabase {
                 let Some(link) = inst.stored_link_shared(field).cloned() else {
                     continue;
                 };
-                let holder = super::LinkHolder::new(
-                    rec_arc.rdes().record_type,
-                    rec_arc.name().as_bytes(),
-                    field,
-                );
-                if let Some(open) = self.open_link(holder, &link) {
+                if let Some(open) = self.open_field_link(&inst, field, &link) {
                     removed.push(self.bind_opened(&mut inst, field, open));
                 }
                 retired.push(link);
@@ -3117,9 +3112,8 @@ impl PvDatabase {
         if !instance.links_opened() {
             return Default::default();
         }
-        let holder = super::LinkHolder::new(record_type, instance.name.as_bytes(), field);
         self.open_db_link(link);
-        match self.open_link(holder, link) {
+        match self.open_field_link(instance, field, link) {
             Some(open) => self.bind_opened(instance, field, open),
             None => Default::default(),
         }
@@ -3456,6 +3450,24 @@ impl PvDatabase {
             posted._relink = self.link_fields_post(rec.name(), fields);
         }
         posted
+    }
+
+    /// [`Self::open_link`] of the `link` that `field` of `instance` holds, its
+    /// events asked for in the type its device takes them in.
+    fn open_field_link(
+        &self,
+        instance: &crate::server::record::RecordInstance,
+        field: &str,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<super::LinkOpen> {
+        if let Some(asked) = instance.link_event_type(field)
+            && let Some(external) = self.external_view(link)
+        {
+            external.open.events().ask_for(asked.dbf());
+        }
+        let record_type = instance.record.record_type();
+        let holder = super::LinkHolder::new(record_type, instance.name.as_bytes(), field);
+        self.open_link(holder, link)
     }
 
     /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.
@@ -6804,19 +6816,20 @@ impl PvDatabase {
     pub async fn process_cp_links_on_connect(&self) {
         self.scan_control().interrupt_gate().jobs_settled().await;
         self.inner.ca_run.run().await;
-        self.wait_for_starting_rec_dyn_links().await;
+        self.wait_for_starting_links().await;
     }
 
-    /// Waits for the `recDynLink`s to this IOC's records that the opened gate
-    /// lets through, so what is processed from then on finds them connected.
-    /// Not for long: device support may keep such a record, or the gate be
-    /// closed again, for good.
-    pub(crate) async fn wait_for_starting_rec_dyn_links(&self) {
-        if self.scan_control().dyn_links_gate().is_open()
-            && let Some(starting) = self.async_handle().rec_dyn_links_starting()
-        {
+    /// Waits for the links of device support to this IOC's records that were
+    /// set up before the gate opened ([`AsyncDbHandle::claim_start`]), so what
+    /// is processed from then on finds them connected. Not for long: device
+    /// support may keep such a record, or the gate be closed again, for good.
+    ///
+    /// [`AsyncDbHandle::claim_start`]: super::AsyncDbHandle::claim_start
+    pub(crate) async fn wait_for_starting_links(&self) {
+        let scan = self.scan_control();
+        if scan.dyn_links_gate().is_open() {
             let wait = crate::server::rec_dyn_link::OUTPUT_SEARCH;
-            let _ = crate::runtime::task::timeout(wait, starting.cleared()).await;
+            let _ = crate::runtime::task::timeout(wait, scan.starting().cleared()).await;
         }
     }
 
@@ -6988,6 +7001,7 @@ impl LinkChange {
         instance: &mut crate::server::record::RecordInstance,
     ) {
         self._unbound = db.open_put_link(instance, self.field);
+        instance.device.link_changed(self.field);
         db.settle_closes(instance);
     }
 
@@ -9637,17 +9651,17 @@ mod a_dropped_link_takes_no_late_open {
                 })
             });
             is_publishing.recv().unwrap();
+            let begun = || cell.begun.load(std::sync::atomic::Ordering::SeqCst);
+            let before = begun();
             let put = threads.spawn(|| first.finish(&db, b"R"));
             let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            let mut refused = 0;
-            while refused < 10_000 && std::time::Instant::now() < deadline {
-                let free = rec.lock_record().try_acquire().is_some();
-                refused = if free { 0 } else { refused + 1 };
+            while begun() == before && std::time::Instant::now() < deadline {
                 std::thread::yield_now();
             }
+            let held = begun() > before && rec.lock_record().try_acquire().is_none();
             drop(publish);
             put.join().unwrap();
-            refused == 10_000
+            held
         });
         assert!(held, "the edge waits with the record held");
         store("B CP").finish(&db, b"R");

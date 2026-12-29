@@ -30,29 +30,41 @@ fn db_file(dir: &tempfile::TempDir) -> String {
 }
 
 /// Every `dbgf` value `softioc-rs` printed, in order, given `args` and
-/// `stdin`.
+/// `stdin`. A port taken before the IOC bound it is drawn again.
 fn values(args: &[&str], stdin: &str) -> Vec<f64> {
+    named_port::on_a_named_port(|port| values_on(args, stdin, port)).1
+}
+
+fn values_on(args: &[&str], stdin: &str, port: u16) -> Option<Vec<f64>> {
+    let repeater = named_port::HeldPort::udp();
     let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(args)
-        .env("EPICS_CA_SERVER_PORT", "0")
+        .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+        .env("EPICS_CA_SERVER_PORT", port.to_string())
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1")
         .env("EPICS_PVAS_SERVER_PORT", "0")
         .env("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("run softioc-rs");
-    child
+    // An IOC that lost its port is gone before it reads; `stderr` says so.
+    let _ = child
         .stdin
         .take()
         .expect("piped stdin")
-        .write_all(format!("{stdin}exit\n").as_bytes())
-        .expect("write stdin");
+        .write_all(format!("{stdin}exit\n").as_bytes());
     let out = child.wait_with_output().expect("softioc-rs exits");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if named_port::verdict::rs_ioc_port_was_taken(&stderr, port) {
+        return None;
+    }
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
-    out.split("DBF_DOUBLE:")
+    let values = out
+        .split("DBF_DOUBLE:")
         .skip(1)
         .map(|v| {
             v.split_whitespace()
@@ -60,7 +72,8 @@ fn values(args: &[&str], stdin: &str) -> Vec<f64> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| panic!("no value after DBF_DOUBLE in {out:?}"))
         })
-        .collect()
+        .collect();
+    Some(values)
 }
 
 fn assert_scanned(got: &[f64]) {

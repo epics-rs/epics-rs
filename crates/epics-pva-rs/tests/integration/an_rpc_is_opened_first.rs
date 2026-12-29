@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 
-use epics_pva_rs::client_native::ops_v2::{RpcArg, RpcError, RpcOp};
+use epics_pva_rs::client_native::ops_v2::{CommandError, RpcArg, RpcOp};
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::{Command, Status};
 use epics_pva_rs::pvdata::encode::{encode_pv_field, encode_type_desc};
@@ -58,8 +58,8 @@ async fn open(rig: &mut Rig, what: &str) -> (RpcOp, u32) {
 
 async fn answered(
     what: &str,
-    call: impl Future<Output = Result<RpcReply, RpcError>>,
-) -> Result<RpcReply, RpcError> {
+    call: impl Future<Output = Result<RpcReply, CommandError>>,
+) -> Result<RpcReply, CommandError> {
     tokio::time::timeout(FACT_BUDGET, call)
         .await
         .unwrap_or_else(|_| panic!("{what}: the call never ended"))
@@ -112,7 +112,7 @@ async fn an_rpc_opened_before_a_restart_is_not_sent() {
         .now_or_never()
         .expect("execute waits for something on a lost circuit");
     assert!(
-        matches!(refused, Err(RpcError::NotSent(PvaError::Disconnected))),
+        matches!(refused, Err(CommandError::NotSent(PvaError::Disconnected))),
         "{refused:?}"
     );
     rig.assert_quiet("before the restart").await;
@@ -132,7 +132,7 @@ async fn an_rpc_whose_answer_is_lost_is_not_called_again() {
     rig.poke(Poke::CloseCircuit);
     let lost = answered("lost", call).await;
     assert!(
-        matches!(lost, Err(RpcError::Sent(PvaError::Disconnected))),
+        matches!(lost, Err(CommandError::Sent(PvaError::Disconnected))),
         "{lost:?}"
     );
     // The next op's INIT is the first frame of the next circuit.
@@ -150,7 +150,10 @@ async fn an_argument_not_of_its_type_is_not_sent() {
     };
     let refused = answered("refused", op.execute(arg)).await;
     assert!(
-        matches!(refused, Err(RpcError::NotSent(PvaError::InvalidValue(_)))),
+        matches!(
+            refused,
+            Err(CommandError::NotSent(PvaError::InvalidValue(_)))
+        ),
         "{refused:?}"
     );
     rig.assert_destroyed_once("refused", ioid).await;
@@ -168,7 +171,7 @@ async fn a_refused_call_is_sent() {
     rig.poke(op_reply(Command::Rpc, ioid, 0x00, &body));
     let refused = answered("refused", call).await;
     assert!(
-        matches!(&refused, Err(RpcError::Sent(PvaError::RemoteError(Status::Detailed { message, .. })))
+        matches!(&refused, Err(CommandError::Sent(PvaError::RemoteError(Status::Detailed { message, .. })))
             if message == "no such method"),
         "{refused:?}"
     );

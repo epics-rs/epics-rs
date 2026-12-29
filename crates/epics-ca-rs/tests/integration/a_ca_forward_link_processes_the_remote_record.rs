@@ -26,11 +26,19 @@ use std::time::{Duration, Instant};
 struct Ioc {
     child: Child,
     stdin: ChildStdin,
-    lines: mpsc::Receiver<String>,
-    /// What it printed up to `iocRun: All initialization complete`.
+    lines: mpsc::Receiver<(Stream, String)>,
+    /// What errlog printed up to `iocRun: All initialization complete`.
     boot: Vec<String>,
-    /// Every line read since, for the console verdict on its port.
+    /// Every other line read, for the console verdict on its port.
     heard: Vec<String>,
+}
+
+/// Where a line was read. Each stream has a reader of its own, so only the
+/// lines of one stream come in the order they were printed.
+enum Stream {
+    Stdout,
+    /// errlog's.
+    Stderr,
 }
 
 impl Ioc {
@@ -52,37 +60,42 @@ impl Ioc {
             .expect("spawn softioc-rs");
         let stdin = child.stdin.take().unwrap();
         let (tx, lines) = mpsc::channel();
-        for out in [
-            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
-            Box::new(child.stderr.take().unwrap()),
-        ] {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    let _ = tx.send(line);
-                }
-            });
-        }
+        let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let errlog = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send((Stream::Stdout, line));
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let _ = errlog.send((Stream::Stderr, line));
+            }
+        });
         // Only the readers send, so a child that exits ends the wait at once.
-        drop(tx);
-        let mut boot = Vec::new();
+        let (mut boot, mut heard) = (Vec::new(), Vec::new());
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
-        while let Ok(line) = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        while let Ok((stream, line)) =
+            lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             let up = line.contains("iocRun: All initialization complete");
-            boot.push(line);
+            match stream {
+                Stream::Stdout => heard.push(line),
+                Stream::Stderr => boot.push(line),
+            }
             if up {
                 return Some(Ioc {
                     child,
                     stdin,
                     lines,
                     boot,
-                    heard: Vec::new(),
+                    heard,
                 });
             }
         }
         let _ = child.kill();
         let _ = child.wait();
+        boot.append(&mut heard);
         if named_port::verdict::rs_ioc_port_was_taken(&boot.join("\n"), port) {
             return None;
         }
@@ -92,7 +105,7 @@ impl Ioc {
     /// Lines up to the first one `done` accepts, or `None` at the deadline.
     fn until(&mut self, done: impl Fn(&str) -> bool) -> Option<String> {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(30));
-        while let Ok(line) = self
+        while let Ok((_, line)) = self
             .lines
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
@@ -108,7 +121,7 @@ impl Ioc {
     /// `iocRun`, where a lost TCP port is reported; this reads what has
     /// arrived by now.
     fn lost_its_port(&mut self, port: u16) -> bool {
-        while let Ok(line) = self.lines.try_recv() {
+        while let Ok((_, line)) = self.lines.try_recv() {
             self.heard.push(line);
         }
         let console = self

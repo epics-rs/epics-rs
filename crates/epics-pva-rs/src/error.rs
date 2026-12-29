@@ -67,6 +67,10 @@ pub enum PvaError {
     // producers (ops_v2 result mapping) is a separate change.
     /// Channel was previously connected but the underlying TCP
     /// virtual circuit dropped. Mirrors pvxs `client::Disconnect`.
+    ///
+    /// From a one-call PUT or RPC (`PvaClient::pvput*`, `pvrpc*`) it means
+    /// that the command was sent and may have been executed: a channel lost
+    /// before that has the call wait for the next one, until its timeout.
     #[error("channel disconnected")]
     Disconnected,
 

@@ -960,6 +960,8 @@ mod caught {
                     arrivals: usize::from(seen.more()),
                     seen,
                 };
+                // No waker runs under the lock: it may look itself.
+                drop(state);
                 ARRIVED.notify_waiters();
                 static FIRST: Once = Once::new();
                 FIRST.call_once(|| {
@@ -969,8 +971,8 @@ mod caught {
         }
     }
 
-    /// Notified when a stream is there to look at, or may have an arrival to
-    /// count.
+    /// Notified when a stream is there to look at, may have an arrival to
+    /// count, or was found to have one.
     static ARRIVED: Notify = Notify::const_new();
 
     /// Wakes every wait: a stream keeps the waker of its last look only.
@@ -986,27 +988,36 @@ mod caught {
     /// arrival any listener of tokio's has been told of, and [`ARRIVED`] is
     /// notified when that goes up.
     pub(super) fn arrivals(sig: ShutdownSignal) -> usize {
-        told(sig, &mut catch(sig))
+        told(sig, |_| false)
     }
 
-    fn told(sig: ShutdownSignal, state: &mut Catch) -> usize {
+    /// [`arrivals`], and one that tokio has yet to tell of: a listener of
+    /// [`signal`]'s may have gone by the count alone. No wait ends by it before
+    /// tokio does tell.
+    pub(super) fn arrivals_so_far(sig: ShutdownSignal) -> usize {
+        told(sig, Seen::more)
+    }
+
+    fn told(sig: ShutdownSignal, untold: fn(&mut Seen) -> bool) -> usize {
+        let mut state = catch(sig);
         let Catch::Installed {
             fresh,
             parked,
             seen,
             arrivals,
-        } = state
+        } = &mut *state
         else {
             return 0;
         };
         let waker = Waker::from(Arc::new(WakeAll));
         let mut look = Context::from_waker(&waker);
+        let mut found = false;
         loop {
             // Opened before the look, so that neither misses an arrival. After
             // a parked one, which may be behind it, it could.
             let next = fresh.as_ref().and_then(|_| open(sig).ok());
             let Some(mut stream) = fresh.take().or_else(|| parked.take()) else {
-                return *arrivals;
+                break;
             };
             // A task out of budget is told nothing has arrived.
             if pin!(tokio::task::unconstrained(stream.recv()))
@@ -1014,24 +1025,20 @@ mod caught {
                 .is_pending()
             {
                 (*fresh, *parked) = (next, Some(stream));
-                return *arrivals;
+                break;
             }
             *fresh = Some(stream);
             *arrivals += usize::from(seen.is_new());
+            found = true;
         }
-    }
-
-    /// [`arrivals`], and one that tokio has yet to tell of: a listener of
-    /// [`signal`]'s may have gone by the count alone. No wait ends by it before
-    /// tokio does tell.
-    pub(super) fn arrivals_so_far(sig: ShutdownSignal) -> usize {
-        let mut state = catch(sig);
-        told(sig, &mut state);
-        let Catch::Installed { seen, arrivals, .. } = &mut *state else {
-            return 0;
-        };
-        *arrivals += usize::from(seen.more());
-        *arrivals
+        *arrivals += usize::from(untold(seen));
+        let arrivals = *arrivals;
+        drop(state);
+        if found {
+            // tokio may have had yet to wake the parked one, which is gone.
+            ARRIVED.notify_waiters();
+        }
+        arrivals
     }
 
     /// Return once `sig` has arrived more than `before` times since it was
@@ -1135,7 +1142,8 @@ mod tests {
     use fact_budget::FACT_BUDGET;
     use std::future::Future;
     use std::pin::{Pin, pin};
-    use std::task::Poll;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
+    use std::task::{Context, Poll, Waker};
 
     /// One poll, as the runtime gives a wait it has just reached.
     async fn is_waiting(wait: &mut Pin<&mut impl Future<Output = ()>>) -> bool {
@@ -1510,6 +1518,89 @@ mod tests {
             assert_eq!(least.0.load(Ordering::Acquire), arrival);
             for other in &mut others {
                 other.recv().await;
+            }
+        }
+    }
+
+    /// Whoever wakes it stops there while the other end of `go` is held.
+    struct StopsTokio {
+        stops: mpsc::Sender<()>,
+        go: Mutex<mpsc::Receiver<Infallible>>,
+    }
+
+    impl std::task::Wake for StopsTokio {
+        fn wake(self: Arc<Self>) {
+            let _ = self.stops.send(());
+            let _ = self.go.lock().unwrap().recv();
+        }
+    }
+
+    struct Woken(AtomicBool);
+
+    impl std::task::Wake for Woken {
+        /// Looks from within the look that wakes it.
+        fn wake(self: Arc<Self>) {
+            let _ = caught::arrivals(Terminate);
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// tokio, on `own_runtime` alone here, stops at the first listener it wakes.
+    /// It keeps them in eight lists, each listener in one by lot. A round can
+    /// lose the wait only where ours is still to wake and the listener that takes
+    /// its place comes into a list already done; hence many rounds.
+    #[test]
+    fn a_wait_begun_while_tokio_wakes_the_listeners_leaves_none_asleep() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use tokio::signal::unix::{SignalKind, signal};
+        let own = beside().unwrap();
+        let _entered = own.enter();
+        catch(Terminate);
+        let mut others: Vec<_> = (0..64)
+            .map(|_| signal(SignalKind::terminate()).unwrap())
+            .collect();
+        for round in 0..100 {
+            for counted_before_tokio_tells in [false, true] {
+                let (stops, stopped) = mpsc::channel();
+                let is_stopped = || stopped.recv_timeout(FACT_BUDGET).expect("tokio to stop");
+                let (goes_on, go) = mpsc::channel();
+                let stop = Waker::from(Arc::new(StopsTokio {
+                    stops: stops.clone(),
+                    go: Mutex::new(go),
+                }));
+                for other in &mut others {
+                    while other.poll_recv(&mut Context::from_waker(&stop)).is_ready() {}
+                }
+                let woken = Arc::new(Woken(AtomicBool::new(false)));
+                let waker = Waker::from(woken.clone());
+                let mut under_way = pin!(recv(Terminate));
+                let mut poll = || under_way.as_mut().poll(&mut Context::from_waker(&waker));
+                assert!(poll().is_pending());
+
+                if counted_before_tokio_tells {
+                    let (tells, tell) = mpsc::channel::<Infallible>();
+                    own.spawn(async move {
+                        let _ = stops.send(());
+                        let _ = tell.recv();
+                    });
+                    is_stopped();
+                    sigterm();
+                    taken_by_the_program();
+                    drop(tells);
+                } else {
+                    sigterm();
+                }
+                is_stopped();
+                let begun = pin!(recv(Terminate)).poll(&mut Context::from_waker(Waker::noop()));
+                assert_eq!(begun.is_pending(), counted_before_tokio_tells);
+                drop(goes_on);
+                own.block_on(delivered());
+                assert!(
+                    woken.0.load(Ordering::Acquire) && poll().is_ready(),
+                    "round {round}, counted before: {counted_before_tokio_tells}"
+                );
             }
         }
     }

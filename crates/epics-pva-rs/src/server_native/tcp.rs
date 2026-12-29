@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::runtime::turn;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::RecordName;
-use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::decode::{Frame, PeerRole};
@@ -4561,8 +4561,8 @@ fn drain_source<T>(
     for _ in 0..held {
         match rx.try_recv() {
             Ok(ev) => accrue(ev),
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                 *source_open = false;
                 return false;
             }
@@ -5750,7 +5750,7 @@ async fn decoded_monitor(
 /// The subscription of a test's op, on an open channel.
 #[cfg(test)]
 async fn opened_monitor(args: &MonitorSubscriberArgs) -> OpenedMonitor {
-    let control = ChannelControl::new(args.sid, mpsc::unbounded_channel().0);
+    let control = ChannelControl::new(args.sid, tokio::sync::mpsc::unbounded_channel().0);
     args.open(&control, None)
         .await
         .opened
@@ -7968,7 +7968,7 @@ impl SubscriberSet {
     #[cfg(test)]
     async fn run(
         mut self,
-        mut adopt: tokio::sync::mpsc::UnboundedReceiver<HostedSubscriber>,
+        mut adopt: mpsc::UnboundedReceiver<HostedSubscriber>,
         out: tokio::sync::mpsc::WeakSender<Outbound>,
     ) {
         while Arc::strong_count(&self.host) > 1 || self.live() > 0 {
@@ -8507,7 +8507,7 @@ impl ChannelTx {
         Self {
             tx,
             stat,
-            channel: ChannelControl::new(0, mpsc::unbounded_channel().0),
+            channel: ChannelControl::new(0, tokio::sync::mpsc::unbounded_channel().0),
         }
     }
 
@@ -9212,7 +9212,7 @@ pub(super) async fn handle_connection_io(
     // Out-of-band closes of one channel each, from its `ChannelControl`.
     // This connection keeps a sender to mint controls with, so the arm
     // never sees the queue end.
-    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<ChannelControl>();
+    let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<ChannelControl>();
     // The channels their source closed, until [`ChannelState::awaits_answers`]
     // lets each go.
     let mut closing: Vec<ChannelControl> = Vec::new();
@@ -9700,7 +9700,7 @@ pub(super) async fn handle_connection_io(
                         )));
                     };
                     if let Some(req) = pending_creates.pop_front() {
-                        permit.send(req);
+                        let _ = permit.send(req);
                     }
                     continue;
                 }
@@ -13252,7 +13252,7 @@ fn test_srv_tx(depth: usize) -> (SrvTx, TestRx) {
 #[cfg(test)]
 struct TestRx {
     rx: tokio::sync::mpsc::Receiver<Outbound>,
-    adopt: tokio::sync::mpsc::UnboundedSender<HostedSubscriber>,
+    adopt: mpsc::UnboundedSender<HostedSubscriber>,
 }
 
 #[cfg(test)]
@@ -13262,7 +13262,7 @@ impl TestRx {
         subscribers: SubscriberSet,
         tx: &SrvTx,
     ) -> Self {
-        let (adopt, adopted) = tokio::sync::mpsc::unbounded_channel();
+        let (adopt, adopted) = mpsc::unbounded_channel();
         let out = tx.rx_sender().expect("the writer's handle").downgrade();
         crate::test_reactor().spawn(subscribers.run(adopted, out));
         Self { rx, adopt }
@@ -17070,7 +17070,7 @@ mod tests {
     ) -> (
         ChannelTable,
         DynSource,
-        mpsc::Sender<crate::server_native::RawMonitorEvent>,
+        tokio::sync::mpsc::Sender<crate::server_native::RawMonitorEvent>,
     ) {
         pvx61_raw_channels_holding(sid, intro, 64)
     }
@@ -17083,9 +17083,10 @@ mod tests {
     ) -> (
         ChannelTable,
         DynSource,
-        mpsc::Sender<crate::server_native::RawMonitorEvent>,
+        tokio::sync::mpsc::Sender<crate::server_native::RawMonitorEvent>,
     ) {
-        let (raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(cap);
+        let (raw_tx, raw_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::RawMonitorEvent>(cap);
         let source: DynSource = Arc::new(RawSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -17180,7 +17181,7 @@ mod tests {
     /// `send` into a source channel, which must not wait on a client that
     /// cannot take a frame: the server drains a channel whatever its state.
     #[cfg(test)]
-    async fn pvx61_send_unblocked<T>(tx: &mpsc::Sender<T>, value: T) {
+    async fn pvx61_send_unblocked<T>(tx: &tokio::sync::mpsc::Sender<T>, value: T) {
         let sent = epics_base_rs::runtime::task::timeout(PVX61_WAIT, tx.send(value)).await;
         assert!(
             matches!(sent, Ok(Ok(()))),
@@ -17261,7 +17262,7 @@ mod tests {
         let order = ByteOrder::Little;
         let intro = three_field_intro();
         let ioid = 714u32;
-        let (post, updates) = mpsc::channel::<PvField>(8);
+        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(8);
         let chan: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -17626,7 +17627,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 713u32);
         let intro = three_field_intro();
-        let (post, updates) = mpsc::channel::<PvField>(4);
+        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(4);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -17845,7 +17846,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 714u32);
         let intro = three_field_intro();
-        let (post, updates) = mpsc::channel::<PvField>(64);
+        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(64);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18060,7 +18061,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 716u32);
         let intro = three_field_intro();
-        let (post, updates) = mpsc::channel::<PvField>(64);
+        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(64);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18158,7 +18159,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (9u32, 715u32);
         let intro = three_field_intro();
-        let (post, updates) = mpsc::channel::<PvField>(64);
+        let (post, updates) = tokio::sync::mpsc::channel::<PvField>(64);
         let source: DynSource = Arc::new(ChanSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18312,7 +18313,8 @@ mod tests {
             std::sync::Arc::new(|_pv| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
         let gate = AccessGate::required(cell.clone(), resolver);
 
-        let (_raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
+        let (_raw_tx, raw_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
         let flip = Arc::new(FlipRawSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
@@ -18456,7 +18458,7 @@ mod tests {
             false
         }
         async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (_tx, rx) = mpsc::channel(4);
+            let (_tx, rx) = tokio::sync::mpsc::channel(4);
             Some(rx.into())
         }
     }
@@ -19314,7 +19316,7 @@ mod tests {
             false
         }
         async fn subscribe(&self, _n: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (_tx, rx) = mpsc::channel(1);
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
             Some(rx.into())
         }
         fn notify_monitor_start(
@@ -21584,7 +21586,7 @@ mod tests {
         });
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
-        let (cc_tx, mut cc_rx) = tokio::sync::mpsc::channel::<CreateChannelCompletion>(8);
+        let (cc_tx, mut cc_rx) = mpsc::channel::<CreateChannelCompletion>(8);
         let mut channels = ChannelTable::new();
 
         // CREATE_CHANNEL for "dut", dispatched while the connection identity
@@ -21597,7 +21599,7 @@ mod tests {
         let frame = synth_frame(Command::CreateChannel, order, payload);
 
         let alice = cred_ca("alice");
-        let (cc_req_tx, cc_req_rx) = tokio::sync::mpsc::channel::<CreateChannelRequest>(8);
+        let (cc_req_tx, cc_req_rx) = mpsc::channel::<CreateChannelRequest>(8);
         let _resolvers = spawn_create_channel_resolvers(
             &crate::test_reactor(),
             source.clone(),
@@ -24850,7 +24852,7 @@ mod tests {
         async fn subscribe(&self, _n: &[u8]) -> Option<MonitorStream<PvField>> {
             // Sender dropped immediately → receiver closed → the subscriber
             // loop sees end-of-stream and the task ends (source close).
-            let (_tx, rx) = mpsc::channel(1);
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
             Some(rx.into())
         }
         fn notify_monitor_start(
@@ -25031,7 +25033,8 @@ mod tests {
     async fn a_destroyed_monitor_sends_nothing_posted_before_it() {
         use std::future::Future;
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25094,7 +25097,7 @@ mod tests {
     /// A started MONITOR subscriber on a channel of the source's, run by hand
     /// with the writer queue it sends into.
     struct DrivenMonitor {
-        updates: Option<mpsc::Sender<crate::server_native::MonitorUpdate>>,
+        updates: Option<tokio::sync::mpsc::Sender<crate::server_native::MonitorUpdate>>,
         ctl: Arc<MonitorStartControl>,
         task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
         wire: TestRx,
@@ -25103,7 +25106,8 @@ mod tests {
     impl DrivenMonitor {
         async fn started() -> Self {
             let intro = three_field_intro();
-            let (updates, rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+            let (updates, rx) =
+                tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
             let src: DynSource = Arc::new(GatedQuietSource {
                 intro: intro.clone(),
                 gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25224,7 +25228,8 @@ mod tests {
     async fn starved_end(client: bool) -> Vec<Starved> {
         const NEXT: usize = 8;
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25482,7 +25487,8 @@ mod tests {
     async fn bfr12_gate_reaches_a_parked_monitor() {
         let intro = three_field_intro();
         let gate_log = Arc::new(parking_lot::Mutex::new(Vec::<bool>::new()));
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(4);
+        let (keep_tx, keep_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(4);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: gate_log.clone(),
@@ -25548,8 +25554,12 @@ mod tests {
     #[derive(Clone)]
     struct QuietRawSource {
         quiet: GatedQuietSource,
-        _raw_keepalive: Arc<mpsc::Sender<crate::server_native::RawMonitorEvent>>,
-        raw: Arc<parking_lot::Mutex<Option<mpsc::Receiver<crate::server_native::RawMonitorEvent>>>>,
+        _raw_keepalive: Arc<tokio::sync::mpsc::Sender<crate::server_native::RawMonitorEvent>>,
+        raw: Arc<
+            parking_lot::Mutex<
+                Option<tokio::sync::mpsc::Receiver<crate::server_native::RawMonitorEvent>>,
+            >,
+        >,
     }
     impl crate::server_native::source::ChannelSource for QuietRawSource {
         fn list_pvs(&self) -> Vec<RecordName> {
@@ -25643,7 +25653,8 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn a_closed_exec_watch_ends_a_decoded_subscriber() {
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(4);
+        let (keep_tx, keep_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(4);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: three_field_intro(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -25655,8 +25666,10 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn a_closed_exec_watch_ends_a_raw_subscriber() {
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(4);
-        let (raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(4);
+        let (keep_tx, keep_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(4);
+        let (raw_tx, raw_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::RawMonitorEvent>(4);
         let src: DynSource = Arc::new(QuietRawSource {
             quiet: GatedQuietSource {
                 intro: three_field_intro(),
@@ -25774,7 +25787,8 @@ mod tests {
         let logged = Arc::new(Mutex::new(Vec::new()));
 
         let intro = three_field_intro();
-        let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+        let (keep_tx, keep_rx) =
+            tokio::sync::mpsc::channel::<crate::server_native::MonitorUpdate>(16);
         let src: DynSource = Arc::new(GatedQuietSource {
             intro: intro.clone(),
             gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -33287,6 +33301,7 @@ mod hosted_subscriber_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use epics_base_rs::runtime::sync::mpsc;
     use epics_base_rs::runtime::task::{StackSizeClass, spawn_dedicated_thread};
 
     use crate::codec::PvaCodec;
@@ -33499,7 +33514,7 @@ mod hosted_subscriber_tests {
 
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (post, mut posted) = tokio::sync::mpsc::channel::<()>(1);
+        let (post, mut posted) = mpsc::channel::<()>(1);
         let (_abort, ()) = tx
             .send_hosting(1, b"init".to_vec(), |tx| {
                 let task = async move {
@@ -33601,7 +33616,7 @@ mod hosted_subscriber_tests {
 
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (src_tx, mut src) = tokio::sync::mpsc::channel::<()>(1);
+        let (src_tx, mut src) = mpsc::channel::<()>(1);
         let (_abort, ()) = tx
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let task = async move {
@@ -33620,7 +33635,7 @@ mod hosted_subscriber_tests {
         assert_eq!(batch.frames(), [b"i".to_vec()]);
 
         src_tx.try_send(()).expect("the source has room");
-        let (fill_tx, mut fill) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (fill_tx, mut fill) = mpsc::unbounded_channel::<()>();
         for _ in 0..1024 {
             fill_tx.send(()).unwrap();
         }
@@ -33649,7 +33664,7 @@ mod hosted_subscriber_tests {
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
         let (doomed, ()) = tx.send_hosting(1, b"d".to_vec(), |_| (doomed, ())).await;
-        let (go, mut went) = tokio::sync::mpsc::channel::<()>(1);
+        let (go, mut went) = mpsc::channel::<()>(1);
         let (_live, ()) = tx
             .send_hosting(1, b"l".to_vec(), |tx| {
                 let task = async move {

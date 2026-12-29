@@ -8,8 +8,8 @@
 //! event of an open link waits for.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::error::{CaError, CaResult};
@@ -56,6 +56,34 @@ impl Record for TwoLinks {
     }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+}
+
+/// A `VAL` that counts its reads.
+struct Source {
+    val: f64,
+    reads: Arc<AtomicUsize>,
+}
+
+impl Record for Source {
+    fn record_type(&self) -> &'static str {
+        "source"
+    }
+    fn get_field(&self, name: &str) -> Option<EpicsValue> {
+        (name == "VAL").then(|| {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            EpicsValue::Double(self.val)
+        })
+    }
+    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        match (name, value) {
+            ("VAL", EpicsValue::Double(val)) => self.val = val,
+            _ => return Err(CaError::FieldNotFound(name.into())),
+        }
+        Ok(())
+    }
+    fn declared_fields(&self) -> &'static [FieldDesc] {
+        FIELDS
     }
 }
 
@@ -154,16 +182,26 @@ async fn ioc() -> Arc<PvDatabase> {
 }
 
 fn builder() -> IocBuilder {
+    builder_on("ao", Arc::default())
+}
+
+/// [`builder`] with `M1` of the type `m1`, a [`Source`]'s reads in `reads`.
+fn builder_on(m1: &str, reads: Arc<AtomicUsize>) -> IocBuilder {
+    let source = move || Source {
+        val: 0.0,
+        reads: reads.clone(),
+    };
+    let db = format!(
+        r#"
+record(two_links, "T") {{}}
+record({m1}, "M1") {{}}
+record(ao, "M2") {{}}
+"#
+    );
     IocBuilder::new()
         .register_record_type("two_links", || Box::new(TwoLinks::default()))
-        .db_string(
-            r#"
-record(two_links, "T") {}
-record(ao, "M1") {}
-record(ao, "M2") {}
-"#,
-            &HashMap::new(),
-        )
+        .register_record_type("source", move || Box::new(source()))
+        .db_string(&db, &HashMap::new())
         .unwrap()
 }
 
@@ -306,39 +344,45 @@ async fn monitors_arrive_in_post_order() {
     assert_eq!(logged(&db, Cb::Monitor)[2..], [0, 1]);
 }
 
-/// A monitor posted after the get was read lands after the read.
+/// A monitor posted as soon as the get has read the record lands after the
+/// read.
 #[cfg_attr(
     tokio_backend,
     tokio::test(flavor = "multi_thread", worker_threads = 4)
 )]
 #[cfg_attr(exec_backend, epics_base_rs::epics_test)]
 async fn a_monitor_posted_after_a_get_lands_after_its_read() {
-    let db = ioc().await;
-    let read = Arc::new(AtomicBool::new(false));
-    let posted = Arc::new(AtomicBool::new(false));
-    let (got_read, was_posted) = (read.clone(), posted.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (db, _) = builder_on("source", reads.clone()).build().await.unwrap();
+    let landed = Arc::new(Mutex::new(Vec::new()));
+    let log = landed.clone();
     add_both(&db, move |event| {
-        if matches!(event, LinkEvent::Read(_)) {
-            got_read.store(true, Ordering::SeqCst);
-            hold_until(|| was_posted.load(Ordering::SeqCst));
-        }
+        let (kind, values) = match event {
+            LinkEvent::Monitor(values) => ("monitor", values),
+            LinkEvent::Read(values) => ("read", values),
+            _ => return,
+        };
+        log.lock().unwrap().push((kind, values.values[0]));
     });
+    wait_for(&db, Cb::Search, 2).await;
     wait_for(&db, Cb::Monitor, 2).await;
+    let before = reads.load(Ordering::SeqCst);
     assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while !read.load(Ordering::SeqCst) {
+    while reads.load(Ordering::SeqCst) == before {
         assert!(Instant::now() < deadline, "the get was never read");
         sleep(Duration::from_millis(1)).await;
     }
     db.put_pv_and_post("M1", EpicsValue::Double(1.0))
         .await
         .unwrap();
-    posted.store(true, Ordering::SeqCst);
     wait_for(&db, Cb::Get, 1).await;
     wait_for(&db, Cb::Monitor, 3).await;
+    assert_eq!(
+        *landed.lock().unwrap(),
+        [("monitor", 0.0), ("read", 0.0), ("monitor", 1.0)]
+    );
     with_t(&db, |t| {
-        let link0: Vec<_> = t.log.iter().filter(|(li, _)| *li == 0).collect();
-        assert_eq!(link0[link0.len() - 2..], [&(0, Cb::Get), &(0, Cb::Monitor)]);
         assert_eq!(t.links[0].get(1), Some(&[1.0][..]), "{:?}", t.log)
     });
 }

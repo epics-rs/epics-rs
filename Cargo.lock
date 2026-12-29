@@ -4347,6 +4347,7 @@ dependencies = [
  "raw-ca",
  "record-seam-gate",
  "scaler-rs",
+ "seq-validate",
  "tempfile",
  "tokio",
  "tracing",

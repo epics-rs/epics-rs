@@ -28670,6 +28670,59 @@ mod reply_order_tests {
         }
     }
 
+    /// Or the next one would read for room that this answer takes.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_gives_its_turn_on_once_its_answer_counts() {
+        struct HeldAtWake(Arc<HeldBytes>, std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for HeldAtWake {
+            fn wake(self: Arc<Self>) {
+                let held = self.0.sum.load(Ordering::Relaxed);
+                self.1.store(held, Ordering::Relaxed);
+            }
+        }
+        let wire = Wire::new(8);
+        let held = wire.tx.tx.host.replies.held.clone();
+        let _older = wire.read();
+        let line = wire.fill_line();
+        let mut get = Box::pin(async {
+            let (_, turn) = read_in_turn(&wire.tx, 1, std::future::ready(())).await;
+            let done = |_: &SrvTx| ExecReply::done(frame(1));
+            wire.guard(1).reply(&wire.tx, turn, done).await
+        });
+        assert!(polled(get.as_mut()).is_pending());
+        let at_wake = Arc::new(HeldAtWake(held.clone(), Default::default()));
+        let mut next = std::pin::pin!(held.wait_to_read());
+        let waker = Waker::from(at_wake.clone());
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(line);
+        assert!(polled(get.as_mut()).is_ready());
+        assert_ne!(wire.held(), 0);
+        assert_eq!(at_wake.1.load(Ordering::Relaxed), wire.held());
+    }
+
+    /// Though there is room by then.
+    #[epics_macros_rs::epics_test]
+    async fn a_new_read_comes_behind_the_one_that_waits() {
+        let wire = Wire::new(8);
+        let line = wire.fill_line();
+        let read = |id| Box::pin(read_in_turn(&wire.tx, id, std::future::ready(())));
+        let mut first = read(1);
+        assert!(polled(first.as_mut()).is_pending());
+        drop(line);
+        let mut second = read(2);
+        assert!(polled(second.as_mut()).is_pending());
+        let std::task::Poll::Ready((_, turn)) = polled(first.as_mut()) else {
+            panic!("it has room");
+        };
+        assert!(polled(second.as_mut()).is_pending());
+        drop(turn);
+        assert!(polled(second.as_mut()).is_ready());
+    }
+
     /// The result of an RPC waits as it is while the writer's queue is full.
     #[epics_macros_rs::epics_test]
     async fn an_rpc_is_encoded_once_the_writer_has_room() {
@@ -28812,6 +28865,21 @@ mod reply_order_tests {
         all_ended(vec![ended]).await;
         assert_eq!(wire.written_now().await, [1]);
         assert_eq!((wire.waiting(), wire.held()), (0, 0));
+    }
+
+    /// Each op is held up by what it waits for itself.
+    #[epics_macros_rs::epics_test]
+    async fn an_op_that_waits_for_its_source_ends_behind_one_the_writer_holds() {
+        let ends_at_once = |body: std::pin::Pin<Box<dyn Future<Output = ()>>>| {
+            let (end, state) = OpEnd::new();
+            let mut body = UntilEnd::new(body, state);
+            let _ended = end.end();
+            polled(std::pin::Pin::new(&mut body)).is_ready()
+        };
+        assert!(!ends_at_once(Box::pin(held_by_writer(
+            std::future::pending()
+        ))));
+        assert!(ends_at_once(Box::pin(std::future::pending())));
     }
 
     /// Its bytes stand until the write that has them is over.

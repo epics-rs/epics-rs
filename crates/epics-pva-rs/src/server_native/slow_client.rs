@@ -402,14 +402,14 @@ impl ChannelSource for Anew {
     }
 }
 
-/// The values taken while the client reads nothing: of the answer being written,
+/// The values held while the client reads nothing: of the answer being written,
 /// of one that waits for its place behind it, of the one that fills the line, and
 /// of the PUT, which reads what it changes.
 const AHEAD: usize = 4;
 
-/// Once the PUT behind them has run, each GET had its turn: it is one of the
-/// `AHEAD`, or it waits. One of those that wait is cancelled, one is cancelled
-/// and asked again, and one is destroyed.
+/// Once the PUT behind them has run, each GET had its turn: its answer is one of
+/// the `AHEAD` or with the system, or it waits. One of those that wait is
+/// cancelled, one is cancelled and asked again, and one is destroyed.
 fn a_get_takes_its_value_when_there_is_room<S>(
     serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
@@ -428,6 +428,8 @@ fn a_get_takes_its_value_when_there_is_room<S>(
         client.send(&codec.build_put_init(dut, PUT, &request));
         assert!(op_reply(&client.reply(Command::Put)).2);
         open_gets(&mut client, dut, GET_OPS);
+        large::wait_for_none();
+        let since = large::since_now();
         for ioid in GET_OPS {
             client.send(&codec.build_get(dut, ioid));
         }
@@ -444,7 +446,8 @@ fn a_get_takes_its_value_when_there_is_room<S>(
         let before_put = before_put.count();
         // A slow source has all its reads begun.
         let at_once = after.is_zero();
-        assert!(!at_once || before_put <= AHEAD, "{before_put} values");
+        let held = since.most();
+        assert!(!at_once || held <= AHEAD * LARGE, "{held} bytes held");
 
         let mut answered = Vec::new();
         client.send(&echo(b"asked"));

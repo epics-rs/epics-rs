@@ -34,6 +34,8 @@
  *
  * Put is taken by the drive, for all that was typed before it. C defect: a pass
  * for an older value drove that value, and cleared Put, with a newer one typed.
+ * Pressed again while the drive sends the motors, it is one press with the first,
+ * and what was typed between the two is only shown.
  *
  * A stop is never followed by a move of its own: a request, a tweak or a Put
  * that waited when STOP was pressed on a motor, or for a move which ended
@@ -481,7 +483,17 @@ int	button;	/* the tweak that is served */
 /* Put is for what is shown when the drive begins: what is typed after that
  * waits for a Put of its own. It is cleared behind the motors' puts, for a
  * client that waits for that and then looks at the motors. */
-#define TAKE_PUT	ANSWER(PUT_BUTTON, putVals); putPass = NO_PUT
+#define TAKE_PUT \
+	pvGetCancel(putCleared); \
+	pvGet(putCleared, ASYNC); \
+	ANSWER(PUT_BUTTON, putVals); \
+	putPass = NO_PUT
+
+/* A press ahead of that clear is no event, 1 over 1, and is one with the press
+ * before it. The get tells when the last one came: what was typed before it is
+ * shown, and does not hold Moving for a Put that nobody will press again. */
+#define TAKEN_WITH_PUT \
+	if (putCleared && typedAt[serving] && typedAt[serving] <= ARRIVED(putCleared)) DONE = 1
 
 /* What a refused setpoint falls back to: what came through the limits last. */
 #define KEEP_SETPOINTS \

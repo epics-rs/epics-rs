@@ -90,7 +90,6 @@ tokio = { version = "1", default-features = false, features = [
     "io-util",
     "io-std",
     "macros",
-    "parking_lot",
     "rt",
     "rt-multi-thread",
     "sync",

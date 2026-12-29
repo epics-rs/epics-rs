@@ -855,8 +855,8 @@ async fn an_input_has_the_value_its_server_converts_to() {
 
 #[epics_base_rs::epics_test]
 async fn a_readback_that_is_no_number_is_not_the_one_before_it() {
-    let db = of_every_type().await;
     for link in ["NPP", "CA", "CP"] {
+        let db = of_every_type().await;
         let motor = format!("RDBL:text:{link}");
         let alarm = f64::from(alarm_status::LINK_ALARM);
         let says = async |text: &str| {
@@ -865,8 +865,6 @@ async fn a_readback_that_is_no_number_is_not_the_one_before_it() {
                 .await
                 .unwrap();
         };
-        put(&db, "T:moved.VAL", 0.0).await;
-        says("1.5").await;
         reach(&db, &format!("{motor}.RBV"), 2.0).await;
         assert_eq!(read(&db, &format!("{motor}.STAT")), 0.0);
         says("away").await;

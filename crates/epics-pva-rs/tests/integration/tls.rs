@@ -1420,20 +1420,26 @@ async fn disable_plaintext_holds_on_a_shared_port() {
     let addrs = [(1, ports[0]), (2, ports[1])]
         .map(|(last, port)| std::net::SocketAddr::from(([127, 0, 0, last], port)));
     for tls_port in ports {
-        let cfg = PvaServerConfig {
-            interfaces: addrs.map(Into::into).to_vec(),
-            tls_port,
-            tls: Some(tls.clone()),
-            tls_handshake_timeout: Duration::from_millis(200),
-            disable_plaintext: true,
-            ..PvaServerConfig::isolated()
+        let start = |tls_handshake_timeout| {
+            let cfg = PvaServerConfig {
+                interfaces: addrs.map(Into::into).to_vec(),
+                tls_port,
+                tls: Some(tls.clone()),
+                tls_handshake_timeout,
+                disable_plaintext: true,
+                ..PvaServerConfig::isolated()
+            };
+            PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start")
         };
-        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
-        for addr in addrs.into_iter().flat_map(|addr| {
-            let tls_addr = std::net::SocketAddr::new(addr.ip(), tls_port);
-            [addr, tls_addr]
-        }) {
+        let served = addrs.map(|addr| [addr, std::net::SocketAddr::new(addr.ip(), tls_port)]);
+        let server = start(2 * FACT_BUDGET);
+        for &addr in served.as_flattened() {
             assert_serves_tls(addr, &connector).await;
+        }
+        server.stop();
+        // Too short a time for a handshake on a starved machine.
+        let server = start(Duration::from_millis(200));
+        for &addr in served.as_flattened() {
             let mut silent = TcpStream::connect(addr).await.expect("connect");
             let read = tokio::time::timeout(FACT_BUDGET, silent.read(&mut [0])).await;
             assert_eq!(read.expect("never dropped").expect("read"), 0, "{addr}");

@@ -1,7 +1,7 @@
 //! What dbCa's local and network halves (`ca_link`, `epics-ca-rs`'s
 //! `calink`) both keep for a link.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 
@@ -10,7 +10,7 @@ use crate::server::snapshot::{AlarmInfo, Snapshot};
 use crate::types::{DbFieldType, EpicsValue, PvString, WallTime};
 
 /// The alarm and time of one event.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct LinkStamp {
     status: u16,
     severity: u16,
@@ -67,6 +67,7 @@ impl LinkString {
 
 /// A native event's value and the channel element count it was taken
 /// under, which a partial array payload does not carry.
+#[derive(Debug)]
 struct NativeValue {
     snapshot: Snapshot,
     native_count: u32,
@@ -77,13 +78,61 @@ struct NativeValue {
 /// `timeStamp`) that every event of either monitor overwrites and
 /// `getAlarm` / `getTimeStamp` serve (`dbCa.c:643-664`). `pgetString` is
 /// the caller's slot: the network half scopes it to its string monitor.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct LinkEventStore {
     native: ArcSwapOption<NativeValue>,
     stamp: ArcSwapOption<LinkStamp>,
+    listener: Listener,
+    asked: OnceLock<DbFieldType>,
+}
+
+/// `pca->monitor`, called as each event comes and so never to block.
+pub type LinkListener = Box<dyn FnMut(&Snapshot) + Send>;
+
+/// Held from an event's store to the end of its telling, so a listener that
+/// is set meanwhile is told it once.
+#[derive(Default)]
+struct Listener(parking_lot::Mutex<Option<LinkListener>>);
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
 }
 
 impl LinkEventStore {
+    /// C `dbCaAddLinkCallback`'s `monitor` (`dbCa.c:389-401`): `listener`, in
+    /// place of any other, is told the value the link holds now and each
+    /// native event after it, once a read of the link sees it.
+    pub fn listen(&self, mut listener: LinkListener) {
+        let mut slot = self.listener.0.lock();
+        self.with_native(|snapshot, _| listener(snapshot));
+        *slot = Some(listener);
+    }
+
+    /// The native monitor, not open yet, is to ask for `dbf` in place of the
+    /// channel's own type: the server converts, which knows a `DBF_UCHAR` and a
+    /// `DBF_ULONG` where Channel Access does not.
+    pub fn ask_for(&self, dbf: DbFieldType) {
+        let _ = self.asked.set(dbf);
+    }
+
+    pub fn asked(&self) -> Option<DbFieldType> {
+        self.asked.get().copied()
+    }
+
+    /// An event with a status in place of a value. dbCa keeps the last value;
+    /// for a type that was [asked for](Self::ask_for) the value may be one that
+    /// does not convert, and reads fail as they do when dbCa's own conversion
+    /// does. Returns whether it adds `CA_DBPROCESS`.
+    pub fn note_failed(&self) -> bool {
+        let asked = self.asked().is_some();
+        if asked {
+            self.forget_native();
+        }
+        asked
+    }
+
     /// One native-monitor event. Returns whether it adds `CA_DBPROCESS`: a
     /// native ENUM event does not while a string monitor exists
     /// (`dbCa.c:932-933`).
@@ -95,6 +144,7 @@ impl LinkEventStore {
     ) -> bool {
         snapshot.value = db_char(snapshot.value);
         let scan = !(matches!(snapshot.value, EpicsValue::Enum(_)) && string_wanted);
+        let mut listener = self.listener.0.lock();
         // The stamp first, so a read that sees this value sees its stamp.
         self.stamp.store(Some(Arc::new(LinkStamp::of(
             &snapshot.alarm,
@@ -104,6 +154,9 @@ impl LinkEventStore {
             snapshot,
             native_count,
         })));
+        if let Some(tell) = &mut *listener {
+            self.with_native(|snapshot, _| tell(snapshot));
+        }
         scan
     }
 
@@ -221,5 +274,78 @@ pub trait CaLinkGet {
         };
         self.monitor_native();
         read.unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A listener and what it is told.
+    fn heard() -> (Arc<Mutex<Vec<f64>>>, LinkListener) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let to = told.clone();
+        let listener = move |event: &Snapshot| {
+            to.lock().unwrap().push(event.value.to_f64().unwrap());
+        };
+        (told, Box::new(listener))
+    }
+
+    fn event(value: EpicsValue) -> Snapshot {
+        Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn a_listener_is_told_the_value_held_and_each_event_after_it() {
+        let store = LinkEventStore::default();
+        store.note_native(event(EpicsValue::Double(1.0)), 1, false);
+        store.note_native(event(EpicsValue::Double(2.0)), 1, false);
+        let (told, listener) = heard();
+        store.listen(listener);
+        assert_eq!(*told.lock().unwrap(), [2.0]);
+        store.note_native(event(EpicsValue::Double(3.0)), 1, false);
+        store.note_native(event(EpicsValue::Enum(4)), 1, true);
+        assert_eq!(*told.lock().unwrap(), [2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_listener_is_told_no_value_of_the_connection_before() {
+        let store = LinkEventStore::default();
+        store.note_native(event(EpicsValue::Double(1.0)), 1, false);
+        store.forget_native();
+        let (told, listener) = heard();
+        store.listen(listener);
+        assert!(told.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_listener_takes_the_place_of_the_first() {
+        let store = LinkEventStore::default();
+        let (first, listener) = heard();
+        store.listen(listener);
+        let (second, listener) = heard();
+        store.listen(listener);
+        store.note_native(event(EpicsValue::Double(1.0)), 1, false);
+        assert!(first.lock().unwrap().is_empty());
+        assert_eq!(*second.lock().unwrap(), [1.0]);
+    }
+
+    #[test]
+    fn a_listener_is_told_what_a_read_already_sees() {
+        let store = Arc::new(LinkEventStore::default());
+        let (at, seen) = (Arc::downgrade(&store), Arc::new(Mutex::new(Vec::new())));
+        let to = seen.clone();
+        store.listen(Box::new(move |told| {
+            let store = at.upgrade().unwrap();
+            let read = store.with_native(|read, _| read.value == told.value);
+            to.lock()
+                .unwrap()
+                .push((read, store.stamp().unwrap().severity));
+        }));
+        let mut minor = event(EpicsValue::Double(1.0));
+        minor.alarm.severity = 1;
+        store.note_native(minor, 1, false);
+        assert_eq!(*seen.lock().unwrap(), [(Some(true), 1)]);
     }
 }

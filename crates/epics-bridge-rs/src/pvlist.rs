@@ -4292,25 +4292,24 @@ mod tests {
     /// under ALLOW, DENY by any matching global DENY and by the syntax's
     /// [`EmptyUpstream`], and the hosts of every matching DENY FROM rule.
     fn scanned(list: &PvList, name: &[u8]) -> (Option<PvListMatch>, Vec<String>) {
-        let grant = list
+        let matching: Vec<&PvListEntry> = list
             .entries
+            .iter()
+            .filter(|e| e.pattern().is_match(name))
+            .collect();
+        let grant = matching
             .iter()
             .rev()
-            .find(|e| e.is_grant() && e.pattern().is_match(name))
+            .find(|e| e.is_grant())
             .and_then(|e| e.grant(name))
             .filter(|m| list.syntax.empty_upstream.serves(&m.resolved_name));
-        let denied = list
-            .entries
-            .iter()
-            .any(|e| e.is_global_deny() && e.pattern().is_match(name));
+        let denied = matching.iter().any(|e| e.is_global_deny());
         let admitted = match list.order {
             EvaluationOrder::AllowDeny if denied => None,
             _ => grant,
         };
-        let hosts = list
-            .entries
+        let hosts = matching
             .iter()
-            .filter(|e| e.pattern().is_match(name))
             .flat_map(|e| match e {
                 PvListEntry::Deny { from_hosts, .. } => from_hosts.clone(),
                 _ => Vec::new(),
@@ -4597,12 +4596,11 @@ mod tests {
         }
     }
 
-    /// Generated lists of overlapping prefixes, in both dialects and both
-    /// evaluation orders, with none, about half or all of their patterns led
-    /// by `.*` so that no literal prefix files them, decide every name as the
-    /// plain scan does.
-    #[test]
-    fn the_rule_index_decides_as_the_plain_scan() {
+    /// Of 240 generated lists of overlapping prefixes, in both dialects and
+    /// both evaluation orders, with none, about half or all of their patterns
+    /// led by `.*` so that no literal prefix files them, those in `dialect`
+    /// with `led` quarters led decide every name as the plain scan does.
+    fn generated_lists_decide_as_the_plain_scan(dialect: PvListSyntax, led: usize) {
         const PREFIXES: [&str; 10] = [
             "S", "S1", "S1:", "S1:A", "S1:AB", "S12", "T", "T:", "s1:", "\u{e9}:",
         ];
@@ -4620,6 +4618,7 @@ mod tests {
             .flat_map(|p| SUFFIXES.iter().map(move |x| format!("{p}{x}").into_bytes()))
             .chain([b"S1:\xff".to_vec()])
             .collect();
+        let mut checked = 0;
         for round in 0..240 {
             let syntax = [PvListSyntax::CA_GATEWAY, PvListSyntax::P4P][round % 2];
             let p4p = syntax == PvListSyntax::P4P;
@@ -4645,9 +4644,43 @@ mod tests {
                 let lead = if next(4) < led_quarters { ".*" } else { "" };
                 text.push_str(&format!("{lead}{pattern} {action}\n"));
             }
-            let list = parse_pvlist(&text, syntax).unwrap();
-            assert_decides_as_scanned(&list, &text, &names);
+            if syntax == dialect && led_quarters == led {
+                let list = parse_pvlist(&text, syntax).unwrap();
+                assert_decides_as_scanned(&list, &text, &names);
+                checked += 1;
+            }
         }
+        assert_eq!(checked, 240 / 6);
+    }
+
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan_by_prefix() {
+        generated_lists_decide_as_the_plain_scan(PvListSyntax::CA_GATEWAY, 0);
+    }
+
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan_half_led() {
+        generated_lists_decide_as_the_plain_scan(PvListSyntax::CA_GATEWAY, 2);
+    }
+
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan_all_led() {
+        generated_lists_decide_as_the_plain_scan(PvListSyntax::CA_GATEWAY, 4);
+    }
+
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan_by_prefix_in_p4p() {
+        generated_lists_decide_as_the_plain_scan(PvListSyntax::P4P, 0);
+    }
+
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan_half_led_in_p4p() {
+        generated_lists_decide_as_the_plain_scan(PvListSyntax::P4P, 2);
+    }
+
+    #[test]
+    fn the_rule_index_decides_as_the_plain_scan_all_led_in_p4p() {
+        generated_lists_decide_as_the_plain_scan(PvListSyntax::P4P, 4);
     }
 
     /// Prefix-less rules too large to share one set are compiled into

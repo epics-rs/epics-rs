@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::runtime::background::facility::{recover, run_isolated};
+use crate::runtime::interrupt_accept::{Outstanding, OutstandingClaim};
 use crate::runtime::sync::{Event, Signalled};
 use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 use crate::runtime::taskwd::{CheckIn, TASKWD_DELAY, taskwd_insert};
@@ -180,6 +181,9 @@ pub struct ScanControl {
     /// Open while the `recDynLink`s' commands are served: closed by a build
     /// ([`BuildHold`]) and by `pause`.
     dyn_links: Arc<crate::runtime::interrupt_accept::InterruptGate>,
+    /// The links set up while `dyn_links` was closed that its opener still
+    /// waits for.
+    starting: Arc<Outstanding>,
     /// Set by C `scanInit`'s `buildScanLists`; never cleared.
     lists_built: std::sync::atomic::AtomicBool,
     /// The I/O Intr pumps' wakes, judged at each transition.
@@ -209,6 +213,7 @@ impl ScanControl {
             gate: crate::runtime::interrupt_accept::InterruptGate::new(),
             dev_sup: crate::runtime::interrupt_accept::InterruptGate::new(),
             dyn_links: crate::runtime::interrupt_accept::InterruptGate::opened(),
+            starting: Arc::default(),
             lists_built: std::sync::atomic::AtomicBool::new(false),
             io_intr: parking_lot::Mutex::default(),
             once: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
@@ -293,6 +298,16 @@ impl ScanControl {
     /// database that is served without an `iocRun` would leave for good.
     pub(crate) fn dyn_links_gate(&self) -> &Arc<crate::runtime::interrupt_accept::InterruptGate> {
         &self.dyn_links
+    }
+
+    /// See [`AsyncDbHandle::claim_start`](super::database::AsyncDbHandle::claim_start).
+    pub(crate) fn claim_start(&self) -> Option<OutstandingClaim> {
+        (!self.dyn_links.is_open()).then(|| self.starting.claim())
+    }
+
+    /// The [`Self::claim_start`]s not yet dropped.
+    pub(crate) fn starting(&self) -> &Arc<Outstanding> {
+        &self.starting
     }
 
     /// The facility's current state — what every gate reads.

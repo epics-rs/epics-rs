@@ -32,6 +32,7 @@ mod search;
 mod search_dests;
 mod state;
 mod subscription;
+pub(crate) use subscription::SubscribeType;
 mod sync_group;
 mod transport;
 mod types;
@@ -4361,12 +4362,10 @@ impl CaChannel {
     pub(crate) async fn subscribe_direct(
         &self,
         mask: u16,
-        enum_readback: EnumReadback,
-        req_count: Option<u32>,
+        kind: SubscribeType,
         processes_record: bool,
         sink: subscription::DirectSink,
     ) -> CaResult<CallbackMonitor> {
-        let kind = subscription::SubscribeType::derived(enum_readback, false, req_count);
         self.subscribe_calling(
             mask,
             kind,
@@ -12998,8 +12997,7 @@ mod review_race_tests {
                     let subscribe = |s: &Subscriber| {
                         at_once(s.ch.subscribe_direct(
                             DBE_VALUE,
-                            EnumReadback::Native,
-                            None,
+                            SubscribeType::derived(EnumReadback::Native, false, None),
                             processes_record,
                             Box::new(|_| {}),
                         ))

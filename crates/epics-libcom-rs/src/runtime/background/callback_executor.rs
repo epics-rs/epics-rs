@@ -1144,7 +1144,7 @@ pub struct CallbackQueueStats {
 }
 
 /// What this facility is called when it has to report something about itself.
-const FACILITY: &str = "callback band";
+pub(super) const FACILITY: &str = "callback band";
 
 /// Run one worker of one band, with the band's own answer to whether its
 /// workers chain the nodes they have run ([`BandQueue::returns`]) decided here

@@ -5,6 +5,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
 
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::{OctetReadOp, RequestOp};
@@ -221,6 +222,87 @@ fn a_loss_behind_a_line_begun() {
         back(ioc, "2");
         shows(ioc, "2", OK, 3).await;
     });
+}
+
+/// The look beside the held record is the read that finds it, and the next
+/// run's poll comes behind.
+#[test]
+fn a_loss_that_the_look_finds_before_the_poll() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_protocol(&looks(100), true, async |ioc| {
+        let mut loss = None;
+        ioc.while_held("REC", || {
+            ioc.driver(|port| line(port, "1\n"));
+            loss = Some(poll_until_the_loss(ioc));
+        });
+        shows(ioc, "1", OK, 1).await;
+        wait_until("the next run", || polls(ioc));
+        // not-a-wait: the poll is asked for behind the look
+        std::thread::sleep(PERIODS);
+        drop(loss);
+        is_told_once(ioc).await;
+    });
+}
+
+/// The record still has its line to take then.
+#[test]
+fn a_loss_that_the_look_finds_before_the_line_is_taken() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_protocol(&looks(100), true, async |ioc| {
+        ioc.while_held("REC", || {
+            ioc.driver(|port| line(port, "1\n"));
+            drop(poll_until_the_loss(ioc));
+            closed(ioc);
+        });
+        is_told_once(ioc).await;
+    });
+}
+
+/// The look for the rest of a line waits behind the run's own read, which finds
+/// it.
+#[test]
+fn a_loss_that_the_run_finds_before_the_look() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_protocol(&looks(100_000), true, async |ioc| {
+        // not-a-wait: the first run's read, and the look behind it
+        std::thread::sleep(PERIODS);
+        let loss = the_next_read(ioc, "SHUT");
+        ioc.driver(|port| line(port, "1\n"));
+        ioc.in_a_read();
+        shows(ioc, "1", OK, 1).await;
+        ioc.driver(|port| line(port, "5"));
+        // not-a-wait: the look is asked for behind the poll
+        std::thread::sleep(PERIODS);
+        drop(loss);
+        is_told_once(ioc).await;
+    });
+}
+
+fn looks(poll_period: u32) -> String {
+    format!(
+        "PollPeriod = {poll_period}; ReplyTimeout = 100000; Terminator = LF;
+        ReadTimeout = 100; p {{ in \"%s\"; }}"
+    )
+}
+
+/// Longer than a look, and a poll, takes to come.
+const PERIODS: Duration = Duration::from_millis(400);
+
+/// The loss behind `1` ends one run.
+async fn is_told_once(ioc: &Ioc) {
+    closed(ioc);
+    shows(ioc, "1", LOST, 2).await;
+    // absence-window: another cycle
+    std::thread::sleep(PERIODS);
+    assert_eq!(ioc.get("N"), "2");
+    back(ioc, "2");
+    shows(ioc, "2", OK, 3).await;
 }
 
 /// The next run waits for an answer by then.

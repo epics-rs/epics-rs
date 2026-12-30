@@ -708,9 +708,20 @@ impl Inner {
     }
 
     /// `disconnectCallback()` for a device that a request of `run` found gone.
-    fn offline(self: &Arc<Self>, run: u64) {
+    fn offline(self: &Arc<Self>, run: Option<u64>) {
         self.state.lock().lost = true;
-        self.tell_loss(Some(run));
+        self.tell_loss(run);
+    }
+
+    /// The same with its message; the port's look is a request of no run.
+    fn finds_offline(self: &Arc<Self>, run: Option<u64>) {
+        stream_error(&cmsg!(
+            self.client_name,
+            ": device ",
+            self.name,
+            " disconnected\n"
+        ));
+        self.offline(run);
     }
 
     /// Ends `run`, whatever it does, or the one that waits for input or an event
@@ -1477,13 +1488,7 @@ impl Inner {
             }
             AsynStatus::Error => {
                 if !self.state.lock().connected {
-                    stream_error(&cmsg!(
-                        self.client_name,
-                        ": device ",
-                        self.name,
-                        " disconnected\n"
-                    ));
-                    self.offline(run);
+                    self.finds_offline(Some(run));
                 } else {
                     stream_error(&cmsg!(
                         self.client_name,
@@ -1501,7 +1506,7 @@ impl Inner {
                     message,
                     "\n"
                 ));
-                self.offline(run);
+                self.offline(Some(run));
             }
             AsynStatus::Disabled => {
                 stream_error(&cmsg!(
@@ -2028,13 +2033,7 @@ impl Inner {
                 }
                 AsynStatus::Error => {
                     if !connected {
-                        stream_error(&cmsg!(
-                            self.client_name,
-                            ": device ",
-                            self.name,
-                            " disconnected\n"
-                        ));
-                        self.offline(run);
+                        self.finds_offline(Some(run));
                     } else {
                         stream_error(&cmsg!(
                             self.client_name,
@@ -2058,7 +2057,7 @@ impl Inner {
                         "\n"
                     ));
                     self.state.lock().connected = false;
-                    self.offline(run);
+                    self.offline(Some(run));
                 }
                 AsynStatus::Disabled => {
                     stream_error(&cmsg!(
@@ -2082,7 +2081,7 @@ impl Inner {
                 // No read is left to hear a loss by this one.
                 let lost = !self.user.lock().is_connected().unwrap_or(false);
                 if lost {
-                    self.offline(run);
+                    self.offline(Some(run));
                 }
                 if heard || keeps || !poll {
                     self.put_back(wait);
@@ -2697,7 +2696,7 @@ impl Inner {
 
     /// What has come unread is called back; a port that does not call its reads
     /// back has done so by itself.
-    fn look_on(&self, port: &mut dyn PortCalls) {
+    fn look_on(self: &Arc<Self>, port: &mut dyn PortCalls) {
         let (asked, user) = (Instant::now(), self.user_timed(Duration::ZERO));
         let reads = port.calls_back_octets();
         let accepts = self.client().is_some_and(|client| client.accepts_input());
@@ -2721,10 +2720,11 @@ impl Inner {
         if line.is_some() {
             state.wait = Wait::Open(line); // the timer does not ask beside this
         }
-        let buf_size = state.input_buffer.capacity();
+        let (buf_size, connected) = (state.input_buffer.capacity(), state.connected);
         drop(state);
         let read = reads.then(|| port.octet_read(OctetReadOp::Read { buf_size }, user));
         let mut state = self.state.lock();
+        let lost = reads && connected && !state.connected;
         let answers = if let Some(read) = read {
             state.finds(asked, &read, true)
         } else {
@@ -2740,6 +2740,11 @@ impl Inner {
         }
         if answers {
             self.ask_later(&state);
+        }
+        if lost {
+            // no poll of the record's own finds it any more
+            drop(state);
+            self.finds_offline(None);
         }
     }
 

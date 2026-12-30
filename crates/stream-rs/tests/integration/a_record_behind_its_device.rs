@@ -703,6 +703,45 @@ record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
     });
 }
 
+/// Each loss is shown, also that of a connection whose `@init` went out.
+#[test]
+fn shows_the_loss_of_each_connection() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for n in 1..=10 {
+                let (mut device, _) = listener.accept().unwrap();
+                let mut init = [0; 2];
+                device.read_exact(&mut init).unwrap();
+                assert_eq!(&init, b"I\n");
+                device.write_all(format!("{n}\n").as_bytes()).unwrap();
+                // not-a-wait: the device closes between two polls of the record
+                std::thread::sleep(Duration::from_millis(5));
+                if n == 10 {
+                    std::thread::park();
+                }
+            }
+        });
+        let records = r#"
+record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
+    field(SCAN, "I/O Intr") field(FLNK, "LOSSES") }
+record(calc, "LOSSES") { field(INPA, "R.SEVR") field(CALC, "VAL+(A=3)") }
+"#;
+        let protocol = "PollPeriod = 100; Terminator = LF; r { in '%d'; @init { out 'I'; } } \
+                        p { in 'E%d'; }";
+        let ioc = ioc(protocol, &format!("{RECORDS}{records}"), true, |_| {
+            ip_port("TCP", &addr);
+        })
+        .await;
+        ioc.until("R", "10").await;
+        ioc.until("LOSSES", "9").await;
+    });
+}
+
 /// The first poll behind the `@init` of a reconnect finds a port that the
 /// `@init` has just read empty.
 #[test]

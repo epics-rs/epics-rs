@@ -755,16 +755,16 @@ fn listens_on_behind_an_init_without_a_poll_period() {
         let (close, closes) = channel::<()>();
         std::thread::spawn(move || {
             for n in 1.. {
-                let Ok((mut device, _)) = listener.accept() else {
-                    return;
-                };
+                let (mut device, _) = listener.accept().unwrap();
                 let mut init = [0; 2];
                 device.read_exact(&mut init).unwrap();
                 assert_eq!(&init, b"I\n");
                 // not-a-wait: the first poll comes before the line
                 std::thread::sleep(Duration::from_millis(50));
                 device.write_all(format!("E{n}\n").as_bytes()).unwrap();
-                let Ok(()) = closes.recv() else { return };
+                if closes.recv().is_err() {
+                    std::thread::park();
+                }
             }
         });
         let records = r#"

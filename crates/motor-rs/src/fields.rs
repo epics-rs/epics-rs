@@ -739,8 +739,8 @@ pub struct InternalFields {
     /// DISA was DISV as the last field was put: a put then makes no pass.
     pub(crate) disabled: bool,
     /// The commands the last pass learned the port's queue refused, its own or
-    /// an earlier pass's.
-    pub refused: Vec<MotorCommand>,
+    /// an earlier pass's. `None`: it learned nothing, or a move still pends.
+    pub refused: Option<Vec<MotorCommand>>,
     /// COMM_ALARM for a refused command that acts on the axis, from its pass up
     /// to a later one the queue takes or the end of a motion.
     pub refusal_stands: bool,
@@ -826,7 +826,7 @@ impl InternalFields {
     /// The port refused a position, known since the last pass.
     pub(crate) fn load_refused(&self) -> bool {
         let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
-        self.refused.iter().any(load)
+        self.refused.iter().flatten().any(load)
     }
 
     /// A load on its way would leave the axis at another place if refused.

@@ -789,10 +789,12 @@ record(sub, "LATER") {{ field(SNAM, "held") }}
 
     /// Puts to these and no other target leave, in this order.
     async fn leaves(&self, targets: &[&str]) {
-        until(&format!("{targets:?} leave"), || {
-            self.targets().len() >= targets.len()
-        })
-        .await;
+        let all = async {
+            while self.targets().len() < targets.len() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let _ = timeout(FACT_BUDGET, all).await;
         assert_eq!(self.targets(), targets);
     }
 
@@ -1101,6 +1103,8 @@ record(calc, "T") { alias("T_TOO") }"#,
         ioc.db.process_record("THIRD").await.unwrap();
         ioc.leaves(&["T_NEW"]).await;
         ioc.db.add_alias("T_NEW", "T").await.unwrap();
+        // A CA link that first opens once PV.X is here is one to PV.X itself.
+        ioc.db.sync_external_link_puts().await;
         ioc.db.add_pv("PV.X", EpicsValue::Long(0)).await.unwrap();
         ioc.db.process_record("STRANGER").await.unwrap();
         until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;

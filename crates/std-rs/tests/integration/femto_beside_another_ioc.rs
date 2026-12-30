@@ -116,6 +116,20 @@ async fn start(records: &str) -> (Arc<PvDatabase>, SeqThreadId) {
     (here, task)
 }
 
+/// [`start`] with what is behind `relay` out of reach until femto idles: a start
+/// that finds the bits puts all four, as in C.
+async fn start_before_the_bits(
+    relay: &CaRelay,
+    server: u16,
+    records: &str,
+) -> (Arc<PvDatabase>, SeqThreadId) {
+    relay.cut();
+    let (here, task) = start(records).await;
+    eventually("the start", || seq_current_state(task) == Some("idle")).await;
+    relay.mend(server);
+    (here, task)
+}
+
 fn number(db: &PvDatabase, name: &str) -> f64 {
     db.get_pv(name).unwrap().to_f64().unwrap()
 }
@@ -265,7 +279,7 @@ fn the_index_follows_bits_that_have_just_come() {
         let there = load(&(index(3) + &bits(10))).await;
         let _serving = serve(server, &there).await;
         let relay = CaRelay::start(way, server);
-        let (here, _) = start(GAIN).await;
+        let (here, _) = start_before_the_bits(&relay, server, GAIN).await;
         let shows = |db: &PvDatabase, idx: f64, gain: f64| {
             number(db, INDEX) == idx && number(&here, "T:gain") == gain
         };
@@ -692,7 +706,7 @@ fn a_request_half_taken_before_a_loss_is_served_after_it() {
         let there = load(&(index(3) + &bits)).await;
         let _serving = serve(server, &there).await;
         let relay = CaRelay::start(way, server);
-        let (here, _) = start(GAIN).await;
+        let (here, _) = start_before_the_bits(&relay, server, GAIN).await;
         let gain = |value: f64| number(&here, "T:gain") == value;
         eventually("index 10", || number(&there, INDEX) == 10.0).await;
         // not-a-wait: past the first events of the bits
@@ -902,7 +916,7 @@ fn a_request_heard_before_a_loss_is_served_after_it() {
         let there = load(&(index(3) + &bits(10))).await;
         let _serving = serve(server, &there).await;
         let relay = CaRelay::start(way, server);
-        let (here, _) = start(GAIN).await;
+        let (here, _) = start_before_the_bits(&relay, server, GAIN).await;
         eventually("index 10", || number(&there, INDEX) == 10.0).await;
 
         for (before, idx, looks) in [(12, 3, true), (9, 2, false)] {

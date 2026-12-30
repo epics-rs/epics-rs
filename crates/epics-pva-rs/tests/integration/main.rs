@@ -26,6 +26,7 @@ mod a_cp_pva_link_processes_its_record_once_the_ioc_is_built;
 mod a_dotted_member_name_is_one_member;
 mod a_failed_monitor_ack_keeps_the_queued_updates;
 mod a_filtered_monitor_sends_whole_updates;
+mod a_flood_of_requests_is_read_beside_a_get;
 mod a_flooded_monitor_keeps_delivering_beside_a_get;
 mod a_held_medium_callback_leaves_a_pva_client_answering;
 mod a_monitor_names_the_circuit_it_connects_on;

@@ -99,6 +99,7 @@ on startup.
 ## Audit logging
 
 `PvaServerConfig::auth_complete` is the closest thing to a
-structured audit hook today: invoked once per accepted connection
-after CONNECTION_VALIDATION. Bind it to record `(peer, method,
-account, host, roles)` into your audit pipeline.
+structured audit hook today: invoked for each CONNECTION_VALIDATION, a
+later one included, once the account's groups are known. A client that
+leaves during that lookup was accepted but is not reported. Bind it to
+record `(peer, method, account, host, roles)` into your audit pipeline.

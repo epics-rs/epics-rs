@@ -205,7 +205,7 @@ impl OpeningWatch for Openings {
                     false
                 }
                 // What runs goes on, in the target that lost its name or in the
-                // group's other ones, and the client would send it again to
+                // group's other ones, and a pvxs client would send it again to
                 // those the names find next. Until it is answered, the end of a
                 // target the channel has alone still closes it.
                 _ => {

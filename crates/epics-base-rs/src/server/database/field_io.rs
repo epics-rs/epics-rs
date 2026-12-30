@@ -2038,15 +2038,7 @@ impl<'a> PutSrc<'a> {
             PutSrc::LongStr(c) => EpicsValue::CharArray(c),
             PutSrc::Field { rec, soft } => field_value(rec, soft),
             // The name came to be served here since the record was asked.
-            PutSrc::ByTarget(forms) => {
-                let double = super::LinkShape {
-                    dbf_type: Some(super::LinkDbfType::Double),
-                    element_count: Some(1),
-                };
-                (forms.for_target(None).or(forms.for_target(Some(double))))
-                    .cloned()
-                    .unwrap_or(EpicsValue::Double(0.0))
-            }
+            PutSrc::ByTarget(forms) => forms.untyped_value(),
         }
     }
 }

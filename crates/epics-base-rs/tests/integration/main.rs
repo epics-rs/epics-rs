@@ -5,6 +5,7 @@
 
 mod a_device_call_that_panics_frees_the_record;
 mod a_lock_holder_delivers_no_event;
+mod a_put_by_target_is_answered_once;
 mod an_async_put_follows_the_delay;
 mod autosave_pass;
 mod autosave_wait;

@@ -590,6 +590,18 @@ impl PutForms {
         let row = shape.dbf_type.map_or(12, |t| t as usize);
         self.shaped[row][usize::from(shape.element_count.is_some_and(|n| n > 1))].as_ref()
     }
+
+    /// One value for all targets: a target's without a type, else a scalar
+    /// double's.
+    pub(crate) fn untyped_value(&self) -> EpicsValue {
+        let double = LinkShape {
+            dbf_type: Some(LinkDbfType::Double),
+            element_count: Some(1),
+        };
+        (self.for_target(None).or(self.for_target(Some(double))))
+            .cloned()
+            .unwrap_or(EpicsValue::Double(0.0))
+    }
 }
 
 /// What [`LinkSet::get_cached_enum_string`] answers for a link whose channel

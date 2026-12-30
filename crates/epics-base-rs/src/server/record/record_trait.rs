@@ -7046,13 +7046,15 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     fn process_entry(&mut self) {}
 
     /// Called by the framework once for every [`ProcessAction::WriteDbLink`],
+    /// [`ProcessAction::WriteDbLinkByTarget`],
+    /// [`ProcessAction::WriteDbLinkOrReturn`],
     /// [`ProcessAction::WriteDbLinkNotify`] and
     /// [`ProcessAction::WriteDbLinkCallback`] this record emitted, reporting
-    /// the value it carried and the put's
-    /// status — the port's stand-in for the `dbPutLink` return C reads
-    /// inline. `dpvt` is the record's, for a device support whose put decides
-    /// it: `devEpidSoftCallback.c:136-145` sets PACT only for a CA trigger
-    /// `dbCaPutLinkCallback` accepted.
+    /// the value it carried (by target, the one for a target without a type)
+    /// and the put's status — the port's stand-in for the `dbPutLink` return
+    /// C reads inline. `dpvt` is the record's, for a device support whose put
+    /// decides it: `devEpidSoftCallback.c:136-145` sets PACT only for a CA
+    /// trigger `dbCaPutLinkCallback` accepted.
     ///
     /// A record whose C original derives a field from that return needs it:
     /// throttle's `STS` is `throttleSTS_SUC` only on success and its `SENT`

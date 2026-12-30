@@ -2004,8 +2004,8 @@ impl std::task::Wake for PutWatch {
 /// [`UPDATES_AHEAD_BYTES`] of small ones. Large is an update whose message, its
 /// header included, is longer than [`UPDATES_AHEAD_BYTES`] itself, so there is no
 /// size between the two. The one that is being written as the answer becomes ready
-/// is its large one, unless no more than its last [`UPDATES_AHEAD_BYTES`] are left,
-/// which a client that has it all cannot tell from written.
+/// is its large one, unless no more than its [`LAST_OF_AN_UPDATE`] is left, which a
+/// client that has it all cannot tell from written.
 ///
 /// - Once so many small ones have gone, the answer goes, whatever is left.
 /// - Once its large one has gone, the next large one stays back, and the small ones
@@ -2079,7 +2079,7 @@ struct HeldBytes {
 
 impl HeldBytes {
     fn has_room(&self) -> bool {
-        self.sum.load(Ordering::Relaxed) < self.limit
+        self.sum.load(Ordering::Acquire) < self.limit
     }
 
     fn encoding(&self) -> Option<Encoding<'_>> {
@@ -2210,7 +2210,8 @@ impl LineBytes {
 
 impl Drop for LineBytes {
     fn drop(&mut self) {
-        let before = self.held.sum.fetch_sub(self.bytes, Ordering::Relaxed);
+        // Behind the end of a writer that held them ([`SrvTx::may_encode_now`]).
+        let before = self.held.sum.fetch_sub(self.bytes, Ordering::Release);
         if before >= self.held.limit {
             self.held.gone.fetch_add(self.bytes, Ordering::Release);
             self.held.to_read.wake();
@@ -4738,7 +4739,7 @@ impl MonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.len() == 0 && self.back.is_none()
     }
 
     fn len(&self) -> usize {
@@ -4846,7 +4847,7 @@ impl RawMonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.len() == 0 && self.back.is_none()
     }
 
     fn len(&self) -> usize {
@@ -5372,9 +5373,10 @@ async fn raw_monitor(
                 RawMonitorFrame::Forward(p) => Ok(p),
                 RawMonitorFrame::Terminate { frame, reason } => Err((frame, reason)),
             };
-            let payload = match tx.tx.encode_in_turn(stayed_back, encode).await {
+            let payload = match tx.tx.encode_in_turn(stayed_back, encode) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
+                    tx.tx.stay_back().await;
                     pending.back = Some(RawUpdate::Event(ev));
                     continue;
                 }
@@ -5571,9 +5573,10 @@ async fn decoded_monitor(
         let now = exec.get();
         let replies = now.replies_after(held.is_some() || !source_open);
         let sends = replies && room;
-        let owes = held == Some(true) || !pending.is_empty() || !source_open;
+        let empty = pending.is_empty();
+        let owes = held == Some(true) || !empty || !source_open;
         if sends && owes {
-            let refused = !drains && pending.is_empty() && held == Some(true);
+            let refused = !drains && empty && held == Some(true);
             let behind = match drains {
                 true => pending.front_behind(),
                 false if refused => rx.front_behind(),
@@ -5585,7 +5588,7 @@ async fn decoded_monitor(
             }
         }
         if sends {
-            if pending.is_empty() {
+            if empty {
                 if !source_open {
                     break;
                 }
@@ -5639,9 +5642,10 @@ async fn decoded_monitor(
                     build_monitor_payload(ioid, intro, &value, &changed, order, &mut frame_size)
                         .map(TxFrame::from)
                 };
-                let payload = match tx.tx.encode_in_turn(stayed_back, encode).await {
+                let payload = match tx.tx.encode_in_turn(stayed_back, encode) {
                     Ok(Some(payload)) => payload,
                     Ok(None) => {
+                        tx.tx.stay_back().await;
                         pending.back = Some(QueuedUpdate::of(value, changed));
                         continue;
                     }
@@ -5681,10 +5685,7 @@ async fn decoded_monitor(
             continue;
         }
         if let Some(held) = held {
-            exec.settle(
-                held || !pending.is_empty() || !source_open,
-                replies && !sends,
-            );
+            exec.settle(held || !empty || !source_open, replies && !sends);
         }
         exec.nudged().await;
     }
@@ -6299,6 +6300,14 @@ async fn let_others_run() {
 /// is a large one ([`is_large`]).
 pub(super) const UPDATES_AHEAD_BYTES: u64 = 256 * 1024;
 
+/// What is left to write of a large update when it counts ([`WriteBatch::late`]).
+/// Never nothing ([`ReplyMarks`]): a client that has all of it may send a PUT at
+/// once, and a count after that would let the answer pass the update that the PUT
+/// makes. While no more is left, an answer that gets ready lets one more large one
+/// go ahead.
+const LAST_OF_AN_UPDATE: usize = 16 * 1024;
+const _: () = assert!(0 < LAST_OF_AN_UPDATE && LAST_OF_AN_UPDATE as u64 <= UPDATES_AHEAD_BYTES);
+
 fn is_large(update: usize) -> bool {
     update as u64 > UPDATES_AHEAD_BYTES
 }
@@ -6358,6 +6367,10 @@ impl TxBudget {
 
     fn has_room(&self) -> bool {
         self.sem.available_permits() > 0
+    }
+
+    fn has_ended(&self) -> bool {
+        self.sem.is_closed()
     }
 
     fn acquire_now(&self, len: usize) -> Option<TxBytes> {
@@ -6420,12 +6433,27 @@ enum FrameHold {
 /// `TxBudget::acquire` would wait forever once the writer is gone: the
 /// mpsc receiver closing fails only senders that reach `tx.send`, not
 /// senders parked on the semaphore in front of it.
-struct TxBudgetCloseGuard(TxBudget);
+///
+/// It owns all that the writer holds: the room of that comes back once the
+/// budget is closed, and nobody takes it for room ([`SrvTx::may_encode_now`]).
+struct TxBudgetCloseGuard {
+    budget: TxBudget,
+    batch: WriteBatch,
+    queues: WriterQueues,
+}
 
 impl Drop for TxBudgetCloseGuard {
     fn drop(&mut self) {
-        self.0.sem.close();
+        self.budget.sem.close();
     }
+}
+
+/// Where a reply that is not encoded yet has room.
+enum MayEncode<'a> {
+    InLine(Encoding<'a>),
+    InRx,
+    /// Nowhere: the writer has ended.
+    Ended,
 }
 
 /// Per-connection write side. Producers (the main read loop — including
@@ -6734,24 +6762,31 @@ impl SrvTx {
         .await
     }
 
-    /// The frame of the update whose turn it is. A large one that stays back
-    /// ([`ReplyLine`]) is dropped, and `None` returned once it may go: its producer
-    /// judges the update again and encodes it for the second time. One that
-    /// `stayed_back` waits ahead of that.
-    async fn encode_in_turn<E>(
+    /// The frame of the update whose turn it is, or `None` for a large one that
+    /// stays back ([`ReplyLine`]): its producer waits ([`Self::stay_back`]), judges
+    /// the update again and encodes it for the second time. One that
+    /// `stayed_back` is not encoded before large ones may go.
+    fn encode_in_turn<E>(
         &self,
         stayed_back: bool,
         encode: impl FnOnce() -> Result<TxFrame, E>,
     ) -> Result<Option<TxFrame>, E> {
-        let TxSink::Hosted(end) = &self.sink else {
-            return encode().map(Some);
-        };
-        if !stayed_back || !self.host.bars_large() {
-            let frame = encode()?;
-            if !is_large(frame.len()) || !self.host.bars_large() {
-                return Ok(Some(frame));
-            }
+        if stayed_back && self.bars_large() {
+            return Ok(None);
         }
+        let frame = encode()?;
+        Ok((!is_large(frame.len()) || !self.bars_large()).then_some(frame))
+    }
+
+    fn bars_large(&self) -> bool {
+        matches!(self.sink, TxSink::Hosted(_)) && self.host.bars_large()
+    }
+
+    /// Wait until large updates may go.
+    async fn stay_back(&self) {
+        let TxSink::Hosted(end) = &self.sink else {
+            return;
+        };
         let mut waited = false;
         std::future::poll_fn(|_| {
             if std::mem::replace(&mut waited, true) {
@@ -6762,8 +6797,7 @@ impl SrvTx {
             end.owes.store(1, Ordering::Relaxed);
             std::task::Poll::Pending
         })
-        .await;
-        Ok(None)
+        .await
     }
 
     /// The updates of this hosted producer have their places `from_the_post` on,
@@ -6801,17 +6835,36 @@ impl SrvTx {
         Some(ReplyPermit { slot, frame, turn })
     }
 
-    /// Wait for room in the line, or in `rx` (`None`). A reply whose turn has come
-    /// may not wait for the line alone: what is laid there behind it leaves after it.
-    async fn room_for_reply(&self) -> Option<Encoding<'_>> {
-        let line = &self.host.replies.held;
+    /// May a reply be encoded now, for `rx` or else for the line? Every reply asks,
+    /// here or in [`Self::may_encode`].
+    fn may_encode_now(&self, for_rx: bool) -> Option<MayEncode<'_>> {
+        let room = if for_rx {
+            self.budget.has_room().then_some(MayEncode::InRx)
+        } else {
+            self.host.replies.held.encoding().map(MayEncode::InLine)
+        };
+        // Last: the end of the writer is told before it gives room back.
+        if self.budget.has_ended() {
+            return Some(MayEncode::Ended);
+        }
+        room
+    }
+
+    /// Wait for room in the line, or at the `turn` in `rx` too: what is laid in the
+    /// line behind a reply whose turn has come leaves after it.
+    async fn may_encode(&self, turn: &ReplyTurn) -> MayEncode<'_> {
+        if let Some(may) = self.may_encode_now(false) {
+            return may;
+        }
+        turn.come().await;
         let mut in_rx = std::pin::pin!(self.budget.acquire(1));
         std::future::poll_fn(|cx| {
-            line.room.register(cx.waker());
-            match line.encoding() {
-                None => in_rx.as_mut().poll(cx).map(|_| None),
-                encoding => std::task::Poll::Ready(encoding),
+            self.host.replies.held.room.register(cx.waker());
+            if let Some(may) = self.may_encode_now(false) {
+                return std::task::Poll::Ready(may);
             }
+            let room = in_rx.as_mut().poll(cx);
+            room.map(|room| room.map_or(MayEncode::Ended, |_| MayEncode::InRx))
         })
         .await
     }
@@ -6837,7 +6890,10 @@ impl SrvTx {
     ) {
         let mut line = self.host.replies.waiting.lock();
         let goes_next = line.due.is_empty() && line.is_clear();
-        if goes_next && matches!(body, AnswerBody::Rpc(_)) && self.budget.has_room() {
+        if goes_next
+            && matches!(body, AnswerBody::Rpc(_))
+            && matches!(self.may_encode_now(true), Some(MayEncode::InRx))
+        {
             let encode = || body.encode(|| self.frame());
             body = AnswerBody::Encoded(parking_lot::MutexGuard::unlocked(&mut line, encode));
         }
@@ -7566,7 +7622,9 @@ impl Seats {
     /// Poll the subscriber of `seat`, if it is still here.
     fn poll(&mut self, seat: &Seat, ended: bool, mut seen: Option<&mut Seen>) -> Option<Polled> {
         let mut asked = |due: bool| {
-            let first = due && seat.unasked.swap(false, Ordering::Relaxed);
+            let first = due
+                && seat.unasked.load(Ordering::Relaxed)
+                && seat.unasked.swap(false, Ordering::Relaxed);
             if let Some(seen) = seen.as_mut().filter(|_| first) {
                 seen.unasked -= 1;
             }
@@ -8126,7 +8184,7 @@ impl WriterQueues {
                             self.batched.1 += len;
                             batch.push(frame);
                             if is_large(len) {
-                                let at = batch.len() - UPDATES_AHEAD_BYTES as usize;
+                                let at = batch.len() - LAST_OF_AN_UPDATE;
                                 batch.late = Some((host.clone(), at));
                             } else {
                                 small += len as u64;
@@ -8173,7 +8231,7 @@ struct WriteBatch {
     lens: Vec<usize>,
     spent: Vec<Vec<u8>>,
     bufs: Arc<FrameBufs>,
-    /// Where a large update has [`UPDATES_AHEAD_BYTES`] left. It counts when it is
+    /// Where a large update has [`LAST_OF_AN_UPDATE`] left. It counts when it is
     /// written up to there: an answer given before waits for no other one.
     late: Option<(Arc<HostQueue>, usize)>,
     /// Last, so that a batch dropped unwritten frees its frames first too.
@@ -8560,7 +8618,7 @@ impl ChannelTx {
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        if !self.tx.budget.has_room() || !turn.has_come() {
+        if !matches!(self.tx.may_encode_now(true), Some(MayEncode::InRx)) || !turn.has_come() {
             return Err(UnsentReply::Waiting(encode));
         }
         let reply = encode(&self.tx);
@@ -8570,25 +8628,22 @@ impl ChannelTx {
         }
     }
 
-    /// `reply` of the op `of` encoded ahead of its `turn`, for the line to hold;
-    /// whether it is a success, and whether it is laid.
+    /// The reply of the op `of` encoded ahead of its `turn`, for the line to hold;
+    /// whether it is a success, and its turn if it is laid.
     fn lay_reply<E>(
         &self,
-        reply: UnsentReply<E>,
-        turn: &mut ReplyTurn,
+        encode: E,
+        mut turn: ReplyTurn,
         of: AnswerKey,
         _encoding: Encoding<'_>,
-    ) -> Result<(bool, bool), UnsentReply<E>>
+    ) -> (bool, Option<ReplyTurn>)
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let UnsentReply::Waiting(encode) = reply else {
-            return Err(reply);
-        };
         let reply = encode(&self.tx);
         let ok = reply.ok;
         if !ok && !self.channel.tells_error(reply.ran) {
-            return Ok((ok, false));
+            return (ok, None);
         }
         self.stat.add_tx(reply.frame.len());
         let answer = Answer {
@@ -8598,7 +8653,7 @@ impl ChannelTx {
             body: AnswerBody::Encoded(reply),
         };
         turn.left = Left::Answer(self.tx.host.replies.hold(answer));
-        Ok((ok, true))
+        (ok, Some(turn))
     }
 
     /// [`SrvTx::reserve`] for the reply of an EXEC, and whether it is a
@@ -8612,7 +8667,8 @@ impl ChannelTx {
     /// There is no permit for an error the client is to ask again for
     /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
     /// there is: without it a pvxs client would run the PUT or RPC again, and
-    /// this crate's would not know that it ran.
+    /// this crate's would not know that it ran. Nor is there one, or a success,
+    /// once the writer has ended.
     async fn reserve_reply<E>(
         &self,
         encode: E,
@@ -8641,37 +8697,28 @@ impl ChannelTx {
                 None
             }
         };
-        (ok, permit)
+        (ok && permit.is_some(), permit)
     }
 
     /// `reply` once it is laid in the line, then an `Err` as [`Self::lay_reply`]
     /// gives it, or else once it has its turn and its room in `rx`.
     async fn reply_in_turn<E>(
         &self,
-        mut reply: UnsentReply<E>,
-        mut turn: ReplyTurn,
+        reply: UnsentReply<E>,
+        turn: ReplyTurn,
         of: AnswerKey,
     ) -> Result<(ExecReply, Option<RxSlot<'_>>, ReplyTurn), (bool, Option<ReplyTurn>)>
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        for its_turn in [false, true] {
-            if its_turn && matches!(reply, UnsentReply::Waiting(_)) {
-                turn.come().await;
-            }
-            let encoding = if its_turn {
-                self.tx.room_for_reply().await
-            } else {
-                self.tx.host.replies.held.encoding()
-            };
-            let Some(encoding) = encoding else { continue };
-            match self.lay_reply(reply, &mut turn, of, encoding) {
-                Ok((ok, laid)) => return Err((ok, laid.then_some(turn))),
-                Err(back) => reply = back,
-            }
-        }
         let reply = match reply {
-            UnsentReply::Waiting(encode) => encode(&self.tx),
+            UnsentReply::Waiting(encode) => match self.tx.may_encode(&turn).await {
+                MayEncode::InLine(encoding) => {
+                    return Err(self.lay_reply(encode, turn, of, encoding));
+                }
+                MayEncode::InRx => encode(&self.tx),
+                MayEncode::Ended => return Err((false, None)),
+            },
             UnsentReply::Encoded(reply) => reply,
         };
         let slot = self.tx.reserve_rx(reply.frame.len()).await;
@@ -9058,18 +9105,17 @@ pub(super) async fn handle_connection_io(
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
         SrvTx::channel(config.write_queue_depth, tx_limit.bytes());
-    let frame_bufs = tx.bufs.clone();
-    let mut queues = WriterQueues::new(rx, subscribers);
+    let mut writer = TxBudgetCloseGuard {
+        budget: writer_budget,
+        batch: WriteBatch::new(tx.bufs.clone()),
+        queues: WriterQueues::new(rx, subscribers),
+    };
     let writer_peer = peer;
     let peer_entry_writer = peer_entry.clone();
     let last_rx_writer = last_rx.clone();
     let writer_clock = liveness_clock.clone();
     let writer_task = writer_reactor.spawn(async move {
-        // Dropping this guard — loop break OR abort at the `recv` await —
-        // closes the byte budget so producers parked in `TxBudget::acquire`
-        // fail instead of waiting on a writer that no longer exists.
-        let _budget_guard = TxBudgetCloseGuard(writer_budget);
-        let mut batch = WriteBatch::new(frame_bufs);
+        let TxBudgetCloseGuard { batch, queues, .. } = &mut writer;
         let mut turn = WriterTurn::default();
         // Only asks the read loop, which alone knows whether it listened
         // all the while ([`LastRx::expired`]).
@@ -9113,7 +9159,7 @@ pub(super) async fn handle_connection_io(
             // Every queue is emptied before the next `select!`, which only
             // wakes for `rx`, the subscribers and the answers.
             loop {
-                queues.fill(first.take(), &mut batch).await;
+                queues.fill(first.take(), batch).await;
                 if batch.lens.is_empty() {
                     break;
                 }
@@ -27907,9 +27953,10 @@ mod reply_order_tests {
                                 }
                                 Ok::<_, ()>(frame.clone().into())
                             });
-                            if let Some(encoded) = encoded.await.unwrap() {
+                            if let Some(encoded) = encoded.unwrap() {
                                 break encoded;
                             }
+                            tx.stay_back().await;
                             stayed_back = true;
                         };
                         let _ = tx.send(encoded).await;
@@ -29079,6 +29126,72 @@ mod reply_order_tests {
         }
     }
 
+    /// There is room, but no writer to come for what is encoded into it.
+    #[epics_macros_rs::epics_test]
+    async fn no_rpc_is_encoded_once_the_writer_has_ended() {
+        let wire = Wire::new(8);
+        let values: Arc<[f64]> = Arc::new([0.0; 4]);
+        wire.tx.tx.budget.sem.close();
+        wire.answer(1)
+            .here(super::put_answer_line_tests::rpc_body(&values, 1));
+        assert!(Arc::strong_count(&values) > 1);
+    }
+
+    /// The bytes the writer held come back behind its end. A reply that has its
+    /// turn, one behind it and one that comes later all end without being encoded.
+    #[epics_macros_rs::epics_test]
+    async fn no_reply_is_encoded_once_the_writer_has_ended() {
+        let mut wire = Wire::new(8);
+        let budget = wire.tx.tx.budget.clone();
+        let batch = WriteBatch {
+            held: (budget.acquire_now(usize::MAX), Some(wire.fill_line())),
+            ..Default::default()
+        };
+        let encoded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply = |wire: &Wire, id: u16| {
+            let (guard, tx, encoded) = (wire.guard(id), wire.tx.clone(), encoded.clone());
+            let turn = ReplyTurn::take(&tx.tx.host, AnswersOf::Op(id.into()));
+            Box::pin(async move {
+                let encode = move |_: &SrvTx| {
+                    encoded.fetch_add(1, Ordering::Relaxed);
+                    ExecReply::done(frame(id))
+                };
+                guard.reply(&tx, turn, encode).await
+            })
+        };
+        let (mut first, mut second) = (reply(&wire, 1), reply(&wire, 2));
+        let woken = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let waker = Waker::from(Arc::new(Meanwhile({
+            let (woken, budget) = (woken.clone(), budget.clone());
+            move || woken.lock().push(budget.has_ended())
+        })));
+        let polled_first = first.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled_first.is_pending());
+        assert!(polled(second.as_mut()).is_pending());
+
+        let queues = std::mem::replace(&mut wire.queues, Wire::new(1).queues);
+        drop(TxBudgetCloseGuard {
+            budget,
+            batch,
+            queues,
+        });
+        let woken = std::mem::take(&mut *woken.lock());
+        assert!(
+            !woken.is_empty() && woken.iter().all(|ended| *ended),
+            "{woken:?}"
+        );
+        let mut third = reply(&wire, 3);
+        for (id, reply) in (1..).zip([&mut first, &mut second, &mut third]) {
+            let std::task::Poll::Ready(end) = polled(reply.as_mut()) else {
+                panic!("reply {id} waits");
+            };
+            let end = end.or_else(|| wire.fin_rx.try_recv().ok());
+            let end = end.expect("the op's end");
+            assert_eq!((end.ioid, end.success), (id, false));
+        }
+        assert_eq!(encoded.load(Ordering::Relaxed), 0);
+    }
+
     /// The line has no room for it.
     #[epics_macros_rs::epics_test]
     async fn a_reply_is_encoded_once_the_writer_has_room() {
@@ -29517,22 +29630,21 @@ mod reply_order_tests {
     }
 
     /// On a slow line each large update takes long: an answer given while one is
-    /// written waits for that one alone, unless the client may have most of it
-    /// already, however much of a reply behind it is still to be written.
+    /// written waits for that one alone, unless only its last bytes are left,
+    /// however much of a reply behind it is still to be written.
     #[epics_macros_rs::epics_test]
     async fn an_answer_given_while_a_large_update_is_written_waits_for_no_other() {
-        let bound = UPDATES_AHEAD_BYTES as usize;
+        let (bound, last) = (UPDATES_AHEAD_BYTES as usize, LAST_OF_AN_UPDATE);
         for (size, reply, written, expected) in [
             (8 * bound, 0, 1, [9, 2, 3]),
-            (8 * bound, 0, 7 * bound - 1, [9, 2, 3]),
-            (8 * bound, 0, 7 * bound, [2, 3, 9]),
-            (8 * bound, 4 * bound, 7 * bound - 1, [9, 2, 3]),
-            (8 * bound, 4 * bound, 7 * bound, [2, 3, 9]),
+            (8 * bound, 0, 8 * bound - last - 1, [9, 2, 3]),
+            (8 * bound, 0, 8 * bound - last, [2, 3, 9]),
+            (8 * bound, 4 * bound, 8 * bound - last - 1, [9, 2, 3]),
+            (8 * bound, 4 * bound, 8 * bound - last, [2, 3, 9]),
             (8 * bound, 4 * bound, 9 * bound, [2, 3, 9]),
-            (2 * bound, 0, bound - 1, [9, 2, 3]),
-            (2 * bound, 0, bound, [2, 3, 9]),
-            (bound + 2, 0, 1, [9, 2, 3]),
-            (bound + 1, 0, 1, [2, 3, 9]),
+            (bound + 1, 0, 1, [9, 2, 3]),
+            (bound + 1, 0, bound - last, [9, 2, 3]),
+            (bound + 1, 0, bound + 1 - last, [2, 3, 9]),
         ] {
             let mut wire = Wire::new(8);
             let [(_monitor, post)] = monitors(&mut wire, [""]).await;
@@ -29554,6 +29666,66 @@ mod reply_order_tests {
             assert_eq!(sent, size + reply);
             let row = format!("{written} of {size} and {reply}");
             assert_eq!(wire.written(3).await, expected, "{row}");
+        }
+    }
+
+    /// A client that acts once it has `left` bytes more.
+    struct Client<F> {
+        left: usize,
+        act: Option<F>,
+    }
+
+    impl<F: FnOnce() + Unpin> tokio::io::AsyncWrite for Client<F> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.left -= buf.len();
+            if self.left == 0 {
+                self.act.take().expect("once")();
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sent on the last byte of a large update, a PUT is answered behind the one it
+    /// makes.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_the_client_has_is_not_the_one_its_next_put_waits_for() {
+        for size in [UPDATES_AHEAD_BYTES as usize + 1, 2_000_000] {
+            let mut wire = Wire::new(8);
+            let [(_monitor, post)] = monitors(&mut wire, [""]).await;
+            post.send_large(1, size);
+            wire.queues.subscribers.take_turns().await;
+            let mut batch = WriteBatch::default();
+            wire.queues.fill(None, &mut batch).await;
+            let mut put = None;
+            let mut client = Client {
+                left: size,
+                act: Some(|| {
+                    post.send_large(2, size);
+                    put = Some(wire.put(9));
+                }),
+            };
+            let sent = batch.write_to(&mut client, None).await;
+            assert_eq!(sent.expect("no stall").expect("an open pipe"), size);
+            assert!(put.is_some());
+            assert_eq!(wire.written(2).await, [2, 9], "{size}");
         }
     }
 
@@ -32437,10 +32609,10 @@ mod bfr15_tests {
         }
     }
 
-    /// The next reply is encoded at once when the refused one gives up its
-    /// turn, as on another thread.
+    /// The next reply goes on at once when the refused one gives up its turn, as on
+    /// another thread.
     #[epics_macros_rs::epics_test]
-    async fn a_reply_the_ended_writer_refuses_is_freed_before_the_next_turn() {
+    async fn no_reply_is_encoded_behind_one_the_ended_writer_refuses() {
         use std::task::{Context, Wake, Waker};
         type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
         const LEN: usize = 256 * 1024;
@@ -32472,8 +32644,10 @@ mod bfr15_tests {
         let line = &chan_tx.tx.host.replies.held;
         line.sum.fetch_add(line.limit, Ordering::Relaxed);
         let encoded = Arc::new(AtomicUsize::new(0));
+        let ended = Arc::new(AtomicUsize::new(0));
         let reply = || {
             let (chan_tx, encoded) = (chan_tx.clone(), encoded.clone());
+            let ended = ended.clone();
             Box::pin(async move {
                 let encode = move |_: &SrvTx| {
                     encoded.fetch_add(1, Ordering::Relaxed);
@@ -32486,22 +32660,21 @@ mod bfr15_tests {
                     op: 1,
                 };
                 let sent = chan_tx.reserve_reply(encode, turn, of).await;
-                assert!(sent.1.is_none(), "the writer has ended");
+                assert!(matches!(sent, (false, None)), "the writer has ended");
+                ended.fetch_add(1, Ordering::Relaxed);
             })
         };
-        let ((), held) = crate::test_alloc::peak_bytes(|| {
-            let mut first = reply();
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            let next = Arc::new(Next(parking_lot::Mutex::new(reply())));
-            assert!(!next.poll(), "the first reply has the turn");
-            assert_eq!(encoded.load(Ordering::Relaxed), 1);
+        let mut first = reply();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let next = Arc::new(Next(parking_lot::Mutex::new(reply())));
+        assert!(!next.poll(), "the first reply has the turn");
+        assert_eq!(encoded.load(Ordering::Relaxed), 1);
 
-            budget.sem.close();
-            assert!(first.as_mut().poll(&mut cx).is_ready());
-            assert_eq!(encoded.load(Ordering::Relaxed), 2);
-        });
-        assert!(held < 2 * LEN, "{held} bytes held for one reply of {LEN}");
+        budget.sem.close();
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(ended.load(Ordering::Relaxed), 2);
+        assert_eq!(encoded.load(Ordering::Relaxed), 1);
     }
 
     /// The defect this reservation exists to close, end to end: the owner
@@ -33480,7 +33653,7 @@ mod tx_byte_budget_tests {
     /// mpsc receiver closing alone cannot reach it there.
     #[epics_macros_rs::epics_test]
     async fn a_closed_budget_fails_parked_senders() {
-        let (tx, _rx, budget, _subscribers) = SrvTx::channel(1024, 8);
+        let (tx, rx, budget, subscribers) = SrvTx::channel(1024, 8);
         tx.send(vec![0u8; 8]).await.expect("fill the budget");
         let mut parked = std::pin::pin!(tx.send(vec![0u8; 1]));
         assert!(
@@ -33489,7 +33662,11 @@ mod tx_byte_budget_tests {
                 .is_none(),
             "the sender must be parked on the exhausted budget"
         );
-        drop(TxBudgetCloseGuard(budget));
+        drop(TxBudgetCloseGuard {
+            budget,
+            batch: WriteBatch::default(),
+            queues: WriterQueues::new(rx, subscribers),
+        });
         match futures_util::future::poll_immediate(parked.as_mut()).await {
             Some(Err(mpsc::error::SendError(frame))) => {
                 assert_eq!(frame.len(), 1, "the unsent frame comes back to the caller");
@@ -33574,7 +33751,7 @@ mod tx_byte_budget_tests {
     #[epics_macros_rs::epics_test]
     async fn an_owed_reply_waits_no_longer_than_the_writer() {
         use futures_util::future::poll_immediate;
-        let (srv_tx, wire_rx, budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+        let (srv_tx, rx, budget, subscribers) = SrvTx::channel(1, 1 << 20);
         let tx = ChannelTx::new(
             srv_tx,
             crate::server_native::peers::ChannelStat::new(String::new()),
@@ -33590,8 +33767,11 @@ mod tx_byte_budget_tests {
             poll_immediate(producer.as_mut()).await.is_none(),
             "the last poll leaves the reply owed, waiting for room"
         );
-        drop(wire_rx);
-        drop(TxBudgetCloseGuard(budget));
+        drop(TxBudgetCloseGuard {
+            budget,
+            batch: WriteBatch::default(),
+            queues: WriterQueues::new(rx, subscribers),
+        });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, producer)
             .await
             .expect("the owed reply gives up with the writer");

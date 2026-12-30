@@ -10816,7 +10816,8 @@ fn apart(
     send: impl Future<Output = ()> + Send + 'static,
 ) {
     let mut send = Box::pin(send);
-    if futures_util::FutureExt::now_or_never(send.as_mut()).is_none() {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    if poll_unbudgeted(&mut cx, |cx| send.as_mut().poll(cx)).is_pending() {
         reactor.spawn(send);
     }
 }
@@ -32441,6 +32442,22 @@ mod tx_byte_budget_tests {
         tx.send(vec![0u8; 1])
             .await
             .expect("releasing the oversized frame frees the whole budget");
+    }
+
+    /// An ECHO may be the last frame of the read loop's turn: the room for its
+    /// answer is not asked of a budget that is spent.
+    #[epics_macros_rs::epics_test]
+    async fn an_echo_is_answered_at_once_in_a_spent_turn() {
+        let (tx, mut rx, _budget, _subscribers) = SrvTx::channel(8, 1024);
+        let waits = Arc::new(AtomicBool::new(false));
+        for _ in 0..turn::UNITS {
+            turn::take();
+        }
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
+        for n in 0..2u8 {
+            answer_echo(&reactor, &tx, &waits, || vec![n]);
+            assert!(rx.try_recv().is_ok(), "answer {n} waits for a task");
+        }
     }
 
     /// A producer cancelled after it took its bytes and while it waits for

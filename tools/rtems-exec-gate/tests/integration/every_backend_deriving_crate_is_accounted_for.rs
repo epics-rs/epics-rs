@@ -687,6 +687,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_flood_of_requests_is_read_beside_a_get.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_flooded_monitor_keeps_delivering_beside_a_get.rs",
     ),
     (

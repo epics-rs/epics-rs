@@ -313,3 +313,46 @@ async fn an_output_link_beside_its_other_spelling_writes_both() {
         assert_eq!(scene.holds(), value(7, 8));
     }
 }
+
+/// The field a link names is one member, not a text its value's name is joined
+/// to: `a.b.value` is also `b.value` of `a`.
+#[epics_macros_rs::epics_test]
+async fn a_link_to_a_structure_beside_its_other_spelling_keeps_to_it() {
+    let (a, ab) = (desc([("b.value", INT)]), desc([("value", INT)]));
+    let desc = desc([("a", a), ("a.b", ab)]);
+    let value = |nested, dotted| {
+        let a = val([("b.value", int(nested))]);
+        val([("a", a), ("a.b", val([("value", int(dotted))]))])
+    };
+    let scene = serve(Driver::Blocking, &desc, &value(1, 2));
+    let out = link(&scene, "a.b", LinkDirection::Out).await;
+    let put = out.write_with_block(LinkSerial::new(), "7", true).await;
+    put.expect("put");
+    assert_eq!(scene.holds(), value(1, 7));
+
+    let inp = link(&scene, "a.b", LinkDirection::Inp).await;
+    assert_eq!(inp.read().await.expect("read"), int(7));
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_link_to_it_puts_and_reads_its_own_type() {
+    let string = |s: &str| PvField::Scalar(ScalarValue::String(s.into()));
+    let bytes = |b: &[u8]| PvField::scalar_array_ubyte(b.to_vec());
+    let cases = [
+        (string("before"), string("seven")),
+        (bytes(b"before"), bytes(b"seven")),
+        (bytes(b"before"), bytes(b"")),
+    ];
+    for (start, sent) in cases {
+        let desc = desc([("X:Y.VAL", start.descriptor()), ("n", INT)]);
+        let value = |v: &PvField| val([("X:Y.VAL", v.clone()), ("n", int(1))]);
+        let scene = serve(Driver::Blocking, &desc, &value(&start));
+        let out = link(&scene, "X:Y.VAL", LinkDirection::Out).await;
+        let put = out.write_pv_field_with_block(LinkSerial::new(), &sent, true);
+        put.await.expect("put");
+        assert_eq!(scene.holds(), value(&sent));
+
+        let inp = link(&scene, "X:Y.VAL", LinkDirection::Inp).await;
+        assert_eq!(inp.read().await.expect("read"), sent);
+    }
+}

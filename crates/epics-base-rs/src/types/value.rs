@@ -1360,7 +1360,14 @@ impl EpicsValue {
     /// NaN, infinite or outside its range once its fraction is cut, for which
     /// [`Self::get_convert`] gives another number. `None` for any other type,
     /// and for a text, whose number is the one C's parse reads.
+    ///
+    /// A `Char` or `UChar` gives a byte, which either type stores as it is: a
+    /// `UChar` 200 has room in a `Char`. A `Long` gives a number, so its 200 is
+    /// outside the `Char`'s -128 to 127, though the byte would be the same.
     pub fn first_without_room(&self, to: DbFieldType) -> Option<usize> {
+        if self.db_field_type().wire_carrier() == to.wire_carrier() {
+            return None;
+        }
         let room = Room::of(to)?;
         macro_rules! first {
             ($a:expr, $v:ident => $n:expr) => {
@@ -2782,7 +2789,8 @@ mod scalar_row_tests {
             let one = one.first_element().expect("one element");
             let two = two.get_convert(from).expect("numbers of numbers");
             for to in NUMERIC {
-                let asked = !matches!(to, T::Double | T::Float | T::Enum);
+                let bytes = [from, to].iter().all(|t| matches!(t, T::Char | T::UChar));
+                let asked = !bytes && !matches!(to, T::Double | T::Float | T::Enum);
                 let kept = whole(&one).is_some_and(|n| {
                     Some(n) == whole(&one.get_convert(to).expect("a number of a number"))
                 });

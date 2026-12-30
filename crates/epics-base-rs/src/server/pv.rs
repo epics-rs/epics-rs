@@ -3757,7 +3757,7 @@ mod mask_gate_tests {
         let signed = of(CharArray(vec![1, 2].into()));
         let float = of(Float(1.0));
         let switch = of(EpicsValue::Enum(1));
-        let refused: [(&dyn Fn() -> ProcessVariable, EpicsValue, EpicsValue); 11] = [
+        let refused: [(&dyn Fn() -> ProcessVariable, EpicsValue, EpicsValue); 10] = [
             (&long, double(f64::NAN), Long(i32::MIN)),
             (&long, double(f64::INFINITY), Long(i32::MIN)),
             (&long, double(1e300), Long(i32::MIN)),
@@ -3779,16 +3779,10 @@ mod mask_gate_tests {
                 LongArray(vec![300, 1].into()),
                 UCharArray(vec![44, 1].into()),
             ),
-            // 200 is -56 to a PVA client of a `Char`, and -56 is 200.
             (
                 &signed,
-                UCharArray(vec![10, 200].into()),
+                LongArray(vec![10, 200].into()),
                 CharArray(vec![10, 200].into()),
-            ),
-            (
-                &bytes,
-                CharArray(vec![10, 200].into()),
-                UCharArray(vec![10, 200].into()),
             ),
         ];
         for (new, value, cast) in refused {
@@ -3798,7 +3792,7 @@ mod mask_gate_tests {
             assert!(pv.show_read(snapshot.clone()).is_err());
             assert!(pv.fitted_with(&PvMetadata::default(), snapshot).is_err());
         }
-        let kept: [(&dyn Fn() -> ProcessVariable, EpicsValue, EpicsValue); 7] = [
+        let kept: [(&dyn Fn() -> ProcessVariable, EpicsValue, EpicsValue); 9] = [
             (&long, double(4.7), Long(4)),
             (&long, double(-2147483648.9), Long(i32::MIN)),
             // The element a scalar PV does not take is not asked about.
@@ -3808,6 +3802,16 @@ mod mask_gate_tests {
                 &shorts,
                 DoubleArray(vec![4.7, -2.5].into()),
                 ShortArray(vec![4, -2].into()),
+            ),
+            (
+                &signed,
+                UCharArray(vec![10, 200].into()),
+                CharArray(vec![10, 200].into()),
+            ),
+            (
+                &bytes,
+                CharArray(vec![10, 200].into()),
+                UCharArray(vec![10, 200].into()),
             ),
             (&float, double(1e300), Float(f32::MAX)),
             (&switch, Long(70000), EpicsValue::Enum(4464)),

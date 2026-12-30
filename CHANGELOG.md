@@ -610,6 +610,7 @@ Command lines
 ### Performance
 
 - PVA: a structure or structure array whose members are in their type's order is written in one walk, a third less work for a structure array; a put or get that needs no wait takes about 1,170 instructions less.
+- PVA server: an event takes about 1.5 % fewer instructions for each of its monitors, with 40 monitors on a value.
 - stream: the time to read an array of floats no longer grows with the square of its length: 100,000 values in one reply took 15 s.
 - CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.

@@ -26,6 +26,8 @@ use epics_pva_rs::pvdata::encode::{encode_pv_field_with_bitset, encode_type_desc
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use fact_budget::FACT_BUDGET;
 
+use crate::served_client::client_of;
+
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 7;
 
@@ -593,7 +595,7 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
         source.add(name, pv);
     }
     let server = PvaServer::isolated(Arc::new(source)).expect("isolated server");
-    let client = server.client_config();
+    let client = client_of(&server);
     let with_value = |x: f64| {
         let mut v = default_value_for(&desc);
         if let PvField::Structure(s) = &mut v {
@@ -720,7 +722,7 @@ async fn a_put_to_a_source_without_a_value_carries_nothing_of_the_put_before() {
         tx,
     )))
     .expect("isolated server");
-    let client = server.client_config();
+    let client = client_of(&server);
     let mut session = client.pvput_open("PS:WRITEONLY", None).await.unwrap();
 
     let given = |fields: Vec<(String, PvField)>| {
@@ -764,7 +766,7 @@ async fn a_put_of_the_second_of_two_equal_names_is_not_the_first_s() {
     let server =
         epics_pva_rs::server_native::PvaServer::isolated(std::sync::Arc::new(WriteOnly(desc, tx)))
             .expect("isolated server");
-    let client = server.client_config();
+    let client = client_of(&server);
     let mut session = client.pvput_open("PS:WRITEONLY", None).await.unwrap();
 
     session

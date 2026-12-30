@@ -68,7 +68,7 @@ fn gateway(upstream: Arc<PvaClient>, cleanup: Duration) -> (PvaGateway, PvaClien
         upstream_client: Some(upstream),
         server_config: PvaServerConfig::isolated(),
         cleanup_interval: Period::new(cleanup).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,

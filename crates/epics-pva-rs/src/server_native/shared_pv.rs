@@ -153,6 +153,8 @@ struct MonitorQueueInner<T> {
     /// The op's request mask, once the server adopted this queue.
     admission: Option<Admission<T>>,
     seat: Seat<T>,
+    /// The reply the op's first post stands behind.
+    opened: u64,
 }
 
 /// Where the op's first post is when the ring's reader keeps it as another
@@ -162,25 +164,30 @@ enum Seat<T> {
     Free,
     /// The reader holds it, and it takes one of `limit`'s slots ahead of
     /// `items`. At `limit` 1 it is the tail too, so a post folds into it
-    /// (`queue.back().assign(val)`): `fold` is what did, for the reader to
-    /// apply as it takes the seed.
+    /// (`queue.back().assign(val)`) unless it stands behind a reply that waits:
+    /// `fold` is what did, for the reader to apply as it takes the seed.
     Held { fold: Option<T> },
 }
 
 impl<T: SquashTail> MonitorQueueInner<T> {
-    /// [`UpdateQueue::post`] on this ring, past a seat the reader holds.
     fn post(&mut self, value: T, maybe: bool) -> Posted {
+        self.post_behind(value, maybe, self.items.last_reply())
+    }
+
+    /// [`UpdateQueue::post_behind`] on this ring, past a seat the reader holds.
+    fn post_behind(&mut self, value: T, maybe: bool, behind: u64) -> Posted {
         let limit = self.limit;
         match &mut self.seat {
-            Seat::Free => self.items.post(limit, value, maybe),
+            Seat::Free => self.items.post_behind(limit, value, maybe, behind),
             Seat::Held { .. }
                 if limit > 1
                     || value.is_terminal()
                     || value.is_rights_change()
-                    || !self.items.is_empty() =>
+                    || !self.items.is_empty()
+                    || !self.items.is_due(behind) =>
             {
-                match self.items.post(limit - 1, value, maybe) {
-                    Posted::Queued(behind) => Posted::Queued(behind + 1),
+                match self.items.post_behind(limit - 1, value, maybe, behind) {
+                    Posted::Queued(len) => Posted::Queued(len + 1),
                     posted => posted,
                 }
             }
@@ -393,8 +400,10 @@ impl<T: SquashTail> MonitorRing<T> {
     /// connection's `budget`.
     pub(crate) fn charge_to(&self, budget: &Arc<QueueBudget>) {
         let mut inner = self.shared.inner.lock();
-        let held = inner.items.take();
+        let opened = budget.replies.latest();
+        let held = inner.items.take().map(|(value, _)| (value, opened));
         inner.items = UpdateQueue::new(Some(Arc::clone(budget)));
+        inner.opened = opened;
         self.requeue(&mut inner, held);
     }
 
@@ -405,7 +414,8 @@ impl<T: SquashTail> MonitorRing<T> {
     pub(crate) fn put_first(&self, seed: T) {
         let mut inner = self.shared.inner.lock();
         let behind = inner.items.take();
-        inner.post(seed, false);
+        let opened = inner.opened;
+        inner.post_behind(seed, false, opened);
         self.requeue(&mut inner, behind);
         drop(inner);
         self.shared.reader.wake();
@@ -430,10 +440,11 @@ impl<T: SquashTail> MonitorRing<T> {
         }
     }
 
-    /// Post `behind` again, after the seed, as if posted after it.
-    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: impl Iterator<Item = T>) {
-        for value in behind {
-            let posted = inner.post(value, false);
+    /// Post `updates` again, after the seed, each behind the reply it stood
+    /// behind.
+    fn requeue(&self, inner: &mut MonitorQueueInner<T>, updates: impl Iterator<Item = (T, u64)>) {
+        for (value, behind) in updates {
+            let posted = inner.post_behind(value, false, behind);
             if let Some(stat) = self.shared.stat.get() {
                 posted.count_into(stat);
             }
@@ -451,6 +462,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             sealed: false,
             admission: None,
             seat: Seat::Free,
+            opened: 0,
         }),
         reader: epics_base_rs::runtime::sync::AtomicWaker::new(),
         receiver_dropped: AtomicBool::new(false),
@@ -4113,6 +4125,51 @@ mod tests {
             });
         }
         assert_eq!(got, [0, 3, -1]);
+    }
+
+    /// The reader may seat the op's first post long after the opening, with a
+    /// reply numbered between two updates or behind them all.
+    #[test]
+    fn what_waits_in_a_ring_keeps_its_place_as_the_first_is_seated() {
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        for (held, before, after) in [(false, 3, 1), (true, 2, 1)] {
+            let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(4);
+            let budget = Arc::new(QueueBudget::new(1 << 20));
+            post.post(update(1), false);
+            budget.replies.set(1, None);
+            rx.charge_to(&budget);
+            post.post(update(2), false);
+            budget.replies.set(2, Some(2));
+            post.post(update(3), false);
+            match held {
+                true => rx.hold_first(),
+                false => rx.put_first(update(0)),
+            }
+            assert!(rx.release_first().is_none());
+            let mut due = || std::iter::from_fn(|| rx.try_recv().ok()).count();
+            assert_eq!(due(), before, "posted ahead of the reply, held: {held}");
+            budget.replies.set(2, None);
+            assert_eq!(due(), after, "posted behind it, held: {held}");
+        }
+    }
+
+    /// At `limit` 1 what is posted before the reader takes the seed folds into
+    /// it, unless a reply between the two still waits.
+    #[test]
+    fn a_seed_goes_without_what_stands_behind_a_reply() {
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        for waits in [false, true] {
+            let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(1);
+            let budget = Arc::new(QueueBudget::new(1 << 20));
+            rx.charge_to(&budget);
+            rx.hold_first();
+            budget.replies.set(1, waits.then_some(1));
+            post.post(update(1), false);
+            assert_eq!(rx.release_first().is_none(), waits);
+            assert!(rx.try_recv().is_err());
+            budget.replies.set(1, None);
+            assert_eq!(rx.try_recv().is_ok(), waits);
+        }
     }
 
     /// A ring that a connection takes over holds no more than the connection

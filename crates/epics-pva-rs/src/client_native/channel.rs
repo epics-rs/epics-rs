@@ -44,7 +44,7 @@ use super::owed::{Holder, Owed};
 use super::search_engine::{
     Entry, RING_HOLDOFF, SearchEngine, SearchHit, SearchReason, SearchWaiter,
 };
-use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, Line, ServerConn};
+use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, Line, OpEnd, ServerConn};
 use super::transport::dial_with;
 use super::turns::Number;
 
@@ -436,7 +436,7 @@ impl OwedPut {
     pub(crate) fn cancel(&self) {
         let op = self.1.lock().take();
         if let Some((server, ioid)) = op.and_then(|(on, ioid)| Some((on.upgrade()?, ioid))) {
-            server.end_in_turn(ioid, ServerConn::cancel_op);
+            server.end_in_turn(ioid, OpEnd::Cancel);
         }
     }
 

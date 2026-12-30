@@ -40,8 +40,8 @@ dbLoadRecords("NDFileHDF5.template", "P=$(PREFIX),R=HDF2:,PORT=FileHDF2,NDARRAY_
 # sets the save path to ./autosave
 set_requestfile_path("$(ADSIMDETECTOR)/db")
 set_savefile_path("$(ADSIMDETECTOR)/ioc/autosave")
-set_pass0_restoreFile("simDetector_settings.req", "P=$(PREFIX),R=$(CAM)")
-set_pass1_restoreFile("simDetector_settings.req", "P=$(PREFIX),R=$(CAM)")
+set_pass0_restoreFile("simDetector_settings.sav")
+set_pass1_restoreFile("simDetector_settings.sav")
 
 # Autosave monitor sets (after all records are loaded)
 create_monitor_set("simDetector_settings.req", 5, "P=$(PREFIX),R=$(CAM)")

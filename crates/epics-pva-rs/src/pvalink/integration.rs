@@ -2433,7 +2433,7 @@ record(sseq, "OT:S:DOT") { field(STR1, "text") field(LNK1, {pva:{pv:"OT:DOT:STR"
 record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
                        field(STR2, "text") field(LNK2, {pva:{pv:"OT:S:STR"}})
                        field(DO3, "7.5") field(LNK3, {pva:{pv:"OT:S:LONG"}})
-                       field(STR4, "1") field(LNK4, {pva:{pv:"OT:S:ENUM"}}) }
+                       field(DO4, "1.6") field(LNK4, {pva:{pv:"OT:S:ENUM"}}) }
 "#;
         const PASSES: [(&str, bool); 7] = [
             ("OT:A:ARR", true),
@@ -2453,6 +2453,10 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
                 ("choices".into(), FieldDesc::ScalarArray(ScalarType::String)),
             ]
             .into(),
+        };
+        let nt_enum = FieldDesc::Structure {
+            struct_id: "epics:nt/NTEnum:1.0".into(),
+            fields: vec![("value".into(), choice)].into(),
         };
         let doubles = || PvField::scalar_array_double(vec![7.0, 8.0, 9.0]);
         let of = |v: PvField| (v.descriptor(), v);
@@ -2487,8 +2491,8 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             (
                 "OT:S:ENUM",
                 (
-                    choice.clone(),
-                    crate::pvdata::encode::default_value_for(&choice),
+                    nt_enum.clone(),
+                    crate::pvdata::encode::default_value_for(&nt_enum),
                 ),
             ),
         ];
@@ -2502,9 +2506,10 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
                 let (pv, seen, name) = (SharedPV::new(), seen.clone(), *name);
                 pv.on_put(move |_, v| {
                     let member = match v.field() {
-                        PvField::Structure(s) => {
-                            s.get_field("index").or_else(|| s.get_field("X:Y.VAL"))
-                        }
+                        PvField::Structure(s) => match s.get_field("value") {
+                            Some(PvField::Structure(choice)) => choice.get_field("index"),
+                            _ => s.get_field("X:Y.VAL"),
+                        },
                         _ => None,
                     };
                     let got = pvfield_to_epics_value(member.unwrap_or(v.field())).unwrap();
@@ -2601,7 +2606,7 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             ("OT:DOT:STR", text("text")),
             ("OT:NUM", EpicsValue::Double(1.0)),
             ("OT:RETRY", ones),
-            ("OT:S:ENUM", EpicsValue::Long(1)),
+            ("OT:S:ENUM", EpicsValue::Long(2)),
             ("OT:S:NUM", EpicsValue::Double(7.5)),
             ("OT:S:STR", text("text")),
             ("OT:STR", text(TEXT)),

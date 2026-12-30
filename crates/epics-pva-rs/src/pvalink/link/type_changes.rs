@@ -833,3 +833,15 @@ fn both_spellings_of_a_name_are_two_members() {
     let members: HashMap<_, _> = Member::all(&intro).into_iter().zip(0..).collect();
     assert_eq!(members.len(), intro.total_bits());
 }
+
+#[test]
+fn a_repeated_name_goes_by_its_place_and_is_no_field_to_put_to() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let one = || PvField::Scalar(ScalarValue::Double(1.0));
+    let intro = structure("", vec![("a", double()), ("b", double()), ("a", double())]);
+    let written = holding(vec![("a", one()), ("a", one())]);
+    is_over_with(written, "", &intro, &[1, 3]);
+    let refused = |field| Place::of(&intro, field).unwrap().refused;
+    assert!(refused("b").is_none());
+    assert!(refused("a").unwrap().to_string().contains("ambiguous"));
+}

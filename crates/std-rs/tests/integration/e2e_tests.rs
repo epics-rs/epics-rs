@@ -197,7 +197,7 @@ async fn test_epid_fast_callback_loop() {
     }
 
     // Create input channel and output collector
-    let (tx, rx) = tokio::sync::mpsc::channel::<f64>(100);
+    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel::<f64>(100);
     let output_values: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     let output_clone = output_values.clone();
     let output_fn: Arc<Mutex<dyn FnMut(f64) + Send>> = Arc::new(Mutex::new(move |v: f64| {
@@ -244,7 +244,7 @@ async fn test_epid_fast_output_clamping() {
         pvt.drvl = -50.0;
     }
 
-    let (tx, rx) = tokio::sync::mpsc::channel(10);
+    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(10);
     let outputs: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     let out_clone = outputs.clone();
     dev.start_callback_loop(
@@ -519,6 +519,7 @@ async fn test_epid_sub_mdt_edge_cycle_does_not_seed_i() {
     let db_str = epid_bumpless_db("0.5");
     let macros = HashMap::new();
     let server = CaServerBuilder::new()
+        .port(0)
         .register_record_type("epid", || Box::new(std_rs::EpidRecord::default()))
         .register_record_type("ao", || Box::new(AoRecord::default()))
         .register_record_type("ai", || Box::new(AiRecord::default()))

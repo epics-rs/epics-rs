@@ -4,9 +4,10 @@
 //! The tests of every lib, bin and test target start on [`LOOPBACK`]: a
 //! `#[ctor::ctor]` in its root calls [`install_loopback_env`] before `main`,
 //! so no test reads the shell's EPICS network settings or broadcasts to the
-//! LAN by default. Doctests have no hook, since rustdoc builds them without
-//! `cfg(test)`. A test that needs other values gets them in a process of its
-//! own, as follows.
+//! LAN by default. The hook also gives each test program a folder of its own
+//! for its temporary files. Doctests have no hook, since rustdoc builds them
+//! without `cfg(test)`. A test that needs other values gets them in a process
+//! of its own, as follows.
 //!
 //! C reads `EPICS_CAS_*` once per IOC process (`rsrv/caservertask.c:491-535`),
 //! and the server here reads them from the process environment too. A test
@@ -46,12 +47,14 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 #[cfg(unix)]
 mod fd;
 #[cfg(unix)]
 pub use fd::{FdCapture, FdRedirect, NoFdLeft};
+mod temp;
 
 /// Set on the child to the name of the one test it runs.
 const CHILD: &str = "OWN_PROCESS_TEST";
@@ -61,6 +64,17 @@ const CHILD: &str = "OWN_PROCESS_TEST";
 /// libtest's stdout cannot be once a thread of the test prints into it. A
 /// process the child starts the same way inherits it and adds its own line.
 const RAN: &str = "OWN_PROCESS_RAN";
+
+/// Runs `f`, which opens a socket or starts a program, while no other thread
+/// is in here; [`Child::spawn`] is. macOS makes a socket close-on-exec by a
+/// second call: a program started between the two keeps a copy, and with it
+/// the socket's port, until it ends. The lock does not nest: `f` starts no
+/// [`Child`] and draws no port itself.
+pub fn between_spawns<T>(f: impl FnOnce() -> T) -> T {
+    static SPAWN: Mutex<()> = Mutex::new(());
+    let _spawn = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    f()
+}
 
 /// One test of this binary run alone in a child process on [`LOOPBACK`], as
 /// [`rerun_with_env`] runs one, for a test whose parent judges what the child
@@ -133,19 +147,20 @@ impl Child {
     pub fn spawn(mut self) -> Running {
         // `--nocapture`: the parent holds the child's streams already, and a test
         // that reads its own fds 1 and 2 needs `print!` to reach them.
-        let process = self
-            .cmd
-            .arg(if self.captured {
-                "--show-output"
-            } else {
-                "--nocapture"
-            })
-            .spawn()
+        self.cmd.arg(if self.captured {
+            "--show-output"
+        } else {
+            "--nocapture"
+        });
+        let temp = temp::Folder::new().expect("a folder for the child's temporary files");
+        self.cmd.env(temp::GIVEN, temp.path());
+        let process = between_spawns(|| self.cmd.spawn())
             .unwrap_or_else(|e| panic!("spawn the child for {}: {e}", self.name));
         Running {
             name: self.name,
             process: Some(process),
             marks: self.marks,
+            _temp: temp,
         }
     }
 }
@@ -158,6 +173,7 @@ pub struct Running {
     name: String,
     process: Option<std::process::Child>,
     marks: tempfile::NamedTempFile,
+    _temp: temp::Folder,
 }
 
 impl Running {
@@ -543,13 +559,16 @@ pub const KEPT: [&str; 10] = [
 const INSTALLED: &str = "OWN_PROCESS_LOOPBACK_ENV";
 
 /// Replaces this process's `EPICS_*` variables but [`KEPT`] with
-/// [`LOOPBACK`], unless the process that started it already did.
+/// [`LOOPBACK`], unless the process that started it already did, and has
+/// `tempfile` make this process's files in a folder of its own.
 ///
 /// # Safety
 ///
 /// No other thread may exist: call it from a `#[ctor::ctor]`, which runs
 /// before `main`.
 pub unsafe fn install_loopback_env() {
+    // SAFETY: the caller's.
+    unsafe { temp::draw_in_own_dir() };
     if std::env::var_os(INSTALLED).is_some() {
         return;
     }
@@ -697,6 +716,20 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = on_loopback(program);
     cmd.env_remove(CHILD).env_remove(RAN);
     cmd
+}
+
+/// Whether our way out prints `line` for a wait past one second. On a loaded
+/// machine any program of ours may print it, so a test that compares all a
+/// program prints leaves it out. What the way out gives up on it says in
+/// another line.
+pub fn is_exit_wait(line: &str) -> bool {
+    line.starts_with("exit: waiting for ")
+}
+
+/// `text` without its lines that are [`is_exit_wait`].
+pub fn without_exit_waits(text: &str) -> String {
+    let lines = text.split_inclusive('\n');
+    lines.filter(|line| !is_exit_wait(line)).collect()
 }
 
 fn on_loopback(program: impl AsRef<OsStr>) -> Command {
@@ -1136,18 +1169,14 @@ mod tests {
     #[test]
     fn a_child_reads_none_of_its_parents_stdin() {
         let verdict = tempfile::NamedTempFile::new().unwrap();
-        let mut parent = command(std::env::current_exe().unwrap())
+        let stdin = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(stdin.path(), "a line\n").unwrap();
+        let out = command(std::env::current_exe().unwrap())
             .args(["--exact", "tests::reads_no_stdin_in_the_child"])
             .env(VERDICT, verdict.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stdin(stdin.reopen().unwrap())
+            .output()
             .unwrap();
-        let mut stdin = parent.stdin.take().unwrap();
-        std::io::Write::write_all(&mut stdin, b"a line\n").unwrap();
-        drop(stdin);
-        let out = parent.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(std::fs::read_to_string(verdict.path()).unwrap(), "passed");
     }

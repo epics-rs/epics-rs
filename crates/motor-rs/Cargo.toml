@@ -24,6 +24,9 @@ ctor = { workspace = true }
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
+raw-ca = { path = "../raw-ca" }
+# `path` only, so motor-rs is published without waiting for it.
+epics-ca-rs = { path = "../epics-ca-rs" }
 tokio ={ version = "1", features = ["full", "test-util"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"

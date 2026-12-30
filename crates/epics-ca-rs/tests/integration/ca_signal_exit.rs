@@ -1957,13 +1957,16 @@ mod with_a_save_under_way {
     fn check_past_the_limit(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
         let held_for = exit::CALL_LIMIT + Duration::from_secs(2);
         let printed = check_held(test, end, ended_by, held_for);
-        let waits: Vec<_> = (printed.iter().filter(|l| l.contains("waiting for"))).collect();
+        // A thread that ends late on a loaded machine is not the save.
+        let waits: Vec<_> = (printed.iter())
+            .filter(|l| l.contains("waiting for") && !l.starts_with("exit: waiting for thread '"))
+            .collect();
         assert!(!waits.is_empty(), "{printed:?}");
         for wait in waits {
             assert!(
                 wait.starts_with("exit: still waiting for save file '")
                     && wait.contains("/x.sav' to close; ")
-                    && wait.ends_with("SIGINT or SIGTERM ends the process at once"),
+                    && wait.contains("SIGINT or SIGTERM ends the process "),
                 "{printed:?}"
             );
         }
@@ -2334,7 +2337,7 @@ mod while_the_exit_callbacks_run {
             slow_at_exit();
             let server = CaServer::builder().port(0).tcp_port(0).build().await;
             let server = server.unwrap();
-            let (stop, mut stopped) = tokio::sync::mpsc::channel::<Infallible>(1);
+            let (stop, mut stopped) = epics_base_rs::runtime::sync::mpsc::channel::<Infallible>(1);
             exit::at_exit("program", move || drop(stop));
             let serve = async {
                 tokio::select! {

@@ -43,6 +43,46 @@ int     AsynDebug;      assign AsynDebug          to "{P}Asyn.TB1";
 monitor AsynDebug;
 
 int Acquiring; assign Acquiring to "{P}Acquiring";
+char *acquiringName;
+double stopped;         /* when the run whose end we serve was over */
+char *readArraysName;
+double asked;           /* when the read we serve was asked for */
+
+%{
+static double secs(epicsTimeStamp stamp)
+{
+  return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+}%
+
+/* Put Acquiring to Done, unless it was set after that end. */
+int cleared(void)
+{
+  %{dbScanLockGuard held(acquiringName);}%
+  pvGet(Acquiring, SYNC);
+  if (secs(pvTimeStamp(Acquiring)) > stopped) {
+    stopped = secs(pvTimeStamp(Acquiring));
+    return(0);
+  }
+  Acquiring = 0;
+  pvPut(Acquiring);
+  return(1);
+}
+
+/* Put DoReadAll to Done.
+ * C defect fixed: so it did for a read asked for during this one, of which
+ * no event tells: it is served next. */
+void arraysRead(void)
+{
+  %{dbScanLockGuard held(readArraysName);}%
+  pvGet(ReadArrays, SYNC);
+  if (secs(pvTimeStamp(ReadArrays)) != asked) {
+    efSet(ReadArraysMon);
+    return;
+  }
+  ReadArrays = 0;
+  pvPut(ReadArrays);
+}
 
 ss mca_control {
   state init {
@@ -50,6 +90,8 @@ ss mca_control {
       prefix = macValueGet("P");
       record = macValueGet("R");
       field = macValueGet("FIELD");
+      acquiringName = pvName(Acquiring);
+      readArraysName = pvName(ReadArrays);
       numSignals = atoi(macValueGet("NUM_SIGNALS"));
       if ((numSignals <= 0) || (numSignals > MAX_SIGNALS)) {
         printf ("NUM_SIGNALS is illegal.\n");
@@ -85,16 +127,7 @@ ss mca_control {
       printf ("SIS: Not all channels connected.\n");
     } state waitConnected
 
-    when(efTestAndClear(ReadArraysMon) && (ReadArrays == 1)) {
-      if (AsynDebug) printf("SIS.st: Read array data\n");
-      for (i=0; i<numSignals; i++) {
-        ReadArray[i] = 1;
-        pvPut(ReadArray[i]);
-      }
-      ReadArrays = 0;
-      pvPut(ReadArrays);
-    } state monitor_changes
-
+    /* Before the reads: SIS38XX.template asks for one at each scan of a run. */
     when(efTestAndClear(HardwareAcquiringMon)) {
       if (AsynDebug) printf("SIS.st: HardwareAcquiringMon, HardwareAcquiring=%d\n", HardwareAcquiring);
       /* If the detector is acquiring then force each record to read status */
@@ -104,11 +137,41 @@ ss mca_control {
           ReadArray[i] = 1;
           pvPut(ReadArray[i], SYNC);
         }
-        /* Clear the Acquiring busy record */
-        Acquiring = 0;
-        pvPut(Acquiring);
+        stopped = secs(pvTimeStamp(HardwareAcquiring));
       }
+    } state clearAcquiring
+
+    when(efTestAndClear(ReadArraysMon) && (ReadArrays == 1)) {
+      if (AsynDebug) printf("SIS.st: Read array data\n");
+      asked = secs(pvTimeStamp(ReadArrays));
+      for (i=0; i<numSignals; i++) {
+        ReadArray[i] = 1;
+        pvPut(ReadArray[i]);
+      }
+      arraysRead();
     } state monitor_changes
+  }
+
+  /* Clear the Acquiring busy record.
+   * C defect: it was cleared under a run started while the data were read. */
+  state clearAcquiring {
+    when (HardwareAcquiring || efTest(HardwareAcquiringMon)) {
+    } state monitor_changes
+
+    when (cleared()) {
+    } state monitor_changes
+
+    when () {
+    } state startedAgain
+  }
+
+  /* The hardware follows, unless it had nothing left to acquire. */
+  state startedAgain {
+    when (efTest(HardwareAcquiringMon)) {
+    } state monitor_changes
+
+    when (delay(1.0)) {
+    } state clearAcquiring
   }
 }
 

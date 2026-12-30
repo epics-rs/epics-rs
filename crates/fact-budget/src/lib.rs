@@ -87,10 +87,13 @@ pub fn fill_until_refused(sock: &TcpStream) -> usize {
 
 /// `sock` for a test that polls: a read that gets nothing within `wait` ends in
 /// [`ErrorKind::TimedOut`], and the caller may read on. What is there already is
-/// read even if `wait` is zero. Leaves `sock` without a read timeout.
+/// read even if `wait` is zero.
 ///
-/// Only a peek waits. On Windows a `recv` that its `SO_RCVTIMEO` cancels can
-/// take with it the bytes that arrive at that moment; a peek takes none.
+/// The wait is a `poll`, not `SO_RCVTIMEO`. On Windows a `recv` that its timeout
+/// cancels can take with it the bytes that arrive at that moment, and can end in
+/// `ERROR_IO_PENDING` (997), which no [`ErrorKind`] tells from a lost connection.
+///
+/// On Windows this process's own `shutdown` of `sock` need not end the wait.
 pub fn with_read_timeout(sock: &TcpStream, wait: Duration) -> impl Read + Write {
     Polled { sock, wait }
 }
@@ -102,24 +105,63 @@ struct Polled<'a> {
 
 impl Read for Polled<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // std refuses a timeout of zero. macOS refuses an option on a socket that
-        // is shut down both ways; a peek at one does not wait.
-        let wait = self.wait.max(Duration::from_millis(1));
-        let _ = self.sock.set_read_timeout(Some(wait));
-        let arrived = loop {
-            match self.sock.peek(&mut [0]) {
-                // a process stopped and continued
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    break Err(ErrorKind::TimedOut.into());
-                }
-                arrived => break arrived,
+        let start = Instant::now();
+        loop {
+            let left = self.wait.saturating_sub(start.elapsed());
+            match readable(self.sock, left) {
+                Ok(true) => return self.sock.read(buf),
+                Ok(false) if left.is_zero() => return Err(ErrorKind::TimedOut.into()),
+                Err(e) if e.kind() != ErrorKind::Interrupted => return Err(e),
+                _ => {}
             }
-        };
-        let _ = self.sock.set_read_timeout(None);
-        arrived?;
-        self.sock.read(buf)
+        }
     }
+}
+
+/// One `poll`, which may end before `wait` is over.
+fn readable(sock: &TcpStream, wait: Duration) -> io::Result<bool> {
+    #[cfg(unix)]
+    use {
+        libc::{POLLIN, poll, pollfd},
+        std::os::fd::AsRawFd,
+    };
+    #[cfg(windows)]
+    use {
+        std::os::windows::io::AsRawSocket,
+        windows_sys::Win32::Networking::WinSock::{POLLIN, WSAPOLLFD as pollfd, WSAPoll as poll},
+    };
+
+    let mut look = pollfd {
+        #[cfg(unix)]
+        fd: sock.as_raw_fd(),
+        #[cfg(windows)]
+        fd: sock.as_raw_socket() as usize,
+        events: POLLIN,
+        revents: 0,
+    };
+    let ms = wait.as_nanos().div_ceil(1_000_000);
+    // SAFETY: one `pollfd`, as counted; `sock` keeps its socket open.
+    match unsafe { poll(&mut look, 1, ms.try_into().unwrap_or(i32::MAX)) } {
+        -1 => Err(io::Error::last_os_error()),
+        n => Ok(n > 0),
+    }
+}
+
+/// Asserts that `sock`'s peer sent `sent`, and nothing else, before its end of
+/// the connection. A reset is such an end: macOS once refused an option on a
+/// connection whose peer had only closed it, and its kernel does that after a
+/// reset alone. What a reset took with it is missing, and the message names it.
+#[track_caller]
+pub fn assert_sent_then_closed(sock: &TcpStream, sent: &[u8]) {
+    let mut got = Vec::new();
+    let end = match with_read_timeout(sock, FACT_BUDGET).read_to_end(&mut got) {
+        Ok(_) => "a close".to_string(),
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => format!("a reset, {e},"),
+        Err(e) => panic!("no end of the connection after {} bytes: {e}", got.len()),
+    };
+    let end = format!("{end} after {} of {} bytes", got.len(), sent.len());
+    println!("the connection ended with {end}");
+    assert_eq!(got, sent, "the connection ended with {end}");
 }
 
 impl Write for Polled<'_> {
@@ -260,6 +302,7 @@ mod tests {
     #[test]
     fn a_read_that_gets_nothing_leaves_the_next_whole() {
         let (sock, mut peer) = pair();
+        sock.set_read_timeout(Some(FACT_BUDGET)).unwrap();
         let mut buf = [0; 8];
         for wait in [Duration::ZERO, Duration::from_millis(1)] {
             let got = with_read_timeout(&sock, wait).read(&mut buf);
@@ -272,7 +315,7 @@ mod tests {
         let mut late = with_read_timeout(&sock, Duration::ZERO);
         assert_eq!(late.read(&mut buf[2..]).unwrap(), 1);
         assert_eq!(&buf[..3], b"abc");
-        assert_eq!(sock.read_timeout().unwrap(), None);
+        assert_eq!(sock.read_timeout().unwrap(), Some(FACT_BUDGET));
     }
 
     #[test]
@@ -282,6 +325,40 @@ mod tests {
         let mut buf = [0; 8];
         let got = with_read_timeout(&sock, FACT_BUDGET).read(&mut buf);
         assert_eq!(got.unwrap(), 0);
+    }
+
+    fn reset(sock: TcpStream) {
+        socket2::SockRef::from(&sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_close_and_a_reset_both_end_what_the_peer_sent() {
+        type End = fn(TcpStream);
+        let ends: &[(End, &[u8])] = &[
+            (drop, b""),
+            (drop, b"abc"),
+            (reset, b""),
+            // A reset takes what is not yet read with it on Windows.
+            #[cfg(unix)]
+            (reset, b"abc"),
+        ];
+        for &(end, sent) in ends {
+            let (sock, mut peer) = pair();
+            peer.write_all(sent).unwrap();
+            end(peer);
+            assert_sent_then_closed(&sock, sent);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a reset, ")]
+    fn a_byte_missing_at_a_reset_names_the_reset() {
+        let (sock, mut peer) = pair();
+        peer.write_all(b"ab").unwrap();
+        reset(peer);
+        assert_sent_then_closed(&sock, b"abc");
     }
 
     #[test]

@@ -2175,7 +2175,7 @@ mod tests {
     /// for the slot to fill, not by driving the accept itself. Returns `idx`.
     fn wait_for_slot(srv: &DrvAsynIPServerPort, idx: usize) -> usize {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
-        while srv.peer(idx as i32).is_none() {
+        while !srv.slots[idx].is_occupied() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "slot {idx} never filled — the accept loop is not running"

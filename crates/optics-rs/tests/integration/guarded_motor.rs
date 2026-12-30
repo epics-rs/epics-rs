@@ -1,17 +1,21 @@
 //! Motors on a CA server that lets the IOC under test read them, not write
 //! them, so a drive put is refused at once.
 
+#[cfg(tokio_backend)]
 use epics_base_rs::server::access_security::parse_acf;
+#[cfg(tokio_backend)]
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use std::collections::HashMap;
-use std::sync::Arc;
+#[cfg(tokio_backend)]
+use std::{collections::HashMap, sync::Arc};
 
+#[cfg(tokio_backend)]
 pub struct GuardedMotors {
     pub db: Arc<PvDatabase>,
     serving: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(tokio_backend)]
 impl Drop for GuardedMotors {
     fn drop(&mut self) {
         self.serving.abort();
@@ -27,6 +31,7 @@ pub fn rerun() -> Option<u16> {
     .map(|[port]| port)
 }
 
+#[cfg(tokio_backend)]
 pub async fn serve(port: u16, records: &str) -> GuardedMotors {
     let server = epics_ca_rs::server::CaServer::builder()
         .port(port)

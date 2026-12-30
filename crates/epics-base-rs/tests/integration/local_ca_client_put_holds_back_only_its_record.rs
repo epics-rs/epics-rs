@@ -237,3 +237,98 @@ async fn delivering_inside_a_put_callbacks_issued_returns() {
         "B's monitor after the put"
     );
 }
+
+/// A database of the `ao` records `R0` to `R{count - 1}`.
+async fn numbered(count: usize) -> Arc<PvDatabase> {
+    let text: String = (0..count)
+        .map(|n| format!("record(ao, \"R{n}\") {{}}\n"))
+        .collect();
+    let ioc = IocBuilder::new()
+        .db_string(&text, &HashMap::new())
+        .unwrap()
+        .build_ioc()
+        .await
+        .unwrap();
+    let db = Arc::clone(ioc.database());
+    assert!(ioc.run().await);
+    db
+}
+
+/// Posts `v` on `R{n}`, from a plain thread.
+fn post(db: &PvDatabase, n: usize, v: f64) {
+    let name = format!("R{n}");
+    let put = db.put_record_field_from_ca_no_notify(&name, "VAL", EpicsValue::Double(v));
+    block_on_sync(put).expect("a plain thread blocks").unwrap();
+}
+
+/// A context's monitors beyond the quota of one event queue sit in others,
+/// and the callback that is on hold lets the events of all of them wait.
+#[epics_macros_rs::epics_test]
+async fn events_of_many_monitors_come_in_post_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = numbered(71).await;
+    for count in [35, 36, 45, 70, 71] {
+        let ctx = db.ca_client();
+        let gate = Arc::new(Gate::default());
+        let (told, order) = mpsc::channel();
+        let _subs: Vec<_> = (0..count)
+            .map(|n| {
+                let (told, gate) = (told.clone(), gate.clone());
+                monitor(&open(&ctx, &format!("R{n}")), move |_| {
+                    if n == 0 {
+                        gate.hold();
+                    }
+                    told.send(n).unwrap();
+                })
+            })
+            .collect();
+        let release = Release(&gate);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                post(&db, 0, count as f64);
+                gate.until_held();
+                for n in [count - 1, 2, count / 2, 1] {
+                    post(&db, n, count as f64);
+                }
+            });
+        });
+        drop(release);
+        let got: Vec<usize> = (0..5)
+            .map(|_| order.recv_timeout(fact_budget::FACT_BUDGET).unwrap())
+            .collect();
+        assert_eq!(got, [0, count - 1, 2, count / 2, 1], "{count} monitors");
+    }
+}
+
+/// A tweak and then the `Put` that uses it, with nothing that holds the event
+/// thread: the first post of each round wakes it.
+#[epics_macros_rs::epics_test]
+async fn two_posts_reach_an_idle_context_in_their_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = numbered(45).await;
+    let ctx = db.ca_client();
+    let (told, order) = mpsc::channel();
+    let _subs: Vec<_> = (0..45)
+        .map(|n| {
+            let told = told.clone();
+            monitor(&open(&ctx, &format!("R{n}")), move |v| {
+                told.send((n, v)).unwrap();
+            })
+        })
+        .collect();
+    let db = &db;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for v in (1..=500).map(f64::from) {
+                post(db, 44, v);
+                post(db, 2, v);
+                let got = [(); 2].map(|()| order.recv_timeout(fact_budget::FACT_BUDGET));
+                assert_eq!(got, [Ok((44, v)), Ok((2, v))]);
+            }
+        });
+    });
+}

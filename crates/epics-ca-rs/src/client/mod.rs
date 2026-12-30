@@ -32,6 +32,7 @@ mod search;
 mod search_dests;
 mod state;
 mod subscription;
+pub(crate) use subscription::SubscribeType;
 mod sync_group;
 mod transport;
 mod types;
@@ -3169,6 +3170,15 @@ impl CaChannel {
             .map_or(AccessRights::from_u32(0), |s| s.access_rights)
     }
 
+    /// Where the connected channel's last time without the read right, lost
+    /// or absent from the connect, began among its monitors' updates and its
+    /// gets' answers: one with a lower [`Arrival`] was read off the circuit
+    /// before it. `None` when it always had the right; an outage does not
+    /// count.
+    pub fn read_lost(&self) -> Option<Arrival> {
+        self.conn_tx.lane().read_lost().map(Arrival)
+    }
+
     /// The channel's native field type, known once connected. Mirrors
     /// libca `ca_field_type(chid)` — the CLI tools read it after connect
     /// to decide the readback DBR type (e.g. ENUM → STRING by default,
@@ -4352,12 +4362,10 @@ impl CaChannel {
     pub(crate) async fn subscribe_direct(
         &self,
         mask: u16,
-        enum_readback: EnumReadback,
-        req_count: Option<u32>,
+        kind: SubscribeType,
         processes_record: bool,
         sink: subscription::DirectSink,
     ) -> CaResult<CallbackMonitor> {
-        let kind = subscription::SubscribeType::derived(enum_readback, false, req_count);
         self.subscribe_calling(
             mask,
             kind,
@@ -12989,8 +12997,7 @@ mod review_race_tests {
                     let subscribe = |s: &Subscriber| {
                         at_once(s.ch.subscribe_direct(
                             DBE_VALUE,
-                            EnumReadback::Native,
-                            None,
+                            SubscribeType::derived(EnumReadback::Native, false, None),
                             processes_record,
                             Box::new(|_| {}),
                         ))

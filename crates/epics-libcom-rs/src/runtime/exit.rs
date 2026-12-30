@@ -58,6 +58,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::runtime::background::facility::run_isolated;
+use crate::runtime::log::{self, LAST_LINES};
 use crate::runtime::sync::Notify;
 use crate::runtime::time::deadline_after;
 
@@ -168,7 +169,10 @@ struct Exits {
     /// How many have begun to close.
     begun: u64,
     time: Time,
+    /// Written by [`Self::turn_to`].
     way_out: WayOut,
+    /// [`iocs_before`].
+    iocs: usize,
 }
 
 /// What the waits of one way out have.
@@ -246,6 +250,11 @@ enum WayOut {
 }
 
 impl Exits {
+    fn turn_to(&mut self, way_out: WayOut) {
+        self.way_out = way_out;
+        TURNS.notify_waiters();
+    }
+
     /// Whether something may begin to close on this thread. With the way out
     /// over, only for what closes already, which may wait for it: a thread
     /// that closes one file after the other does not hold up the end.
@@ -279,13 +288,14 @@ static EXITS: Mutex<Exits> = Mutex::new(Exits {
     begun: 0,
     time: Time::ALL,
     way_out: WayOut::Not,
+    iocs: 0,
 });
 
 /// Not [`WayOut::Not`]. Written under the lock only.
 static BEGUN: AtomicBool = AtomicBool::new(false);
 
-/// Notified when the way out gets under way.
-static BEGINS: Notify = Notify::const_new();
+/// Notified when [`Exits::way_out`] is another.
+static TURNS: Notify = Notify::const_new();
 
 /// Something left [`Exits::running`] or [`Exits::closing`], or the way out is
 /// not [`WayOut::Over`] any more.
@@ -308,7 +318,7 @@ impl Drop for Running {
             exits.running.remove(at);
         }
         if matches!(exits.way_out, WayOut::Began) && exits.running.is_empty() && !exiting() {
-            exits.way_out = WayOut::Ran;
+            exits.turn_to(WayOut::Ran);
         }
         RAN.notify_all();
     }
@@ -338,9 +348,8 @@ pub fn begin() {
         WayOut::Over { by, .. } if by == this => exits.time = Time::ALL,
         WayOut::Began | WayOut::Over { .. } => return,
     }
-    exits.way_out = WayOut::Began;
+    exits.turn_to(WayOut::Began);
     BEGUN.store(true, Ordering::Relaxed);
-    BEGINS.notify_waiters();
     RAN.notify_all();
 }
 
@@ -355,14 +364,20 @@ pub fn under_way() -> bool {
     matches!(exits().way_out, WayOut::Began | WayOut::Over { .. })
 }
 
-/// Returns once [`under_way`].
-pub async fn gets_under_way() {
+/// How many IOCs of this process are over, another having registered a callback
+/// since.
+pub fn iocs_before() -> usize {
+    exits().iocs
+}
+
+/// Returns once `is`, which goes by [`under_way`] or [`iocs_before`].
+pub async fn turns_to(is: impl Fn() -> bool) {
     loop {
-        let begins = BEGINS.notified();
-        if under_way() {
+        let turns = TURNS.notified();
+        if is() {
             return;
         }
-        begins.await;
+        turns.await;
     }
 }
 
@@ -452,11 +467,14 @@ fn say_closing(which: impl Fn(&Closes) -> bool) -> bool {
     drop(exits);
     // The first is caught where a tokio runtime can: base's `shutdown_signal`.
     let at_once = if cfg!(all(unix, tokio_backend)) {
-        "; a second SIGINT or SIGTERM ends the process at once"
+        format!(
+            "; a second SIGINT or SIGTERM ends the process within {} s",
+            CALL_LIMIT.as_secs()
+        )
     } else if cfg!(all(unix, not(epics_embedded_target))) {
-        "; SIGINT or SIGTERM ends the process at once"
+        "; SIGINT or SIGTERM ends the process at once".to_string()
     } else {
-        ""
+        String::new()
     };
     for what in &closing {
         crate::stderr_println!("exit: still waiting for {what} to close{at_once}");
@@ -654,14 +672,44 @@ fn wait_while(held: impl Fn(&Exits) -> bool) -> MutexGuard<'static, Exits> {
     }
 }
 
+/// Whether the process ends no sooner than this thread goes on.
+pub(super) fn waits_for_this_thread() -> bool {
+    let this = thread::current().id();
+    let exits = exits();
+    let ends = matches!(exits.way_out, WayOut::Over { by, .. } if by == this);
+    ends || EXITING.get() == Some(&this) || exits.running.contains(&this)
+}
+
+/// `wait` for a console until the instant it is given: on the way out by what
+/// its other waits leave of [`CALL_LIMIT`], `least` at the least. It `counts`
+/// among those unless the process does not wait for this thread.
+pub(super) fn waits_for_the_console<R>(
+    least: Duration,
+    counts: bool,
+    wait: impl FnOnce(Instant) -> R,
+) -> R {
+    let (began, on_the_way_out) = (Instant::now(), under_way());
+    let has = if on_the_way_out {
+        exits().time.unused().clamp(least, LAST_LINES)
+    } else {
+        LAST_LINES
+    };
+    let waited = wait(deadline_after(began, has));
+    if on_the_way_out && counts {
+        exits().time.count(began, Instant::now());
+    }
+    waited
+}
+
 /// This thread ends the process next: what closes now closes to its end, and
 /// so do, `with_callbacks`, the exit callbacks other threads run.
 fn over(with_callbacks: bool) {
     let mut exits = wait_while(|exits| with_callbacks && !exits.running.is_empty());
-    exits.way_out = WayOut::Over {
+    let nr = exits.begun;
+    exits.turn_to(WayOut::Over {
         by: thread::current().id(),
-        nr: exits.begun,
-    };
+        nr,
+    });
     drop(exits);
     drop(wait_while(|exits| exits.closes_elsewhere(u64::MAX)));
 }
@@ -685,6 +733,7 @@ pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Outp
                 crate::stderr_println!(
                     "exit: a call on the runtime has not ended, not waiting for it"
                 );
+                exits().time.count(asked, Instant::now());
             }
             over(true);
             // The status is that of the thread that ends the process.
@@ -694,6 +743,7 @@ pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Outp
             {
                 thread::park();
             }
+            log::last_lines();
         }
     }
     let ends = Ends(Some(runtime));
@@ -737,7 +787,8 @@ fn register(name: String, func: Func) {
     exits.registered.push(ExitNode { name, func });
     let ended = matches!(exits.way_out, WayOut::Ran | WayOut::Over { .. });
     if ended && exits.running.is_empty() && !exiting() {
-        exits.way_out = WayOut::Not;
+        exits.iocs += 1;
+        exits.turn_to(WayOut::Not);
         exits.time = Time::ALL;
         BEGUN.store(false, Ordering::Relaxed);
         RAN.notify_all();
@@ -785,6 +836,7 @@ pub fn call_at_exits() {
     }
     let begun = exits().begun;
     drop(wait_while(|exits| exits.closes_elsewhere(begun)));
+    log::queued_lines();
 }
 
 /// Run the exit callbacks and end the process — C `epicsExit`
@@ -800,6 +852,7 @@ pub fn exit(status: i32) -> ! {
     call_at_exits();
     over(false);
     thread::sleep(Duration::from_millis(100));
+    log::last_lines();
     std::process::exit(status)
 }
 
@@ -825,8 +878,7 @@ pub fn exit_by_signal(signo: i32) -> ! {
     call_at_exits();
     over(true);
     thread::sleep(Duration::from_millis(100));
-    // A process a signal ends runs no `atexit` list, where errlog drains.
-    crate::runtime::log::errlog_exit_handler();
+    log::last_lines();
     // SAFETY: plain libc calls on a valid signal number and a local set.
     unsafe {
         libc::signal(signo, libc::SIG_DFL);

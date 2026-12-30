@@ -1662,8 +1662,10 @@ impl FinalStretch {
             }
         }
         std::task::ready!(turn::poll_due(cx, &mut self.put_off));
-        // A held `Sleep` stays armed past its wait: neither the wall-clock
-        // entry nor the task's waker on `wheel` may wake the task again.
+        // A held `Sleep` outlives its wait: neither the wall-clock entry nor
+        // the task's waker on `wheel` stays armed. Only a timer that is firing
+        // by now still wakes the task, once: it has taken the waker, which it
+        // calls outside its lock.
         if let Some((handoff, _)) = &self.handoff {
             handoff.cancel();
             let wheel = std::pin::pin!(tokio::task::unconstrained(wheel));
@@ -5330,7 +5332,7 @@ mod tests {
             move || {
                 // A runtime-agnostic await, the only kind a parking thread may
                 // use — and the exact shape both blocking-io pumps run.
-                let (ctx, crx) = tokio::sync::mpsc::channel::<u32>(1);
+                let (ctx, crx) = crate::runtime::sync::mpsc::channel::<u32>(1);
                 let outcome = block_on_sync(async move {
                     ctx.send(9u32).await.expect("send into a depth-1 channel");
                     let mut crx = crx;
@@ -5406,7 +5408,7 @@ mod tests {
         let pool = CallbackPool::new();
         // Held by the test: `recv()` never completes until we send, so a gate
         // that does not refuse leaves the worker parked here.
-        let (release, mut park_here) = tokio::sync::mpsc::channel::<()>(1);
+        let (release, mut park_here) = crate::runtime::sync::mpsc::channel::<()>(1);
         let (report, outcome) = std::sync::mpsc::channel();
 
         let _handle = spawn_future(&pool.handle(), DEFAULT_SPAWN_PRIORITY, async move {
@@ -5442,7 +5444,7 @@ mod tests {
         use crate::runtime::background::future_exec::{DEFAULT_SPAWN_PRIORITY, spawn_blocking_on};
 
         let pool = CallbackPool::new();
-        let (release, mut park_here) = tokio::sync::mpsc::channel::<()>(1);
+        let (release, mut park_here) = crate::runtime::sync::mpsc::channel::<()>(1);
         let (report, outcome) = std::sync::mpsc::channel();
 
         let _handle = spawn_blocking_on(&pool.handle(), DEFAULT_SPAWN_PRIORITY, move |_| {
@@ -5835,25 +5837,94 @@ mod tests {
         assert_eq!(polls, 2, "the first poll, then the deadline's wake");
     }
 
-    /// The same once for a re-armable [`Sleep`] held past its wait, whose
-    /// wheel entry at the deadline stays armed until it is reset or dropped.
+    /// The wakes of a wait polled by hand, each by the thread it came from,
+    /// and passed on to `task`.
+    #[cfg(tokio_backend)]
+    struct WokenBy {
+        task: Waker,
+        threads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    #[cfg(tokio_backend)]
+    impl WokenBy {
+        fn new(task: Waker) -> Arc<Self> {
+            let threads = std::sync::Mutex::default();
+            Arc::new(Self { task, threads })
+        }
+
+        fn take(&self) -> Vec<std::thread::ThreadId> {
+            std::mem::take(&mut self.threads.lock().unwrap())
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    impl Wake for WokenBy {
+        fn wake(self: Arc<Self>) {
+            let thread = std::thread::current().id();
+            self.threads.lock().unwrap().push(thread);
+            self.task.wake_by_ref();
+        }
+    }
+
+    /// A re-armable [`Sleep`] held past its wait leaves nothing armed: the
+    /// wheel, which fires on the runtime's thread, wakes nobody after it, and
+    /// the hand-off, on the timer's, wakes once at most. A round the wheel
+    /// ended says nothing about the wheel, so [`HANDED_OFF`] others must come.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_held_sleep_wakes_nobody_after_its_wait() {
+        const HANDED_OFF: usize = 5;
+        const ROUNDS: usize = 200;
         // Started first, or the hand-off starting it can outlast the deadline
         // and leave the wheel to end the wait.
         background();
-        let mut held = Sleep::until(deadline_from_now(Duration::from_millis(10)));
-        (&mut held).await;
-        let mut polls = 0;
-        let mut after = std::pin::pin!(tokio::time::sleep(Duration::from_millis(10)));
-        std::future::poll_fn(|cx| {
-            polls += 1;
-            after.as_mut().poll(cx)
-        })
-        .await;
-        assert_eq!(polls, 2, "a poll of its own, then its wake");
-        drop(held);
+        let wheel = std::thread::current().id();
+        let task = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+        let mut handed_off = 0;
+        for _ in 0..ROUNDS {
+            let woken = WokenBy::new(task.clone());
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut held = Sleep::until(deadline_from_now(Duration::from_millis(10)));
+            std::future::poll_fn(|_| {
+                std::pin::Pin::new(&mut held).poll(&mut Context::from_waker(&waker))
+            })
+            .await;
+            let ended = woken.take();
+            // absence-window: the wheel fires in the order of its deadlines,
+            // so it has passed `held`'s once this ends.
+            tokio::time::sleep_until(deadline_after(held.deadline(), Duration::from_millis(2)))
+                .await;
+            let late = woken.take();
+            assert!(!late.contains(&wheel), "woken by the wheel after the wait");
+            let by_timer = ended.iter().chain(&late).filter(|by| **by != wheel);
+            assert!(by_timer.count() <= 1, "the hand-off woke more than once");
+            handed_off += usize::from(!ended.is_empty() && !ended.contains(&wheel));
+            if handed_off == HANDED_OFF {
+                return;
+            }
+        }
+        panic!("the hand-off ended {handed_off} waits of {ROUNDS}");
+    }
+
+    /// Cancelled while still armed, on the wheel or in the wall-clock queue,
+    /// a hand-off wakes nobody, whatever fires afterwards.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_cancelled_hand_off_wakes_nobody() {
+        for queued in [false, true] {
+            let woken = WokenBy::new(Waker::noop().clone());
+            use crate::runtime::time::{FAR_FUTURE, deadline_from_now};
+            let handoff = Arc::new(Handoff::new(deadline_from_now(FAR_FUTURE)));
+            assert!(handoff.wait(&Waker::from(Arc::clone(&woken))));
+            if queued {
+                handoff.queue();
+            }
+            handoff.cancel();
+            handoff.queue();
+            handoff.fire();
+            assert_eq!(woken.take(), [], "queued: {queued}");
+            assert_eq!(Arc::strong_count(&handoff), 1, "queued: {queued}");
+        }
     }
 
     /// How late `wait` ends, past `period`.

@@ -380,6 +380,9 @@ pub(crate) struct ConnState {
     count: u32,
     /// The rights the last connect was announced with.
     connected_with: (bool, bool),
+    /// How often the read right went since that connect, and the write right
+    /// the last time left.
+    read_lost: (u32, bool),
 }
 
 impl ConnState {
@@ -388,6 +391,7 @@ impl ConnState {
         native: None,
         count: 0,
         connected_with: (true, true),
+        read_lost: (0, false),
     };
 
     /// The native type and element count of the connection this state
@@ -414,6 +418,9 @@ impl ConnState {
             }
             Announce::Disconnected => {}
             Announce::Rights(AccessRights { read, write }) => {
+                if self.fold.connected && self.fold.read && !read {
+                    self.read_lost = (self.read_lost.0.wrapping_add(1), write);
+                }
                 self.fold = self
                     .fold
                     .after(&ConnectionEvent::AccessRightsChanged { read, write });
@@ -432,6 +439,7 @@ impl ConnState {
         self.fold.write = rights.write;
         self.fold.connected = true;
         self.connected_with = (rights.read, rights.write);
+        self.read_lost = Self::INITIAL.read_lost;
         self.native = native;
         self.count = count;
         self
@@ -440,8 +448,11 @@ impl ConnState {
     /// The fewest events that take a receiver from this state to `target`,
     /// every outage between them once: a connection that came and went in
     /// between is sent as a connect with the rights and type of the last
-    /// one announced. A disconnect announced while not connected changes
-    /// nothing and sends nothing.
+    /// one announced. A read right that went and came back is sent as gone
+    /// and back, however often it did: `read_lost` moved with it
+    /// ([`super::callbacks::ChannelLane::read_lost`]), and what waits for the
+    /// return hears of it here alone. A disconnect announced while not
+    /// connected changes nothing and sends nothing.
     pub(crate) fn events_to(self, target: Self) -> Vec<ConnectionEvent> {
         let mut path = Path {
             at: self,
@@ -461,6 +472,10 @@ impl ConnState {
             path.connect(target);
         }
         let (read, write) = (target.fold.read, target.fold.write);
+        if path.at.fold.read && read && path.at.read_lost != target.read_lost {
+            let (_, write) = target.read_lost;
+            path.send(ConnectionEvent::AccessRightsChanged { read: false, write });
+        }
         if (path.at.fold.read, path.at.fold.write) != (read, write) {
             path.send(ConnectionEvent::AccessRightsChanged { read, write });
         }
@@ -483,6 +498,7 @@ impl Path {
     /// decoders on (`nciu.cpp:145-158`).
     fn connect(&mut self, target: ConnState) {
         let (read, write) = target.connected_with;
+        self.at.read_lost = ConnState::INITIAL.read_lost;
         self.send(ConnectionEvent::AccessRightsChanged { read, write });
         self.send(ConnectionEvent::Connected);
         if let (Some(previous), Some(current)) = (self.at.native, target.native)
@@ -616,6 +632,10 @@ mod conn_fold_tests {
         read: false,
         write: false,
     };
+    const READ: AccessRights = AccessRights {
+        read: true,
+        write: false,
+    };
     const ALL: AccessRights = AccessRights {
         read: true,
         write: true,
@@ -740,7 +760,57 @@ mod conn_fold_tests {
         assert_eq!(down.after(Announce::Rights(NONE)), down);
     }
 
-    /// A disconnect announced while not connected, and anything that
+    /// A read right lost and back since the last events is sent as one loss
+    /// and one return, however often it went: what the channel read behind a
+    /// loss has its place there, and a receiver is told of both.
+    #[test]
+    fn a_read_right_lost_and_back_is_sent() {
+        let rights = |read, write| ConnectionEvent::AccessRightsChanged { read, write };
+        let turns = |state: ConnState, turns| {
+            (0..turns).fold(state, |state, _| {
+                state
+                    .after(Announce::Rights(NONE))
+                    .after(Announce::Rights(ALL))
+            })
+        };
+        let native = Some(DbFieldType::Double);
+        let connected = ConnState::INITIAL.connected(ALL, native, 1);
+        let lost = connected.after(Announce::Rights(NONE));
+        let told = [rights(false, false), rights(true, true)];
+        assert_eq!(connected.events_to(turns(connected, 1)), told);
+        assert_eq!(connected.events_to(turns(connected, 3)), told);
+        assert_eq!(lost.events_to(turns(lost, 3)), told[1..]);
+        assert_eq!(
+            connected.events_to(turns(connected, 1).after(Announce::Rights(NONE))),
+            [rights(false, false)]
+        );
+
+        let again = connected
+            .after(Announce::Disconnected)
+            .connected(ALL, native, 1);
+        let outage = connected.events_to(again);
+        assert_eq!(
+            connected.events_to(
+                turns(connected, 1)
+                    .after(Announce::Disconnected)
+                    .connected(ALL, native, 1)
+            ),
+            outage
+        );
+        assert_eq!(
+            connected.events_to(turns(again, 2)),
+            [outage.as_slice(), &told].concat()
+        );
+        let unreadable = connected
+            .after(Announce::Disconnected)
+            .connected(NONE, native, 1);
+        assert_eq!(
+            connected.events_to(turns(unreadable, 2)),
+            [connected.events_to(unreadable).as_slice(), &told[1..]].concat()
+        );
+    }
+
+    /// A disconnect announced while not connected, and anything else that
     /// returns to the state a receiver holds, sends nothing.
     #[test]
     fn a_state_already_held_sends_nothing() {
@@ -752,7 +822,7 @@ mod conn_fold_tests {
         );
         let connected = initial.connected(ALL, Some(DbFieldType::Double), 1);
         let back = connected
-            .after(Announce::Rights(NONE))
+            .after(Announce::Rights(READ))
             .after(Announce::Rights(ALL));
         assert!(connected.events_to(back).is_empty());
     }

@@ -9,11 +9,12 @@ use crate::common;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 
+use epics_base_rs::runtime::task::{CallbackPriority, spawn_background, spawn_background_after};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
@@ -567,6 +568,32 @@ fn wait_lines(n: usize) -> Vec<String> {
     }
 }
 
+/// Hold the record's callback band: what is asked of it runs once the sender
+/// is dropped.
+fn hold_band() -> mpsc::Sender<()> {
+    let (release, held) = mpsc::channel();
+    drop(spawn_background(CallbackPriority::Low, async move {
+        let _ = held.recv();
+    }));
+    release
+}
+
+/// Wait until the record's callback band has run what is asked of it within
+/// `delay`.
+fn wait_band(delay: Duration) {
+    let (ran_tx, ran) = mpsc::channel();
+    let ran_all = async move {
+        let _ = ran_tx.send(());
+    };
+    drop(spawn_background_after(
+        CallbackPriority::Low,
+        delay,
+        ran_all,
+    ));
+    ran.recv_timeout(fact_budget::FACT_BUDGET)
+        .expect("the callback band never got to its last request");
+}
+
 /// A bus answer the player cannot give. The record waits for it, an @init
 /// protocol inside iocInit, where the test's thread never returns to fail:
 /// end the test's process.
@@ -748,25 +775,41 @@ async fn run_case(name: &str) {
             stream_rs::error::set_stream_debug(0);
         }
         stdout = shell(&db, "streamReload rec").await;
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
     }
     if has("flip") {
+        // Each put restarts the 1 s `wait`, whose expiry runs on the band: with
+        // the band held over the puts none expires between them, however late
+        // they come.
+        let processed = want
+            .iter()
+            .position(|l| l == "recordProcessCallback(rec) processing record done")
+            .unwrap();
+        let aborting = hold_band();
         put_scan("I/O Intr").await;
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
         put_scan("Passive").await;
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
+        let restarting = hold_band();
+        drop(aborting);
+        wait_lines(processed + 1 - drv);
         put_scan("I/O Intr").await;
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(1500)).await;
+        drop(restarting);
+        // absence-window: a `wait` that a later put did not cancel expires
+        wait_band(Duration::from_secs(1));
     }
     if has("pauserun") {
+        let last = |line: &str| want.iter().rposition(|l| l == line);
+        let run = last("rec: running @init handler")
+            .or_else(|| last("rec: starting \"I/O Intr\""))
+            .unwrap();
+        let pause = last("rec: stopping \"I/O Intr\"").unwrap_or(run);
+        wait_lines(pause - drv);
         assert_eq!(epics_base_rs::server::ioc_app::ioc_pause(), 0);
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
+        wait_lines(run - drv);
         assert_eq!(epics_base_rs::server::ioc_app::ioc_run(), 0);
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
     }
     player.join().unwrap();
     epics_base_rs::runtime::log::errlog_flush();
     wait_lines(want.len() - errlog_want - drv);
+    wait_band(Duration::ZERO);
     stream_rs::error::set_stream_debug(0);
     epics_base_rs::runtime::log::errlog_flush();
 

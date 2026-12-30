@@ -63,6 +63,10 @@ fn arr(db: &PvDatabase, pv: &str, n: usize) -> Vec<f64> {
     }
 }
 
+fn text_of(db: &PvDatabase, pv: &str) -> String {
+    db.get_pv(pv).unwrap().text_g().to_string()
+}
+
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !f() {
@@ -200,6 +204,197 @@ async fn only_an_acquisition_clears_udf() {
     start(&db, "S").await;
     finished(&db, "S").await;
     assert_eq!(udf(&db), 0, "the next scan acquired");
+}
+
+/// A positioner that refuses a target past its limits, 120 and `AT.C`.
+const LIMITED: &str = r#"
+record(ao, "X") {
+}
+record(calc, "AT") {
+  field(INPA, "X NPP")
+  field(INPB, "AT NPP")
+  field(CALC, "A>120||A<C?B:A")
+}
+record(sscan, "S") {
+  field(MPTS, "10")
+  field(NPTS, "8")
+  field(P1PV, "X")
+  field(D01PV, "AT")
+  field(T1PV, "AT.PROC")
+}"#;
+
+async fn scan_from(db: &PvDatabase, from: f64) -> [Vec<f64>; 2] {
+    put_field(db, "X", "VAL", EpicsValue::Double(from)).await;
+    put_field(db, "AT", "PROC", EpicsValue::Short(1)).await;
+    wait_until("S.P1CV", || f64_of(db, "S.P1CV") == from).await;
+    assert_eq!(f64_of(db, "AT"), from);
+    start(db, "S").await;
+    finished(db, "S").await;
+    ["S.P1RA", "S.D01DA"].map(|a| arr(db, a, 8))
+}
+
+/// Some positioners act on a change alone, so a scan starts a last digit
+/// beside the place its positioner stands at. Carried on, the digit would
+/// take the last point past a limit the scan ends at.
+#[epics_base_rs::epics_test]
+async fn the_digit_of_the_start_is_in_no_later_point() {
+    let db = ioc(LIMITED).await;
+    connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
+    for (sp, ep, low, elsewhere) in [
+        (113.0, 120.0, -120.0, 110.0),
+        (-113.0, -120.0, -120.0, -110.0),
+        (7.0, 0.0, 0.0, 10.0),
+        (0.1, 0.8, 0.0, 10.0),
+    ] {
+        put(&db, "AT.C", EpicsValue::Double(low)).await;
+        put(&db, "S.P1SP", EpicsValue::Double(sp)).await;
+        put(&db, "S.P1EP", EpicsValue::Double(ep)).await;
+        let [places, read] = scan_from(&db, elsewhere).await;
+        assert_eq!(places[0], sp);
+        let [near, read_near] = scan_from(&db, sp).await;
+        assert_ne!(near[0], sp);
+        assert_eq!(near[1..], places[1..], "{sp} to {ep}");
+        assert_eq!(read_near, read, "{sp} to {ep}");
+    }
+}
+
+/// The points of a scan of `n` steps of `si` from `at`.
+fn sums(at: f64, si: f64, n: usize) -> Vec<f64> {
+    let next = |at: &f64| Some(at + si);
+    std::iter::successors(Some(at), next).take(n + 1).collect()
+}
+
+/// Four positioners of a scan as long as `MPTS` allows.
+const FOUR: &str = r#"
+record(ao, "X1") {}
+record(ao, "X2") {}
+record(ao, "X3") {}
+record(ao, "X4") {}
+record(sscan, "S") {
+  field(MPTS, "1001")
+  field(P1PV, "X1")
+  field(P2PV, "X2")
+  field(P3PV, "X3")
+  field(P4PV, "X4")
+}"#;
+
+fn is_past(at: f64, end: f64, si: f64) -> bool {
+    (at - end) * si.signum() > 0.0
+}
+
+/// The sum of a scan's steps can come out past its end by its rounding, where
+/// a motor whose limit is the end does not go.
+#[epics_base_rs::epics_test]
+async fn a_linear_scan_goes_no_further_than_its_end() {
+    let db = ioc(FOUR).await;
+    connected(&db, "S", &["P1NV", "P2NV", "P3NV", "P4NV"]).await;
+    let end = [
+        (113.0, 120.0),
+        (-113.0, -120.0),
+        (100.0, 120.0),
+        (3.0, 11.5),
+    ];
+    let (from, to) = (10001.865, 10009.126);
+    let far = [(from, to), (-from, -to), (119.0, 120.0), (-119.0, -120.0)];
+    let wide = [(1e15, 3e15), (-1e15, -3e15), (1e-9, 1e-8), (-1e12, 1e12)];
+    let two = [(-6.0, -1.8), (6.0, 1.8), (0.0, 5.0), (5.0, 4.0)];
+    let around = [(-0.1, 5.1), (0.1, -5.1), (0.0, 5.2), (0.0, 7.0)];
+    // The points, and where the first two positioners stand ahead of it.
+    for (npts, ranges, stand) in [
+        (6, end, Some(0.0)),
+        (11, end, Some(0.0)),
+        (11, end, Some(113.0)),
+        (1001, far, Some(0.0)),
+        (12, wide, Some(0.0)),
+        (2, two, Some(0.0)),
+        (8, around, None),
+    ] {
+        put(&db, "S.NPTS", EpicsValue::Long(npts)).await;
+        let from = [1.0, -1.0].map(|side| side * stand.unwrap_or(113.0));
+        let from = [from[0], from[1], 100.3, 0.0];
+        for (i, (sp, ep)) in (1..).zip(ranges) {
+            let relative = EpicsValue::Enum(stand.is_none().into());
+            put(&db, &format!("S.P{i}AR"), relative).await;
+            put(&db, &format!("S.P{i}SP"), EpicsValue::Double(sp)).await;
+            put(&db, &format!("S.P{i}EP"), EpicsValue::Double(ep)).await;
+            let at = from[i - 1];
+            put_field(&db, &format!("X{i}"), "VAL", EpicsValue::Double(at)).await;
+            let cv = format!("S.P{i}CV");
+            wait_until(&cv, || f64_of(&db, &cv) == at).await;
+        }
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        for (i, (sp, ep)) in (1..).zip(ranges) {
+            let reference = if stand.is_none() { from[i - 1] } else { 0.0 };
+            let si = f64_of(&db, &format!("S.P{i}SI"));
+            let mut places = sums(reference + sp, si, npts as usize - 1);
+            let (last, end) = (places.last_mut().unwrap(), reference + ep);
+            let past = is_past(*last, end, si);
+            assert!(past || i > 2, "no case: {sp} to {ep}, {npts} points");
+            if past {
+                *last = end;
+            }
+            if places[0] == from[i - 1] {
+                places[0] *= 1.0 + f64::EPSILON;
+            }
+            let driven = arr(&db, &format!("S.P{i}RA"), npts as usize);
+            assert_eq!(driven.len(), places.len());
+            for (j, (driven, place)) in driven.iter().zip(&places).enumerate() {
+                assert_eq!(driven, place, "{sp} to {ep}: point {j} of {npts}");
+            }
+        }
+    }
+}
+
+/// The check ahead of a scan sees the places the scan goes to.
+#[epics_base_rs::epics_test]
+async fn a_scan_to_its_positioners_limit_is_within_the_limits() {
+    let mut four = FOUR.to_string();
+    for (x, low, high) in [("X1", -7.0, 7.0), ("X2", -7.0, 0.1), ("X3", -0.1, 7.0)] {
+        let limits = format!(r#""{x}") {{ field(DRVL, "{low}") field(DRVH, "{high}") }}"#);
+        four = four.replace(&format!(r#""{x}") {{}}"#), &limits);
+    }
+    let db = ioc(&four).await;
+    connected(&db, "S", &["P1NV", "P2NV", "P3NV"]).await;
+    wait_until("S.P3HR", || f64_of(&db, "S.P3HR") == 7.0).await;
+    for (i, npts, sp, ep) in [
+        (1, 26, 0.0, 7.0),
+        (1, 26, 0.0, -7.0),
+        (2, 3, -1.9, 0.1),
+        (3, 3, 1.9, -0.1),
+    ] {
+        put(&db, "S.NPTS", EpicsValue::Long(npts)).await;
+        put(&db, &format!("S.P{i}SP"), EpicsValue::Double(sp)).await;
+        put(&db, &format!("S.P{i}EP"), EpicsValue::Double(ep)).await;
+        put_field(&db, "S", "CMND", EpicsValue::Enum(1)).await;
+        assert_eq!(text_of(&db, "S.SMSG"), "SCAN Values within limits");
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        let driven = arr(&db, &format!("S.P{i}RA"), npts as usize);
+        assert_eq!(driven.last(), Some(&ep));
+
+        let beyond = EpicsValue::Double(ep * (1.0 + 1e-12));
+        put(&db, &format!("S.P{i}EP"), beyond).await;
+        put_field(&db, "S", "CMND", EpicsValue::Enum(1)).await;
+        assert_ne!(text_of(&db, "S.SMSG"), "SCAN Values within limits");
+        put(&db, &format!("S.P{i}SP"), EpicsValue::Double(0.0)).await;
+        put(&db, &format!("S.P{i}EP"), EpicsValue::Double(0.0)).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_scan_without_a_step_changes_its_drive_by_no_more_than_a_digit() {
+    let db = ioc(LIMITED).await;
+    connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
+    put(&db, "S.P1SP", EpicsValue::Double(5.0)).await;
+    put(&db, "S.P1EP", EpicsValue::Double(5.0)).await;
+    let [places, _] = scan_from(&db, 5.0).await;
+    assert!(places.windows(2).all(|w| w[0] != w[1]), "{places:?}");
+    let digit = 5.0 * f64::EPSILON;
+    assert!(
+        places.iter().all(|at| (at - 5.0).abs() <= digit),
+        "{places:?}"
+    );
 }
 
 #[epics_base_rs::epics_test]
@@ -399,6 +594,533 @@ async fn centre_of_mass_moves_each_positioner_to_its_own_centre() {
     let near = |pv: &str, x: f64| (f64_of(&db, pv) - x).abs() < 1e-9;
     wait_until("M at its centre", || near("M", 3.0)).await;
     wait_until("M2 at its centre", || near("M2", 30.0)).await;
+}
+
+const LINEAR: u16 = 0;
+const TABLE: u16 = 1;
+const FLY: u16 = 2;
+const PEAK: u16 = 3;
+const VALLEY: u16 = 4;
+const RISING_EDGE: u16 = 5;
+const FALLING_EDGE: u16 = 6;
+const CENTRE: u16 = 7;
+const FEATURES: [u16; 5] = [PEAK, VALLEY, RISING_EDGE, FALLING_EDGE, CENTRE];
+
+/// Where the detector data has its feature: at the middle point, since the
+/// smoothing pulls a centre of mass to the middle.
+const ACQM_NORMAL: u16 = 0;
+const ACQM_ACC: u16 = 1;
+const ACQM_ADD: u16 = 2;
+const AT: usize = 6;
+const POINTS: usize = 13;
+
+/// The positioners of [`features`]: start and end, and where they stand
+/// before the scan. The second and the fourth are relative.
+const AXES: [(f64, f64, f64); 4] = [
+    (100.0, 112.0, 20.0),
+    (-6.0, 6.0, 50.0),
+    (0.0, 24.0, 30.0),
+    (12.0, -24.0, 70.0),
+];
+
+/// Positioner `i`'s place at point `j`, without the start of a relative one.
+fn planned(i: usize, j: usize, mode: u16) -> f64 {
+    let (first, last, _) = AXES[i];
+    let at = first + j as f64 * (last - first) / (POINTS - 1) as f64;
+    if mode == TABLE { 2.0 * at + 1.0 } else { at }
+}
+
+/// A scan `S` of [`AXES`].
+fn features(fields: &str) -> String {
+    let axes = AXES.iter().zip(1..).map(|((first, last, _), n)| {
+        let relative = if n % 2 == 0 { "RELATIVE" } else { "ABSOLUTE" };
+        format!(
+            r#"field(P{n}PV, "X{n}") field(P{n}SP, "{first}") field(P{n}EP, "{last}") field(P{n}AR, "{relative}")
+"#
+        )
+    });
+    let axes: String = axes.collect();
+    let motors: String = (1..=4)
+        .map(|n| format!("record(ao, \"X{n}\") {{}}\n"))
+        .collect();
+    format!(
+        r#"{motors}
+record(sscan, "S") {{
+  field(MPTS, "{POINTS}") field(NPTS, "{POINTS}") field(REFD, "1")
+  {axes} {fields}
+}}"#
+    )
+}
+
+/// Runs `S` from [`AXES`]'s places and has where each motor ends.
+async fn ends(db: &PvDatabase, mode: u16, feature: u16) -> [f64; 4] {
+    for (i, (_, _, stood)) in AXES.iter().enumerate() {
+        let n = i + 1;
+        put_field(db, &format!("X{n}"), "VAL", EpicsValue::Double(*stood)).await;
+        wait_until("the start place seen", || {
+            f64_of(db, &format!("S.P{n}CV")) == *stood
+        })
+        .await;
+        put(db, &format!("S.P{n}SM"), EpicsValue::Enum(mode)).await;
+        let table: Vec<f64> = (0..POINTS).map(|j| planned(i, j, TABLE)).collect();
+        put(
+            db,
+            &format!("S.P{n}PA"),
+            EpicsValue::DoubleArray(table.into()),
+        )
+        .await;
+    }
+    put(db, "S.PASM", EpicsValue::Enum(feature)).await;
+    start(db, "S").await;
+    finished(db, "S").await;
+    assert_eq!(f64_of(db, "S.CPT"), POINTS as f64);
+    ["X1", "X2", "X3", "X4"].map(|motor| f64_of(db, motor))
+}
+
+fn assert_near(ends: [f64; 4], places: [f64; 4], case: &str) {
+    let near = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-4;
+    let all = ends.iter().zip(&places).all(near);
+    assert!(all, "{case}: {ends:?}, not {places:?}");
+}
+
+/// Has the feature `OF`, a PASM, at point [`AT`] of a scan that triggers `K`.
+const DETECTOR: &str = r#"
+record(calc, "K") { field(CALC, "VAL+1") field(FLNK, "ENCODER") }
+record(calc, "ENCODER") { field(INPA, "K") field(CALC, "300+3*A") field(FLNK, "G") }
+record(calc, "G") { field(INPA, "K") field(CALC, "EXP(-(A-6)*(A-6)/2)") field(FLNK, "E") }
+record(calc, "E") { field(INPA, "K") field(CALC, "1/(1+EXP(6-A))") field(FLNK, "FEATURE") }
+record(ao, "OF") {}
+record(calc, "FEATURE") {
+  field(INPA, "G") field(INPB, "E") field(INPC, "OF")
+  field(CALC, "C=4?-A:C=5?B:C=6?-B:A")
+}
+"#;
+
+/// The after-scan move goes to a place of the motor: where the feature was
+/// driven to, or where an encoder saw it, and never to the seconds of a
+/// `time` readback.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_goes_to_no_readback_of_the_time() {
+    let scan = features(
+        r#"field(R1PV, "time") field(R3PV, "ENCODER") field(R4PV, "time")
+           field(D01PV, "FEATURE") field(T1PV, "K.PROC")"#,
+    );
+    let db = ioc(&format!("{DETECTOR}{scan}")).await;
+    connected(
+        &db,
+        "S",
+        &["P1NV", "P2NV", "P3NV", "P4NV", "R3NV", "D01NV", "T1NV"],
+    )
+    .await;
+    for mode in [LINEAR, TABLE, FLY] {
+        for feature in FEATURES {
+            for acquire in 0..3 {
+                put(&db, "S.ACQM", EpicsValue::Enum(acquire)).await;
+                put(&db, "K.VAL", EpicsValue::Double(-1.0)).await;
+                put(&db, "OF", EpicsValue::Double(f64::from(feature))).await;
+                let ends = ends(&db, mode, feature).await;
+                let place = |i| planned(i, AT, mode);
+                let encoder = |j: usize| 300.0 + 3.0 * j as f64;
+                let places = [place(0), 50.0 + place(1), encoder(AT), 70.0 + place(3)];
+                let case = format!("mode {mode}, feature {feature}, ACQM {acquire}");
+                assert_near(ends, places, &case);
+                // The plots stay on the axis they have.
+                for time in ["S.P1RA", "S.P4RA"] {
+                    let times = arr(&db, time, POINTS);
+                    assert!(times.iter().all(|t| (0.0..9.0).contains(t)), "{times:?}");
+                }
+                let relative: Vec<f64> = (0..POINTS).map(|j| 50.0 + planned(1, j, mode)).collect();
+                assert_eq!(arr(&db, "S.P2RA", POINTS), relative, "{case}");
+                let encoders: Vec<f64> = (0..POINTS).map(encoder).collect();
+                assert_eq!(arr(&db, "S.P3RA", POINTS), encoders, "{case}");
+            }
+        }
+    }
+}
+
+/// An edge's sign follows the first positioner. Standing, it has no direction,
+/// whatever the last bit the scan adds to a repeated put does to its place; the
+/// least step down is one.
+#[epics_base_rs::epics_test]
+async fn a_positioner_that_stands_turns_no_edge_round() {
+    const DATA: &str = r#"
+record(calc, "K") { field(CALC, "VAL+1") field(FLNK, "BOX") }
+record(calc, "BOX") { field(INPA, "K") field(CALC, "1/(1+EXP(2*(3-A)))-1/(1+EXP(2*(9-A)))") }
+record(ao, "X1") { field(FLNK, "OFF") }
+record(calc, "OFF") { field(INPA, "X1") field(CALC, "A+5") field(FLNK, "BACK") }
+record(calc, "BACK") { field(INPA, "X1") field(CALC, "-A") }
+record(ao, "X2") {}
+"#;
+    // What a readback sees: the place, or its negative, from its own zero.
+    let readbacks = [
+        ("", 1.0, 0.0),
+        ("time", 1.0, 0.0),
+        ("X1", 1.0, 0.0),
+        ("OFF", 1.0, 5.0),
+        ("BACK", -1.0, 0.0),
+    ];
+    let mut wrong = Vec::new();
+    let ways = [-5.0, 0.0, 5.0].map(|at| (at, at));
+    let ways = ways
+        .into_iter()
+        .chain([(0.0, -1.2e-6), (1000.0, 1000.0 - 1.2e-6)]);
+    for (from, to) in ways {
+        for (readback, sign, zero) in readbacks {
+            let sees = |at: f64| sign * at + zero;
+            let scan = format!(
+                r#"record(sscan, "S") {{
+  field(MPTS, "{POINTS}") field(NPTS, "{POINTS}") field(R1PV, "{readback}")
+  field(P1PV, "X1") field(P1SP, "{from}") field(P1EP, "{to}")
+  field(P2PV, "X2") field(P2SP, "0") field(P2EP, "12")
+  field(D01PV, "BOX") field(T1PV, "K.PROC")
+}}"#
+            );
+            let db = ioc(&format!("{DATA}{scan}")).await;
+            connected(&db, "S", &["P1NV", "P2NV", "D01NV", "T1NV"]).await;
+            for (i, (first, last)) in [(from, to), (0.0, 12.0)].into_iter().enumerate() {
+                let step = (last - first) / (POINTS - 1) as f64;
+                let table = (0..POINTS)
+                    .map(|j| first + j as f64 * step)
+                    .collect::<Vec<_>>();
+                put(
+                    &db,
+                    &format!("S.P{}PA", i + 1),
+                    EpicsValue::DoubleArray(table.into()),
+                )
+                .await;
+            }
+            let falls = sees(to) < sees(from);
+            let (up, down) = if falls { (9, 3) } else { (3, 9) };
+            for (mode, feature, at) in [
+                (LINEAR, RISING_EDGE, up),
+                (LINEAR, FALLING_EDGE, down),
+                (TABLE, RISING_EDGE, up),
+                (TABLE, FALLING_EDGE, down),
+                (LINEAR, CENTRE, 6),
+                (TABLE, CENTRE, 6),
+            ] {
+                put_field(&db, "X1", "VAL", EpicsValue::Double(20.0)).await;
+                wait_until("S.P1CV", || f64_of(&db, "S.P1CV") == 20.0).await;
+                put(&db, "K.VAL", EpicsValue::Double(-1.0)).await;
+                put(&db, "S.P1SM", EpicsValue::Enum(mode)).await;
+                put(&db, "S.P2SM", EpicsValue::Enum(mode)).await;
+                put(&db, "S.PASM", EpicsValue::Enum(feature)).await;
+                start(&db, "S").await;
+                finished(&db, "S").await;
+                let place = from + at as f64 * (to - from) / (POINTS - 1) as f64;
+                let ends = ["X1", "X2"].map(|motor| f64_of(&db, motor));
+                let case = format!("{from} to {to}, R1PV {readback:?}, mode {mode}, {feature}");
+                let places = [sees(place), at as f64];
+                if ends
+                    .iter()
+                    .zip(places)
+                    .any(|(end, at)| (end - at).abs() > 1e-5)
+                {
+                    wrong.push(format!("{case}: {ends:?}, not {places:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A readback that cannot be read names no place: the motor goes to where the
+/// feature was driven to, not to the reading of some point before it. A
+/// positioner without a PV shows its axis, the point number, as C's does.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_goes_to_no_reading_that_failed() {
+    let db = ioc(r#"record(stringin, "TEXT") { field(VAL, "none") }
+record(sscan, "S") {
+  field(MPTS, "10") field(NPTS, "9")
+  field(P2PV, "M") field(P2SP, "-1") field(P2EP, "7") field(R2PV, "TEXT")
+  field(D01PV, "PEAK") field(T1PV, "PEAK.PROC") field(PASM, "PEAK POS")
+}"#)
+    .await;
+    connected(&db, "S", &["P2NV", "R2NV", "D01NV", "T1NV"]).await;
+    start(&db, "S").await;
+    finished(&db, "S").await;
+    assert_eq!(arr(&db, "S.P2RA", 9), [0.0; 9]);
+    assert!((f64_of(&db, "M") - 3.0).abs() < 1e-9);
+    assert_eq!(f64_of(&db, "S.P1DV"), 4.0);
+}
+
+/// A point whose detector could not be read takes the last reading, whatever
+/// is added to it: never the sum of the point before.
+#[epics_base_rs::epics_test]
+async fn a_failed_read_adds_the_last_reading() {
+    let db = ioc(r#"record(mbbo, "STEP") {
+  field(ZRST, "3") field(ONST, "none") field(TWST, "5") field(THST, "none")
+  field(FRST, "7") field(FVST, "none") field(FLNK, "TEXT")
+}
+record(stringin, "TEXT") { field(INP, "STEP") }
+record(sscan, "S") {
+  field(MPTS, "10") field(NPTS, "5") field(P1PV, "STEP.VAL") field(D01PV, "TEXT")
+  field(P1SM, "TABLE")
+}"#)
+    .await;
+    connected(&db, "S", &["P1NV", "D01NV"]).await;
+    let first_read = [0.0, 1.0, 2.0, 3.0, 4.0];
+    let first_failed = [5.0, 1.0, 2.0, 3.0, 4.0];
+    let last_failed = [0.0, 1.0, 2.0, 3.0, 5.0];
+    for (mode, steps, sums) in [
+        (ACQM_ADD, first_read, [3.0, 3.0, 5.0, 5.0, 7.0]),
+        (ACQM_ADD, first_read, [6.0, 6.0, 10.0, 10.0, 14.0]),
+        (ACQM_ADD, last_failed, [9.0, 9.0, 15.0, 15.0, 19.0]),
+        (ACQM_ADD, first_failed, [14.0, 14.0, 20.0, 20.0, 26.0]),
+        (ACQM_NORMAL, first_failed, [7.0, 7.0, 5.0, 5.0, 7.0]),
+        (ACQM_ACC, first_failed, [7.0, 7.0, 5.0, 5.0, 7.0]),
+        (ACQM_ACC, first_failed, [14.0, 14.0, 10.0, 10.0, 14.0]),
+        (ACQM_ACC, last_failed, [17.0, 17.0, 15.0, 15.0, 19.0]),
+    ] {
+        if f64_of(&db, "S.ACQM") != f64::from(mode) {
+            put(&db, "S.ACQM", EpicsValue::Enum(mode)).await;
+        }
+        put(
+            &db,
+            "S.P1PA",
+            EpicsValue::DoubleArray(steps.to_vec().into()),
+        )
+        .await;
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        assert_eq!(arr(&db, "S.D01DA", 5), sums, "ACQM {mode}, steps {steps:?}");
+        assert_eq!(f64_of(&db, "S.D01CV"), sums[4]);
+    }
+}
+
+/// The states of an mbbo, by which a text is told for each point.
+const STATES: [&str; POINTS] = [
+    "ZR", "ON", "TW", "TH", "FR", "FV", "SX", "SV", "EI", "NI", "TE", "EL", "TV",
+];
+
+/// Where an encoder could not be read the feature's place is told from its other
+/// readings: they need not have the drive's zero, sign or scale.
+#[epics_base_rs::epics_test]
+async fn a_failed_encoder_read_moves_no_feature() {
+    const TEXTS: &str = r#"
+record(mbbo, "TEXTS") { field(DOL, "K") field(OMSL, "closed_loop") field(FLNK, "ENCODED") }
+record(stringin, "ENCODED") { field(INP, "TEXTS") }
+"#;
+    let detector = DETECTOR.replace(
+        "300+3*A\") field(FLNK, \"G\")",
+        "A\") field(FLNK, \"ENCODING\")",
+    );
+    let detector = format!(
+        r#"{detector}{TEXTS}
+record(fanout, "ENCODING") {{ field(LNK1, "TEXTS") field(LNK2, "G") }}"#
+    );
+    let scan = features(r#"field(R3PV, "ENCODED") field(D01PV, "FEATURE") field(T1PV, "K.PROC")"#);
+    let db = ioc(&format!("{detector}{scan}")).await;
+    let links = ["P1NV", "P2NV", "P3NV", "P4NV", "R3NV", "D01NV", "T1NV"];
+    connected(&db, "S", &links).await;
+    let driven = |j: usize| planned(2, j, LINEAR);
+    // Point `j` behind the drive, against it, and in units of its own.
+    let encoders: [fn(f64) -> f64; 3] = [|at| at - 4.0, |at| -at, |at| 300.0 + 3.0 * at];
+    let one_only: Vec<usize> = (0..POINTS).filter(|j| *j != 4).collect();
+    let unread: [&[usize]; 6] = [
+        &[0],
+        &[AT - 1],
+        &[AT, AT + 1],
+        &[12],
+        &[0, 1, 11, 12],
+        &one_only,
+    ];
+    for (n, encoder) in encoders.iter().enumerate() {
+        for unread in unread {
+            for (j, state) in STATES.iter().enumerate() {
+                let text = if unread.contains(&j) {
+                    "none".into()
+                } else {
+                    encoder(driven(j)).to_string()
+                };
+                put(
+                    &db,
+                    &format!("TEXTS.{state}ST"),
+                    EpicsValue::String(text.into()),
+                )
+                .await;
+            }
+            for feature in FEATURES {
+                put(&db, "K.VAL", EpicsValue::Double(-1.0)).await;
+                put(&db, "OF", EpicsValue::Double(f64::from(feature))).await;
+                let [_, _, end, _] = ends(&db, LINEAR, feature).await;
+                let place = if unread.len() < POINTS - 1 {
+                    encoder(driven(AT))
+                } else {
+                    encoder(driven(4)) + driven(AT) - driven(4)
+                };
+                let case = format!("encoder {n}, feature {feature}, unread {unread:?}");
+                assert!((end - place).abs() < 1e-4, "{case}: {end}, not {place}");
+            }
+        }
+    }
+}
+
+/// The scan `S` of the motor `X` over a table, whose peak the after-scan move
+/// goes to, wherever the readback `ENCODED` could not be read.
+fn over_a_table(fields: &str) -> String {
+    format!(
+        r#"record(ao, "X") {{}}
+record(sscan, "S") {{
+  field(MPTS, "{POINTS}") field(NPTS, "{POINTS}") field(PASM, "PEAK POS")
+  field(P1PV, "X") field(P1SM, "TABLE") field(R1PV, "ENCODED") {fields}
+}}"#
+    )
+}
+
+async fn put_table(db: &PvDatabase, table: [f64; POINTS]) {
+    let table = EpicsValue::DoubleArray(table.to_vec().into());
+    put_field(db, "S", "P1PA", table).await;
+}
+
+const UNEVEN: [f64; POINTS] = [
+    0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0,
+];
+
+/// The steps of a table are no guide to where an unread point is: its own
+/// entry is, in uneven steps and where the table turns.
+#[epics_base_rs::epics_test]
+async fn an_unread_point_of_a_table_is_placed_by_its_entry() {
+    let turning: [f64; POINTS] = std::array::from_fn(|j| 12.0 - 2.0 * (j as f64 - AT as f64).abs());
+    for table in [UNEVEN, turning] {
+        let texts: String = STATES
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != AT)
+            .map(|(j, state)| format!("field({state}ST, \"{}\") ", table[j]))
+            .collect();
+        let scan = over_a_table(r#"field(D01PV, "NEAR") field(T1PV, "K.PROC")"#);
+        let db = ioc(&format!(
+            r#"record(calc, "K") {{ field(VAL, "-1") field(CALC, "VAL+1") field(FLNK, "TEXTS") }}
+record(mbbo, "TEXTS") {{
+  field(DOL, "K") field(OMSL, "closed_loop") field(FLNK, "ENCODED")
+  {texts} field(SXST, "none")
+}}
+record(stringin, "ENCODED") {{ field(INP, "TEXTS") field(FLNK, "NEAR") }}
+record(calc, "NEAR") {{ field(INPA, "K") field(CALC, "-ABS(A-{AT})") }}
+{scan}"#
+        ))
+        .await;
+        connected(&db, "S", &["P1NV", "R1NV", "D01NV", "T1NV"]).await;
+        put_table(&db, table).await;
+        start(&db, "S").await;
+        finished(&db, "S").await;
+        assert_eq!(arr(&db, "S.D01DA", POINTS)[AT], 0.0);
+        let end = f64_of(&db, "X");
+        assert!((end - table[AT]).abs() < 1e-9, "{table:?}: {end}");
+    }
+}
+
+/// A 1D ARRAY scan over [`UNEVEN`] with its peak at the last point, which its
+/// readback does not reach; held before its arrays are read.
+async fn an_array_over_a_table() -> Arc<PvDatabase> {
+    const SEEN: usize = POINTS - 1;
+    let scan = over_a_table(r#"field(D01PV, "W") field(T1PV, "T.PROC") field(ACQT, "1D ARRAY")"#);
+    let db = ioc(&format!(
+        r#"record(calc, "T") {{}}
+record(waveform, "W") {{ field(FTVL, "FLOAT") field(NELM, "{POINTS}") }}
+record(waveform, "ENCODED") {{ field(FTVL, "DOUBLE") field(NELM, "{SEEN}") }}
+{scan}"#
+    ))
+    .await;
+    connected(&db, "S", &["P1NV", "R1NV", "D01NV", "T1NV"]).await;
+    let ramp: Vec<f32> = (0..POINTS).map(|j| j as f32).collect();
+    put_field(&db, "W", "VAL", EpicsValue::FloatArray(ramp.into())).await;
+    let seen = EpicsValue::DoubleArray(UNEVEN[..SEEN].to_vec().into());
+    put_field(&db, "ENCODED", "VAL", seen).await;
+    put_table(&db, UNEVEN).await;
+    put_field(&db, "S", "AWCT", EpicsValue::Short(1)).await;
+    start(&db, "S").await;
+    wait_until("S.WTNG", || f64_of(&db, "S.WTNG") == 1.0).await;
+    db
+}
+
+#[epics_base_rs::epics_test]
+async fn a_point_past_an_array_readback_is_placed_by_its_entry() {
+    let db = an_array_over_a_table().await;
+    put_field(&db, "S", "WAIT", EpicsValue::Short(0)).await;
+    finished(&db, "S").await;
+    let end = f64_of(&db, "X");
+    assert!((end - UNEVEN[POINTS - 1]).abs() < 1e-9, "{end}");
+}
+
+/// A table put while the scan runs is the next scan's: this one was not there.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_of_an_array_goes_to_no_table_put_since() {
+    let db = an_array_over_a_table().await;
+    put_table(&db, UNEVEN.map(|at| 2.0 * at)).await;
+    put_field(&db, "S", "WAIT", EpicsValue::Short(0)).await;
+    finished(&db, "S").await;
+    let end = f64_of(&db, "X");
+    assert!((end - UNEVEN[POINTS - 1]).abs() < 1e-9, "{end}");
+}
+
+/// In a 1D ARRAY scan the places are those of the scan itself, from the start
+/// and out of the table too, and an array readback's as far as it reaches.
+#[epics_base_rs::epics_test]
+async fn the_move_to_a_feature_of_an_array_goes_to_the_place_driven_to() {
+    const SEEN: usize = 5;
+    let arrays = format!(
+        r#"record(waveform, "W") {{ field(FTVL, "FLOAT") field(NELM, "{POINTS}") }}
+record(waveform, "ENCODER") {{ field(FTVL, "DOUBLE") field(NELM, "{POINTS}") }}
+record(waveform, "SHORT") {{ field(FTVL, "DOUBLE") field(NELM, "{SEEN}") }}
+"#
+    );
+    let scan = features(
+        r#"field(R2PV, "time") field(R3PV, "ENCODER") field(R4PV, "SHORT")
+           field(D01PV, "W") field(ACQT, "1D ARRAY")"#,
+    );
+    let db = ioc(&format!("{arrays}{scan}")).await;
+    let links = ["P1NV", "P2NV", "P3NV", "P4NV", "R3NV", "R4NV", "D01NV"];
+    connected(&db, "S", &links).await;
+    let encoders: Vec<f64> = (0..POINTS).map(|j| 300.0 + 3.0 * j as f64).collect();
+    put_field(
+        &db,
+        "ENCODER",
+        "VAL",
+        EpicsValue::DoubleArray(encoders.clone().into()),
+    )
+    .await;
+    for mode in [LINEAR, TABLE, FLY] {
+        let seen: Vec<f64> = (0..SEEN).map(|j| 70.0 + planned(3, j, mode)).collect();
+        put_field(
+            &db,
+            "SHORT",
+            "VAL",
+            EpicsValue::DoubleArray(seen.clone().into()),
+        )
+        .await;
+        for feature in FEATURES {
+            let data = (0..POINTS).map(|j| {
+                let x = j as f64 - AT as f64;
+                let peak = (-x * x / 2.0).exp();
+                let edge = 1.0 / (1.0 + (-x).exp());
+                match feature {
+                    VALLEY => -peak as f32,
+                    RISING_EDGE => edge as f32,
+                    FALLING_EDGE => -edge as f32,
+                    _ => peak as f32,
+                }
+            });
+            let data: Vec<f32> = data.collect();
+            put_field(&db, "W", "VAL", EpicsValue::FloatArray(data.into())).await;
+            let ends = ends(&db, mode, feature).await;
+            let place = |i| planned(i, AT, mode);
+            let places = [place(0), 50.0 + place(1), encoders[AT], 70.0 + place(3)];
+            let case = format!("mode {mode}, feature {feature}");
+            assert_near(ends, places, &case);
+            // The plots stay on the axis they have.
+            for axis in ["S.P1", "S.P2"] {
+                let field = |name| f64_of(&db, &format!("{axis}{name}"));
+                let (first, step) = (field("SP"), field("SI"));
+                let steps: Vec<f64> = (0..POINTS).map(|j| first + j as f64 * step).collect();
+                assert_eq!(arr(&db, &format!("{axis}RA"), POINTS), steps, "{case}");
+            }
+            assert_eq!(arr(&db, "S.P3RA", POINTS), encoders, "{case}");
+            let padded = [&seen[..], &[0.0; POINTS - SEEN]].concat();
+            assert_eq!(arr(&db, "S.P4RA", POINTS), padded, "{case}");
+        }
+    }
 }
 
 /// An array detector's data is read with a get the scan waits for. C counts
@@ -977,10 +1699,11 @@ const NO_TRIG: &str = r#"record(sscan, "S") {
 /// No trigger PV: a step scan falls through to the read and never waits
 /// DDLY (contScan, 3388-3395); a fly scan's first point goes through doPuts,
 /// which schedules the read itself (4336), at once with DDLY 0 and through
-/// delayCallback (2431) after DDLY otherwise.
+/// delayCallback (2431) after DDLY otherwise. A step scan that waited its DDLY
+/// would not finish.
 #[epics_base_rs::epics_test]
 async fn with_no_trigger_only_a_fly_start_waits_ddly() {
-    for (fly, ddly) in [(false, 0.3f32), (true, 0.0), (true, 0.3)] {
+    for (fly, ddly) in [(false, 3600.0f32), (true, 0.0), (true, 0.3)] {
         let db = ioc(NO_TRIG).await;
         connected(&db, "S", &["P1NV", "D01NV"]).await;
         if fly {
@@ -990,9 +1713,8 @@ async fn with_no_trigger_only_a_fly_start_waits_ddly() {
         let t0 = std::time::Instant::now();
         start(&db, "S").await;
         finished(&db, "S").await;
-        let took = t0.elapsed().as_secs_f64();
-        let waits = fly && ddly > 0.0;
-        assert_eq!(took >= 0.3, waits, "fly {fly} DDLY {ddly}: took {took}");
+        let took = t0.elapsed().as_secs_f32();
+        assert!(!fly || took >= ddly, "DDLY {ddly}: took {took}");
     }
 }
 

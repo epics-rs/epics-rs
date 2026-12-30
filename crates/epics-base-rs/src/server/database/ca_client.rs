@@ -21,6 +21,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use super::ca_link::StateNotify;
 use super::db_access::GetFailed;
+use super::record_lock::holds_a_lock_set;
 use super::{PvDatabase, PvDatabaseInner};
 use crate::error::eca::{ECA_EVDISALLOW, ECA_GETFAIL, eca_message};
 use crate::error::{CaError, CaResult};
@@ -97,6 +98,20 @@ pub trait ClientChannel: Send + Sync {
         &self,
         handler: Box<dyn Fn(Connection) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
+
+    /// `ca_replace_access_rights_event`: `handler` is called with the
+    /// [`access`](Self::access) a connected channel has now each time it
+    /// changes, until the returned subscription drops, where and in the order
+    /// [`subscribe_connection`](Self::subscribe_connection)'s is called. That
+    /// one is told what a connect found; subscribed first, this one misses no
+    /// change behind it. This default is for a channel whose rights are for
+    /// good.
+    fn subscribe_access(
+        &self,
+        _handler: Box<dyn Fn((bool, bool)) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        Ok(ClientSubscription::new(()))
+    }
 
     /// Until the channel connects, as `ca_pend_io` waits for a search: what
     /// the connect found, `None` when the channel refuses the handler or
@@ -704,9 +719,10 @@ impl InProcessEvents {
     /// context, it is refused, as libca refuses `ca_pend_event` on a
     /// callback thread (`ca_client_context.cpp:529-532`): a callback
     /// delivering another context could wait on one delivering its own.
-    /// Inside a put of any client context, in its record's processing or
-    /// [`InProcessChannel::put_callback`]'s `issued`, it does nothing:
-    /// `CAC-event` may be waiting on that put, and delivers after it.
+    /// Under a record's lock, or inside a put of any client context, in its
+    /// record's processing or [`InProcessChannel::put_callback`]'s `issued`,
+    /// it does nothing: `CAC-event` may be waiting for that lock or put, and
+    /// delivers after it.
     pub fn deliver(&self) -> Result<(), EvDisallow> {
         if IN_CALLBACK.get() {
             return Err(EvDisallow);
@@ -1016,9 +1032,11 @@ impl Events {
         let Some(waker) = self.cac_event.waker.get() else {
             return;
         };
-        // A thread in a run never waits for the turn: its holder may be
-        // waiting on that run.
-        if std::ptr::eq(DELIVERING.get(), self) || IN_RUNS.get() > 0 {
+        // A thread in a run or holding a lock set never waits for the turn:
+        // its holder may be waiting on that run, or for that set to read an
+        // event. Nor does it take a free one: an event of another set, read
+        // here, would take its lock out of order.
+        if std::ptr::eq(DELIVERING.get(), self) || IN_RUNS.get() > 0 || holds_a_lock_set() {
             return;
         }
         let mut cx = Context::from_waker(waker);

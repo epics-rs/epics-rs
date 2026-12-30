@@ -1789,9 +1789,8 @@ impl ServerConn {
     /// the same condition a dropped IOID slot reports on the receive side:
     /// the op lost its transport, which pvxs answers by re-queueing the op
     /// (`src/client.cpp:198-204` → `clientget.cpp:380-404`), not by handing the
-    /// caller a protocol error. `requeue_on_disconnect` acts on the variant,
-    /// so a send that races the circuit's death re-searches like a lost
-    /// reply does instead of ending the operation.
+    /// caller a protocol error. `requeue_on_disconnect` acts on the variant:
+    /// a refused frame never left, so the operation re-searches.
     pub fn send_sync(&self, frame: Vec<u8>) -> PvaResult<()> {
         if self.circuit.outbox.send(frame) {
             Ok(())
@@ -3051,7 +3050,7 @@ fn shut_sid_gate(
 /// teardown alike. The channel reads as destroyed and the SID's sends are
 /// refused (`chan_stats` is the gate) before any op of the SID is woken, the
 /// order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`), so a woken
-/// op runs again on the channel's next binding. An op so unbound
+/// op that asks again does so on the channel's next binding. An op so unbound
 /// sends no DESTROY_REQUEST (`take_binding` finds nothing), and its IOID
 /// stays [`IoidSlot::Ended`] until its owner releases it. `destroy_channel`
 /// goes out through the caller's `send` behind the SID's last op frame, as
@@ -3815,6 +3814,85 @@ pub(crate) mod tests {
         assert!(read.is_ok(), "{read:?}");
         let (second, _) = channel.ensure_active().await.unwrap();
         assert_ne!(first.id(), second.id());
+    }
+
+    /// A put is refused unsent only if its frame did not go out: not when the
+    /// circuit dies behind the frame, before the send returns.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_put_that_went_out_is_not_refused_as_unsent() {
+        use crate::client_native::ops_v2::PutLeaf;
+        use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        /// A socket that takes one frame, its circuit dead by the time it has.
+        struct LastFrame(Arc<AtomicBool>);
+
+        impl tokio::io::AsyncWrite for LastFrame {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        impl CircuitWrite for LastFrame {
+            fn writer_owns_stall(&self) -> bool {
+                true
+            }
+            fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.store(false, Ordering::SeqCst);
+                Ok(buf.len())
+            }
+        }
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            },
+            PvField::Structure(crate::pvdata::PvStructure {
+                struct_id: String::new(),
+                fields: vec![("value".into(), PvField::Scalar(ScalarValue::Double(1.0)))],
+            }),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("LAST:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let fields = [("value".to_owned(), PutLeaf::Str("2".into()))];
+        for onto_present in [false, true] {
+            let op = client.pvput_begin("LAST:PV", None, onto_present).await;
+            let op = op.expect("a PUT");
+            let channel = client.channel("LAST:PV").await.unwrap();
+            let (conn, _) = channel.ensure_active().await.unwrap();
+            let outbox = &conn.circuit.outbox;
+            outbox.state.lock().writer = Some(Box::new(LastFrame(outbox.open.clone())));
+            let sent = if onto_present {
+                op.send_fields_onto_present(&fields).await
+            } else {
+                op.send_fields_typed(&fields).await
+            };
+            assert!(!outbox.is_open(), "{onto_present}: nothing was written");
+            assert!(sent.is_ok(), "{onto_present}: refused, but it went out");
+            conn.close();
+        }
     }
 
     /// A circuit with no tasks, and what its outbox writes.

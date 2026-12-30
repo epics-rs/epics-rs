@@ -4,13 +4,15 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(tokio_backend)]
 use std::sync::Arc;
+use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use epics_base_rs::runtime::task::timeout;
 use fact_budget::FACT_BUDGET;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::client_native::context::PvaClient;
 use crate::decode::{decode_connection_validation_request, try_parse_frame};
+use crate::error::PvaError;
 use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
@@ -23,6 +25,10 @@ use crate::{
 };
 
 const ORDER: ByteOrder = ByteOrder::Little;
+
+/// The silence limit of the side that reads. It runs on while the reader works
+/// through one message, so it is longer than the test waits for an answer.
+const SILENCE: Duration = FACT_BUDGET.saturating_mul(2);
 
 /// How the peer answered a message.
 #[derive(Debug, PartialEq)]
@@ -217,6 +223,7 @@ async fn reply(op: Op, value: Vec<u8>) -> (Outcome, usize) {
     let client = PvaClient::builder()
         .server_addr(addr)
         .timeout(FACT_BUDGET)
+        .tcp_timeout(SILENCE)
         .build();
     let peak = ProcessPeak::start();
     let (took, mut taken) = unbounded_channel();
@@ -251,6 +258,10 @@ async fn reply(op: Op, value: Vec<u8>) -> (Outcome, usize) {
                 Ok(())
             }
         };
+        if matches!(done, Err(PvaError::Disconnected)) {
+            // An RPC is not sent again; `serve` tells of the reset.
+            std::future::pending::<()>().await;
+        }
         done.expect("the reply is the operation's answer");
         Outcome::Took
     };
@@ -434,7 +445,11 @@ async fn sent(message: Sent, bodies: Vec<Vec<u8>>) -> Vec<Outcome> {
     pv.on_rpc(|_, desc, value| Ok((desc, value)));
     let source = Arc::new(SharedSource::new());
     source.add("PV", pv);
-    let server = PvaServer::start(source, PvaServerConfig::isolated()).unwrap();
+    let config = PvaServerConfig {
+        idle_timeout: SILENCE,
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(source, config).unwrap();
     let addr = SocketAddr::from(([127, 0, 0, 1], server.tcp_addr().port()));
     let send_all = move || bodies.iter().map(|b| send(addr, message, b)).collect();
     tokio::task::spawn_blocking(send_all).await.unwrap()

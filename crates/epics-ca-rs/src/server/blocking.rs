@@ -1939,6 +1939,7 @@ mod tests {
     use crate::server::tcp::{
         SubscriptionOutcome, WriteHeadOutcome, register_subscription, serve_write_head,
     };
+    use fact_budget::with_read_timeout;
     use source_guard::{Comments, production};
     use std::sync::atomic::AtomicUsize;
 
@@ -3493,10 +3494,9 @@ mod tests {
         // correctly discarded as owed bytes. That half is proved by
         // `bytes_owed_to_a_refused_body_are_drained_not_parsed`, which
         // delivers the owed bytes first.
-        c.set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
         let mut probe = [0u8; 1];
-        match c.read(&mut probe) {
+        // absence-window: a circuit that stays open and idle shows nothing to wait for.
+        match with_read_timeout(&c, Duration::from_millis(300)).read(&mut probe) {
             Err(e) if is_read_timeout(e.kind()) => { /* open and idle */ }
             Ok(0) => panic!("server closed the circuit; C keeps it (RSRV_OK at camessage.c:2487)"),
             Ok(_) => panic!("unexpected extra frame bytes after the ECA_TOLARGE reply"),
@@ -3553,10 +3553,9 @@ mod tests {
         c.write_all(&extended_read_notify_header(sid, 0x99, declared))
             .unwrap();
 
-        c.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap();
         let mut hdr = [0u8; CaHeader::SIZE];
-        match c.read_exact(&mut hdr) {
+        // absence-window: a server that waits for the body shows nothing to wait for.
+        match with_read_timeout(&c, Duration::from_millis(400)).read_exact(&mut hdr) {
             Err(e) if is_read_timeout(e.kind()) => { /* expected: still waiting for the body */ }
             Ok(()) => panic!(
                 "a body exactly at the ceiling must be admitted, but the server replied cmmd={}",
@@ -5106,9 +5105,9 @@ mod tests {
             |m, outbox| {
                 let failed = Err(EventUnsent::GetFail);
                 let mut last = LastSent::Update;
-                append_event(m, outbox, failed, Credit::none(), 13, &mut last);
+                append_event(m, None, outbox, failed, Credit::none(), 13, &mut last);
             },
-            |m, outbox| assert!(!deliver_denied(m, outbox, 13)),
+            |m, outbox| assert!(!deliver_denied(m, None, outbox, 13)),
         ];
         for (n, deliver) in deliveries.into_iter().enumerate() {
             let name = "BLK:RIGHTS";
@@ -5136,6 +5135,7 @@ mod tests {
                 req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
                 stats: None,
                 ended: std::sync::atomic::AtomicBool::new(false),
+                from: std::sync::atomic::AtomicU64::new(0),
             };
             assert!(!monitor.read_denied());
             let policy = parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }\n").unwrap();
@@ -5826,13 +5826,12 @@ mod tests {
             "under EVENTS_OFF the next frame after a post is the READ barrier, not a monitor update"
         );
         // And nothing more is queued (the held update has not leaked).
-        c.set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
         let mut probe = [0u8; 1];
-        let peeked = c.peek(&mut probe);
+        // absence-window: a leaked update would land in it.
+        let got = with_read_timeout(&c, Duration::from_millis(300)).read(&mut probe);
         assert!(
-            peeked.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
-            "no monitor update may arrive while EVENTS_OFF, got {peeked:?}"
+            got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
+            "no monitor update may arrive while EVENTS_OFF, got {got:?}"
         );
 
         // EVENTS_ON releases the held update with the latest value.
@@ -6175,13 +6174,12 @@ mod tests {
             .unwrap();
 
         // No completion reply while the record's chain is still async.
-        c.set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
         let mut probe = [0u8; 1];
-        let peeked = c.peek(&mut probe);
+        // absence-window: an answer ahead of the record's completion would land in it.
+        let got = with_read_timeout(&c, Duration::from_millis(300)).read(&mut probe);
         assert!(
-            peeked.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
-            "WRITE_NOTIFY must not reply before the async record completes, got {peeked:?}"
+            got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
+            "WRITE_NOTIFY must not reply before the async record completes, got {got:?}"
         );
 
         // The device round-trip finishes: the event thread ships the completion.
@@ -6907,13 +6905,12 @@ mod tests {
         }
         c.write_all(&read_notify_frame(sid, 500, DBR_DOUBLE_MON))
             .unwrap();
-        c.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap();
         let mut probe = [0u8; 1];
-        let peeked = c.peek(&mut probe);
+        // absence-window: an answer ahead of the postponed write would land in it.
+        let got = with_read_timeout(&c, Duration::from_millis(400)).read(&mut probe);
         assert!(
-            peeked.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
-            "nothing is answered behind the postponed write, got {peeked:?}"
+            got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
+            "nothing is answered behind the postponed write, got {got:?}"
         );
         assert_eq!(open.lock().unwrap().len(), 100, "the 101st is not sent");
 
@@ -6978,13 +6975,12 @@ mod tests {
             c.write_all(&write_notify_frame(sid, ioid, DBR_DOUBLE_MON, 3.0))
                 .unwrap();
         }
-        c.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap();
         let mut probe = [0u8; 1];
-        let peeked = c.peek(&mut probe);
+        // absence-window: an answer ahead of the postponed write would land in it.
+        let got = with_read_timeout(&c, Duration::from_millis(400)).read(&mut probe);
         assert!(
-            peeked.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
-            "the 101st is postponed, got {peeked:?}"
+            got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
+            "the 101st is postponed, got {got:?}"
         );
         assert_eq!(open.lock().unwrap().len(), 100);
         let (go, held) = std::sync::mpsc::channel::<()>();
@@ -7278,13 +7274,12 @@ mod tests {
         // And no update may reach the wire for the cleared channel.
         pv.set(EpicsValue::Double(2.0))
             .expect("a value of the PV's type");
-        c.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap();
         let mut probe = [0u8; 1];
-        let peeked = c.peek(&mut probe);
+        // absence-window: an update for the cleared channel would land in it.
+        let got = with_read_timeout(&c, Duration::from_millis(400)).read(&mut probe);
         assert!(
-            peeked.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
-            "a cleared channel must deliver no further monitor update, got {peeked:?}"
+            got.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
+            "a cleared channel must deliver no further monitor update, got {got:?}"
         );
 
         server.shutdown();

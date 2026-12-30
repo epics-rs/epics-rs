@@ -1471,6 +1471,9 @@ impl PvaClient {
         Ok(PvGetResult::of(pv_name, read))
     }
 
+    /// A one-call PUT. Like the others (`pvput_*`) it sends its value at most
+    /// once: a channel lost before that is waited for again, one lost after it
+    /// is [`PvaError::Disconnected`], the put executed or not.
     pub async fn pvput(&self, pv_name: &str, value_str: &str) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
         op_put(&ch, value_str, self.inner.config.timeout).await
@@ -2166,6 +2169,9 @@ impl PvaClient {
         Ok((info.desc, info.server_addr, info.server_identity))
     }
 
+    /// A one-call RPC. Like the others (`pvrpc_*`) it sends its argument at
+    /// most once: a channel lost before that is waited for again, one lost
+    /// after it is [`PvaError::Disconnected`], the call made or not.
     pub async fn pvrpc(
         &self,
         pv_name: &str,

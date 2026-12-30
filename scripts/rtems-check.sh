@@ -136,9 +136,8 @@ fi
 #
 # Not done, and why: pinning `libc` in the committed lock was considered and
 # is measured to buy nothing — under `--precise 0.2.188` BOTH layout refusals
-# still fire, byte for byte, as they do at 0.2.186. No published `libc`
-# satisfies the predicates; the one that does is the unmerged fork, and which
-# fork lands is not this script's decision.
+# still fire, byte for byte, as they do at 0.2.186. 0.2.190 is the first
+# release that satisfies the predicates; the manifest's `[patch]` names it.
 COMMON=(+"$TOOLCHAIN" check --locked --no-default-features "-Zbuild-std=std,panic_abort" ${JSON_SPEC_FLAGS[@]+"${JSON_SPEC_FLAGS[@]}"} --target "$TARGET")
 
 # The crates that must compile for the target.

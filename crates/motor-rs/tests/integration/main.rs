@@ -65,6 +65,7 @@ mod record_seam_gate;
 mod rlnk_status_is_the_process_status;
 mod sim_motor_create;
 mod soft_channel_motor;
+mod soft_motor_readback;
 mod stored_accel;
 mod target_without_steps;
 mod the_cycle_ends_after_rlnk;

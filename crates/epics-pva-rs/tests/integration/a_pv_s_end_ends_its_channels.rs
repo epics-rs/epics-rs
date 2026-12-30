@@ -18,9 +18,11 @@ use epics_base_rs::server::records::stringin::StringinRecord;
 use epics_base_rs::types::EpicsValue;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pv_request::PvRequestBuilder;
 use epics_pva_rs::pvdata::{PvField, ScalarValue};
 use epics_pva_rs::server::PvDatabaseSource;
+use epics_pva_rs::server_native::ChannelSource;
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::blocking::BlockingPvaServer;
@@ -58,7 +60,10 @@ impl Driver {
     ];
 
     pub(crate) fn serve(self, db: &Arc<PvDatabase>) -> Serving {
-        let source = Arc::new(PvDatabaseSource::new(db.clone()));
+        self.serve_source(Arc::new(PvDatabaseSource::new(db.clone())))
+    }
+
+    pub(crate) fn serve_source(self, source: Arc<impl ChannelSource + 'static>) -> Serving {
         let bind = (Ipv4Addr::LOCALHOST, 0);
         let config = PvaServerConfig::isolated();
         let reactor = Reactor::current().expect("inside the test runtime");
@@ -202,7 +207,7 @@ async fn ends(driver: Driver, end: End, channel: &str, gap: bool) {
     let first = ScalarValue::Double(1.0);
     let second = ScalarValue::String(NEW.into());
 
-    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = client.pvmonitor_events(
         channel,
         None,
@@ -314,7 +319,7 @@ async fn an_alias_s_end_leaves_the_channels_by_the_record_s_name() {
             .server_addr(server.addr)
             .timeout(FACT_BUDGET)
             .build();
-        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let monitor = client.pvmonitor_events(
             PV,
             None,
@@ -399,10 +404,10 @@ async fn a_put_under_way_when_its_alias_moves_runs_once() {
     }
 }
 
-/// The record a PUT runs in is deleted after the alias it came by: the client
-/// sends it again to what the alias finds next.
+/// The record a PUT runs in is deleted after the alias it came by: the PUT
+/// ends with its channel, and what the alias finds next is not written.
 #[epics_macros_rs::epics_test]
-async fn a_put_whose_record_goes_after_its_alias_is_sent_again() {
+async fn a_put_whose_record_goes_after_its_alias_ends_with_its_channel() {
     let records = format!(
         r#"record(calcout, "{PV}") {{ alias("{ALIAS}") field(CALC, "A") field(ODLY, "3600") }}
            record(calcout, "OTHER") {{ field(CALC, "A") }}"#
@@ -437,8 +442,13 @@ async fn a_put_whose_record_goes_after_its_alias_is_sent_again() {
         let (put, ()) = epics_base_rs::runtime::task::timeout(FACT_BUDGET, both)
             .await
             .unwrap_or_else(|_| panic!("{driver:?}: no answer"));
-        put.unwrap_or_else(|e| panic!("{driver:?}: {e}"));
-        let held = db.get_pv("OTHER.A").expect("field");
-        assert_eq!(held, EpicsValue::Double(5.0), "{driver:?}");
+        assert!(
+            matches!(put, Err(PvaError::Disconnected)),
+            "{driver:?}: {put:?}"
+        );
+        let held = || db.get_pv("OTHER.A").expect("field");
+        assert_eq!(held(), EpicsValue::Double(0.0), "{driver:?}");
+        client.pvput(&channel, "6").await.expect("PUT after");
+        assert_eq!(held(), EpicsValue::Double(6.0), "{driver:?}");
     }
 }

@@ -6,10 +6,14 @@ use std::net::SocketAddrV6;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+/// Set where the namespace has to be there, as CI's Linux jobs set it: a test
+/// that may not make one fails then, for a skip reads as a pass. Not named
+/// `EPICS_*`: `install_loopback_env` drops those before a test sees them.
+const REQUIRED: &str = "TEST_NETNS_REQUIRED";
+
 /// Run the calling test again in a network namespace that holds a loopback
 /// interface and nothing else: true in that child, whose body goes on, false
-/// in the parent, whose part is done. Where the host allows no such namespace
-/// the parent says so and the test is skipped.
+/// in the parent, whose part is done, and where [`allowed`] skips the test.
 ///
 /// Call it first, on the test's own thread, as `own_process` needs.
 #[must_use = "the test returns when this is false: its body ran in the child"]
@@ -18,16 +22,8 @@ pub(crate) fn enter() -> bool {
         ip("link set lo up\n");
         return true;
     }
-    let mut probe = Command::new("ip");
-    isolate(probe.args(["link", "set", "lo", "up"]));
-    match probe.output() {
-        Ok(out) if out.status.success() => {}
-        refused => {
-            epics_base_rs::stderr_println!(
-                "skipped: no network namespace of its own here: {refused:?}"
-            );
-            return false;
-        }
+    if !allowed() {
+        return false;
     }
     let mut child = own_process::Child::of_this_test();
     isolate(child.command());
@@ -39,6 +35,22 @@ pub(crate) fn enter() -> bool {
         String::from_utf8_lossy(&out.stderr)
     );
     false
+}
+
+/// Whether the host allows such a namespace. Where it does not, this says so
+/// and the test is skipped, or fails under [`REQUIRED`].
+fn allowed() -> bool {
+    let mut probe = Command::new("ip");
+    isolate(probe.args(["link", "set", "lo", "up"]));
+    match probe.output() {
+        Ok(out) if out.status.success() => true,
+        refused => {
+            let why = format!("no network namespace of its own here: {refused:?}");
+            assert!(std::env::var_os(REQUIRED).is_none(), "{why}");
+            epics_base_rs::stderr_println!("skipped: {why}");
+            false
+        }
+    }
 }
 
 /// `unshare -rn`, in the child alone: its user is root in the namespaces it
@@ -110,4 +122,32 @@ pub(crate) fn on(ip: &str, name: &str, port: u16) -> SocketAddrV6 {
     };
     assert_ne!(index, 0, "no interface {name}");
     SocketAddrV6::new(ip.parse().expect("an IPv6 address"), port, 0, index)
+}
+
+/// The child finds no `ip`, and drops `EPICS_*` as a test program started from
+/// a shell does.
+#[test]
+fn a_refused_namespace_fails_the_test_where_it_is_required() {
+    if own_process::is_child() {
+        assert!(!allowed());
+        return;
+    }
+    for required in [false, true] {
+        let mut child = own_process::Child::of_this_test();
+        let cmd = child.command();
+        cmd.env("PATH", "/nonexistent")
+            .env_remove("OWN_PROCESS_LOOPBACK_ENV");
+        if required {
+            cmd.env(REQUIRED, "1");
+        } else {
+            cmd.env_remove(REQUIRED);
+        }
+        let out = child.output();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("no network namespace of its own here"),
+            "{said}"
+        );
+        assert_eq!(out.status.success(), !required, "{said}");
+    }
 }

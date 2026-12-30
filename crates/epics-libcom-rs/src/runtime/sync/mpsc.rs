@@ -30,7 +30,7 @@ use std::task::{Context, Poll, ready};
 use tokio::task::coop::poll_proceed;
 
 use super::UnlistedPriorityInheritanceMutex;
-use crate::runtime::task::park_on_interruptible;
+use crate::runtime::task::{RuntimeHandle, park_on_interruptible};
 use error::{SendError, TryRecvError, TrySendError};
 use list::{List, OWN, Taker};
 use onlookers::Line;
@@ -227,7 +227,11 @@ impl<T> UnboundedReceiver<T> {
     /// Inside an async runtime.
     #[track_caller]
     pub fn blocking_recv(&mut self) -> Option<T> {
-        block_on(self.recv())
+        may_block();
+        match self.try_recv() {
+            Err(TryRecvError::Empty) => block_on(self.recv()),
+            next => next.ok(),
+        }
     }
 
     /// Whether no message is there.
@@ -265,13 +269,23 @@ impl<T> UnboundedReceiver<T> {
 impl<T> Drop for UnboundedReceiver<T> {
     fn drop(&mut self) {
         self.close();
+        if let Some(room) = &self.taker.list().beside.room {
+            (0..self.len()).for_each(|_| room.give());
+        }
     }
 }
 
+/// Panics where tokio's own blocking calls do. Who drives a runtime has its
+/// handle, so a thread without one need not ask the lock, which costs more than
+/// a send.
 #[track_caller]
+fn may_block() {
+    if RuntimeHandle::try_current().is_ok() {
+        std::mem::forget(super::Mutex::const_new(()).blocking_lock());
+    }
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
-    // Panics where tokio's own blocking calls do.
-    drop(super::Mutex::const_new(()).blocking_lock());
     park_on_interruptible(future, || false).expect("nothing ends the wait")
 }
 
@@ -329,7 +343,15 @@ impl<T> Sender<T> {
     /// Inside an async runtime.
     #[track_caller]
     pub fn blocking_send(&self, message: T) -> Result<(), SendError<T>> {
-        block_on(self.send(message))
+        may_block();
+        let room = match self.try_reserve() {
+            Err(TrySendError::Full(())) => block_on(self.reserve()).ok(),
+            room => room.ok(),
+        };
+        match room {
+            Some(permit) => permit.send(message),
+            None => Err(SendError(message)),
+        }
     }
 
     /// Waits for room for one message.
@@ -413,8 +435,12 @@ pub struct Permit<'a, T> {
 impl<T> Permit<'_, T> {
     /// The message comes back once the receiver has ended.
     pub fn send(self, message: T) -> Result<(), SendError<T>> {
-        // The receiver gives the room back as it takes the message.
-        ManuallyDrop::new(self).sender.tx.send(message)
+        let sender = ManuallyDrop::new(self).sender;
+        // The receiver gives the room of what it took or left in the queue.
+        sender
+            .tx
+            .send(message)
+            .inspect_err(|_| sender.room().give())
     }
 }
 
@@ -462,7 +488,7 @@ impl<T> Receiver<T> {
     /// Inside an async runtime.
     #[track_caller]
     pub fn blocking_recv(&mut self) -> Option<T> {
-        block_on(self.recv())
+        self.rx.blocking_recv().inspect(|_| self.room().give())
     }
 
     /// Whether no message is there.
@@ -528,13 +554,14 @@ impl<T> std::fmt::Debug for Permit<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::mem::ManuallyDrop;
     use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
     use std::pin::pin;
     use std::rc::Rc;
     use std::sync::Mutex;
-    use std::task::{Wake, Waker};
-    use std::thread::{self, ThreadId};
+    use std::task::{RawWaker, RawWakerVTable, Wake, Waker};
+    use std::thread;
     use std::time::Instant;
 
     use fact_budget::FACT_BUDGET;
@@ -671,39 +698,39 @@ mod tests {
         assert_eq!(poll(pin!(tx.closed())), Poll::Ready(()));
     }
 
-    /// Counts the wakes that come from its own thread.
-    struct Own(ThreadId, AtomicUsize);
-
-    impl Wake for Own {
-        fn wake(self: Arc<Self>) {
-            let own = thread::current().id() == self.0;
-            self.1.fetch_add(own.into(), Ordering::Relaxed);
-        }
-    }
-
     /// Else a receiver that keeps the only CPU from its sender does so for good.
     #[test]
     fn no_poll_wakes_its_own_task() {
-        const MESSAGES: usize = if cfg!(miri) { 20 } else { 100_000 };
-        let (tx, mut rx) = unbounded_channel();
-        let (room, mut taken) = channel(1);
-        let own = Arc::new(Own(thread::current().id(), AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&own));
-        thread::scope(|s| {
-            s.spawn(move || (0..MESSAGES).for_each(|n| tx.send(n).unwrap()));
-            s.spawn(move || while taken.blocking_recv().is_some() {});
-            for n in 0..MESSAGES {
-                while poll_with(pin!(rx.recv()), &waker).is_pending() {
-                    thread::yield_now();
-                }
-                let mut send = pin!(room.send(n));
-                while poll_with(send.as_mut(), &waker).is_pending() {
-                    thread::yield_now();
-                }
+        /// What `wait` returns if `comes` is what it waits for.
+        fn once<F: Future>(wait: F, comes: impl Fn()) -> F::Output {
+            let (woken, waker) = Woken::new();
+            let clones = Clones(&waker, &comes);
+            // SAFETY: dropped before `clones`.
+            let waker = unsafe { clones.waker() };
+            let polled = poll_with(pin!(wait), &waker);
+            assert_eq!(woken.times(), 0, "it was not in the line yet");
+            match polled {
+                Poll::Ready(output) => output,
+                Poll::Pending => panic!("nobody wakes it any more"),
             }
-            drop(room);
-        });
-        assert_eq!(own.1.load(Ordering::Relaxed), 0);
+        }
+
+        let (tx, mut rx) = unbounded_channel();
+        assert_eq!(once(rx.recv(), || tx.send(1).unwrap()), Some(1));
+        let tx = Cell::new(Some(tx));
+        assert_eq!(once(rx.recv(), || drop(tx.take())), None);
+
+        let (tx, rx) = channel(1);
+        let rx = RefCell::new(rx);
+        let room = || assert_eq!(rx.borrow_mut().try_recv(), Ok(1));
+        tx.try_send(1).unwrap();
+        assert_eq!(once(tx.send(2), room), Ok(()));
+        let end = || rx.borrow_mut().close();
+        assert_eq!(once(tx.send(3), end), Err(SendError(3)));
+
+        let (tx, rx) = channel::<u8>(1);
+        let rx = Cell::new(Some(rx));
+        once(tx.closed(), || drop(rx.take()));
     }
 
     /// Uses its channel as it is woken or dropped, which a thread that holds
@@ -909,6 +936,7 @@ mod tests {
         assert_eq!(poll(without), Poll::Ready(Err(SendError(3))));
         assert_eq!(poll(pin!(tx.send(4))), Poll::Ready(Err(SendError(4))));
         assert_eq!(tx.try_send(5), Err(TrySendError::Closed(5)));
+        assert_eq!(tx.capacity(), 1);
     }
 
     #[test]
@@ -951,10 +979,45 @@ mod tests {
         assert!(tx.is_closed());
         assert_eq!(tx.try_reserve().err(), Some(TrySendError::Closed(())));
         assert_eq!(late.unwrap().send(2), Err(SendError(2)));
+        assert_eq!(tx.capacity(), 1, "the refused one's");
         assert_eq!(rx.blocking_recv(), Some(1));
         assert_eq!(rx.blocking_recv(), None);
         drop(rx);
         assert_eq!(dropped.unwrap().send(3), Err(SendError(3)));
+        assert_eq!(tx.capacity(), 3);
+    }
+
+    #[test]
+    fn what_the_receiver_leaves_in_the_queue_takes_no_room() {
+        for (queued, closes_first) in (0..=3).flat_map(|n| [(n, false), (n, true)]) {
+            let (tx, mut rx) = channel(3);
+            (0..queued).for_each(|n| tx.try_send(n).unwrap());
+            if closes_first {
+                rx.close();
+                assert_eq!(tx.capacity(), 3 - queued, "it may still take them");
+            }
+            drop(rx);
+            assert_eq!(tx.capacity(), 3);
+        }
+    }
+
+    /// Given up before it has room, with it, and after the end; or refused.
+    #[test]
+    fn a_send_that_waits_at_the_receivers_end_takes_no_room() {
+        let (tx, mut rx) = channel(2);
+        (0..2).for_each(|n| tx.try_send(n).unwrap());
+        let mut sends: Vec<_> = (2..7).map(|n| Box::pin(tx.send(n))).collect();
+        for send in &mut sends {
+            assert!(poll(send.as_mut()).is_pending());
+        }
+        drop(sends.remove(3));
+        (0..2).for_each(|n| assert_eq!(rx.try_recv(), Ok(n)));
+        drop(sends.remove(0));
+        drop(rx);
+        drop(sends.remove(0));
+        assert_eq!(poll(sends[0].as_mut()), Poll::Ready(Err(SendError(4))));
+        drop(sends);
+        assert_eq!(tx.capacity(), 2);
     }
 
     #[test]
@@ -989,6 +1052,375 @@ mod tests {
             s.spawn(|| block_on(closed.closed()));
             drop(rx);
         });
+    }
+
+    /// Has `.1` done before it is cloned, which is between the look of who is
+    /// about to wait and their place in the line.
+    struct Clones<'a>(&'a Waker, &'a dyn Fn());
+
+    impl Clones<'_> {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(Self::clone, Self::wake, Self::wake, |_| ());
+
+        /// # Safety
+        ///
+        /// It is a borrow of `self`; its clones are not.
+        unsafe fn waker(&self) -> Waker {
+            unsafe { Waker::new(std::ptr::from_ref(self).cast(), &Self::VTABLE) }
+        }
+
+        fn clone(this: *const ()) -> RawWaker {
+            // SAFETY: from `waker`.
+            let Self(waker, before) = unsafe { &*this.cast::<Self>() };
+            before();
+            let clone = ManuallyDrop::new(Waker::clone(waker));
+            RawWaker::new(clone.data(), clone.vtable())
+        }
+
+        fn wake(this: *const ()) {
+            // SAFETY: from `waker`.
+            unsafe { &*this.cast::<Self>() }.0.wake_by_ref();
+        }
+    }
+
+    /// When a blocking call's end comes.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Comes {
+        Before,
+        /// After the look that finds nothing, before the one of the wait.
+        BetweenTheLooks,
+        /// Between that one and the place in the line.
+        BeforeItWaits,
+        BeforeItSleeps,
+        InItsSleep,
+    }
+
+    impl Comes {
+        const ALL: [Self; 5] = [
+            Self::Before,
+            Self::BetweenTheLooks,
+            Self::BeforeItWaits,
+            Self::BeforeItSleeps,
+            Self::InItsSleep,
+        ];
+
+        /// What the wait of a blocking call returns when `end` comes at this
+        /// point of it.
+        fn within<F: Future>(self, wait: F, end: impl FnOnce()) -> F::Output {
+            let (mut wait, end) = (pin!(wait), Cell::new(Some(end)));
+            let comes = |now| {
+                if self == now
+                    && let Some(end) = end.take()
+                {
+                    end();
+                }
+            };
+            comes(Self::BetweenTheLooks);
+            let mut wake_is_left = true;
+            let ended = block_on(poll_fn(|cx| {
+                // The thread's last wait leaves one to this, which would hide
+                // that one is lost.
+                if std::mem::take(&mut wake_is_left) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let clones = Clones(cx.waker(), &|| comes(Self::BeforeItWaits));
+                // SAFETY: dropped before `clones`.
+                let waker = unsafe { clones.waker() };
+                let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
+                drop(waker);
+                if polled.is_pending() {
+                    comes(Self::BeforeItSleeps);
+                }
+                polled
+            }));
+            assert!(end.take().is_none(), "it never came to {self:?}");
+            ended
+        }
+    }
+
+    /// What `blocks` returns on a thread of its own, with `end` done once it
+    /// `waits`.
+    fn while_it_waits<R: Send>(
+        blocks: impl FnOnce() -> R + Send,
+        waits: impl Fn() -> bool,
+        end: impl FnOnce(),
+    ) -> R {
+        thread::scope(|s| {
+            let blocked = s.spawn(blocks);
+            while !waits() {
+                assert!(!blocked.is_finished(), "it has nothing to wait for");
+                thread::yield_now();
+            }
+            end();
+            blocked.join().unwrap()
+        })
+    }
+
+    fn panics_with(held: impl Send + 'static) {
+        let panics = move || {
+            let _held = held;
+            panic!("the other end's");
+        };
+        assert!(thread::spawn(panics).join().is_err());
+    }
+
+    /// There is no other end: none of these calls takes a time limit.
+    #[test]
+    fn a_blocking_send_ends_with_room_or_with_the_receiver() {
+        type End = fn(&mut Option<Receiver<u8>>);
+        let ends: [(End, bool); 5] = [
+            (
+                |rx| assert_eq!(rx.as_mut().unwrap().try_recv(), Ok(1)),
+                true,
+            ),
+            (
+                |rx| assert_eq!(rx.as_mut().unwrap().blocking_recv(), Some(1)),
+                true,
+            ),
+            (|rx| rx.as_mut().unwrap().close(), false),
+            (|rx| *rx = None, false),
+            (|rx| panics_with(rx.take()), false),
+        ];
+        for (at, (end, room)) in ends.into_iter().enumerate() {
+            for comes in Comes::ALL {
+                let (tx, rx) = channel(1);
+                tx.try_send(1).unwrap();
+                let mut rx = Some(rx);
+                let was = match comes {
+                    Comes::Before => {
+                        end(&mut rx);
+                        tx.blocking_send(2)
+                    }
+                    Comes::InItsSleep => {
+                        let waits = || tx.room().waiting() == 1;
+                        while_it_waits(|| tx.blocking_send(2), waits, || end(&mut rx))
+                    }
+                    _ => comes.within(tx.send(2), || end(&mut rx)),
+                };
+                let case = format!("end {at}, {comes:?}");
+                assert_eq!(was, if room { Ok(()) } else { Err(SendError(2)) }, "{case}");
+                assert_eq!(tx.room().waiting(), 0, "{case}");
+                if room {
+                    assert_eq!(rx.unwrap().try_recv(), Ok(2), "{case}");
+                    assert_eq!(tx.capacity(), 1, "{case}");
+                }
+            }
+        }
+    }
+
+    /// One of the two kinds of channel.
+    struct Kind<S, R> {
+        channel: fn() -> (S, R),
+        send: fn(&S),
+        blocking_recv: fn(&mut R) -> Option<u8>,
+        poll_recv: fn(&mut R, &mut Context<'_>) -> Poll<Option<u8>>,
+        is_waited_for: fn(&S) -> bool,
+    }
+
+    /// As with the sends, there is no other end.
+    #[test]
+    fn a_blocking_receive_ends_with_a_message_or_with_the_last_sender() {
+        fn ends<S: Send + Sync + 'static, R: Send>(of: Kind<S, R>) {
+            type End<S> = fn(&mut Option<S>, fn(&S));
+            let ends: [(End<S>, bool); 3] = [
+                (|tx, send| send(tx.as_ref().unwrap()), true),
+                (|tx, _| *tx = None, false),
+                (|tx, _| panics_with(tx.take()), false),
+            ];
+            for (at, (end, message)) in ends.into_iter().enumerate() {
+                for comes in Comes::ALL {
+                    let (tx, mut rx) = (of.channel)();
+                    let tx = Mutex::new(Some(tx));
+                    let end = || end(&mut tx.lock().unwrap(), of.send);
+                    let was = match comes {
+                        Comes::Before => {
+                            end();
+                            (of.blocking_recv)(&mut rx)
+                        }
+                        Comes::InItsSleep => {
+                            let waits = || (of.is_waited_for)(tx.lock().unwrap().as_ref().unwrap());
+                            while_it_waits(|| (of.blocking_recv)(&mut rx), waits, end)
+                        }
+                        _ => comes.within(poll_fn(|cx| (of.poll_recv)(&mut rx, cx)), end),
+                    };
+                    let case = format!("end {at}, {comes:?}");
+                    assert_eq!(was, message.then_some(1), "{case}");
+                    drop(tx);
+                    assert_eq!((of.blocking_recv)(&mut rx), None, "{case}");
+                }
+            }
+        }
+
+        ends(Kind {
+            channel: unbounded_channel,
+            send: |tx| tx.send(1).unwrap(),
+            blocking_recv: UnboundedReceiver::blocking_recv,
+            poll_recv: UnboundedReceiver::poll_recv,
+            is_waited_for: |tx| tx.list.is_waited_for(),
+        });
+        ends(Kind {
+            channel: || channel(1),
+            send: |tx| tx.blocking_send(1).unwrap(),
+            blocking_recv: Receiver::blocking_recv,
+            poll_recv: Receiver::poll_recv,
+            is_waited_for: |tx| tx.tx.list.is_waited_for(),
+        });
+    }
+
+    #[test]
+    fn a_closed_receiver_that_blocks_takes_what_is_left() {
+        let (tx, mut rx) = channel(2);
+        (1..3).for_each(|n| tx.blocking_send(n).unwrap());
+        rx.close();
+        let left: [_; 3] = std::array::from_fn(|_| rx.blocking_recv());
+        assert_eq!(left, [Some(1), Some(2), None]);
+        assert_eq!(tx.blocking_send(3), Err(SendError(3)));
+    }
+
+    #[test]
+    fn a_blocking_send_does_not_pass_one_that_waits() {
+        let (tx, mut rx) = channel(1);
+        tx.try_send(1).unwrap();
+        let mut first = pin!(tx.send(2));
+        assert!(poll(first.as_mut()).is_pending());
+        let waits = || tx.room().waiting() == 2;
+        let was = while_it_waits(
+            || tx.blocking_send(3),
+            waits,
+            || {
+                assert_eq!(rx.try_recv(), Ok(1));
+                assert_eq!(rx.try_recv(), Err(TryRecvError::Empty), "it passes");
+                assert_eq!(poll(first.as_mut()), Poll::Ready(Ok(())));
+                assert_eq!(rx.try_recv(), Ok(2));
+            },
+        );
+        assert_eq!((was, rx.try_recv()), (Ok(()), Ok(3)));
+    }
+
+    /// With room for one message both ends wait over and over, and a sender for
+    /// its answer each time.
+    #[test]
+    fn blocking_calls_on_their_threads_miss_no_wake() {
+        const MESSAGES: usize = if cfg!(miri) { 32 } else { 100_000 };
+        for senders in [1, 8] {
+            let (tx, mut rx) = channel(1);
+            let (ask, mut asked) = unbounded_channel();
+            let (answers, waiting): (Vec<_>, Vec<_>) = (0..senders).map(|_| channel(1)).unzip();
+            thread::scope(|s| {
+                for (at, mut answer) in waiting.into_iter().enumerate() {
+                    let (tx, ask) = (tx.clone(), ask.clone());
+                    s.spawn(move || {
+                        for n in 0..MESSAGES / senders {
+                            tx.blocking_send(n).unwrap();
+                        }
+                        drop(tx);
+                        for n in 0..MESSAGES / senders {
+                            ask.send((at, n)).unwrap();
+                            assert_eq!(answer.blocking_recv(), Some(n));
+                        }
+                    });
+                }
+                drop((tx, ask));
+                let mut sum = 0;
+                while let Some(n) = rx.blocking_recv() {
+                    sum += n;
+                }
+                let each = MESSAGES / senders;
+                assert_eq!(sum, senders * (each * (each - 1) / 2));
+                while let Some((at, n)) = asked.blocking_recv() {
+                    answers[at].blocking_send(n).unwrap();
+                }
+            });
+        }
+    }
+
+    /// A waker that counts how many of it there are and how often it wakes.
+    #[test]
+    fn who_blocks_registers_once_and_is_woken_once() {
+        struct Hands(Waker, AtomicUsize);
+        impl Wake for Hands {
+            fn wake(self: Arc<Self>) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.wake_by_ref();
+            }
+        }
+        /// Blocks on `future`, and says how often the thread was woken.
+        fn counted<F: Future>(future: F, then: impl FnOnce()) -> (F::Output, usize) {
+            let (mut future, mut then, mut hands) = (pin!(future), Some(then), None);
+            let out = block_on(poll_fn(|cx| {
+                let hands = hands.get_or_insert_with(|| {
+                    Arc::new(Hands(cx.waker().clone(), AtomicUsize::new(0)))
+                });
+                let waker = Waker::from(Arc::clone(hands));
+                let polled = future.as_mut().poll(&mut Context::from_waker(&waker));
+                drop(waker);
+                if polled.is_pending() {
+                    assert_eq!(Arc::strong_count(hands), 2, "registered once");
+                    then.take().into_iter().for_each(|then| then());
+                }
+                polled
+            }));
+            let hands = hands.unwrap();
+            assert_eq!(Arc::strong_count(&hands), 1, "nothing is left behind");
+            (out, hands.1.load(Ordering::Relaxed))
+        }
+
+        let (tx, mut rx) = channel(1);
+        tx.try_send(1).unwrap();
+        let sent = counted(tx.send(2), || assert_eq!(rx.try_recv(), Ok(1)));
+        assert_eq!(sent, (Ok(()), 1));
+        assert_eq!(rx.try_recv(), Ok(2));
+        let came = counted(rx.recv(), || tx.try_send(3).unwrap());
+        assert_eq!(came, (Some(3), 1));
+        let ended = counted(rx.recv(), || drop(tx));
+        assert_eq!(ended, (None, 1));
+    }
+
+    /// As tokio's calls do, and also where they need not wait; a thread that
+    /// only has a runtime's handle may.
+    #[test]
+    fn a_blocking_call_inside_a_runtime_panics() {
+        let calls: [fn(); 6] = [
+            || assert_eq!(channel(1).0.blocking_send(1), Ok(())),
+            || {
+                let (tx, _rx) = channel(1);
+                tx.try_send(1).unwrap();
+                tx.blocking_send(1).unwrap();
+            },
+            || assert_eq!(channel::<u8>(1).1.blocking_recv(), None),
+            || {
+                let (tx, mut rx) = channel(1);
+                tx.try_send(1).unwrap();
+                rx.blocking_recv();
+            },
+            || assert_eq!(unbounded_channel::<u8>().1.blocking_recv(), None),
+            || {
+                let (tx, mut rx) = unbounded_channel();
+                tx.send(1).unwrap();
+                rx.blocking_recv();
+            },
+        ];
+        // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the
+        // exec-backend suite; it is tokio's runtime that is asked about.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (at, call) in calls.into_iter().enumerate() {
+            let inside = runtime.block_on(async { catch_unwind(call) });
+            let Err(why) = inside else {
+                panic!("call {at} went through");
+            };
+            let why = why.downcast::<String>().unwrap();
+            assert!(
+                why.contains("Cannot block the current thread"),
+                "{at}: {why}"
+            );
+        }
+        let _handle = runtime.enter();
+        let (tx, mut rx) = channel(1);
+        tx.blocking_send(1).unwrap();
+        assert_eq!(rx.blocking_recv(), Some(1));
     }
 
     /// Can fail only where reads are done out of turn: on ARM, or under Miri.

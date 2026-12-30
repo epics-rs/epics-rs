@@ -8,6 +8,7 @@ mod common;
 
 mod a_link_the_record_stores_moves_its_lock_set;
 mod dbstatic_dumps_match_oracle;
+mod delay_do_behind_a_cut_line;
 mod delay_do_settings_req_resolves;
 mod dtyp_menu_follows_device_registration_order;
 mod e2e_tests;
@@ -26,6 +27,7 @@ mod epid_secondary_monitor_mask;
 mod epid_tests;
 mod epid_waits_for_its_trigger;
 mod fast_epid_db_runs_the_loop;
+mod femto_beside_another_ioc;
 mod integration_tests;
 mod nomod_fields_refused_by_the_gate;
 mod one_declaration_per_record_type;

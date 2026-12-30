@@ -3,7 +3,7 @@
 #![cfg(tokio_backend)]
 
 use fact_budget::FACT_BUDGET;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -45,23 +45,20 @@ fn said_until(
     let text = |name: &str| std::fs::read_to_string(path(name)).unwrap();
     std::fs::write(path("x.db"), "record(ai, \"X\") {}\n").unwrap();
     let repeater = named_port::HeldPort::udp();
-    let mut ioc = Killed(
-        own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
-            .args(["--port", "0"])
-            .args(args)
-            .arg("-d")
-            .arg(path("x.db"))
-            .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
-            .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
-            .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
-            .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
-            .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(std::fs::File::create(path("out")).unwrap())
-            .stderr(std::fs::File::create(path("err")).unwrap())
-            .spawn()
-            .unwrap(),
-    );
+    let mut ioc = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
+    ioc.args(["--port", "0"])
+        .args(args)
+        .arg("-d")
+        .arg(path("x.db"))
+        .env("EPICS_CA_REPEATER_PORT", repeater.port.to_string())
+        .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
+        .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+        .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(path("out")).unwrap())
+        .stderr(std::fs::File::create(path("err")).unwrap());
+    let mut ioc = Killed(own_process::between_spawns(|| ioc.spawn()).unwrap());
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     let port = loop {
         let err = text("err");
@@ -87,16 +84,23 @@ fn said_until(
     }
 }
 
-/// Sends `bytes` and reads until the server closes.
-fn refused(port: u16, bytes: &[u8]) {
-    let mut circuit = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    circuit.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-    circuit.write_all(bytes).unwrap();
-    let mut rest = Vec::new();
-    match circuit.read_to_end(&mut rest) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
-        Err(e) => panic!("the server keeps the circuit: {e}"),
+/// The address, none of `known`, of a client that sends `bytes` and is refused. The
+/// port of a client that is gone may come again, so it is held then.
+pub(crate) fn refused(port: u16, bytes: &[u8], known: &[String]) -> std::io::Result<String> {
+    let mut held = Vec::new();
+    let (mut circuit, address) = loop {
+        let circuit = TcpStream::connect(("127.0.0.1", port))?;
+        let address = circuit.local_addr()?.to_string();
+        if !known.contains(&address) {
+            break (circuit, address);
+        }
+        held.push(circuit);
+    };
+    circuit.set_read_timeout(Some(FACT_BUDGET))?;
+    circuit.write_all(bytes)?;
+    match circuit.read_to_end(&mut Vec::new()) {
+        Err(e) if e.kind() != ErrorKind::ConnectionReset => Err(e),
+        _ => Ok(address),
     }
 }
 
@@ -127,7 +131,9 @@ fn a_warning_is_on_stderr_and_a_client_that_only_leaves_is_not() {
         "{}",
         warned.err
     );
-    assert_eq!(without_ports(&rest.concat()), without_ports(&quiet.err));
+    let [rest, quiet_err] =
+        [&rest.concat(), &quiet.err].map(|err| own_process::without_exit_waits(err));
+    assert_eq!(without_ports(&rest), without_ports(&quiet_err));
     assert_eq!(warned.out, quiet.out);
     for level in ["INFO", "WARN", "ERROR"] {
         assert!(!quiet.err.contains(level), "{}", quiet.err);
@@ -260,7 +266,8 @@ pub(crate) const BAD_VERSION: [u8; 16] = [0, 0, 0, 0, 0, 100, 0, 13, 0, 0, 0, 0,
 fn a_flood_of_bad_clients_ends_at_a_line_a_second() {
     let started = Instant::now();
     let said = said(&[], &[], |port| {
-        (0..300).for_each(|_| refused(port, &BAD_VERSION));
+        let mut known = Vec::new();
+        (0..300).for_each(|_| known.push(refused(port, &BAD_VERSION, &known).unwrap()));
     });
     assert_flood(&said, "VERSION priority 100", 300, started.elapsed());
 }
@@ -277,17 +284,17 @@ fn a_flood_of_failed_tls_handshakes_ends_at_a_line_a_second() {
     };
     let cert = file("cert.pem", made.cert.pem());
     let key = file("key.pem", made.key_pair.serialize_pem());
-    let mut probe = None;
+    let mut known = Vec::new();
     let started = Instant::now();
     let said = said(&["--tls-cert", &cert, "--tls-key", &key], &[], |port| {
         let circuit = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        probe = Some(circuit.local_addr().unwrap());
+        known.push(circuit.local_addr().unwrap().to_string());
         drop(circuit);
-        (0..300).for_each(|_| refused(port, &[0; 16]));
+        (0..300).for_each(|_| known.push(refused(port, &[0; 16], &known).unwrap()));
     });
     assert_flood(&said, "TLS handshake failed", 300, started.elapsed());
-    let probe = probe.unwrap().to_string();
-    assert!(!said.err.contains(&probe), "a probe is told: {}", said.err);
+    let probe = &known[0];
+    assert!(!said.err.contains(probe), "a probe is told: {}", said.err);
 }
 
 /// Of `count` failures the first 200 are said, each on one line, then at most

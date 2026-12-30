@@ -161,7 +161,6 @@ tokio = { version = "1", default-features = false, features = [
     "io-util",
     "io-std",
     "fs",
-    "parking_lot",
 ] }
 
 # getpwnam_r / getgrouplist / getgrgid_r for auth::plain::osd_get_roles,

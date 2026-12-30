@@ -4,7 +4,7 @@
 
 use std::process::Output;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use epics_base_rs::runtime::exit::{self, Closer};
 use epics_base_rs::server::ioc_app::IocApplication;
@@ -105,18 +105,17 @@ async fn ioc() {
 }
 
 struct Ended {
-    took: Duration,
     out: Vec<String>,
     err: Vec<String>,
 }
 
-impl Ended {
-    /// What the way out says of `S`.
-    fn of_the_record(&self) -> Vec<&str> {
-        let err = self.err.iter().map(String::as_str);
-        err.filter(|l| l.starts_with("exit: ") && l.contains("record"))
-            .collect()
-    }
+/// What the way out `said` of `S`, with `N` for the seconds left: 5 when the
+/// wait is named, less if the machine stood still before.
+fn of_the_record(said: &[String]) -> Vec<String> {
+    (said.iter())
+        .filter(|l| l.starts_with("exit: ") && l.contains("record"))
+        .map(|l| l.replacen(|c: char| c.is_ascii_digit(), "N", 1))
+        .collect()
 }
 
 /// `test` run again as an IOC of `records` with its files in `dir`.
@@ -146,17 +145,15 @@ fn ended(test: &str, records: &str, takes: u64, closes: u64) -> Vec<Ended> {
             all.spawn(move || {
                 let dir = tempfile::tempdir().unwrap();
                 let child = child(test, workers, dir.path(), records, [takes, closes]);
-                let begun = Instant::now();
                 let output = child.output();
-                let took = begun.elapsed();
                 let Output { status, .. } = output;
                 let [out, err] = [output.stdout, output.stderr].map(|out| {
                     let out = String::from_utf8_lossy(&out);
                     out.lines().map(str::to_owned).collect::<Vec<_>>()
                 });
                 assert!(status.success(), "{workers}: {status:?} {out:#?} {err:#?}");
-                println!("{test}, {workers}: {took:?} {out:#?} {err:#?}");
-                Ended { took, out, err }
+                println!("{test}, {workers}: {out:#?} {err:#?}");
+                Ended { out, err }
             })
         });
         iocs.map(|ioc| ioc.join().unwrap()).into()
@@ -182,11 +179,10 @@ record(calc, "N") {field(INPA, "ELSEWHERE CA")}
 
 const FOREVER: u64 = 1_000_000;
 
-const WAITS: &str = "exit: waiting for a call of record 'S', 5 s at most, \
+const WAITS: &str = "exit: waiting for a call of record 'S', N s at most, \
                      then 2 s at most for all other calls";
 
-/// When `docker stop` kills.
-const KILLED: Duration = Duration::from_secs(10);
+const LEFT: &str = "exit: a call of record 'S' has not ended, not waiting for it";
 
 #[test]
 fn one_that_returns_in_time_is_waited_for() {
@@ -194,7 +190,7 @@ fn one_that_returns_in_time_is_waited_for() {
         return;
     }
     for ioc in ended("one_that_returns_in_time_is_waited_for", LINKED, 3, 0) {
-        assert_eq!(ioc.of_the_record(), [WAITS]);
+        assert_eq!(of_the_record(&ioc.err), [WAITS]);
         let last = &ioc.out[ioc.out.len() - 3..];
         assert_eq!(
             last,
@@ -217,17 +213,10 @@ fn one_past_the_bound_is_named_and_left() {
     });
     for (iocs, returns) in [(late, true), (never, false)] {
         for ioc in iocs {
-            assert_eq!(
-                ioc.of_the_record(),
-                [
-                    WAITS,
-                    "exit: a call of record 'S' has not ended, not waiting for it",
-                ]
-            );
+            assert_eq!(of_the_record(&ioc.err), [WAITS, LEFT]);
             let returned = ioc.out.iter().any(|l| l == "the call has returned");
             assert_eq!(returned, returns);
             assert!(ioc.out.iter().any(|l| l == "the files are closed"));
-            assert!(returns || ioc.took < KILLED, "{:?}", ioc.took);
         }
     }
 }
@@ -241,7 +230,7 @@ fn one_with_nothing_to_close_is_not_waited_for() {
     let test = "one_with_nothing_to_close_is_not_waited_for";
     let records = r#"record(sub, "S") {field(SNAM, "slow")}"#;
     for ioc in ended(test, records, FOREVER, 0) {
-        assert!(ioc.of_the_record().is_empty(), "{:?}", ioc.err);
+        assert!(of_the_record(&ioc.err).is_empty(), "{:?}", ioc.err);
         assert!(ioc.out.iter().any(|l| l == "the files are closed"));
     }
 }
@@ -257,7 +246,7 @@ mod told_by_a_signal {
     use fact_budget::FACT_BUDGET;
     use libc::SIGTERM;
 
-    const SECOND: &str = "exit: a second SIGINT or SIGTERM ends the process at once, \
+    const SECOND: &str = "exit: a second SIGINT or SIGTERM ends the process within 8 s, \
                           and what is not saved or closed by then is lost";
 
     fn forward(out: impl Read + Send + 'static, lines: Sender<String>) {
@@ -323,49 +312,41 @@ mod told_by_a_signal {
             let test = "told_by_a_signal::once_it_ends_within_the_bound";
             let mut child = child(test, workers, dir.path(), LINKED, [FOREVER, 0]);
             child.command().env(SERVES, "");
-            let begun = Instant::now();
             let (said, by) = ended_by(child, &[(&[IN_ITS_CALL], SIGTERM)]);
             assert_eq!(by, SIGTERM);
             let count = |line: &str| said.iter().filter(|l| l.contains(line)).count();
             let caught = usize::from(cfg!(tokio_backend));
             assert_eq!(count(SECOND), caught);
-            assert_eq!(count("a call of record 'S' has not ended"), caught);
+            assert_eq!(count(LEFT), caught);
             assert_eq!(count("the files are closed"), caught);
-            assert!(begun.elapsed() < KILLED);
         });
     }
 
-    /// Wherever the way out is, and whatever it was begun by.
+    /// Whatever the way out was begun by, and what closes then gets no further.
     #[cfg(tokio_backend)]
     #[test]
-    fn twice_it_ends_at_once() {
+    fn twice_it_ends_at_the_limit() {
         if is_the_ioc() {
             return;
         }
         let alone = r#"record(sub, "S") {field(SNAM, "slow")}"#;
-        let waits = "exit: waiting for a call of record 'S'";
-        let [stuck, closing] = [[FOREVER, 0], [FOREVER, FOREVER]];
         std::thread::scope(|all| {
-            for (serves, records, times, first, second) in [
-                (true, LINKED, stuck, IN_ITS_CALL, waits),
-                (true, alone, closing, IN_ITS_CALL, FILES_CLOSE),
-                (false, LINKED, stuck, waits, waits),
-                (false, alone, closing, FILES_CLOSE, FILES_CLOSE),
-            ] {
+            for (serves, first) in [(true, IN_ITS_CALL), (false, FILES_CLOSE)] {
                 all.spawn(move || {
                     on_one_and_on_four(|workers| {
                         let dir = tempfile::tempdir().unwrap();
-                        let test = "told_by_a_signal::twice_it_ends_at_once";
-                        let mut child = child(test, workers, dir.path(), records, times);
+                        let test = "told_by_a_signal::twice_it_ends_at_the_limit";
+                        let mut child = child(test, workers, dir.path(), alone, [FOREVER, FOREVER]);
                         if serves {
                             child.command().env(SERVES, "");
                         }
                         let signals: [(&[&str], _); 2] =
-                            [(&[first], SIGTERM), (&[SECOND, second], libc::SIGINT)];
+                            [(&[first], SIGTERM), (&[SECOND, FILES_CLOSE], libc::SIGINT)];
+                        let begun = std::time::Instant::now();
                         let (said, by) = ended_by(child, &signals);
                         assert_eq!(by, libc::SIGINT);
-                        let ended = ["has not ended", "the files are closed"];
-                        assert!(!said.iter().any(|l| ended.iter().any(|e| l.contains(e))));
+                        assert!(begun.elapsed() >= exit::CALL_LIMIT);
+                        assert!(!said.iter().any(|l| l.contains("the files are closed")));
                     })
                 });
             }

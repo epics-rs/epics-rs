@@ -17,8 +17,8 @@ use std::sync::{Arc, LazyLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 use tracing::debug;
 
 #[cfg(target_os = "linux")]
@@ -1174,6 +1174,12 @@ pub struct SearchListener {
 /// `None` once one of them has let go of it.
 type SearchHold = Arc<Mutex<Option<Listener>>>;
 
+/// Answers the SEARCHes of a [`SearchListener`] from its collector's socket.
+#[derive(Clone)]
+pub(crate) struct SearchAnswers {
+    hold: SearchHold,
+}
+
 /// The last listener of a collector closes its socket, and does so inside
 /// the lock, so that whoever finds `hold` empty finds the port free too.
 fn let_go(hold: &SearchHold) {
@@ -1213,6 +1219,14 @@ impl SearchListener {
         self.rx.len()
     }
 
+    pub(crate) fn answers(&self) -> SearchAnswers {
+        SearchAnswers {
+            hold: Arc::clone(&self.hold),
+        }
+    }
+}
+
+impl SearchAnswers {
     /// Answer a SEARCH from the collector's socket, as pvxs's
     /// `UDPManager::Search::reply` does, leaving from the first of `from`
     /// the host still has where Linux lets it be named
@@ -1276,7 +1290,9 @@ impl SearchListener {
             Err(unsent.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
         }
     }
+}
 
+impl SearchListener {
     /// A [`SearchStop`] for this listener.
     pub fn stop(&self) -> SearchStop {
         SearchStop {
@@ -2836,6 +2852,7 @@ pub(crate) mod tests {
         use crate::config::Endpoint;
         use crate::config::env::{IgnoreList, seed_env_overrides};
         use crate::server_native::driver::DRIVER_ENV;
+        use crate::server_native::kept_search::Kept;
         use crate::server_native::report::ServerReport;
         use crate::server_native::search::Claims;
         use crate::server_native::search_engine::{
@@ -2885,6 +2902,7 @@ pub(crate) mod tests {
                         &search,
                         &mut IgnoreList::new(Vec::new()),
                         Some(&replier()),
+                        &Kept::default(),
                     );
                 }
                 while let Ok(n) = client.recv(&mut buf) {
@@ -3016,6 +3034,7 @@ pub(crate) mod tests {
                         &search,
                         &mut IgnoreList::new(Vec::new()),
                         Some(&replier),
+                        &Kept::default(),
                     );
                 }
                 while let Ok((n, from)) = client.recv_from(&mut buf) {
@@ -3064,6 +3083,7 @@ pub(crate) mod tests {
                             &search,
                             &mut IgnoreList::new(Vec::new()),
                             Some(replier),
+                            &Kept::default(),
                         );
                     }
                 }
@@ -3354,16 +3374,20 @@ pub(crate) mod tests {
 
         /// `s0` and `c0` made anew, `s0` under the index it has, and `more`.
         fn remake_dual_link(more: &str) {
-            let index = on(SERVER, "s0", 0).scope_id();
+            remake_dual(0, more);
+        }
+
+        fn remake_dual(n: usize, more: &str) {
+            let index = on(SERVER, &format!("s{n}"), 0).scope_id();
             test_netns::ip(&format!(
-                "link del s0\n\
-                 link add s0 index {index} type veth peer name c0\n\
-                 link set s0 addrgenmode none up\n\
-                 link set c0 addrgenmode none up\n\
-                 addr add {SERVER}/64 dev s0 nodad\n\
-                 addr add {CLIENT}/64 dev c0 nodad\n"
+                "link del s{n}\n\
+                 link add s{n} index {index} type veth peer name c{n}\n\
+                 link set s{n} addrgenmode none up\n\
+                 link set c{n} addrgenmode none up\n\
+                 addr add {SERVER}/64 dev s{n} nodad\n\
+                 addr add {CLIENT}/64 dev c{n} nodad\n"
             ));
-            dual(0, more);
+            dual(n, more);
         }
 
         /// Both groups' routes, by `s{n}` alone.
@@ -3462,6 +3486,107 @@ pub(crate) mod tests {
                 for (listener, (client, to)) in listeners.iter_mut().zip(&clients) {
                     answer_to(listener, client, *to, 1);
                 }
+            }
+        }
+
+        /// The same, for each way a membership names its interface, and where
+        /// the host allows no source filter.
+        #[test]
+        fn a_membership_is_in_use_until_its_interface_is_remade() {
+            if !test_netns::enter() {
+                return;
+            }
+            // Each of another group: an interface takes one for all its sockets.
+            let [by_route, by_index]: [Ipv6Addr; 2] =
+                ["ff02::4243", LINK_GROUP].map(|group| group.parse().expect("a group"));
+            let route = format!("route replace {by_route}/128 dev s0 table local metric 1\n");
+            dual_link(&route);
+            let index = on(SERVER, "s0", 0).scope_id();
+            let v4 = |n| Ipv4Addr::new(239, 255, 42, n);
+            let iface = Ipv4Addr::new(10, 1, 0, 2);
+            let held = [
+                Membership::V4OnIndex {
+                    group: v4(1),
+                    index,
+                },
+                Membership::V4OnAddr {
+                    group: v4(2),
+                    iface,
+                },
+                Membership::V6 {
+                    group: by_index,
+                    index,
+                },
+                Membership::V6 {
+                    group: by_route,
+                    index: 0,
+                },
+            ];
+            let held = held.map(|at| {
+                let socket = match at.group() {
+                    IpAddr::V4(_) => CollectorUdpSocket::bind_v4(0),
+                    IpAddr::V6(_) => CollectorUdpSocket::bind_v6(0),
+                };
+                (socket.expect("a collector binds"), at)
+            });
+            let joined = || {
+                held.each_ref()
+                    .map(|(s, at)| s.join(*at).map_err(|e| e.kind()))
+            };
+            let in_use = [Err(io::ErrorKind::AddrInUse); 4];
+            assert_eq!(joined(), [Ok(()); 4]);
+            for sources in ["10", "0"] {
+                std::fs::write("/proc/sys/net/ipv4/igmp_max_msf", sources).expect("igmp_max_msf");
+                assert_eq!(joined(), in_use, "a filter of {sources}");
+                remake_dual_link(&route);
+                assert_eq!(joined(), [Ok(()); 4], "a filter of {sources}");
+                assert_eq!(joined(), in_use, "a filter of {sources}");
+            }
+            let filters = std::fs::read_to_string("/proc/thread-self/net/mcfilter");
+            let filters = filters.expect("the kernel's table of filters");
+            assert_eq!(filters.lines().count(), 1, "from every source: {filters}");
+            test_netns::ip("link del s0\n");
+            let gone = joined();
+            assert!(gone.iter().all(|j| j.is_err()), "{gone:?}");
+            assert!(gone.iter().all(|j| *j != in_use[0]), "{gone:?}");
+        }
+
+        /// Of a group lost on two interfaces, a join that names none by its
+        /// index can find the other one lost first.
+        #[test]
+        fn a_group_lost_on_two_interfaces_is_joined_where_it_is_asked_for() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link("");
+            test_netns::link(1);
+            dual(1, &dual_route(1));
+            let by_address = |n: u8| Membership::V4OnAddr {
+                group: SITE_GROUP.parse().expect("a group"),
+                iface: Ipv4Addr::new(10, n + 1, 0, 2),
+            };
+            let v6 = |index| Membership::V6 {
+                group: LINK_GROUP.parse().expect("a group"),
+                index,
+            };
+            let on_s0 = v6(on(SERVER, "s0", 0).scope_id());
+            for asked in [
+                [by_address(0), by_address(1)],
+                [by_address(1), by_address(0)],
+                [v6(0), on_s0],
+            ] {
+                let socket = match asked[0].group() {
+                    IpAddr::V4(_) => CollectorUdpSocket::bind_v4(0),
+                    IpAddr::V6(_) => CollectorUdpSocket::bind_v6(0),
+                };
+                let socket = socket.expect("a collector binds");
+                let joined = || asked.map(|at| socket.join(at).map_err(|e| e.kind()));
+                assert_eq!(joined(), [Ok(()); 2], "{asked:?}");
+                remake_dual_link("");
+                remake_dual(1, &dual_route(1));
+                assert_eq!(joined(), [Ok(()); 2], "{asked:?}");
+                let in_use = [Err(io::ErrorKind::AddrInUse); 2];
+                assert_eq!(joined(), in_use, "{asked:?}");
             }
         }
 
@@ -4162,7 +4287,10 @@ pub(crate) mod tests {
                     ips: vec![ip.parse().expect("an address")],
                     ifindex: on(SERVER, "s0", 0).scope_id(),
                 };
-                listener.reply(&[7; 8], dest, &from).expect("a route by s1");
+                listener
+                    .answers()
+                    .reply(&[7; 8], dest, &from)
+                    .expect("a route by s1");
                 let refused = &collector_of(&listener).doubts.refused;
                 assert!(!refused.load(Ordering::Acquire), "from {ip}");
             }
@@ -4435,11 +4563,13 @@ pub(crate) mod tests {
         let mut buf = [0u8; 8];
         let pinned = Ipv4Addr::new(127, 0, 0, 2);
         listener
+            .answers()
             .reply(b"pinned", to, &pinned.into())
             .expect("a pinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the pinned reply");
         assert_eq!((&buf[..n], from.ip()), (&b"pinned"[..], IpAddr::V4(pinned)));
         listener
+            .answers()
             .reply(b"routed", to, &Ipv4Addr::UNSPECIFIED.into())
             .expect("an unpinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the routed reply");
@@ -4466,7 +4596,9 @@ pub(crate) mod tests {
         let reply = |bytes: &[u8], ips: &[Ipv4Addr]| {
             collector.doubts.refused.store(false, Ordering::Release);
             let ips = ips.iter().copied().map(IpAddr::V4).collect();
-            let sent = listener.reply(bytes, to, &ReplyFrom { ips, ifindex: 0 });
+            let sent = listener
+                .answers()
+                .reply(bytes, to, &ReplyFrom { ips, ifindex: 0 });
             (sent, collector.doubts.refused.load(Ordering::Acquire))
         };
         let [first, second] = [2, 3].map(|n| Ipv4Addr::new(127, 0, 0, n));
@@ -4543,6 +4675,35 @@ pub(crate) mod tests {
             assert!(Instant::now() < until, "the reading listener took {got}");
         }
         assert_eq!(idle_rx.len(), 4);
+    }
+
+    /// A beacon queue ends when the last of its listeners is dropped, after
+    /// what was queued.
+    #[test]
+    fn a_beacon_queue_ends_with_its_last_listener() {
+        let manager = UdpManager::instance(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let lease = own_number();
+        let port = lease.port;
+        let [first, last] = [tx.clone(), tx].map(|tx| {
+            manager
+                .on_beacon(Family::V4, port, Dests::Any, &[], tx)
+                .expect("a collector binds")
+        });
+        drop(first);
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a sender");
+        sender
+            .send_to(&beacon_frame(), (Ipv4Addr::LOCALHOST, port))
+            .expect("send a BEACON");
+        let until = deadline();
+        while rx.is_empty() {
+            assert!(Instant::now() < until, "the BEACON never arrived");
+            std::thread::yield_now();
+        }
+        drop(last);
+        let got = rx.blocking_recv().expect("the queued BEACON");
+        assert_eq!(got.bytes[..], beacon_frame()[..]);
+        assert!(rx.blocking_recv().is_none(), "one listener was left");
     }
 
     /// The WARN messages logged on this thread while `f` runs.

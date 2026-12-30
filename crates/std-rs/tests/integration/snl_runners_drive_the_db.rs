@@ -13,11 +13,12 @@
 // `Cargo.toml`.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use epics_base_rs::runtime::task;
+use epics_base_rs::runtime::{general_time, task};
 use epics_base_rs::server::recgbl::EventMask;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{EpicsValue, WallTime};
 use epics_ca_rs::server::{CaServer, CaServerBuilder};
 use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
@@ -119,7 +120,7 @@ async fn put_calc(server: &CaServer, leaf: &str, v: f64) {
     ca_put(server, &format!("{P}{R}:{leaf}"), EpicsValue::Double(v)).await;
 }
 
-/// `init`'s `when (pvConnectCount() == pvAssignCount())` (`delayDo.st:35`)
+/// `init`'s `when (pvConnectCount() == pvAssignCount())` (`delayDo.st:50`)
 /// fires by itself, so a started program lands in `idle` with no input at all
 /// — and `{P}{R}:state` says so, which is the whole point of binding it.
 #[tokio::test]
@@ -138,10 +139,10 @@ async fn a_started_program_publishes_idle_without_being_driven() {
 }
 
 /// `idle → standby → maybeWait → idle` with no active event in between
-/// (`delayDo.st:86-90`, `:109-114`, `:138-142`). The two transient states are
+/// (`delayDo.st:101-105`, `:124-129`, `:153-157`). The two transient states are
 /// the boundary: `maybeWait` must be passed through in the same evaluation
 /// and must never appear on the state PV, because upstream comments its
-/// `PVPUTSTR` out (`:112-113`).
+/// `PVPUTSTR` out (`:127-128`).
 #[tokio::test]
 async fn standby_that_clears_with_nothing_active_returns_to_idle_via_no_visible_state() {
     let Some(server) = delay_do_ioc().await else {
@@ -171,7 +172,7 @@ async fn standby_that_clears_with_nothing_active_returns_to_idle_via_no_visible_
 
 /// The STD-12 case end to end: an `activeCalc` event that lands *while the
 /// machine is in `standby`* is tested by no clause there, so it has to survive
-/// until `maybeWait` reads it (`delayDo.st:130`). Surviving means the machine
+/// until `maybeWait` reads it (`delayDo.st:145`). Surviving means the machine
 /// waits out DELAY and processes `doSeq` — observable here as the sink taking
 /// `STR1`.
 #[tokio::test]
@@ -219,7 +220,7 @@ async fn an_active_event_during_standby_survives_to_arm_the_wait_and_process_dos
 /// and dropped and `standbyCalc` dropped with nothing yielding between them
 /// (the puts complete synchronously on this one-thread runtime) are all
 /// queued when the runner next evaluates, so `maybeWait`, entered on the
-/// standby drop, finds the active event (`delayDo.st:130`): C's monitor
+/// standby drop, finds the active event (`delayDo.st:145`): C's monitor
 /// callbacks have raised every flag by then.
 #[tokio::test]
 async fn monitors_queued_together_all_reach_the_evaluation() {
@@ -249,9 +250,9 @@ async fn monitors_queued_together_all_reach_the_evaluation() {
 }
 
 /// `enable` is the one input whose clause is first in every state that has
-/// one. Dropping it parks the machine in `disable` (`:80-84`); raising it
+/// one. Dropping it parks the machine in `disable` (`:95-99`); raising it
 /// crosses `maybeStandby`, which — like `maybeWait` — is never published
-/// (`:51-52`).
+/// (`:66-67`).
 #[tokio::test]
 async fn dropping_enable_parks_in_disable_and_raising_it_crosses_an_unpublished_state() {
     let Some(server) = delay_do_ioc().await else {
@@ -349,7 +350,7 @@ async fn a_delay_posted_before_the_active_drop_times_its_wait() {
 }
 
 /// C sits in `init` forever when an assigned PV never connects
-/// (`pvConnectCount() == pvAssignCount()`, `delayDo.st:35`), so nothing is
+/// (`pvConnectCount() == pvAssignCount()`, `delayDo.st:50`), so nothing is
 /// ever published to `{P}{R}:state`, which keeps `delayDo.db`'s "init". The hand port returned an error here;
 /// the compiled program does what C does.
 #[tokio::test]
@@ -369,7 +370,7 @@ async fn a_program_whose_pvs_are_absent_stays_in_init() {
     seq_stop(tid);
 }
 
-/// STD-12 boundary 2: the flag `active` consumes (`delayDo.st:160`) does not
+/// STD-12 boundary 2: the flag `active` consumes (`delayDo.st:175`) does not
 /// survive into the next standby cycle, so a standby with no `active` traffic
 /// returns to idle without a second `doSeq`.
 #[tokio::test]
@@ -514,6 +515,13 @@ async fn femto_ioc_with_bits(bits: [i32; 4]) -> Option<CaServer> {
 /// The same, with a put of a bit PV completing `delay` seconds later, as an
 /// amplifier's own IOC may take.
 async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaServer> {
+    femto_ioc_with(bits, delay, "").await
+}
+
+/// "linger" holds, or has held, the records of its chain.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+async fn femto_ioc_with(bits: [i32; 4], delay: &str, extra: &str) -> Option<CaServer> {
     if own_process::rerun_with_env::<&str>(&[]) {
         return None;
     }
@@ -528,7 +536,7 @@ async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaSer
     }
     db_str += &format!(
         "\nrecord(ao, \"TEST:fem:done\") {{ }}\n\
-         record(seq, \"TEST:fem:slow\") {{ field(DLY1, \"{delay}\") field(DOL1, \"1\") field(LNK1, \"TEST:fem:done\") }}\n"
+         record(seq, \"TEST:fem:slow\") {{ field(DLY1, \"{delay}\") field(DOL1, \"1\") field(LNK1, \"TEST:fem:done\") }}\n{extra}"
     );
     let macros: HashMap<String, String> = [("P", "TEST:"), ("H", "fem"), ("F", "01")]
         .into_iter()
@@ -537,6 +545,12 @@ async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaSer
 
     let server = CaServerBuilder::new()
         .port(0)
+        .register_subroutine("linger", |_| {
+            HELD.store(true, Ordering::Release);
+            // not-a-wait: the records of the chain, held while the program hears of the put
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(0)
+        })
         .db_string(&db_str, &macros)
         .unwrap()
         .build()
@@ -818,7 +832,8 @@ async fn femto_ends_on(server: &CaServer, req: i16, what: &str) {
     let bits: Vec<_> = (0..4)
         .map(|n| EpicsValue::Long(i32::from(req >> n & 1)))
         .collect();
-    let gain = EpicsValue::Double(10f64.powi(i32::from(req) + 5));
+    let power = if req < 8 { req + 5 } else { req - 5 };
+    let gain = EpicsValue::Double(10f64.powi(i32::from(power)));
     let read = async || {
         let mut now = Vec::new();
         for pv in ["bit0", "bit1", "bit2", "noise"] {
@@ -900,5 +915,158 @@ async fn femto_keeps_a_request_that_comes_with_its_own_bits() {
         the_later_request_holds(&server, 3, 5, gap).await;
         the_later_request_holds(&server, 5, 3, gap).await;
     }
+    seq_stop(task);
+}
+
+/// 5 asked for while the start puts `gain`, after the index of the bits.
+#[tokio::test]
+async fn femto_takes_a_request_made_during_the_start() {
+    let chain = r#"
+record(ao, "TEST:fem01gain") { field(FLNK, "TEST:fem:hold") }
+record(sub, "TEST:fem:hold") { field(SNAM, "linger") }
+"#;
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", chain).await else {
+        return;
+    };
+    let ask = async {
+        assert!(eventually(async || HELD.load(Ordering::Acquire)).await);
+        ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(5)).await;
+    };
+    let (task, ()) = tokio::join!(start_femto(&server), ask);
+    femto_ends_on(&server, 5, "5 asked for during the start").await;
+    seq_stop(task);
+}
+
+/// A put of `TEST:fem:hand` sets `bit2` and 200 ms later puts `req` to
+/// `gainidx`, which is locked for all that time: what the program puts there
+/// meanwhile comes right after `req`. The program ends on `idx`.
+async fn a_bit_from_outside_and_then(req: i16, idx: i16) {
+    let chain = format!(
+        r#"
+record(longout, "TEST:fem:hand") {{ field(OUT, "TEST:fem:bit2 PP") field(FLNK, "TEST:fem:hold") }}
+record(sub, "TEST:fem:hold") {{ field(SNAM, "linger") field(FLNK, "TEST:fem:user") }}
+record(calcout, "TEST:fem:user") {{ field(CALC, "{req}") field(OUT, "TEST:fem01gainidx PP") }}
+"#
+    );
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", &chain).await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    femto_ends_on(&server, 8, "the start").await;
+    ca_put(&server, "TEST:fem:hand", EpicsValue::Long(1)).await;
+    femto_ends_on(&server, idx, &format!("{req} asked for after bit2")).await;
+    seq_stop(task);
+}
+
+#[tokio::test]
+async fn femto_a_bit_from_outside_takes_no_request_back() {
+    a_bit_from_outside_and_then(5, 5).await;
+}
+
+/// The index asked for is the one that stands: its put posts nothing, and the
+/// bit is followed.
+#[tokio::test]
+async fn femto_a_bit_from_outside_is_followed_beside_the_index_that_stands() {
+    a_bit_from_outside_and_then(8, 12).await;
+}
+
+/// A bit changed from outside is shown and a gain asked for after it is taken,
+/// also behind a put of the index that stands. The clock of the bits' IOC is
+/// ours, 5 s behind it and 5 s ahead.
+#[tokio::test]
+async fn femto_a_bit_is_followed_whatever_its_clock_says() {
+    let Some(server) = femto_ioc_holding_index_8().await else {
+        return;
+    };
+    general_time::register_event_provider("other IOCs", 50, |event| match event {
+        7 => Some(WallTime::now().saturating_sub(Duration::from_secs(5))),
+        // not-a-wait: a clock that is ahead
+        8 => Some(WallTime::now() + Duration::from_secs(5)),
+        _ => None,
+    });
+    let task = start_femto(&server).await;
+    femto_ends_on(&server, 8, "the start").await;
+    for tse in [0, 7, 8] {
+        for bit in ["bit0", "bit1", "bit2", "noise"] {
+            server
+                .database()
+                .put_record_field_from_ca(&format!("TEST:fem:{bit}"), "TSE", EpicsValue::Short(tse))
+                .await
+                .unwrap();
+        }
+        for (idx, bit2, shown) in [(5, 0, 1), (8, 1, 12), (12, 0, 8)] {
+            ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(idx)).await;
+            femto_ends_on(&server, idx, &format!("TSE {tse}, asked for {idx}")).await;
+            ca_put(&server, "TEST:fem:bit2", EpicsValue::Long(bit2)).await;
+            femto_ends_on(&server, shown, &format!("TSE {tse}, bit2 = {bit2}")).await;
+        }
+    }
+    seq_stop(task);
+}
+
+/// `gainidx` refuses the index of a bit set from outside, and takes the next.
+#[tokio::test]
+async fn femto_shows_the_index_after_one_that_was_refused() {
+    let Some(server) = femto_ioc_holding_index_8().await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    femto_ends_on(&server, 8, "the start").await;
+    let disable = async |on: u8| {
+        server
+            .database()
+            .put_record_field_from_ca("TEST:fem01gainidx", "DISP", EpicsValue::UChar(on))
+            .await
+            .unwrap()
+    };
+    disable(1).await;
+    ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(1)).await;
+    let gain = EpicsValue::Double(1e4);
+    assert!(eventually(async || server.get("TEST:fem01gain").await.unwrap() == gain).await);
+    disable(0).await;
+    ca_put(&server, "TEST:fem:bit1", EpicsValue::Long(1)).await;
+    femto_ends_on(&server, 11, "bit1 after the refusal").await;
+    seq_stop(task);
+}
+
+/// The request comes some 10 us later each round, so in one of them between
+/// the program's look at the 99 and its put of the index it goes back to.
+#[tokio::test]
+async fn femto_a_refused_index_takes_no_request_back() {
+    let Some(server) = femto_ioc_holding_index_8().await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    for step in 0..60 {
+        let (req, gap) = ([5, 3][step % 2], Duration::from_micros(10 * step as u64));
+        ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(99)).await;
+        let refused = Instant::now();
+        while refused.elapsed() < gap {
+            std::hint::spin_loop();
+        }
+        ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(req)).await;
+        femto_ends_on(&server, req, &format!("{req}, {gap:?} after 99")).await;
+    }
+    seq_stop(task);
+}
+
+/// The value `gainidx` has when the program starts is no request, also where
+/// the record refuses the index the program puts for the bits.
+#[tokio::test]
+async fn femto_start_leaves_the_bits_beside_an_index_that_refuses() {
+    let extra = r#"record(mbbo, "TEST:fem01gainidx") { field(VAL, "5") field(PINI, "YES") field(DISP, "1") }"#;
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", extra).await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(1)).await;
+    let gain = EpicsValue::Double(1e4);
+    assert!(
+        eventually(async || server.get("TEST:fem01gain").await.unwrap() == gain).await,
+        "gain {:?}",
+        server.get("TEST:fem01gain").await
+    );
+    let noise = server.get("TEST:fem:noise").await.unwrap();
+    assert_eq!(noise, EpicsValue::Long(1));
     seq_stop(task);
 }

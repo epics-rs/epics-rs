@@ -3861,7 +3861,7 @@ async fn fire_searches(
 /// behavior under TCP stall: bounded queue, drop excess, log + bump
 /// the metric so operators can see queue pressure. Lp #739789.
 fn ns_try_send(ns_tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) {
-    use tokio::sync::mpsc::error::TrySendError;
+    use epics_base_rs::runtime::sync::mpsc::error::TrySendError;
     match ns_tx.try_send(frame) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
@@ -8682,10 +8682,7 @@ mod tests {
         // until the join below.
         let peer = std::thread::spawn(move || ns_listener.accept().expect("accept"));
 
-        let budget = conn_tmo
-            + crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo)
-            + Duration::from_secs(2);
-        let end = timeout(budget, circuit)
+        let end = timeout(fact_budget::FACT_BUDGET, circuit)
             .await
             .expect("the pump outlived its reader's verdict")
             .expect("the circuit task panicked");

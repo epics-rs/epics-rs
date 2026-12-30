@@ -28,14 +28,16 @@ use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::{MonitorOutbox, MonitorRing, MonitorStream};
 #[cfg(tokio_backend)]
-use fact_budget::with_read_timeout;
+use fact_budget::{FACT_BUDGET, with_read_timeout};
 #[cfg(tokio_backend)]
 use std::sync::Arc;
 #[cfg(tokio_backend)]
 use std::time::Duration;
 
 #[cfg(tokio_backend)]
-use tokio::sync::{Mutex, mpsc};
+use epics_base_rs::runtime::sync::mpsc;
+#[cfg(tokio_backend)]
+use tokio::sync::Mutex;
 
 #[cfg(tokio_backend)]
 use epics_pva_rs::client_native::context::PvaClient;
@@ -125,6 +127,14 @@ impl MemSource {
             .filter(|(n, _)| n == name)
             .map(|(_, s)| *s)
             .collect()
+    }
+
+    /// Whether the server has let go of every subscription a PV had.
+    fn subscriptions_ended(&self, name: &str) -> bool {
+        self.inner.subs.try_lock().is_ok_and(|subs| {
+            subs.get(name.as_bytes())
+                .is_some_and(|list| list.iter().all(MonitorOutbox::is_closed))
+        })
     }
 
     async fn add_pv(&self, name: &str, value: f64) {
@@ -334,14 +344,25 @@ async fn spawn_server(source: Arc<MemSource>) -> (u16, u16, tokio::task::JoinHan
     (tcp, udp, h)
 }
 
+/// Under the 40 s after which a client gives a silent circuit up: a wait that
+/// outlives it takes what the next circuit brings for the event it is for.
+#[cfg(tokio_backend)]
+const ONE_CIRCUIT: Duration = Duration::from_secs(30);
+
 #[cfg(tokio_backend)]
 fn client_for(tcp_port: u16) -> PvaClient {
+    client_with_timeout(tcp_port, ONE_CIRCUIT)
+}
+
+/// For an operation that fails only by its timeout.
+#[cfg(tokio_backend)]
+fn client_with_timeout(tcp_port: u16, timeout: Duration) -> PvaClient {
     let addr = std::net::SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         tcp_port,
     );
     PvaClient::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(timeout)
         .server_addr(addr)
         .build()
 }
@@ -388,6 +409,27 @@ async fn spawn_server_capped(
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     (tcp, udp, h)
+}
+
+/// Reads `seen` until `done` holds for it, and returns what it read then.
+#[cfg(tokio_backend)]
+async fn until<T: std::fmt::Debug>(
+    what: &str,
+    seen: impl Fn() -> T,
+    done: impl Fn(&T) -> bool,
+) -> T {
+    let started = std::time::Instant::now();
+    loop {
+        let now = seen();
+        if done(&now) {
+            return now;
+        }
+        assert!(
+            started.elapsed() < ONE_CIRCUIT,
+            "never within {ONE_CIRCUIT:?}: {what}; last seen {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -437,18 +479,9 @@ async fn reconnects_across_a_restart(
         ..PvaServerConfig::isolated()
     };
     let server1 = start_on_named_ports(source, &config)?;
-    // The post-restart GET waits out the reconnect holdoff pvxs starts at the
-    // circuit's loss (`client.cpp:219-224`, `clientconn.cpp:25-31`), which
-    // `client_for`'s 2 s op timeout does not cover.
-    let client = PvaClient::builder()
-        .timeout(fact_budget::FACT_BUDGET)
-        .server_addr(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            config.tcp_port,
-        )))
-        .build();
+    let client = client_for(config.tcp_port);
 
-    let v = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:RECON"))
+    let v = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:RECON"))
         .await
         .expect("pvget timed out")
         .expect("pvget failed");
@@ -458,7 +491,7 @@ async fn reconnects_across_a_restart(
     // wrapping `wait()`: that abort skips `wait()`'s cross-abort, and the
     // detached listener keeps the port.
     server1.stop();
-    tokio::time::timeout(Duration::from_secs(2), server1.wait())
+    tokio::time::timeout(FACT_BUDGET, server1.wait())
         .await
         .expect("server1.wait() timed out — stop did not complete")
         .expect("server1.wait() returned Err");
@@ -466,14 +499,14 @@ async fn reconnects_across_a_restart(
     let server2 = start_on_named_ports(source, &config)?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let v = tokio::time::timeout(fact_budget::FACT_BUDGET, client.pvget("STAB:RECON"))
+    let v = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:RECON"))
         .await
         .expect("post-restart pvget timed out")
         .expect("post-restart pvget failed");
     assert!(matches!(v, PvField::Structure(_)));
 
     server2.stop();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server2.wait()).await;
+    let _ = tokio::time::timeout(FACT_BUDGET, server2.wait()).await;
     Some(())
 }
 
@@ -532,7 +565,6 @@ async fn monitor_events_across_a_restart(
 ) -> Option<()> {
     use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
     use epics_pva_rs::pv_request::PvRequestExpr;
-    use fact_budget::FACT_BUDGET;
 
     const PV: &str = "STAB:EVRESTART";
     let config = PvaServerConfig {
@@ -556,7 +588,7 @@ async fn monitor_events_across_a_restart(
             .await
     });
     let mut next = async || {
-        tokio::time::timeout(FACT_BUDGET, events.recv())
+        tokio::time::timeout(ONE_CIRCUIT, events.recv())
             .await
             .expect("no monitor event")
             .expect("the monitor ended")
@@ -613,7 +645,7 @@ async fn sr9_client_default_unbounded_opt_in_cap_enforced() {
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
 
     // Default client (cap None) — the GET succeeds.
-    let ok = tokio::time::timeout(Duration::from_secs(3), client_for(tcp).pvget("STAB:SR9C"))
+    let ok = tokio::time::timeout(FACT_BUDGET, client_for(tcp).pvget("STAB:SR9C"))
         .await
         .expect("default client pvget timed out");
     assert!(
@@ -622,12 +654,9 @@ async fn sr9_client_default_unbounded_opt_in_cap_enforced() {
     );
 
     // Opt-in 1-byte cap — the reader drops the connection, GET fails.
-    let capped = tokio::time::timeout(
-        Duration::from_secs(3),
-        capped_client_for(tcp, 1).pvget("STAB:SR9C"),
-    )
-    .await
-    .expect("capped client pvget hung past op timeout");
+    let capped = tokio::time::timeout(FACT_BUDGET, capped_client_for(tcp, 1).pvget("STAB:SR9C"))
+        .await
+        .expect("capped client pvget hung past op timeout");
     assert!(
         capped.is_err(),
         "1-byte cap must reject the oversized inbound frame and fail the GET, got {capped:?}"
@@ -648,9 +677,14 @@ async fn sr9_server_opt_in_cap_enforced() {
 
     let (tcp, _udp, h) = spawn_server_capped(source.clone(), 1).await;
 
-    let res = tokio::time::timeout(Duration::from_secs(3), client_for(tcp).pvget("STAB:SR9S"))
-        .await
-        .expect("pvget against capped server hung past op timeout");
+    let res = tokio::time::timeout(
+        FACT_BUDGET,
+        // absence-window: the capped server lets no handshake through, so no
+        // reply can come and the GET ends by this timeout.
+        client_with_timeout(tcp, Duration::from_secs(2)).pvget("STAB:SR9S"),
+    )
+    .await
+    .expect("pvget against capped server hung past op timeout");
     assert!(
         res.is_err(),
         "server 1-byte cap must drop the oversized inbound handshake and fail the GET, got {res:?}"
@@ -675,7 +709,7 @@ async fn p5_monitor_pipeline_does_not_drop() {
     let monitor_handle = tokio::spawn({
         let client = client.clone();
         async move {
-            let _ = client
+            client
                 .pvmonitor_events(
                     "STAB:MON",
                     None,
@@ -691,48 +725,49 @@ async fn p5_monitor_pipeline_does_not_drop() {
                         }
                     },
                 )
-                .await;
+                .await
+                .expect("the monitor");
         }
     });
 
-    // Allow subscription to settle (initial snapshot).
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(
+        "the monitor's first value",
+        || received.lock().clone(),
+        |got| !got.is_empty(),
+    )
+    .await;
 
     // Publish a known sequence.
     for i in 1..=10 {
         source.push("STAB:MON", i as f64).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let got = received.lock().clone();
-    // We expect at least one event including the initial snapshot. The
-    // server may squash if back-pressure kicks in; verify that the *last*
-    // value we observed reflects the latest publication.
-    assert!(!got.is_empty(), "monitor received nothing");
-    let last = *got.last().unwrap();
-    assert!(
-        (1.0..=10.0).contains(&last),
-        "monitor delivered out-of-range value {last}"
-    );
+    // Back-pressure may squash values into later ones; the last one published
+    // still has to come, and nothing comes twice or out of turn.
+    let got = until(
+        "the last value published",
+        || received.lock().clone(),
+        |got| got.last() == Some(&10.0),
+    )
+    .await;
+    assert!(got.is_sorted_by(|a, b| a < b), "out of order: {got:?}");
 
     monitor_handle.abort();
     h.abort();
 }
 
 /// Poll the recorded on_start edges for `name` until at least `want_len`
-/// have landed (bounded ~2 s), then return them. Avoids fixed-sleep
-/// flakiness for the "at least N edges" assertions.
+/// have landed, then return them. Avoids fixed-sleep flakiness for the
+/// "at least N edges" assertions.
 #[cfg(tokio_backend)]
 async fn wait_starts(source: &MemSource, name: &str, want_len: usize) -> Vec<bool> {
-    for _ in 0..100 {
-        let s = source.monitor_starts(name);
-        if s.len() >= want_len {
-            return s;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    source.monitor_starts(name)
+    until(
+        &format!("{want_len} on_start edges of {name}"),
+        || source.monitor_starts(name),
+        |s| s.len() >= want_len,
+    )
+    .await
 }
 
 /// a server-side monitor exposes pvxs `onStart(bool)` to the
@@ -819,9 +854,16 @@ async fn pva_fr_11_destroy_after_pause_does_not_double_fire() {
         vec![true, false]
     );
 
-    // DESTROY while already paused (Idle). Give the server ample time to
-    // process the DESTROY, then assert NO second `false` was appended.
+    // DESTROY while already paused (Idle). Once the server has let go of the
+    // subscription, no second `false` may follow.
     drop(handle);
+    until(
+        "the end of the subscription",
+        || source.subscriptions_ended("STAB:ONSTART2"),
+        |ended| *ended,
+    )
+    .await;
+    // absence-window: the op's control may be dropped after its subscription.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         source.monitor_starts("STAB:ONSTART2"),
@@ -864,37 +906,40 @@ async fn pva_fr_8_pause_holds_latest_then_resume_delivers() {
         .await
         .expect("subscribe");
 
-    // Initial snapshot settles.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    until(
+        "the monitor's first value",
+        || received.lock().clone(),
+        |got| !got.is_empty(),
+    )
+    .await;
 
     handle.pause().await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let before = received.lock().len();
+    assert_eq!(
+        wait_starts(&source, "STAB:PAUSE", 2).await,
+        vec![true, false],
+        "the server has taken the pause"
+    );
 
     // Two values posted while paused — the server must hold them,
-    // squashing to the latest (22.0), delivering nothing yet.
+    // delivering nothing yet.
     source.push("STAB:PAUSE", 11.0).await;
     source.push("STAB:PAUSE", 22.0).await;
+    // absence-window: both values are in the monitor's queue, the pause taken.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        received.lock().len(),
-        before,
+        *received.lock(),
+        vec![0.0],
         "paused monitor must not deliver events"
     );
 
     // Resume → the held latest value is delivered.
     handle.resume().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let got = received.lock().clone();
-    assert!(
-        got.len() > before,
-        "resume must deliver the value held during the pause"
-    );
-    assert_eq!(
-        *got.last().unwrap(),
-        22.0,
-        "resume delivers the latest value squashed during the pause"
-    );
+    until(
+        "the latest value held during the pause",
+        || received.lock().clone(),
+        |got| got.last() == Some(&22.0),
+    )
+    .await;
 
     handle.stop();
     h.abort();
@@ -912,7 +957,7 @@ async fn pva_fr_2_client_report_has_connection_byte_counters() {
     let client = client_for(tcp);
 
     // A GET establishes a connection and moves bytes both ways.
-    let _ = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:REP"))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:REP"))
         .await
         .expect("get did not time out");
 
@@ -982,7 +1027,7 @@ async fn the_clients_ca_credential_arrives_filled_at_the_server() {
     });
 
     let client = client_for(tcp);
-    let _ = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:WHOAMI"))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:WHOAMI"))
         .await
         .expect("get did not time out")
         .expect("get succeeded");
@@ -1025,7 +1070,7 @@ async fn a_full_cache_clear_releases_the_server_connection() {
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
     let client = client_for(tcp);
 
-    let _ = tokio::time::timeout(Duration::from_secs(3), client.pvget("STAB:CACHECLR"))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvget("STAB:CACHECLR"))
         .await
         .expect("get did not time out");
     assert_eq!(
@@ -1041,19 +1086,12 @@ async fn a_full_cache_clear_releases_the_server_connection() {
     // The teardown runs when the last owner drops, which happens inside the
     // call above; the circuit's tasks then wind down on their own schedule, so
     // the report is the assertion and it is a bounded eventually.
-    let mut released = false;
-    for _ in 0..200 {
-        if client.report().connections.is_empty() {
-            released = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        released,
-        "after a full cache clear the client reports no connections, got {}",
-        client.report().connections.len()
-    );
+    until(
+        "no connection in the client's report after a full cache clear",
+        || client.report().connections.len(),
+        |connections| *connections == 0,
+    )
+    .await;
 
     h.abort();
 }
@@ -1088,20 +1126,23 @@ async fn pva_fr_166_shared_client_one_connection_for_two_monitors() {
         .await
         .expect("subscribe B");
 
-    // Let both subscriptions reach Active on the shared connection.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let r = client.report();
+    let channels_per_connection = until(
+        "both monitored channels in the client's report",
+        || -> Vec<usize> {
+            let report = client.report();
+            report
+                .connections
+                .iter()
+                .map(|c| c.channels.len())
+                .collect()
+        },
+        |channels| channels.iter().sum::<usize>() == 2,
+    )
+    .await;
     assert_eq!(
-        r.connections.len(),
-        1,
-        "two PVs on one server via one client must share one connection, got {}",
-        r.connections.len()
-    );
-    assert_eq!(
-        r.connections[0].channels.len(),
-        2,
-        "both monitored channels ride the single shared connection"
+        channels_per_connection,
+        vec![2],
+        "two PVs on one server via one client must share one connection"
     );
 
     a.stop();
@@ -1136,26 +1177,27 @@ async fn pva_fr_25_monitor_events_surface_connected_with_peer_then_data() {
             mask_connected: false,
             mask_disconnected: false,
         };
-        let _ = client_task
+        client_task
             .pvmonitor_events("STAB:EVT25", None, mask, move |event| match event {
                 MonitorEvent::Connected { peer } => ev.lock().push(format!("connected:{peer}")),
                 MonitorEvent::Data { .. } => ev.lock().push("data".to_string()),
                 MonitorEvent::Disconnected => ev.lock().push("disconnected".to_string()),
                 MonitorEvent::Finished => ev.lock().push("finished".to_string()),
             })
-            .await;
+            .await
+            .expect("the monitor");
     });
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let got = events.lock().clone();
+    let got = until(
+        "the initial Data event",
+        || events.lock().clone(),
+        |got| got.iter().any(|s| s == "data"),
+    )
+    .await;
     assert_eq!(
         got.first().map(String::as_str),
         Some(format!("connected:{expected_peer}").as_str()),
         "first event must be Connected carrying the server peer, got {got:?}"
-    );
-    assert!(
-        got.iter().any(|s| s == "data"),
-        "an initial Data event must follow Connected, got {got:?}"
     );
 
     mon.abort();
@@ -1186,7 +1228,7 @@ async fn p5_monitor_default_pvrequest_streams_freely() {
     let monitor_handle = tokio::spawn({
         let client = client.clone();
         async move {
-            let _ = client
+            client
                 .pvmonitor_events(
                     "STAB:MON:LONG",
                     None,
@@ -1202,11 +1244,17 @@ async fn p5_monitor_default_pvrequest_streams_freely() {
                         }
                     },
                 )
-                .await;
+                .await
+                .expect("the monitor");
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(
+        "the monitor's first value",
+        || *last_seen.lock(),
+        |last| last.is_some(),
+    )
+    .await;
 
     // 50 events at 20 ms = 1 s of traffic. With default pipeline_size=4
     // this is ~12 ACK refill cycles. Pre-fix: stalls after ~5 events.
@@ -1215,14 +1263,12 @@ async fn p5_monitor_default_pvrequest_streams_freely() {
         source.push("STAB:MON:LONG", i as f64).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let last = last_seen.lock();
-    assert_eq!(
-        *last,
-        Some(N as f64),
-        "monitor stalled mid-stream — last seen value did not reach final publish"
-    );
+    until(
+        "the final publish — monitor stalled mid-stream",
+        || *last_seen.lock(),
+        |last| *last == Some(N as f64),
+    )
+    .await;
 
     monitor_handle.abort();
     h.abort();
@@ -1251,7 +1297,7 @@ async fn p5_monitor_explicit_pipeline_window_works() {
         async move {
             let req =
                 PvRequestExpr::parse("record[pipeline=true,queueSize=4]").expect("parse pvRequest");
-            let _ = client
+            client
                 .pvmonitor_events(
                     "STAB:MON:PIPE",
                     Some(&req),
@@ -1267,25 +1313,29 @@ async fn p5_monitor_explicit_pipeline_window_works() {
                         }
                     },
                 )
-                .await;
+                .await
+                .expect("the monitor");
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(
+        "the monitor's first value",
+        || *last_seen.lock(),
+        |last| last.is_some(),
+    )
+    .await;
 
     const N: i32 = 30;
     for i in 1..=N {
         source.push("STAB:MON:PIPE", i as f64).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let last = last_seen.lock();
-    assert_eq!(
-        *last,
-        Some(N as f64),
-        "explicit-pipeline monitor stalled — ACK/window cycle broken"
-    );
+    until(
+        "the final publish — ACK/window cycle broken",
+        || *last_seen.lock(),
+        |last| *last == Some(N as f64),
+    )
+    .await;
 
     monitor_handle.abort();
     h.abort();
@@ -1309,7 +1359,7 @@ async fn pipeline_invalid_queue_size_rejects_monitor_init() {
 
     let req = PvRequestExpr::parse("record[pipeline=true,queueSize=1]").expect("parse pvRequest");
     let result = tokio::time::timeout(
-        Duration::from_secs(3),
+        ONE_CIRCUIT,
         client.pvmonitor_events(
             "STAB:MON:BADQ",
             Some(&req),
@@ -1345,7 +1395,7 @@ async fn p8_channel_coalesces_concurrent_pvget() {
         handles.push(tokio::spawn(async move { client.pvget("STAB:COAL").await }));
     }
     for h in handles {
-        let v = tokio::time::timeout(Duration::from_secs(3), h)
+        let v = tokio::time::timeout(FACT_BUDGET, h)
             .await
             .expect("pvget timed out")
             .expect("task join")
@@ -1382,7 +1432,7 @@ async fn server_side_filter_pva_dec_wire_through() {
     let monitor_handle = tokio::spawn({
         let client = client.clone();
         async move {
-            let _ = client
+            client
                 .pvmonitor_events(
                     "STAB:FILT:DEC",
                     Some(&req),
@@ -1398,40 +1448,34 @@ async fn server_side_filter_pva_dec_wire_through() {
                         }
                     },
                 )
-                .await;
+                .await
+                .expect("the monitor");
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(
+        "the monitor's first value",
+        || seen.lock().clone(),
+        |got| !got.is_empty(),
+    )
+    .await;
 
-    // Push 9 values. With dec n=3, the filter passes the 1st, 4th,
-    // 7th of each window after the initial snapshot.
+    // The filter counts the first value too, so with n=3 it passes 0, 3, 6
+    // and 9. The monitor's queue holds four values: a group of three waits for
+    // its last one, so that none is squashed before the filter counts it.
     const N: i32 = 9;
     for i in 1..=N {
         source.push("STAB:FILT:DEC", i as f64).await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        if i % 3 == 0 {
+            until(
+                "the third value of a group",
+                || seen.lock().clone(),
+                |got| got.last() == Some(&f64::from(i)),
+            )
+            .await;
+        }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let observed = seen.lock().clone();
-    // Initial snapshot + decimated pushes. The initial snapshot has
-    // value 0 from add_pv; the post-init pushes get filtered. We
-    // don't pin an exact count (the filter counter includes the
-    // initial frame), just that the wire-through actively dropped
-    // events — without it we'd see all 10 (initial + 9 pushes).
-    assert!(
-        observed.len() < (N as usize) + 1,
-        "filter wire-through did not drop any events; observed all {} of {} \
-         pushes plus the initial snapshot",
-        observed.len(),
-        N + 1
-    );
-    // And at least one event made it through (proving the filter
-    // isn't dropping everything).
-    assert!(
-        !observed.is_empty(),
-        "filter dropped every event — chain misconfigured"
-    );
+    assert_eq!(*seen.lock(), vec![0.0, 3.0, 6.0, 9.0]);
 
     monitor_handle.abort();
     h.abort();
@@ -1470,7 +1514,7 @@ async fn ex_r12_server_side_arr_filter_slices_monitor_value() {
     let monitor_handle = tokio::spawn({
         let client = client.clone();
         async move {
-            let _ = client
+            client
                 .pvmonitor_events(
                     "STAB:EXR12:ARR",
                     Some(&req),
@@ -1509,11 +1553,17 @@ async fn ex_r12_server_side_arr_filter_slices_monitor_value() {
                         }
                     },
                 )
-                .await;
+                .await
+                .expect("the monitor");
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(
+        "the monitor's first value",
+        || seen.lock().clone(),
+        |got| !got.is_empty(),
+    )
+    .await;
     // Push a fresh 8-element array — this event flows through the
     // monitor emit loop where the filter chain runs.
     source
@@ -1522,14 +1572,13 @@ async fn ex_r12_server_side_arr_filter_slices_monitor_value() {
             &[10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0],
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
 
-    let observed = seen.lock().clone();
-    assert!(
-        observed.len() >= 2,
-        "expected the initial snapshot plus the pushed event, got {}",
-        observed.len()
-    );
+    let observed = until(
+        "the initial snapshot plus the pushed event",
+        || seen.lock().clone(),
+        |got| got.len() >= 2,
+    )
+    .await;
     // Finding #2: the INITIAL snapshot must be sliced too. Pre-fix it went
     // straight to `build_monitor_payload`, bypassing the chain, so the
     // first frame carried the full unsliced array. The arr slice of the
@@ -1590,10 +1639,8 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
     let client = client_for(tcp);
 
-    let last_seen = Arc::new(parking_lot::Mutex::new(None::<f64>));
-    let count = Arc::new(parking_lot::Mutex::new(0usize));
-    let last_cb = last_seen.clone();
-    let count_cb = count.clone();
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::<f64>::new()));
+    let seen_cb = seen.clone();
 
     // Pipelined monitor with a small window AND a decimate-by-3
     // server-side filter. The filter drops ~2 of every 3 events.
@@ -1606,7 +1653,7 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
     let monitor_handle = tokio::spawn({
         let client = client.clone();
         async move {
-            let _ = client
+            client
                 .pvmonitor_events(
                     "STAB:EXR1:PIPE",
                     Some(&req),
@@ -1618,50 +1665,41 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
                         if let PvField::Structure(s) = value
                             && let Some(ScalarValue::Double(v)) = s.get_value()
                         {
-                            *last_cb.lock() = Some(*v);
-                            *count_cb.lock() += 1;
+                            seen_cb.lock().push(*v);
                         }
                     },
                 )
-                .await;
+                .await
+                .expect("the monitor");
         }
     });
 
     // Values pushed before the monitor is there are not its to deliver.
-    tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-        while *count.lock() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the monitor's first value");
+    until(
+        "the monitor's first value",
+        || seen.lock().clone(),
+        |got| !got.is_empty(),
+    )
+    .await;
 
     // Push 30 values. With dec n=3 the filter drops far more than the
     // 4-deep window, so a credit-on-drop bug stalls the stream within
-    // the first handful of pushes.
+    // the first handful of pushes. A group of three waits for its last value,
+    // so that the four-deep queue squashes none before the filter counts it.
     const N: i32 = 30;
     for i in 1..=N {
         source.push("STAB:EXR1:PIPE", i as f64).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        if i % 3 == 0 {
+            until(
+                "the third value of a group — filter-dropped events consumed window credit",
+                || seen.lock().clone(),
+                |got| got.last() == Some(&f64::from(i)),
+            )
+            .await;
+        }
     }
-    tokio::time::sleep(Duration::from_millis(800)).await;
-
-    let last = *last_seen.lock();
-    let seen = *count.lock();
-    // The stream must not have stalled: the last value the client
-    // observed must be a late push, proving credit kept flowing past
-    // the filter-dropped events.
-    assert!(
-        last.is_some_and(|v| v >= (N as f64) - 6.0),
-        "Regression: pipelined monitor stalled — last value {last:?} \
-         (expected close to {N}); filter-dropped events consumed window credit"
-    );
-    // And more than the window's worth of frames were delivered, which
-    // is impossible if credit never refilled.
-    assert!(
-        seen > 4,
-        "Regression: only {seen} frames delivered — window never refilled"
-    );
+    let passed: Vec<f64> = (0..=N).step_by(3).map(f64::from).collect();
+    assert_eq!(*seen.lock(), passed);
 
     monitor_handle.abort();
     h.abort();
@@ -1966,7 +2004,7 @@ fn read_handshake_prelude(server_addr: std::net::SocketAddr) -> std::net::TcpStr
     let sock = std::net::TcpStream::connect(server_addr).unwrap();
     sock.set_nodelay(true).ok();
     let mut prelude = Vec::new();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     // The server emits 8B SetByteOrder control frame + a CONN_VALID
     // request frame whose total length depends on the advertised
     // auth method list (~50 B for ["ca","anonymous"]). Keep reading
@@ -2009,7 +2047,7 @@ impl FrameReader {
         use epics_pva_rs::client_native::decode::try_parse_frame;
         use std::io::Read;
 
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         loop {
             if let Ok(Some((frame, n))) = try_parse_frame(&self.buf) {
                 self.buf.drain(..n);
@@ -2468,12 +2506,9 @@ async fn ex_r4_pvget_many_warm_path_returns_responses() {
     let client = client_for(tcp);
 
     // First call: cold path warms each channel's cached_get slot.
-    let first = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.pvget_many(&["EXR4:A", "EXR4:B"]),
-    )
-    .await
-    .expect("first pvget_many timed out");
+    let first = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["EXR4:A", "EXR4:B"]))
+        .await
+        .expect("first pvget_many timed out");
     assert!(first[0].is_ok(), "first EXR4:A: {:?}", first[0]);
     assert!(first[1].is_ok(), "first EXR4:B: {:?}", first[1]);
 
@@ -2483,12 +2518,9 @@ async fn ex_r4_pvget_many_warm_path_returns_responses() {
 
     // Second call: warm path. The fix makes Phase 3 await every
     // successfully sent warm request instead of skipping all of them.
-    let second = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.pvget_many(&["EXR4:A", "EXR4:B"]),
-    )
-    .await
-    .expect("second pvget_many timed out");
+    let second = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["EXR4:A", "EXR4:B"]))
+        .await
+        .expect("second pvget_many timed out");
 
     let val_a = second[0]
         .as_ref()
@@ -2613,9 +2645,14 @@ async fn pva_rs_155_shared_pv_monitor_seeds_current_value_once() {
         .await
         .expect("subscribe");
 
-    // Generous settle with NO post: a correct seed delivers one frame;
-    // the regressed double-seed delivers a second identical frame, which
-    // this window would also capture.
+    until(
+        "the monitor's first value",
+        || received.lock().clone(),
+        |got| !got.is_empty(),
+    )
+    .await;
+    // absence-window: a double seed's second frame follows the first at once,
+    // with NO post between.
     tokio::time::sleep(Duration::from_millis(600)).await;
     {
         let got = received.lock().clone();
@@ -2630,8 +2667,12 @@ async fn pva_rs_155_shared_pv_monitor_seeds_current_value_once() {
     // A real post delivers exactly one more frame — the connect-time
     // value is not re-sent.
     pv.try_post(make_nt_scalar(2.0));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let got = received.lock().clone();
+    let got = until(
+        "the posted value",
+        || received.lock().clone(),
+        |got| got.last() == Some(&2.0),
+    )
+    .await;
     assert_eq!(
         got,
         vec![1.0, 2.0],
@@ -2745,18 +2786,20 @@ async fn r12_33_stalled_pipeline_squashes_at_the_negotiated_limit() {
     for i in 1..=BURST {
         source.push("MON:PIPE:STALL", i as f64).await;
     }
+    // absence-window: a server that drains the queue without credit has done
+    // it by then; the seed has arrived, so the monitor runs.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Grant far more credit than the queue can hold, then read until the
-    // server goes quiet.
+    // Grant far more credit than the queue can hold, then read the latest value
+    // and on until the server goes quiet.
     sock.write_all(&codec.build_monitor_ack(sid, ioid, 1000))
         .unwrap();
 
     let mut values: Vec<f64> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(3));
-    let mut idle_since = std::time::Instant::now();
-    while std::time::Instant::now() < deadline {
+    let started = std::time::Instant::now();
+    let mut idle_since = started;
+    while started.elapsed() < FACT_BUDGET {
         use epics_pva_rs::client_native::decode::try_parse_frame;
         use std::io::Read;
         if let Ok(Some((frame, n))) = try_parse_frame(&buf) {
@@ -2787,9 +2830,13 @@ async fn r12_33_stalled_pipeline_squashes_at_the_negotiated_limit() {
             }
             continue;
         }
-        let quiet = Duration::from_millis(600).saturating_sub(idle_since.elapsed());
+        let wait = if values.last() == Some(&f64::from(BURST)) {
+            Duration::from_millis(600).saturating_sub(idle_since.elapsed())
+        } else {
+            FACT_BUDGET.saturating_sub(started.elapsed())
+        };
         let mut chunk = [0u8; 1024];
-        match with_read_timeout(&sock, quiet).read(&mut chunk) {
+        match with_read_timeout(&sock, wait).read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             // Server quiet for a while → the backlog is drained.
@@ -3066,8 +3113,8 @@ async fn monitors_on_one_channel_are_not_capped() {
             .filter(|&i| !delivered[i].load(Ordering::SeqCst))
             .collect()
     };
-    let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(10));
-    while !missing(&delivered).is_empty() && tokio::time::Instant::now() < deadline {
+    let started = std::time::Instant::now();
+    while !missing(&delivered).is_empty() && started.elapsed() < ONE_CIRCUIT {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let missing = missing(&delivered);
@@ -3104,16 +3151,10 @@ async fn channels_on_one_connection_are_not_capped() {
     }
 
     let (tcp, _udp, h) = spawn_server(source.clone()).await;
-    let client = PvaClient::builder()
-        .timeout(Duration::from_secs(20))
-        .server_addr(std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            tcp,
-        ))
-        .build();
+    let client = client_for(tcp);
 
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let results = tokio::time::timeout(Duration::from_secs(60), client.pvget_many(&refs))
+    let results = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&refs))
         .await
         .expect("pvget_many over one connection timed out");
     let failed: Vec<(usize, String)> = results

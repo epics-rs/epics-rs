@@ -5,22 +5,25 @@
 
 #[cfg(tokio_backend)]
 use crate::guarded_motor;
-use epics_base_rs::runtime::{select, task};
+use epics_base_rs::runtime::{select, sync, task};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::server::event_queue::events_per_que;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{EpicsValue, WallTime};
 #[cfg(tokio_backend)]
 use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_SEARCH, CaHeader, ECA_NORMAL};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
 use epics_seq_rs::c::CSrc;
 use epics_seq_rs::{
-    ChId, EventFn, ProgramVars, SeqProgram, SeqSs, SeqState, SeqThreadId, SeqVar, StateSet,
-    VarModel, seq, seq_current_state, seq_stop,
+    ActionFn, ChId, ChanCell, EfId, EventFn, NOEVFLAG, PrimType, ProgOptions, ProgramVars,
+    SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, SeqThreadId, SeqVar, SsFn, StateOptions,
+    StateSet, VarModel, bit_set, nwords, seq, seq_current_state, seq_stop,
 };
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
@@ -32,11 +35,10 @@ use std::io::{Read, Write};
 #[cfg(tokio_backend)]
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-#[cfg(tokio_backend)]
-use std::sync::{Condvar, atomic::Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/");
 const HW: &str = r#"
@@ -53,30 +55,157 @@ fn macros(kv: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-/// `pf4` with `args`, its state `links` keeping [`LINKED`].
+/// `pf4` with `args`, its state `links` keeping [`KNOWN`], and its looks,
+/// there and as `idle` begins, only when [`LOOK`] lets them. That is told of
+/// the events it takes of blade 1 and gets of its [`MARK`].
 fn seq_pf4(args: &str, ioc: &Arc<PvDatabase>) -> SeqThreadId {
-    let prog = with_links(&pf4, |env, trn, next| {
-        let states = || pf4.ss.iter().flat_map(|ss| ss.states);
-        let links = states().find(|st| st.state_name == "links").unwrap();
-        links_looks(links.event_func, env, trn, next)
-    });
+    macro_rules! told {
+        ($var:literal, $tells:ident) => {
+            ($var, |vars| {
+                $tells();
+                let mut chans = pf4.chan.iter();
+                (chans.find(|ch| ch.var_name == $var).unwrap().var)(vars)
+            })
+        };
+    }
+    macro_rules! state {
+        ($name:literal) => {{
+            let mut states = pf4.ss.iter().flat_map(|ss| ss.states);
+            states.find(|st| st.state_name == $name).unwrap()
+        }};
+    }
+    let arg = |name| args.split(',').find_map(|arg| arg.strip_prefix(name));
+    let [p, h, b] = ["P=", "H=", "B="].map(|name| arg(name).unwrap());
+    let mark = format!("{p}{h}mark{b}");
+    KNOWN.lock().unwrap().insert(mark, Known::default());
+    let prog = with_looks(
+        &pf4,
+        |env, trn, next| {
+            let links = state!("links").event_func;
+            links_looks(pf4.chan, links, |vars| vars.linked.get(), env, trn, next)
+        },
+        |env, trn, pnst| {
+            let _turn = TURN.lock().unwrap();
+            (state!("links").action_func)(env, trn, pnst)
+        },
+        |env, trn, next| {
+            let mut chans = pf4.chan.iter();
+            let mono = chans.find(|ch| ch.var_name == "monoenergy").unwrap().ef_id;
+            let turn = TURN.lock().unwrap();
+            let steps = env.ef_test(mono);
+            let fires = (state!("idle").event_func)(env, trn, next);
+            drop(turn);
+            if steps && !env.ef_test(mono) {
+                FOLLOWS.comes();
+            }
+            fires
+        },
+        |env| {
+            let vars = env.var();
+            let puts = vars.bankTo.get() != 0 || vars.energytimeout.get() > 0.0;
+            idle_begins(env, vars.monoenergy.get(), puts || vars.bankctl.get() > 1);
+            let held = FOLLOWS.holds_one();
+            if held {
+                FOLLOWS.comes();
+            }
+            look(|| state!("idle").entry_func.unwrap()(env));
+            idle_has_looked(pf4.chan, |vars| vars.linked.get(), env);
+            if held {
+                FOLLOWS.comes();
+            }
+        },
+        [
+            told!("b1", takes_blade_1),
+            ("selectenergy", |vars| {
+                if *SELECT_WAITS.lock().unwrap() {
+                    return &*SELECT_TO_COME;
+                }
+                let mut chans = pf4.chan.iter();
+                (chans.find(|ch| ch.var_name == "selectenergy").unwrap().var)(vars)
+            }),
+        ],
+    );
     seq(prog, args, 0, ioc).expect("pf4 starts")
 }
 
-fn with_links<V>(prog: &'static SeqProgram<V>, looks: EventFn<V>) -> &'static SeqProgram<V> {
+/// `links` takes no inputs while `idle` goes through its clauses. pf4.st has no
+/// such lock: it can see one of two there, behind the clause that serves the
+/// other first, and then serves the later one first.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// While it is set, the program's wait of 10 s for blade 4 has no end.
+static WAITS_FOR_BLADE_4: AtomicBool = AtomicBool::new(false);
+
+/// While it is set, what comes for `selectenergy` is not seen by the program.
+static SELECT_WAITS: Mutex<bool> = Mutex::new(false);
+static SELECT_TO_COME: LazyLock<SeqVar<i32>> = LazyLock::new(|| SeqVar::new(0));
+
+type CellOf<V> = fn(&V) -> &dyn ChanCell;
+
+fn with_looks<V>(
+    prog: &'static SeqProgram<V>,
+    links: EventFn<V>,
+    links_takes: ActionFn<V>,
+    idle: EventFn<V>,
+    idle_begins: SsFn<V>,
+    cells: [(&str, CellOf<V>); 2],
+) -> &'static SeqProgram<V> {
+    let mark = SeqChan {
+        ch_name: Some("{P}{H}mark{B}"),
+        var: |_| {
+            the_mark_comes();
+            &*MARK_IS
+        },
+        var_name: "mark",
+        var_type: PrimType::Double,
+        count: 1,
+        event_num: prog.num_ev_flags + 1 + prog.chan.len() as u32,
+        ef_id: NOEVFLAG,
+        monitored: true,
+        queue_size: 0,
+        queue_index: 0,
+    };
+    let mask = |st: &'static SeqState<V>| {
+        let mut mask = st.event_mask.to_vec();
+        mask.resize(nwords(mark.event_num), 0);
+        if st.state_name == "links" {
+            bit_set(&mut mask, mark.event_num);
+        }
+        mask.leak()
+    };
+    let chan = |ch: &'static SeqChan<V>| SeqChan {
+        var: cells
+            .iter()
+            .find(|(name, _)| *name == ch.var_name)
+            .map_or(ch.var, |(_, cell)| *cell),
+        ..*ch
+    };
     let state = |st: &'static SeqState<V>| SeqState {
         event_func: match st.state_name {
-            "links" => looks,
+            "links" => links,
+            "idle" => idle,
             _ => st.event_func,
         },
+        action_func: match st.state_name {
+            "links" => links_takes,
+            _ => st.action_func,
+        },
+        entry_func: match st.state_name {
+            "idle" => Some(idle_begins),
+            _ => st.entry_func,
+        },
+        event_mask: mask(st),
         ..*st
     };
     let ss = |ss: &'static SeqSs<V>| SeqSs {
         states: ss.states.iter().map(state).collect::<Vec<_>>().leak(),
         ..*ss
     };
+    let states = prog.ss.iter().map(ss).collect::<Vec<_>>().leak();
+    let chans = prog.chan.iter().map(chan).chain([mark]);
     Box::leak(Box::new(SeqProgram {
-        ss: prog.ss.iter().map(ss).collect::<Vec<_>>().leak(),
+        chan: chans.collect::<Vec<_>>().leak(),
+        ss: states,
         vars: match prog.vars {
             VarModel::Static(vars) => VarModel::Static(vars),
             VarModel::Reentrant => VarModel::Reentrant,
@@ -86,45 +215,408 @@ fn with_links<V>(prog: &'static SeqProgram<V>, looks: EventFn<V>) -> &'static Se
     }))
 }
 
-/// By the thread of `links`, the pvs that were connected as it last looked
-/// and had nothing to do.
-static LINKED: Mutex<BTreeMap<u64, Vec<String>>> = Mutex::new(BTreeMap::new());
+/// A place where a thread waits while a test holds it there: how often it has
+/// come, and how many times it may go on.
+struct Stop(Mutex<(u32, u32)>, Condvar);
+
+/// The program before it follows the mono, and then before and after its look
+/// as `idle` begins again.
+static FOLLOWS: Stop = Stop::new();
+/// The events of all programs, at one of [`start_other`].
+static EVENTS: Stop = Stop::new();
+
+impl Stop {
+    const fn new() -> Self {
+        Stop(Mutex::new((0, u32::MAX)), Condvar::new())
+    }
+
+    fn comes(&self) {
+        let mut at = self.0.lock().unwrap();
+        at.0 += 1;
+        let n = at.0;
+        drop(self.1.wait_while(at, |at| n > at.1).unwrap());
+    }
+
+    fn holds(&self) {
+        *self.0.lock().unwrap() = (0, 0);
+    }
+
+    fn holds_one(&self) -> bool {
+        let at = self.0.lock().unwrap();
+        at.0 > 0 && at.1 < u32::MAX
+    }
+
+    fn lets(&self, times: u32) {
+        self.0.lock().unwrap().1 = times;
+        self.1.notify_all();
+    }
+
+    async fn has_come(&self, times: u32) {
+        let come = async || self.0.lock().unwrap().0 >= times;
+        assert!(once(come, true).await);
+    }
+}
+
+#[derive(Clone)]
+struct OtherVars(SeqVar<f64>);
+
+impl ProgramVars for OtherVars {
+    fn zeroed() -> Self {
+        OtherVars(SeqVar::new(0.0))
+    }
+}
+
+/// Another program of the IOC, once its monitors of `PF:other0` to the `n`th
+/// have come.
+async fn start_other(ioc: &Arc<PvDatabase>, n: u32) -> SeqThreadId {
+    static HEARD: Mutex<bool> = Mutex::new(false);
+    let chan = |i: u32| SeqChan::<OtherVars> {
+        ch_name: Some(format!("PF:other{i}").leak()),
+        var: |vars| {
+            EVENTS.comes();
+            &vars.0
+        },
+        var_name: "other",
+        var_type: PrimType::Double,
+        count: 1,
+        event_num: n + 1 + i,
+        ef_id: EfId(1 + i),
+        monitored: true,
+        queue_size: 0,
+        queue_index: 0,
+    };
+    let state = SeqState {
+        state_name: "watches",
+        action_func: |_, _, _| (),
+        event_func: |env, _, _| {
+            let mut flags = (1..=env.pv_channel_count()).map(EfId);
+            *HEARD.lock().unwrap() = flags.all(|ef| env.ef_test(ef));
+            false
+        },
+        entry_func: None,
+        exit_func: None,
+        event_mask: vec![!0; nwords(2 * n)].leak(),
+        options: StateOptions::new(0),
+    };
+    let ss = SeqSs {
+        ss_name: "other",
+        states: vec![state].leak(),
+    };
+    let prog = SeqProgram {
+        magic: SEQ_MAGIC,
+        prog_name: "other",
+        chan: (0..n).map(chan).collect::<Vec<_>>().leak(),
+        ss: vec![ss].leak(),
+        vars: VarModel::Reentrant,
+        params: "",
+        num_ev_flags: n,
+        options: ProgOptions::new(0),
+        init_func: |_| (),
+        entry_func: None,
+        exit_func: None,
+        num_queues: 0,
+    };
+    let tid = seq(Box::leak(Box::new(prog)), "", 0, ioc).expect("the other program starts");
+    assert!(once(async || *HEARD.lock().unwrap(), true).await);
+    tid
+}
+
+/// An event of this record comes behind those of all that was put before it,
+/// in whichever queue of the program they are.
+/// Nothing in the program is for it, so only its event brings its time.
+const MARK: &str = "PF:pf:markA";
+const MARKS: &str = r#"
+record(ao, "PF:pf:markA") {}
+record(ao, "PF:pf:markB") {}
+"#;
+static MARK_IS: LazyLock<SeqVar<f64>> = LazyLock::new(|| SeqVar::new(0.0));
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Away,
+    /// And its first event, which is no request, not taken yet.
+    Up,
+    Heard,
+}
+
+/// What a program knew as `links` last looked and had nothing to do.
+#[derive(Default)]
+struct Known {
+    pvs: Vec<(String, Link)>,
+    /// The time of the mark behind which `links` is to look.
+    mark: Option<WallTime>,
+    /// That of the last mark, behind which it has.
+    told: Option<WallTime>,
+}
+
+/// By the mark of the program.
+static KNOWN: Mutex<BTreeMap<String, Known>> = Mutex::new(BTreeMap::new());
+
+/// `linked`'s bit for each operator's input; the others have none.
+const INPUTS: [(&str, i32); 8] = [
+    ("b1", 1),
+    ("b2", 2),
+    ("b3", 4),
+    ("b4", 8),
+    ("filpos", 16),
+    ("localPosted", 32),
+    ("monoPosted", 64),
+    ("bankctl", 128),
+];
+
+fn has_come(var: &str, linked: i32) -> bool {
+    let input = INPUTS.iter().find(|(name, _)| *name == var);
+    input.is_none_or(|(_, bit)| linked & bit != 0)
+}
+
+fn pv_name<V: ProgramVars>(env: &StateSet<V>, ch: ChId) -> String {
+    let name = env.pv_name(ch);
+    name.with_c_bytes(|n| String::from_utf8_lossy(n).into())
+}
+
+/// The program has taken all that was put to `ioc` before this: also in a put
+/// that is held, with its bank off, or while it waits for another IOC.
+async fn is_told(ioc: &PvDatabase, mark: &str) {
+    let at = WallTime::now();
+    KNOWN.lock().unwrap().get_mut(mark).unwrap().mark = Some(at);
+    event(ioc, mark, EpicsValue::Double(0.0), at);
+    let told = async || KNOWN.lock().unwrap()[mark].told;
+    assert_eq!(once(told, Some(at)).await, Some(at), "{mark}");
+}
+
+/// By pv, what the program's variable had as `links` last looked and had
+/// nothing to do: from an event, or from a put of the program itself.
+static HEARD: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
+
+async fn is_heard(pv: &str, v: &EpicsValue) {
+    let heard = async || HEARD.lock().unwrap().get(pv).copied();
+    assert_eq!(once(heard, v.to_f64()).await, v.to_f64(), "{pv}");
+}
 
 fn links_looks<V: ProgramVars>(
+    chan: &[SeqChan<V>],
     links: EventFn<V>,
+    linked: fn(&V) -> i32,
     env: &StateSet<V>,
     trn: &mut usize,
     next: &mut usize,
 ) -> bool {
-    let connected = (0..env.pv_channel_count()).map(ChId);
-    let connected = connected.filter(|&ch| env.pv_connected(ch));
     // Before `links` compares: one lost since then wakes it again.
-    let connected = connected
-        .map(|ch| {
-            env.pv_name(ch)
-                .with_c_bytes(|n| String::from_utf8_lossy(n).into())
-        })
-        .collect();
-    let fires = links(env, trn, next);
-    if !fires {
-        let of = SeqThreadId::current().0;
-        LINKED.lock().unwrap().insert(of, connected);
+    let up = (0..).map(ChId).zip(chan);
+    let up: Vec<_> = up.map(|(ch, _)| env.pv_connected(ch)).collect();
+    let mark = ChId(chan.len() as u32);
+    let told = env.pv_time_stamp(mark);
+    if look(|| links(env, trn, next)) {
+        let ends_the_wait = *trn == 1 && !has_come("b4", linked(env.var()));
+        if !(ends_the_wait && WAITS_FOR_BLADE_4.load(Ordering::Relaxed)) {
+            return true;
+        }
     }
-    fires
+    {
+        let mut heard = HEARD.lock().unwrap();
+        for (ch, chan) in (0..).map(ChId).zip(chan) {
+            let v = (chan.var)(env.var()).load(1).to_f64();
+            // With its flag set there is an event to take, which wakes `links`.
+            if let Some(v) = v
+                && chan.ef_id != NOEVFLAG
+                && !env.ef_test(chan.ef_id)
+            {
+                heard.insert(pv_name(env, ch), v);
+            }
+        }
+    }
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_mut(&pv_name(env, mark)).unwrap();
+    if known.mark == Some(told) {
+        known.mark = None;
+        // Its first `when`, which looks: the look of the other state set that
+        // may be under way has ended then.
+        (*trn, *next) = (0, 1);
+        return true;
+    }
+    let linked = linked(env.var());
+    let pvs = (0..).map(ChId).zip(chan).zip(up);
+    let pvs = pvs.map(|((ch, chan), up)| {
+        let link = match up {
+            false => Link::Away,
+            true if has_come(chan.var_name, linked) => Link::Heard,
+            true => Link::Up,
+        };
+        (pv_name(env, ch), link)
+    });
+    known.pvs = pvs.collect();
+    known.told = Some(told);
+    false
+}
+
+/// It may have taken a first event before `links` found it.
+fn idle_has_looked<V: ProgramVars>(chan: &[SeqChan<V>], linked: fn(&V) -> i32, env: &StateSet<V>) {
+    let mark = pv_name(env, ChId(chan.len() as u32));
+    let mut known = KNOWN.lock().unwrap();
+    let linked = linked(env.var());
+    for ((_, link), chan) in known.get_mut(&mark).unwrap().pvs.iter_mut().zip(chan) {
+        if *link == Link::Up && has_come(chan.var_name, linked) {
+            *link = Link::Heard;
+        }
+    }
+}
+
+/// The look of the program that a test holds. The mark is behind all that the
+/// look is to find.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    Free,
+    /// Not begun, until so many marks have come.
+    Waits(usize),
+    /// The same, until one has, for a look that is held at blade 1.
+    Fills,
+    /// The mark has come.
+    Begins,
+    /// It takes blade 1's events: E:local and fPos are behind it, the other
+    /// blades, `useMono` and the bank before it.
+    AtBlade1,
+    /// It goes on there, and what was put meanwhile comes between two events.
+    Lets(u32),
+    /// The mark has come behind that,
+    Come,
+    /// and the look is still at blade 1.
+    Held,
+}
+
+/// And how many looks are under way.
+static LOOK: (Mutex<(Look, u32)>, Condvar) = (Mutex::new((Look::Free, 0)), Condvar::new());
+
+/// `takes` the program's events, once they may be looked at.
+fn look<T>(takes: impl FnOnce() -> T) -> T {
+    let shut = |look: &mut (Look, u32)| matches!(look.0, Look::Waits(_) | Look::Fills);
+    let look = LOOK.0.lock().unwrap();
+    LOOK.1.wait_while(look, shut).unwrap().1 += 1;
+    let taken = takes();
+    LOOK.0.lock().unwrap().1 -= 1;
+    taken
+}
+
+#[derive(Default)]
+struct Idle {
+    /// The program's event flags as `idle` last began.
+    flags: Vec<bool>,
+    /// How often it has begun with these, one time after the other, and owed
+    /// nothing.
+    rests: u32,
+    begun: u32,
+    /// The mono's value then.
+    mono: f64,
+}
+
+/// By the bank of the program.
+static IDLE: Mutex<BTreeMap<String, Idle>> = Mutex::new(BTreeMap::new());
+
+fn idle_begins<V: ProgramVars>(env: &StateSet<V>, mono: f64, owes: bool) {
+    let bank = pf4.chan.iter().position(|ch| ch.var_name == "bankctl");
+    let bank = pv_name(env, ChId(bank.unwrap() as u32));
+    let flags = (1..=pf4.num_ev_flags).map(|n| env.ef_test(EfId(n)));
+    let flags: Vec<_> = flags.collect();
+    let mut idle = IDLE.lock().unwrap();
+    let idle = idle.entry(bank).or_default();
+    idle.rests = match owes {
+        true => 0,
+        false if idle.flags == flags => idle.rests + 1,
+        false => 1,
+    };
+    idle.flags = flags;
+    idle.begun += 1;
+    idle.mono = mono;
+}
+
+/// `bank`'s program has served all it has heard of, and will not put the bank
+/// of itself. Each time `idle` begins it looks, and then serves one flag.
+async fn rests(bank: &str) {
+    if let Some(idle) = IDLE.lock().unwrap().get_mut(bank) {
+        idle.rests = 0;
+    }
+    let times = || IDLE.lock().unwrap().get(bank).map_or(0, |idle| idle.rests);
+    let rests = once(async || times() >= 3, true).await;
+    assert!(rests, "{bank} is not at rest in {FACT_BUDGET:?}");
+}
+
+/// All that was put before this.
+async fn is_served(ioc: &PvDatabase) {
+    is_told(ioc, MARK).await;
+    rests(BANK_ON.0).await;
+}
+
+/// Bank `b` is on and has answered the energies put before this, also while the
+/// mono moves on: `idle` serves nothing before an energy but the bank's own put
+/// and `debug`.
+async fn has_answered(ioc: &PvDatabase, b: &str) {
+    is_told(ioc, &format!("PF:pf:mark{b}")).await;
+    let begun = || IDLE.lock().unwrap()[&format!("PF:pf:bank{b}")].begun;
+    let served = begun() + 4;
+    assert!(once(async || begun() >= served, true).await, "bank {b}");
+}
+
+/// The program gets the mark.
+fn the_mark_comes() {
+    let look = &mut LOOK.0.lock().unwrap().0;
+    *look = match *look {
+        Look::Waits(1) => Look::Free,
+        Look::Waits(n) => Look::Waits(n - 1),
+        Look::Fills => Look::Begins,
+        Look::Lets(_) => Look::Come,
+        look => look,
+    };
+    LOOK.1.notify_all();
+}
+
+/// The program takes an event of blade 1. It has its lock here, and no other
+/// event can come before it has let it go.
+fn takes_blade_1() {
+    let mut look = LOOK.0.lock().unwrap();
+    if look.0 == Look::Begins {
+        look.0 = Look::AtBlade1;
+        let held = |look: &mut (Look, u32)| look.0 == Look::AtBlade1;
+        look = LOOK.1.wait_while(look, held).unwrap();
+    }
+    match look.0 {
+        Look::Lets(n) => {
+            look.0 = Look::Lets(n + 1);
+            drop(look);
+            // not-a-wait: whoever brings the events comes to the lock in it,
+            // and is the next to have it.
+            std::thread::sleep(Duration::from_millis(1 << n.min(8)));
+        }
+        Look::Come => look.0 = Look::Held,
+        _ => {}
+    }
+}
+
+/// Where [`KNOWN`] has the channels `pvs` names. With 48 programs a wait
+/// that looks for them each time takes the thread that serves their IOCs.
+#[cfg(tokio_backend)]
+async fn channels(pvs: impl Fn(&str) -> bool) -> Vec<(String, usize)> {
+    let looked = async || {
+        let known = KNOWN.lock().unwrap();
+        known.values().all(|known| !known.pvs.is_empty())
+    };
+    assert!(once(looked, true).await, "a program has not looked");
+    let mut its = Vec::new();
+    for (mark, known) in KNOWN.lock().unwrap().iter() {
+        let named = known.pvs.iter().enumerate().filter(|(_, (pv, _))| pvs(pv));
+        its.extend(named.map(|(at, _)| (mark.clone(), at)));
+    }
+    its
 }
 
 /// `goes` takes the IOC that serves `pvs` away. `links` knows an outage only
 /// by finding them disconnected, so nothing brings the IOC back before that.
 #[cfg(tokio_backend)]
 async fn seen_to_go(pvs: impl Fn(&str) -> bool, goes: impl AsyncFnOnce()) {
+    let its = channels(pvs).await;
     let linked = || -> Vec<String> {
-        let linked = LINKED.lock().unwrap();
-        linked
-            .values()
-            .flatten()
-            .filter(|pv| pvs(pv))
-            .cloned()
-            .collect()
+        let known = KNOWN.lock().unwrap();
+        let its = its.iter().map(|(mark, at)| &known[mark].pvs[*at]);
+        let linked = its.filter(|(_, link)| *link != Link::Away);
+        linked.map(|(pv, _)| pv.clone()).collect()
     };
     assert!(
         once(async || !linked().is_empty(), true).await,
@@ -159,14 +651,14 @@ async fn boot_with(extra: &str) -> Pf4 {
 async fn boot_on(hw: &str, extra: &str) -> Pf4 {
     let (ioc, scan) = pf4_ioc(IocBuilder::new(), hw, extra).await;
     let tid = start(&ioc, "A");
-    settle().await;
+    assert!(is_off(tid).await);
     put(&ioc, "PF:pf:f1A", EpicsValue::Double(0.2)).await;
     put(&ioc, "PF:pf:f2A", EpicsValue::Double(0.02)).await;
     put(&ioc, "PF:pf:f3A", EpicsValue::Double(0.0)).await;
     put(&ioc, "PF:pf:f4A", EpicsValue::Double(0.0)).await;
     put(&ioc, "PF:pf:Z2A", EpicsValue::Enum(1)).await;
     put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
-    settle().await;
+    is_served(&ioc).await;
     Pf4 {
         ioc,
         _scan: scan,
@@ -211,12 +703,19 @@ fn with_banks(builder: IocBuilder, p: &str, hw: &str, extra: &str) -> IocBuilder
         .unwrap()
         .db_file(&format!("{DB}pf4bank.db"), &of(&[("B", "B")]))
         .unwrap()
-        .db_string(&at_p(extra), &macros(&[]))
+        .db_string(&at_p(&(MARKS.to_owned() + extra)), &macros(&[]))
         .unwrap()
 }
 
-async fn settle() {
-    task::sleep(Duration::from_millis(1000)).await;
+/// What is not to be has had its time.
+async fn nothing_comes() {
+    // absence-window: ten rounds of the program's `idle`.
+    task::sleep(Duration::from_secs(1)).await;
+}
+
+/// The program is in `bankOff`, where it waits for its bank to go on.
+async fn is_off(tid: SeqThreadId) -> bool {
+    once(async || seq_current_state(tid) == Some("bankOff"), true).await
 }
 
 async fn put(ioc: &PvDatabase, pv: &str, v: EpicsValue) {
@@ -318,19 +817,19 @@ async fn an_fpos_past_15_selects_nothing() {
     }
     let f = boot().await;
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(16)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     for b in ["PF:A1", "PF:A2", "PF:A3", "PF:A4"] {
         assert_eq!(f64_of(&f.ioc, b).await, 0.0, "{b}");
     }
     put(&f.ioc, "PF:pf:bankA", EpicsValue::Enum(2)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(f64_of(&f.ioc, "PF:pf:bankA").await, 1.0);
     assert_eq!(f64_of(&f.ioc, "PF:pf:transA").await, 1.0);
     assert_eq!(f64_of(&f.ioc, "PF:pf:bitFlagA").await, 1.0);
     let (xmit, bits) = bank();
     let pos = numInArray(16, &bits, 2);
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(pos as u16)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(f64_of(&f.ioc, "PF:A2").await, 1.0);
     assert_eq!(f64_of(&f.ioc, "PF:pf:transA").await, xmit[pos as usize]);
     seq_stop(f.tid);
@@ -357,13 +856,13 @@ async fn an_fpos_past_15_during_the_sleep_leaves_the_pass_whole() {
     let (_, bits) = bank();
     let p1 = numInArray(16, &bits, 3);
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(p1 as u16)).await;
-    task::sleep(Duration::from_millis(80)).await;
+    assert_eq!(once(async || blades(&f.ioc).await, 3).await, 3);
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(16)).await;
-    task::sleep(Duration::from_millis(1500)).await;
+    is_served(&f.ioc).await;
     let after_p1 = blades(&f.ioc).await;
     let p2 = numInArray(16, &bits, 2);
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(p2 as u16)).await;
-    task::sleep(Duration::from_millis(1500)).await;
+    is_served(&f.ioc).await;
     let after_p2 = blades(&f.ioc).await;
     seq_stop(f.tid);
     assert_eq!(after_p1, 3, "the pass for p1 {p1} finished whole");
@@ -383,7 +882,7 @@ async fn other_show_fills_at_most_the_300_entry_arrays() {
     }
     let f = boot_with(r#"record(waveform, "PF:pf:E") { field(NELM, "400") }"#).await;
     put(&f.ioc, "PF:pf:OtherShow", EpicsValue::String("Cu".into())).await;
-    settle().await;
+    is_served(&f.ioc).await;
     let cu = optics_rs::data::chantler::find_material("Cu").unwrap();
     let EpicsValue::FloatArray(e) = f.ioc.get_pv("PF:pf:E").unwrap() else {
         panic!("E is FTVL FLOAT");
@@ -437,7 +936,7 @@ async fn a_new_position_puts_every_bit_and_recalculates() {
     // Not the current position's label, so it posts no fPos.
     put(&f.ioc, "PF:pf:fPosA.FFST", EpicsValue::String("x".into())).await;
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(pos as u16)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     let after = bit_puts(&f.ioc).await;
     for i in 0..4 {
         assert_eq!(after[i] - before[i], 1.0, "PF:A{}", i + 1);
@@ -461,7 +960,7 @@ async fn a_repost_of_the_current_position_no_longer_reputs_the_blades() {
     let f = boot_with(COUNT_BITS).await;
     let before = bit_puts(&f.ioc).await;
     put(&f.ioc, "PF:pf:fPosA.ZRST", EpicsValue::String("x".into())).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(bit_puts(&f.ioc).await, before);
     // No bankControl 3 rewrote the label.
     assert_eq!(string_of(&f.ioc, "PF:pf:fPosA.ZRST").await, "x");
@@ -477,7 +976,7 @@ async fn a_display_bit_put_leaves_the_hardware_bit() {
     }
     let f = boot().await;
     put(&f.ioc, "PF:pf:displayBit1A", EpicsValue::Enum(1)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(f64_of(&f.ioc, "PF:A1").await, 0.0);
     assert_eq!(f64_of(&f.ioc, "PF:pf:fPosA").await, 0.0);
     seq_stop(f.tid);
@@ -493,7 +992,7 @@ async fn filter_pos_waits_for_a_bit_put_before_its_display_bit() {
     }
     let f = boot_on(HELD, BANKCTL).await;
     hold(&f.ioc).await;
-    settle().await;
+    nothing_comes().await;
     assert_eq!(f64_of(&f.ioc, "PF:pf:displayBit1A").await, 0.0);
     put_all(&f.ioc, &[RELEASE]).await;
     let shown = async || f64_of(&f.ioc, "PF:pf:displayBit1A").await;
@@ -642,7 +1141,7 @@ async fn a_hardware_bit_while_the_program_starts_is_shown() {
     let (ioc, _scan, tid) = held_in_its_put(DISPLAY_BIT).await;
     put_all(&ioc, &[("PF:A1", EpicsValue::Enum(1)), RELEASE]).await;
     let read = async || {
-        settle().await;
+        is_served(&ioc).await;
         let shown = f64_of(&ioc, "PF:pf:displayBit1A").await;
         (f64_of(&ioc, "PF:A1").await, shown)
     };
@@ -704,7 +1203,7 @@ async fn two_banks_keep_following_the_mono() {
     }
     let f = boot_with(BANK_B).await;
     let b = start(&f.ioc, "B");
-    settle().await;
+    assert!(is_off(b).await);
     assert_eq!(energy(&f.ioc).await, (1.0, 10.0));
     let (_, bits) = bank();
     for (kev, pattern) in [(11.0, 1), (12.0, 2), (13.0, 3)] {
@@ -713,7 +1212,7 @@ async fn two_banks_keep_following_the_mono() {
         // not-a-wait: the mono moves within filterPos's 0.2 s.
         task::sleep(Duration::from_millis(50)).await;
         put(&f.ioc, "PF:mono", EpicsValue::Double(kev)).await;
-        settle().await;
+        is_served(&f.ioc).await;
         assert_eq!(energy(&f.ioc).await, (1.0, kev));
     }
     seq_stop(f.tid);
@@ -731,21 +1230,21 @@ async fn an_operators_energy_selects_local() {
     let f = boot().await;
     let at_10 = string_of(&f.ioc, "PF:pf:fPosA.FFST").await;
     put(&f.ioc, "PF:pf:E:local", EpicsValue::Double(20.0)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(energy(&f.ioc).await, (0.0, 20.0));
     assert_ne!(string_of(&f.ioc, "PF:pf:fPosA.FFST").await, at_10);
     put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     put(&f.ioc, "PF:mono", EpicsValue::Double(10.0)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(energy(&f.ioc).await, (0.0, 20.0));
     put(&f.ioc, "PF:pf:E:local", EpicsValue::Double(10.0)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(energy(&f.ioc).await, (0.0, 10.0));
     assert_eq!(string_of(&f.ioc, "PF:pf:fPosA.FFST").await, at_10);
     put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
     put(&f.ioc, "PF:pf:useMono", EpicsValue::Enum(1)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
     seq_stop(f.tid);
 }
@@ -758,11 +1257,11 @@ async fn a_nan_from_the_mono_keeps_it_followed() {
     }
     let f = boot().await;
     put(&f.ioc, "PF:mono", EpicsValue::Double(f64::NAN)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     let (use_mono, local) = energy(&f.ioc).await;
     assert_eq!((use_mono, local.is_nan()), (1.0, true));
     put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
-    settle().await;
+    is_served(&f.ioc).await;
     assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
     seq_stop(f.tid);
 }
@@ -908,9 +1407,9 @@ an_operators_energy_among! {
         [(MONO, 10.001), (MONO, 10.002), (TYPED, 10.001), (MONO, 10.003)] => 10.001,
 }
 
-/// More of them at once than the program's queue holds: an `E:local` whose
-/// `displayEnergy` it may have lost follows the mono, and the next one is
-/// judged as ever.
+/// More of them at once than the program's queues hold: an `E:local` whose
+/// `displayEnergy` it has lost follows the mono, and the next one is judged as
+/// ever.
 #[epics_base_rs::epics_test]
 async fn many_steps_of_the_mono_at_once_are_followed() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -918,11 +1417,15 @@ async fn many_steps_of_the_mono_at_once_are_followed() {
     }
     let f = boot().await;
     let kev = |n: i32| 10.0 + f64::from(n) * 0.001;
-    for n in 1..=150 {
-        show(&f.ioc, kev(n)).await;
-        local(&f.ioc, kev(n)).await;
+    let step = |pv, n| (pv, EpicsValue::Double(kev(n)));
+    // One is shown alone, so that the queues do not lose the same steps.
+    let mut steps = vec![step("PF:pf:displayEnergy", 1)];
+    for n in 2..=150 {
+        steps.push(step("PF:pf:displayEnergy", n));
+        steps.push(step("PF:pf:E:local", n));
     }
-    settle().await;
+    before_a_look(&f.ioc, steps.chunks(50)).await;
+    is_served(&f.ioc).await;
     assert_eq!(energy(&f.ioc).await, (1.0, kev(150)));
     local(&f.ioc, 20.0).await;
     let read = async || energy(&f.ioc).await;
@@ -977,21 +1480,37 @@ async fn both_banks() -> (Arc<PvDatabase>, ScanOwner, [SeqThreadId; 2]) {
 
 /// While the mono moves on, an operator's energy selects "local E" and stays,
 /// "mono E" follows the mono again until the next, and a bank switched off
-/// and on in between changes neither.
+/// and on in between changes neither. "mono E" waits until each bank that is
+/// on has answered the energy: both put "local E".
 #[epics_base_rs::epics_test]
 async fn an_operators_energy_wins_while_the_mono_moves() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let (ioc, _scan, programs) = both_banks().await;
+    // In a nearly full event queue a step takes the place of the energy typed
+    // before it.
+    let heard = |kev| {
+        let idle = IDLE.lock().unwrap();
+        let mut banks = programs.iter().zip(["PF:pf:bankA", "PF:pf:bankB"]);
+        banks.all(|(&tid, bank)| {
+            idle.get(bank).is_some_and(|idle| idle.mono == kev)
+                || seq_current_state(tid) == Some("bankOff")
+        })
+    };
     let steps = Cell::new(0);
     let mono = async {
         loop {
             steps.set(steps.get() + 1);
             let kev = 10.0 + f64::from(steps.get() % 1000) * 0.001;
             put(&ioc, "PF:mono", EpicsValue::Double(kev)).await;
-            // not-a-wait: the mono's own pace.
-            task::sleep(Duration::from_millis(2)).await;
+            loop {
+                // not-a-wait: the mono's own pace.
+                task::sleep(Duration::from_millis(2)).await;
+                if heard(kev) {
+                    break;
+                }
+            }
         }
     };
     let moved_on = async || {
@@ -1005,11 +1524,21 @@ async fn an_operators_energy_wins_while_the_mono_moves() {
     };
     let operator = async {
         for n in 0..ROUNDS {
-            let bank = ["PF:pf:bankA", "PF:pf:bankB"][n as usize % 2];
+            let nth = n as usize % 2;
+            let bank = ["PF:pf:bankA", "PF:pf:bankB"][nth];
             let typed = (0.0, 20.0 + f64::from(n));
-            put(&ioc, bank, EpicsValue::Enum(u16::from(n % 3 == 0))).await;
+            let stays_on = n % 3 == 0;
+            if stays_on {
+                put(&ioc, bank, EpicsValue::Enum(1)).await;
+            } else {
+                goes_off(&ioc, bank, programs[nth]).await;
+            }
             local(&ioc, typed.1).await;
             assert_eq!(once(read, typed).await, typed, "round {n}");
+            has_answered(&ioc, ["B", "A"][nth]).await;
+            if stays_on {
+                has_answered(&ioc, ["A", "B"][nth]).await;
+            }
             moved_on().await;
             assert_eq!(read().await, typed, "round {n}");
             put(&ioc, bank, EpicsValue::Enum(1)).await;
@@ -1029,6 +1558,51 @@ async fn an_operators_energy_wins_while_the_mono_moves() {
 }
 
 const ROUNDS: u32 = 20;
+
+/// The other bank's program shows the next energy while this one has not
+/// heard its own `E:local` yet. The two PVs are in two event queues of the
+/// IOC, as with other programs before this one.
+#[epics_base_rs::epics_test]
+async fn use_mono_stays_on_with_the_energies_in_two_event_queues() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let mut monitored = pf4.chan.iter().filter(|ch| ch.monitored);
+    let shown = monitored.position(|ch| ch.var_name == "displayPosted");
+    // It has the last place of the first queue.
+    let others = events_per_que() - 2 - shown.unwrap();
+    let records = |i| format!("record(ao, \"PF:other{i}\") {{}}\n");
+    let extra = saved_on("A") + &(0..others).map(records).collect::<String>();
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, &extra).await;
+    let other = start_other(&ioc, others as u32).await;
+    let tid = start(&ioc, "A");
+    let label = async || string_of(&ioc, "PF:pf:fPosA.FFST").await;
+    assert_eq!(once(label, "9.263e-02".into()).await, "9.263e-02");
+    is_served(&ioc).await;
+
+    let kev = |pv, kev| (pv, EpicsValue::Double(kev));
+    FOLLOWS.holds();
+    EVENTS.holds();
+    put_all(&ioc, &[kev("PF:mono", 11.0)]).await;
+    FOLLOWS.has_come(1).await;
+    put_all(&ioc, &[kev("PF:other0", 1.0)]).await;
+    EVENTS.has_come(1).await;
+    FOLLOWS.lets(1);
+    FOLLOWS.has_come(2).await;
+    let next = ["PF:mono", "PF:pf:displayEnergy", "PF:pf:E:local"].map(|pv| kev(pv, 12.0));
+    put_all(&ioc, &next).await;
+    put_all(&ioc, &[kev("PF:other0", 2.0)]).await;
+    EVENTS.lets(1);
+    EVENTS.has_come(2).await;
+    FOLLOWS.lets(2);
+    FOLLOWS.has_come(3).await;
+    FOLLOWS.lets(u32::MAX);
+    EVENTS.lets(u32::MAX);
+    is_served(&ioc).await;
+    assert_eq!(energy(&ioc).await, (1.0, 12.0));
+    seq_stop(tid);
+    seq_stop(other);
+}
 
 /// One program's put of a mono step is held while the other comes with the
 /// next: the other's two puts do not fall between the one's.
@@ -1157,7 +1731,9 @@ async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
     let saved = r#"record(ao, "PF:pf:E:local") { field(VAL, "8") }"#;
     let (ioc, _scan) = pf4_ioc(guarded_motor::client(), &hw, saved).await;
     let programs = [start(&ioc, "A"), start(&ioc, "B")];
-    settle().await;
+    for tid in programs {
+        assert!(is_off(tid).await);
+    }
     put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
     put(&ioc, "PF:pf:bankB", EpicsValue::Enum(1)).await;
     let label = async || string_of(&ioc, "PF:pf:fPosB.ZRST").await;
@@ -1181,7 +1757,7 @@ async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
         once(async || energy(&ioc).await, (1.0, 12.0)).await,
         (1.0, 12.0)
     );
-    settle().await;
+    nothing_comes().await;
     assert_eq!(energy(&ioc).await, (1.0, 12.0));
     put(&mono, "PF:mono", EpicsValue::Double(13.0)).await;
     assert_eq!(
@@ -1235,8 +1811,12 @@ async fn bank_a(ioc: &PvDatabase) -> Bank {
 /// The bank goes off. A step of the program that has read the bank as on just
 /// before puts it on again, as in C: then once more.
 async fn bank_off(ioc: &PvDatabase, tid: SeqThreadId) {
+    goes_off(ioc, BANK_OFF.0, tid).await;
+}
+
+async fn goes_off(ioc: &PvDatabase, bank: &str, tid: SeqThreadId) {
     let is_off = async || {
-        put_all(ioc, &[BANK_OFF]).await;
+        put_all(ioc, &[(bank, BANK_OFF.1)]).await;
         seq_current_state(tid) == Some("bankOff")
     };
     assert!(once(is_off, true).await);
@@ -1271,11 +1851,14 @@ async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)],
         drop(server.monitored("m").await);
     }
     for (pv, v) in puts {
-        settle().await;
+        match mono {
+            Mono::Away | Mono::Late => is_served(&ioc).await,
+            Mono::Mute => is_told(&ioc, MARK).await,
+        }
         put(&ioc, pv, v.clone()).await;
     }
     if mono == Mono::Late {
-        settle().await;
+        is_served(&ioc).await;
         drop(stall.take());
         let mono = server.monitored("m").await;
         mono.segment([mono.event("m", 12.0)]);
@@ -1283,7 +1866,7 @@ async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)],
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
     let read = async || bank_a(&ioc).await;
     assert_eq!(once(read, want).await, want);
-    settle().await;
+    nothing_comes().await;
     assert_eq!(read().await, want);
     seq_stop(tid);
 }
@@ -1291,10 +1874,9 @@ async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)],
 const BLADE_1: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(1));
 const BLADE_1_OUT: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(0));
 const BLADE_2: (&str, EpicsValue) = ("PF:A2", EpicsValue::Enum(1));
-#[cfg(tokio_backend)]
 const BLADE_3: (&str, EpicsValue) = ("PF:A3", EpicsValue::Enum(1));
+const POSITION_0: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(0));
 const POSITION_5: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(5));
-#[cfg(tokio_backend)]
 const fn position(n: u16) -> (&'static str, EpicsValue) {
     (POSITION_5.0, EpicsValue::Enum(n))
 }
@@ -1384,7 +1966,7 @@ async fn an_alarm_of_a_record_moves_nothing() {
         "PF:pf:bankA.ONSV",
     ] {
         put_all(&ioc, &[alarm(sevr)]).await;
-        settle().await;
+        is_served(&ioc).await;
         let (rec, _) = sevr.split_once('.').unwrap();
         assert_eq!(f64_of(&ioc, &format!("{rec}.SEVR")).await, 1.0, "{sevr}");
         assert_eq!(bank_a(&ioc).await, ((1.0, 10.0), 5.0, 0b0101), "{sevr}");
@@ -1405,7 +1987,7 @@ async fn a_bank_without_an_energy_drives_nothing() {
     let label = async || string_of(&ioc, "PF:pf:fPosA.FFST").await;
     let unlabelled = label().await;
     let tid = start(&ioc, "A");
-    settle().await;
+    is_served(&ioc).await;
     let (pv, v) = POSITION_5;
     put(&ioc, pv, v).await;
     // absence-window: twice the time the program lets an energy settle.
@@ -1462,14 +2044,23 @@ record(bo, "PF:pf:useMono") { field(VAL, "0") }
 "#;
     let (ioc, _scan) = pf4_ioc(IocBuilder::new(), &hw, saved).await;
     let tid = start(&ioc, "A");
+    let is_still = async || {
+        is_told(&ioc, MARK).await;
+        if f64_of(&ioc, BANK_OFF.0).await == 0.0 {
+            assert!(is_off(tid).await);
+        } else {
+            rests(BANK_ON.0).await;
+        }
+    };
     assert_eq!(once(async || blades(&ioc).await, 0b0001).await, 0b0001);
+    is_still().await;
     let mut looks = Vec::new();
     for step in steps {
         match step {
             Off::Put((pv, v)) => put(&ioc, pv, v.clone()).await,
             Off::Look => {
-                // absence-window: twice the time the program lets an energy settle.
-                task::sleep(Duration::from_secs(3)).await;
+                is_still().await;
+                nothing_comes().await;
                 looks.push((blades(&ioc).await, energy(&ioc).await.1));
             }
         }
@@ -1555,7 +2146,6 @@ async fn without_an_energy(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadI
     let held = format!("{SAVED_ON}{}", holding(rec));
     let (ioc, scan) = pf4_ioc(IocBuilder::new(), &hw, &held).await;
     let tid = start(&ioc, "A");
-    settle().await;
     (ioc, scan, tid)
 }
 
@@ -1566,7 +2156,7 @@ const MONO_12: (&str, EpicsValue) = ("PF:mono", EpicsValue::Double(12.0));
 async fn ends_with(ioc: &PvDatabase, want: Bank) {
     let read = async || bank_a(ioc).await;
     assert_eq!(once(read, want).await, want);
-    settle().await;
+    nothing_comes().await;
     assert_eq!(read().await, want);
 }
 
@@ -1576,11 +2166,16 @@ async fn puts_during_init(puts: &[(&str, EpicsValue)], want: Bank) {
         return;
     }
     let (ioc, _scan, tid) = without_an_energy(DISPLAY_BIT).await;
+    let held = async || f64_of(&ioc, "PF:puts").await;
+    assert_eq!(once(held, 1.0).await, 1.0);
     assert_eq!(seq_current_state(tid), Some("init"));
-    for put in puts.iter().chain(&[RELEASE, MONO_12]) {
+    for put in puts {
         put_all(&ioc, std::slice::from_ref(put)).await;
-        settle().await;
+        is_told(&ioc, MARK).await;
     }
+    put_all(&ioc, &[RELEASE]).await;
+    is_served(&ioc).await;
+    put_all(&ioc, &[MONO_12]).await;
     ends_with(&ioc, want).await;
     seq_stop(tid);
 }
@@ -1615,7 +2210,7 @@ async fn an_alarm_of_use_mono_during_init_leaves_the_energy() {
 }
 
 /// `puts` made with the bank off, before it ever calculated.
-async fn puts_with_the_bank_off(saved: &str, puts: &[(&str, EpicsValue)], want: Bank) {
+async fn puts_with_the_bank_off(saved: &str, puts: &[Put], want: Bank) {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -1624,10 +2219,12 @@ async fn puts_with_the_bank_off(saved: &str, puts: &[(&str, EpicsValue)], want: 
     let tid = start(&ioc, "A");
     let state = async || seq_current_state(tid);
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
-    for put in [&[BANK_OFF], puts, &[MONO_12, BANK_ON]].concat() {
-        put_all(&ioc, &[put]).await;
-        settle().await;
-    }
+    one_by_one(
+        &ioc,
+        tid,
+        &[&[BANK_OFF], puts, &[MONO_12, BANK_ON]].concat(),
+    )
+    .await;
     ends_with(&ioc, want).await;
     for i in 0..4 {
         let shown = f64_of(&ioc, &format!("PF:pf:displayBit{}A", i + 1)).await;
@@ -1700,7 +2297,8 @@ async fn blades_away<const N: usize>(
     Some((ports, ioc, scan, tid))
 }
 
-/// A database on a CA server, for the program that runs beside it.
+/// A database on a CA server, for the program that runs beside it and has
+/// heard the first event of each of its inputs there: a later one is asked for.
 #[cfg(tokio_backend)]
 struct Served {
     db: Arc<PvDatabase>,
@@ -1714,13 +2312,20 @@ impl Served {
         let server = CaServer::from_parts(db.clone(), port, Some(0), None, None)
             .await
             .unwrap();
-        let stats = server.stats();
         let serving = tokio::spawn(async move {
             let _ = server.run().await;
         });
-        let found = async || stats.connects_total.load(Ordering::Relaxed) > 0;
-        assert!(once(found, true).await);
-        settle().await;
+        let its = channels(|pv| db.get_pv(pv).is_ok()).await;
+        assert!(!its.is_empty());
+        let heard = async || {
+            let known = KNOWN.lock().unwrap();
+            let mut its = its.iter().map(|(mark, at)| known[mark].pvs[*at].1);
+            its.all(|link| link == Link::Heard)
+        };
+        assert!(
+            once(heard, true).await,
+            "not all of the IOC is heard in {FACT_BUDGET:?}"
+        );
         Self { db, port, serving }
     }
 
@@ -1774,14 +2379,15 @@ impl Blade {
 /// `puts` made while the program waits for the IOC of blade 4.
 #[cfg(tokio_backend)]
 async fn puts_with_blade_4_away(saved: &str, puts: &[(&str, EpicsValue)], want: Bank) {
+    WAITS_FOR_BLADE_4.store(true, Ordering::Relaxed);
     let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", saved).await else {
         return;
     };
     for (pv, v) in puts {
-        settle().await;
+        is_told(&ioc, MARK).await;
         put(&ioc, pv, v.clone()).await;
     }
-    settle().await;
+    is_told(&ioc, MARK).await;
     assert_ne!(seq_current_state(tid), Some("idle"));
     let blade = Blade::start(port, 4, 0).await;
     ends_with(&ioc, want).await;
@@ -1872,7 +2478,8 @@ async fn behind_a_reconnect(
         blades.segment(["B", "C", "D"].map(|name| blades.event(name, 0.0)));
         blades.segment(events.iter().map(|&val| blades.event("A", val)));
     }
-    settle().await;
+    let last = events.last().unwrap();
+    is_heard("A", &EpicsValue::Double(*last)).await;
     drop(stall);
     {
         let mono = server.monitored("m").await;
@@ -1916,8 +2523,8 @@ async fn an_alarm_right_behind_a_blades_reconnect_leaves_the_position() {
 /// is away, and it comes back with the blade at each of `vals` in turn.
 #[cfg(tokio_backend)]
 async fn puts_while_blade_4_is_gone(
-    before: &[(&str, EpicsValue)],
-    puts: &[(&str, EpicsValue)],
+    before: &[Put],
+    puts: &[Put],
     vals: &[u8],
     want: Bank,
     in_: bool,
@@ -1927,16 +2534,10 @@ async fn puts_while_blade_4_is_gone(
     };
     let mut blade = Blade::start(port, 4, 0).await;
     ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
-    for put in before {
-        put_all(&ioc, std::slice::from_ref(put)).await;
-        settle().await;
-    }
+    one_by_one(&ioc, tid, before).await;
     blade.0.go().await;
-    for put in puts {
-        settle().await;
-        put_all(&ioc, std::slice::from_ref(put)).await;
-    }
-    settle().await;
+    is_told(&ioc, MARK).await;
+    one_by_one(&ioc, tid, puts).await;
     blade = Blade::start(port, 4, vals[0]).await;
     for &val in &vals[1..] {
         blade.restart(val).await;
@@ -2008,7 +2609,7 @@ async fn a_blade_that_comes_in_late_to_all_out_is_taken_out() {
     };
     let label = async || string_of(&ioc, "PF:pf:fPosA.ZRST").await;
     assert_eq!(once(label, OPEN.into()).await, OPEN);
-    settle().await;
+    is_served(&ioc).await;
     let blade = Blade::start(port, 4, 1).await;
     assert!(!once(async || blade.is_in().await, false).await);
     ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
@@ -2040,7 +2641,7 @@ async fn a_position_that_did_not_reach_a_blade_goes_as_the_banks_ioc_restarts() 
         once(async || at(&bank, 3).await, (5.0, 1.0)).await,
         (5.0, 1.0)
     );
-    settle().await;
+    is_served(&bank.db).await;
     let (restarted, _) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{SAVED_3}")).await;
     bank.restart(restarted).await;
     assert_eq!(
@@ -2052,7 +2653,7 @@ async fn a_position_that_did_not_reach_a_blade_goes_as_the_banks_ioc_restarts() 
         once(async || at(&bank, 4).await, (13.0, 1.0)).await,
         (13.0, 1.0)
     );
-    settle().await;
+    nothing_comes().await;
     assert!(blade.is_in().await);
     seq_stop(tid);
     blade.stop().await;
@@ -2084,15 +2685,25 @@ async fn around_a_restart(steps: &[Step], want: Bank, in_: bool) {
         .iter()
         .chain(&[Step::Put(MONO_12), Step::Put(BANK_ON)])
     {
-        match step {
-            Step::Put(put) => put_all(&ioc, std::slice::from_ref(put)).await,
-            Step::Hand(val) => {
-                let val = EpicsValue::Enum(u16::from(*val));
-                put(&blade.0.db, "PF:away4", val).await;
+        let of_blade_4 = |val: u8| ("PF:away4", EpicsValue::Enum(val.into()));
+        let put = match step {
+            Step::Put(put) => {
+                one_by_one(&ioc, tid, std::slice::from_ref(put)).await;
+                continue;
             }
-            Step::Restart => blade.restart(u8::from(blade.is_in().await)).await,
-        }
-        settle().await;
+            Step::Hand(val) => {
+                let (pv, val) = of_blade_4(*val);
+                put(&blade.0.db, pv, val.clone()).await;
+                is_heard(pv, &val).await;
+                (pv, val)
+            }
+            Step::Restart => {
+                let val = u8::from(blade.is_in().await);
+                blade.restart(val).await;
+                of_blade_4(val)
+            }
+        };
+        is_taken(&ioc, tid, &put).await;
     }
     ends_with(&ioc, want).await;
     assert_eq!(blade.is_in().await, in_);
@@ -2144,12 +2755,13 @@ async fn a_blade_moved_after_its_ioc_restarted_stays() {
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_position_asked_for_before_a_restart_with_another_blade_away_is_taken() {
+    WAITS_FOR_BLADE_4.store(true, Ordering::Relaxed);
     let Some((ports, ioc, _scan, tid)) = blades_away([1, 4], "10", "").await else {
         return;
     };
     let mut first = Blade::start(ports[0], 1, 0).await;
     put_all(&ioc, &[POSITION_5]).await;
-    settle().await;
+    is_told(&ioc, MARK).await;
     first.restart(0).await;
     assert_ne!(seq_current_state(tid), Some("idle"));
     let last = Blade::start(ports[1], 4, 0).await;
@@ -2175,7 +2787,7 @@ async fn a_position_asked_for_before_a_restart_nobody_waits_for_is_taken() {
     blade.restart(1).await;
     assert_eq!(puts().await, 1.0);
     put_all(&ioc, &[RELEASE]).await;
-    settle().await;
+    is_served(&ioc).await;
     put_all(&ioc, &[MONO_12]).await;
     ends_with(&ioc, ((1.0, 12.0), 5.0, 0b0101)).await;
     assert!(!blade.is_in().await);
@@ -2206,7 +2818,7 @@ async fn the_banks_ioc_restarts(
     let mut bank = Served::start(bank, port).await;
     let state = async || seq_current_state(tid);
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
-    settle().await;
+    is_served(&bank.db).await;
     let put = async |(pv, v): &(&str, EpicsValue), bank: &PvDatabase| {
         let db = if pv.starts_with("PF:pf:") {
             bank
@@ -2217,7 +2829,8 @@ async fn the_banks_ioc_restarts(
     };
     for one in before {
         put(one, &bank.db).await;
-        settle().await;
+        is_heard(one.0, &one.1).await;
+        is_taken(&bank.db, tid, one).await;
     }
     let (restarted, _scan) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{saved}")).await;
     bank.restart(restarted).await;
@@ -2236,7 +2849,7 @@ async fn the_banks_ioc_restarts(
     };
     let want = (want, want.2);
     assert_eq!(once(now, want).await, want);
-    settle().await;
+    nothing_comes().await;
     assert_eq!(now().await, want);
     let on = f64_of(&bank.db, "PF:pf:bankA").await;
     seq_stop(tid);
@@ -2443,7 +3056,7 @@ impl BankApart {
             .unwrap()
             .db_string(&elsewhere(&SAVED_ON.replace("bankA", "bank$(B)")), &of_a)
             .unwrap()
-            .db_string(&format!("{SAVED_LOCAL}{off}"), &macros(&[]))
+            .db_string(&format!("{SAVED_LOCAL}{off}{MARKS}"), &macros(&[]))
             .unwrap()
             .build_served()
             .await
@@ -2454,6 +3067,7 @@ impl BankApart {
         ends_with(&ioc, ((0.0, 8.0), 0.0, 0)).await;
         put_all(&ioc, &[BLADE_1]).await;
         ends_with(&ioc, ((0.0, 8.0), 1.0, 0b0001)).await;
+        is_served(&ioc).await;
         Some(Self {
             relay,
             bank,
@@ -2505,7 +3119,7 @@ async fn a_blade_moved_before_the_restarted_bank_is_heard_leaves_it_off() {
     pf.relay.pass();
     let state = async || seq_current_state(pf.tid);
     assert_eq!(once(state, Some("bankOff")).await, Some("bankOff"));
-    settle().await;
+    nothing_comes().await;
     assert_eq!(pf.on().await, 0.0);
     seq_stop(pf.tid);
 }
@@ -2525,6 +3139,48 @@ async fn a_position_asked_for_before_the_restarted_bank_is_heard_waits_for_it() 
     pf.put(1).await;
     ends_with(&pf.ioc, ((0.0, 8.0), 5.0, 0b0101)).await;
     seq_stop(pf.tid);
+}
+
+/// The bank is known as off, and on as its IOC comes back.
+#[cfg(tokio_backend)]
+async fn puts_while_the_banks_ioc_is_away(puts: &[Put], want: Bank) {
+    let Some(pf) = BankApart::start().await else {
+        return;
+    };
+    pf.put(0).await;
+    let state = async || seq_current_state(pf.tid);
+    assert_eq!(once(state, Some("bankOff")).await, Some("bankOff"));
+    pf.goes().await;
+    for put in puts {
+        put_all(&pf.ioc, std::slice::from_ref(put)).await;
+        is_told(&pf.ioc, MARK).await;
+    }
+    pf.put(1).await;
+    pf.relay.mend();
+    ends_with(&pf.ioc, want).await;
+    seq_stop(pf.tid);
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn an_energy_typed_while_the_banks_ioc_is_away_counts() {
+    let want = ((0.0, 20.0), 1.0, 0b0001);
+    puts_while_the_banks_ioc_is_away(&[MONO_ON, ENERGY_20], want).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn use_mono_on_behind_an_energy_while_the_banks_ioc_is_away_counts() {
+    let want = ((1.0, 10.0), 1.0, 0b0001);
+    puts_while_the_banks_ioc_is_away(&[ENERGY_20, MONO_ON], want).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn use_mono_off_and_on_behind_an_energy_while_the_banks_ioc_is_away_counts() {
+    let puts = [MONO_ON, ENERGY_20, MONO_OFF, MONO_ON];
+    let want = ((1.0, 10.0), 1.0, 0b0001);
+    puts_while_the_banks_ioc_is_away(&puts, want).await;
 }
 
 /// The calculation's labels post the position, and the bank's IOC restarts
@@ -2556,9 +3212,9 @@ async fn a_thickness_changed_while_the_banks_ioc_is_away_counts_as_it_returns() 
         return;
     };
     pf.goes().await;
-    settle().await;
+    is_told(&pf.ioc, MARK).await;
     pf.blade_1_gets_thicker().await;
-    settle().await;
+    is_told(&pf.ioc, MARK).await;
     put_all(&pf.ioc, &[BLADE_2]).await;
     ends_with(&pf.ioc, ((0.0, 8.0), 3.0, 0b0011)).await;
     pf.relay.mend();
@@ -2594,7 +3250,7 @@ async fn display_bits_that_connect_alone_show_the_blades() {
     put_all(&ioc, &[BLADE_1]).await;
     let shown = async |db: &PvDatabase| f64_of(db, &bit(1)).await;
     assert_eq!(once(async || shown(&bits.db).await, 1.0).await, 1.0);
-    settle().await;
+    is_served(&ioc).await;
     bits.restart(displays().await).await;
     assert_eq!(once(async || shown(&bits.db).await, 1.0).await, 1.0);
     bank_off(&ioc, tid).await;
@@ -2614,33 +3270,33 @@ async fn use_mono_stays_on_as_the_banks_ioc_restarts() {
 
 async fn a_position_in_the_first_calculation(rec: &str, position: u16, want: Bank) {
     let position = ("PF:pf:fPosA", EpicsValue::Enum(position));
-    if let Some(on) = in_the_first_calculation(rec, position, want).await {
-        assert_eq!(on, 1.0);
-    }
+    in_the_first_calculation(rec, position, want, true).await;
 }
 
 /// `asked` for behind a blade, as the first calculation begins: in the
-/// program's put to `rec`. What the bank is in the end.
-async fn in_the_first_calculation(rec: &str, asked: (&str, EpicsValue), want: Bank) -> Option<f64> {
+/// program's put to `rec`. The bank is `on` in the end.
+async fn in_the_first_calculation(rec: &str, asked: (&str, EpicsValue), want: Bank, on: bool) {
     if own_process::rerun_with_env::<&str>(&[]) {
-        return None;
+        return;
     }
     let (ioc, _scan, tid) = without_an_energy(rec).await;
-    for put in [RELEASE, BLADE_1, HOLD] {
-        put_all(&ioc, &[put]).await;
-        settle().await;
-    }
+    is_told(&ioc, MARK).await;
+    put_all(&ioc, &[RELEASE, BLADE_1]).await;
+    is_served(&ioc).await;
+    put_all(&ioc, &[HOLD]).await;
     let puts = async || f64_of(&ioc, "PF:puts").await;
     let held = puts().await + 1.0;
     put_all(&ioc, &[MONO_12]).await;
     assert_eq!(once(puts, held).await, held);
-    for put in [asked, RELEASE] {
-        put_all(&ioc, &[put]).await;
-        settle().await;
-    }
+    put_all(&ioc, &[asked]).await;
+    is_told(&ioc, MARK).await;
+    put_all(&ioc, &[RELEASE]).await;
     ends_with(&ioc, want).await;
+    if on {
+        rests(BANK_ON.0).await;
+    }
+    assert_eq!(f64_of(&ioc, BANK_ON.0).await, f64::from(on));
     seq_stop(tid);
-    Some(f64_of(&ioc, "PF:pf:bankA").await)
 }
 
 const BANK: &str = r#"mbbo, "PF:pf:bankA""#;
@@ -2666,9 +3322,7 @@ async fn a_position_during_the_first_calculation_is_taken() {
 async fn a_bank_put_off_during_the_first_calculation_stays_off() {
     let rec = r#"mbbo, "PF:pf:fPosA""#;
     let want = ((1.0, 12.0), 1.0, 0b0001);
-    if let Some(on) = in_the_first_calculation(rec, BANK_OFF, want).await {
-        assert_eq!(on, 0.0);
-    }
+    in_the_first_calculation(rec, BANK_OFF, want, false).await;
 }
 
 /// `fPosA` has shown the blade by then: a put of what it is already posts
@@ -2809,12 +3463,14 @@ record(mbbo, "PF:pf:fPosA") {{ field(VAL, "{pos}") }}
 }
 
 /// Some inputs while the program waits in its start, the rest after it goes
-/// on: `fourth` lets it, puts blade 4 in or out, and restarts its IOC.
+/// on: `fourth` lets it, puts blade 4 in or out, and restarts its IOC. An input
+/// that is not `timed` counts as the later one when the one before it is heard.
 async fn inputs_in_any_order(
     mut asked: Asked,
     ioc: &PvDatabase,
     p: &str,
     tid: SeqThreadId,
+    timed: bool,
     mut fourth: impl AsyncFnMut(Fourth) -> bool,
 ) {
     let at_p = |pv: &str| pv.replace("PF:", p);
@@ -2829,15 +3485,27 @@ async fn inputs_in_any_order(
                 .log
                 .push_str(&format!(" goes on={}", asked.blades >> 3));
             asked.energy_done();
+            if !asked.bank {
+                assert!(is_off(tid).await, "{}", asked.log);
+            }
         } else {
             match asked.next(n > early) {
                 Input::Put(pv, v) => {
+                    // An mbbo's event has the time of the first put it tells
+                    // of, and the value of the last.
+                    if [POSITION_5.0, BANK_ON.0].contains(&pv) {
+                        let (last, _) = value_of(ioc, &at_p(pv));
+                        is_heard(&at_p(pv), &last).await;
+                    }
                     let bank_goes_off = n > early && pv == BANK_OFF.0 && !asked.bank;
                     let is_put = async || {
                         put_all(ioc, &[(&at_p(pv), v.clone())]).await;
                         !bank_goes_off || seq_current_state(tid) == Some("bankOff")
                     };
                     assert!(once(is_put, true).await, "{}", asked.log);
+                    if !timed && (n < early || !asked.bank) {
+                        is_heard(&at_p(pv), &v).await;
+                    }
                 }
                 Input::Blade4 => {
                     fourth(Fourth::Hand(asked.blades >> 3)).await;
@@ -2847,10 +3515,15 @@ async fn inputs_in_any_order(
                 }
             }
         }
-        settle().await;
-        if n >= early && asked.bank {
+        if n < early {
+            // not-a-wait: a put holds the program for 10 s at the most.
+            task::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        is_told(ioc, &at_p(MARK)).await;
+        if asked.bank {
             let want = asked.done();
-            let read = async || {
+            let mut read = async || {
                 let is = async |pv: &str| f64_of(ioc, &at_p(pv)).await;
                 let mut blades = i16::from(fourth(Fourth::Look).await) << 3;
                 for (n, pv) in ["PF:A1", "PF:A2", "PF:A3"].into_iter().enumerate() {
@@ -2859,7 +3532,17 @@ async fn inputs_in_any_order(
                 let energy = (is("PF:pf:useMono").await, is("PF:pf:E:local").await);
                 (energy, is("PF:pf:fPosA").await, blades)
             };
-            assert_eq!(once(read, want).await, want, "{}", asked.log);
+            // The blades are where they are to be before the last of them is
+            // put there.
+            let served = async || {
+                let now = read().await;
+                if now != want {
+                    return now;
+                }
+                rests(&at_p(BANK_ON.0)).await;
+                read().await
+            };
+            assert_eq!(once(served, want).await, want, "{}", asked.log);
         }
     }
     seq_stop(tid);
@@ -2905,6 +3588,10 @@ async fn orders(builder: IocBuilder, extra: &str) -> (Arc<PvDatabase>, ScanOwner
     (ioc, scan, asked)
 }
 
+/// A program waits 10 s in `init`: only so many are there at once that the
+/// inputs of each come in that time.
+type Turns = [sync::Mutex<()>; 8];
+
 fn start_order(ioc: &Arc<PvDatabase>, n: usize, blade_4: &str) -> SeqThreadId {
     let p = prefix(n);
     let args = format!("P={p},H=pf:,B=A,BP=,M={p}mono,B1={p}A1,B2={p}A2,B3={p}A3,B4={blade_4}");
@@ -2919,23 +3606,27 @@ async fn the_newest_input_counts_in_any_order() {
     }
     let (ioc, _scan, asked) = orders(IocBuilder::new(), &holding(DISPLAY_BIT)).await;
     let ioc = &ioc;
-    let run = async |(n, asked)| {
+    let turns = Turns::default();
+    let run = async |(n, asked): (usize, Asked)| {
+        let mut turn = Some(turns[n % turns.len()].lock().await);
         let p = &prefix(n);
         let blade_4 = &format!("{p}A4");
         let tid = start_order(ioc, n, blade_4);
-        settle().await;
+        let puts = async || f64_of(ioc, &format!("{p}puts")).await;
+        assert_eq!(once(puts, 1.0).await, 1.0);
         let fourth = async |what| {
             match what {
                 Fourth::GoesOn => {
                     let hold = format!("{p}hold");
                     put_all(ioc, &[(&hold, RELEASE.1)]).await;
+                    drop(turn.take());
                 }
                 Fourth::Hand(v) => put_all(ioc, &[(blade_4, EpicsValue::Enum(v.into()))]).await,
                 Fourth::Restart | Fourth::Look => {}
             }
             f64_of(ioc, blade_4).await == 1.0
         };
-        inputs_in_any_order(asked, ioc, p, tid, fourth).await;
+        inputs_in_any_order(asked, ioc, p, tid, true, fourth).await;
     };
     all(asked
         .into_iter()
@@ -2971,11 +3662,61 @@ record(ai, "PF:n") {{ field(VAL, "{n}") }}
         let typed = (&*local, EpicsValue::Double(20.0));
         put_all(ioc, &[typed, (&use_mono, EpicsValue::Enum(1))]).await;
     }
-    settle().await;
+    for n in 0..ORDERS {
+        is_told(ioc, &MARK.replace("PF:", &prefix(n))).await;
+    }
     for (n, tid) in tids.into_iter().enumerate() {
         let [use_mono, local] = pvs(n);
         let read = async || (f64_of(ioc, &use_mono).await, f64_of(ioc, &local).await);
         assert_eq!(once(read, (1.0, 10.0)).await, (1.0, 10.0), "{n}");
+        seq_stop(tid);
+    }
+}
+
+/// The events of all programs of an IOC wait in several queues, which do not
+/// keep the order of two PVs.
+#[epics_base_rs::epics_test]
+async fn the_last_of_two_energies_counts_in_each_of_many_programs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const PAIRS: [([Put; 2], (f64, f64)); 2] = [
+        ([ENERGY_20, MONO_ON], (1.0, 10.0)),
+        ([MONO_ON, ENERGY_20], (0.0, 20.0)),
+    ];
+    let records = (0..ORDERS).fold(IocBuilder::new(), |builder, n| {
+        with_banks(builder, &prefix(n), HW, SAVED_ON)
+    });
+    let ioc = &records.build_served().await.unwrap().0;
+    let _scan = ScanOwner::start(ioc.clone());
+    let at = |n, pv: &str| pv.replacen("PF:", &prefix(n), 1);
+    let put_to = async |n, (pv, v): &Put| put_all(ioc, &[(&at(n, pv), v.clone())]).await;
+    let are_told = async || {
+        for n in 0..ORDERS {
+            is_told(ioc, &at(n, MARK)).await;
+        }
+    };
+    let ends = async |n, want| {
+        let is = |pv: &str| ioc.get_pv(at(n, pv)).unwrap().to_f64().unwrap();
+        let read = async || (is("PF:pf:useMono"), is("PF:pf:E:local"));
+        assert_eq!(once(read, want).await, want, "{n}");
+    };
+    let tids: Vec<_> = (0..ORDERS)
+        .map(|n| start_order(ioc, n, &at(n, "PF:A4")))
+        .collect();
+    for n in 0..ORDERS {
+        ends(n, (1.0, 10.0)).await;
+        put_to(n, &MONO_OFF).await;
+    }
+    are_told().await;
+    for n in 0..ORDERS {
+        for put in &PAIRS[n % 2].0 {
+            put_to(n, put).await;
+        }
+    }
+    are_told().await;
+    for (n, tid) in tids.into_iter().enumerate() {
+        ends(n, PAIRS[n % 2].1).await;
         seq_stop(tid);
     }
 }
@@ -2989,12 +3730,13 @@ async fn the_newest_input_counts_in_any_order_with_a_blades_ioc_away() {
     let Some(ports) = ports else {
         return;
     };
+    WAITS_FOR_BLADE_4.store(true, Ordering::Relaxed);
     let (ioc, _scan, asked) = orders(guarded_motor::client(), "").await;
     let ioc = &ioc;
     let run = async |(n, mut asked): (usize, Asked)| {
         let blade_4 = &format!("PF:away{n}");
         let tid = start_order(ioc, n, blade_4);
-        settle().await;
+        is_told(ioc, &MARK.replace("PF:", &prefix(n))).await;
         let comes_in = asked.pick(2);
         let mut blade = None;
         let fourth = async |what| {
@@ -3003,7 +3745,9 @@ async fn the_newest_input_counts_in_any_order_with_a_blades_ioc_away() {
                     blade = Some(Blade::start(ports[n], n as u8, comes_in).await);
                 }
                 (Fourth::Hand(v), Some(blade)) => {
-                    put(&blade.0.db, blade_4, EpicsValue::Enum(v.into())).await;
+                    let v = EpicsValue::Enum(v.into());
+                    put(&blade.0.db, blade_4, v.clone()).await;
+                    is_heard(blade_4, &v).await;
                 }
                 (Fourth::Restart, Some(blade)) => {
                     blade.restart(u8::from(blade.is_in().await)).await;
@@ -3012,7 +3756,7 @@ async fn the_newest_input_counts_in_any_order_with_a_blades_ioc_away() {
             }
             blade.as_ref().expect("up").is_in().await
         };
-        inputs_in_any_order(asked, ioc, &prefix(n), tid, fourth).await;
+        inputs_in_any_order(asked, ioc, &prefix(n), tid, false, fourth).await;
         blade.expect("up").stop().await;
     };
     all(asked
@@ -3021,4 +3765,747 @@ async fn the_newest_input_counts_in_any_order_with_a_blades_ioc_away() {
         .map(|of| Box::pin(run(of)) as _)
         .collect())
     .await;
+}
+
+/// Another event of `pv`, with `v` put at `at`.
+fn event(ioc: &PvDatabase, pv: &str, v: EpicsValue, at: WallTime) {
+    let rec = ioc.get_record(pv).unwrap();
+    let mut inst = rec.write();
+    inst.record.put_field("VAL", v).unwrap();
+    inst.common.time = at;
+    inst.notify_field("VAL", EventMask::VALUE | EventMask::LOG);
+}
+
+/// The value of `pv` as it is, and when it was put.
+fn value_of(ioc: &PvDatabase, pv: &str) -> (EpicsValue, WallTime) {
+    let rec = ioc.get_record(pv).unwrap();
+    let inst = rec.read();
+    (inst.record.get_field("VAL").unwrap(), inst.common.time)
+}
+
+fn again(ioc: &PvDatabase, pv: &str) {
+    let (v, at) = value_of(ioc, pv);
+    event(ioc, pv, v, at);
+}
+
+fn from_now<const N: usize>(seconds: [i64; N]) -> [WallTime; N] {
+    let now = SystemTime::now();
+    seconds.map(|seconds| {
+        let by = Duration::from_secs(seconds.unsigned_abs());
+        if seconds < 0 { now - by } else { now + by }.into()
+    })
+}
+
+type Put = (&'static str, EpicsValue);
+
+/// The program has done all that was put to `ioc` up to `put`, or taken it if
+/// its bank is off behind that.
+async fn is_taken(ioc: &PvDatabase, tid: SeqThreadId, put: &(&str, EpicsValue)) {
+    let off = seq_current_state(tid) == Some("bankOff");
+    is_told(ioc, MARK).await;
+    if *put == BANK_OFF {
+        assert!(is_off(tid).await);
+    } else if *put == BANK_ON || !off {
+        rests(BANK_ON.0).await;
+    }
+}
+
+async fn one_by_one(ioc: &PvDatabase, tid: SeqThreadId, puts: &[Put]) {
+    for put in puts {
+        if *put == BANK_OFF {
+            bank_off(ioc, tid).await;
+        } else {
+            put_all(ioc, std::slice::from_ref(put)).await;
+        }
+        is_taken(ioc, tid, put).await;
+    }
+}
+
+/// A bank that is on and follows the mono at 10 keV without a blade, and then
+/// has got `before`.
+async fn idle_after(saved: &str, before: &[Put]) -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
+    let (ioc, scan) = pf4_ioc(IocBuilder::new(), HW, &format!("{SAVED_ON}{saved}")).await;
+    let tid = start(&ioc, "A");
+    is_served(&ioc).await;
+    ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
+    one_by_one(&ioc, tid, before).await;
+    (ioc, scan, tid)
+}
+
+async fn look_is(want: Look) {
+    let look = async || LOOK.0.lock().unwrap().0;
+    assert_eq!(once(look, want).await, want);
+}
+
+async fn look_is_shut(to: Look) {
+    let none_is_under_way = async || {
+        let look = &mut *LOOK.0.lock().unwrap();
+        if look.1 == 0 {
+            look.0 = to;
+        }
+        look.1 == 0
+    };
+    assert!(once(none_is_under_way, true).await);
+}
+
+/// All of `parts` come to the program before a look, each when the one before
+/// it has: the database's event queue would lose some of too many at once.
+async fn before_a_look<'a>(ioc: &PvDatabase, parts: impl ExactSizeIterator<Item = &'a [Put]>) {
+    is_told(ioc, MARK).await;
+    look_is_shut(Look::Waits(parts.len())).await;
+    for (left, part) in (0..parts.len()).rev().zip(parts) {
+        put_all(ioc, part).await;
+        again(ioc, MARK);
+        look_is(match left {
+            0 => Look::Free,
+            left => Look::Waits(left),
+        })
+        .await;
+    }
+    is_told(ioc, MARK).await;
+}
+
+/// What `inputs` does comes to the program before a look, or `within` one.
+/// Then `links` has found nothing more to do.
+async fn in_a_look(ioc: &PvDatabase, within: bool, inputs: impl AsyncFnOnce()) {
+    let goes = |look| {
+        LOOK.0.lock().unwrap().0 = look;
+        LOOK.1.notify_all();
+    };
+    let mark = || again(ioc, MARK);
+    is_told(ioc, MARK).await;
+    if within {
+        look_is_shut(Look::Fills).await;
+        for _ in 0..60 {
+            again(ioc, BLADE_1.0);
+        }
+        mark();
+        look_is(Look::AtBlade1).await;
+        inputs().await;
+        mark();
+        goes(Look::Lets(0));
+        look_is(Look::Held).await;
+        goes(Look::Free);
+    } else {
+        look_is_shut(Look::Waits(1)).await;
+        inputs().await;
+        mark();
+        look_is(Look::Free).await;
+    }
+    is_told(ioc, MARK).await;
+}
+
+async fn inputs_in_a_look(within: bool, before: &[Put], inputs: &[Put], want: Bank) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", before).await;
+    in_a_look(&ioc, within, async || put_all(&ioc, inputs).await).await;
+    ends_with(&ioc, want).await;
+    seq_stop(tid);
+}
+
+macro_rules! inputs_in_a_look {
+    ($($name:ident: $before:expr, $inputs:expr => $want:expr,)*) => {$(
+        mod $name {
+            use super::*;
+
+            #[epics_base_rs::epics_test]
+            async fn before_the_look() {
+                inputs_in_a_look(false, &$before, &$inputs, $want).await;
+            }
+
+            #[epics_base_rs::epics_test]
+            async fn within_the_look() {
+                inputs_in_a_look(true, &$before, &$inputs, $want).await;
+            }
+        }
+    )*};
+}
+inputs_in_a_look! {
+    use_mono_on_behind_an_energy_counts:
+        [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+    an_energy_behind_use_mono_on_counts:
+        [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    a_blade_behind_a_position_counts:
+        [], [POSITION_5, BLADE_2] => ((1.0, 10.0), 2.0, 0b0010),
+    a_position_behind_a_blade_counts:
+        [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    an_energy_before_the_bank_goes_off_counts:
+        [], [ENERGY_20, BANK_OFF] => ((0.0, 20.0), 0.0, 0),
+    an_energy_behind_the_bank_off_leaves_use_mono:
+        [], [BANK_OFF, ENERGY_20] => ((1.0, 20.0), 0.0, 0),
+    an_energy_before_the_bank_goes_on_leaves_use_mono:
+        [BANK_OFF], [ENERGY_20, BANK_ON] => ((1.0, 10.0), 0.0, 0),
+    an_energy_behind_the_bank_on_counts:
+        [BANK_OFF], [BANK_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    a_bank_on_and_off_leaves_use_mono:
+        [BANK_OFF], [BANK_ON, BANK_OFF] => ((1.0, 10.0), 0.0, 0),
+    // The mono's energy from the program of another bank.
+    an_energy_is_as_old_as_it_was_put:
+        [MONO_OFF], [ENERGY_20, MONO_ON, SHOWN_12, LOCAL_12] => ((1.0, 10.0), 0.0, 0),
+    a_blade_is_as_old_as_it_was_put:
+        [], [BLADE_2, POSITION_5, alarm("PF:A2.OSV")] => ((1.0, 10.0), 5.0, 0b0101),
+    the_later_of_two_blades_counts:
+        [], [BLADE_3, POSITION_5, BLADE_2] => ((1.0, 10.0), 6.0, 0b0110),
+    // The program puts an energy again when the mono's went over it.
+    the_energy_of_before_put_again_leaves_use_mono_on:
+        [ENERGY_20], [SHOWN_12, LOCAL_12, MONO_ON, ENERGY_20] => ((1.0, 10.0), 0.0, 0),
+}
+const SHOWN_12: Put = ("PF:pf:displayEnergy", EpicsValue::Double(12.0));
+const LOCAL_12: Put = ("PF:pf:E:local", EpicsValue::Double(12.0));
+
+/// The event of `v`, which was put `at` that time, comes now that the record
+/// has something else.
+async fn the_late_event_comes(ioc: &PvDatabase, tid: SeqThreadId, late: Put, at: WallTime) {
+    let (pv, v) = late.clone();
+    let rec = ioc.get_record(pv).unwrap();
+    let (now, its) = {
+        let mut inst = rec.write();
+        let has = (inst.record.get_field("VAL").unwrap(), inst.common.time);
+        inst.record.put_field("VAL", v).unwrap();
+        inst.common.time = at;
+        inst.notify_field("VAL", EventMask::VALUE | EventMask::LOG);
+        // An mbbo's event brings what the record has as it is taken.
+        if inst.record.record_type() != "mbbo" {
+            inst.record.put_field("VAL", has.0.clone()).unwrap();
+            inst.common.time = has.1;
+        }
+        has
+    };
+    is_taken(ioc, tid, &late).await;
+    let mut inst = rec.write();
+    if inst.common.time == at {
+        inst.record.put_field("VAL", now).unwrap();
+        inst.common.time = its;
+    }
+}
+
+/// `late` is put before `then`, and its event comes once the program has done
+/// what `then` asks: a queue of the IOC's events has room for 35 PVs, and
+/// between two of them the order is lost. Then an alarm brings the same again,
+/// and the bank is on at the end.
+async fn comes_late(before: &[Put], late: Put, then: &[Put], want: Bank) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", before).await;
+    let (pv, v) = late.clone();
+    let [at] = from_now([0]);
+    let rec = ioc.get_record(pv).unwrap();
+    {
+        let mut inst = rec.write();
+        inst.record.put_field("VAL", v).unwrap();
+        inst.common.time = at;
+    }
+    one_by_one(&ioc, tid, then).await;
+    let blades = || ["PF:A1", "PF:A2", "PF:A3", "PF:A4"].map(|blade| value_of(&ioc, blade));
+    let stand = blades();
+    the_late_event_comes(&ioc, tid, late, at).await;
+    let now = (pv, value_of(&ioc, pv).0);
+    event(&ioc, pv, now.1.clone(), from_now([0])[0]);
+    is_taken(&ioc, tid, &now).await;
+    if pv != BLADE_2.0 {
+        assert_eq!(blades(), stand);
+    }
+    put_all(&ioc, &[BANK_ON]).await;
+    ends_with(&ioc, want).await;
+    again(&ioc, pv);
+    ends_with(&ioc, want).await;
+    seq_stop(tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn use_mono_on_behind_an_energy_counts_before_selectenergy_has_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", &[MONO_OFF, ENERGY_20]).await;
+    *SELECT_WAITS.lock().unwrap() = true;
+    one_by_one(&ioc, tid, &[MONO_ON]).await;
+    *SELECT_WAITS.lock().unwrap() = false;
+    again(&ioc, MONO_ON.0);
+    ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
+    seq_stop(tid);
+}
+
+macro_rules! comes_late {
+    ($($name:ident: $before:expr, $late:expr, $then:expr => $want:expr,)*) => {$(
+        #[epics_base_rs::epics_test]
+        async fn $name() {
+            comes_late(&$before, $late, &$then, $want).await;
+        }
+    )*};
+}
+comes_late! {
+    an_energy_from_before_use_mono_on_comes_late:
+        [MONO_OFF], ENERGY_20, [MONO_ON] => ((1.0, 10.0), 0.0, 0),
+    use_mono_on_from_before_an_energy_comes_late:
+        [MONO_OFF], MONO_ON, [ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    a_blade_from_before_a_position_comes_late_behind_its_alarm:
+        [position(20)], BLADE_2, [POSITION_0, alarm("PF:pf:fPosA.ZRSV")] =>
+        ((1.0, 10.0), 0.0, 0),
+    // It is none, and nobody asks for the one before it any more.
+    a_blade_from_before_a_position_comes_late_behind_one_past_15:
+        [position(20)], BLADE_2, [POSITION_0, position(21)] => ((1.0, 10.0), 2.0, 0b0010),
+    a_position_from_before_a_blade_comes_late:
+        [], POSITION_5, [BLADE_2] => ((1.0, 10.0), 2.0, 0b0010),
+    a_blade_from_before_a_position_comes_late:
+        [], BLADE_2, [POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    an_energy_from_before_the_bank_off_comes_late:
+        [], ENERGY_20, [BANK_OFF] => ((0.0, 20.0), 0.0, 0),
+    an_energy_from_before_the_bank_on_comes_late:
+        [BANK_OFF], ENERGY_20, [BANK_ON] => ((1.0, 10.0), 0.0, 0),
+    the_bank_on_from_before_an_energy_comes_late:
+        [BANK_OFF], BANK_ON, [ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    a_position_from_before_a_blade_comes_late_with_the_bank_off:
+        [BANK_OFF], POSITION_5, [BLADE_2] => ((1.0, 10.0), 2.0, 0b0010),
+    a_blade_from_before_a_position_comes_late_with_the_bank_off:
+        [BANK_OFF], BLADE_2, [POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    // The blades held it already, as far as the program knew.
+    a_blade_from_before_a_position_that_moved_none_comes_late:
+        [BANK_OFF, POSITION_5], BLADE_2, [POSITION_0, BANK_ON] => ((1.0, 10.0), 0.0, 0),
+    an_energy_from_before_the_bank_off_and_on_comes_late:
+        [], ENERGY_20, [BANK_OFF, BANK_ON] => ((0.0, 20.0), 0.0, 0),
+    an_energy_from_before_the_bank_on_and_off_comes_late:
+        [BANK_OFF], ENERGY_20, [BANK_ON, BANK_OFF] => ((1.0, 10.0), 0.0, 0),
+}
+
+/// Of one time, the later look tells: the energy came behind the bank's last
+/// switch, and before the next.
+#[epics_base_rs::epics_test]
+async fn an_energy_of_the_time_of_the_bank_off_comes_late_with_the_bank_on() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", &[]).await;
+    let [at] = from_now([0]);
+    event(&ioc, BANK_OFF.0, BANK_OFF.1, at);
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("bankOff")).await, Some("bankOff"));
+    event(&ioc, BANK_ON.0, BANK_ON.1, from_now([0])[0]);
+    is_taken(&ioc, tid, &BANK_ON).await;
+    the_late_event_comes(&ioc, tid, ENERGY_20, at).await;
+    ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
+    seq_stop(tid);
+}
+
+/// The bank is off and on again, with `ENERGY_20` between, while the program
+/// is held in a put for blade 1: `looks` is what each look finds of it.
+async fn typed_with_the_bank_off_unseen(looks: &[&[Put]]) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let held = format!("{SAVED_ON}{}", holding(DISPLAY_BIT));
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, &held).await;
+    let tid = start(&ioc, "A");
+    put_all(&ioc, &[RELEASE]).await;
+    is_served(&ioc).await;
+    put_all(&ioc, &[HOLD]).await;
+    let puts = async || f64_of(&ioc, "PF:puts").await;
+    let held = puts().await + 1.0;
+    put_all(&ioc, &[BLADE_1]).await;
+    assert_eq!(once(puts, held).await, held);
+    for inputs in looks {
+        in_a_look(&ioc, true, async || put_all(&ioc, inputs).await).await;
+    }
+    put_all(&ioc, &[RELEASE]).await;
+    ends_with(&ioc, ((1.0, 10.0), 1.0, 0b0001)).await;
+    seq_stop(tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn an_energy_with_the_bank_off_unseen_leaves_use_mono_on() {
+    typed_with_the_bank_off_unseen(&[&[BANK_OFF], &[ENERGY_20, BANK_ON]]).await;
+}
+
+/// C defect fixed: the bank stood at that energy, with `useMono` on.
+#[epics_base_rs::epics_test]
+async fn the_mono_is_followed_behind_an_energy_with_the_bank_off_unseen() {
+    typed_with_the_bank_off_unseen(&[&[BANK_OFF], &[ENERGY_20], &[BANK_ON]]).await;
+}
+
+/// It asks for the position of before the one that a blade has taken back.
+#[epics_base_rs::epics_test]
+async fn a_position_behind_a_blade_behind_another_position_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", &[BLADE_1, BANK_OFF]).await;
+    let inputs = async || put_all(&ioc, &[POSITION_5, BLADE_2]).await;
+    in_a_look(&ioc, false, inputs).await;
+    one_by_one(&ioc, tid, &[position(1), BANK_ON]).await;
+    ends_with(&ioc, ((1.0, 10.0), 1.0, 0b0001)).await;
+    seq_stop(tid);
+}
+
+/// Two puts of a position have one event until it is taken: the value of the
+/// last, the time of the first.
+#[epics_base_rs::epics_test]
+async fn a_position_put_again_before_its_event_came_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", &[]).await;
+    let [at] = from_now([0]);
+    put_all(&ioc, &[BLADE_2]).await;
+    is_served(&ioc).await;
+    let (pv, v) = POSITION_5;
+    {
+        let rec = ioc.get_record(pv).unwrap();
+        let mut inst = rec.write();
+        inst.record.put_field("VAL", v).unwrap();
+        inst.common.time = at;
+        inst.notify_field("VAL", EventMask::VALUE | EventMask::LOG);
+        inst.common.time = from_now([0])[0];
+    }
+    ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0101)).await;
+    seq_stop(tid);
+}
+
+/// The late position is not what the program shows, so its own put of fPos is
+/// no request, and a blade put just before that stays.
+#[epics_base_rs::epics_test]
+async fn a_blade_behind_a_position_that_came_late_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after("", &[]).await;
+    let [at] = from_now([0]);
+    put_all(&ioc, &[BLADE_2]).await;
+    is_served(&ioc).await;
+    the_late_event_comes(&ioc, tid, POSITION_5, at).await;
+    let (_, by_hand) = value_of(&ioc, BLADE_2.0);
+    in_a_look(&ioc, false, async || {
+        event(&ioc, BLADE_3.0, BLADE_3.1, by_hand);
+        again(&ioc, POSITION_5.0);
+    })
+    .await;
+    ends_with(&ioc, ((1.0, 10.0), 6.0, 0b0110)).await;
+    seq_stop(tid);
+}
+
+/// The second input counts, once the first has been served, though the times
+/// of the two do not say so: they are `at` seconds from now.
+async fn in_two_looks(saved: &str, before: &[Put], at: [i64; 2], puts: [Put; 2], want: Bank) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after(saved, before).await;
+    for (put, at) in puts.into_iter().zip(from_now(at)) {
+        event(&ioc, put.0, put.1.clone(), at);
+        is_taken(&ioc, tid, &put).await;
+    }
+    ends_with(&ioc, want).await;
+    seq_stop(tid);
+}
+
+macro_rules! in_two_looks {
+    ($($at:ident: $name:ident: $saved:expr, $before:expr, $puts:expr => $want:expr,)*) => {$(
+        #[epics_base_rs::epics_test]
+        async fn $name() {
+            in_two_looks($saved, &$before, $at, $puts, $want).await;
+        }
+    )*};
+}
+/// The clock is set back after the first put.
+const SET_BACK: [i64; 2] = [3600, 0];
+/// It is set back between the second put and the program's look.
+const AHEAD: [i64; 2] = [0, 3600];
+const ONE_TIME: [i64; 2] = [0, 0];
+/// The records have not the times of their puts.
+const OTHERS: [i64; 2] = [0, -3600];
+in_two_looks! {
+    SET_BACK: a_position_behind_a_clock_set_back_counts:
+        "", [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    SET_BACK: a_blade_behind_a_clock_set_back_counts:
+        "", [], [POSITION_5, BLADE_2] => ((1.0, 10.0), 7.0, 0b0111),
+    SET_BACK: use_mono_on_behind_a_clock_set_back_counts:
+        "", [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+    SET_BACK: an_energy_behind_a_clock_set_back_counts:
+        "", [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    SET_BACK: an_energy_behind_the_bank_on_and_a_clock_set_back_counts:
+        "", [BANK_OFF], [BANK_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    SET_BACK: the_bank_on_behind_an_energy_and_a_clock_set_back_leaves_use_mono:
+        "", [BANK_OFF], [ENERGY_20, BANK_ON] => ((1.0, 10.0), 0.0, 0),
+    AHEAD: a_position_right_before_the_clock_is_set_back_counts:
+        "", [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    AHEAD: a_blade_right_before_the_clock_is_set_back_counts:
+        "", [], [POSITION_5, BLADE_2] => ((1.0, 10.0), 7.0, 0b0111),
+    AHEAD: use_mono_on_right_before_the_clock_is_set_back_counts:
+        "", [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+    AHEAD: an_energy_right_before_the_clock_is_set_back_counts:
+        "", [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    ONE_TIME: a_position_of_the_time_of_a_blade_before_it_counts:
+        "", [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    ONE_TIME: a_blade_of_the_time_of_a_position_before_it_counts:
+        "", [], [POSITION_5, BLADE_2] => ((1.0, 10.0), 7.0, 0b0111),
+    ONE_TIME: an_energy_of_the_time_of_use_mono_on_before_it_counts:
+        "", [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    ONE_TIME: use_mono_on_of_the_time_of_an_energy_before_it_counts:
+        "", [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+    ONE_TIME: an_energy_of_the_time_of_the_bank_on_before_it_counts:
+        "", [BANK_OFF], [BANK_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    ONE_TIME: the_bank_on_of_the_time_of_an_energy_before_it_leaves_use_mono:
+        "", [BANK_OFF], [ENERGY_20, BANK_ON] => ((1.0, 10.0), 0.0, 0),
+    OTHERS: a_position_beside_a_blade_with_the_time_of_an_event_counts:
+        r#"record(bo, "PF:A3") { field(TSE, "7") }"#,
+        [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    OTHERS: a_position_beside_a_blade_with_the_time_of_a_record_counts:
+        r#"record(bo, "PF:A1") { field(TSEL, "PF:mono.TIME") }"#,
+        [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    OTHERS: a_blade_beside_a_position_with_the_time_of_its_device_counts:
+        r#"record(mbbo, "PF:pf:fPosA") { field(TSE, "-2") }"#,
+        [], [POSITION_5, BLADE_2] => ((1.0, 10.0), 7.0, 0b0111),
+    OTHERS: an_energy_with_the_time_of_its_device_counts:
+        r#"record(ao, "PF:pf:E:local") { field(TSE, "-2") }"#,
+        [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    OTHERS: an_energy_beside_use_mono_with_the_time_of_its_device_counts:
+        r#"record(bo, "PF:pf:useMono") { field(TSE, "-2") }"#,
+        [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    OTHERS: an_energy_beside_a_bank_with_the_time_of_its_device_counts:
+        r#"record(mbbo, "PF:pf:bankA") { field(TSE, "-2") }"#,
+        [MONO_OFF], [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    OTHERS: a_position_given_the_time_of_its_device_later_counts:
+        "", [("PF:pf:fPosA.TSE", EpicsValue::Short(-2))],
+        [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    OTHERS: a_position_beside_a_blade_given_the_time_of_a_record_later_counts:
+        "", [("PF:A3.TSEL", EpicsValue::String("PF:mono.TIME".into()))],
+        [BLADE_2, POSITION_5] => ((1.0, 10.0), 5.0, 0b0101),
+    OTHERS: an_energy_given_the_time_of_its_device_later_counts:
+        "", [MONO_OFF, ("PF:pf:E:local.TSE", EpicsValue::Short(-2))],
+        [MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+}
+
+/// Two inputs of one time, or with times that are not those of their puts, in
+/// one look: the blades count, and the mono.
+async fn without_an_order(
+    within: bool,
+    saved: &str,
+    before: &[Put],
+    at: [i64; 2],
+    puts: [Put; 2],
+    want: Bank,
+) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = idle_after(saved, before).await;
+    let inputs = async || {
+        for ((pv, v), at) in puts.into_iter().zip(from_now(at)) {
+            event(&ioc, pv, v, at);
+        }
+    };
+    in_a_look(&ioc, within, inputs).await;
+    ends_with(&ioc, want).await;
+    seq_stop(tid);
+}
+
+macro_rules! without_an_order {
+    ($($at:ident: $name:ident: $saved:expr, $before:expr, $puts:expr => $want:expr,)*) => {$(
+        mod $name {
+            use super::*;
+
+            #[epics_base_rs::epics_test]
+            async fn before_the_look() {
+                without_an_order(false, $saved, &$before, $at, $puts, $want).await;
+            }
+
+            #[epics_base_rs::epics_test]
+            async fn within_the_look() {
+                without_an_order(true, $saved, &$before, $at, $puts, $want).await;
+            }
+        }
+    )*};
+}
+/// The times are the turned order of the puts.
+const TURNED: [i64; 2] = [0, -1];
+const AS_PUT: [i64; 2] = [-1, 0];
+without_an_order! {
+    ONE_TIME: a_blade_and_a_position_of_one_time:
+        "", [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 2.0, 0b0010),
+    ONE_TIME: a_position_and_a_blade_of_one_time:
+        "", [], [POSITION_5, BLADE_2] => ((1.0, 10.0), 2.0, 0b0010),
+    ONE_TIME: use_mono_on_and_an_energy_of_one_time:
+        "", [MONO_OFF], [MONO_ON, ENERGY_20] => ((1.0, 10.0), 0.0, 0),
+    ONE_TIME: an_energy_and_use_mono_on_of_one_time:
+        "", [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+    AS_PUT: a_blade_with_the_time_of_an_event_and_a_position:
+        r#"record(bo, "PF:A2") { field(TSE, "7") }"#,
+        [], [BLADE_2, POSITION_5] => ((1.0, 10.0), 2.0, 0b0010),
+    TURNED: use_mono_on_with_the_time_of_its_device_behind_an_energy:
+        r#"record(bo, "PF:pf:useMono") { field(TSE, "-2") }"#,
+        [MONO_OFF], [ENERGY_20, MONO_ON] => ((1.0, 10.0), 0.0, 0),
+}
+
+/// The blades are fields of the records `hw` that a put posts before it
+/// processes the record, if it does: their events have the time of the
+/// processing before. Then the input of the later look counts, and in one look
+/// the blade.
+async fn blades_without_the_times_of_their_puts(
+    (hw, [b1, b2, b3, b4], is_in): (&str, [&'static str; 4], EpicsValue),
+    bank_is_on: bool,
+    looks: impl FnOnce(Put) -> Vec<Vec<Put>>,
+    want: (f64, [bool; 4]),
+) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let hw = format!(r#"{hw} record(ao, "PF:mono") {{ field(VAL, "10") }}"#);
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), &hw, SAVED_ON).await;
+    let args = format!("P=PF:,H=pf:,B=A,BP=,B1={b1},B2={b2},B3={b3},B4={b4},M=PF:mono");
+    let tid = seq_pf4(&args, &ioc);
+    let shown = async || {
+        let mut blades = [false; 4];
+        for (blade, pv) in blades.iter_mut().zip([b1, b2, b3, b4]) {
+            *blade = f64_of(&ioc, pv).await != 0.0;
+        }
+        (f64_of(&ioc, POSITION_5.0).await, blades)
+    };
+    is_served(&ioc).await;
+    if !bank_is_on {
+        bank_off(&ioc, tid).await;
+    }
+    for puts in looks((b2, is_in)) {
+        in_a_look(&ioc, false, async || put_all(&ioc, &puts).await).await;
+    }
+    put_all(&ioc, &[BANK_ON]).await;
+    assert_eq!(once(shown, want).await, want);
+    is_served(&ioc).await;
+    assert_eq!(shown().await, want);
+    seq_stop(tid);
+}
+
+const BLADE_2_ALONE: (f64, [bool; 4]) = (2.0, [false, true, false, false]);
+const BLADES_1_AND_3: (f64, [bool; 4]) = (5.0, [true, false, true, false]);
+
+macro_rules! blades_without_the_times_of_their_puts {
+    ($($name:ident: $blades:expr,)*) => {$(
+        mod $name {
+            use super::*;
+
+            #[epics_base_rs::epics_test]
+            async fn a_blade_behind_a_position_with_the_bank_off() {
+                let looks = |blade_2| vec![vec![POSITION_5], vec![blade_2]];
+                blades_without_the_times_of_their_puts($blades, false, looks, BLADE_2_ALONE).await;
+            }
+
+            #[epics_base_rs::epics_test]
+            async fn a_position_behind_a_blade_with_the_bank_off() {
+                let looks = |blade_2| vec![vec![blade_2], vec![POSITION_5]];
+                blades_without_the_times_of_their_puts($blades, false, looks, BLADES_1_AND_3).await;
+            }
+
+            #[epics_base_rs::epics_test]
+            async fn a_blade_right_behind_a_position() {
+                let looks = |blade_2| vec![vec![POSITION_5, blade_2]];
+                blades_without_the_times_of_their_puts($blades, true, looks, BLADE_2_ALONE).await;
+            }
+        }
+    )*};
+}
+blades_without_the_times_of_their_puts! {
+    fields_of_a_transform: (
+        r#"record(transform, "PF:hw") {}"#,
+        ["PF:hw.A", "PF:hw.B", "PF:hw.C", "PF:hw.D"],
+        EpicsValue::Double(1.0),
+    ),
+    bits_of_an_mbbo_direct: (
+        r#"record(mbboDirect, "PF:hw") {}"#,
+        ["PF:hw.B0", "PF:hw.B1", "PF:hw.B2", "PF:hw.B3"],
+        EpicsValue::Char(1),
+    ),
+    values_a_put_does_not_process: (
+        r#"record(calc, "PF:c1") {} record(calc, "PF:c2") {}
+           record(calc, "PF:c3") {} record(calc, "PF:c4") {}"#,
+        ["PF:c1", "PF:c2", "PF:c3", "PF:c4"],
+        EpicsValue::Double(1.0),
+    ),
+}
+
+/// The records have times from before the start: none, an hour ago, and still
+/// to come, the first of them `first`. What they have then is no input.
+async fn a_start_with_the_times(first: usize) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let records = ["PF:pf:fPosA", "PF:A1", "PF:A2", "PF:A3", "PF:A4"];
+    let records = [
+        &records[..],
+        &["PF:pf:useMono", "PF:pf:E:local", "PF:pf:bankA"],
+    ]
+    .concat();
+    let saved = format!("{SAVED_ON}{SAVED_5}");
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, &saved).await;
+    let [past, to_come] = from_now([-3600, 3600]);
+    let times = [SystemTime::UNIX_EPOCH.into(), past, to_come];
+    for (n, pv) in records.iter().enumerate() {
+        ioc.get_record(pv).unwrap().write().common.time = times[(n + first) % 3];
+    }
+    let tid = start(&ioc, "A");
+    ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0101)).await;
+    for (put, want) in [
+        (BLADE_2, ((1.0, 10.0), 7.0, 0b0111)),
+        (POSITION_5, ((1.0, 10.0), 5.0, 0b0101)),
+        (ENERGY_20, ((0.0, 20.0), 5.0, 0b0101)),
+        (MONO_ON, ((1.0, 10.0), 5.0, 0b0101)),
+    ] {
+        put_all(&ioc, &[put]).await;
+        ends_with(&ioc, want).await;
+    }
+    seq_stop(tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_position_without_a_time_is_no_input_at_the_start() {
+    a_start_with_the_times(0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_position_of_an_hour_ago_is_no_input_at_the_start() {
+    a_start_with_the_times(1).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_position_of_a_time_to_come_is_no_input_at_the_start() {
+    a_start_with_the_times(2).await;
+}
+
+/// The clock of blade 4's IOC is an hour off: neither it nor the position wins
+/// by that, and it is no input as it comes back.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn the_clock_of_a_blades_ioc_does_not_count() {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", "").await else {
+        return;
+    };
+    let mut blade = Blade::start(port, 4, 0).await;
+    ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
+    let at = |blade: &Blade, v, off| {
+        event(
+            &blade.0.db,
+            "PF:away4",
+            EpicsValue::Enum(v),
+            from_now([off])[0],
+        );
+    };
+    for off in [3600, -3600] {
+        put_all(&ioc, &[POSITION_5]).await;
+        is_served(&ioc).await;
+        at(&blade, 1, off);
+        let bits = async || bank_a(&ioc).await.1;
+        assert_eq!(once(bits, 13.0).await, 13.0, "{off}");
+        is_served(&ioc).await;
+        put_all(&ioc, &[POSITION_5]).await;
+        assert_eq!(once(bits, 5.0).await, 5.0, "{off}");
+        assert!(!once(async || blade.is_in().await, false).await, "{off}");
+        is_served(&ioc).await;
+        let db = Blade::db(4, 0).await;
+        db.get_record("PF:away4").unwrap().write().common.time = from_now([off])[0];
+        blade.0.restart(db).await;
+        ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0101)).await;
+        assert!(!blade.is_in().await, "{off}");
+    }
+    seq_stop(tid);
+    blade.stop().await;
 }

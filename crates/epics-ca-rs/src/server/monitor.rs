@@ -27,7 +27,8 @@ pub(crate) async fn deliver_monitor_event(
     if let Some(ref s) = m.stats {
         s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
     }
-    if m.read_denied() && super::tcp::deliver_denied(m, outbox, client_minor) {
+    let place = event.place();
+    if m.read_denied() && super::tcp::deliver_denied(m, place, outbox, client_minor) {
         return;
     }
     if super::tcp::refuse_unframeable_update(
@@ -63,9 +64,9 @@ pub(crate) async fn deliver_monitor_event(
     // that decision: the append happens inside it, and the teardown
     // revokes before it queues the echo. `None` = cancelled while this
     // delivery was between its ring and the outbox.
-    let delivered = m
-        .gate
-        .deliver(|last| super::tcp::append_event(m, outbox, prepared, credit, client_minor, last));
+    let delivered = m.gate.deliver(|last| {
+        super::tcp::append_event(m, place, outbox, prepared, credit, client_minor, last)
+    });
     if delivered != Some(true) {
         return;
     }
@@ -437,6 +438,7 @@ mod tests {
                             ),
                             stats: Some(stats.clone()),
                             ended: AtomicBool::new(false),
+                            from: std::sync::atomic::AtomicU64::new(0),
                         });
                     pv.add_subscriber_on(&user, sub_id, DbFieldType::Double, DBE_VALUE, &context)
                         .expect("subscriber added")

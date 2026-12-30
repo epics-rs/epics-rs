@@ -211,6 +211,7 @@ fn rec_terminated(
 }
 
 const WAIT: Duration = fact_budget::FACT_BUDGET;
+const WAIT_MS: u64 = WAIT.as_millis() as u64;
 
 /// Wait until `fact` holds, failing with `what` once [`WAIT`] is spent.
 fn until(what: &str, fact: impl Fn() -> bool) {
@@ -308,9 +309,24 @@ fn mask_pointers(line: &str) -> String {
     out
 }
 
-/// C's `<case>.log`. Its runs locked with StreamDevice's default
-/// LockTimeout, 5000 ms; the tests lock with [`WAIT`], printed the same way.
+/// C's `<case>.log`. Its runs had StreamDevice's default LockTimeout,
+/// ReplyTimeout and WriteTimeout, 5000, 1000 and 100 ms; the tests have
+/// [`WAIT`] for each, printed the same way.
 fn oracle(case: &str) -> Vec<String> {
+    let (ms, sec) = (WAIT_MS, WAIT.as_secs());
+    c_log(case)
+        .iter()
+        .map(|l| {
+            l.replace(", 5000 msec)", &format!(", {ms} msec)"))
+                .replace(", 1000 msec reply", &format!(", {ms} msec reply"))
+                .replace("imeout=1 sec", &format!("imeout={sec} sec"))
+                .replace("\", 100 msec)", &format!("\", {ms} msec)"))
+                .replace("[timeout=0.1 sec]", &format!("[timeout={sec} sec]"))
+        })
+        .collect()
+}
+
+fn c_log(case: &str) -> Vec<String> {
     let path = format!(
         "{}/tests/oracle/asyn/{case}.log",
         env!("CARGO_MANIFEST_DIR")
@@ -318,10 +334,7 @@ fn oracle(case: &str) -> Vec<String> {
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))
         .lines()
-        .map(|l| match l.strip_suffix(", 5000 msec)") {
-            Some(lock) => format!("{lock}, {} msec)", WAIT.as_millis()),
-            None => l.to_string(),
-        })
+        .map(String::from)
         .collect()
 }
 
@@ -575,7 +588,7 @@ fn a_refused_lock_is_reported_once_and_its_end_once() {
     handle
         .submit_blocking(RequestOp::Connect, AsynUser::new(0))
         .unwrap();
-    let (locked, lines) = captured(|| bus.bus().lock_request(100));
+    let (locked, lines) = captured(|| bus.bus().lock_request(WAIT.as_millis() as u64));
     assert!(locked);
     assert!(
         lines.contains(&"rec lockRequest: status returned to normal".to_string()),
@@ -1048,7 +1061,7 @@ fn a_write_prints_what_c_prints() {
     let _handle = ip_port("WR", &device(b"", &[(b"X", b"1\r")]));
     let (bus, calls, _client) = locked("WR", None);
     let ((), lines) = all_threads(|| {
-        assert!(bus.bus().write_request(b"X", 100));
+        assert!(bus.bus().write_request(b"X", WAIT_MS));
         assert_eq!(
             calls.writes.recv_timeout(WAIT),
             Ok(StreamIoStatus::StreamIoSuccess)
@@ -1074,7 +1087,7 @@ fn a_write_reads_away_early_input() {
     // the early input is out before the write
     greeted.recv_timeout(WAIT).unwrap();
     let ((), lines) = all_threads(|| {
-        assert!(bus.bus().write_request(b"X", 100));
+        assert!(bus.bus().write_request(b"X", WAIT_MS));
         assert_eq!(
             calls.writes.recv_timeout(WAIT),
             Ok(StreamIoStatus::StreamIoSuccess)
@@ -1281,7 +1294,7 @@ fn scripted_write(
     }
     let (bus, calls, _client) = locked(name, None);
     let (ended, lines) = all_threads(|| {
-        assert!(bus.bus().write_request(output, 100));
+        assert!(bus.bus().write_request(output, WAIT_MS));
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(WAIT);
         loop {
             if let Ok(status) = calls.writes.try_recv() {
@@ -1328,10 +1341,10 @@ fn a_failed_write_is_tried_once_more() {
         of(&lines, &["writeHandler", "connectToAsynPort"])[2..],
         [
             "AsynDriverInterface::writeHandler(rec): write(..., \"X\", outputSize=1, written=0) \
-             [timeout=0.1 sec] = asynError boom try to connect",
+             [timeout=60 sec] = asynError boom try to connect",
             "AsynDriverInterface::connectToAsynPort(rec)",
             "AsynDriverInterface::writeHandler(rec): write(..., \"X\", outputSize=1, written=0) \
-             [timeout=0.1 sec] = asynError boom failed twice",
+             [timeout=60 sec] = asynError boom failed twice",
         ]
     );
     assert_eq!(lines.last().unwrap(), "rec: asynError in write: boom");
@@ -1368,7 +1381,7 @@ fn left_at_a_write(name: &str, reads: &[ScriptRead]) -> usize {
     let (_handle, book) = script(name);
     book.lock().unwrap().reads = reads.iter().cloned().collect();
     let (bus, calls, _client) = locked(name, None);
-    assert!(bus.bus().write_request(b"X", 100));
+    assert!(bus.bus().write_request(b"X", WAIT_MS));
     assert_eq!(
         calls.writes.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -1431,7 +1444,7 @@ fn a_write_timeout_and_asyn_disconnected_end_the_write() {
     assert_eq!(book.lock().unwrap().written.len(), 1);
     assert_eq!(
         lines.last().unwrap(),
-        "rec: asynTimeout (0.1 sec) in write: slow"
+        "rec: asynTimeout (60 sec) in write: slow"
     );
 
     let (lines, ended, _) = scripted_write("WN", b"X", &[Err((Disconnected, "down"))], false);
@@ -1490,7 +1503,7 @@ fn a_write_with_a_protocol_terminator_suspends_asyns() {
         )
         .unwrap();
     let (bus, calls, _client) = locked("WEOS", Some(b"\r"));
-    assert!(bus.bus().write_request(b"X\r", 100));
+    assert!(bus.bus().write_request(b"X\r", WAIT_MS));
     assert_eq!(
         calls.writes.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -1540,13 +1553,15 @@ fn reads_until_end(calls: &Calls) -> Reads {
 }
 
 /// "rec" on an IP port to a device answering `table`, its protocol's
-/// in terminator `in_terminator`: writes "X", reads the reply and unlocks;
+/// in terminator `in_terminator`: writes "X", reads the reply, which may take
+/// `reply_ms`, and unlocks;
 /// returns the lines, the reads, and the port's input EOS after, asked for
 /// once readHandler is done.
 fn read_reply(
     name: &str,
     table: &'static [(&'static [u8], &'static [u8])],
     in_terminator: &[u8],
+    reply_ms: u64,
     level: i32,
     before: impl FnOnce(&asyn_rs::port_handle::PortHandle),
 ) -> (Vec<String>, Reads, Vec<u8>) {
@@ -1554,12 +1569,12 @@ fn read_reply(
     before(&handle);
     let (bus, calls, _client) = locked_terminated(name, Some(in_terminator), None);
     let ((reads, eos), lines) = all_threads_at(level, || {
-        assert!(bus.bus().write_request(b"X", 100));
+        assert!(bus.bus().write_request(b"X", WAIT_MS));
         assert_eq!(
             calls.writes.recv_timeout(WAIT),
             Ok(StreamIoStatus::StreamIoSuccess)
         );
-        assert!(bus.bus().read_request(1000, 100, 0, false));
+        assert!(bus.bus().read_request(reply_ms, 100, 0, false));
         let reads = reads_until_end(&calls);
         assert!(bus.bus().unlock());
         let eos = handle
@@ -1572,13 +1587,12 @@ fn read_reply(
     (lines, reads, eos)
 }
 
-/// `lines` and the oracle `case` agree on the requesting thread's
+/// `lines` and C's `expected` agree on the requesting thread's
 /// readRequest lines and, apart, on the port thread's readHandler lines:
 /// which thread prints first after queueRequest is a race.
-fn assert_read_lines(lines: &[String], case: &str) {
-    let expected = oracle(case);
+fn assert_read_lines(lines: &[String], expected: &[String]) {
     for f in ["readRequest", "readHandler"] {
-        assert_eq!(of(lines, &[f]), of(&expected, &[f]), "{f}");
+        assert_eq!(of(lines, &[f]), of(expected, &[f]), "{f}");
     }
 }
 
@@ -1608,9 +1622,9 @@ fn a_read_prints_what_c_prints() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, _) = read_reply("RD", &[(b"X", b"1.5\r")], b"\r", 1, |_| {});
+    let (lines, reads, _) = read_reply("RD", &[(b"X", b"1.5\r")], b"\r", WAIT_MS, 1, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(End, b".5")]);
-    assert_read_lines(&lines, "read");
+    assert_read_lines(&lines, &oracle("read"));
 }
 
 /// No reply within the reply timeout (:978-1001).
@@ -1620,9 +1634,9 @@ fn a_read_without_a_reply_reports_none() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, _) = read_reply("RN", &[(b"Q", b"")], b"\r", 1, |_| {});
+    let (lines, reads, _) = read_reply("RN", &[(b"Q", b"")], b"\r", 1000, 1, |_| {});
     assert_eq!(reads, [read(NoReply, b"")]);
-    assert_read_lines(&lines, "noreply");
+    assert_read_lines(&lines, &c_log("noreply"));
 }
 
 /// A reply that stops before its terminator: the read timeout ends it with
@@ -1633,9 +1647,9 @@ fn a_read_cut_short_times_out_with_its_input() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, _) = read_reply("RT", &[(b"X", b"12")], b"\r", 1, |_| {});
+    let (lines, reads, _) = read_reply("RT", &[(b"X", b"12")], b"\r", WAIT_MS, 1, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(IoTimeout, b"2")]);
-    assert_read_lines(&lines, "readtimeout");
+    assert_read_lines(&lines, &oracle("readtimeout"));
 }
 
 /// A terminator longer than asyn's EOS takes is set from its tail
@@ -1646,7 +1660,8 @@ fn a_long_terminator_is_set_as_far_as_asyn_takes_it() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, eos) = read_reply("RE", &[(b"X", b"1\r\n\r")], b"\r\n\r", 2, |_| {});
+    let (lines, reads, eos) =
+        read_reply("RE", &[(b"X", b"1\r\n\r")], b"\r\n\r", WAIT_MS, 2, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(Success, b"\r\n\r")]);
     assert_eq!(of(&lines, &["readHandler"]), oracle("eos"));
     assert_eq!(eos, b"");
@@ -1661,7 +1676,7 @@ fn a_replaced_input_eos_of_the_same_length_is_restored() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, eos) = read_reply("RR", &[(b"X", b"1\r")], b"\r", 2, |handle| {
+    let (lines, reads, eos) = read_reply("RR", &[(b"X", b"1\r")], b"\r", WAIT_MS, 2, |handle| {
         handle
             .submit_blocking(
                 RequestOp::SetInputEos {
@@ -1689,7 +1704,7 @@ fn a_terminator_split_by_the_peek_is_taken_back() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, _) = read_reply("RS", &[(b"X", b"\r\n")], b"\r\n", 2, |_| {});
+    let (lines, reads, _) = read_reply("RS", &[(b"X", b"\r\n")], b"\r\n", WAIT_MS, 2, |_| {});
     assert_eq!(
         reads,
         [read(Success, b"\r"), (End, OwnedReadInput::TakeBack(1))]
@@ -1706,7 +1721,7 @@ fn a_split_terminator_is_restored_from_the_buffer_start() {
         return;
     }
     stream_rs::asyn::register();
-    let (lines, reads, _) = read_reply("RP", &[(b"X", b"\n\r")], b"\r\n\r", 2, |_| {});
+    let (lines, reads, _) = read_reply("RP", &[(b"X", b"\n\r")], b"\r\n\r", WAIT_MS, 2, |_| {});
     assert_eq!(
         reads,
         [
@@ -1742,7 +1757,7 @@ fn scripted_read(
     let (bus, calls, _client) = locked(name, None);
     calls.read_more.lock().unwrap().extend(read_more);
     let (got, lines) = all_threads(|| {
-        assert!(bus.bus().read_request(100, 100, 0, false));
+        assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
         reads_until_end(&calls)
     });
     (lines, got, book)
@@ -1787,9 +1802,9 @@ fn an_overflow_faults_the_read_and_grows_the_next() {
         .push_back(Err((Overflow, "full", b"a")));
     let (bus, calls, _client) = locked("RO", None);
     let ((), lines) = all_threads(|| {
-        assert!(bus.bus().read_request(100, 100, 0, false));
+        assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
         assert_eq!(reads_until_end(&calls), [read(Fault, b"a")]);
-        assert!(bus.bus().read_request(100, 100, 0, false));
+        assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
         assert_eq!(reads_until_end(&calls), [read(NoReply, b"")]);
     });
     assert!(lines.contains(&"rec: asynOverflow in read: full".to_string()));
@@ -1825,7 +1840,7 @@ fn read_errors_end_the_read() {
         }
         let (bus, calls, _client) = locked(name, None);
         let ((), lines) = all_threads(|| {
-            assert!(bus.bus().read_request(100, 100, 0, false));
+            assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
             assert_eq!(
                 calls.disconnects.recv_timeout(WAIT),
                 Ok(StreamIoStatus::StreamIoSuccess)
@@ -1871,7 +1886,7 @@ fn a_read_that_loses_the_port_restores_its_input_eos() {
             book.drops = true;
         }
         let (bus, _calls, _client) = locked_terminated(name, Some(b"\r"), None);
-        assert!(bus.bus().read_request(100, 100, 0, false));
+        assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
         until("the script is read", || {
             book.lock().unwrap().reads.is_empty()
         });
@@ -1890,7 +1905,7 @@ fn a_read_that_loses_the_port_restores_its_input_eos() {
         let bus = bus.unwrap();
         assert!(bus.bus().lock_request(WAIT.as_millis() as u64));
         assert_eq!(calls.locks.recv_timeout(WAIT), Ok(Success), "{name}");
-        assert!(bus.bus().read_request(1000, 100, 0, false));
+        assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
         assert_eq!(
             reads_until_end(&calls),
             [read(Success, b"2"), read(End, b"")],
@@ -2053,7 +2068,7 @@ fn a_request_cancels_the_poll_timer() {
             .iter()
             .any(|l| l.contains("no async input, retry in"))
     });
-    assert!(bus.bus().write_request(b"X", 100));
+    assert!(bus.bus().write_request(b"X", WAIT_MS));
     assert_eq!(
         calls.writes.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
@@ -2095,12 +2110,12 @@ fn asyn_disconnected_in_a_read_ends_the_next_one() {
     ];
     book.lock().unwrap().reads.extend(script_reads);
     let (bus, calls, _client) = locked("RG", None);
-    assert!(bus.bus().read_request(100, 100, 0, false));
+    assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
     assert_eq!(
         calls.disconnects.recv_timeout(WAIT),
         Ok(StreamIoStatus::StreamIoSuccess)
     );
-    assert!(bus.bus().read_request(100, 100, 0, false));
+    assert!(bus.bus().read_request(WAIT_MS, 100, 0, false));
     assert_eq!(reads_until_end(&calls), [read(End, b"a")]);
 }
 
@@ -2344,7 +2359,7 @@ fn connect_and_disconnect_print_what_c_prints() {
     let ((), lines) = all_threads(|| {
         assert!(bus.bus().disconnect_request());
         assert_eq!(calls.disconnects.recv_timeout(WAIT), Ok(Success));
-        assert!(bus.bus().connect_request(1000));
+        assert!(bus.bus().connect_request(WAIT_MS));
         assert_eq!(calls.connects.recv_timeout(WAIT), Ok(Success));
         bus.bus().finish();
     });
@@ -2433,7 +2448,7 @@ fn a_failed_connect_faults() {
     let (client, calls) = rec_calls("rec", None);
     let (bus, _) = attach(&client, "CF");
     let bus = bus.unwrap();
-    assert!(bus.bus().connect_request(1000));
+    assert!(bus.bus().connect_request(WAIT_MS));
     assert_eq!(calls.connects.recv_timeout(WAIT), Ok(Fault));
 }
 

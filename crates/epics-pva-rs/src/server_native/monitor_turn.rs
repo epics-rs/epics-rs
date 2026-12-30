@@ -99,6 +99,41 @@ pub(super) enum TurnInput {
 }
 
 impl TurnInput {
+    /// Its row in [`STEPS`].
+    const fn row(self) -> usize {
+        match self {
+            Self::Post => 0,
+            Self::Start => 1,
+            Self::Stop => 2,
+            Self::ClientEnd => 3,
+            Self::End => 4,
+            Self::Look => 5,
+            Self::Refill => 6,
+            Self::Wake => 7,
+            Self::Settle { holding, blocked } => 8 | holding as usize | (blocked as usize) << 1,
+            Self::Reply { more } => 12 | more as usize,
+        }
+    }
+
+    const fn of_row(row: usize) -> Self {
+        match row {
+            0 => Self::Post,
+            1 => Self::Start,
+            2 => Self::Stop,
+            3 => Self::ClientEnd,
+            4 => Self::End,
+            5 => Self::Look,
+            6 => Self::Refill,
+            7 => Self::Wake,
+            8..=11 => Self::Settle {
+                holding: row & 1 != 0,
+                blocked: row & 2 != 0,
+            },
+            12 | 13 => Self::Reply { more: row & 1 != 0 },
+            _ => unreachable!(),
+        }
+    }
+
     /// The subscriber's own, from inside its poll.
     fn is_own(self) -> bool {
         matches!(
@@ -125,7 +160,7 @@ impl Turn {
 
     /// The server ended the op, and the subscriber may still have replies to
     /// send.
-    pub(super) fn outlives_op(self) -> bool {
+    pub(super) const fn outlives_op(self) -> bool {
         matches!(self.phase, Phase::Draining | Phase::Closing)
     }
 
@@ -146,26 +181,26 @@ impl Turn {
         checked && self.replies()
     }
 
-    pub(super) fn step(self, input: TurnInput) -> Self {
+    pub(super) const fn step(self, input: TurnInput) -> Self {
         let mut t = self;
         match input {
             TurnInput::Post => {
                 if matches!(t.phase, Phase::Idle | Phase::Executing) {
                     t.queued = true;
                     t.fresh = true;
-                    t.due |= t.phase == Phase::Executing;
+                    t.due |= matches!(t.phase, Phase::Executing);
                     t.nudged = true;
                 }
             }
             TurnInput::Start => {
-                if t.phase == Phase::Idle {
+                if matches!(t.phase, Phase::Idle) {
                     t.phase = Phase::Executing;
                     t.due |= t.queued;
                     t.nudged = true;
                 }
             }
             TurnInput::Stop => {
-                if t.phase == Phase::Executing {
+                if matches!(t.phase, Phase::Executing) {
                     t.phase = Phase::Idle;
                     t.nudged = true;
                 }
@@ -183,8 +218,8 @@ impl Turn {
             }
             TurnInput::Look => t.fresh = false,
             TurnInput::Refill => {
-                if t.phase != Phase::Dead {
-                    t.due |= t.queued && t.phase == Phase::Executing;
+                if !matches!(t.phase, Phase::Dead) {
+                    t.due |= t.queued && matches!(t.phase, Phase::Executing);
                     t.nudged = true;
                 }
             }
@@ -202,7 +237,7 @@ impl Turn {
                     t.phase = Phase::Dead;
                 }
             }
-            TurnInput::Reply { more } if t.phase != Phase::Dead => {
+            TurnInput::Reply { more } if !matches!(t.phase, Phase::Dead) => {
                 t.queued = more || t.fresh;
                 t.due = t.queued && matches!(t.phase, Phase::Executing | Phase::Draining);
                 match t.phase {
@@ -215,11 +250,11 @@ impl Turn {
             TurnInput::Wake => t.nudged = false,
         }
         // The step that ends the op may be the subscriber's own.
-        t.nudged |= t.phase == Phase::Dead && self.phase != Phase::Dead;
+        t.nudged |= matches!(t.phase, Phase::Dead) && !matches!(self.phase, Phase::Dead);
         t
     }
 
-    fn pack(self) -> u8 {
+    const fn pack(self) -> u8 {
         let phase = match self.phase {
             Phase::Idle => 0,
             Phase::Executing => 1,
@@ -228,13 +263,13 @@ impl Turn {
             Phase::Dead => 4,
         };
         phase
-            | u8::from(self.due) << 3
-            | u8::from(self.queued) << 4
-            | u8::from(self.fresh) << 5
-            | u8::from(self.nudged) << 6
+            | (self.due as u8) << 3
+            | (self.queued as u8) << 4
+            | (self.fresh as u8) << 5
+            | (self.nudged as u8) << 6
     }
 
-    fn unpack(bits: u8) -> Self {
+    const fn unpack(bits: u8) -> Self {
         Self {
             phase: match bits & 7 {
                 0 => Phase::Idle,
@@ -250,6 +285,22 @@ impl Turn {
         }
     }
 }
+
+/// [`Turn::step`] of every packed turn, a row for each input: 1,792 bytes.
+static STEPS: [[u8; 128]; 14] = {
+    let mut steps = [[0; 128]; 14];
+    let mut row = 0;
+    while row < steps.len() {
+        let mut bits = 0;
+        while bits < 128 {
+            let turn = Turn::unpack(bits as u8);
+            steps[row][bits] = turn.step(TurnInput::of_row(row)).pack();
+            bits += 1;
+        }
+        row += 1;
+    }
+    steps
+};
 
 /// One op's [`Turn`], shared by its subscriber, its start control and the
 /// waker the subscriber leaves in its source, which feeds it
@@ -276,31 +327,36 @@ impl MonitorTurn {
     /// Apply `input`; returns the turn before and after it. An input from
     /// outside wakes a subscriber that was nudged before it too: whoever
     /// nudged it may not have come to the wake yet.
+    #[inline]
     pub(super) fn apply(&self, input: TurnInput) -> (Turn, Turn) {
+        let steps = &STEPS[input.row()];
         let mut bits = self.turn.load(Ordering::Acquire);
-        let (before, after) = loop {
-            let before = Turn::unpack(bits);
-            let after = before.step(input);
-            if after == before {
-                break (before, after);
+        let after = loop {
+            let after = steps[usize::from(bits & 0x7f)];
+            if after == bits {
+                break after;
             }
-            match self.turn.compare_exchange_weak(
-                bits,
-                after.pack(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break (before, after),
+            match self
+                .turn
+                .compare_exchange_weak(bits, after, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break after,
                 Err(now) => bits = now,
             }
         };
+        let (before, after) = (Turn::unpack(bits), Turn::unpack(after));
         if after.nudged && !(before.nudged && input.is_own()) {
-            let task = self.task.lock().clone();
-            if let Some(task) = task {
-                task.wake();
-            }
+            self.wake_task();
         }
         (before, after)
+    }
+
+    #[inline(never)]
+    fn wake_task(&self) {
+        let task = self.task.lock().clone();
+        if let Some(task) = task {
+            task.wake();
+        }
     }
 
     /// The waker a subscriber checks its source with.
@@ -1326,6 +1382,22 @@ mod tests {
                 blocked,
             };
             assert_eq!(steps(&[&closed[..], &[settle]].concat()).phase(), phase);
+        }
+    }
+
+    #[test]
+    fn apply_takes_the_step_of_every_turn_and_input() {
+        for row in 0..STEPS.len() {
+            let input = TurnInput::of_row(row);
+            assert_eq!(input.row(), row, "{input:?}");
+            for bits in 0..128 {
+                let turn = MonitorTurn::new();
+                turn.turn.store(bits, Ordering::Release);
+                let before = Turn::unpack(bits);
+                let after = before.step(input);
+                assert_eq!(turn.apply(input), (before, after), "{before:?} {input:?}");
+                assert_eq!(turn.get(), after, "{before:?} {input:?}");
+            }
         }
     }
 

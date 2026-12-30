@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{
@@ -12,7 +13,6 @@ use epics_pva_rs::pvdata::{
 };
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
-use tokio::sync::mpsc;
 
 const POSTS: usize = 20;
 

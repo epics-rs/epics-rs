@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::ioc_app::IocApplication;
 
+use crate::autosave_wait;
+
 const CHILD: &str = "AUTOSAVE_PRINTS_FOLLOW_THE_REDIRECT_SCRIPT";
 
 const HEADER: &str =
@@ -22,7 +24,8 @@ async fn child_script() {
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     let mut app = IocApplication::new()
         .port(0)
-        .autosave_startup(holder.clone());
+        .autosave_startup(holder.clone())
+        .register_startup_command(autosave_wait::wait_ops_served(holder.clone()));
     for cmd in AutosaveStartupConfig::nfs_commands(holder) {
         app = app.register_startup_command(cmd);
     }
@@ -152,11 +155,11 @@ fn the_command_lines_follow_the_redirect() {
                   iocInit\n\
                   save_restoreSet_Debug(20)\n\
                   create_manual_set(\"x.req\") > \"{d}/create.txt\"\n\
-                  epicsThreadSleep 1\n\
+                  wait_ops_served\n\
                   fdbrestore(\"m.sav\") > \"{d}/restore.txt\"\n\
-                  epicsThreadSleep 2\n\
+                  wait_ops_served\n\
                   manual_save(\"x.req\") > \"{d}/save.txt\"\n\
-                  epicsThreadSleep 2\n\
+                  wait_ops_served\n\
                   save_restoreSet_Debug(0)\n";
     let [path, perm, timeout, create, restore, save] = <[_; 6]>::try_from(redirected(
         &files,

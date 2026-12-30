@@ -117,8 +117,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use crate::runtime::sync::mpsc;
 use tokio::io::ReadBuf;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::debug;
 
 use crate::runtime::offload::{MAX_OFFLOAD_WORKERS, OffloadPool};
@@ -773,8 +774,10 @@ impl tokio::io::AsyncWrite for ChannelWriter {
                     // Equal pieces: a last one of a few bytes would cost a
                     // whole hand-over to the pump.
                     let taken = buf.len().div_ceil(buf.len().div_ceil(WRITE_PIECE));
-                    room.send(buf[..taken].to_vec());
-                    Poll::Ready(Ok(taken))
+                    Poll::Ready(match room.send(buf[..taken].to_vec()) {
+                        Ok(()) => Ok(taken),
+                        Err(_) => Err(write_closed()),
+                    })
                 }
                 Err(mpsc::error::TrySendError::Full(())) => Poll::Pending,
                 Err(mpsc::error::TrySendError::Closed(())) => Poll::Ready(Err(write_closed())),
@@ -2229,6 +2232,57 @@ mod tests {
         );
         drop(lease);
         drop(server);
+    }
+
+    const CHUNK: usize = 8;
+    const CHUNKS: usize = 5;
+
+    /// A reader pump whose peer sent [`CHUNKS`] chunks and closed, once it has
+    /// taken what its queue holds and, short of the end, the one chunk more it
+    /// is parked with.
+    fn filled_reader_pump(queue_depth: usize) -> (SetLease, ChannelReader, ReaderPumpGuard) {
+        let (client, mut peer) = socket_pair();
+        let sent: Vec<u8> = (0..CHUNK * CHUNKS).map(|i| i as u8).collect();
+        peer.write_all(&sent).expect("sent");
+        drop(peer);
+        let client = Arc::new(client);
+        let (lease, reader_worker, _writer_worker) = lease_pair();
+        let (reader, guard) =
+            spawn_reader_pump(reader_worker, client.clone(), "filled", CHUNK, queue_depth);
+        let left = CHUNK * CHUNKS.saturating_sub(queue_depth + 1);
+        let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+        while reader.rx.len() < queue_depth
+            || !matches!(client.peek(&mut [0; CHUNK * CHUNKS]), Ok(n) if n == left)
+        {
+            assert!(Instant::now() < deadline, "the pump never filled its queue");
+            thread::yield_now();
+        }
+        (lease, reader, guard)
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_reader_pump_loses_nothing_on_a_full_queue_nor_at_its_end() {
+        for queue_depth in [1, CHUNKS - 1, CHUNKS] {
+            let (_lease, mut reader, mut guard) = filled_reader_pump(queue_depth);
+            if queue_depth == CHUNKS {
+                let job = guard.job.take().expect("the pump's job");
+                job.join().expect("the pump ended");
+            }
+            let mut got = Vec::new();
+            in_budget("the end", reader.read_to_end(&mut got))
+                .await
+                .expect("read");
+            let sent: Vec<u8> = (0..CHUNK * CHUNKS).map(|i| i as u8).collect();
+            assert_eq!(got, sent, "depth {queue_depth}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_reader_ends_a_pump_parked_on_a_full_queue() {
+        let (_lease, reader, mut guard) = filled_reader_pump(1);
+        drop(reader);
+        let job = guard.job.take().expect("the pump's job");
+        job.join().expect("the pump ended");
     }
 
     /// The writer guard must let the frame sender go *before* joining, or the

@@ -171,6 +171,7 @@ use tracing::{debug, warn};
 
 use super::accepted::set_options;
 use super::config::PvaServerConfig;
+use super::kept_search::Kept;
 use super::peers::{ConnSlot, PeerRegistry};
 use super::search::Claims;
 use super::search_engine::{
@@ -1198,8 +1199,9 @@ pub(super) fn handle_udp_search_blocking<'r>(
     })?;
     let _ = enter_ioc_thread(PVA_UDP_PRIORITY);
     let mut ignored = IgnoreList::new(ignore_addrs.to_vec());
+    let kept = Kept::default();
     while let Some(search) = park.block_on(listener.recv()) {
-        answer_search(&listener, &search, &mut ignored, replier());
+        answer_search(&listener, &search, &mut ignored, replier(), &kept);
     }
     Ok(())
 }
@@ -2538,7 +2540,7 @@ pub(super) mod tests {
     /// the pieces it is done with: a read that finds none waiting comes after
     /// everything the connection does with the one before.
     struct Pieces {
-        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        rx: epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Vec<u8>>,
         read: usize,
         consumed: tokio::sync::watch::Sender<usize>,
     }
@@ -2569,7 +2571,7 @@ pub(super) mod tests {
     /// A connection fed through [`Pieces`], on a [`ManualClock`].
     struct PieceFed {
         clock: Arc<crate::liveness_clock::ManualClock>,
-        pieces: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        pieces: epics_base_rs::runtime::sync::mpsc::UnboundedSender<Vec<u8>>,
         consumed: tokio::sync::watch::Receiver<usize>,
         sent: usize,
         conn: tokio::task::JoinHandle<PvaResult<()>>,
@@ -2578,7 +2580,7 @@ pub(super) mod tests {
     impl PieceFed {
         fn start(config: PvaServerConfig) -> PieceFed {
             let clock = Arc::new(crate::liveness_clock::ManualClock::default());
-            let (pieces, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (pieces, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let consumed = tokio::sync::watch::Sender::new(0);
             let watching = consumed.subscribe();
             let init = ConnInit {
@@ -4233,7 +4235,8 @@ pub(super) mod tests {
     }
 
     /// The blocking responder answers as the hosted one does: a name found
-    /// later sends nothing when found, and is answered by its next SEARCH.
+    /// later is answered then if its source said when to ask again, and else
+    /// by its next SEARCH.
     #[test]
     fn a_name_found_later_is_answered_by_its_next_search() {
         use crate::server_native::search::held::HeldSource;
@@ -4278,11 +4281,21 @@ pub(super) mod tests {
         assert_eq!(reply_within(RETIRE_BOUND), Some(vec![2]));
         assert_eq!(source.asks(b"HOLD:X"), 2);
 
+        search(&[(3, "LATER:X"), (4, "A"), (5, "LATER:Y")]);
+        assert_eq!(reply_within(RETIRE_BOUND), Some(vec![4]));
+        source.looked_up(&["LATER:X"], true);
+        assert_eq!(reply_within(RETIRE_BOUND), Some(vec![3]));
+
         drop(stop);
         responder
             .join()
             .expect("the responder thread")
             .expect("the responder ends at the stop");
+        let ended = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
+        while source.known.receiver_count() > 0 {
+            assert!(Instant::now() < ended, "LATER:Y is still kept");
+            thread::yield_now();
+        }
     }
 
     /// A responder started inside a runtime returns before it reads a

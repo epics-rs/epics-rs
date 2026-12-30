@@ -11,16 +11,10 @@ use stream_rs::epics::{stream_reload, stream_report_record};
 use stream_rs::error::STREAM_ERROR;
 
 use super::a_bus_lock_has_one_owner::Debug;
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, protocol, wait_until};
 use super::the_end_of_init_brings_io_intr_back::{
     INIT, LASTS, PLAIN, RECORDS, WAITS, driver, event, polls, takes_input, wrote,
 };
-
-/// The text of the protocol file from here on.
-fn protocol(text: &str) {
-    let dir = std::env::var_os("STREAM_PROTOCOL_PATH").unwrap();
-    std::fs::write(std::path::Path::new(&dir).join("p.proto"), text).unwrap();
-}
 
 /// The sub record `S` reloads.
 fn sub(ioc: &Ioc, text: &str) {

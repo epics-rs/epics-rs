@@ -141,11 +141,8 @@ async fn boot_on(
     after_pini(&db);
     seq(&hrCtl, "P=H:, N=1, M_PHI1=p1, M_PHI2=p2", 0, &db).expect("hrCtl starts");
     // The boot phiLimits pass: theta1Hi = HLM in degrees.
+    wait_string(&ioc, "H:HR1_SeqMsg1SI", "Motor Soft Limit Changed").await;
     wait_near(&ioc, "H:HR1_Theta1AO.DRVH", 1.5e6 * UR2D).await;
-    assert_eq!(
-        string_of(&ioc, "H:HR1_SeqMsg1SI").await,
-        "Motor Soft Limit Changed"
-    );
     (ioc, scan)
 }
 
@@ -173,7 +170,7 @@ async fn idle(db: &PvDatabase, ack: &str, msg1: &str) {
 }
 
 /// Run `posts` once the sequencer waits for a command again: OperAck sends
-/// it through waitForCmndReady (hrCtl.st:636-702), whose `opAck = 0` is near
+/// it through waitForCmndReady (hrCtl.st:922-988), whose `opAck = 0` is near
 /// its end. Its puts are queued, so no record lock can hold it inside.
 async fn post_after_enter(db: &PvDatabase, posts: impl FnOnce(&PvDatabase)) {
     idle(db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
@@ -233,8 +230,18 @@ async fn wait_near(ioc: &PvDatabase, pv: &str, want: f64) {
     panic!("{pv} = {}, want {want}", f64_of(ioc, pv).await);
 }
 
+async fn wait_string(ioc: &PvDatabase, pv: &str, want: &str) {
+    for _ in 0..100 {
+        if string_of(ioc, pv).await == want {
+            return;
+        }
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(string_of(ioc, pv).await, want, "{pv}");
+}
+
 /// A motor soft-limit change, UseSet=Set and UseSet=Use each run C's
-/// phiLimits (hrCtl.st:708-714, :776-794): Set zeroes the drive limits,
+/// phiLimits (hrCtl.st:998-1004, :1066-1075): Set zeroes the drive limits,
 /// Use derives them again from the motor HLM/LLM.
 #[epics_base_rs::epics_test]
 async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
@@ -250,7 +257,7 @@ async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
             db.put_record_field_from_ca(rec, field, v).await.unwrap();
         }
     };
-    // phi1Hi = phi1MotHiLim*uR2D + phi1Off + worldOff*uR2D (hrCtl.st:862).
+    // phi1Hi = phi1MotHiLim*uR2D + phi1Off + worldOff*uR2D (hrCtl.st:570).
     let want = 1e6 * UR2D
         + f64_of(&ioc, "H:HR1_phi1OffAO").await
         + f64_of(&ioc, "H:HR1_worldOffAO").await * UR2D;
@@ -282,7 +289,8 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
     }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
-    // The oracle's limits, which leave ELo negative.
+    // The oracle's limits, which leave ELo negative with both crystals in use.
+    post(&db, "H:HR1_Mode2MO", EpicsValue::Enum(1));
     for (rec, field, v) in [
         ("H:p1", "HLM", 90.0),
         ("H:p1", "LLM", -10.0),
@@ -296,21 +304,13 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
     wait_near(&ioc, "H:HR1_EAO.DRVL", -229.18127).await;
     let e = f64_of(&ioc, "H:HR1_EAO").await;
     post_after_enter(&db, |db| post(db, "H:HR1_UseSetBO", EpicsValue::Enum(1))).await;
-    for _ in 0..100 {
-        if string_of(&ioc, "H:HR1_SeqMsg1SI").await == "Wavelength > 2d spacing of crystal 1." {
-            break;
-        }
-        task::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        string_of(&ioc, "H:HR1_SeqMsg1SI").await,
-        "Wavelength > 2d spacing of crystal 1."
-    );
+    let message = "Wavelength > 2d spacing of crystal 1.";
+    wait_string(&ioc, "H:HR1_SeqMsg1SI", message).await;
     wait_near(&ioc, "H:HR1_EAO", e).await;
 }
 
 /// updatePsuedo echoes each motor's VAL and DMOV as it is posted, with no
-/// command pass (hrCtl.st:1532-1554).
+/// command pass (hrCtl.st:1835-1854).
 #[epics_base_rs::epics_test]
 async fn the_cmd_and_dmov_echoes_follow_the_motor_monitors() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -345,7 +345,7 @@ async fn put_process(ioc: &PvDatabase, pv: &str, v: f64) {
 }
 
 /// calcMovements' phi1MotDesired for `theta1`, with opMode 0
-/// (hrCtl.st:1198, :1253).
+/// (hrCtl.st:1481, :1513).
 async fn desired(ioc: &PvDatabase, theta1: f64) -> f64 {
     let off = f64_of(ioc, "H:HR1_phi1OffAO").await + f64_of(ioc, "H:HR1_worldOffAO").await * UR2D;
     (theta1 - off) / UR2D
@@ -364,7 +364,7 @@ async fn moved_to(ioc: &PvDatabase, theta1: f64) {
 }
 
 /// Put goes where its own pass calculated, though the 20 pass's Desired
-/// echo lands inside that pass (C defect, hrCtl.st:337-345).
+/// echo lands inside that pass (C defect, hrCtl.st:370-378).
 #[epics_base_rs::epics_test]
 async fn a_late_desired_echo_leaves_the_move_at_the_put_pass() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -405,7 +405,7 @@ async fn a_desired_edit_before_put_is_recalculated() {
 }
 
 /// A Desired edit landing inside the Put pass is dropped: Put goes where
-/// the pass calculated, where C took the edit (C defect, hrCtl.st:337-345).
+/// the pass calculated, where C took the edit (C defect, hrCtl.st:370-378).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_inside_the_put_pass_is_dropped() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -593,8 +593,8 @@ fn trace_of() -> Vec<String> {
 }
 
 /// With hrCtlDebug set, an opMode change prints C's lines: each state's
-/// entry block and the clauses it takes (hrCtl.st:796-802, :1246-1333,
-/// :602-706).
+/// entry block and the clauses it takes (hrCtl.st:1077-1085, :1471-1537,
+/// :902-988). The new limits raise Moving, where C kept the old ones.
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
     if !own_process::is_child() {
@@ -609,7 +609,10 @@ async fn debug_prints_c_lines() {
                 "hrCtl:moveHR: NOT putting to motors",
                 "hrCtl:waitForCmndEnter: entry",
                 "hrCtl:waitForCmdEnter: initSeqDone",
-                "hrCtl:waitForCmndEnter: Moving=0; Done=0",
+                "hrCtl:waitForCmndEnter: Moving=1; Done=1",
+                "hrCtl:waitForCmndEnter: asserting 'done'.",
+                "hrCtl:waitForCmnd: entry",
+                "hrCtl:checkAutoMode: entry",
                 "hrCtl:waitForCmnd: entry",
             ]
         );

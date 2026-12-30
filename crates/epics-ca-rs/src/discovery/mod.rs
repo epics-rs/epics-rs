@@ -66,7 +66,9 @@ pub trait Backend: Send + Sync {
     /// implementation returns `None` meaning the backend is "scan once".
     /// Backends that watch for changes override this to push updates into
     /// the search engine.
-    fn subscribe(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>> {
+    fn subscribe(
+        &self,
+    ) -> Option<epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<DiscoveryEvent>> {
         None
     }
 }

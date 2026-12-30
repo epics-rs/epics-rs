@@ -851,11 +851,11 @@ fn a_terminal_that_does_not_read_misses_output_and_nobody_else_does() {
     let logged = || std::fs::read(dir.path().join("log")).unwrap_or_default();
     until(|| logged().ends_with(b"ready\r\n"));
 
+    let printed: String = (1..=3_000_000).map(|n| format!("{n}\r\n")).collect();
+    let printed = printed + "done\r\n";
     let mut client = UnixStream::connect(dir.path().join("s")).unwrap();
     client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
     client.write_all(b"\n").unwrap();
-    let printed: String = (1..=3_000_000).map(|n| format!("{n}\r\n")).collect();
-    let printed = printed + "done\r\n";
     let mut seen = Vec::new();
     let mut piece = [0; 1 << 16];
     while !seen.ends_with(b"\r\ndone\r\n") {

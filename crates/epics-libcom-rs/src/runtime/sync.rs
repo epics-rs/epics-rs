@@ -1468,6 +1468,9 @@ pub struct Event {
     /// waiter not to stir.
     #[cfg(test)]
     wakes: std::sync::atomic::AtomicU64,
+    /// Test-only: the poll since the last announcement said no.
+    #[cfg(test)]
+    polled: std::sync::atomic::AtomicBool,
 }
 
 /// Nobody is parked: either the waiter is running, or it has not claimed the
@@ -1517,6 +1520,8 @@ impl Event {
             sleeper: std::sync::OnceLock::new(),
             #[cfg(test)]
             wakes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            polled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1558,6 +1563,13 @@ impl Event {
     #[cfg(test)]
     pub(crate) fn announced_for_test(&self) -> bool {
         self.state.load(std::sync::atomic::Ordering::SeqCst) == EVENT_SLEEPING
+    }
+
+    /// [`Self::announced_for_test`] with that poll behind the waiter: what is
+    /// published from here on, it finds only once it is signalled.
+    #[cfg(test)]
+    pub(crate) fn parked_for_test(&self) -> bool {
+        self.announced_for_test() && self.polled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What a [`signal`](Self::signal) would find right now, claiming
@@ -1695,10 +1707,14 @@ impl EventWaiter<'_> {
     pub(crate) fn wait_until_claimed(&self, mut ready: impl FnMut() -> bool) -> bool {
         use std::sync::atomic::Ordering;
         loop {
+            #[cfg(test)]
+            self.event.polled.store(false, Ordering::SeqCst);
             self.event.state.store(EVENT_SLEEPING, Ordering::SeqCst);
             if ready() {
                 break;
             }
+            #[cfg(test)]
+            self.event.polled.store(true, Ordering::SeqCst);
             self.sleeper.sleep();
         }
         self.event.state.swap(EVENT_AWAKE, Ordering::SeqCst) == EVENT_CLAIMED
@@ -1714,10 +1730,14 @@ impl EventWaiter<'_> {
     ) -> bool {
         use std::sync::atomic::Ordering;
         let answered = loop {
+            #[cfg(test)]
+            self.event.polled.store(false, Ordering::SeqCst);
             self.event.state.store(EVENT_SLEEPING, Ordering::SeqCst);
             if ready() {
                 break true;
             }
+            #[cfg(test)]
+            self.event.polled.store(true, Ordering::SeqCst);
             // A sleep may end early for any reason, which is why the
             // deadline is re-tested against the clock rather than counted down.
             if std::time::Instant::now() >= deadline {
@@ -2337,6 +2357,41 @@ mod tests {
         }));
         // Leave no token behind for whatever runs next on this thread.
         std::thread::park_timeout(std::time::Duration::ZERO);
+    }
+
+    /// A waiter is parked from its poll's no to the next signal, and not
+    /// inside a poll: at every announcement, in both waits.
+    #[test]
+    fn a_waiter_in_its_poll_is_not_parked_yet() {
+        let far = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        for bounded in [false, true] {
+            let event = std::sync::Arc::new(Event::new());
+            let waited = event.clone();
+            let (seen, in_polls) = std::sync::mpsc::channel();
+            let waiting = std::thread::spawn(move || {
+                let waiter = waited.waiter();
+                let mut polls = 0usize;
+                let poll = || {
+                    seen.send(waited.parked_for_test()).unwrap();
+                    polls += 1;
+                    polls == 3
+                };
+                if bounded {
+                    waiter.wait_until_deadline(far, poll);
+                } else {
+                    waiter.wait_until(poll);
+                }
+            });
+            for _ in 0..2 {
+                while !event.parked_for_test() {
+                    assert!(std::time::Instant::now() < far, "the waiter never parked");
+                    std::thread::yield_now();
+                }
+                assert_eq!(event.signal(), Signalled::Claimed);
+            }
+            waiting.join().unwrap();
+            assert_eq!(in_polls.iter().collect::<Vec<_>>(), [false; 3]);
+        }
     }
 
     /// A starter that panics before its prologue ends drops the signal while

@@ -109,6 +109,8 @@ struct State {
     empty_reads: usize,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
+    /// What [`Hsc1::once_written`] is to run.
+    once_written: Option<(String, Box<dyn FnOnce() + Send>)>,
     /// The next command with this start is not written.
     refused: Option<String>,
     /// The next command with this start does not arrive.
@@ -124,6 +126,8 @@ struct State {
     silent: bool,
     off: bool,
     link: Option<TcpStream>,
+    /// A connection older than the last of them is dropped.
+    power_offs: u32,
     /// Unasked lines sent before a client connected.
     held: Vec<String>,
 }
@@ -250,6 +254,7 @@ impl Hsc1 {
         {
             let mut st = self.state.lock().unwrap();
             st.off = true;
+            st.power_offs += 1;
             if let Some(link) = st.link.take() {
                 let _ = link.shutdown(Shutdown::Both);
             }
@@ -380,6 +385,21 @@ impl Hsc1 {
         self.state.lock().unwrap().behind.is_none()
     }
 
+    /// Run `then` once the asyn record has written the next command that starts
+    /// with `cmd`, before the end of its processing.
+    pub fn once_written(&self, cmd: &str, then: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().once_written = Some((cmd.to_string(), Box::new(then)));
+    }
+
+    /// `cmd` is written, see [`Self::once_written`].
+    pub fn written(&self, cmd: &[u8]) {
+        let due = (self.state.lock().unwrap().once_written)
+            .take_if(|(of, _)| cmd.starts_with(of.as_bytes()));
+        if let Some((_, then)) = due {
+            then();
+        }
+    }
+
     /// Fail the asyn record's next write that starts with `cmd`.
     pub fn refuse(&self, cmd: &str) {
         self.state.lock().unwrap().refused = Some(cmd.to_string());
@@ -489,7 +509,7 @@ impl Hsc1 {
 
     fn serve(&self, stream: TcpStream) {
         let mut out = stream.try_clone().unwrap();
-        {
+        let power_offs = {
             let mut st = self.state.lock().unwrap();
             if st.off {
                 return;
@@ -499,27 +519,29 @@ impl Hsc1 {
             }
             st.link = Some(stream.try_clone().unwrap());
             st.unanswered = 0;
-        }
+            st.power_offs
+        };
         // not-a-wait: the quiet that ends a command
         let mut input = with_read_timeout(&stream, Duration::from_millis(30));
         let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
-            let quiet = match input.read(&mut chunk) {
+            let read = input.read(&mut chunk);
+            let st = self.state.lock().unwrap();
+            if st.power_offs != power_offs {
+                return;
+            }
+            let quiet = match read {
                 Ok(0) => return,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     false
                 }
                 Err(e) if e.kind() == ErrorKind::TimedOut => true,
-                Err(e) => {
-                    let st = self.state.lock().unwrap();
-                    if st.link.is_none() || is_closed(&e) {
-                        return;
-                    }
-                    Self::fail(&st, &format!("has lost its connection: {e}"));
-                }
+                Err(e) if is_closed(&e) => return,
+                Err(e) => Self::fail(&st, &format!("has lost its connection: {e}")),
             };
+            drop(st);
             while let Some(end) = command_end(&buf, quiet) {
                 let cmd: Vec<u8> = buf.drain(..end).collect();
                 let asked = cmd.len();

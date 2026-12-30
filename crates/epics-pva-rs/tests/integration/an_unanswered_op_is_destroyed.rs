@@ -16,8 +16,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use epics_base_rs::runtime::sync::mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
 use epics_pva_rs::client_native::context::{PvaClient, PvaClientBuilder};
 use epics_pva_rs::client_native::ops_v2::{
@@ -157,6 +157,7 @@ async fn serve_conn(
 
 pub(crate) struct Rig {
     pub(crate) client: PvaClient,
+    pub(crate) addr: std::net::SocketAddr,
     seen: mpsc::UnboundedReceiver<Seen>,
     pokes: mpsc::UnboundedSender<Poke>,
 }
@@ -183,6 +184,7 @@ impl Rig {
         let client = configure(PvaClient::builder().server_addr(addr).timeout(FACT_BUDGET)).build();
         Self {
             client,
+            addr,
             seen,
             pokes,
         }

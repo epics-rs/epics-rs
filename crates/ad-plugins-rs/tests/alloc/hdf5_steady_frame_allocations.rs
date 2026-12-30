@@ -90,8 +90,10 @@ fn a_long_capture_holds_few_of_its_rows() {
         });
         w.close_file().unwrap();
         std::fs::remove_file(&path).ok();
-        // The file's chunk index grows too, by 8 bytes a chunk; the rows of
-        // these frames are 160 KiB.
-        assert!(counts.largest <= 32 * 1024, "swmr {swmr}: {counts:?}");
+        // The file's chunk index grows too, by 8 bytes a chunk, and without
+        // SWMR rust-hdf5 notes a dataset's last chunks for its close, 48 bytes
+        // each and 1024 of them here; the rows of these frames are 160 KiB.
+        let most = if swmr { 32 } else { 64 } * 1024;
+        assert!(counts.largest <= most, "swmr {swmr}: {counts:?}");
     }
 }

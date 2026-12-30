@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_pva_rs::client_native::context::{ConnectHandle, PvaClient};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{CompositeSource, PvaServer, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
-use tokio::sync::mpsc;
 
 const PV: &str = "LATE:PV";
 

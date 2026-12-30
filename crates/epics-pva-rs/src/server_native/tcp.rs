@@ -2417,6 +2417,11 @@ impl WaitingReplies {
         self.turns.front_mut().filter(|turn| turn.number == first)
     }
 
+    fn take_turn(&mut self, number: u64) -> Option<WaitingTurn> {
+        let at = self.turns.binary_search_by_key(&number, |turn| turn.number);
+        at.ok().and_then(|at| self.turns.remove(at))
+    }
+
     /// Whether the writer has the first: behind [`Self::advance`], a read's
     /// answer that may be owed an update.
     fn first_is_laid(&self) -> bool {
@@ -2598,7 +2603,16 @@ impl HostQueue {
 
     /// Bring the line up to date with what changed in it, and wake whoever has
     /// to go on.
-    fn settle(&self, mut line: parking_lot::MutexGuard<'_, WaitingReplies>) {
+    fn settle(&self, line: parking_lot::MutexGuard<'_, WaitingReplies>) {
+        self.settle_and(line, || {});
+    }
+
+    /// [`Self::settle`], and [`Self::release`] with `hand_over`.
+    fn settle_and(
+        &self,
+        mut line: parking_lot::MutexGuard<'_, WaitingReplies>,
+        hand_over: impl FnOnce(),
+    ) {
         if line.hosted == 0 || line.closed {
             line.number_answers(|_, _| true);
         }
@@ -2609,7 +2623,7 @@ impl HostQueue {
         let looks = line.first_is_laid() || line.bars;
         let writers = looks || line.is_writers(Some(line.hosted));
         self.replies.writers.store(writers, Ordering::Relaxed);
-        self.release(line);
+        self.release(line, hand_over);
         if let Some(first) = first {
             first.wake();
         }
@@ -2621,10 +2635,13 @@ impl HostQueue {
     /// Give the line up: tell those who post updates where it stands and, if its
     /// first has gone, queue the monitors that were held for that. Nothing else
     /// moves the first, so none stays held behind a reply that is no longer there.
-    fn release(&self, line: parking_lot::MutexGuard<'_, WaitingReplies>) {
+    /// The reply that has just left goes into `rx` by `hand_over`, between the
+    /// two ([`ReplyMarks`]).
+    fn release(&self, line: parking_lot::MutexGuard<'_, WaitingReplies>, hand_over: impl FnOnce()) {
         let first = Some(line.first()).filter(|first| *first != u64::MAX);
         let gone = self.replies.updates.replies.set(line.last, first);
         let hosts = line.hosted > 0;
+        hand_over();
         drop(line);
         if gone && hosts {
             self.let_go();
@@ -2658,8 +2675,8 @@ struct ReplyTurn {
 enum Left {
     #[default]
     Nothing,
-    /// The reply is in `rx`.
-    Queued,
+    /// Given up already, to a reply in `rx` ([`ReplyTurn::into_rx`]).
+    Gone,
     /// The reply of a read, laid in the line at this place: the writer takes it
     /// when its turn comes, and no task has to run for it.
     Answer(HeldAnswer),
@@ -2690,7 +2707,7 @@ impl ReplyTurn {
         if let_go {
             host.settle(line);
         } else {
-            host.release(line);
+            host.release(line, || {});
         }
         Self {
             host: host.clone(),
@@ -2698,6 +2715,16 @@ impl ReplyTurn {
             left: Left::Nothing,
             has_permit: false,
         }
+    }
+
+    /// Give the place up to the reply that `hand_over` puts into `rx`.
+    fn into_rx(mut self, hand_over: impl FnOnce()) {
+        self.left = Left::Gone;
+        let mut line = self.host.replies.waiting.lock();
+        let turn = line.take_turn(self.number);
+        line.queued += 1;
+        self.host.settle_and(line, hand_over);
+        drop(turn);
     }
 
     fn start_next(&mut self) {
@@ -2751,17 +2778,17 @@ impl ReplyTurn {
 
 impl Drop for ReplyTurn {
     fn drop(&mut self) {
+        let left = std::mem::take(&mut self.left);
+        if matches!(left, Left::Gone) {
+            return self.start_next();
+        }
         let mut line = self.host.replies.waiting.lock();
-        let at = line
-            .turns
-            .binary_search_by_key(&self.number, |turn| turn.number);
-        let turn = at.ok().and_then(|at| line.turns.remove(at));
+        let turn = line.take_turn(self.number);
         let mut unsent = None;
-        match std::mem::take(&mut self.left) {
-            Left::Nothing => {}
-            Left::Queued => line.queued += 1,
-            Left::Answer(answer) if line.closed => unsent = Some(answer),
-            Left::Answer(answer) => {
+        if let Left::Answer(answer) = left {
+            if line.closed {
+                unsent = Some(answer);
+            } else {
                 line.lay(NumberedAnswer {
                     number: self.number,
                     reads: turn.as_ref().and_then(|turn| turn.reads),
@@ -7758,7 +7785,7 @@ impl SubscriberSet {
         }
         let writers = !line.due.is_empty();
         replies.writers.store(writers, Ordering::Relaxed);
-        host.release(line);
+        host.release(line, || {});
         host.give_room(dropped);
         if let Some(first) = first {
             first.wake();
@@ -8353,13 +8380,8 @@ struct ReplyPermit<'a> {
 
 impl ReplyPermit<'_> {
     fn send(self, opens: Option<HostedSubscriber>) {
-        let Self {
-            slot,
-            frame,
-            mut turn,
-        } = self;
-        slot.send(frame.into(), |queued| Outbound::Reply(queued, opens));
-        turn.left = Left::Queued;
+        let Self { slot, frame, turn } = self;
+        turn.into_rx(|| slot.send(frame.into(), |queued| Outbound::Reply(queued, opens)));
     }
 }
 
@@ -30332,6 +30354,45 @@ mod reply_order_tests {
             let _end = wire.reply(read, 3);
             assert_eq!(wire.written(5).await, [3, 4, 5, 5, 6]);
         }
+    }
+
+    /// Its client may have it and post before the thread that queued it goes on.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_waits_no_more_once_the_writer_can_have_it() {
+        struct Writer(Arc<HostQueue>, parking_lot::Mutex<Vec<bool>>);
+        impl Wake for Writer {
+            fn wake(self: Arc<Self>) {
+                let marks = &self.0.replies.updates.replies;
+                self.1.lock().push(marks.is_due(marks.latest()));
+            }
+        }
+        let mut wire = Wire::new(8);
+        let tx = wire.tx.tx.clone();
+        let writer = Arc::new(Writer(tx.host.clone(), Default::default()));
+        let waker = Waker::from(writer.clone());
+        let reply = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
+        let mut queued = std::pin::pin!(wire.queues.rx.recv());
+        let taken = queued.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(taken.is_pending());
+        reply.expect("an open queue").send(None);
+        assert_eq!(*writer.1.lock(), [true]);
+    }
+
+    /// A reply that is not sent is none that the writer looks for in `rx`.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_given_up_unsent_keeps_nothing_waiting() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let tx = wire.tx.tx.clone();
+        let reply = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
+        post.send(2).unwrap();
+        assert_eq!(wire.written_now().await, [0; 0]);
+        drop(reply);
+        assert_eq!(wire.written_now().await, [2]);
+        tx.send_in_turn(AnswersOf::Op(1), frame(3)).await;
+        assert_eq!(wire.written(1).await, [3]);
+        post.send(4).unwrap();
+        assert_eq!(wire.written_now().await, [4]);
     }
 
     /// The INIT that uses the op's ioid again, and the end of its channel.

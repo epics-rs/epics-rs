@@ -40,6 +40,10 @@ pub(crate) struct QueueBudget {
 
 /// Where a connection's numbered replies stand, for the updates beside them:
 /// an update's place is behind the reply that was the latest at its post.
+///
+/// What the server tells itself about a frame, it tells before the client can
+/// have the frame: a client that has a reply may post at once, and the reply must
+/// not count as waiting then.
 pub(crate) struct ReplyMarks {
     latest: AtomicU64,
     first_waiting: AtomicU64,
@@ -59,8 +63,8 @@ impl ReplyMarks {
         self.latest.load(Ordering::Acquire)
     }
 
-    /// Whether every reply an update posted behind `reply` has to follow is
-    /// written.
+    /// Whether every reply an update posted behind `reply` has to follow is with
+    /// the writer.
     pub(crate) fn is_due(&self, reply: u64) -> bool {
         reply < self.first_waiting.load(Ordering::Acquire)
     }

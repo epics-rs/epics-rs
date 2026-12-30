@@ -487,7 +487,10 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
     };
     for pv in NAMES {
         start(Duration::from_secs(1)).first_values_nobody_reads(pv);
-        start(Duration::from_secs(1)).updates_nobody_reads(pv);
+        // The first values fit in the sockets, so that a client slow to read
+        // them is not taken for a stopped one.
+        large::wait_for_none();
+        Served::start_of(&serve, Duration::from_secs(1), 8).updates_nobody_reads(pv);
         start(FACT_BUDGET).an_echo_passes_the_updates_that_wait(pv);
     }
     for (command, subcmd) in [

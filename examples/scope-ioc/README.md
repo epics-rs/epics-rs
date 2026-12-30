@@ -97,7 +97,7 @@ caput SCOPE:scopeSim:NoiseAmplitude 0.2
 caput SCOPE:scopeSim:VertGainSelect 10
 
 # Read waveform
-caget -# SCOPE:scopeSim:Waveform_RBV
+caget -# 10 SCOPE:scopeSim:Waveform_RBV
 
 # Stop
 caput SCOPE:scopeSim:Run 0

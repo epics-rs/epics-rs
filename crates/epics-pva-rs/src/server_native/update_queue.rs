@@ -40,6 +40,10 @@ pub(crate) struct QueueBudget {
 
 /// Where a connection's numbered replies stand, for the updates beside them:
 /// an update's place is behind the reply that was the latest at its post.
+///
+/// What the server tells itself about a frame, it tells before the client can
+/// have the frame: a client that has a reply may post at once, and the reply must
+/// not count as waiting then.
 pub(crate) struct ReplyMarks {
     latest: AtomicU64,
     first_waiting: AtomicU64,
@@ -59,8 +63,8 @@ impl ReplyMarks {
         self.latest.load(Ordering::Acquire)
     }
 
-    /// Whether every reply an update posted behind `reply` has to follow is
-    /// written.
+    /// Whether every reply an update posted behind `reply` has to follow is with
+    /// the writer.
     pub(crate) fn is_due(&self, reply: u64) -> bool {
         reply < self.first_waiting.load(Ordering::Acquire)
     }
@@ -205,8 +209,19 @@ impl<T> UpdateQueue<T> {
 
     /// Whether a reply that the front was posted behind still waits.
     fn front_waits(&self) -> bool {
-        let budget = self.budget.as_ref().zip(self.front_behind());
-        budget.is_some_and(|(budget, behind)| !budget.replies.is_due(behind))
+        self.front_behind()
+            .is_some_and(|behind| !self.is_due(behind))
+    }
+
+    /// Whether what stands behind reply `behind` may go.
+    pub(crate) fn is_due(&self, behind: u64) -> bool {
+        let budget = self.budget.as_ref();
+        budget.is_none_or(|budget| budget.replies.is_due(behind))
+    }
+
+    /// The reply that what is posted now stands behind.
+    pub(crate) fn last_reply(&self) -> u64 {
+        self.budget.as_ref().map_or(0, |b| b.replies.latest())
     }
 
     /// The reply the front stands behind.
@@ -227,11 +242,11 @@ impl<T> UpdateQueue<T> {
         self.free_front();
     }
 
-    /// Empty the queue.
-    pub(crate) fn take(&mut self) -> impl Iterator<Item = T> + use<T> {
+    /// Empty the queue, each update with the reply it stands behind.
+    pub(crate) fn take(&mut self) -> impl Iterator<Item = (T, u64)> + use<T> {
         let slots = std::mem::take(&mut self.slots);
         self.give_back(slots.iter().map(|slot| slot.charge).sum());
-        slots.into_iter().map(|slot| slot.update)
+        slots.into_iter().map(|slot| (slot.update, slot.behind))
     }
 
     #[cfg(test)]
@@ -269,6 +284,18 @@ impl<T: SquashTail> UpdateQueue<T> {
     /// move a value across it; a value behind one is appended to a full
     /// queue, so a rights change holds at most itself and one value past it.
     pub(crate) fn post(&mut self, limit: usize, value: T, maybe: bool) -> Posted {
+        self.post_behind(limit, value, maybe, self.last_reply())
+    }
+
+    /// [`Self::post`] of what was posted when `behind` was the last reply, no
+    /// earlier than what is queued.
+    pub(crate) fn post_behind(
+        &mut self,
+        limit: usize,
+        value: T,
+        maybe: bool,
+        behind: u64,
+    ) -> Posted {
         if value.is_rights_change() && self.slots.iter().any(|s| s.update.is_rights_change()) {
             return Posted::Dropped;
         }
@@ -280,7 +307,6 @@ impl<T: SquashTail> UpdateQueue<T> {
                 .is_some_and(|tail| tail.update.is_rights_change())
             // Folding into it would put it behind the next reply as well.
             || self.slots.len() == 1 && self.front_waits();
-        let behind = self.budget.as_ref().map_or(0, |b| b.replies.latest());
         if let Some(charge) = self.room_for(limit, &value, never_folds) {
             self.slots.push_back(Slot {
                 update: value,
@@ -629,7 +655,10 @@ mod tests {
         drop(full());
         assert_eq!(budget.used(), 0);
         let mut q = full();
-        assert_eq!(q.take().map(|u| u.n).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!(
+            q.take().map(|(u, _)| u.n).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
         assert_eq!(budget.used(), 0);
         let mut q = full();
         q.retain(|u| u.n % 3 != 0);

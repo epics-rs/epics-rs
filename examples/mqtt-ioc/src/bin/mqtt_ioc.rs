@@ -1,7 +1,7 @@
 //! MQTT IOC — demonstrates mqtt-rs driver with Channel Access.
 //!
 //! Usage:
-//!   cargo run --release -p mqtt-ioc --bin mqtt_ioc -- ioc/st.cmd
+//!   cargo run --release -p mqtt-ioc --bin mqtt-ioc --features ioc -- ioc/st.cmd
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below is unreachable in that configuration by construction.
 // The default build still lints the file in full.

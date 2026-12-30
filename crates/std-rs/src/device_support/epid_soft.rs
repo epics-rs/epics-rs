@@ -27,6 +27,60 @@ const SUB_MDT: DbStatus = match DbStatus::new(1) {
 /// ```
 pub struct EpidSoftDeviceSupport;
 
+/// What `do_pid` has in its locals by its `switch` (`devEpidSoft.c:107-136`),
+/// ahead of the OUTL read that can process a chain into this record.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PidStart {
+    ct: Instant,
+    dt: f64,
+    de_dt: f64,
+    setp: f64,
+    cval: f64,
+    pcval: f64,
+    kp: f64,
+    ki: f64,
+    kd: f64,
+    ep: f64,
+    oval: f64,
+    p: f64,
+    i: f64,
+    d: f64,
+    fmod: i16,
+    feedback: Feedback,
+}
+
+/// FBON and FBOP of a pass.
+#[derive(Debug, PartialEq)]
+enum Feedback {
+    Off,
+    /// The feedback-on edge, with OUTL's value once it is read: C's `i` or
+    /// `oval` (`devEpidSoft.c:155,181`), left as it was by a CONSTANT OUTL, a
+    /// failed read or a NaN.
+    Starting(Option<f64>),
+    On,
+}
+
+impl PidStart {
+    /// This pass comes to C's OUTL read, if OUTL is no CONSTANT.
+    pub(crate) fn starts_from_outl(&self) -> bool {
+        matches!(self.feedback, Feedback::Starting(_)) && matches!(self.fmod, 0 | 1)
+    }
+
+    pub(crate) fn outl_read(&mut self, value: Option<f64>) {
+        if let Feedback::Starting(seed) = &mut self.feedback {
+            *seed = value.filter(|v| !v.is_nan());
+        }
+    }
+}
+
+struct Terms {
+    e: f64,
+    oval: f64,
+    p: f64,
+    i: f64,
+    d: f64,
+}
+
 impl Default for EpidSoftDeviceSupport {
     fn default() -> Self {
         Self::new()
@@ -41,6 +95,22 @@ impl EpidSoftDeviceSupport {
     /// Execute the PID algorithm on the epid record.
     /// This is the core computation, equivalent to `do_pid()` in devEpidSoft.c.
     pub fn do_pid(epid: &mut EpidRecord) {
+        if !matches!(epid.course, Some(Course::Begun(_) | Course::Returned)) {
+            Self::begin(epid, Instant::now());
+        }
+        if let Some(Course::Begun(start)) = epid.course.take() {
+            Self::finish(epid, start);
+        }
+    }
+
+    /// `do_pid` up to its `switch`, at `ct`: once per pass, and ahead of the
+    /// OUTL read. The course is then `Begun`, or `Returned`.
+    pub(crate) fn begin(epid: &mut EpidRecord, ct: Instant) {
+        let start = Self::start(epid, ct);
+        epid.course = Some(start.map_or(Course::Returned, Course::Begun));
+    }
+
+    fn start(epid: &mut EpidRecord, ct: Instant) -> Option<PidStart> {
         // OUTL-write ownership: clear at entry so every early return
         // below (CONSTANT INP, sub-MDT) leaves the framework OUTL write
         // suppressed. C performs the OUTL `dbPutLink` only at the very
@@ -50,7 +120,6 @@ impl EpidSoftDeviceSupport {
         // path re-enables it per `fbon`.
         epid.set_outl_write(false);
         epid.pid_status = Ok(());
-        let ct = epid.pid_now.take().unwrap_or_else(Instant::now);
         // C `devEpidSoft.c:110-112`:
         //   if (pepid->inp.type == CONSTANT) { /* nothing to control */
         //       if (recGblSetSevr(pepid,SOFT_ALARM,INVALID_ALARM)) return(0);
@@ -63,7 +132,7 @@ impl EpidSoftDeviceSupport {
         if epics_base_rs::server::record::parse_link_v2(&epid.inp).is_constant_type() {
             epid.inp_constant = true;
             epid.hold(ct);
-            return;
+            return None;
         }
         epid.inp_constant = false;
         // The input stage's TRIG put and INP read, which C makes here.
@@ -72,12 +141,12 @@ impl EpidSoftDeviceSupport {
                 epid.link_failed = true;
                 epid.pid_status = Err(status);
                 epid.hold(ct);
-                return;
+                return None;
             }
             Some(Course::InpFailed) => {
                 epid.link_failed = true;
                 epid.hold(ct);
-                return;
+                return None;
             }
             _ => {}
         }
@@ -101,17 +170,56 @@ impl EpidSoftDeviceSupport {
                 epid.hold(ct);
             }
             epid.pid_status = Err(SUB_MDT);
-            return;
+            return None;
         };
 
-        let kp = epid.kp;
-        let ki = epid.ki;
-        let kd = epid.kd;
-        let ep = epid.err;
-        let mut oval = epid.oval;
-        let mut p = epid.p;
-        let mut i = epid.i;
-        let mut d = epid.d;
+        Some(PidStart {
+            ct,
+            dt,
+            de_dt: epid
+                .ct
+                .map_or(0.0, |at| ct.duration_since(at).as_secs_f64()),
+            setp,
+            cval,
+            pcval,
+            kp: epid.kp,
+            ki: epid.ki,
+            kd: epid.kd,
+            ep: epid.err,
+            oval: epid.oval,
+            p: epid.p,
+            i: epid.i,
+            d: epid.d,
+            fmod: epid.fmod,
+            feedback: match (epid.fbon, epid.fbop) {
+                (0, _) => Feedback::Off,
+                (_, 0) => Feedback::Starting(None),
+                _ => Feedback::On,
+            },
+        })
+    }
+
+    /// `devEpidSoft.c:136-204`, on the values of `start`. Only the limits are
+    /// the record's of now, as C looks at them after the OUTL read.
+    fn terms(start: &PidStart, drvl: f64, drvh: f64) -> Terms {
+        let &PidStart {
+            dt,
+            de_dt,
+            setp,
+            cval,
+            pcval,
+            kp,
+            ki,
+            kd,
+            ep,
+            mut oval,
+            mut p,
+            mut i,
+            mut d,
+            fmod,
+            ref feedback,
+            ..
+        } = start;
         // C `devEpidSoft.c:98` declares `double e = 0.;` at function scope.
         // `devEpidSoft.c:208` writes `pepid->err = e;` *unconditionally*,
         // regardless of feedback mode. So ERR must always be assigned:
@@ -122,7 +230,7 @@ impl EpidSoftDeviceSupport {
         //     (the initial value from devEpidSoft.c:98 is never overwritten)
         let mut e = 0.0_f64;
 
-        match epid.fmod {
+        match fmod {
             0 => {
                 // PID mode
                 e = setp - cval;
@@ -131,36 +239,22 @@ impl EpidSoftDeviceSupport {
 
                 // Integral term with sanity checks
                 let di = kp * ki * e * dt;
-                if epid.fbon != 0 {
-                    if epid.fbop == 0 {
-                        // Feedback just transitioned OFF -> ON (bumpless
-                        // turn-on). C `devEpidSoft.c:153-158`:
-                        //   if (pepid->outl.type != CONSTANT) {
-                        //       if (dbGetLink(&pepid->outl,DBR_DOUBLE,&i,..))
-                        //           recGblSetSevr(...,LINK_ALARM,INVALID);
-                        //   }
-                        // — the integral term is seeded from the OUTL
-                        // output link's *actual current value* so the loop
-                        // turns on without a bump. `outl_seed` is `None` for a
-                        // CONSTANT/empty OUTL (nothing was read), and then `i`
-                        // keeps its prior value — C's `outl.type != CONSTANT`
-                        // guard. (`i` was loaded from `epid.i` above.)
-                        if let Some(seed) = epid.outl_seed {
-                            i = seed;
-                        }
-                    } else {
-                        // Anti-windup: only accumulate integral if output not saturated,
-                        // or if the integral change would move away from saturation.
-                        if (oval > epid.drvl && oval < epid.drvh)
-                            || (oval >= epid.drvh && di < 0.0)
-                            || (oval <= epid.drvl && di > 0.0)
+                match *feedback {
+                    Feedback::Off => {}
+                    Feedback::Starting(seed) => i = seed.unwrap_or(i),
+                    // Anti-windup: only accumulate integral if output not saturated,
+                    // or if the integral change would move away from saturation.
+                    Feedback::On => {
+                        if (oval > drvl && oval < drvh)
+                            || (oval >= drvh && di < 0.0)
+                            || (oval <= drvl && di > 0.0)
                         {
                             i += di;
-                            if i < epid.drvl {
-                                i = epid.drvl;
+                            if i < drvl {
+                                i = drvl;
                             }
-                            if i > epid.drvh {
-                                i = epid.drvh;
+                            if i > drvh {
+                                i = drvh;
                             }
                         }
                     }
@@ -170,9 +264,6 @@ impl EpidSoftDeviceSupport {
                     i = 0.0;
                 }
                 // Derivative term
-                let de_dt = epid
-                    .ct
-                    .map_or(0.0, |at| ct.duration_since(at).as_secs_f64());
                 d = if de_dt > 0.0 && kp * kd != 0.0 {
                     kp * kd * (de / de_dt)
                 } else {
@@ -182,22 +273,10 @@ impl EpidSoftDeviceSupport {
             }
             1 => {
                 // MaxMin mode
-                if epid.fbon != 0 {
-                    if epid.fbop == 0 {
-                        // Feedback just transitioned OFF -> ON (bumpless
-                        // turn-on). C `devEpidSoft.c:178-184` /
-                        // `devEpidSoftCallback.c:214-220`:
-                        //   if (pepid->outl.type != CONSTANT) {
-                        //       if (dbGetLink(&pepid->outl,DBR_DOUBLE,
-                        //                     &oval,..))
-                        //           recGblSetSevr(...,LINK_ALARM,INVALID);
-                        //   }
-                        // — the output is seeded from the OUTL output link's
-                        // *actual current value*. `outl_seed` is `None` for a
-                        // CONSTANT/empty OUTL (nothing was read), and then OVAL keeps its
-                        // prior value — C's `outl.type != CONSTANT` guard.
-                        oval = epid.outl_seed.unwrap_or(epid.oval);
-                    } else {
+                match *feedback {
+                    Feedback::Off => {}
+                    Feedback::Starting(seed) => oval = seed.unwrap_or(oval),
+                    Feedback::On => {
                         e = cval - pcval;
                         let sign = if d > 0.0 { 1.0 } else { -1.0 };
                         let sign = if (kp > 0.0 && e < 0.0) || (kp < 0.0 && e > 0.0) {
@@ -206,35 +285,41 @@ impl EpidSoftDeviceSupport {
                             sign
                         };
                         d = kp * sign;
-                        oval = epid.oval + d;
+                        oval += d;
                     }
                 }
             }
             _ => {
-                tracing::warn!("Invalid feedback mode {} in epid record", epid.fmod);
+                tracing::warn!("Invalid feedback mode {fmod} in epid record");
             }
         }
+
+        // Clamp output to drive limits
+        if oval > drvh {
+            oval = drvh;
+        }
+        if oval < drvl {
+            oval = drvl;
+        }
+        Terms { e, oval, p, i, d }
+    }
+
+    /// `do_pid` from its OUTL read on.
+    fn finish(epid: &mut EpidRecord, start: PidStart) {
+        let Terms { e, oval, p, i, d } = Self::terms(&start, epid.drvl, epid.drvh);
 
         // C carries a NaN on in I and OVAL, and no later pass gets it out.
         if e.is_nan() || oval.is_nan() {
             epid.calc_failed = true;
-            epid.hold(ct);
+            epid.hold(start.ct);
             return;
         }
 
-        // Clamp output to drive limits
-        if oval > epid.drvh {
-            oval = epid.drvh;
-        }
-        if oval < epid.drvl {
-            oval = epid.drvl;
-        }
-
         // Update record fields — C `devEpidSoft.c:206-209`.
-        epid.computed(ct, dt);
+        epid.computed(start.ct, start.dt);
         // C `devEpidSoft.c:208` writes ERR unconditionally for every mode.
         epid.err = e;
-        epid.cval = cval;
+        epid.cval = start.cval;
 
         // Apply output deadband
         if epid.odel == 0.0 || (epid.oval - oval).abs() > epid.odel {
@@ -327,7 +412,8 @@ mod tests {
                 TrigFailed => rec.course = Some(Course::TrigFailed(SUB_MDT)),
                 Constant => rec.inp = "3".into(),
             }
-            rec.pid_now = Some(deadline_after(self.start, duration_from_secs(second)));
+            let at = deadline_after(self.start, duration_from_secs(second));
+            EpidSoftDeviceSupport::begin(rec, at);
             EpidSoftDeviceSupport::do_pid(rec);
             rec.update_monitors();
         }

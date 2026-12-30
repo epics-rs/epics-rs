@@ -44,29 +44,22 @@ pub(crate) use super::search_engine::{
 };
 use crate::udp_collector::{SearchListener, UdpManager};
 
-/// pvxs `beaconSender4` (`server.cpp:389,399`): beacons leave from their own
-/// unbound socket, so the interface list that limits the SEARCH listeners never
-/// limits where a beacon may go.
-fn bind_beacon_send_v4() -> std::io::Result<tokio::net::UdpSocket> {
-    let sock = super::beacon::beacon_socket_v4()?;
-    sock.set_nonblocking(true)?;
-    tokio::net::UdpSocket::from_std(sock)
-}
-
-/// [`super::beacon::beacon_socket_v6`] on the reactor.
-fn bind_beacon_send_v6() -> Option<Arc<tokio::net::UdpSocket>> {
-    let sock = super::beacon::beacon_socket_v6()?;
-    if let Err(e) = sock.set_nonblocking(true) {
-        debug!("v6 beacon socket: set_nonblocking failed: {e}");
-        return None;
-    }
-    match tokio::net::UdpSocket::from_std(sock) {
-        Ok(s) => Some(Arc::new(s)),
-        Err(e) => {
-            debug!("v6 beacon socket: tokio adoption failed: {e}");
-            None
-        }
-    }
+/// pvxs `beaconSender4` and `beaconSender6` (`server.cpp:389,399`) on the
+/// reactor: beacons leave from their own unbound sockets, so the interface list
+/// that limits the SEARCH listeners never limits where a beacon may go.
+fn bind_beacon_send(
+    dests: &[Endpoint],
+) -> std::io::Result<(tokio::net::UdpSocket, Option<tokio::net::UdpSocket>)> {
+    let on_reactor = |sock: std::net::UdpSocket| {
+        sock.set_nonblocking(true)?;
+        tokio::net::UdpSocket::from_std(sock)
+    };
+    let (v4, v6) = super::beacon::beacon_sockets(dests)?;
+    let v6 = v6.and_then(|sock| {
+        let v6 = on_reactor(sock);
+        v6.inspect_err(|e| debug!("v6 beacon socket: {e}")).ok()
+    });
+    Ok((on_reactor(v4)?, v6))
 }
 
 /// Run the UDP search responder + beacon emitter until the runtime is dropped.
@@ -224,12 +217,7 @@ async fn run_beacons(
     dests: Vec<Endpoint>,
     mut cycle: super::beacon::BeaconCycle,
 ) -> PvaResult<()> {
-    let v4 = bind_beacon_send_v4()?;
-    let v6 = if dests.iter().any(|e| e.addr.is_ipv6()) {
-        bind_beacon_send_v6()
-    } else {
-        None
-    };
+    let (v4, v6) = bind_beacon_send(&dests)?;
     debug!(?dests, v6 = v6.is_some(), "beacon emitter config");
     let mut dests: Vec<_> = dests
         .into_iter()
@@ -244,7 +232,7 @@ async fn run_beacons(
         );
         let named = dests.iter().map(|d| &d.ep);
         ifmap.renew(crate::config::IfaceMap::read_for(named));
-        send_beacon(&beacon, &v4, v6.as_deref(), &mut dests, &ifmap).await;
+        send_beacon(&beacon, &v4, v6.as_ref(), &mut dests, &ifmap).await;
         tokio::time::sleep(cycle.period()).await;
     }
 }
@@ -953,7 +941,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn a_beacon_whose_interface_is_refused_is_not_sent() {
         let to = crate::server_native::beacon::tests::Refused::new();
-        let v4 = bind_beacon_send_v4().expect("the beacon socket");
+        let (v4, _) = bind_beacon_send(&[]).expect("the beacon socket");
         let mut dests: Vec<_> = to.dests.iter().cloned().map(Into::into).collect();
         send_beacon(b"beacon", &v4, None, &mut dests, &to.ifmap).await;
         to.check(b"beacon");

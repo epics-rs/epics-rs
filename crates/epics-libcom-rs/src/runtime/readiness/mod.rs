@@ -1347,20 +1347,47 @@ impl StreamInner {
             })
     }
 
-    /// Ready once the connect [`Poller::connect`] began has ended. The
-    /// connect's error is `SO_ERROR`; its success is a peer, which
-    /// `getpeername` reports where a wake alone would not prove one (the
-    /// poller's retirement wakes every parked task).
+    /// Ready once the connect [`Poller::connect`] began has ended. A wake
+    /// alone proves neither end: the poller's retirement wakes every parked
+    /// task.
     fn poll_connected(
         &self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), crate::runtime::socket::ConnectError>> {
+        self.poll_ended(cx, || self.has_peer(), || self.stream.take_error())
+    }
+
+    /// The peer is asked first. An end that comes after its `ENOTCONN` is
+    /// still there for `SO_ERROR` or, later than that, for the arm, which
+    /// wakes on a socket already writable. Asked last, it would have the final
+    /// word on a connect that failed since `SO_ERROR` was read, and Darwin's is
+    /// `EINVAL` for any failure.
+    fn poll_ended(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        has_peer: impl FnOnce() -> io::Result<()>,
+        so_error: impl FnOnce() -> io::Result<Option<io::Error>>,
+    ) -> std::task::Poll<Result<(), crate::runtime::socket::ConnectError>> {
         use crate::runtime::socket::ConnectError;
-        match self.stream.take_error() {
-            Ok(None) => {}
-            Ok(Some(e)) => return std::task::Poll::Ready(Err(ConnectError::of_deferred(e))),
-            Err(e) => return std::task::Poll::Ready(Err(ConnectError::Local(e))),
+        use std::task::Poll;
+        let Err(no_peer) = has_peer() else {
+            return Poll::Ready(Ok(()));
+        };
+        match so_error() {
+            Ok(Some(e)) => Poll::Ready(Err(ConnectError::of_deferred(e))),
+            Err(e) => Poll::Ready(Err(ConnectError::Local(e))),
+            Ok(None) if no_peer.raw_os_error() != Some(libc::ENOTCONN) => {
+                Poll::Ready(Err(ConnectError::of_deferred(no_peer)))
+            }
+            Ok(None) => match self.arm(Interest::Write, cx.waker()) {
+                Ok(()) => Poll::Pending,
+                Err(e) => Poll::Ready(Err(ConnectError::Local(e))),
+            },
         }
+    }
+
+    /// `Ok` when `getpeername` knows a peer.
+    fn has_peer(&self) -> io::Result<()> {
         // SAFETY: `sockaddr_storage` is plain-old-data, for which all-zero is
         // a valid value.
         let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -1375,15 +1402,9 @@ impl StreamInner {
             )
         };
         if rc == 0 {
-            return std::task::Poll::Ready(Ok(()));
-        }
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ENOTCONN) {
-            return std::task::Poll::Ready(Err(ConnectError::of_deferred(e)));
-        }
-        match self.arm(Interest::Write, cx.waker()) {
-            Ok(()) => std::task::Poll::Pending,
-            Err(e) => std::task::Poll::Ready(Err(ConnectError::Local(e))),
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
 
@@ -1464,6 +1485,12 @@ impl WriteHalf {
     /// the poller: a caller that polls this half afterwards arms it then.
     pub fn try_write(&self, src: &[u8]) -> io::Result<usize> {
         self.inner.try_write(src)
+    }
+
+    /// [`Self::try_write`] over `bufs` in order, in one write.
+    pub fn try_write_vectored(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        use std::io::Write;
+        (&*self.inner.stream).write_vectored(bufs)
     }
 }
 
@@ -3035,6 +3062,85 @@ mod tests {
             "{:?}",
             got.err()
         );
+    }
+
+    /// A connect may end before, between or after the two questions: it is
+    /// told as it ended, and one that ended before the arm still wakes. Each
+    /// refusal is also asked as Darwin answers, whose `getpeername` gives
+    /// `EINVAL` after it.
+    #[test]
+    fn tb_a_connect_that_ends_between_two_questions_is_told_as_it_ended() {
+        use crate::runtime::socket::{ConnectError, Readiness, poll_ready};
+        let poller = Poller::new("RDTTB", ThreadPriority::CaServerHigh).expect("poller");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let closed = named_port::HeldPort::closed_tcp();
+        let answered = listener.local_addr().expect("local_addr");
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
+        for (remote, darwin) in [(answered, false), (refused, false), (refused, true)] {
+            for ends_at in 0..3 {
+                let case = format!("{remote} darwin {darwin} ends at {ends_at}");
+                // Before its `connect()` a socket answers both questions as
+                // one whose connect is under way.
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                        .expect("socket");
+                let stream = poller.stream(socket.into()).expect("stream");
+                let stream = &*stream.inner;
+                let ended = std::cell::Cell::new(false);
+                let end_at = |point| {
+                    if point != ends_at || ended.replace(true) {
+                        return;
+                    }
+                    if let Err(e) = socket2::SockRef::from(&*stream.stream).connect(&remote.into())
+                    {
+                        assert_eq!(e.raw_os_error(), Some(libc::EINPROGRESS), "{case}");
+                    }
+                    let over = poll_ready(
+                        &*stream.stream,
+                        Readiness::Writable,
+                        Some(fact_budget::FACT_BUDGET),
+                    );
+                    assert!(over.expect("poll"), "{case}: the connect ends");
+                };
+                let (waker, woken) = signal();
+                let mut cx = std::task::Context::from_waker(&waker);
+                let got = loop {
+                    let polled = stream.poll_ended(
+                        &mut cx,
+                        || {
+                            end_at(0);
+                            match stream.has_peer() {
+                                Err(_) if darwin && ended.get() => {
+                                    Err(io::Error::from_raw_os_error(libc::EINVAL))
+                                }
+                                peer => peer,
+                            }
+                        },
+                        || {
+                            end_at(1);
+                            let error = stream.stream.take_error();
+                            end_at(2);
+                            error
+                        },
+                    );
+                    if let std::task::Poll::Ready(got) = polled {
+                        break got;
+                    }
+                    woken
+                        .recv_timeout(fact_budget::FACT_BUDGET)
+                        .unwrap_or_else(|e| panic!("{case}: never woken: {e}"));
+                };
+                match got {
+                    Ok(()) => assert_eq!(remote, answered, "{case}"),
+                    Err(ConnectError::Remote(e)) => assert_eq!(
+                        (remote, e.kind()),
+                        (refused, io::ErrorKind::ConnectionRefused),
+                        "{case}"
+                    ),
+                    Err(e) => panic!("{case}: {e:?}"),
+                }
+            }
+        }
     }
 
     /// A detach owes the kernel the delete of an interest it holds, and the

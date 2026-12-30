@@ -301,6 +301,8 @@ struct Shown {
     /// The newest value posted before the GET or readback seen last was sent.
     passed: f64,
     events: u32,
+    /// The newest request sent before the first event came.
+    since: Option<u32>,
     /// What a pipelined one may send at most.
     credit: Option<u32>,
     /// The request that started it, unless a later one stopped it.
@@ -324,6 +326,9 @@ struct Session {
     opened_by: HashMap<u32, u32>,
     /// The newest INIT, GET or readback answered.
     answered: u32,
+    /// The newest GET or readback answered. One may wait for room, and an INIT
+    /// passes it then.
+    read: u32,
     /// The newest value seen, read or as an event, of each PV.
     seen: [f64; 2],
     /// PUTs and RPCs that run whatever comes behind them.
@@ -482,6 +487,7 @@ impl Session {
                     pv,
                     value: 0.0,
                     events: 0,
+                    since: None,
                     passed: -1.0,
                     credit: window,
                     runs: None,
@@ -524,6 +530,7 @@ impl Session {
         );
         monitor.value = value;
         monitor.events += 1;
+        monitor.since.get_or_insert(self.at);
         assert!(
             monitor.credit.is_none_or(|credit| monitor.events <= credit),
             "an event without credit: {monitor:?}"
@@ -574,12 +581,12 @@ impl Session {
             }
             return;
         }
-        assert!(
-            asked.at > self.answered,
-            "{asked:?} behind the reply to {}",
-            self.answered
-        );
-        self.answered = asked.at;
+        let last = match asked.what {
+            What::Read => std::mem::replace(&mut self.read, asked.at),
+            _ => self.answered,
+        };
+        assert!(asked.at > last, "{asked:?} behind the reply to {last}");
+        self.answered = self.answered.max(asked.at);
         match asked.what {
             What::Init(kind) => {
                 match kind {
@@ -602,8 +609,8 @@ impl Session {
                 }
                 for monitor in self.monitors.values_mut() {
                     let started = monitor.runs.is_some_and(|at| at < asked.at);
-                    // One whose INIT the client has not seen may start later.
-                    let runs = started && monitor.events > 0;
+                    // One that showed nothing when this was asked may start later.
+                    let runs = started && monitor.since.is_some_and(|at| at < asked.at);
                     if runs && monitor.credit.is_none() && monitor.pv == asked.pv {
                         monitor.passed = newest;
                     }

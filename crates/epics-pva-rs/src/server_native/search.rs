@@ -17,7 +17,7 @@
 //! SEARCH must be filtered by the requested protocol list, an established
 //! circuit must not be (pvxs `serverchan.cpp:184-244`). That policy
 //! differs per transport, so `udp::search_matched_cids` wraps
-//! `Claims::of` with it and `tcp` calls it directly.
+//! `Claims::decide` with it and `tcp` calls it directly.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -29,19 +29,19 @@ use crate::proto::{
     encode_string_into, ip_from_bytes, ip_to_bytes,
 };
 
-use super::search_work::{AskAgain, SEARCH_WORK_LIMIT, SearchContext};
+use super::search_room::Room;
+use super::search_work::{AskAgain, SearchContext};
 use super::source::DynSource;
 use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::types::RecordName;
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::Semaphore;
 
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
 // tcp.rs can reuse this struct + the parser below. The fields are
 // read-only after parse. The TCP-circuit handler consults `queries` (through
-// [`Claims::of`]), `must_reply`, `seq` and `byte_order`.
+// [`Claims::decide`]), `must_reply`, `seq` and `byte_order`.
 //
 // It does NOT consult `protocols`, and that is upstream parity rather than an
 // omission: pvxs `serverchan.cpp:185-192` decodes the TCP circuit's protocol
@@ -193,8 +193,8 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
 /// (`pvxs_gw.cpp:849-881`), unless the source says when to ask it again.
 pub(crate) struct Claims {
     source: DynSource,
-    /// Places for the names kept to be asked again, of all who ask.
-    pub(crate) room: Arc<Semaphore>,
+    /// Places for the names kept to be asked again.
+    pub(crate) room: Arc<Room>,
 }
 
 /// What the source said of a name.
@@ -218,23 +218,13 @@ impl Claims {
     pub(crate) fn new(source: DynSource) -> Self {
         Self {
             source,
-            room: Arc::new(Semaphore::new(SEARCH_WORK_LIMIT)),
+            room: Arc::new(Room::new()),
         }
     }
 
     #[cfg(tokio_backend)]
     pub(crate) fn source(&self) -> &DynSource {
         &self.source
-    }
-
-    /// The CIDs of `req` claimed for `requester` now, in request order.
-    pub(crate) fn of(
-        &self,
-        req: &SearchRequest,
-        requester: SocketAddr,
-        reactor: &Reactor,
-    ) -> Vec<u32> {
-        self.decide(req, requester, reactor).0
     }
 
     /// The CIDs of `req` claimed for `requester` now, in request order, and
@@ -352,10 +342,13 @@ mod tests {
         let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
         let reactor = super::super::blocking::tests::harness_reactor();
 
-        assert_eq!(claims.of(&req, requester, &reactor), Vec::<u32>::new());
+        assert_eq!(
+            claims.decide(&req, requester, &reactor).0,
+            Vec::<u32>::new()
+        );
         assert_eq!(source.asks(b"HOLD:a"), 1);
         source.release.send_replace(true);
-        assert_eq!(claims.of(&req, requester, &reactor), [1, 2]);
+        assert_eq!(claims.decide(&req, requester, &reactor).0, [1, 2]);
         assert_eq!(source.asks(b"HOLD:a"), 2);
     }
 
@@ -370,7 +363,7 @@ mod tests {
 
         for asked in 1..=2 {
             assert_eq!(
-                claims.of(&request(&["HOLD:a"]), requester, &reactor),
+                claims.decide(&request(&["HOLD:a"]), requester, &reactor).0,
                 Vec::<u32>::new()
             );
             assert_eq!(source.asks(b"HOLD:a"), asked);

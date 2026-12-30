@@ -177,7 +177,10 @@ impl Openings {
         // name finds it: one found here is still to end, and takes `channel`
         // along.
         let mut open = self.0.lock();
-        let targets = names.into_iter().map(|name| db.find_opening(name));
+        let targets = names.into_iter().map(|name| {
+            let opening = db.find_opening(name)?;
+            db.serves_held_type(name, "PVA").then_some(opening)
+        });
         match targets.collect() {
             Some(targets) => {
                 open.insert(channel.clone(), targets);
@@ -1485,7 +1488,12 @@ async fn channel_entry(
 ) -> Option<PvEntry> {
     let (entry, read) = db.channel_entry_from(name, peer).await?;
     // Read otherwise, `name` is no longer what the channel was created to.
-    if read != *cn || cn.json_suffix.is_some() && matches!(entry, PvEntry::Simple(_)) {
+    if read != *cn {
+        return None;
+    }
+    if let PvEntry::Simple(pv) = &entry
+        && (cn.json_suffix.is_some() || !pv.serves_held_type("PVA"))
+    {
         return None;
     }
     Some(entry)
@@ -1756,7 +1764,12 @@ impl ChannelSource for PvDatabaseSource {
 
     fn list_pvs(&self) -> Vec<RecordName> {
         let mut names = self.db.all_record_names();
-        names.extend(self.db.all_simple_pv_names());
+        let simple = self.db.all_simple_pv_names();
+        names.extend(
+            simple
+                .into_iter()
+                .filter(|name| self.db.serves_held_type(name.as_bytes(), "PVA")),
+        );
         // Aliases are independently addressable channel names —
         // a PVA client doing channelList must see them so it can
         // connect by alias. has_name and find_entry already
@@ -1831,7 +1844,7 @@ impl ChannelSource for PvDatabaseSource {
     fn searchable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name(&name).await }
+        async move { db.has_name(&name).await && db.serves_held_type(name.as_bytes(), "PVA") }
     }
 
     fn searchable_from(
@@ -1841,7 +1854,10 @@ impl ChannelSource for PvDatabaseSource {
     ) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name_from(&name, Some(requester)).await }
+        async move {
+            db.has_name_from(&name, Some(requester)).await
+                && db.serves_held_type(name.as_bytes(), "PVA")
+        }
     }
 
     /// [`Self::searchable`]'s answer on the spot, as pvxs `onSearch` answers:
@@ -1853,6 +1869,9 @@ impl ChannelSource for PvDatabaseSource {
             if let Some((resolver, name)) = self.db.search_resolver_for(name) {
                 self.searches.resolve(search, resolver, name);
             }
+            return false;
+        }
+        if !self.db.serves_held_type(name, "PVA") {
             return false;
         }
         match self.db.existence_gate_for(name) {
@@ -2182,7 +2201,7 @@ impl ChannelSource for PvDatabaseSource {
     fn is_writable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name(&name).await }
+        async move { db.has_name(&name).await && db.serves_held_type(name.as_bytes(), "PVA") }
     }
 
     /// pvxs's `SingleSource::onSubscribe` reads `record._options.DBE`
@@ -4789,6 +4808,64 @@ mod tests {
         assert!(src.claims(b"GATED:PV", &from(allowed)));
         assert!(!src.claims(b"GATED:PV", &from(denied)));
         assert!(db.has_name_no_resolve(b"LAZY:PV"));
+    }
+
+    /// A PV typed by CA is found by no question of a PVA server, filtered or
+    /// not, also when the search resolver makes it, and is again once it is
+    /// reopened as one that is not. The PV next to it is there throughout.
+    #[epics_macros_rs::epics_test]
+    async fn a_pv_typed_by_ca_is_found_by_no_question() {
+        const LAZY: &[u8] = b"LAZY";
+        let int = |name: &[u8]| ProcessVariable::new(name, EpicsValue::Int64(1));
+        let db = Arc::new(PvDatabase::new());
+        db.add_simple_pv(int(b"CA").typed_by_ca()).unwrap();
+        db.add_simple_pv(int(b"BOTH")).unwrap();
+        let grown = db.clone();
+        db.set_search_resolver(Arc::new(move |name, _, _| {
+            let made =
+                name.as_bytes() == LAZY && grown.add_simple_pv(int(&name).typed_by_ca()).is_ok();
+            Box::pin(async move { made })
+        }))
+        .await;
+        let src = PvDatabaseSource::new(db.clone());
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        let answers = async |name: &[u8]| {
+            let channel = crate::server_native::ChannelControl::new(
+                1,
+                tokio::sync::mpsc::unbounded_channel().0,
+            );
+            src.openings.open(&db, [name], &channel);
+            [
+                ("searchable", src.searchable(name).await),
+                (
+                    "searchable_from",
+                    src.searchable_from(name, requester()).await,
+                ),
+                ("claims", src.claims(name, &search)),
+                ("has_pv", src.has_pv(name).await),
+                ("is_writable", src.is_writable(name).await),
+                ("introspection", src.get_introspection(name).await.is_some()),
+                ("get", src.get_value(name).await.is_some()),
+                ("monitor", src.subscribe(name).await.is_some()),
+                ("open", !channel.is_closed()),
+            ]
+        };
+        for name in [LAZY, b"CA", br#"CA.{"dbnd":{"d":1}}"#] {
+            for (what, found) in answers(name).await {
+                assert!(!found, "{what} of {}", String::from_utf8_lossy(name));
+            }
+        }
+        assert!(db.find_pv("LAZY").is_some(), "made, and not served");
+        for (what, found) in answers(b"BOTH").await {
+            assert!(found, "{what} of BOTH");
+        }
+        assert_eq!(src.list_pvs(), ["BOTH"]);
+
+        db.reopen_simple_pv(int(b"CA")).unwrap();
+        for (what, found) in answers(b"CA").await {
+            assert!(found, "{what} after the reopen");
+        }
     }
 
     /// A gate that records the names it is asked about and answers `admits`

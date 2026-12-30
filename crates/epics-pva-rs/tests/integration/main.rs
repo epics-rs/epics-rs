@@ -47,6 +47,7 @@ mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
 mod a_put_writes_only_what_was_sent;
 mod a_pv_s_end_ends_its_channels;
+mod a_pv_typed_by_ca_is_not_on_pva;
 mod a_pvalink_put_skips_an_absent_field;
 mod a_pvalink_reads_an_integer_with_its_value;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;

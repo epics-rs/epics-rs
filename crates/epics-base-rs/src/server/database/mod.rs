@@ -4634,6 +4634,14 @@ impl PvDatabase {
             || self.channel_test(name)
     }
 
+    /// Whether `view` can serve what [`Self::has_name_no_resolve`] finds by
+    /// `name`: a simple PV as [`ProcessVariable::serves_held_type`] answers,
+    /// and anything else.
+    pub fn serves_held_type(&self, name: &[u8], view: &str) -> bool {
+        self.simple_pv_of(name, &filters::split_channel_name(name).record_path)
+            .is_none_or(|pv| pv.serves_held_type(view))
+    }
+
     /// C `dbChannelTest` (`dbChannel.c:331-342`), records and aliases only,
     /// taking no record lock so an lset's [`LinkSet::open_link`] may ask it
     /// under a put's hold: the record name up to the first `.`, then the

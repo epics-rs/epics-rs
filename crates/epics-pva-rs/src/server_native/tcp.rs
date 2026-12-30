@@ -9000,6 +9000,10 @@ pub(super) async fn handle_connection_io(
     } = init;
     #[cfg(test)]
     let reader: SrvRead = Box::new(super::read_race::RacedRead::new(peer, reader));
+    #[cfg(test)]
+    {
+        writer_raw = Box::new(super::held_write::HeldWrite::new(peer, writer_raw));
+    }
     let mut reader = reader;
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;

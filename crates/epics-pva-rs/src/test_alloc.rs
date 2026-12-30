@@ -67,10 +67,12 @@ pub(crate) mod large {
 
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static MOST: AtomicUsize = AtomicUsize::new(0);
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn take(size: usize) {
         if size >= SIZE {
             MOST.fetch_max(LIVE.fetch_add(size, SeqCst) + size, SeqCst);
+            TAKEN.fetch_add(1, SeqCst);
         }
     }
 
@@ -94,19 +96,30 @@ pub(crate) mod large {
     }
 
     /// A point in time to count from.
-    pub(crate) struct Since(usize);
+    pub(crate) struct Since {
+        live: usize,
+        taken: usize,
+    }
 
     /// Only one at a time counts: a later one restarts [`Since::most`].
     pub(crate) fn since_now() -> Since {
         let live = LIVE.load(SeqCst);
         MOST.store(live, SeqCst);
-        Since(live)
+        Since {
+            live,
+            taken: TAKEN.load(SeqCst),
+        }
     }
 
     impl Since {
         /// The most bytes held at once above what was held then.
         pub(crate) fn most(&self) -> usize {
-            MOST.load(SeqCst) - self.0
+            MOST.load(SeqCst) - self.live
+        }
+
+        /// The blocks taken since then.
+        pub(crate) fn taken(&self) -> usize {
+            TAKEN.load(SeqCst) - self.taken
         }
     }
 }

@@ -2004,8 +2004,8 @@ impl std::task::Wake for PutWatch {
 /// [`UPDATES_AHEAD_BYTES`] of small ones. Large is an update whose message, its
 /// header included, is longer than [`UPDATES_AHEAD_BYTES`] itself, so there is no
 /// size between the two. The one that is being written as the answer becomes ready
-/// is its large one, unless no more than its last [`UPDATES_AHEAD_BYTES`] are left,
-/// which a client that has it all cannot tell from written.
+/// is its large one, unless no more than its [`LAST_OF_AN_UPDATE`] is left, which a
+/// client that has it all cannot tell from written.
 ///
 /// - Once so many small ones have gone, the answer goes, whatever is left.
 /// - Once its large one has gone, the next large one stays back, and the small ones
@@ -6289,6 +6289,14 @@ async fn let_others_run() {
 /// is a large one ([`is_large`]).
 pub(super) const UPDATES_AHEAD_BYTES: u64 = 256 * 1024;
 
+/// What is left to write of a large update when it counts ([`WriteBatch::late`]).
+/// Never nothing ([`ReplyMarks`]): a client that has all of it may send a PUT at
+/// once, and a count after that would let the answer pass the update that the PUT
+/// makes. While no more is left, an answer that gets ready lets one more large one
+/// go ahead.
+const LAST_OF_AN_UPDATE: usize = 16 * 1024;
+const _: () = assert!(0 < LAST_OF_AN_UPDATE && LAST_OF_AN_UPDATE as u64 <= UPDATES_AHEAD_BYTES);
+
 fn is_large(update: usize) -> bool {
     update as u64 > UPDATES_AHEAD_BYTES
 }
@@ -8127,7 +8135,7 @@ impl WriterQueues {
                             self.batched.1 += len;
                             batch.push(frame);
                             if is_large(len) {
-                                let at = batch.len() - UPDATES_AHEAD_BYTES as usize;
+                                let at = batch.len() - LAST_OF_AN_UPDATE;
                                 batch.late = Some((host.clone(), at));
                             } else {
                                 small += len as u64;
@@ -8174,7 +8182,7 @@ struct WriteBatch {
     lens: Vec<usize>,
     spent: Vec<Vec<u8>>,
     bufs: Arc<FrameBufs>,
-    /// Where a large update has [`UPDATES_AHEAD_BYTES`] left. It counts when it is
+    /// Where a large update has [`LAST_OF_AN_UPDATE`] left. It counts when it is
     /// written up to there: an answer given before waits for no other one.
     late: Option<(Arc<HostQueue>, usize)>,
     /// Last, so that a batch dropped unwritten frees its frames first too.
@@ -29455,22 +29463,21 @@ mod reply_order_tests {
     }
 
     /// On a slow line each large update takes long: an answer given while one is
-    /// written waits for that one alone, unless the client may have most of it
-    /// already, however much of a reply behind it is still to be written.
+    /// written waits for that one alone, unless only its last bytes are left,
+    /// however much of a reply behind it is still to be written.
     #[epics_macros_rs::epics_test]
     async fn an_answer_given_while_a_large_update_is_written_waits_for_no_other() {
-        let bound = UPDATES_AHEAD_BYTES as usize;
+        let (bound, last) = (UPDATES_AHEAD_BYTES as usize, LAST_OF_AN_UPDATE);
         for (size, reply, written, expected) in [
             (8 * bound, 0, 1, [9, 2, 3]),
-            (8 * bound, 0, 7 * bound - 1, [9, 2, 3]),
-            (8 * bound, 0, 7 * bound, [2, 3, 9]),
-            (8 * bound, 4 * bound, 7 * bound - 1, [9, 2, 3]),
-            (8 * bound, 4 * bound, 7 * bound, [2, 3, 9]),
+            (8 * bound, 0, 8 * bound - last - 1, [9, 2, 3]),
+            (8 * bound, 0, 8 * bound - last, [2, 3, 9]),
+            (8 * bound, 4 * bound, 8 * bound - last - 1, [9, 2, 3]),
+            (8 * bound, 4 * bound, 8 * bound - last, [2, 3, 9]),
             (8 * bound, 4 * bound, 9 * bound, [2, 3, 9]),
-            (2 * bound, 0, bound - 1, [9, 2, 3]),
-            (2 * bound, 0, bound, [2, 3, 9]),
-            (bound + 2, 0, 1, [9, 2, 3]),
-            (bound + 1, 0, 1, [2, 3, 9]),
+            (bound + 1, 0, 1, [9, 2, 3]),
+            (bound + 1, 0, bound - last, [9, 2, 3]),
+            (bound + 1, 0, bound + 1 - last, [2, 3, 9]),
         ] {
             let mut wire = Wire::new(8);
             let [(_monitor, post)] = monitors(&mut wire, [""]).await;
@@ -29492,6 +29499,66 @@ mod reply_order_tests {
             assert_eq!(sent, size + reply);
             let row = format!("{written} of {size} and {reply}");
             assert_eq!(wire.written(3).await, expected, "{row}");
+        }
+    }
+
+    /// A client that acts once it has `left` bytes more.
+    struct Client<F> {
+        left: usize,
+        act: Option<F>,
+    }
+
+    impl<F: FnOnce() + Unpin> tokio::io::AsyncWrite for Client<F> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.left -= buf.len();
+            if self.left == 0 {
+                self.act.take().expect("once")();
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sent on the last byte of a large update, a PUT is answered behind the one it
+    /// makes.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_the_client_has_is_not_the_one_its_next_put_waits_for() {
+        for size in [UPDATES_AHEAD_BYTES as usize + 1, 2_000_000] {
+            let mut wire = Wire::new(8);
+            let [(_monitor, post)] = monitors(&mut wire, [""]).await;
+            post.send_large(1, size);
+            wire.queues.subscribers.take_turns().await;
+            let mut batch = WriteBatch::default();
+            wire.queues.fill(None, &mut batch).await;
+            let mut put = None;
+            let mut client = Client {
+                left: size,
+                act: Some(|| {
+                    post.send_large(2, size);
+                    put = Some(wire.put(9));
+                }),
+            };
+            let sent = batch.write_to(&mut client, None).await;
+            assert_eq!(sent.expect("no stall").expect("an open pipe"), size);
+            assert!(put.is_some());
+            assert_eq!(wire.written(2).await, [2, 9], "{size}");
         }
     }
 

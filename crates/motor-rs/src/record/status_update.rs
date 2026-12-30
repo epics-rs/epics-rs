@@ -152,8 +152,8 @@ impl MotorRecord {
 
     /// `end_refused` for what the port refused since the last pass.
     pub(super) fn end_answered(&mut self) -> bool {
-        let refused = self.internal.refused.clone().unwrap_or_default();
-        !refused.is_empty() && self.end_refused(&refused)
+        let refused = self.internal.refused.as_ref().filter(|r| !r.is_empty());
+        refused.cloned().is_some_and(|r| self.end_refused(&r))
     }
 
     /// The port's queue refused `commands`, so no callback of theirs will end

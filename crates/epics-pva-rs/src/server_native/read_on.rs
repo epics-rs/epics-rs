@@ -537,6 +537,7 @@ fn a_flood_of_small_replies_is_read_up_to_the_limit<S>(
             _ => 0,
         };
         let most = most_asked_for(written, size) + resolved;
+        assert!(read < REQUESTS as usize, "{asked:?}: all are read");
         assert!(read <= most, "{asked:?}: {read} read, {most} at most");
         assert!(read > most / 2, "{asked:?}: {read} read of {most}");
     };
@@ -583,6 +584,7 @@ fn a_flood_of_inits_is_read_up_to_the_limit<S>(
     // The first, whose reply the client has read, is among the written.
     let opened = source.opened.load(Ordering::Relaxed);
     let most = most_asked_for(written, size);
+    assert!(opened < INITS as usize, "all are opened");
     assert!(opened <= most, "{opened} opened, {most} at most");
     assert!(opened > most / 2, "{opened} opened of {most}");
 }
@@ -591,6 +593,8 @@ fn a_flood_of_inits_is_read_up_to_the_limit<S>(
 /// in its hands until `go` says so.
 struct Closes {
     peers: OnceLock<Arc<PeerRegistry>>,
+    /// The values the server has read.
+    values: AtomicUsize,
     closed: parking_lot::Mutex<Sender<(String, usize)>>,
     put: parking_lot::Mutex<Sender<()>>,
     go: parking_lot::Mutex<Receiver<()>>,
@@ -608,6 +612,7 @@ impl ChannelSource for Closes {
         Some(array_desc())
     }
     async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        self.values.fetch_add(1, Ordering::Relaxed);
         Some(array())
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
@@ -652,6 +657,26 @@ enum End {
     AskedOverAPut,
 }
 
+/// The IOIDs of the array's GETs over a connection that is dropped.
+const GETS: std::ops::Range<u32> = 100..164;
+
+/// The client asks for the array until the server leaves a value unread: that
+/// answer waits for room, whatever the sockets and the pump have taken.
+fn ask_until_an_answer_waits(client: &mut Client, sid: u32, values: &AtomicUsize) {
+    let codec = PvaCodec::new();
+    for (ioid, asked) in GETS.zip(1..) {
+        client.send(&codec.build_get(sid, ioid));
+        let still = deadline_from_now(Duration::from_millis(500));
+        while values.load(Ordering::Relaxed) < asked {
+            if Instant::now() > still {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    panic!("no answer waits: {} values are read", GETS.len());
+}
+
 /// A connection dropped while the end of a channel is under way: the source
 /// hears of each channel's end once, and of one its client asked for before the
 /// report loses the peer.
@@ -662,6 +687,7 @@ fn a_dropped_connection_ends_each_channel_once<S>(
         let ((closed, closes), (put, puts), (goes, go)) = (channel(), channel(), channel());
         let source = Arc::new(Closes {
             peers: OnceLock::new(),
+            values: AtomicUsize::new(0),
             closed: parking_lot::Mutex::new(closed),
             put: parking_lot::Mutex::new(put),
             go: parking_lot::Mutex::new(go),
@@ -673,7 +699,7 @@ fn a_dropped_connection_ends_each_channel_once<S>(
         let ended = client.create(LARGE, "ended");
         let (codec, req) = (PvaCodec::new(), build_pv_request_value_only(false));
         let mut asks = vec![codec.build_put_init(ended, PUT, &req)];
-        asks.extend([1, 2, 3, 4, 5].map(|ioid| codec.build_get_init(ended, ioid, &req)));
+        asks.extend(GETS.map(|ioid| codec.build_get_init(ended, ioid, &req)));
         for ask in asks {
             client.send(&ask);
             assert!(told(client.next()).2, "{end:?}");
@@ -682,11 +708,7 @@ fn a_dropped_connection_ends_each_channel_once<S>(
             client.send(&codec.build_put(ended, PUT, &[0]));
             assert_eq!(puts.recv_timeout(FACT_BUDGET), Ok(()));
         } else {
-            // More than the socket, the pump, its queue and the writer hold.
-            for ioid in [1, 2, 3, 4, 5] {
-                client.send(&codec.build_get(ended, ioid));
-            }
-            client.stream.peek(&mut [0]).expect("a reply");
+            ask_until_an_answer_waits(&mut client, ended, &source.values);
         }
         if end == End::Revoked {
             let invalidator = source.invalidator.get().expect("the server's");

@@ -1133,10 +1133,10 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
-        // Else what the last pass found stays: STAT may be the refusal's.
-        if !self.refusal_shows() {
-            self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
-        }
+        // A put from behind a link of a pass comes when the pass has taken a new
+        // status, and STAT is still of the last one.
+        self.internal.comm_alarm =
+            common.nsta == COMM_ALARM || common.stat == COMM_ALARM && !self.internal.refusal_shown;
         self.internal.disabled = common.disa == common.disv;
         field_access::check_loadpos(self, field)?;
         if self.internal.disabled || common.disp != 0 {
@@ -1305,17 +1305,16 @@ impl Record for MotorRecord {
                 port.force_poll();
             }
         }
-        if self.refusal_shows() {
+        let refusal =
+            self.internal.refusal_stands || self.internal.refused.iter().flatten().next().is_some();
+        self.internal.refusal_shown = refusal && !self.internal.comm_alarm;
+        if refusal {
             rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
         }
     }
 }
 
 impl MotorRecord {
-    fn refusal_shows(&self) -> bool {
-        self.internal.refusal_stands || self.internal.refused.iter().flatten().next().is_some()
-    }
-
     fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
         // C 3372-3376: an undefined VAL short-circuits every other check.
         // C tests `udf == TRUE`, so a put byte of 2 or 255 is defined.

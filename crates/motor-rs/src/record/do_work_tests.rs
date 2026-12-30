@@ -8159,6 +8159,28 @@ fn a_new_resolution_put_in_a_comm_alarm_waits_for_its_end() {
     assert_eq!(axis.pass(), [Load(0.0)]);
 }
 
+/// C's build_trans refuses a record with COMM_ALARM in stat or nsta (devMotorAsyn.c:530); a put
+/// passes over the one a refusal alone has left in STAT.
+#[test]
+fn a_put_finds_every_comm_alarm_but_that_of_a_refusal() {
+    for (dead, raised, finds) in [
+        (false, 0, false),
+        (false, COMM_ALARM, true),
+        (true, 0, true),
+    ] {
+        let mut axis = Axis::to_five();
+        let stop = MotorCommand::Stop { acceleration: 1.0 };
+        axis.state.lock().unwrap().commands_refused(vec![stop], 0);
+        axis.moving(3.0);
+        axis.rec.stat.msta.set(MstaFlags::COMM_ERR, dead);
+        axis.common.stat = axis.alarm();
+        assert_eq!(axis.common.stat, COMM_ALARM);
+        axis.common.nsta = raised;
+        axis.put("DHLM", EpicsValue::Double(90.0));
+        assert_eq!(axis.rec.internal.comm_alarm, finds, "{dead} {raised}");
+    }
+}
+
 /// The place is loaded once the port takes it; until then nothing changes.
 #[test]
 fn a_refused_load_of_a_new_resolution_leaves_the_target_as_it_is() {

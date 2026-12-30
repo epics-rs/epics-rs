@@ -1692,7 +1692,7 @@ fn record_read_result(plan: &IoPlan, out: &mut IoOutcome, res: AsynResult<Reques
             // C's memset buffer. Register reads keep their stale-on-error
             // fields, matching their C handlers which never memset.
             let read = octet_outcome(res);
-            let eom = read.eom().bits();
+            let eom = read.eom().c_reason();
             let (data, status) = read.into_parts();
             let err = status.err();
 

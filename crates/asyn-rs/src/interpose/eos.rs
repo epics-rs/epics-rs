@@ -265,6 +265,9 @@ impl OctetInterpose for EosInterpose {
                             taken_back = eos_len.saturating_sub(n_read);
                             n_read -= eos_len - taken_back;
                             eom |= EomReason::EOS;
+                            if n_read == 0 {
+                                eom |= EomReason::TOOK_EMPTY;
+                            }
                             break;
                         }
                     } else {
@@ -320,7 +323,7 @@ impl OctetInterpose for EosInterpose {
                 |port| {
                     format!(
                         "{port} read {this_read} bytes eom={}\n",
-                        result.eom_reason.bits()
+                        result.eom_reason.c_reason()
                     )
                 },
             );
@@ -334,7 +337,8 @@ impl OctetInterpose for EosInterpose {
             // a TCP EOF), and `*eomReason = eom` propagates it after the
             // loop. Capture the reason BEFORE the zero-byte break so END
             // survives the interpose instead of being dropped.
-            eom = result.eom_reason & !EomReason::CNT;
+            // What the lower read left in its port, this layer has buffered.
+            eom = result.eom_reason & !(EomReason::CNT | EomReason::LEFT_IN_PORT);
 
             if result.nbytes_transferred == 0 {
                 break;
@@ -734,6 +738,58 @@ mod tests {
         let r = interpose.read(&user, &mut buf, &mut base).expect_ok();
         assert_eq!(&buf[..r.nbytes_transferred], b"world");
         assert!(r.eom_reason.contains(EomReason::EOS));
+    }
+
+    /// A line end taken is input taken, though the line gives no byte.
+    #[test]
+    fn an_empty_line_says_that_it_took_something() {
+        let mut eos = EosInterpose::new(EosConfig {
+            input_eos: b"\r\n".to_vec(),
+            output_eos: vec![],
+        });
+        let mut base = MockOctetBase::new(b"\r\n1\r\n");
+        let mut buf = [0u8; 64];
+        let r = eos
+            .read(&AsynUser::default(), &mut buf, &mut base)
+            .expect_ok();
+        assert_eq!(r.nbytes_transferred, 0);
+        assert_eq!(r.eom_reason, EomReason::EOS | EomReason::TOOK_EMPTY);
+        let r = eos
+            .read(&AsynUser::default(), &mut buf, &mut base)
+            .expect_ok();
+        assert_eq!(&buf[..r.nbytes_transferred], b"1");
+        assert_eq!(r.eom_reason, EomReason::EOS);
+    }
+
+    /// What the read below left in its port is taken here, line by line.
+    #[test]
+    fn a_line_of_a_value_is_taken() {
+        struct Value;
+        impl OctetNext for Value {
+            fn read(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+                buf[..4].copy_from_slice(b"1\n2\n");
+                OctetReadResult::ok(4, EomReason::END | EomReason::LEFT_IN_PORT)
+            }
+            fn write(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+                Ok(data.len())
+            }
+            fn flush(&mut self, _user: &mut AsynUser) -> AsynResult<()> {
+                Ok(())
+            }
+        }
+        let mut eos = EosInterpose::new(EosConfig {
+            input_eos: b"\n".to_vec(),
+            output_eos: vec![],
+        });
+        let mut buf = [0u8; 64];
+        for line in [b"1", b"2"] {
+            let r = eos
+                .read(&AsynUser::default(), &mut buf, &mut Value)
+                .expect_ok();
+            assert_eq!(&buf[..r.nbytes_transferred], line);
+            assert!(r.eom_reason.contains(EomReason::EOS));
+            assert!(!r.eom_reason.contains(EomReason::LEFT_IN_PORT));
+        }
     }
 
     #[test]

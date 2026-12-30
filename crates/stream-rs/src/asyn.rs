@@ -105,7 +105,7 @@ fn eom_reason_str(eom: EomReason) -> &'static str {
         "CNT+END",
         "EOS+END",
         "CNT+EOS+END",
-    ][(eom.bits() & 7) as usize]
+    ][eom.c_reason() as usize]
 }
 
 /// `ms*0.001`, as C keeps a timeout.
@@ -1094,12 +1094,12 @@ impl Inner {
                     OctetReadOp::Read { buf_size },
                     self.user_timed(Duration::ZERO),
                 );
-                // an empty line, not an empty port
                 let ended = read.eom().contains(EomReason::EOS);
+                let took = read.took_input();
                 let (received, read) = read.into_parts();
                 let received = &received[..];
                 let status = read.map_or_else(|e| e.status(), |()| AsynStatus::Success);
-                if status == AsynStatus::Error || received.is_empty() && !ended {
+                if status == AsynStatus::Error || !took {
                     break;
                 }
                 debug!(
@@ -1530,6 +1530,7 @@ impl Inner {
         // what the read of another left above the driver, and waits on for the
         // answer.
         let copies = !poll && client.keeps_old_input();
+        let calls_back = port.calls_back_octets();
         let mut wait_for_reply = true;
         let mut drains = false;
         // The connection that gave the `in` the beginning of a line.
@@ -1540,6 +1541,7 @@ impl Inner {
         loop {
             let mut read_more: isize = 0;
             let mut ignored = false;
+            let mut took = true;
             // C's `received` is `buffer.len() - taken_back`: -1 when the EOS
             // layer takes back a terminator byte the last read delivered
             // (asynInterposeEos.c:201-204).
@@ -1553,6 +1555,7 @@ impl Inner {
                         },
                         self.user_timed(duration_from_secs(timeout)),
                     );
+                    took = read.took_input();
                     let (taken_back, eom) = (read.taken_back(), read.eom());
                     let (data, read) = read.into_parts();
                     let piece = Piece {
@@ -1561,7 +1564,7 @@ impl Inner {
                         taken_back,
                     };
                     // to a record that listens
-                    let called_back = port.calls_back_octets() && self.octet.lock().is_some();
+                    let called_back = calls_back && self.octet.lock().is_some();
                     (piece, read, called_back)
                 }
             };
@@ -1591,7 +1594,7 @@ impl Inner {
             let own = awaited && !heard && !keeps;
             // An `in` that waits by now takes it, as in C, where no callback
             // gives it that; but not the rest of a line another had begun.
-            let nothing = buffer.is_empty() && eom_reason.is_empty();
+            let nothing = buffer.is_empty() && eom_reason.c_reason() == 0;
             let taken = own || called_back || begun == Some(connection);
             let puts_back =
                 !(taken || nothing) && (io_action == IoAction::Read || heard && !poll || keeps);
@@ -1744,10 +1747,7 @@ impl Inner {
                         CFloat(secs(reply_timeout_ms)).g()
                     ));
                     // start next poll after timer expires
-                    self.waiting(wait, |state| {
-                        state.look = Look::Empty;
-                        self.poll_later(state);
-                    });
+                    self.end_poll(wait);
                     // continues with:
                     //    timerExpired() -> queueRequest() ->
                     //                 handleRequest() -> readHandler()
@@ -1868,6 +1868,22 @@ impl Inner {
                         Vec::new(),
                     );
                 }
+            }
+            // The port gives no more than that; only the rest of a line begun is
+            // read for at once. One that calls its reads back is read as by C.
+            let ends = ignored && !took && status == AsynStatus::Success;
+            if ends && !calls_back && !self.awaits_rest(wait) {
+                // No read is left to hear a loss by this one.
+                let lost = !self.user.lock().is_connected().unwrap_or(false);
+                if lost {
+                    self.offline(run);
+                }
+                if heard || keeps || !poll {
+                    self.put_back(wait);
+                } else if !lost {
+                    self.end_poll(wait);
+                }
+                break;
             }
             // What has come is always read. More is waited for only while no
             // other request of the run is queued or may still come.
@@ -2411,6 +2427,24 @@ impl Inner {
         {
             self.no_read(wait);
         }
+    }
+
+    /// The `wait`th wait is for the rest of a line, and its time is not over.
+    fn awaits_rest(&self, wait: u64) -> bool {
+        let state = self.state.lock();
+        state.io_action == IoAction::AsyncReadMore
+            && matches!(
+                state.stands(wait),
+                Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due) if Instant::now() < due
+            )
+    }
+
+    /// The poll for the `wait`th wait found no more to read.
+    fn end_poll(&self, wait: u64) {
+        self.waiting(wait, |state| {
+            state.look = Look::Empty;
+            self.poll_later(state);
+        });
     }
 
     /// The next poll is the timer's, and so is the end of a line begun, unless

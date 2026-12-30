@@ -1859,7 +1859,7 @@ impl PortDriver for ModbusPortDriver {
     /// string or fails having moved none.
     fn read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
         self.read_string_octet(user, buf)
-            .map(|n| (n, EomReason::CNT))
+            .map(|n| (n, EomReason::CNT | EomReason::LEFT_IN_PORT))
             .into()
     }
 
@@ -5537,7 +5537,7 @@ mod tests {
         assert!(n < buf.len(), "test must exercise the not-full-buffer case");
         assert_eq!(
             eom,
-            EomReason::CNT,
+            EomReason::CNT | EomReason::LEFT_IN_PORT,
             "modbus octet read must always flag ASYN_EOM_CNT (R55)"
         );
         assert_eq!(&buf[..4], b"ABCD");

@@ -1308,6 +1308,15 @@ impl OctetRead {
         self.eom
     }
 
+    /// Whether this read took something out of the port. The next would give
+    /// the same after one that did not. Without a word of the driver it is C's
+    /// rule, the count.
+    pub fn took_input(&self) -> bool {
+        use crate::interpose::EomReason;
+        self.eom.contains(EomReason::TOOK_EMPTY)
+            || !(self.data.is_empty() || self.eom.contains(EomReason::LEFT_IN_PORT))
+    }
+
     /// See [`crate::interpose::OctetReadResult::taken_back`].
     pub fn taken_back(&self) -> usize {
         self.taken_back
@@ -2623,6 +2632,30 @@ pub(crate) fn push_further_lists(addr: i32, updates: &[ParamSetValue], lists: &m
 
 #[cfg(test)]
 mod tests {
+    /// The count tells it (C's rule) unless the driver does; both flags at once
+    /// read as taken, which gives no old value.
+    #[test]
+    fn a_read_took_input_by_its_count_or_by_its_driver() {
+        use crate::interpose::EomReason;
+        let (left, empty) = (EomReason::LEFT_IN_PORT, EomReason::TOOK_EMPTY);
+        for (data, eom, took) in [
+            (&b""[..], EomReason::empty(), false),
+            (b"", left, false),
+            (b"", empty, true),
+            (b"", left | empty, true),
+            (b"1", EomReason::empty(), true),
+            (b"1", left, false),
+            (b"1", empty, true),
+            (b"1", left | empty, true),
+        ] {
+            // C's reasons have no say in it.
+            for c in [EomReason::empty(), EomReason::EOS, EomReason::END] {
+                let read = super::OctetRead::new(data.to_vec(), eom | c, Ok(()));
+                assert_eq!(read.took_input(), took, "{data:?} {:?}", eom | c);
+            }
+        }
+    }
+
     fn sections() -> super::Sections {
         super::Sections::keeping(std::sync::Arc::<super::Kept<()>>::default())
     }

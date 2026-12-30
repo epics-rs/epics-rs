@@ -3635,7 +3635,7 @@ pub trait PortDriver: Any + Send + Sync {
                 format_args!("{}", crate::fixed_text::LossyText(&buf[..n])),
             );
         }
-        OctetReadResult::ok(n + 1, EomReason::END)
+        OctetReadResult::ok(n + 1, EomReason::END | EomReason::LEFT_IN_PORT)
     }
 
     fn write_octet(&mut self, user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
@@ -4830,12 +4830,12 @@ pub(crate) mod tests {
         let (n, eom) = drv.read_octet(&user, &mut buf).unwrap();
         // C readOctet: `*nActual = strlen(value) + 1`, `*eomReason = END`.
         assert_eq!(&buf[..n], b"hello\0");
-        assert_eq!(eom, EomReason::END);
+        assert_eq!(eom, EomReason::END | EomReason::LEFT_IN_PORT);
         // getStringParam(maxChars) keeps maxChars - 1 bytes and the NUL.
         let mut short = [0xffu8; 4];
         assert_eq!(
             drv.read_octet(&user, &mut short).unwrap(),
-            (4, EomReason::END)
+            (4, EomReason::END | EomReason::LEFT_IN_PORT)
         );
         assert_eq!(&short, b"hel\0");
     }

@@ -2695,7 +2695,7 @@ impl ProcessLine<'_> {
                         line!(),
                         format_args!(
                             "{rec} devAsynOctet::readIt eomReason {}\n",
-                            read.eom().bits()
+                            read.eom().c_reason()
                         ),
                     );
                 }

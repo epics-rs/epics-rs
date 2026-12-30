@@ -50,7 +50,7 @@ use super::monitor_queue::{DeliveryTask, FencePoint};
 use super::pvput_text::{
     bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
 };
-use super::server_conn::{Circuit, CircuitId, Reply, ServerConn};
+use super::server_conn::{Circuit, CircuitId, OpEnd, Reply, ServerConn};
 use super::turns::Number;
 
 /// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
@@ -355,8 +355,8 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// server holds is sent its DESTROY_REQUEST at most once.
 ///
 /// [`Self::done`] ends an op on the server's last reply or refusal through
-/// [`ServerConn::finish_op`]. Drop ends it any other way — a dropped
-/// future, a timeout, a lost circuit — through [`ServerConn::cancel_op`],
+/// [`OpEnd::Finish`]. Drop ends it any other way — a dropped
+/// future, a timeout, a lost circuit — through [`OpEnd::Cancel`],
 /// whether or not the INIT was answered. pvxs's client sends none before
 /// the answer (`clientget.cpp:198-209`), which leaves the op on the server
 /// until its channel closes; its server takes one at any stage
@@ -364,9 +364,6 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// A GET_FIELD's reply ends it on the server too, which leaves its Drop
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
 /// instead, and [`Self::hold`] to a two-phase PUT's caller.
-///
-/// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
-/// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
 struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
@@ -447,9 +444,9 @@ impl IoidGuard {
         }
     }
 
-    fn end(&self, how: fn(&ServerConn, u32)) {
+    fn end(&self, how: OpEnd) {
         match self.turn {
-            Turn::None => how(&self.server, self.ioid),
+            Turn::None => self.server.end_op(self.ioid, how),
             _ => self.server.end_in_turn(self.ioid, how),
         }
     }
@@ -462,8 +459,8 @@ impl IoidGuard {
     /// End the op on the server's reply.
     fn done(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
-            OpStage::Live => self.end(ServerConn::finish_op),
-            OpStage::Unsent | OpStage::Ended => self.end(ServerConn::unregister_ioid),
+            OpStage::Live => self.end(OpEnd::Finish),
+            OpStage::Unsent | OpStage::Ended => self.end(OpEnd::Forget),
         }
     }
 
@@ -501,8 +498,8 @@ impl Drop for IoidGuard {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
             OpStage::Ended => {}
-            OpStage::Unsent => self.end(ServerConn::unregister_ioid),
-            OpStage::Live => self.end(ServerConn::cancel_op),
+            OpStage::Unsent => self.end(OpEnd::Forget),
+            OpStage::Live => self.end(OpEnd::Cancel),
         }
     }
 }
@@ -2124,7 +2121,7 @@ impl OpLife {
     /// it. One that has ended sends nothing.
     pub(crate) fn cancel(&self) {
         if let Some(server) = self.op.0.upgrade() {
-            server.end_in_turn(self.op.1, ServerConn::cancel_op);
+            server.end_in_turn(self.op.1, OpEnd::Cancel);
         }
     }
 }

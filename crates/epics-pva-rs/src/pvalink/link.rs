@@ -5719,6 +5719,10 @@ mod tests {
         refuse_inits_from: usize,
         /// The first this many PUT INIT replies wait for `release`.
         hold_init_replies: usize,
+        /// `GetOPut` readbacks that were asked for.
+        readbacks: usize,
+        /// The first this many readbacks wait for `release`.
+        hold_readbacks: usize,
         /// Set: a held PUT DATA reply is a DESTROY_CHANNEL instead, the
         /// circuit kept.
         destroy_for_held_data: bool,
@@ -5892,6 +5896,16 @@ mod tests {
                     }
                     if subcmd & 0x40 != 0 {
                         // GetOPut: the present value, `value` = 5 marked.
+                        let held = {
+                            let mut obs = obs.lock().unwrap();
+                            obs.readbacks += 1;
+                            (obs.readbacks <= obs.hold_readbacks)
+                                .then(|| obs.release.clone())
+                                .flatten()
+                        };
+                        if let Some(release) = held {
+                            release.notified().await;
+                        }
                         p.put_u8(0x40);
                         Status::ok().write_into(ORDER, &mut p);
                         let mut changed = crate::proto::BitSet::new();
@@ -7306,6 +7320,64 @@ mod tests {
                 "first_value={first_value}"
             );
             assert_eq!(data_value(&seen), 3.0, "first_value={first_value}");
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// A put whose DATA is left to another sender of its circuit, whose write
+    /// then fails, ends as one whose circuit is lost after its DATA: over with
+    /// `Disconnected`, or sent again for a `retry` link. Either way the link
+    /// is free for the next write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_left_to_a_write_that_fails_is_lost_with_its_circuit() {
+        use crate::client_native::server_conn::tests::WriteUnderWay;
+
+        for retry in [false, true] {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (link, obs) = link_to_script(
+                ConnSwitchObs {
+                    hold_readbacks: 1,
+                    release: Some(release.clone()),
+                    ..ConnSwitchObs::default()
+                },
+                retry,
+            )
+            .await;
+            let link = Arc::new(link);
+            link.channel.up();
+            let put = tokio::spawn({
+                let link = link.clone();
+                async move {
+                    let config = &link.config;
+                    link.put_out_str(own_link(), config, "3", true).await
+                }
+            });
+            until_server_saw(&obs, |o| o.readbacks == 1).await;
+            let channel = link.client.channel("OUT:TGT").await.unwrap();
+            let (conn, _) = channel.ensure_active().await.unwrap();
+            let write = WriteUnderWay::on(conn);
+            release.notify_one();
+            until_server_saw(&obs, |_| write.left() > 0).await;
+            write.fail();
+
+            let put = tokio::time::timeout(fact_budget::FACT_BUDGET, put).await;
+            let put = put.expect("the write still waits").unwrap();
+            link.put_landed().await;
+            assert_eq!(queued(&link), [""; 0], "retry={retry}");
+            if retry {
+                assert!(put.is_ok(), "{put:?}");
+                assert_eq!(data_value(&obs.lock().unwrap()), 3.0);
+            } else {
+                let lost = matches!(&put, Err(PvaLinkError::Pva(PvaError::Disconnected)));
+                assert!(lost, "{put:?}");
+            }
+            let again = usize::from(retry);
+            assert_eq!(obs.lock().unwrap().put_datas, again, "retry={retry}");
+
+            link.write(own(), "4").await.unwrap();
+            link.put_landed().await;
+            let seen = obs.lock().unwrap();
+            assert_eq!((seen.put_datas, data_value(&seen)), (again + 1, 4.0));
         }
     }
 

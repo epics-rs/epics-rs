@@ -6217,7 +6217,7 @@ fn members_into(
 }
 
 /// The name of the first leaf `s` holds at any depth.
-fn first_leaf(s: &PvStructure) -> Option<&str> {
+pub(crate) fn first_leaf(s: &PvStructure) -> Option<&str> {
     s.fields.iter().find_map(|(name, member)| match member {
         PvField::Structure(inner) => first_leaf(inner),
         _ => Some(name.as_str()),
@@ -10182,22 +10182,24 @@ mod tests {
                 put(vec![value(1, 2, 3, 4), value(5, 6, 7, 8)]),
                 value(5, 6, 7, 8)
             );
-            // An empty array assigns a scalar nothing.
-            let second = |a, b| {
-                structure(vec![
-                    ("x", none()),
-                    ("s", structure(vec![("x", none()), ("x", int(a))])),
-                    ("x", int(b)),
-                ])
-            };
-            assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
-            assert_eq!(
-                put(vec![value(1, 2, 3, 4), second(7, 8)]),
-                value(1, 2, 7, 8)
-            );
-            let first = structure(vec![("x", int(9))]);
-            assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
-            assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+            // An empty array assigns a scalar nothing, as an empty structure.
+            for nothing in [none, || structure(vec![])] {
+                let second = |a, b| {
+                    structure(vec![
+                        ("x", nothing()),
+                        ("s", structure(vec![("x", nothing()), ("x", int(a))])),
+                        ("x", int(b)),
+                    ])
+                };
+                assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
+                assert_eq!(
+                    put(vec![value(1, 2, 3, 4), second(7, 8)]),
+                    value(1, 2, 7, 8)
+                );
+                let first = structure(vec![("x", int(9))]);
+                assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
+                assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+            }
         }
 
         #[test]

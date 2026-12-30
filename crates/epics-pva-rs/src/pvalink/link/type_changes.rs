@@ -116,9 +116,11 @@ impl PutWire for &mut Op {
     fn assign(&mut self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> PvaResult<BitSet> {
         let mut assigned = BitSet::new();
         if let PutLeaf::Typed(PvField::Structure(s)) = leaf {
-            for member in targets(s, target) {
-                let member = member.ok_or(PvaError::InvalidValue("no member".into()))?;
-                assigned.set(member.0);
+            for ((_, member), target) in s.fields.iter().zip(targets(s, target)) {
+                let target = target.ok_or(PvaError::InvalidValue("no member".into()))?;
+                if !matches!(member, PvField::Structure(s) if s.fields.is_empty()) {
+                    assigned.set(target.0);
+                }
             }
             self.members.union_with(&assigned);
             return Ok(assigned);
@@ -782,15 +784,18 @@ fn holding(fields: Vec<(&str, PvField)>) -> PvField {
 
 /// Whether `value`, written to `field` of a target of type `intro`, is over
 /// with each more of its bits written newer, which are all it names.
-fn is_over_with(value: PvField, field: &'static str, intro: &FieldDesc, bits: &[usize]) {
-    let script = Script::new();
-    let staged = StagedPut {
+fn staged(value: PvField) -> StagedPut {
+    StagedPut {
         value: QueuedPut::Field(value),
         proc: ProcMode::Npp,
         block: false,
         retry: true,
-    };
-    let (_put, _) = script.stage(field, staged, false);
+    }
+}
+
+fn is_over_with(value: PvField, field: &'static str, intro: &FieldDesc, bits: &[usize]) {
+    let script = Script::new();
+    let (_put, _) = script.stage(field, staged(value), false);
     let out = script.channel.outbox.lock();
     let write = out.going().next().expect("the write").write;
     assert_eq!(write.names(intro).iter().collect::<Vec<_>>(), bits);
@@ -844,4 +849,27 @@ fn a_repeated_name_goes_by_its_place_and_is_no_field_to_put_to() {
     let refused = |field| Place::of(&intro, field).unwrap().refused;
     assert!(refused("b").is_none());
     assert!(refused("a").unwrap().to_string().contains("ambiguous"));
+}
+
+/// What newer writes took of a structure leaves the rest of it in its place.
+#[test]
+fn a_member_written_over_shifts_no_other_of_its_name() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let one = || PvField::Scalar(ScalarValue::Double(1.0));
+    let names = ["a", "b", "a", "a"];
+    let intro = Arc::new(structure("", names.map(|name| (name, double())).to_vec()));
+    let script = Script::new();
+    let written = holding(names.map(|name| (name, one())).to_vec());
+    let (_put, _) = script.stage("", staged(written), false);
+    let out = script.channel.outbox.lock();
+    let write = out.going().next().expect("the write").write;
+    let at = write.place(&intro).expect("the whole");
+    for taken in 0..1 << names.len() {
+        let mut over = BitSet::new();
+        let (gone, left): (Vec<_>, Vec<_>) = (1..=4).partition(|bit| taken >> (bit - 1) & 1 == 1);
+        gone.into_iter().for_each(|bit| over.set(bit));
+        let mut op = script.op(1, &intro);
+        let assigned = write.assign(&at, &over, &mut &mut op).unwrap().unwrap();
+        assert_eq!(assigned.iter().collect::<Vec<_>>(), left);
+    }
 }

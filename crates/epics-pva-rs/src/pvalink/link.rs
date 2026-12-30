@@ -24,7 +24,7 @@ use crate::client_native::context::ConnectHandle;
 use crate::client_native::monitor_queue::FencePoint;
 use crate::client_native::ops_v2::{
     CircuitFault, MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutAnswered, PutClaim, PutEnd,
-    PutHold, PutLeaf, PutOp, PutReply, put_target, typed_put_target,
+    PutHold, PutLeaf, PutOp, PutReply, first_leaf, put_target, typed_put_target,
 };
 use crate::client_native::turns::next_order;
 use crate::error::{PvaError, PvaResult};
@@ -1051,7 +1051,7 @@ impl Wrote {
             over.get(at.bits.start)
                 || match &self.put.value {
                     QueuedPut::Field(PvField::Structure(s)) => {
-                        without(s, at.target(), over).fields.is_empty()
+                        first_leaf(&without(s, at.target(), over)).is_none()
                     }
                     _ => false,
                 }
@@ -1118,19 +1118,22 @@ fn members<'a>(
     }
 }
 
-/// `s`, which goes to the target's field `to`, without what it has of `over`.
+/// `s`, which goes to the target's field `to`, without what it has of `over`:
+/// an empty structure there, which assigns nothing, as a name `s` repeats goes
+/// by its place.
 fn without(s: &PvStructure, to: (usize, &FieldDesc), over: &BitSet) -> PvStructure {
     let mut left = s.clone();
-    let mut targets = targets(s, to).into_iter();
-    left.fields
-        .retain_mut(|(_, member)| match (targets.next().flatten(), member) {
-            (Some((bit, desc)), _) if desc.total_bits() == 1 => !over.get(bit),
-            (Some(to), PvField::Structure(s)) => {
-                *s = without(s, to, over);
-                !s.fields.is_empty()
+    for ((_, member), to) in left.fields.iter_mut().zip(targets(s, to)) {
+        match (to, &mut *member) {
+            (Some((bit, desc)), _) if desc.total_bits() == 1 => {
+                if over.get(bit) {
+                    *member = PvField::Structure(PvStructure::new(""));
+                }
             }
-            _ => true,
-        });
+            (Some(to), PvField::Structure(s)) => *s = without(s, to, over),
+            _ => {}
+        }
+    }
     left
 }
 

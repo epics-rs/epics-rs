@@ -691,6 +691,7 @@ async fn a_move_owed_on_demand_is_driven_once_after_the_return() {
 }
 
 const MIP_STOP: i16 = 0x200;
+const MIP_EXTERNAL: i16 = 1 << 15;
 
 /// What a client does beside giving targets.
 #[derive(Clone, Copy, Debug)]
@@ -702,6 +703,90 @@ enum Hand {
     Mode(u16),
 }
 use Hand::{Mode, Proc, Stop, Stup};
+
+const STOPPED: Hand = Mode(0);
+const PAUSED: Hand = Mode(1);
+const GOES: Hand = Mode(3);
+
+/// The poller goes on until the motion ends, whoever asked for the poll that
+/// found it. C's drops it (asynMotorController.cpp:217-221) and leaves DMOV 0.
+#[epics_base_rs::epics_test]
+async fn a_motion_found_by_a_single_poll_is_polled_to_its_end() {
+    // Lost in a motion, `away`, back, `back`; or started at the controller.
+    let rows: [(bool, &[Hand], &[Hand]); 15] = [
+        (true, &[], &[Proc, Proc]),
+        (true, &[], &[Stup]),
+        (true, &[], &[Stup, Stup]),
+        (true, &[Stup], &[Stup]),
+        (true, &[], &[Stop]),
+        (true, &[Proc], &[Stop]),
+        (true, &[STOPPED], &[GOES]),
+        (true, &[PAUSED], &[GOES]),
+        (true, &[], &[STOPPED, GOES]),
+        (true, &[], &[PAUSED, GOES]),
+        (false, &[], &[Stup]),
+        (false, &[], &[Stup, Stup]),
+        (false, &[], &[Stup, Stop]),
+        (false, &[], &[Stup, STOPPED, GOES]),
+        (false, &[], &[Stup, PAUSED, GOES]),
+    ];
+    for (at, (lost, away, back)) in rows.into_iter().enumerate() {
+        for retries in [0, 10] {
+            let case = format!("RTRY {retries}, lost: {lost}, {away:?}, back, {back:?}");
+            let port = format!("AWFOUND{at}R{retries}");
+            let rig = Rig::on_demand(&port, &fields(None, retries)).await;
+            if lost {
+                rig.val(90.0).await;
+                rig.pass().await;
+                rig.axis.stage().away = true;
+                assert!(wait_until(|| rig.axis.stage().last.comms_error).await);
+                rig.pass().await;
+                rig.hands(away).await;
+                rig.returns(Some(90.0)).await;
+            } else {
+                rig.axis.stage().target = Some(90.0);
+            }
+            rig.hands(back).await;
+            rig.axis.stage().stride = 10.0;
+            for to in [25.0, 30.0] {
+                rig.val(to).await;
+                rig.pass().await;
+            }
+            rig.ends(&case, 30.0).await;
+        }
+    }
+}
+
+/// As in C, whose poller then waits for its event alone.
+#[epics_base_rs::epics_test]
+async fn a_moving_period_of_zero_polls_a_motion_on_demand_only() {
+    let rig = Rig::polled("AWZERO", "", Duration::ZERO, Duration::ZERO).await;
+    rig.pass().await;
+    rig.axis.stage().target = Some(90.0);
+    rig.stup().await;
+    rig.pass().await;
+    for _ in 0..5 {
+        assert_eq!(rig.polls_of(async {}).await, 0);
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_record_ends_with_the_motion_a_status_update_has_found() {
+    for idle in [Duration::ZERO, Duration::from_secs(3600)] {
+        let rig = Rig::polled(&format!("AWSTUP{idle:?}"), "", PERIOD, idle).await;
+        rig.pass().await;
+        rig.axis.stage().target = Some(5.0);
+        rig.stup().await;
+        rig.read().await;
+        assert_eq!(rig.short("MIP"), MIP_EXTERNAL);
+        rig.rests(5.0).await;
+        assert!(wait_until(|| ended(&rig)).await, "DMOV, MIP, idle {idle:?}");
+        assert_eq!(rig.polls_of(async {}).await, 0, "polled at rest");
+        rig.axis.stage().sent.clear();
+        rig.val(30.0).await;
+        rig.goes("STUP", 30.0).await;
+    }
+}
 
 fn ended(rig: &Rig) -> bool {
     rig.short("DMOV") == 1 && rig.short("MIP") == 0

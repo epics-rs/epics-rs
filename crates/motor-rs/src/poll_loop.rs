@@ -1151,6 +1151,8 @@ pub(crate) struct Axis {
     /// [`AsynMotor::param_owned_msta_bits`]: bit params the driver owns.
     owned_bits: u32,
     power: Power,
+    /// The axis's newest poll found it moving, whoever asked for the poll.
+    in_motion: bool,
 }
 
 /// C `asynMotorAxis`'s auto-power flags, `wasMovingFlag_`, `disableFlag_`
@@ -1470,6 +1472,7 @@ impl Axis {
             readbacks,
             owned_bits: 0,
             power: Power::Idle,
+            in_motion: false,
         }
     }
 
@@ -2247,6 +2250,7 @@ impl Axis {
             }
             Err(failure) => self.failed_poll_status(failure),
         };
+        self.in_motion = status.moving;
         if let Driver::Task { held, .. } = &self.driver {
             status.done = held.is_none();
         }
@@ -2292,27 +2296,25 @@ impl Axis {
     /// last one delivered — the analogue of C's `statusChanged_` gate, so a
     /// settled, unchanging axis does not re-post DIFF/RDIF every idle period.
     fn poll_and_notify(&mut self, force: bool, polled: &Polled) -> bool {
-        let (status, moving) = match self.poll_result(polled) {
+        let mut quiet = false;
+        let status = match self.poll_result(polled) {
             Ok(mut status) => {
                 self.take_readbacks(&mut status);
-                let moving = status.moving;
-                (status, moving)
+                status
             }
             Err(failed) => {
                 // A driver returning before callParamCallbacks posts nothing,
                 // whatever it left set, and C's poller adds none
                 // (asynMotorController.cpp:658).
-                let quiet = !failed.bits.raises() && !force;
-                let status = self.failed_poll_status(failed);
-                let moving = status.moving;
-                if quiet {
-                    return moving;
-                }
-                (status, moving)
+                quiet = !failed.bits.raises() && !force;
+                self.failed_poll_status(failed)
             }
         };
-        self.notify(status, force);
-        moving
+        self.in_motion = status.moving;
+        if !quiet {
+            self.notify(status, force);
+        }
+        self.in_motion
     }
 
     /// C `asynMotorAxis::callParamCallbacks` with `status` set: posted to
@@ -2428,16 +2430,14 @@ impl MotorPollLoop {
     /// the CreateAxis holds (smarActMCSMotorDriver.cpp:816-819); one that
     /// ran first leaves it unpolled an idle period, and init_controller
     /// writes an autosaved DVAL over position 0 (devMotorAsyn.c:175-176).
-    fn join(&mut self, Joining { join, joined }: Joining) -> bool {
-        let moving = join.place(&mut self.axes).is_some_and(|at| {
+    fn join(&mut self, Joining { join, joined }: Joining) {
+        if let Some(at) = join.place(&mut self.axes) {
             let polled = polled::after(&self.controller_poll);
             let axis = &mut self.axes[at];
-            let moving = axis.poller_poll(&polled, None);
+            axis.poller_poll(&polled, None);
             axis.offer_pulses();
-            moving
-        });
+        }
         let _ = joined.send(());
-        moving
     }
 
     /// The axes added before a pass took the controller lock, C's in its
@@ -2766,9 +2766,6 @@ impl MotorPollLoop {
         drop(startup);
         loop {
             self.send_pulses().await;
-            // Only a poller pass moves `due`: C's motorUpdateStatus_ and
-            // non-move writes run on the port thread, beside the poller's
-            // running event wait.
             let wait = due.map(|at| at.saturating_duration_since(Instant::now()));
             let wake = tokio::select! {
                 biased;
@@ -2805,15 +2802,7 @@ impl MotorPollLoop {
                     due = self.wakeup_pass().await;
                     let _ = joined.send(());
                 }
-                // C's pass that polled a moving axis waits the moving
-                // period next (:686-694).
-                Wake::Join(join) => {
-                    let moving = self.controller_poll.state().periods.moving;
-                    if self.join(*join) && !moving.is_zero() {
-                        let soon = deadline_from_now(moving);
-                        due = Some(due.map_or(soon, |at| at.min(soon)));
-                    }
-                }
+                Wake::Join(join) => self.join(*join),
                 Wake::Look => {}
             }
             let look = std::mem::take(&mut self.requests.0.lock().look);
@@ -2826,7 +2815,19 @@ impl MotorPollLoop {
             } else if due.is_some_and(|at| at <= Instant::now()) {
                 due = self.timed_pass().await;
             }
+            due = self.due_in_motion(due);
         }
+    }
+
+    /// When the next pass is due after any poll that found an axis moving, the
+    /// poller's own or one asked for: within the moving period. C's
+    /// motorUpdateStatus_ drops what its poll finds (asynMotorController.cpp:
+    /// 217-221), and an idle period of 0 then never sees the motion end.
+    fn due_in_motion(&self, due: Option<Instant>) -> Option<Instant> {
+        let moving = self.controller_poll.state().periods.moving;
+        let motion = !self.is_motor_task() && self.axes.iter().any(|axis| axis.in_motion);
+        let soon = (motion && !moving.is_zero()).then(|| deadline_from_now(moving));
+        due.into_iter().chain(soon).min()
     }
 }
 

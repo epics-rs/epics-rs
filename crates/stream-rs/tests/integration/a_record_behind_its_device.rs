@@ -457,13 +457,15 @@ fn counts_on_behind_a_line_that_time_ends() {
             waits(ioc);
             let begun = Instant::now();
             piece(ioc, "E12\nE13\nE14");
+            let came = Instant::now();
             wait_until("a while", || begun.elapsed() >= OLD * 6 / 10);
+            let asked = Instant::now();
             ioc.driver(event);
             ioc.until("SEEN", "11").await;
             waits(ioc);
             let in_time = begun.elapsed() < OLD;
-            let taken = Instant::now();
-            wait_until("a while", || taken.elapsed() >= OLD * 6 / 10);
+            let old = OLD * 11 / 10 + asked.elapsed(); // its `in` waited in this time
+            wait_until("more than a second", || came.elapsed() >= old);
             caught_up(ioc);
             if in_time {
                 takes(ioc, "111214");

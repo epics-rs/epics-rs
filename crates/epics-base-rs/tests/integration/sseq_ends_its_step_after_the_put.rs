@@ -98,6 +98,21 @@ async fn an_abort_by_an_earlier_steps_chain_drops_the_later_ones() {
 }
 
 #[epics_macros_rs::epics_test]
+async fn an_abort_in_a_delay_leaves_the_step_unput() {
+    let db = ioc(r#"field(DO1, "1") field(LNK1, "N PP")"#, "").await;
+    sequence(&db).await;
+
+    put(&db, "DLY1", EpicsValue::Double(600.0)).await;
+    put(&db, "DO1", EpicsValue::Double(7.0)).await;
+    let write = |field| db.put_record_field_from_ca_no_notify("Q", field, EpicsValue::Short(1));
+    write("PROC").await.unwrap();
+    until("the sequence runs", || read(&db, "Q.BUSY") == 1.0).await;
+    write("ABORT").await.unwrap();
+    until("the sequence has ended", || read(&db, "Q.BUSY") == 0.0).await;
+    assert_eq!(read(&db, "N"), 1.0);
+}
+
+#[epics_macros_rs::epics_test]
 async fn a_delay_taken_away_by_the_step_before_is_not_waited() {
     let db = ioc(
         r#"field(DO1, "0") field(LNK1, "T PP") field(DLY2, "600") field(DO2, "7") field(LNK2, "N PP")"#,

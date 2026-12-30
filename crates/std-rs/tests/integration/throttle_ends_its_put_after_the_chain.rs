@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
@@ -98,6 +99,24 @@ async fn a_delay_taken_away_by_the_puts_chain_holds_nothing() {
     answered(put(&db, "T", "VAL", 1.0).await).await;
     answered(put(&db, "T", "VAL", 2.0).await).await;
     assert_eq!((read(&db, "T.WAIT"), read(&db, "O")), (0.0, 2.0));
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_after_a_delay_that_ended_idle_goes_at_once() {
+    let (db, _scan) = ioc("600", "", "").await;
+    answered(put(&db, "T", "VAL", 1.0).await).await;
+    let time = || db.get_record("T").unwrap().read().common.time;
+    let sent = time();
+    write(&db, "T.DLY", EpicsValue::Double(0.0)).await;
+    let idle = async {
+        while time() == sent {
+            task::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let idle = task::timeout(fact_budget::FACT_BUDGET, idle).await;
+    assert!(idle.is_ok(), "the delay ends");
+    answered(put(&db, "T", "VAL", 2.0).await).await;
+    assert_eq!((read(&db, "T.SENT"), read(&db, "T.WAIT")), (2.0, 0.0));
 }
 
 #[epics_base_rs::epics_test]

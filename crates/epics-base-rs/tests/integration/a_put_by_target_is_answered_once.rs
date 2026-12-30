@@ -23,7 +23,7 @@ static FIELDS: &[FieldDesc] = &[
 ];
 
 /// Puts 5 through OUT to a target whose type is known, 6 to one whose is not,
-/// and nothing while VAL is negative.
+/// that only while VAL is 0, and nothing while VAL is negative.
 #[derive(Default)]
 struct ByTarget {
     val: f64,
@@ -42,8 +42,11 @@ impl Record for ByTarget {
         ]))
     }
     fn typed_output_buffer(&self, _: &str, target: &OutTarget) -> Option<EpicsValue> {
-        let value = target.field_type.map_or(6.0, |_| 5.0);
-        (self.val >= 0.0).then_some(EpicsValue::Double(value))
+        let (value, puts) = match target.field_type {
+            Some(_) => (5.0, self.val >= 0.0),
+            None => (6.0, self.val == 0.0),
+        };
+        puts.then_some(EpicsValue::Double(value))
     }
     fn set_out_link_write_status(
         &mut self,
@@ -152,6 +155,12 @@ async fn a_put_that_fails_is_answered_with_its_failure() {
 async fn a_put_to_a_target_that_tells_no_type_is_answered_once() {
     let t = pass(r#"field(OUT, {pva:"X"})"#).await;
     assert_eq!(t, (vec![(6.0, true)], 0.0, vec![6.0]));
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_put_that_needs_its_targets_type_is_answered_with_a_doubles_value() {
+    let (answers, _, _) = pass(r#"field(OUT, {pva:"X"}) field(VAL, "1")"#).await;
+    assert_eq!(answers.iter().map(|a| a.0).collect::<Vec<_>>(), [5.0]);
 }
 
 #[epics_macros_rs::epics_test]

@@ -1204,8 +1204,9 @@ impl Inner {
             state.unsent = false;
             state.run += 1;
             state.wake |= state.news == News::Told;
+            let early = std::mem::take(&mut state.early_event);
             if state.received_event == 0 {
-                state.received_event = std::mem::take(&mut state.early_event);
+                state.received_event = early;
             }
             self.wind(&state);
             (state.run, state.news_wake().is_some())

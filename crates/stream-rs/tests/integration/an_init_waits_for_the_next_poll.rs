@@ -465,6 +465,30 @@ fn goes_before_an_output_behind_an_early_event() {
     });
 }
 
+/// One came while it was held, the other behind its output.
+#[test]
+fn leaves_the_newer_of_two_events() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "event(4) 100000; out \"%d\"; @init { out \"I\"; wait 300; }";
+    with_ioc(OUTPUT, SELDOM, protocol, async |ioc| {
+        is_put_off(ioc);
+        notifies(ioc, 4);
+        sent(ioc, "I I I");
+        notifies(ioc, 4);
+        ioc.put("REC", "VAL", "5");
+        ioc.until("N", "1").await;
+        ioc.put("REC", "VAL", "6");
+        wait_until("its wait", || {
+            ioc.report("REC", "active command=event ") || wire(ioc).contains('6')
+        });
+        assert_eq!(wire(ioc), "I I I 5 ");
+        notifies(ioc, 4);
+        sent(ioc, "I I I 5 6");
+    });
+}
+
 /// `init` meets a second connection behind its `wait` and begins anew, for
 /// which `comes` is; the device has had `all` then.
 fn begins_anew(init: &str, all: &str, comes: fn(&Ioc)) {

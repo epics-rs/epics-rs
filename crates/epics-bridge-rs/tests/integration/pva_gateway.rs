@@ -119,7 +119,7 @@ async fn gateway_get_forwards_upstream_value() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -165,7 +165,7 @@ async fn gateway_monitor_fans_out_to_two_clients() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -292,7 +292,7 @@ async fn gateway_155_monitor_seeds_current_value_once() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -420,7 +420,7 @@ async fn gateway_control_prefix_cache_size() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: Some("gw".to_string()),
@@ -825,7 +825,7 @@ fn gateway_cfg(upstream: Arc<PvaClient>) -> PvaGatewayConfig {
         upstream_client: Some(upstream),
         server_config: PvaServerConfig::isolated(),
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -1952,7 +1952,7 @@ async fn br_r6_gateway_typed_put_passthrough() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(2);
+    src.connect_timeout = FACT_BUDGET;
 
     // Two strings with spaces: pvfield_to_pvput_string (main) recurses into
     // "value", joins with spaces → "hello world foo bar", then pvput's
@@ -2025,7 +2025,7 @@ async fn gateway_is_writable_proxies_upstream_connection_not_cache_presence() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_millis(400);
+    src.connect_timeout = FACT_BUDGET;
 
     // Connectable upstream PV → writable, WITHOUT any prior op having cached a
     // monitor. The pre-fix `self.cache.peek(name).is_some()` returned false on
@@ -2037,6 +2037,7 @@ async fn gateway_is_writable_proxies_upstream_connection_not_cache_presence() {
 
     // A PV no upstream serves cannot be connected, so it is not writable — the
     // probe fails within `connect_timeout` rather than reporting a stale flag.
+    src.connect_timeout = Duration::from_millis(400);
     assert!(
         !src.is_writable(b"GW:NOSUCH:PV").await,
         "is_writable must be false for a PV the gateway cannot connect to"
@@ -2092,7 +2093,7 @@ async fn br_r41_typed_subscribe_delivers_updates() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(2);
+    src.connect_timeout = FACT_BUDGET;
 
     // subscribe() routes through subscribe_inner → typed broadcast
     // fallback path. Under the single-seed contract this ctx-less stream
@@ -2995,7 +2996,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
             upstream_client: Some(upstream_client.clone()),
             server_config: PvaServerConfig::isolated(),
             cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-            connect_timeout: Duration::from_secs(2),
+            connect_timeout: FACT_BUDGET,
             max_cache_entries: 1024,
             max_subscribers: 1024,
             control_prefix: None,
@@ -3148,7 +3149,7 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
     .await
     .expect("the upstream monitor's seed reaches the cache");
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(5);
+    src.connect_timeout = FACT_BUDGET;
 
     let ctx = ChannelContext {
         peer: "127.0.0.1:1234".parse().unwrap(),
@@ -4210,7 +4211,7 @@ async fn a_trapwrite_put_writes_one_p4p_audit_line() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("put.log");
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(5);
+    src.connect_timeout = FACT_BUDGET;
     src.putlog = Some(Arc::new(epics_bridge_rs::putlog::PutLog::new(path.clone())));
     src.set_acf(Some(
         epics_base_rs::server::access_security::parse_acf(

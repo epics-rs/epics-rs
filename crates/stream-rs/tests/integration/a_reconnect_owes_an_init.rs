@@ -2345,7 +2345,7 @@ fn an_init_that_fails_before_iocinit_goes_on() {
         return;
     }
     the_next_init_fails_in_the_init_of_the_record(
-        "out \"DROP\"; wait 1000; out \"F\"; event(4) 300;",
+        "out \"DROP\"; event(8) 100000; out \"F\"; event(4) 300;",
         "DROP F DROP F",
     );
 }
@@ -2357,7 +2357,7 @@ fn an_init_that_fails_behind_a_value_before_iocinit_goes_on() {
         return;
     }
     the_next_init_fails_in_the_init_of_the_record(
-        "out \"DROP\"; wait 1000; out \"F\"; event(4) 300; out \"P7\"; in \"%s\";",
+        "out \"DROP\"; event(8) 100000; out \"F\"; event(4) 300; out \"P7\"; in \"%s\";",
         "DROP F P7 DROP F",
     );
 }

@@ -1022,6 +1022,27 @@ fn is_sent_behind_a_read_that_finds_no_device() {
     });
 }
 
+/// The first read of a record that begins to listen finds that in the pause.
+#[test]
+fn is_sent_behind_a_read_in_its_pause_that_finds_no_device() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "in \"%s\"; @init { out \"I\"; }";
+    with_ioc(PASSIVE, SELDOM, protocol, async |ioc| {
+        is_put_off(ioc);
+        let data = b"QGONE".to_vec();
+        asks(ioc, RequestOp::OctetWrite { data });
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        ioc.until("REC.SEVR", "3").await;
+        assert_eq!(wire(ioc), "I I QGONE");
+        sent(ioc, "I I QGONEI");
+        piece(ioc, "4\n");
+        ioc.until("REC", "4").await;
+        sent(ioc, "I I QGONEI");
+    });
+}
+
 /// The listening record hears nothing of what its poll reads there.
 #[test]
 fn is_sent_to_a_port_that_calls_nothing_back() {

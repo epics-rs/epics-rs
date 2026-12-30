@@ -212,7 +212,10 @@ enum News {
 /// What the C class keeps in its members and changes from the port thread
 /// and the client's: never held across a call into the port or the client.
 struct State {
+    /// `connected`, which a read that finds no device clears as well.
     connected: bool,
+    /// What the port said last, of which alone there is news.
+    open: bool,
     io_action: IoAction,
     /// `pasynGpib != NULL`
     gpib: bool,
@@ -308,6 +311,7 @@ impl State {
         if connected {
             self.lost = false;
         }
+        self.open = connected;
         // Input of the connection before is none of the next.
         self.put_back.clear();
         self.kept.clear();
@@ -355,7 +359,7 @@ impl State {
     /// connects, so a record that asks it for nothing but input is told of one
     /// in the time of a poll.
     fn news_due(&self) -> Option<Instant> {
-        if !(self.news == News::Held && self.connected) {
+        if !(self.news == News::Held && self.open) {
             return None;
         }
         let pause = self.period().min(LONGEST_PAUSE);
@@ -610,6 +614,7 @@ impl Inner {
             exception: Mutex::new(None),
             state: Mutex::new(State {
                 connected: false,
+                open: false,
                 io_action: IoAction::None,
                 gpib: false,
                 peeksize: 1,

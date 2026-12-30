@@ -159,15 +159,22 @@ async fn a_remote_cp_holder_processes_on_dbcalink() {
         "the remote link connects"
     );
 
+    let ran_times = async |times: usize| {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while RAN_ON.lock().unwrap().len() < times && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        RAN_ON.lock().unwrap().clone()
+    };
+    // A change that comes before the first event's process merges into it.
+    let ran = ran_times(1).await;
+    assert!(!ran.is_empty(), "the first event processes the holder");
+
     server
         .put("REMOTE:SRC", EpicsValue::Double(1.0))
         .await
         .expect("post the remote change");
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while RAN_ON.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let ran = RAN_ON.lock().unwrap().clone();
+    let ran = ran_times(2).await;
     assert!(ran.len() >= 2, "the first event and the change: {ran:?}");
     assert!(ran.iter().all(|t| t == "dbCaLink"), "{ran:?}");
 }

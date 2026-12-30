@@ -509,8 +509,11 @@ fn a_connection_that_ends_takes_a_monitor_still_sending_with_it() {
             let alive = source.monitors.lock().unwrap()[&b"DUT"[..]].alive.clone();
             // More than the sockets between them hold.
             post_and_close(&source, "DUT", RING, 256 * 1024, Dropped::BeforeTheClose).await;
-            assert_eq!(client.next().await, (1, Seen::Update(1)));
-            assert!(alive.upgrade().is_some(), "there is more to send");
+            // What stops reading may be given up before this task runs again.
+            if !matches!(stuck, Stuck::StopsReading) {
+                assert_eq!(client.next().await, (1, Seen::Update(1)));
+                assert!(alive.upgrade().is_some(), "there is more to send");
+            }
             let (client, server) = match stuck {
                 Stuck::StopsReading => (Some(client), Some(server)),
                 Stuck::Leaves => {

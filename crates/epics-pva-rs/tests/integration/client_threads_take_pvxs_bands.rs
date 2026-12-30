@@ -178,10 +178,25 @@ async fn every_client_thread_takes_its_pvxs_band() {
 
     let worker = ThreadPriority::CaServerLow.value();
     let udp_manager = worker - 4;
-    let threads: Vec<_> = thread_report()
-        .into_iter()
-        .filter(|t| t.name().starts_with("PVAC") || t.name() == "PVXUDP")
-        .collect();
+    // The thread backend's executors and poller; tokio runs those as tasks.
+    let expected: &[&str] = if cfg!(exec_backend) {
+        &["PVAC-cb", "PVACTASK", "PVACPOLL", "PVXUDP"]
+    } else {
+        &["PVAC-cb", "PVXUDP"]
+    };
+    // A thread is in the report from when it runs, not from its start.
+    let start = std::time::Instant::now();
+    let threads = loop {
+        let threads: Vec<_> = thread_report()
+            .into_iter()
+            .filter(|t| t.name().starts_with("PVAC") || t.name() == "PVXUDP")
+            .collect();
+        let listed = |name: &&str| threads.iter().any(|t| t.name().starts_with(name));
+        if start.elapsed() > FACT_BUDGET || expected.iter().all(listed) {
+            break threads;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     let wrong: Vec<_> = threads
         .iter()
         .filter(|t| {
@@ -199,12 +214,6 @@ async fn every_client_thread_takes_its_pvxs_band() {
         "client threads off their pvxs band: {wrong:?}"
     );
 
-    // The thread backend's executors and poller; tokio runs those as tasks.
-    let expected: &[&str] = if cfg!(exec_backend) {
-        &["PVAC-cb", "PVACTASK", "PVACPOLL", "PVXUDP"]
-    } else {
-        &["PVAC-cb", "PVXUDP"]
-    };
     for name in expected {
         assert!(
             threads.iter().any(|t| t.name().starts_with(name)),

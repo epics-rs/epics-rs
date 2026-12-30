@@ -35189,22 +35189,26 @@ mod hosted_subscriber_tests {
         }
 
         /// A peer that went silent is reaped with the loop parked on its
-        /// sources: only the idle timer's question wakes it before the 15 s
-        /// heartbeat or deadline tick would.
+        /// sources: only the idle timer's question wakes it, as the clock
+        /// reaches no heartbeat or deadline tick.
         fn a_silent_peer_is_reaped_from_a_parked_loop(
             serve: fn(Arc<LoopDut>, PvaServerConfig) -> (Server, TcpStream),
             live: fn(&Server) -> usize,
         ) {
+            const IDLE: Duration = Duration::from_secs(1);
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
             let config = PvaServerConfig {
-                idle_timeout: Duration::from_secs(1),
+                idle_timeout: IDLE,
+                liveness_clock: crate::liveness_clock::LivenessClock::Manual(clock.clone()),
                 ..isolated_config()
             };
-            let start = std::time::Instant::now();
             let (server, mut stream) = serve(Arc::default(), config);
             create_channel(&mut stream);
+            clock.wait_at_rest();
             assert_eq!(live(&server), 1);
+            clock.advance(IDLE);
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_after(start, fact_budget::FACT_BUDGET);
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while live(&server) != 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -35212,13 +35216,6 @@ mod hosted_subscriber_tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // The first heartbeat tick, which would find the silence without
-            // the question, comes a full period after `start`.
-            assert!(
-                start.elapsed() < crate::server_native::tcp::SERVER_ECHO_PERIOD.get(),
-                "reaped after {:?}: by a tick, not the idle timer",
-                start.elapsed()
-            );
         }
 
         /// A server stopped with a channel open closes it with its source's
@@ -35620,6 +35617,12 @@ mod hosted_subscriber_tests {
                 PvaHeader::application(false, ByteOrder::Little, Command::Echo.code(), 0)
                     .write_into(&mut out);
                 self.stream.write_all(&out).unwrap();
+                self.seen_through(Seen::Echo)
+            }
+
+            /// What the client reads through the first `last`, past the stuck
+            /// update.
+            fn seen_through(&mut self, last: Seen) -> Vec<Seen> {
                 let mut body = vec![0u8; std::mem::take(&mut self.rest)];
                 self.stream.read_exact(&mut body).expect("the stuck update");
                 let mut seen = Vec::new();
@@ -35634,9 +35637,8 @@ mod hosted_subscriber_tests {
                         Some(Command::Echo) => Seen::Echo,
                         _ => continue,
                     };
-                    let last = event == Seen::Echo;
                     seen.push(event);
-                    if last {
+                    if seen.last() == Some(&last) {
                         return seen;
                     }
                 }
@@ -35650,7 +35652,7 @@ mod hosted_subscriber_tests {
         /// and the GET's follow the updates posted before the end that got out
         /// ahead of them, however many the host's buffers let out before the
         /// writer stuck, and no update follows them. One of a monitor only
-        /// `paused` may follow the GET, which had read before it left.
+        /// `paused` may follow the GET and the ECHO, both read before it left.
         fn answers_past_a_stuck_writer(
             serve: fn(Arc<Stalls>, PvaServerConfig) -> (Server, TcpStream),
             end: &dyn Fn(&PvaCodec, u32, u32) -> Vec<u8>,
@@ -35664,21 +35666,20 @@ mod hosted_subscriber_tests {
             let end = end(&stuck.codec, stuck.mon_sid, 1);
             stuck.then_get(end);
             stuck.source.post_unless_gone(1);
-            let seen = stuck.seen_through_echo();
+            let mut seen = stuck.seen_through_echo();
+            seen.extend(stuck.seen_through_echo());
             let update = |seen: &&Seen| **seen == Seen::Update;
             let ahead = seen.iter().take_while(update).count();
             let all = seen.iter().filter(update).count();
-            let answers = reply.iter().chain(&[Seen::GetDone, Seen::Echo]);
+            let answers = [Seen::GetDone, Seen::Echo, Seen::Echo];
+            let answers = reply.iter().chain(&answers);
             if all > 3
                 || all > ahead && !paused
                 || !seen.iter().filter(|seen| !update(seen)).eq(answers)
             {
                 return Err(format!("answered {seen:?}"));
             }
-            match stuck.seen_through_echo()[..] {
-                [Seen::Echo] => Ok(()),
-                ref later => Err(format!("answered {seen:?}, then {later:?}")),
-            }
+            Ok(())
         }
 
         /// A START and STOP with nothing queued leave no reply due, so a post
@@ -35701,7 +35702,8 @@ mod hosted_subscriber_tests {
             );
             let start = stuck.codec.build_monitor_start(stuck.mon_sid, 1);
             stuck.stream.write_all(&start).unwrap();
-            assert_eq!(stuck.seen_through_echo(), [Seen::Update, Seen::Echo]);
+            assert_eq!(stuck.seen_through(Seen::Update), [Seen::Update]);
+            assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
         }
 
         /// Each way a client ends or pauses a monitor, whether it is the

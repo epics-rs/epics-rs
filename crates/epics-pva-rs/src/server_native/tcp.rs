@@ -6998,6 +6998,7 @@ struct SeatLists {
 }
 
 impl SeatLists {
+    #[inline(always)]
     fn ends(&mut self, list: SeatList) -> &mut Ends {
         match list {
             SeatList::Line => &mut self.line,
@@ -7007,17 +7008,20 @@ impl SeatLists {
     }
 
     /// One step of the work on the lists.
+    #[inline(always)]
     fn step(&self) {
         #[cfg(test)]
         self.steps.set(self.steps.get() + 1);
     }
 
+    #[inline(always)]
     fn at(&mut self, at: usize) -> &mut Standing {
         self.step();
         &mut self.standing[at]
     }
 
     /// `behind` comes next after `before`; `None` is the end of the list.
+    #[inline(always)]
     fn join(&mut self, list: SeatList, before: Option<usize>, behind: Option<usize>) {
         match before {
             Some(before) => self.at(before).behind = behind,
@@ -7029,6 +7033,7 @@ impl SeatLists {
         }
     }
 
+    #[inline(always)]
     fn put(
         &mut self,
         seat: Arc<Seat>,
@@ -7049,6 +7054,7 @@ impl SeatLists {
         self.ends(list).len += 1;
     }
 
+    #[inline(always)]
     fn push_back(&mut self, list: SeatList, seat: Arc<Seat>) {
         let last = self.ends(list).last;
         self.put(seat, list, last, None);
@@ -7060,6 +7066,7 @@ impl SeatLists {
     }
 
     /// Take the one with this [`SeatKey::at`] out of its list, if it is in one.
+    #[inline(always)]
     fn take(&mut self, at: usize) -> Option<Arc<Seat>> {
         let place = std::mem::take(self.at(at));
         let seat = place.seat?;

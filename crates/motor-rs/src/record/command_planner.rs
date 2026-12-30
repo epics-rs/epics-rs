@@ -2880,11 +2880,14 @@ impl MotorRecord {
 
     /// Process the motor record (called by EPICS record support).
     pub fn do_process(&mut self) -> ProcessEffects {
-        let event = self.pending_event.take();
-        self.process_event(event)
+        let taken = match self.pending_event.take() {
+            Some(event) => self.take_event(event),
+            None => Taken::Nothing,
+        };
+        self.process_event(taken)
     }
 
-    pub(super) fn process_event(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
+    pub(super) fn process_event(&mut self, taken: Taken) -> ProcessEffects {
         // C: do_work calls enforceMinRetryDeadband every pass.
         self.enforce_min_retry_deadband();
 
@@ -2894,7 +2897,7 @@ impl MotorRecord {
         // same cycle is not dropped. The data callback returns BUSY to OFF
         // (process_exit 1498-1502, `after_outputs`).
         let stup_fired = self.stat.stup == 1 && self.request_get_info();
-        let mut effects = self.do_process_inner(event);
+        let mut effects = self.do_process_inner(taken);
         let asks = |c: &MotorCommand| matches!(c, MotorCommand::Poll);
         let begins = |c: &MotorCommand| c.in_flight() == InFlight::Motion;
         if effects.commands.iter().any(asks) && effects.commands.iter().any(begins) {
@@ -2936,17 +2939,15 @@ impl MotorRecord {
         sent
     }
 
-    fn do_process_inner(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
+    fn do_process_inner(&mut self, taken: Taken) -> ProcessEffects {
         // C process() 1276-1293: what update_values read, or a settle
         // delay's ACK, makes this a CALLBACK_DATA pass whether or not a
         // put processed the record; a put that rode it gets do_work at the
         // callback block's exit (callback_do_work).
-        match &event {
-            Some(MotorEvent::UserWrite(cmd_src)) => self.serve_put(*cmd_src),
-            Some(MotorEvent::DeviceUpdate(status)) => {
-                let awaited = self.internal.in_flight == InFlight::Load
-                    || self.stat.mip.contains(MipFlags::DELAY_ACK);
-                self.process_motor_info(status);
+        match taken {
+            Taken::Put(cmd_src) => self.serve_put(cmd_src),
+            Taken::Status { awaited } => {
+                self.process_motor_info_fields(false);
                 // C 1345: the callback acknowledging a BUSY STUP skips
                 // the motor-stopped branch — it is the GET_INFO
                 // response, not a motion completion. The moving branch
@@ -2965,11 +2966,11 @@ impl MotorRecord {
                 }
                 self.check_completion()
             }
-            Some(MotorEvent::DelayExpired) => {
+            Taken::DelayExpired { with_status } => {
                 // The callback block reads the status before the delay's ACK
                 // (C 1299, 1416).
-                if let Some(status) = self.delay_update.take() {
-                    self.process_motor_info(&status);
+                if with_status {
+                    self.process_motor_info_fields(false);
                     if self.end_answered() {
                         let mut effects = ProcessEffects::default();
                         self.recompute_lvio_during_motion();
@@ -2993,13 +2994,13 @@ impl MotorRecord {
                 }
                 effects
             }
-            None if self.stat.mip.contains(MipFlags::DELAY_ACK) => {
+            Taken::Nothing if self.stat.mip.contains(MipFlags::DELAY_ACK) => {
                 // A DELAY_ACK enters the callback block on any pass (C
                 // 1280), so the pass after the ACK pass ends the wait
                 // whatever processed the record.
                 self.check_completion()
             }
-            None => {
+            Taken::Nothing => {
                 let mut effects = ProcessEffects::default();
                 self.recompute_lvio_during_motion();
                 self.do_work(&mut effects, ProcReason::NothingDone);

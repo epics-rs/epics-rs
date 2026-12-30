@@ -27,6 +27,10 @@ struct Axis {
     dol: LinkRead,
     dol_reads: u32,
     rdbl: Option<f64>,
+    /// RDBL's source reads the record instead.
+    rdbl_of: Option<fn(&MotorRecord) -> f64>,
+    /// What the chain behind RDBL's source puts, once.
+    behind_rdbl: Option<fn(&mut MotorRecord)>,
     /// The last pass showed DMOV 1 and nothing was put since: a client that
     /// waits for its put is answered, so no motion may follow.
     answered: bool,
@@ -74,6 +78,8 @@ impl Axis {
             dol: LinkRead::Failed,
             dol_reads: 0,
             rdbl: None,
+            rdbl_of: None,
+            behind_rdbl: None,
             answered: false,
             common: CommonFields::default(),
         };
@@ -127,8 +133,11 @@ impl Axis {
                 self.dol_reads += 1;
                 self.dol.clone()
             } else {
-                self.rdbl
-                    .map_or(LinkRead::Failed, |v| LinkRead::Value(EpicsValue::Double(v)))
+                if let Some(puts) = self.behind_rdbl.take() {
+                    puts(&mut self.rec);
+                }
+                let rdbl = self.rdbl_of.map(|of| of(&self.rec)).or(self.rdbl);
+                rdbl.map_or(LinkRead::Failed, |v| LinkRead::Value(EpicsValue::Double(v)))
             };
             actions = self.rec.link_read_result(link_field, read);
         }
@@ -579,6 +588,102 @@ fn a_status_with_the_delay_s_end_takes_this_pass_s_rdbl() {
     axis.rdbl = Some(4.0);
     axis.stopped(5.0);
     assert_eq!(axis.rec.pos.rbv, 4.0);
+}
+
+/// C 3658, 3687: a status is in the record when RDBL is read, also when the
+/// settle delay runs out on that pass; what C derives from it is not.
+#[test]
+fn rdbl_s_source_finds_the_status_and_nothing_derived_from_it() {
+    let mut axis = Axis::to_five();
+    encoder(&mut axis);
+    axis.rdbl_of = Some(|rec| f64::from(rec.pos.rmp) * rec.conv.mres);
+    axis.write("DLY", 1.0);
+    axis.set("RTRY", 3);
+    assert_eq!(axis.stopped(4.9), []);
+    let id = axis.rec.next_delay_id - 1;
+    axis.state.lock().unwrap().expired_delay_id = Some(id);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!(axis.rec.pos.rbv, 5.0);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!((axis.rec.pos.rbv, axis.rec.stat.dmov), (5.0, 1));
+
+    axis.rdbl_of = Some(|rec| rec.pos.rbv + 1.0 + 100.0 * f64::from(rec.limits.hls));
+    assert_eq!(axis.report(6.0, false, true), []);
+    assert_eq!((axis.rec.pos.rbv, axis.rec.limits.hls), (6.0, 1));
+}
+
+/// MOVN and DRBV are still the old ones there, so what stands in for them
+/// until a status comes is needed up to the pass.
+#[test]
+fn a_put_from_behind_rdbl_counts_as_one_ahead_of_the_status() {
+    let commands: [(fn(&mut Axis), f64, bool); 3] = [
+        (
+            |axis| {
+                axis.write("VAL", 5.0);
+                assert_eq!(axis.pass(), [Move(5.0)]);
+                axis.write("VAL", 7.0);
+                assert_eq!(axis.pass(), []);
+            },
+            1.0,
+            true,
+        ),
+        (
+            |axis| {
+                axis.set("HOMF", 1);
+                assert_eq!(axis.pass(), [Home]);
+            },
+            1.0,
+            true,
+        ),
+        (
+            |axis| {
+                axis.set("SET", 1);
+                axis.write("DVAL", 3.0);
+                assert_eq!(axis.pass(), [Load(3.0)]);
+            },
+            3.0,
+            false,
+        ),
+    ];
+    let puts: [fn(&mut MotorRecord); 3] = [
+        |rec| rec.put_field("VAL", EpicsValue::Double(9.0)).unwrap(),
+        |rec| {
+            rec.put_field("SET", EpicsValue::Short(1)).unwrap();
+            rec.put_field("OFF", EpicsValue::Double(1.0)).unwrap();
+        },
+        |rec| {
+            let off = rec.pos.off;
+            rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
+            rec.put_field("OFF", EpicsValue::Double(off)).unwrap();
+        },
+    ];
+    for (c, (command, at, moving)) in commands.into_iter().enumerate() {
+        for (p, puts) in puts.into_iter().enumerate() {
+            let run = |behind: bool| {
+                let mut axis = Axis::new();
+                encoder(&mut axis);
+                axis.set("RTRY", 0);
+                command(&mut axis);
+                axis.rdbl = Some(at);
+                axis.answered = false;
+                if behind {
+                    axis.behind_rdbl = Some(puts);
+                } else {
+                    puts(&mut axis.rec);
+                }
+                let mut seen = vec![(axis.callback(at, moving), axis.target())];
+                assert!(axis.behind_rdbl.is_none());
+                axis.answered = false;
+                seen.push((axis.pass(), axis.target()));
+                for at in [5.0, 9.0] {
+                    axis.rdbl = Some(at);
+                    seen.push((axis.stopped(at), axis.target()));
+                }
+                seen
+            };
+            assert_eq!(run(true), run(false), "command {c}, puts {p}");
+        }
+    }
 }
 
 /// C 1999: DOL is read over whatever a put left in VAL.
@@ -8052,6 +8157,28 @@ fn a_new_resolution_put_in_a_comm_alarm_waits_for_its_end() {
     assert_eq!(axis.rec.stat.dmov, 1);
     axis.rec.internal.comm_alarm = false;
     assert_eq!(axis.pass(), [Load(0.0)]);
+}
+
+/// C's build_trans refuses a record with COMM_ALARM in stat or nsta (devMotorAsyn.c:530); a put
+/// passes over the one a refusal alone has left in STAT.
+#[test]
+fn a_put_finds_every_comm_alarm_but_that_of_a_refusal() {
+    for (dead, raised, finds) in [
+        (false, 0, false),
+        (false, COMM_ALARM, true),
+        (true, 0, true),
+    ] {
+        let mut axis = Axis::to_five();
+        let stop = MotorCommand::Stop { acceleration: 1.0 };
+        axis.state.lock().unwrap().commands_refused(vec![stop], 0);
+        axis.moving(3.0);
+        axis.rec.stat.msta.set(MstaFlags::COMM_ERR, dead);
+        axis.common.stat = axis.alarm();
+        assert_eq!(axis.common.stat, COMM_ALARM);
+        axis.common.nsta = raised;
+        axis.put("DHLM", EpicsValue::Double(90.0));
+        assert_eq!(axis.rec.internal.comm_alarm, finds, "{dead} {raised}");
+    }
 }
 
 /// The place is loaded once the port takes it; until then nothing changes.

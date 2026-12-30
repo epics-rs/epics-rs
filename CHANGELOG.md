@@ -295,6 +295,7 @@ Command lines
 - asyn Prologix: the port goes down with its TCP link and is connected again; every transfer failed until a restart. A reply cut off by the close is an error; a part of it was taken for the whole.
 - asyn on Windows: a serial read ends with the bytes that have come; each took its whole timeout.
 - asyn IP server port in UDP mode on Windows: a datagram that came as a read ended by its 200 ms timeout could be lost.
+- CA `BlockingCaServer` on Windows: a search that came as a read ended by its timeout, 10 or 200 ms, could be lost.
 - stream: an I/O Intr record on an IP server port in UDP mode no longer holds the port for good after a datagram; every other request to the port hung, as in C. Nor does a record that is processed or scanned there while nothing comes, and an IOC that ends meanwhile no longer takes 5 s for it.
 - asyn: `asynShowOption` and `asynSetOption` with the key `delay` reach the layer of `asynInterposeDelay`, also on a Prologix or USBTMC port.
 - asyn: at the end of an IOC a driver's shutdown is waited for until it is done, with a message every 8 s; it was left after 5 s. A file plugin's close and autosave's last save are waited for in the same way. Ports end one after the other as before, and one that does not end in its part of the 8 s goes on ending while the next is asked. A driver, file plugin or save that calls `exit` itself is not waited for.
@@ -603,6 +604,7 @@ Command lines
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
 - libcom: `runtime::readiness::WriteHalf::try_write_vectored`, which is `try_write` for several buffers in one write.
 - libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up. `Seen` tells a program that hears of signals in two ways which of them it has been told.
+- libcom: `runtime::socket::DatagramReader`, which reads a datagram socket with a bound on each wait and loses nothing on Windows when a wait ends.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 - libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.

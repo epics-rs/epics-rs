@@ -125,6 +125,125 @@ impl IntoIterator for StructFields {
     }
 }
 
+/// A type or a value whose members have names.
+pub(crate) trait Members: Sized {
+    fn members(&self) -> Option<&[(String, Self)]>;
+}
+
+impl Members for FieldDesc {
+    fn members(&self) -> Option<&[(String, Self)]> {
+        match self {
+            FieldDesc::Structure { fields, .. } => Some(fields),
+            _ => None,
+        }
+    }
+}
+
+impl Members for PvField {
+    fn members(&self) -> Option<&[(String, Self)]> {
+        match self {
+            PvField::Structure(s) => Some(&s.fields),
+            _ => None,
+        }
+    }
+}
+
+/// The bit of `fields[at]`, counted from that of the structure they make up.
+pub(crate) fn member_bit(fields: &[(String, FieldDesc)], at: usize) -> usize {
+    1 + fields[..at]
+        .iter()
+        .map(|(_, d)| d.total_bits())
+        .sum::<usize>()
+}
+
+/// The member of `fields` that has `bit` in its span, `bit` counted as for
+/// [`member_bit`], and the bit counted from the member's own.
+pub(crate) fn member_with_bit(
+    fields: &[(String, FieldDesc)],
+    bit: usize,
+) -> Option<(usize, usize)> {
+    let mut left = bit.checked_sub(1)?;
+    for (at, (_, desc)) in fields.iter().enumerate() {
+        match left.checked_sub(desc.total_bits()) {
+            Some(after) => left = after,
+            None => return Some((at, left)),
+        }
+    }
+    None
+}
+
+/// Text split at its dots, given whole or in pieces, of which an empty one has
+/// no part.
+#[derive(Clone, Copy)]
+pub(crate) struct TextParts<'p> {
+    left: Option<&'p str>,
+    pieces: &'p [&'p str],
+}
+
+impl<'p> TextParts<'p> {
+    pub(crate) fn of(pieces: &'p [&'p str]) -> Self {
+        Self { left: None, pieces }
+    }
+}
+
+impl<'p> Iterator for TextParts<'p> {
+    type Item = &'p str;
+
+    fn next(&mut self) -> Option<&'p str> {
+        while self.left.is_none() {
+            let (piece, rest) = self.pieces.split_first()?;
+            self.left = (!piece.is_empty()).then_some(piece);
+            self.pieces = rest;
+        }
+        let text = self.left.take()?;
+        let Some(dot) = text.bytes().position(|b| b == b'.') else {
+            return Some(text);
+        };
+        self.left = Some(&text[dot + 1..]);
+        Some(&text[..dot])
+    }
+}
+
+/// The member of `fields` that text with the parts `head` and `rest` means. A
+/// name may hold dots itself, so each is tried on as few parts as it can take,
+/// then on more. `on` gets every list of members passed and the position taken
+/// in it, the innermost first.
+pub(crate) fn member_of_text<'a, N: Members>(
+    fields: &'a [(String, N)],
+    head: &str,
+    rest: TextParts<'_>,
+    on: &mut impl FnMut(&'a [(String, N)], usize),
+) -> Option<&'a N> {
+    let mut enter = |at: usize, mut rest: TextParts<'_>| {
+        let child = &fields[at].1;
+        let found = match rest.next() {
+            None => child,
+            Some(head) => member_of_text(child.members()?, head, rest, on)?,
+        };
+        on(fields, at);
+        Some(found)
+    };
+    let whole = fields.iter().position(|(name, _)| name == head);
+    if let Some(found) = whole.and_then(|at| enter(at, rest)) {
+        return Some(found);
+    }
+    let dotted = fields.iter().enumerate().filter_map(|(at, (name, _))| {
+        let mut rest = rest;
+        let mut left = name.strip_prefix(head)?;
+        if left.is_empty() {
+            return None;
+        }
+        while !left.is_empty() {
+            left = left.strip_prefix('.')?.strip_prefix(rest.next()?)?;
+        }
+        Some((name.len(), at, rest))
+    });
+    let mut dotted: Vec<_> = dotted.collect();
+    dotted.sort_by_key(|&(len, at, _)| (len, at));
+    dotted.dedup_by_key(|&mut (len, ..)| len);
+    (dotted.into_iter()).find_map(|(_, at, rest)| enter(at, rest))
+}
+
 impl FieldDesc {
     /// Get the scalar type of a `value` field in a structure.
     pub fn value_scalar_type(&self) -> Option<ScalarType> {
@@ -178,8 +297,10 @@ impl FieldDesc {
     }
 
     /// Resolve a dotted field path (e.g. `"alarm.severity"`) to the bit index
-    /// it occupies in a monitor `BitSet`. Returns `None` if any path segment
-    /// is missing or the root descriptor is not a structure.
+    /// it occupies in a monitor `BitSet`. A member's own name may hold dots;
+    /// where a path can be read more than one way, the most nested reading is
+    /// taken. Returns `None` if any path segment is missing or the root
+    /// descriptor is not a structure.
     pub fn bit_for_path(&self, path: &str) -> Option<usize> {
         self.bit_span_for_path(path).map(|(idx, _)| idx)
     }
@@ -191,10 +312,34 @@ impl FieldDesc {
     /// root's full span.
     pub(crate) fn bit_span_for_path(&self, path: &str) -> Option<(usize, usize)> {
         let names = (!path.is_empty()).then(|| path.split('.'));
-        self.bit_span_of(names.into_iter().flatten())
+        self.bit_span_of(names.into_iter().flatten()).or_else(|| {
+            let (bit, desc) = self.member_of_text(&[path], |_, _| ())?;
+            Some((bit, bit + desc.total_bits()))
+        })
     }
 
-    /// [`Self::bit_span_for_path`] of the member each of `names` leads to.
+    /// The bit and type of the member a dotted path means, given whole or in
+    /// pieces, each of one name or more; `on` as for [`member_of_text`]. This
+    /// is where text becomes names: a name taken out of a type is looked up
+    /// whole, by [`Self::bit_span_of`].
+    pub(crate) fn member_of_text<'a>(
+        &'a self,
+        path: &[&str],
+        mut on: impl FnMut(&'a [(String, FieldDesc)], usize),
+    ) -> Option<(usize, &'a FieldDesc)> {
+        let mut parts = TextParts::of(path);
+        let Some(head) = parts.next() else {
+            return Some((0, self));
+        };
+        let mut bit = 0;
+        let desc = member_of_text(self.members()?, head, parts, &mut |fields, at| {
+            bit += member_bit(fields, at);
+            on(fields, at);
+        })?;
+        Some((bit, desc))
+    }
+
+    /// The bit span of the member `names` lead to, each the whole name of one.
     pub(crate) fn bit_span_of<'a>(
         &self,
         names: impl IntoIterator<Item = &'a str>,

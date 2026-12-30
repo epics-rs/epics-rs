@@ -23,6 +23,7 @@ mod a_closed_client_finishes_its_callbacks;
 mod a_command_is_sent_once;
 mod a_connect_watcher_alone_follows_its_server_restart;
 mod a_cp_pva_link_processes_its_record_once_the_ioc_is_built;
+mod a_dotted_member_name_is_one_member;
 mod a_failed_monitor_ack_keeps_the_queued_updates;
 mod a_filtered_monitor_sends_whole_updates;
 mod a_flooded_monitor_keeps_delivering_beside_a_get;

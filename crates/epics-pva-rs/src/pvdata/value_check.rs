@@ -282,6 +282,9 @@ impl Pairing {
         if i < self.same {
             return Some(i);
         }
+        if self.same == there.len() {
+            return None;
+        }
         let name = &here[i].0;
         let nth = here[self.same..i].iter().filter(|m| m.0 == *name).count();
         (self.same..there.len())

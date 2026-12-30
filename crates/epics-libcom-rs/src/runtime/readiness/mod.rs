@@ -1486,6 +1486,12 @@ impl WriteHalf {
     pub fn try_write(&self, src: &[u8]) -> io::Result<usize> {
         self.inner.try_write(src)
     }
+
+    /// [`Self::try_write`] over `bufs` in order, in one write.
+    pub fn try_write_vectored(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        use std::io::Write;
+        (&*self.inner.stream).write_vectored(bufs)
+    }
 }
 
 impl tokio::io::AsyncRead for ReadyStream {

@@ -20,6 +20,14 @@ pub(crate) trait CircuitWrite: AsyncWrite + Unpin + Send {
     /// and the writer task writes for it.
     #[cfg(feature = "client")]
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+
+    /// [`Self::try_write`] over `bufs` in order, of which it may take less
+    /// than the transport has room for.
+    #[cfg(feature = "client")]
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let first = bufs.iter().find(|buf| !buf.is_empty());
+        self.try_write(first.map_or(&[], |buf| buf))
+    }
 }
 
 /// A pump half parks the waker it is polled with in its one room slot. The
@@ -74,6 +82,11 @@ impl CircuitWrite for tokio::net::tcp::OwnedWriteHalf {
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         tokio::net::tcp::OwnedWriteHalf::try_write(self, buf)
     }
+
+    #[cfg(feature = "client")]
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        tokio::net::tcp::OwnedWriteHalf::try_write_vectored(self, bufs)
+    }
 }
 
 #[cfg(unix)]
@@ -85,6 +98,11 @@ impl CircuitWrite for epics_base_rs::runtime::readiness::WriteHalf {
     #[cfg(feature = "client")]
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         epics_base_rs::runtime::readiness::WriteHalf::try_write(self, buf)
+    }
+
+    #[cfg(feature = "client")]
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        epics_base_rs::runtime::readiness::WriteHalf::try_write_vectored(self, bufs)
     }
 }
 

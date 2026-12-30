@@ -591,6 +591,7 @@ Command lines
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
+- libcom: `runtime::readiness::WriteHalf::try_write_vectored`, which is `try_write` for several buffers in one write.
 - libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up. `Seen` tells a program that hears of signals in two ways which of them it has been told.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
@@ -602,6 +603,7 @@ Command lines
 - stream: the time to read an array of floats no longer grows with the square of its length: 100,000 values in one reply took 15 s.
 - CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
+- pvalink: a put or forward through a PVA link to another IOC takes 1 to 8 % fewer instructions than before, and about 2 writes to the network where it took 4 (3 to 4 on the thread backend). Of puts through 200 links without a pause each takes 3 to 10 % more CPU time, and with real-time priority 18 to 30 % more (3 to 18 % on the thread backend), as more threads wake each other to keep a record's puts and forwards in order. At 10 Hz the CPU time is level.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
 - scaler on a soft port: a put to an input takes 38 % fewer instructions, and a pass of a counting record about 800 more for each input it reads.

@@ -3995,23 +3995,27 @@ pub(super) mod tests {
 
     /// Bind a wildcard responder on `config`, send one unicast-flagged
     /// SEARCH to `dest` on its port out of loopback, then start the
-    /// responder; whether it answered. The send precedes the responder
+    /// responder, which answers it or not. The send precedes the responder
     /// thread, so the groups must be joined by the bind.
     #[cfg(target_os = "linux")]
-    fn answers_search_to(config: PvaServerConfig, dest: Ipv4Addr) -> bool {
+    fn assert_search_to(dest: Ipv4Addr, config: PvaServerConfig, answered: bool) {
         let (socket, lease) = wildcard_search_socket(&config);
         let client = group_client();
         client
             .0
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(if answered {
+                fact_budget::FACT_BUDGET
+            } else {
+                Duration::from_secs(1)
+            }))
             .expect("requester read timeout");
         let codec = PvaCodec { big_endian: false };
         let frame = codec.build_search(3, 9, "dut", [127, 0, 0, 1], client.port(), true);
         client.send(&frame, SocketAddr::from((dest, lease.port)));
         let (server, accept, udp) = start_udp_responder_on(socket, config);
-        let answered = client.0.recv_from(&mut [0u8; 1500]).is_ok();
+        let got = client.0.recv_from(&mut [0u8; 1500]);
         stop_all(&server, accept, udp);
-        answered
+        assert_eq!(got.is_ok(), answered, "{dest}: {got:?}");
     }
 
     /// pvxs joins a beacon group on the collector and listens on it only
@@ -4030,15 +4034,9 @@ pub(super) mod tests {
             interfaces: vec![SocketAddr::from((iface, 0)).into()],
             ..isolated_config()
         };
-        assert!(answers_search_to(config(true, Ipv4Addr::LOCALHOST), group));
-        assert!(!answers_search_to(
-            config(false, Ipv4Addr::LOCALHOST),
-            group
-        ));
-        assert!(answers_search_to(
-            config(true, Ipv4Addr::new(127, 0, 0, 2)),
-            group
-        ));
+        assert_search_to(group, config(true, Ipv4Addr::LOCALHOST), true);
+        assert_search_to(group, config(false, Ipv4Addr::LOCALHOST), false);
+        assert_search_to(group, config(true, Ipv4Addr::new(127, 0, 0, 2)), true);
     }
 
     /// A unicast SEARCH to a local address outside `EPICS_PVAS_INTF_ADDR_LIST`
@@ -4050,8 +4048,8 @@ pub(super) mod tests {
             interfaces: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()],
             ..isolated_config()
         };
-        assert!(answers_search_to(config(), Ipv4Addr::LOCALHOST));
-        assert!(!answers_search_to(config(), Ipv4Addr::new(127, 0, 0, 2)));
+        assert_search_to(Ipv4Addr::LOCALHOST, config(), true);
+        assert_search_to(Ipv4Addr::new(127, 0, 0, 2), config(), false);
     }
 
     /// A requester that sends to the group over loopback, as a forwarding

@@ -1488,6 +1488,7 @@ mod sys {
 #[cfg(exec_backend)]
 mod sys {
     use super::{Ipv4Addr, SearchDatagram, SocketAddr, dislodge_reader, io};
+    use crate::runtime::socket::DatagramReader;
     use crate::runtime::sync::mpsc;
     use crate::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
     use std::net::UdpSocket;
@@ -1627,19 +1628,15 @@ mod sys {
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            // `SO_RCVTIMEO`, fatal — the same call and the same fatality the
-            // blocking PVA server's UDP responder makes
-            // (`server_native::blocking`, `UDP_STOP_TICK`), which runs on the
-            // embedded target. This socket sets no `SO_SNDTIMEO`: a UDP
-            // `send_to` does not block on a peer.
-            socket.set_read_timeout(Some(PUMP_WAKE_INTERVAL))?;
+            // This socket sets no `SO_SNDTIMEO`: a UDP `send_to` does not block
+            // on a peer.
             #[cfg(all(not(epics_embedded_target), any(unix, windows)))]
             crate::net::udp_rx::enable(&socket, socket.local_addr()?.is_ipv6())?;
             let socket = Arc::new(socket);
 
             let (tx, rx) = mpsc::unbounded_channel();
             let stop = Arc::new(AtomicBool::new(false));
-            let pump_socket = Arc::clone(&socket);
+            let reader = DatagramReader::new(Arc::clone(&socket), PUMP_WAKE_INTERVAL)?;
             let pump_stop = Arc::clone(&stop);
             // `epicsThreadStackMedium`, which is what libca asks for
             // (`udpiiu.cpp:129`). Ours does strictly less than C's CAC-UDP —
@@ -1651,7 +1648,7 @@ mod sys {
                 pump_name.to_string(),
                 pump_priority,
                 StackSizeClass::Medium,
-                move || pump(&pump_socket, &pump_stop, &tx),
+                move || pump(&reader, &pump_stop, &tx),
             )?;
 
             Ok(Self::Pump(Pump {
@@ -2091,22 +2088,26 @@ mod sys {
 
     /// Read datagrams until asked to stop or the receiver is gone; a recv
     /// error is reported and the loop goes on, as libca's does.
-    fn pump(socket: &UdpSocket, stop: &AtomicBool, tx: &mpsc::UnboundedSender<Pumped>) {
+    fn pump(
+        reader: &DatagramReader<Arc<UdpSocket>>,
+        stop: &AtomicBool,
+        tx: &mpsc::UnboundedSender<Pumped>,
+    ) {
         let mut buf = vec![0u8; RECV_BUF];
         while !stop.load(Ordering::Acquire) {
-            let received = recv_with_pktinfo(socket, &mut buf);
+            let received = reader.read(|socket| recv_with_pktinfo(socket, &mut buf));
             // A receive that `Drop`'s shutdown dislodged returns an empty read
             // or an address error, neither of which is a datagram.
             if stop.load(Ordering::Acquire) {
                 return;
             }
             match received {
-                Ok((n, src, pktinfo)) => {
+                Ok(None) => continue,
+                Ok(Some((n, src, pktinfo))) => {
                     if tx.send((buf[..n].to_vec(), src, pktinfo)).is_err() {
                         return;
                     }
                 }
-                Err(e) if is_wake_timeout(e.kind()) => continue,
                 // libca `udpiiu.cpp:1090-1120` and C `cast_server.c:171-179`
                 // both keep receiving after a UDP error: an earlier SEARCH
                 // drawing an ICMP port-unreachable surfaces here as
@@ -2150,15 +2151,6 @@ mod sys {
     ) -> io::Result<(usize, SocketAddr, Option<PktInfo>)> {
         let (n, src) = socket.recv_from(buf)?;
         Ok((n, src, None))
-    }
-
-    /// A read-timeout expiry, which is a wake and not an error.
-    ///
-    /// Two kinds because a timed-out socket read reports `EAGAIN` on some
-    /// platforms and `EWOULDBLOCK` on others, and Rust maps them to different
-    /// `ErrorKind`s.
-    fn is_wake_timeout(kind: io::ErrorKind) -> bool {
-        matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
     }
 
     #[cfg(unix)]

@@ -30,9 +30,10 @@ use std::sync::Arc;
 use epics_base_rs::types::PvString;
 
 use crate::proto::BitSet;
+use crate::pvdata::field::{TextParts, member_of_text};
 use crate::pvdata::value_check::{Pairing, structure_matches};
 use crate::pvdata::{
-    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue,
+    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, StructFields, UnionItem, VariantValue,
 };
 
 /// High-level value container.
@@ -361,7 +362,7 @@ impl Value {
         self.lookup_mut_in(&parse_path(path).ok()?)
     }
 
-    fn lookup_mut_in(&mut self, segs: &[PathSeg]) -> Option<&mut PvField> {
+    fn lookup_mut_in(&mut self, segs: &[PathSeg<'_>]) -> Option<&mut PvField> {
         // Clone the Arc so the descriptor cursor is independent of the
         // `&mut self.field` borrow taken below — both are needed at once
         // to select a union arm by its descriptor.
@@ -388,16 +389,16 @@ impl Value {
     fn bit_for_value_path(&self, path: &str) -> Option<usize> {
         let segs = parse_path(path).ok()?;
         let bit = self.bit_of(&segs)?;
-        let dotted = segs.iter().all(|seg| matches!(seg, PathSeg::Field(_)));
+        let dotted = matches!(segs[..], [] | [PathSeg::Members(_)]);
         (dotted || reaches(Cur::Field(&self.field), Some(&self.desc), &segs)).then_some(bit)
     }
 
-    fn bit_of(&self, segs: &[PathSeg]) -> Option<usize> {
-        let names = segs.iter().map_while(|seg| match seg {
-            PathSeg::Field(name) => Some(name.as_str()),
-            _ => None,
-        });
-        self.desc.bit_span_of(names).map(|(bit, _)| bit)
+    fn bit_of(&self, segs: &[PathSeg<'_>]) -> Option<usize> {
+        let run = match segs.first() {
+            Some(PathSeg::Members(run)) => run,
+            _ => "",
+        };
+        self.desc.bit_for_path(run)
     }
 }
 
@@ -576,34 +577,28 @@ impl<'a> Assign<'a, '_> {
 }
 
 /// One parsed segment of a high-level value path.
-enum PathSeg {
-    /// `.name` or a leading bare `name` — a structure member.
-    Field(String),
+enum PathSeg<'p> {
+    /// `.name.name` or a leading bare `name.name`: structure members, one in
+    /// the other. A name may hold dots, so only their type tells them apart.
+    Members(&'p str),
     /// `[index]` — a compound-array element.
     Index(usize),
     /// `->` (bare) or `->member`: what a union or `any` holds, or a member
     /// of the union or of the structure the `any` holds.
-    Deref(Option<String>),
+    Deref(Option<&'p str>),
 }
 
 /// Parse a pvxs-style value path into segments: `.`, `->`, `->member`,
 /// and `[index]`. `<` (parent) is intentionally unsupported — a root
 /// `Value` has no parent handle. A malformed path yields `NoField`.
-fn parse_path(path: &str) -> Result<Vec<PathSeg>, ValueError> {
+fn parse_path(path: &str) -> Result<Vec<PathSeg<'_>>, ValueError> {
     let nofield = || ValueError::NoField(path.into());
     let mut segs = Vec::new();
     let mut rest = path;
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix("->") {
-            let (name, r2) = take_ident(r);
-            segs.push(PathSeg::Deref((!name.is_empty()).then(|| name.to_string())));
-            rest = r2;
-        } else if let Some(r) = rest.strip_prefix('.') {
-            let (name, r2) = take_ident(r);
-            if name.is_empty() {
-                return Err(nofield());
-            }
-            segs.push(PathSeg::Field(name.to_string()));
+            let (name, r2) = take_until(r, &['.', '[']);
+            segs.push(PathSeg::Deref((!name.is_empty()).then_some(name)));
             rest = r2;
         } else if let Some(r) = rest.strip_prefix('[') {
             let end = r.find(']').ok_or_else(nofield)?;
@@ -613,20 +608,20 @@ fn parse_path(path: &str) -> Result<Vec<PathSeg>, ValueError> {
             segs.push(PathSeg::Index(idx));
             rest = &r[end + 1..];
         } else {
-            let (name, r2) = take_ident(rest);
-            if name.is_empty() {
+            let (run, r2) = take_until(rest.strip_prefix('.').unwrap_or(rest), &['[']);
+            if run.split('.').any(str::is_empty) {
                 return Err(nofield());
             }
-            segs.push(PathSeg::Field(name.to_string()));
+            segs.push(PathSeg::Members(run));
             rest = r2;
         }
     }
     Ok(segs)
 }
 
-/// Read an identifier up to the next path delimiter (`.`, `[` or `->`).
-fn take_ident(s: &str) -> (&str, &str) {
-    let end = [s.find(['.', '[']), s.find("->")]
+/// Read up to the next of `ends` or `->`.
+fn take_until<'p>(s: &'p str, ends: &[char]) -> (&'p str, &'p str) {
+    let end = [s.find(ends), s.find("->")]
         .into_iter()
         .flatten()
         .min()
@@ -649,13 +644,13 @@ fn union_arm<'d>(
     selector: i32,
     variant_name: &str,
     dcur: Option<&'d FieldDesc>,
-    member: &Option<String>,
+    member: Option<&str>,
 ) -> Option<Arm<'d>> {
     let selected = usize::try_from(selector).ok();
     let (Some(FieldDesc::Union { variants, .. }) | Some(FieldDesc::UnionArray { variants, .. })) =
         dcur
     else {
-        let named = member.as_ref().is_none_or(|m| m == variant_name);
+        let named = member.is_none_or(|m| m == variant_name);
         return (selected.is_some() && named).then_some(Arm::Selected(None));
     };
     let Some(member) = member else {
@@ -691,10 +686,19 @@ enum Step<'a> {
 
 /// One read-side traversal step, over the value and its type alike, as
 /// [`step_mut`] takes it.
-fn step<'a>(cur: Cur<'a>, dcur: Option<&'a FieldDesc>, seg: &PathSeg) -> Option<Step<'a>> {
-    let member = |s: &'a PvStructure, name: &str| {
-        let child = Cur::Field(s.get_field(name)?);
-        Some(Step::To(child, struct_child_desc(dcur, name)))
+fn step<'a>(cur: Cur<'a>, dcur: Option<&'a FieldDesc>, seg: &PathSeg<'_>) -> Option<Step<'a>> {
+    let members = |s: &'a PvStructure, run| {
+        let mut names = names_in(run, dcur, s)?.into_iter();
+        let (cur, desc) = names.try_fold((Cur::Struct(s), dcur), |(cur, dcur), name| {
+            let (Cur::Field(PvField::Structure(s)) | Cur::Struct(s)) = cur else {
+                return None;
+            };
+            Some((
+                Cur::Field(s.get_field(name)?),
+                struct_child_desc(dcur, name),
+            ))
+        })?;
+        Some(Step::To(cur, desc))
     };
     let union = |selector, variant_name, value, name| {
         Some(match union_arm(selector, variant_name, dcur, name)? {
@@ -703,7 +707,9 @@ fn step<'a>(cur: Cur<'a>, dcur: Option<&'a FieldDesc>, seg: &PathSeg) -> Option<
         })
     };
     match (seg, cur) {
-        (PathSeg::Field(n), Cur::Field(PvField::Structure(s)) | Cur::Struct(s)) => member(s, n),
+        (PathSeg::Members(run), Cur::Field(PvField::Structure(s)) | Cur::Struct(s)) => {
+            members(s, run)
+        }
         (PathSeg::Index(i), Cur::Field(PvField::StructureArray(items))) => {
             Some(Step::To(Cur::Struct(items.get(*i)?.as_ref()?), dcur))
         }
@@ -720,19 +726,19 @@ fn step<'a>(cur: Cur<'a>, dcur: Option<&'a FieldDesc>, seg: &PathSeg) -> Option<
                 variant_name,
                 value,
             }),
-        ) => union(*selector, variant_name, value, m),
-        (PathSeg::Deref(m), Cur::Union(it)) => union(it.selector, &it.variant_name, &it.value, m),
+        ) => union(*selector, variant_name, value, *m),
+        (PathSeg::Deref(m), Cur::Union(it)) => union(it.selector, &it.variant_name, &it.value, *m),
         (PathSeg::Deref(m), Cur::Field(PvField::Variant(v))) => {
-            Some(Step::To(any_member(v, m)?, None))
+            Some(Step::To(any_member(v, *m)?, None))
         }
-        (PathSeg::Deref(m), Cur::Variant(v)) => Some(Step::To(any_member(v, m)?, None)),
+        (PathSeg::Deref(m), Cur::Variant(v)) => Some(Step::To(any_member(v, *m)?, None)),
         _ => None,
     }
 }
 
 /// Whether [`Value::lookup_mut_in`] would get through `segs`. A member it
 /// would select on the way is looked at as the default it would allocate.
-fn reaches(cur: Cur<'_>, dcur: Option<&FieldDesc>, segs: &[PathSeg]) -> bool {
+fn reaches(cur: Cur<'_>, dcur: Option<&FieldDesc>, segs: &[PathSeg<'_>]) -> bool {
     let Some((seg, rest)) = segs.split_first() else {
         return true;
     };
@@ -746,7 +752,7 @@ fn reaches(cur: Cur<'_>, dcur: Option<&FieldDesc>, segs: &[PathSeg]) -> bool {
 /// What `->` leads to in an `any`: the value it holds, or with a name that
 /// member of the structure it holds (pvxs `data.cpp:877-878`, where the name
 /// is left for the structure step).
-fn any_member<'a>(v: &'a VariantValue, member: &Option<String>) -> Option<Cur<'a>> {
+fn any_member<'a>(v: &'a VariantValue, member: Option<&str>) -> Option<Cur<'a>> {
     Some(Cur::Field(match (member, &v.value) {
         (None, held) => held,
         (Some(name), PvField::Structure(s)) => s.get_field(name)?,
@@ -771,16 +777,18 @@ enum CurMut<'a> {
 fn step_mut<'f, 'd>(
     cur: CurMut<'f>,
     dcur: Option<&'d FieldDesc>,
-    seg: &PathSeg,
+    seg: &PathSeg<'_>,
 ) -> Option<(CurMut<'f>, Option<&'d FieldDesc>)> {
     match (seg, cur) {
-        (PathSeg::Field(n), CurMut::Field(PvField::Structure(s))) => {
-            let child = s.get_field_mut(n)?;
-            Some((CurMut::Field(child), struct_child_desc(dcur, n)))
-        }
-        (PathSeg::Field(n), CurMut::Struct(s)) => {
-            let child = s.get_field_mut(n)?;
-            Some((CurMut::Field(child), struct_child_desc(dcur, n)))
+        (PathSeg::Members(run), CurMut::Field(PvField::Structure(s)) | CurMut::Struct(s)) => {
+            let mut names = names_in(run, dcur, s)?.into_iter();
+            names.try_fold((CurMut::Struct(s), dcur), |(cur, dcur), name| {
+                let (CurMut::Field(PvField::Structure(s)) | CurMut::Struct(s)) = cur else {
+                    return None;
+                };
+                let child = CurMut::Field(s.get_field_mut(name)?);
+                Some((child, struct_child_desc(dcur, name)))
+            })
         }
         (PathSeg::Index(i), CurMut::Field(PvField::StructureArray(items))) => {
             // The element's fields live in the StructureArray descriptor,
@@ -801,24 +809,24 @@ fn step_mut<'f, 'd>(
                 variant_name,
                 value,
             }),
-        ) => select_union_member(selector, variant_name, value, dcur, m),
+        ) => select_union_member(selector, variant_name, value, dcur, *m),
         (PathSeg::Deref(m), CurMut::Field(PvField::Variant(v))) => {
-            Some((any_member_mut(v, m)?, None))
+            Some((any_member_mut(v, *m)?, None))
         }
         (PathSeg::Deref(m), CurMut::Union(it)) => select_union_member(
             &mut it.selector,
             &mut it.variant_name,
             &mut it.value,
             dcur,
-            m,
+            *m,
         ),
-        (PathSeg::Deref(m), CurMut::Variant(v)) => Some((any_member_mut(v, m)?, None)),
+        (PathSeg::Deref(m), CurMut::Variant(v)) => Some((any_member_mut(v, *m)?, None)),
         _ => None,
     }
 }
 
 /// Mutable counterpart of [`any_member`].
-fn any_member_mut<'a>(v: &'a mut VariantValue, member: &Option<String>) -> Option<CurMut<'a>> {
+fn any_member_mut<'a>(v: &'a mut VariantValue, member: Option<&str>) -> Option<CurMut<'a>> {
     Some(CurMut::Field(match (member, &mut v.value) {
         (None, held) => held,
         (Some(name), PvField::Structure(s)) => s.get_field_mut(name)?,
@@ -831,13 +839,41 @@ fn any_member_mut<'a>(v: &'a mut VariantValue, member: &Option<String>) -> Optio
 /// the array's `fields`). Returns `None` when the descriptor is absent or
 /// the member is missing.
 fn struct_child_desc<'d>(dcur: Option<&'d FieldDesc>, name: &str) -> Option<&'d FieldDesc> {
+    let mut fields = struct_fields(dcur)?.iter();
+    fields.find(|(n, _)| n == name).map(|(_, d)| d)
+}
+
+fn struct_fields(dcur: Option<&FieldDesc>) -> Option<&StructFields> {
     match dcur {
-        Some(FieldDesc::Structure { fields, .. })
-        | Some(FieldDesc::StructureArray { fields, .. }) => {
-            fields.iter().find(|(n, _)| n == name).map(|(_, d)| d)
+        Some(FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. }) => {
+            Some(fields)
         }
         _ => None,
     }
+}
+
+/// The member names `run` holds: those of the type `dcur` of `s`, or, where
+/// the type is not known, those `s` itself has.
+fn names_in<'p>(run: &'p str, dcur: Option<&FieldDesc>, s: &PvStructure) -> Option<Vec<&'p str>> {
+    fn among<'p, 'a, N>(
+        run: &'p str,
+        fields: &'a [(String, N)],
+        members: &impl Fn(&'a N) -> Option<&'a [(String, N)]>,
+    ) -> Option<Vec<&'p str>> {
+        let mut names = Vec::new();
+        let mut left = run;
+        let run = [run];
+        let mut parts = TextParts::of(&run);
+        member_of_text(fields, parts.next()?, parts, members, &mut |fields, at| {
+            let (outer, name) = left.split_at(left.len() - fields[at].0.len());
+            names.push(name);
+            left = outer.strip_suffix('.').unwrap_or(outer);
+        })?;
+        names.reverse();
+        Some(names)
+    }
+    let typed = struct_fields(dcur).and_then(|fields| among(run, fields, &FieldDesc::members));
+    typed.or_else(|| among(run, &s.fields, &PvField::members))
 }
 
 /// Mutable union dereference / selection — pvxs `traverse(modify=true)`
@@ -858,7 +894,7 @@ fn select_union_member<'f, 'd>(
     variant_name: &mut String,
     value: &'f mut PvField,
     dcur: Option<&'d FieldDesc>,
-    member: &Option<String>,
+    member: Option<&str>,
 ) -> Option<(CurMut<'f>, Option<&'d FieldDesc>)> {
     let desc = match union_arm(*selector, variant_name, dcur, member)? {
         Arm::Selected(desc) => desc,

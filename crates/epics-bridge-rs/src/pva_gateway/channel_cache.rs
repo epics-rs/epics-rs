@@ -49,7 +49,7 @@ use epics_pva_rs::pv_request::PvRequest;
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::source::{ChannelControl, OpError, SourceRead};
 use epics_pva_rs::server_native::{
-    MonitorOutbox, MonitorRing, MonitorUpdate, RawMonitorEvent, SquashTail,
+    Marks, MonitorOutbox, MonitorRing, MonitorUpdate, RawMonitorEvent, SquashTail,
 };
 
 use super::error::{GwError, GwResult};
@@ -840,7 +840,7 @@ impl Fanout {
         if subscribers.any_decoded()
             && let Some(snapshot) = &cycle.snapshot
         {
-            subscribers.post_decoded(decoded_update(snapshot, desc, &changed));
+            subscribers.post_decoded(decoded_update(snapshot, desc, changed));
         }
         drop(state);
         subscribers.post_raw(RawMonitorEvent {
@@ -1088,15 +1088,17 @@ impl<T: SquashTail + Send + 'static> DecodedQueue for Mapped<T> {
 /// The decoded stream's update for the frame just folded into `snapshot`:
 /// the merged value, marked with that frame's own changed leaves, as
 /// pva2pva copies the upstream changedBitSet onto each element
-/// (`moncache.cpp:142,187`). A set root bit is the whole structure, which
-/// has no path: `marked: None`.
+/// (`moncache.cpp:142,187`). A set root bit is the whole structure:
+/// `marked: None`.
 fn decoded_update(
     snapshot: &Snapshot,
-    desc: &FieldDesc,
-    changed: &epics_pva_rs::proto::BitSet,
+    desc: &Arc<FieldDesc>,
+    changed: epics_pva_rs::proto::BitSet,
 ) -> MonitorUpdate {
-    let marked = (!changed.get(0))
-        .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
+    let marked = (!changed.get(0)).then(|| Marks::Bits {
+        desc: desc.clone(),
+        bits: changed.into(),
+    });
     MonitorUpdate {
         value: snapshot.value.clone().into(),
         marked,

@@ -4003,13 +4003,14 @@ mod tests {
         });
         let tmo = Duration::from_millis(500);
         let client = PvaClient::builder().server_addr(addr).timeout(tmo).build();
-        let names = ["MANY:A", "MANY:B", "MANY:C", "MANY:D"];
+        let names: Vec<String> = (0..40).map(|i| format!("MANY:{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let started = std::time::Instant::now();
         let results = client.pvget_many(&names).await;
         let took = started.elapsed();
         assert!(results.iter().all(|r| r.is_err()), "{results:?}");
         assert!(
-            took < tmo * 3,
+            took < tmo * 20,
             "{} GETs took {took:?} against a {tmo:?} timeout",
             names.len()
         );

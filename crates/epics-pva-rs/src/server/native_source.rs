@@ -7015,7 +7015,10 @@ ASG(LOCKED) {
                 .await
                 .expect("an update must post within 2s")
                 .expect("stream open");
-        let marked = update.marked.expect("a record update declares its marks");
+        let marked = update
+            .marked
+            .expect("a record update declares its marks")
+            .into_vec();
 
         assert!(
             marked.iter().any(|m| m == "value"),
@@ -7711,6 +7714,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             property
                 .marked
                 .as_ref()
+                .and_then(|m| m.paths())
                 .is_some_and(|m| m.iter().any(|l| l == "display.units")),
             "the EGU post marks display.units"
         );
@@ -7848,6 +7852,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             value
                 .marked
                 .expect("a record update declares its marks")
+                .into_vec()
                 .iter()
                 .any(|m| m == "value"),
             "the positive control: a marking event still comes through"
@@ -9063,7 +9068,10 @@ ASG(PLAIN) {
                 .await
                 .expect("a DBE_PROPERTY post must reach every monitor")
                 .expect("stream open");
-        let marked = update.marked.expect("a record update declares its marks");
+        let marked = update
+            .marked
+            .expect("a record update declares its marks")
+            .into_vec();
         assert!(
             marked.iter().any(|m| m.starts_with("display.")),
             "a property post marks the getProperties leaves, got {marked:?}"
@@ -9120,7 +9128,8 @@ ASG(PLAIN) {
                         )
                     })
                     .expect("stream open");
-            marked_sets.push(update.marked.expect("a record update declares its marks"));
+            let marked = update.marked.expect("a record update declares its marks");
+            marked_sets.push(marked.into_vec());
         }
 
         assert!(
@@ -10219,7 +10228,8 @@ ASG(PLAIN) {
                         monitor.recv(),
                     );
                     let update = next.await.expect("an update").expect("stream open");
-                    if update.marked.iter().any(|m| m.iter().any(|m| m == "value")) {
+                    let marked = update.marked.as_ref().and_then(|m| m.paths());
+                    if marked.is_some_and(|m| m.iter().any(|m| m == "value")) {
                         break update;
                     }
                 };
@@ -10291,7 +10301,8 @@ ASG(PLAIN) {
             let marks = update
                 .marked
                 .clone()
-                .expect("a record update declares its marks");
+                .expect("a record update declares its marks")
+                .into_vec();
             if !marks.iter().any(|m| m == "value") {
                 // the DBE_PROPERTY subscription's own post — not this test's
                 continue;

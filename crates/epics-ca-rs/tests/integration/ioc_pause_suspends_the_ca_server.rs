@@ -41,16 +41,22 @@ fn search(cid: u32) -> Vec<u8> {
     [version.to_bytes().to_vec(), h.to_bytes().to_vec(), name].concat()
 }
 
-/// The search id a reply datagram answers.
-fn answered(client: &UdpSocket) -> u32 {
+/// The search ids answered until `last` is.
+fn answered(client: &UdpSocket, last: u32) -> Vec<u32> {
     let mut buf = [0u8; 1024];
-    let n = client.recv(&mut buf).expect("a search reply");
-    buf[..n]
-        .chunks(16)
-        .map(|h| CaHeader::from_bytes(h).unwrap())
-        .find(|h| h.cmmd == CA_PROTO_SEARCH)
-        .expect("a SEARCH frame in the reply")
-        .available
+    let mut ids = Vec::new();
+    while !ids.contains(&last) {
+        let n = client.recv(&mut buf).expect("a search reply");
+        let mut reply = &buf[..n];
+        while !reply.is_empty() {
+            let h = CaHeader::from_bytes(reply).unwrap();
+            if h.cmmd == CA_PROTO_SEARCH {
+                ids.push(h.available);
+            }
+            reply = &reply[CaHeader::SIZE + usize::from(h.postsize)..];
+        }
+    }
+    ids
 }
 
 /// Wait until the server has taken what is queued on the sockets `on` lists
@@ -82,12 +88,15 @@ fn pause_suspends(ioc: &mut dyn Ioc, tcp: u16, udp: u16) {
     client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
 
     client.send(&search(1)).unwrap();
-    assert_eq!(answered(&client), 1);
+    assert_eq!(answered(&client, 1), [1]);
     let mut circuit = connect_and_handshake(addr);
     create_channel(&mut circuit, 1, PV);
 
     ioc.pause();
     client.send(&search(2)).unwrap();
+    // The server looks for the pause after it took a datagram. With this one
+    // taken too, it has looked for 2; this one may be answered after the pause.
+    client.send(&search(3)).unwrap();
     until_taken(udp_holders, udp);
     circuit.send(&CaHeader::new(CA_PROTO_ECHO).to_bytes());
     circuit.expect(CA_PROTO_ECHO, "the request read while pausing");
@@ -95,8 +104,12 @@ fn pause_suspends(ioc: &mut dyn Ioc, tcp: u16, udp: u16) {
     let waiting = TcpStream::connect(addr).expect("the port still listens");
 
     ioc.run();
-    client.send(&search(3)).unwrap();
-    assert_eq!(answered(&client), 3, "a search of the pause was answered");
+    client.send(&search(4)).unwrap();
+    let answered = answered(&client, 4);
+    assert!(
+        !answered.contains(&2),
+        "a search of the pause was answered: {answered:?}"
+    );
     Circuit::new(waiting).expect(CA_PROTO_VERSION, "the greeting of the client that waited");
     let mut circuit = connect_and_handshake(addr);
     create_channel(&mut circuit, 1, PV);

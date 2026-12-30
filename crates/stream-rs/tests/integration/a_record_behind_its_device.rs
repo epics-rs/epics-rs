@@ -662,6 +662,43 @@ record(calc, "CYCLES") { field(CALC, "VAL+1") }
     });
 }
 
+/// `PollPeriod = 0` polls again at once, also where the port has no
+/// connection yet.
+#[test]
+fn reads_a_new_connection_without_a_poll_period() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (send, sends) = channel::<&str>();
+        std::thread::spawn(move || {
+            while let Ok((mut device, _)) = listener.accept() {
+                let Ok(line) = sends.recv() else { return };
+                device.write_all(line.as_bytes()).unwrap();
+                let Ok(_) = sends.recv() else { return };
+            }
+        });
+        let records = r#"
+record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
+    field(SCAN, "I/O Intr") }
+"#;
+        let protocol = "ReadTimeout = 100000; PollPeriod = 0; r { in 'E%d'; } p { in 'E%d'; }";
+        let ioc = ioc(protocol, &format!("{RECORDS}{records}"), true, |_| {
+            let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+            let port = ip_port("TCP", &addr);
+            port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+        })
+        .await;
+        for (line, value) in [("E1\n", "1"), ("E2\n", "2"), ("E3\n", "3")] {
+            send.send(line).unwrap();
+            ioc.until("R", value).await;
+            send.send("close").unwrap();
+        }
+    });
+}
+
 /// What comes while the `@init` of a new connection runs is not old, though
 /// the record was behind before.
 #[test]

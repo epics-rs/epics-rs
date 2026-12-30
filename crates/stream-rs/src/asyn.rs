@@ -2508,7 +2508,10 @@ impl Inner {
     fn end_poll(&self, wait: u64) {
         self.waiting(wait, |state| {
             state.look = Look::Empty;
-            self.poll_later(state);
+            // Every other retry C makes with a time of 0 too.
+            if state.io_action != IoAction::AsyncRead || state.reply_timeout_ms != 0 {
+                self.poll_later(state);
+            }
         });
     }
 
@@ -2516,7 +2519,7 @@ impl Inner {
     /// the wait has become another.
     fn poll_later(&self, state: &mut State) {
         match (state.wait, state.io_action) {
-            (Wait::Open(_), IoAction::AsyncRead) if state.reply_timeout_ms != 0 => {
+            (Wait::Open(_), IoAction::AsyncRead) => {
                 self.start_timer(state, secs(state.reply_timeout_ms), Wait::Timed);
             }
             (Wait::Open(Some(due)), IoAction::AsyncReadMore) => {

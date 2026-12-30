@@ -3944,6 +3944,17 @@ fn a_poll_that_failed_is_made_again_a_reply_timeout_later() {
         });
         port.handle.interrupts().notify(octet(b"2\r"));
         assert_eq!(port.read(), read(Success, b"2\r"));
+        // PollPeriod 0 makes it again at once.
+        fails(1, lost);
+        let made = port.reads.load(Ordering::Relaxed);
+        port.listen(0, NEVER_MS);
+        ends();
+        port.listen(0, NEVER_MS);
+        until("a poll without a time", || {
+            port.reads.load(Ordering::Relaxed) > made + 1
+        });
+        port.handle.interrupts().notify(octet(b"3\r"));
+        assert_eq!(port.read(), read(Success, b"3\r"));
     }
     // The poll behind it brings the line, and the next is made at once again.
     let posts = Arc::new(OnceLock::<asyn_rs::port_handle::PortHandle>::new());

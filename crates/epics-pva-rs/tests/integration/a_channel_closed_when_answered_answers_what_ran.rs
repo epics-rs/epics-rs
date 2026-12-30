@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::codec::PvaCodec;
@@ -22,7 +23,7 @@ use epics_pva_rs::server_native::{
     MonitorStream, MonitorUpdate, OpError, PvaServer,
 };
 use fact_budget::FACT_BUDGET;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::interop_helpers_raw_client::{INIT, ORDER, RawClient, message, op_message};
 

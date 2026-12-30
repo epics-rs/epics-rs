@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::runtime::turn;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::RecordName;
-use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::decode::{Frame, PeerRole};
@@ -2610,12 +2610,13 @@ impl HostQueue {
         self.settle_and(line, || {});
     }
 
-    /// [`Self::settle`], and [`Self::release`] with `hand_over`.
-    fn settle_and(
+    /// [`Self::settle`], and [`Self::release`] with `hand_over`, whose result
+    /// it gives back.
+    fn settle_and<R>(
         &self,
         mut line: parking_lot::MutexGuard<'_, WaitingReplies>,
-        hand_over: impl FnOnce(),
-    ) {
+        hand_over: impl FnOnce() -> R,
+    ) -> R {
         if line.hosted == 0 || line.closed {
             line.number_answers(|_, _| true);
         }
@@ -2626,29 +2627,37 @@ impl HostQueue {
         let looks = line.first_is_laid() || line.bars;
         let writers = looks || line.is_writers(Some(line.hosted));
         self.replies.writers.store(writers, Ordering::Relaxed);
-        self.release(line, hand_over);
+        let refused = self.release(line, hand_over);
         if let Some(first) = first {
             first.wake();
         }
         if writers {
             self.replies.writer.wake();
         }
+        refused
     }
 
     /// Give the line up: tell those who post updates where it stands and, if its
     /// first has gone, queue the monitors that were held for that. Nothing else
     /// moves the first, so none stays held behind a reply that is no longer there.
     /// The reply that has just left goes into `rx` by `hand_over`, between the
-    /// two ([`ReplyMarks`]).
-    fn release(&self, line: parking_lot::MutexGuard<'_, WaitingReplies>, hand_over: impl FnOnce()) {
+    /// two ([`ReplyMarks`]); what `hand_over` returns is the caller's to drop,
+    /// once the line is given up: the subscriber of a reply that `rx` refused
+    /// takes the line's lock as it is dropped.
+    fn release<R>(
+        &self,
+        line: parking_lot::MutexGuard<'_, WaitingReplies>,
+        hand_over: impl FnOnce() -> R,
+    ) -> R {
         let first = Some(line.first()).filter(|first| *first != u64::MAX);
         let gone = self.replies.updates.replies.set(line.last, first);
         let hosts = line.hosted > 0;
-        hand_over();
+        let refused = hand_over();
         drop(line);
         if gone && hosts {
             self.let_go();
         }
+        refused
     }
 
     fn close(&self) {
@@ -2721,13 +2730,14 @@ impl ReplyTurn {
     }
 
     /// Give the place up to the reply that `hand_over` puts into `rx`.
-    fn into_rx(mut self, hand_over: impl FnOnce()) {
+    fn into_rx<R>(mut self, hand_over: impl FnOnce() -> R) -> R {
         self.left = Left::Gone;
         let mut line = self.host.replies.waiting.lock();
         let turn = line.take_turn(self.number);
         line.queued += 1;
-        self.host.settle_and(line, hand_over);
+        let refused = self.host.settle_and(line, hand_over);
         drop(turn);
+        refused
     }
 
     fn start_next(&mut self) {
@@ -3210,7 +3220,7 @@ mod chan_table {
         /// requests go nowhere.
         #[cfg(test)]
         pub(super) fn detached(open: ChannelOpen) -> Self {
-            let control = ChannelControl::new(open.sid, tokio::sync::mpsc::unbounded_channel().0);
+            let control = ChannelControl::new(open.sid, super::mpsc::unbounded_channel().0);
             Self::new(open, control)
         }
 
@@ -6572,7 +6582,7 @@ const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 #[derive(Clone)]
 enum TxSink {
     /// The writer's `rx`, whose push wakes the writer.
-    Writer(tokio::sync::mpsc::Sender<Outbound>),
+    Writer(mpsc::Sender<Outbound>),
     /// The [`HostQueue`]: the producer is a subscriber the writer is
     /// polling right now, and the writer takes the frame when that poll
     /// returns.
@@ -6606,13 +6616,8 @@ impl SrvTx {
     fn channel(
         depth: usize,
         tx_limit_bytes: usize,
-    ) -> (
-        Self,
-        tokio::sync::mpsc::Receiver<Outbound>,
-        TxBudget,
-        SubscriberSet,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::channel(depth);
+    ) -> (Self, mpsc::Receiver<Outbound>, TxBudget, SubscriberSet) {
+        let (tx, rx) = mpsc::channel(depth);
         // Shares apart: a reply waiting for its bytes never waits for a monitor
         // waiting for its turn, nor for an answer laid in the line behind it.
         let updates = (tx_limit_bytes / 2).clamp(1, WRITER_COALESCE_BYTES);
@@ -6817,7 +6822,7 @@ impl SrvTx {
     }
 
     /// The sender of `rx`, which a hosted producer has none of.
-    fn rx_sender(&self) -> Option<&tokio::sync::mpsc::Sender<Outbound>> {
+    fn rx_sender(&self) -> Option<&mpsc::Sender<Outbound>> {
         match &self.sink {
             TxSink::Writer(tx) => Some(tx),
             TxSink::Hosted(_) => None,
@@ -6908,10 +6913,7 @@ impl SrvTx {
             _ => None,
         };
         match (slot, body) {
-            (Some(slot), AnswerBody::Encoded(reply)) => {
-                line.queued += 1;
-                slot.send(reply.frame.into(), |queued| Outbound::Reply(queued, None));
-            }
+            (Some(slot), AnswerBody::Encoded(reply)) => slot.send_next(line, reply.frame.into()),
             (_, body) => {
                 let answer = Answer {
                     sid,
@@ -6937,14 +6939,11 @@ impl SrvTx {
         self.send_in_turn(AnswersOf::Channel(sid), frame).await;
     }
 
-    async fn send(
-        &self,
-        buf: impl Into<TxFrame>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+    async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let permit = self
             .reserve(buf.into())
             .await
-            .map_err(tokio::sync::mpsc::error::SendError)?;
+            .map_err(mpsc::error::SendError)?;
         permit.send();
         Ok(())
     }
@@ -8045,8 +8044,8 @@ impl SubscriberSet {
     #[cfg(test)]
     async fn run(
         mut self,
-        mut adopt: tokio::sync::mpsc::UnboundedReceiver<HostedSubscriber>,
-        out: tokio::sync::mpsc::WeakSender<Outbound>,
+        mut adopt: mpsc::UnboundedReceiver<HostedSubscriber>,
+        out: mpsc::WeakSender<Outbound>,
     ) {
         while Arc::strong_count(&self.host) > 1 || self.live() > 0 {
             tokio::select! {
@@ -8113,7 +8112,7 @@ fn poll_unbudgeted<T>(
 /// The writer task's inputs: `rx`, and the MONITOR subscribers it adopted
 /// from `rx`.
 struct WriterQueues {
-    rx: tokio::sync::mpsc::Receiver<Outbound>,
+    rx: mpsc::Receiver<Outbound>,
     subscribers: SubscriberSet,
     answers: AnswerIntake,
     /// The entry taken from `rx` last, until it is in a batch.
@@ -8126,7 +8125,7 @@ struct WriterQueues {
 }
 
 impl WriterQueues {
-    fn new(rx: tokio::sync::mpsc::Receiver<Outbound>, subscribers: SubscriberSet) -> Self {
+    fn new(rx: mpsc::Receiver<Outbound>, subscribers: SubscriberSet) -> Self {
         Self {
             rx,
             answers: AnswerIntake {
@@ -8469,13 +8468,27 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<W
 /// ([`SrvTx::reserve_rx`]). Dropping it unused returns both.
 struct RxSlot<'a> {
     bytes: TxBytes,
-    permit: tokio::sync::mpsc::Permit<'a, Outbound>,
+    permit: mpsc::Permit<'a, Outbound>,
 }
 
 impl RxSlot<'_> {
-    fn send(self, frame: TxFrame, entry: impl FnOnce(Queued) -> Outbound) {
+    /// The entry comes back once the writer is gone.
+    fn send(
+        self,
+        frame: TxFrame,
+        entry: impl FnOnce(Queued) -> Outbound,
+    ) -> Result<(), mpsc::error::SendError<Outbound>> {
         self.permit
-            .send(entry(Queued(frame, FrameHold::Rx(self.bytes))));
+            .send(entry(Queued(frame, FrameHold::Rx(self.bytes))))
+    }
+
+    /// Send the reply that goes next in `line`. The bytes of one that comes back
+    /// wake whoever waits for room, who may take the line where it is woken.
+    fn send_next(self, mut line: parking_lot::MutexGuard<'_, WaitingReplies>, frame: TxFrame) {
+        line.queued += 1;
+        let refused = self.send(frame, |queued| Outbound::Reply(queued, None));
+        drop(line);
+        drop(refused);
     }
 }
 
@@ -8495,7 +8508,7 @@ enum TxSlot<'a> {
 impl TxPermit<'_> {
     fn send(self) {
         match self.slot {
-            TxSlot::Writer(slot) => slot.send(self.frame, Outbound::Frame),
+            TxSlot::Writer(slot) => drop(slot.send(self.frame, Outbound::Frame)),
             TxSlot::Hosted(host, end) => {
                 end.sent.fetch_add(1, Ordering::Relaxed);
                 host.push(end.ioid, self.frame);
@@ -8515,7 +8528,7 @@ struct ReplyPermit<'a> {
 impl ReplyPermit<'_> {
     fn send(self, opens: Option<HostedSubscriber>) {
         let Self { slot, frame, turn } = self;
-        turn.into_rx(|| slot.send(frame.into(), |queued| Outbound::Reply(queued, opens)));
+        let _ = turn.into_rx(|| slot.send(frame.into(), |queued| Outbound::Reply(queued, opens)));
     }
 }
 
@@ -8586,10 +8599,7 @@ impl ChannelTx {
     /// Emit a per-channel frame, charging its length to the channel's
     /// `statTx` first so the report stays exact even if the send races
     /// a writer-task shutdown.
-    async fn send(
-        &self,
-        buf: impl Into<TxFrame>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+    async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.tx.send(buf).await
@@ -9782,7 +9792,7 @@ pub(super) async fn handle_connection_io(
                         )));
                     };
                     if let Some(req) = pending_creates.pop_front() {
-                        permit.send(req);
+                        let _ = permit.send(req);
                     }
                     continue;
                 }
@@ -9843,7 +9853,7 @@ pub(super) async fn handle_connection_io(
                     // Behind a full queue it would prove nothing: what stands
                     // there already asks the peer to take bytes.
                     if let Some(slot) = tx.reserve_rx_now(buf.len()) {
-                        slot.send(buf.into(), Outbound::Frame);
+                        let _ = slot.send(buf.into(), Outbound::Frame);
                     }
                     continue;
                 }
@@ -13355,18 +13365,14 @@ fn test_srv_tx(depth: usize) -> (SrvTx, TestRx) {
 /// frames then queue behind it.
 #[cfg(test)]
 struct TestRx {
-    rx: tokio::sync::mpsc::Receiver<Outbound>,
-    adopt: tokio::sync::mpsc::UnboundedSender<HostedSubscriber>,
+    rx: mpsc::Receiver<Outbound>,
+    adopt: mpsc::UnboundedSender<HostedSubscriber>,
 }
 
 #[cfg(test)]
 impl TestRx {
-    fn new(
-        rx: tokio::sync::mpsc::Receiver<Outbound>,
-        subscribers: SubscriberSet,
-        tx: &SrvTx,
-    ) -> Self {
-        let (adopt, adopted) = tokio::sync::mpsc::unbounded_channel();
+    fn new(rx: mpsc::Receiver<Outbound>, subscribers: SubscriberSet, tx: &SrvTx) -> Self {
+        let (adopt, adopted) = mpsc::unbounded_channel();
         let out = tx.rx_sender().expect("the writer's handle").downgrade();
         crate::test_reactor().spawn(subscribers.run(adopted, out));
         Self { rx, adopt }
@@ -13393,7 +13399,7 @@ impl TestRx {
         Some(self.take(item))
     }
 
-    fn try_recv(&mut self) -> Result<Vec<u8>, tokio::sync::mpsc::error::TryRecvError> {
+    fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
         let item = self.rx.try_recv()?;
         Ok(self.take(item))
     }
@@ -21903,7 +21909,7 @@ mod tests {
         });
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
-        let (cc_tx, mut cc_rx) = tokio::sync::mpsc::channel::<CreateChannelCompletion>(8);
+        let (cc_tx, mut cc_rx) = mpsc::channel::<CreateChannelCompletion>(8);
         let mut channels = ChannelTable::new();
 
         // CREATE_CHANNEL for "dut", dispatched while the connection identity
@@ -21916,7 +21922,7 @@ mod tests {
         let frame = synth_frame(Command::CreateChannel, order, payload);
 
         let alice = cred_ca("alice");
-        let (cc_req_tx, cc_req_rx) = tokio::sync::mpsc::channel::<CreateChannelRequest>(8);
+        let (cc_req_tx, cc_req_rx) = mpsc::channel::<CreateChannelRequest>(8);
         let _resolvers = spawn_create_channel_resolvers(
             &crate::test_reactor(),
             source.clone(),
@@ -29335,6 +29341,62 @@ mod reply_order_tests {
             [true, true],
             "a reply laid in a line that has closed"
         );
+
+        let mut wire = Wire::new(8);
+        let tx = wire.tx.tx.clone();
+        let slot = tx.reserve_rx_now(usize::MAX).expect("an empty queue");
+        wire.queues = Wire::new(1).queues;
+        let (reply, seen) = watch(&wire);
+        let mut room = std::pin::pin!(tx.budget.acquire(1));
+        let mut cx = Context::from_waker(&reply);
+        assert!(room.as_mut().poll(&mut cx).is_pending());
+        slot.send_next(tx.host.replies.waiting.lock(), frame(1).into());
+        assert_eq!(seen(), [true, true], "a reply that finds the writer gone");
+
+        // The writer's end wakes two that wait for a slot, one after the other,
+        // and the reply with the last slot goes between the two.
+        type Goes = fn(ReplyPermit<'static>, &'static SrvTx);
+        let ways: [(&str, Goes); 2] = [
+            ("by its permit", |reply, _| reply.send(None)),
+            (
+                "next in line",
+                |ReplyPermit {
+                     slot,
+                     frame,
+                     turn: _,
+                 },
+                 tx| {
+                    slot.send_next(tx.host.replies.waiting.lock(), frame.into())
+                },
+            ),
+        ];
+        for (way, goes) in ways {
+            let mut wire = Wire::new(1);
+            let tx: &SrvTx = Box::leak(Box::new(wire.tx.tx.clone()));
+            let last = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
+            let last = parking_lot::Mutex::new(Some(last.expect("an empty queue")));
+            let first = Waker::from(Arc::new(Meanwhile(move || {
+                let last = last.lock().take();
+                last.into_iter().for_each(|last| goes(last, tx));
+            })));
+            let (second, seen) = watch(&wire);
+            let _waits = [&first, &second].map(|waker| {
+                let mut waits = Box::pin(tx.reserve_rx(1));
+                assert!(
+                    waits
+                        .as_mut()
+                        .poll(&mut Context::from_waker(waker))
+                        .is_pending()
+                );
+                waits
+            });
+            wire.queues = Wire::new(1).queues;
+            assert_eq!(
+                seen(),
+                [true, true],
+                "a slot of the writer that has gone, {way}"
+            );
+        }
     }
 
     /// The task of the reply 3 has no worker: it is polled no second time.
@@ -33679,7 +33741,7 @@ mod tx_byte_budget_tests {
             queues: WriterQueues::new(rx, subscribers),
         });
         match futures_util::future::poll_immediate(parked.as_mut()).await {
-            Some(Err(tokio::sync::mpsc::error::SendError(frame))) => {
+            Some(Err(mpsc::error::SendError(frame))) => {
                 assert_eq!(frame.len(), 1, "the unsent frame comes back to the caller");
             }
             Some(Ok(())) => panic!("a closed budget must not admit new frames"),
@@ -34032,6 +34094,7 @@ mod hosted_subscriber_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use epics_base_rs::runtime::sync::mpsc;
     use epics_base_rs::runtime::task::{StackSizeClass, spawn_dedicated_thread};
 
     use crate::codec::PvaCodec;
@@ -34244,7 +34307,7 @@ mod hosted_subscriber_tests {
 
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (post, mut posted) = tokio::sync::mpsc::channel::<()>(1);
+        let (post, mut posted) = mpsc::channel::<()>(1);
         let (_abort, ()) = tx
             .send_hosting(1, b"init".to_vec(), |tx| {
                 let task = async move {
@@ -34346,7 +34409,7 @@ mod hosted_subscriber_tests {
 
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (src_tx, mut src) = tokio::sync::mpsc::channel::<()>(1);
+        let (src_tx, mut src) = mpsc::channel::<()>(1);
         let (_abort, ()) = tx
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let task = async move {
@@ -34365,7 +34428,7 @@ mod hosted_subscriber_tests {
         assert_eq!(batch.frames(), [b"i".to_vec()]);
 
         src_tx.try_send(()).expect("the source has room");
-        let (fill_tx, mut fill) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (fill_tx, mut fill) = mpsc::unbounded_channel::<()>();
         for _ in 0..1024 {
             fill_tx.send(()).unwrap();
         }
@@ -34394,7 +34457,7 @@ mod hosted_subscriber_tests {
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
         let (doomed, ()) = tx.send_hosting(1, b"d".to_vec(), |_| (doomed, ())).await;
-        let (go, mut went) = tokio::sync::mpsc::channel::<()>(1);
+        let (go, mut went) = mpsc::channel::<()>(1);
         let (_live, ()) = tx
             .send_hosting(1, b"l".to_vec(), |tx| {
                 let task = async move {
@@ -34486,6 +34549,28 @@ mod hosted_subscriber_tests {
         assert_eq!(longest_rx_run(frame).await, 8);
     }
 
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_refused_with_its_subscriber_leaves_the_line_free() {
+        use super::{AnswersOf, SrvTx, WriterQueues};
+
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(1, 4096);
+        let writer = WriterQueues::new(rx, subscribers);
+        let subscription = Arc::new(());
+        let held = subscription.clone();
+        let (subscriber, ()) = tx.hosted(0, move |tx: SrvTx| {
+            let task = async move {
+                let _held = (tx, held);
+                std::future::pending::<()>().await
+            };
+            (task, ())
+        });
+        let reply = tx.reserve_in_turn(AnswersOf::Op(0), vec![0; 8]).await;
+        let reply = reply.expect("room for the INIT reply");
+        drop(writer);
+        reply.send(Some(subscriber));
+        assert_eq!(Arc::strong_count(&subscription), 1);
+    }
+
     /// A subscriber handed over as the writer ends is dropped, wherever its
     /// INIT reply is by then: not reserved yet, reserved and not stored, or
     /// stored.
@@ -34510,9 +34595,11 @@ mod hosted_subscriber_tests {
                 let end = super::OpEnd(subscriber.hosted.end.0.clone());
                 let slot = tx.reserve_rx_now(0).expect("room for the INIT reply");
                 drop(writer.take());
-                slot.send(Vec::new().into(), |reply| {
+                let sent = slot.send(Vec::new().into(), |reply| {
                     Outbound::Reply(reply, Some(subscriber))
                 });
+                assert!(sent.is_err(), "the writer is gone");
+                drop(sent);
                 end
             } else {
                 if ends_at == "before" {
@@ -34740,7 +34827,7 @@ mod hosted_subscriber_tests {
     /// posts to, counting the GETs, and the PUTs and RPCs, that reach it.
     #[derive(Default)]
     struct Stalls {
-        posts: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<PvField>>>,
+        posts: std::sync::Mutex<Option<mpsc::Sender<PvField>>>,
         gets: std::sync::atomic::AtomicUsize,
         served: std::sync::atomic::AtomicUsize,
     }
@@ -34754,7 +34841,7 @@ mod hosted_subscriber_tests {
 
         /// [`Self::post`], unless the subscription is gone.
         fn post_unless_gone(&self, len: usize) {
-            use tokio::sync::mpsc::error::TrySendError;
+            use mpsc::error::TrySendError;
             let posts = self.posts.lock().unwrap();
             match posts.as_ref().expect("subscribed").try_send(nt_array(len)) {
                 Ok(()) | Err(TrySendError::Closed(_)) => {}
@@ -34817,7 +34904,7 @@ mod hosted_subscriber_tests {
             true
         }
         async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = mpsc::channel(4);
             *self.posts.lock().unwrap() = Some(tx);
             Some(rx.into())
         }
@@ -35779,6 +35866,47 @@ mod hosted_subscriber_tests {
             assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
         }
 
+        /// A source fills its stream while the client reads nothing, and posts
+        /// on as the client reads again: the updates come in the order of the
+        /// posts, and the last one comes. Each is as many doubles as its number.
+        fn a_full_stream_keeps_its_order_and_its_last_update(
+            serve: fn(Arc<Stalls>, PvaServerConfig) -> (Server, TcpStream),
+        ) {
+            use mpsc::error::TrySendError;
+            let mut stuck = Stuck::new(serve);
+            stuck
+                .stream
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .unwrap();
+            let posts = stuck.source.posts.lock().unwrap().clone();
+            let posts = posts.expect("subscribed");
+            let full = (1..4096)
+                .find(|&n| matches!(posts.try_send(nt_array(n)), Err(TrySendError::Full(_))))
+                .expect("the stream fills");
+            let last = full + 100;
+            let poster = std::thread::spawn(move || {
+                for n in full..=last {
+                    posts.blocking_send(nt_array(n)).expect("subscribed");
+                }
+            });
+            let mut body = vec![0u8; std::mem::take(&mut stuck.rest)];
+            stuck
+                .stream
+                .read_exact(&mut body)
+                .expect("the stuck update");
+            let mut seen = vec![0];
+            while !seen.contains(&last) {
+                let (hdr, body) = read_frame(&mut stuck.stream);
+                if hdr.command == Command::Monitor.code() && !hdr.flags.is_control() {
+                    // Beside its doubles an update has 9 to 14 bytes.
+                    seen.push((body.len() - 9) / 8);
+                }
+            }
+            assert!(seen.is_sorted_by(|a, b| a < b), "{seen:?}");
+            assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
+            poster.join().expect("every post is taken");
+        }
+
         /// Each way a client ends or pauses a monitor, whether it is the
         /// latter, and the reply of its own it gets.
         fn ends() -> [(
@@ -35945,6 +36073,24 @@ mod hosted_subscriber_tests {
         #[test]
         fn every_end_is_answered_past_a_stuck_writer_on_the_reactor_driver() {
             every_end_is_answered_past_a_stuck_writer(reactor_serve);
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_full_stream_keeps_its_order_and_its_last_update_on_the_tokio_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(tokio_serve);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_full_stream_keeps_its_order_and_its_last_update_on_the_reactor_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(reactor_serve);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_full_stream_keeps_its_order_and_its_last_update_on_the_blocking_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(blocking_serve);
         }
 
         #[cfg(tokio_backend)]

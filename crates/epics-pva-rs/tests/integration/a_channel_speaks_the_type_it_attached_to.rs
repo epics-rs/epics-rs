@@ -207,7 +207,7 @@ impl ChannelSource for Changing {
 async fn monitored<S: ChannelSource + 'static>(source: Arc<S>, n: usize) -> Vec<ScalarValue> {
     let server = PvaServer::isolated(source).expect("isolated server");
     let client = server.client_config();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let monitor = client.pvmonitor_events(PV, None, MonitorEventMask::default(), move |event| {
         if let MonitorEvent::Data { value, .. } = event {
             let _ = tx.send(value_of(&value));
@@ -313,7 +313,7 @@ impl ChannelSource for IntForDouble {
         _: ChannelContext,
         _: MonitorOptions,
     ) -> MonitorOpen<MonitorUpdate> {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
         tx.try_send(nt(ScalarValue::Int(2)).1.into()).expect("post");
         tokio::spawn(async move { tx.closed().await });
         Ok(Some(SubscriptionSeed {
@@ -342,7 +342,7 @@ async fn a_running_monitor_follows_a_changed_type() {
             let source = Arc::new(Changing::new(During::Running, how));
             let server = PvaServer::isolated(source.clone()).expect("isolated server");
             let client = server.client_config();
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let monitor =
                 client.pvmonitor_events(PV, None, MonitorEventMask::default(), move |event| {
                     if let MonitorEvent::Data { value, .. } = event {

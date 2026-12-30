@@ -29,7 +29,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use epics_pva_rs::codec::PvaCodec;
 use epics_pva_rs::proto::{ByteOrder, Command, ControlCommand, PvaHeader};

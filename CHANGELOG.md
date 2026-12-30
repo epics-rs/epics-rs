@@ -138,6 +138,7 @@ Command lines
 - Database: `ProcessAction` also gains `DbPutFields`.
 - Database: `ProcessAction::WriteDbLinkOrReturn` has no `pact` and `ReturnPact` is gone: a refused write always ends the cycle.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
+- Database: a device given to `register_device_support` serves only the record type it is registered for; it served every type with a choice of that name, and of two registered under one name the last served both. Register it for each type.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.55.1 or later: `cargo update -p tokio`. Its `full` no longer switches `parking_lot` on, and neither do we: a CA or PVA client takes 0.6 to 2.0 % more instructions per operation, a CA server 0.6 to 2.6 % fewer. An application that wants the former locks names tokio's feature `parking_lot`, which needs Rust 1.95.

@@ -53,11 +53,12 @@ use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
 use super::accepted::TxLimit;
 use super::config::PvaServerConfig;
+use super::kept_search::Kept;
 use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::op_stream::OpStream;
 use super::search::Claims;
-use super::search_engine::Transports;
+use super::search_engine::{Transport, Transports};
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, OwedPut,
@@ -9227,6 +9228,7 @@ pub(super) async fn handle_connection_io(
         table: ChannelTable::new(),
         peer,
     };
+    let searches = CircuitSearches::new(claims, peer);
     // Receiver on the server-wide channel invalidator. A source publishes a
     // batch of PV names that must be force-disconnected out of band (PVA
     // gateway operator `:drop`/`:flush`); the read-loop arm below
@@ -10020,8 +10022,7 @@ pub(super) async fn handle_connection_io(
                     // had no arm here and the frame fell through to
                     // the silent default — the redirector hung waiting
                     // for SEARCH_RESPONSE.
-                    handle_tcp_search(&claims, &frame, &tx, &config, peer, tcp_port, &reactor)
-                        .await?;
+                    handle_tcp_search(&searches, &frame, &tx, &config, tcp_port, &reactor).await?;
                 }
                 Some(Command::DestroyRequest) => {
                     handle_destroy_request(&frame, &mut channels, &tx.host).await?;
@@ -11100,6 +11101,21 @@ async fn handle_destroy_request(
     Ok(())
 }
 
+/// What a circuit's SEARCHes are decided with, and what they left open; all of
+/// it ends with the circuit.
+struct CircuitSearches {
+    claims: Arc<Claims>,
+    kept: Kept,
+    peer: SocketAddr,
+}
+
+impl CircuitSearches {
+    fn new(claims: Arc<Claims>, peer: SocketAddr) -> Self {
+        let kept = Kept::default();
+        Self { claims, kept, peer }
+    }
+}
+
 /// handle `Command::Search` arriving on an established
 /// TCP virtual circuit. pvxs `serverchan.cpp:173-255` accepts this
 /// path so a client configured with `EPICS_PVA_NAME_SERVERS=<srv>`
@@ -11108,11 +11124,10 @@ async fn handle_destroy_request(
 /// SEARCH_RESPONSE goes back on the same TCP connection (server-
 /// direction bit set).
 async fn handle_tcp_search(
-    claims: &Claims,
+    searches: &CircuitSearches,
     frame: &Frame,
     tx: &SrvTx,
     config: &PvaServerConfig,
-    peer: SocketAddr,
     tcp_port: u16,
     reactor: &epics_base_rs::runtime::task::Reactor,
 ) -> PvaResult<()> {
@@ -11151,20 +11166,28 @@ async fn handle_tcp_search(
     let transport = transports
         .answer(&req.protocols)
         .unwrap_or(transports.announced());
-    let matched = claims.of(&req, peer, reactor);
+    let CircuitSearches { claims, kept, peer } = searches;
+    let (matched, open) = claims.decide(&req, *peer, reactor);
+    let waiting = kept.keep(claims, reactor, *peer, &req, open);
+    let (guid, seq, order) = (config.guid, req.seq, req.byte_order);
+    let response = move |cids: &[u32]| {
+        let Transport { protocol, port } = transport;
+        super::search::build_search_response_proto(guid, seq, port, cids, order, protocol)
+    };
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.
     if !matched.is_empty() || req.must_reply {
-        let response = super::search::build_search_response_proto(
-            config.guid,
-            req.seq,
-            transport.port,
-            &matched,
-            req.byte_order,
-            transport.protocol,
-        );
-        let _ = tx.send(response).await;
+        let _ = tx.send(response(&matched)).await;
+    }
+    if let Some(waiting) = waiting {
+        let tx = tx.clone();
+        reactor.spawn(waiting.answered(move |cids| {
+            let (tx, response) = (tx.clone(), response(&cids));
+            async move {
+                let _ = tx.send(response).await;
+            }
+        }));
     }
     Ok(())
 }
@@ -19852,7 +19875,7 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
-        let claims = Claims::new(source);
+        let claims = Arc::new(Claims::new(source));
         // Plaintext TCP server: tls = None, so `protocol` == "tcp", while
         // the SEARCH below advertises only "tls".
         let config = PvaServerConfig::default();
@@ -19861,17 +19884,17 @@ mod tests {
             "this regression targets the tcp circuit"
         );
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let searches = CircuitSearches::new(claims, peer);
 
         // --- (a) no MustReply: the real match alone must produce a reply. ---
         let body = build_search_body(order, 7, 0x00, &["tls"], &[(42, "MY:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -19896,11 +19919,10 @@ mod tests {
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -19936,19 +19958,19 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
-        let claims = Claims::new(source);
+        let claims = Arc::new(Claims::new(source));
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let searches = CircuitSearches::new(claims, peer);
 
         let body = build_search_body(order, 11, 0x00, &["tls"], &[(50, "OTHER:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -19969,9 +19991,10 @@ mod tests {
 
         let order = ByteOrder::Little;
         let source = Arc::new(HeldSource::default());
-        let claims = Claims::new(source.clone());
+        let claims = Arc::new(Claims::new(source.clone()));
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let searches = CircuitSearches::new(claims, peer);
         let (tx, mut rx) = test_srv_tx(8);
         let search = |cids: &[(u32, &str)]| {
             synth_frame(
@@ -19988,11 +20011,10 @@ mod tests {
 
         let frame = search(&[(50, "HOLD:X"), (51, "A")]);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -20003,11 +20025,10 @@ mod tests {
         source.release.send_replace(true);
         let frame = search(&[(50, "HOLD:X")]);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -20015,6 +20036,154 @@ mod tests {
         .unwrap();
         assert_eq!(claimed(), Some(vec![50]));
         assert_eq!(source.asks(b"HOLD:X"), 2);
+    }
+
+    /// The CIDs of a SEARCH stand for its names while its answer waits for
+    /// room, so what they stood for before is not answered then.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_waiting_to_answer_has_ended_the_earlier_questions() {
+        let source = Arc::new(crate::server_native::search::held::HeldSource::default());
+        let claims = Arc::new(Claims::new(source.clone()));
+        let searches = CircuitSearches::new(claims, "127.0.0.1:34567".parse().unwrap());
+        let config = PvaServerConfig::default();
+        let reactor = crate::test_reactor();
+        let (tx, _rx) = test_srv_tx(1);
+        let search = |names| {
+            let body = build_search_body(ByteOrder::Little, 3, 0x00, &["tcp"], names);
+            synth_frame(Command::Search, ByteOrder::Little, body)
+        };
+
+        let frame = search(&[(1, "A"), (2, "LATER:X")]);
+        let first = handle_tcp_search(&searches, &frame, &tx, &config, 5075, &reactor);
+        first.await.unwrap();
+        assert_eq!(searches.kept.len(), 1);
+
+        source.looked_up(&["LATER:NOT_HERE"], false);
+        let frame = search(&[(1, "A"), (2, "LATER:NOT_HERE")]);
+        let second = handle_tcp_search(&searches, &frame, &tx, &config, 5075, &reactor);
+        let mut second = std::pin::pin!(second);
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(searches.kept.len(), 0);
+    }
+
+    /// A circuit over [`handle_connection_io`], and the claims it asks.
+    struct Circuit {
+        source: Arc<crate::server_native::search::held::HeldSource>,
+        claims: Arc<Claims>,
+        client: tokio::io::DuplexStream,
+        rx: FrameRx,
+        conn: epics_base_rs::runtime::task::TaskHandle<PvaResult<()>>,
+    }
+
+    impl Circuit {
+        fn open() -> Self {
+            let source = Arc::new(crate::server_native::search::held::HeldSource::default());
+            let claims = Arc::new(Claims::new(source.clone()));
+            let init = ConnInit {
+                peer_entry: crate::server_native::peers::PeerEntry::new(false),
+                x509_identity: None,
+                channel_invalidator: ChannelInvalidator::new(),
+                tx_limit: TxLimit::without_socket(),
+                writer_reactor: crate::test_reactor(),
+                liveness_clock: LivenessClock::System,
+                tcp_port: 5075,
+                claims: claims.clone(),
+            };
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let (reader, writer) = tokio::io::split(server);
+            let conn = crate::test_reactor().spawn(handle_connection_io(
+                crate::test_reactor(),
+                source.clone(),
+                Box::new(reader),
+                Box::new(writer),
+                "127.0.0.1:34567".parse().unwrap(),
+                PvaServerConfig::default(),
+                init,
+            ));
+            Self {
+                source,
+                claims,
+                client,
+                rx: FrameRx::new(PeerRole::Client, None),
+                conn,
+            }
+        }
+
+        async fn send(&mut self, command: Command, payload: Vec<u8>) {
+            use tokio::io::AsyncWriteExt;
+            let frame = synth_frame(command, ByteOrder::Little, payload);
+            let mut raw = Vec::new();
+            frame.header.write_into(&mut raw);
+            raw.extend_from_slice(&frame.payload);
+            self.client.write_all(&raw).await.unwrap();
+        }
+
+        async fn search(&mut self, names: &[(u32, &str)]) {
+            let body = build_search_body(ByteOrder::Little, 3, 0x00, &["tcp"], names);
+            self.send(Command::Search, body).await;
+        }
+
+        /// The next answer to a SEARCH or an ECHO, as the CIDs or none.
+        async fn next(&mut self) -> Option<Vec<u32>> {
+            loop {
+                while let Some(frame) = self.rx.next_frame().unwrap() {
+                    if frame.header.flags.is_control() {
+                        continue;
+                    }
+                    match Command::from_code(frame.header.command) {
+                        Some(Command::Echo) => return None,
+                        Some(Command::SearchResponse) => {
+                            let response = crate::decode::decode_search_response(&frame);
+                            return Some(response.unwrap().cids);
+                        }
+                        _ => {}
+                    }
+                }
+                let read = self.rx.read_from(&mut self.client);
+                let read =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, read).await;
+                read.expect("no answer came").unwrap().expect("open");
+            }
+        }
+
+        async fn room_is_whole(&self) {
+            self.claims.room.is_whole().await;
+        }
+    }
+
+    /// A name its source finds later is answered on the circuit that asked,
+    /// which goes on being served until then.
+    #[epics_macros_rs::epics_test]
+    async fn a_circuit_is_answered_when_the_name_is_found() {
+        let mut circuit = Circuit::open();
+        circuit.search(&[(50, "LATER:X"), (51, "A")]).await;
+        assert_eq!(circuit.next().await, Some(vec![51]));
+        circuit.send(Command::Echo, Vec::new()).await;
+        assert_eq!(circuit.next().await, None);
+        circuit.source.looked_up(&["LATER:X"], true);
+        assert_eq!(circuit.next().await, Some(vec![50]));
+        circuit.room_is_whole().await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuit_leaves_no_question() {
+        let mut circuit = Circuit::open();
+        circuit.search(&[(50, "LATER:X"), (51, "A")]).await;
+        assert_eq!(circuit.next().await, Some(vec![51]));
+        let room = super::super::search_room::PLACES;
+        assert_eq!(circuit.claims.room.free(), room - 1);
+        drop(std::mem::replace(
+            &mut circuit.client,
+            tokio::io::duplex(1).0,
+        ));
+        let ended =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, &mut circuit.conn)
+                .await;
+        let ended = ended.expect("the circuit ends").unwrap();
+        assert!(ended.is_err(), "the client closed it");
+        circuit.source.looked_up(&["LATER:X"], true);
+        circuit.room_is_whole().await;
+        assert_eq!(circuit.source.asks(b"LATER:X"), 1);
     }
 
     #[test]

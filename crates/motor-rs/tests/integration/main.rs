@@ -8,6 +8,7 @@ mod common;
 mod passes;
 
 mod a_controller_says_goodbye_over_its_ip_port;
+mod a_link_s_source_reads_this_pass_s_status;
 mod a_load_of_a_new_resolution;
 mod a_poller_never_waits_for_a_record;
 mod a_put_of_out_moves_the_lock_set;

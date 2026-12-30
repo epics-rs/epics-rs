@@ -103,6 +103,7 @@ mod stopped_client;
 // holds no socket either — [`udp`] is the async caller, the blocking RTEMS
 // responder is the other.
 pub mod search_engine;
+mod search_room;
 pub mod search_work;
 // The native drivers bound and served on their own threads: the one exec
 // serving path, for `realtime-pva-ioc` and the IOC runners alike.

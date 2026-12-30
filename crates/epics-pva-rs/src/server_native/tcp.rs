@@ -28997,6 +28997,51 @@ mod reply_order_tests {
         assert!(room.as_mut().poll(&mut cx).is_pending());
         slot.send_next(tx.host.replies.waiting.lock(), frame(1).into());
         assert_eq!(seen(), [true, true], "a reply that finds the writer gone");
+
+        // The writer's end wakes two that wait for a slot, one after the other,
+        // and the reply with the last slot goes between the two.
+        type Goes = fn(ReplyPermit<'static>, &'static SrvTx);
+        let ways: [(&str, Goes); 2] = [
+            ("by its permit", |reply, _| reply.send(None)),
+            (
+                "next in line",
+                |ReplyPermit {
+                     slot,
+                     frame,
+                     turn: _,
+                 },
+                 tx| {
+                    slot.send_next(tx.host.replies.waiting.lock(), frame.into())
+                },
+            ),
+        ];
+        for (way, goes) in ways {
+            let mut wire = Wire::new(1);
+            let tx: &SrvTx = Box::leak(Box::new(wire.tx.tx.clone()));
+            let last = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
+            let last = parking_lot::Mutex::new(Some(last.expect("an empty queue")));
+            let first = Waker::from(Arc::new(Meanwhile(move || {
+                let last = last.lock().take();
+                last.into_iter().for_each(|last| goes(last, tx));
+            })));
+            let (second, seen) = watch(&wire);
+            let _waits = [&first, &second].map(|waker| {
+                let mut waits = Box::pin(tx.reserve_rx(1));
+                assert!(
+                    waits
+                        .as_mut()
+                        .poll(&mut Context::from_waker(waker))
+                        .is_pending()
+                );
+                waits
+            });
+            wire.queues = Wire::new(1).queues;
+            assert_eq!(
+                seen(),
+                [true, true],
+                "a slot of the writer that has gone, {way}"
+            );
+        }
     }
 
     /// The task of the reply 3 has no worker: it is polled no second time.

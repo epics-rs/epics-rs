@@ -102,7 +102,6 @@ use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
 use super::tcp::{ConnInit, handle_connection_io};
 use crate::error::PvaResult;
-use crate::liveness_clock::LivenessClock;
 
 /// The live connections — see the module doc's invariant.
 ///
@@ -563,7 +562,7 @@ impl ReactorPvaServer {
             channel_invalidator: self.channel_invalidator.clone(),
             tx_limit,
             writer_reactor: self.writer_reactor(reactor),
-            liveness_clock: LivenessClock::System,
+            liveness_clock: config.liveness_clock(),
             tcp_port,
             claims: self.claims.clone(),
         };

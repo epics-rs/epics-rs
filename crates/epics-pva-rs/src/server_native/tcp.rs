@@ -34610,22 +34610,26 @@ mod hosted_subscriber_tests {
         }
 
         /// A peer that went silent is reaped with the loop parked on its
-        /// sources: only the idle timer's question wakes it before the 15 s
-        /// heartbeat or deadline tick would.
+        /// sources: only the idle timer's question wakes it, as the clock
+        /// reaches no heartbeat or deadline tick.
         fn a_silent_peer_is_reaped_from_a_parked_loop(
             serve: fn(Arc<LoopDut>, PvaServerConfig) -> (Server, TcpStream),
             live: fn(&Server) -> usize,
         ) {
+            const IDLE: Duration = Duration::from_secs(1);
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
             let config = PvaServerConfig {
-                idle_timeout: Duration::from_secs(1),
+                idle_timeout: IDLE,
+                liveness_clock: crate::liveness_clock::LivenessClock::Manual(clock.clone()),
                 ..isolated_config()
             };
-            let start = std::time::Instant::now();
             let (server, mut stream) = serve(Arc::default(), config);
             create_channel(&mut stream);
+            clock.wait_at_rest();
             assert_eq!(live(&server), 1);
+            clock.advance(IDLE);
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_after(start, fact_budget::FACT_BUDGET);
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while live(&server) != 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -34633,13 +34637,6 @@ mod hosted_subscriber_tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // The first heartbeat tick, which would find the silence without
-            // the question, comes a full period after `start`.
-            assert!(
-                start.elapsed() < crate::server_native::tcp::SERVER_ECHO_PERIOD.get(),
-                "reaped after {:?}: by a tick, not the idle timer",
-                start.elapsed()
-            );
         }
 
         /// A server stopped with a channel open closes it with its source's

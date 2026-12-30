@@ -184,7 +184,6 @@ use super::tcp::{ConnInit, handle_connection_io};
 use crate::config::Endpoint;
 use crate::config::env::IgnoreList;
 use crate::error::{PvaError, PvaResult};
-use crate::liveness_clock::LivenessClock;
 use crate::udp_collector::{Dests, Family, SearchListener, UdpManager};
 
 /// The EPICS priority every PVA server thread runs at.
@@ -1052,7 +1051,7 @@ impl BlockingPvaServer {
             channel_invalidator: invalidator,
             tx_limit: set_options(&stream),
             writer_reactor: self.writer_reactor(reactor),
-            liveness_clock: LivenessClock::System,
+            liveness_clock: config.liveness_clock(),
             tcp_port,
             claims: self.claims.clone(),
         };
@@ -1210,6 +1209,7 @@ pub(super) fn handle_udp_search_blocking<'r>(
 pub(super) mod tests {
     use super::*;
     use crate::codec::PvaCodec;
+    use crate::liveness_clock::LivenessClock;
     use crate::proto::{
         ByteOrder, Command, PvaHeader, ReadExt, WriteExt, encode_string_into, ip_from_bytes,
         ip_to_bytes,

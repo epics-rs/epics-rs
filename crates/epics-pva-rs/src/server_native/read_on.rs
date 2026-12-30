@@ -24,11 +24,14 @@ use crate::server_native::source::{
     AccessChecked, ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, DynSource,
     MonitorStream, OpError, PutSink,
 };
-use crate::server_native::tcp::{LOOP_REPLIES_BYTES, LOOP_REPLY_COST};
+use crate::server_native::tcp::{
+    CREATE_CHANNEL_QUEUE_DEPTH, CREATE_CHANNEL_RESOLVE_CONCURRENCY, LOOP_REPLIES_BYTES,
+    LOOP_REPLY_COST,
+};
 use crate::server_native::{SharedPV, SharedSource};
 
-/// Of the array "large": its replies are more than both sockets take of a
-/// client that reads nothing, and than the connection's send budget.
+/// Of the array "large": each of its replies is more than the connection's send
+/// budget. The sockets of a client that reads nothing may still take one whole.
 const WIDTH: usize = 16_000;
 
 fn array_desc() -> FieldDesc {
@@ -233,7 +236,8 @@ struct Wide {
     /// read loop may still answer what it has got.
     until: OnceLock<Instant>,
     put: parking_lot::Mutex<Sender<()>>,
-    closed: parking_lot::Mutex<Sender<()>>,
+    peers: OnceLock<Arc<PeerRegistry>>,
+    closed: parking_lot::Mutex<Sender<u64>>,
 }
 
 fn wide_desc() -> FieldDesc {
@@ -252,14 +256,16 @@ fn wide_desc() -> FieldDesc {
 }
 
 impl Wide {
-    /// It, its PUTs and the ends of the channels to "wide".
-    fn new() -> (Arc<Self>, Receiver<()>, Receiver<()>) {
+    /// It, its PUTs and, as a channel to "wide" ends, the bytes that the writer of
+    /// the one peer has got rid of.
+    fn new() -> (Arc<Self>, Receiver<()>, Receiver<u64>) {
         let ((put, puts), (closed, over)) = (channel(), channel());
         let source = Self {
             opened: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             until: OnceLock::new(),
             put: parking_lot::Mutex::new(put),
+            peers: OnceLock::new(),
             closed: parking_lot::Mutex::new(closed),
         };
         (Arc::new(source), puts, over)
@@ -334,7 +340,9 @@ impl ChannelSource for Wide {
     }
     fn notify_channel_close(&self, name: &[u8], _: &ChannelContext, _: &ChannelControl) {
         if name == b"wide" {
-            let _ = self.closed.lock().send(());
+            let peers = self.peers.get().map(|peers| peers.snapshot());
+            let written = peers.map_or(0, |peers| peers[0].1.bytes_out);
+            let _ = self.closed.lock().send(written);
         }
     }
 }
@@ -440,7 +448,7 @@ fn a_reply_leaves_after_those_that_wait<S>(
         TYPES.for_each(|ioid| client.send(&codec.build_get_field(wide, ioid, "")));
         put(&mut client, PUTS[0]);
         assert_eq!(told(client.next()), (Command::Get.code(), 1, true));
-        // The first of them are being written, and the writer's queue is empty.
+        // The writer has taken the first of them, and its queue is empty.
         client.stream.peek(&mut [0]).expect("a type");
         let (request, reply) = match asked {
             Asked::GetInit => (
@@ -477,42 +485,32 @@ fn a_reply_leaves_after_those_that_wait<S>(
     }
 }
 
-impl Client {
-    /// Let the server stand in writing to this client, which reads no more: one
-    /// reply of "large" may just fit into the buffers of both sockets.
-    fn stop_behind(&mut self, large: u32, source: &Wide) {
-        let (codec, req) = (PvaCodec::new(), build_pv_request_value_only(false));
-        for ioid in [2, 3] {
-            self.send(&codec.build_get_init(large, ioid, &req));
-            assert!(told(self.next()).2);
-        }
-        source.until.set(deadline_from_now(STALL)).expect("once");
-        for ioid in [2, 3] {
-            self.send(&codec.build_get(large, ioid));
-        }
-        self.stream.peek(&mut [0]).expect("a reply");
-    }
+/// The most replies of `size` bytes that a client which reads nothing can have
+/// asked for: those among the `written` bytes, which the sockets and the pump of
+/// the blocking driver have taken, those in the room, and the one that waits.
+fn most_asked_for(written: u64, size: usize) -> usize {
+    written as usize / size + LOOP_REPLIES_BYTES / (size + LOOP_REPLY_COST) + 1
 }
 
 /// A client asks without end for what gets the smallest replies and reads none:
 /// each takes room for what it is beside its bytes too.
 fn a_flood_of_small_replies_is_read_up_to_the_limit<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr) + Sync,
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr, Arc<PeerRegistry>)
+    + Sync,
 ) {
-    const REQUESTS: u32 = 4000;
+    const REQUESTS: u32 = 40_000;
     let flooded = |asked| {
         let config = PvaServerConfig {
             send_timeout: STALL,
             ..isolated_config()
         };
         let (source, _puts, over) = Wide::new();
-        let (_server, addr) = serve(source.clone(), config, Some(4096));
+        let (_server, addr, peers) = serve(source.clone(), config, Some(4096));
+        assert!(source.peers.set(peers).is_ok());
         let mut client = Client::connect_small(addr);
-        let large = client.create(LARGE, "large");
         client.create(OTHER, "wide");
         let untyped = client.create(CREATED, "untyped");
         let codec = PvaCodec::new();
-        client.stop_behind(large, &source);
         let request = |id| match asked {
             Asked::GetField => codec.build_get_field(untyped, id, ""),
             Asked::CreateChannel => codec.build_create_channel(id, "absent"),
@@ -523,14 +521,22 @@ fn a_flood_of_small_replies_is_read_up_to_the_limit<S>(
                 search
             }
         };
+        client.send(&request(9));
+        let size = PvaHeader::SIZE + client.next().1.len();
+        let before = source.asked.load(Ordering::Relaxed);
         let flood: Vec<u8> = (10..10 + REQUESTS).flat_map(request).collect();
+        source.until.set(deadline_from_now(STALL)).expect("once");
         // The server ends the connection under it.
         let _ = std::io::Write::write_all(&mut client.stream, &flood);
-        assert_eq!(over.recv_timeout(FACT_BUDGET), Ok(()), "{asked:?}");
-        let read = source.asked.load(Ordering::Relaxed);
-        // Those that ask for the type of "untyped" as it is created, and the one
-        // whose reply waits for room.
-        let most = LOOP_REPLIES_BYTES / LOOP_REPLY_COST + 4;
+        let written = over.recv_timeout(FACT_BUDGET).expect("the end");
+        let read = source.asked.load(Ordering::Relaxed) - before;
+        // A name is asked for by a resolver, and its answer waits in a queue of
+        // theirs before its reply asks for room.
+        let resolved = match asked {
+            Asked::CreateChannel => CREATE_CHANNEL_RESOLVE_CONCURRENCY + CREATE_CHANNEL_QUEUE_DEPTH,
+            _ => 0,
+        };
+        let most = most_asked_for(written, size) + resolved;
         assert!(read <= most, "{asked:?}: {read} read, {most} at most");
         assert!(read > most / 2, "{asked:?}: {read} read of {most}");
     };
@@ -543,43 +549,42 @@ fn a_flood_of_small_replies_is_read_up_to_the_limit<S>(
 
 /// The client sends INITs without end and reads no reply: the server's
 /// `send_timeout` ends the connection with no more opened than the limit has
-/// room for.
+/// room for. The writer's queue holds one, so the others wait in the line.
 fn a_flood_of_inits_is_read_up_to_the_limit<S>(
-    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr, Arc<PeerRegistry>),
 ) {
     const INITS: u32 = 400;
     let (source, _puts, over) = Wide::new();
     let config = PvaServerConfig {
         send_timeout: STALL,
+        write_queue_depth: 1,
         ..isolated_config()
     };
-    let (_server, addr) = serve(source.clone(), config, Some(4096));
+    let (_server, addr, peers) = serve(source.clone(), config, Some(4096));
+    assert!(source.peers.set(peers).is_ok());
     let mut client = Client::connect_small(addr);
-    let (large, wide) = (client.create(LARGE, "large"), client.create(OTHER, "wide"));
+    let wide = client.create(OTHER, "wide");
     let (codec, req) = (PvaCodec::new(), build_pv_request_value_only(false));
     client.send(&codec.build_put_init(wide, 1, &req));
-    assert_eq!(client.next().0, Command::Message.code());
+    // What the source says of an INIT goes with its reply.
+    let (_, message) = client.next();
     let (command, body) = client.next();
-    let reply = PvaHeader::SIZE + body.len();
+    let size = 2 * PvaHeader::SIZE + message.len() + body.len();
     assert_eq!(told((command, body)), (Command::Put.code(), 1, true));
-    assert!(reply > 19_000, "{reply} bytes");
-    client.stop_behind(large, &source);
+    assert!(size > 19_000, "{size} bytes");
 
-    let mut sender = client.stream.try_clone().expect("clone");
     let flood: Vec<u8> = (10..10 + INITS)
         .flat_map(|ioid| codec.build_put_init(wide, ioid, &req))
         .collect();
-    let sending = std::thread::spawn(move || {
-        // The server ends the connection under it.
-        let _ = std::io::Write::write_all(&mut sender, &flood);
-    });
-    assert_eq!(over.recv_timeout(FACT_BUDGET), Ok(()));
-    sending.join().expect("the sender");
+    source.until.set(deadline_from_now(STALL)).expect("once");
+    // The server ends the connection under it.
+    let _ = std::io::Write::write_all(&mut client.stream, &flood);
+    let written = over.recv_timeout(FACT_BUDGET).expect("the end");
+    // The first, whose reply the client has read, is among the written.
     let opened = source.opened.load(Ordering::Relaxed);
-    // The first, whose reply the client has read, and the one whose reply waits
-    // for room.
-    let most = LOOP_REPLIES_BYTES / (reply + LOOP_REPLY_COST) + 2;
+    let most = most_asked_for(written, size);
     assert!(opened <= most, "{opened} opened, {most} at most");
+    assert!(opened > most / 2, "{opened} opened of {most}");
 }
 
 /// Counts the peers the server reports as each of its channels closes. A PUT is
@@ -668,7 +673,7 @@ fn a_dropped_connection_ends_each_channel_once<S>(
         let ended = client.create(LARGE, "ended");
         let (codec, req) = (PvaCodec::new(), build_pv_request_value_only(false));
         let mut asks = vec![codec.build_put_init(ended, PUT, &req)];
-        asks.extend([1, 2, 3].map(|ioid| codec.build_get_init(ended, ioid, &req)));
+        asks.extend([1, 2, 3, 4, 5].map(|ioid| codec.build_get_init(ended, ioid, &req)));
         for ask in asks {
             client.send(&ask);
             assert!(told(client.next()).2, "{end:?}");
@@ -677,7 +682,8 @@ fn a_dropped_connection_ends_each_channel_once<S>(
             client.send(&codec.build_put(ended, PUT, &[0]));
             assert_eq!(puts.recv_timeout(FACT_BUDGET), Ok(()));
         } else {
-            for ioid in [1, 2, 3] {
+            // More than the socket, the pump, its queue and the writer hold.
+            for ioid in [1, 2, 3, 4, 5] {
                 client.send(&codec.build_get(ended, ioid));
             }
             client.stream.peek(&mut [0]).expect("a reply");
@@ -754,19 +760,19 @@ fn the_tokio_driver_ends_each_channel_of_a_dropped_connection_once() {
 
 #[test]
 fn the_blocking_driver_reads_a_flood_of_inits_up_to_the_limit() {
-    a_flood_of_inits_is_read_up_to_the_limit(driven_with_buffers(DriverKind::Blocking));
+    a_flood_of_inits_is_read_up_to_the_limit(driven_and_peers(DriverKind::Blocking));
 }
 
 #[cfg(unix)]
 #[test]
 fn the_reactor_driver_reads_a_flood_of_inits_up_to_the_limit() {
-    a_flood_of_inits_is_read_up_to_the_limit(driven_with_buffers(DriverKind::Reactor));
+    a_flood_of_inits_is_read_up_to_the_limit(driven_and_peers(DriverKind::Reactor));
 }
 
 #[cfg(tokio_backend)]
 #[test]
 fn the_tokio_driver_reads_a_flood_of_inits_up_to_the_limit() {
-    a_flood_of_inits_is_read_up_to_the_limit(super::read_race::driven_by_tokio_with_buffers);
+    a_flood_of_inits_is_read_up_to_the_limit(super::read_race::tokio_and_peers);
 }
 
 #[test]
@@ -805,19 +811,17 @@ fn the_tokio_driver_lets_no_reply_pass_those_that_wait() {
 
 #[test]
 fn the_blocking_driver_reads_a_flood_of_small_requests_up_to_the_limit() {
-    a_flood_of_small_replies_is_read_up_to_the_limit(driven_with_buffers(DriverKind::Blocking));
+    a_flood_of_small_replies_is_read_up_to_the_limit(driven_and_peers(DriverKind::Blocking));
 }
 
 #[cfg(unix)]
 #[test]
 fn the_reactor_driver_reads_a_flood_of_small_requests_up_to_the_limit() {
-    a_flood_of_small_replies_is_read_up_to_the_limit(driven_with_buffers(DriverKind::Reactor));
+    a_flood_of_small_replies_is_read_up_to_the_limit(driven_and_peers(DriverKind::Reactor));
 }
 
 #[cfg(tokio_backend)]
 #[test]
 fn the_tokio_driver_reads_a_flood_of_small_requests_up_to_the_limit() {
-    a_flood_of_small_replies_is_read_up_to_the_limit(
-        super::read_race::driven_by_tokio_with_buffers,
-    );
+    a_flood_of_small_replies_is_read_up_to_the_limit(super::read_race::tokio_and_peers);
 }

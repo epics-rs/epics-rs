@@ -6333,7 +6333,8 @@ async fn let_others_run() {
 
 /// The replies that the read loop gives itself, as to an INIT or a SEARCH, may
 /// take so many bytes until they are written; past them the loop waits. So a
-/// client that asks and reads nothing holds no more than this and one reply.
+/// client that asks and reads nothing holds no more than this and one reply. The
+/// blocking driver has written what its pump took: up to two batches more.
 pub(super) const LOOP_REPLIES_BYTES: usize = 256 * 1024;
 
 /// What one of them takes there beside its frame: its entry, its place in the

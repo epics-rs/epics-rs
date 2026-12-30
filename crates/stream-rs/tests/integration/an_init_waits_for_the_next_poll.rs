@@ -246,10 +246,10 @@ fn is_not_sent_to_a_port_that_is_shut_down() {
         asks(ioc, RequestOp::ShutdownPort);
         in_the_pause(put_off, LONG);
         sends_no_more(ioc);
-        let cycles = ioc.get("N");
+        ioc.until("N", "1").await;
         // absence-window: a run that started itself anew would show it.
         std::thread::sleep(LONG);
-        assert_eq!((ioc.get("N"), wire(ioc)), (cycles, "I I ".to_string()));
+        assert_eq!((&*ioc.get("N"), &*wire(ioc)), ("1", "I I "));
     });
 }
 

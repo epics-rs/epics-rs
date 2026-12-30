@@ -130,7 +130,7 @@ impl std::fmt::Debug for Expiry {
 /// it waits for nothing the driver may be waited for with
 /// ([`Client::driver_callback`]).
 pub struct DriverCallback {
-    step: Box<dyn FnMut() -> bool + Send>,
+    step: Box<dyn FnMut() -> Option<bool> + Send>,
     pub(crate) kind: DriverCallbackKind,
     /// The bytes it takes while it waits.
     pub(crate) size: usize,
@@ -156,8 +156,8 @@ pub(crate) enum DriverCallbackKind {
 impl DriverCallback {
     /// `step`, which calls [`Client::read_callback`] at most once and answers
     /// whether it is to be called again. Any number of them may come.
-    pub fn input(step: impl FnMut() -> bool + Send + 'static) -> Self {
-        Self::new(DriverCallbackKind::Input, step)
+    pub fn input(mut step: impl FnMut() -> bool + Send + 'static) -> Self {
+        Self::new(DriverCallbackKind::Input, move || Some(step()))
     }
 
     /// `self`, whose step keeps `bytes` outside itself: a client bounds what
@@ -194,13 +194,13 @@ impl DriverCallback {
     fn once(kind: DriverCallbackKind, mut call: impl FnMut() + Send + 'static) -> Self {
         Self::new(kind, move || {
             call();
-            false
+            Some(false)
         })
     }
 
     pub(crate) fn new(
         kind: DriverCallbackKind,
-        step: impl FnMut() -> bool + Send + 'static,
+        step: impl FnMut() -> Option<bool> + Send + 'static,
     ) -> Self {
         Self {
             kind,
@@ -214,6 +214,11 @@ impl DriverCallback {
 
     /// One step: whether another is left.
     pub fn run(&mut self) -> bool {
+        self.take_step() == Some(true)
+    }
+
+    /// [`Self::run`], `None` if it is not to run yet.
+    pub(crate) fn take_step(&mut self) -> Option<bool> {
         (self.step)()
     }
 }
@@ -230,6 +235,11 @@ pub trait Client: Send + Sync {
     /// this thread is in an entry already.
     fn in_entry(&self) -> bool {
         true
+    }
+    /// A new connection's `@init` is owed and nothing runs: its start is
+    /// still to come.
+    fn init_waits(&self) -> bool {
+        false
     }
     /// The bus's timer expired: `expire`, run behind the gate the other
     /// callbacks pass, holding what [`Self::hold`] holds. The default runs
@@ -385,6 +395,8 @@ pub trait StreamBusInterface: Send + Sync {
         false
     }
     fn finish(&self) {}
+    /// The client starts an `@init`.
+    fn init_started(&self) {}
     fn print_status(&self, _buffer: &mut StreamBuffer) {}
     fn lock_request(&self, timeout_ms: u64) -> bool;
     fn unlock(&self) -> bool;
@@ -527,6 +539,7 @@ pub trait ClientBus {
         self.bus_read_request(replytimeout_ms, readtimeout_ms, expected_length, true)
     }
     fn bus_finish(&self);
+    fn bus_init_started(&self);
     fn bus_connect_request(&self, timeout_ms: u64) -> bool;
     fn bus_disconnect(&self) -> bool;
     fn bus_print_status(&self, buffer: &mut StreamBuffer);
@@ -605,6 +618,11 @@ impl ClientBus for Option<Arc<BusInterface>> {
     fn bus_finish(&self) {
         if let Some(b) = self {
             b.bus.finish();
+        }
+    }
+    fn bus_init_started(&self) {
+        if let Some(b) = self {
+            b.bus.init_started();
         }
     }
     fn bus_connect_request(&self, timeout_ms: u64) -> bool {

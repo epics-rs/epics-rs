@@ -1003,7 +1003,7 @@ impl Shared {
         self.with_held(db, |held| {
             self.slot.lend(held, || {
                 let answer = lock.dispatch(run, entry);
-                if let Entry::LinkPut(_) = entry {
+                if let Entry::LinkPut(_) | Entry::BusTimer(_) = entry {
                     self.run_inbox(lock);
                 }
                 answer
@@ -3730,6 +3730,15 @@ mod tests {
             stream.shared.keep(connect);
         }
         assert_eq!(stream.shared.inbox.lock().waiting.callbacks.len(), 1);
+    }
+
+    /// A run that stops at a link's put, or at an `@init` still held, has as
+    /// many lines behind it as come: only its own end asks for the next.
+    #[test]
+    fn a_line_behind_another_is_owed_no_landing() {
+        let stream = Stream::new("lines", RecordBand::default(), None, Arc::new(NoRecordType));
+        let owed = [(); 3].map(|()| stream.shared.keep(DriverCallback::input(|| false)));
+        assert_eq!(owed, [true, false, false]);
     }
 
     /// Input is lost until the last gap is read, with a gap of its own behind

@@ -371,13 +371,15 @@ impl<S> Served<S> {
     }
 
     /// The server is stopped while thousands of GETs wait for a client that
-    /// reads no reply, and the thread that would end them is taken.
-    fn a_stop_behind_replies_nobody_reads(self) {
-        let (mut client, execs) = self.execs(Command::Get, 0x00, "ring", GETS);
+    /// reads no reply, and the thread that would end them is taken. No reply is
+    /// encoded any more.
+    fn a_stop_behind_replies_nobody_reads(self, command: Command, subcmd: u8) {
+        let (mut client, execs) = self.execs(command, subcmd, "ring", GETS);
         let holds = client.create(3, HOLDS);
         let request = build_pv_request_fields(&["value"], false);
         client.send(&op_frame(Command::Rpc, holds, GETS, 0x08, &[&request]));
         client.reply(Command::Rpc);
+        let since = large::since_now();
         client.send(&execs);
         client.send(&op_frame(Command::Rpc, holds, GETS, 0x00, &[&request]));
         self.holds.recv_timeout(FACT_BUDGET).expect("the RPC runs");
@@ -388,6 +390,8 @@ impl<S> Served<S> {
             assert!(Instant::now() < by, "the server is not gone");
             std::thread::yield_now();
         }
+        let taken = since.taken();
+        assert!(taken < OPS as usize, "{taken} blocks taken");
     }
 
     /// Every RPC is served when the channel closes, and few are answered.
@@ -501,6 +505,15 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
     }
 }
 
+fn stops_behind_replies_nobody_reads<S>(
+    serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr),
+) {
+    for (command, subcmd) in [(Command::Get, 0x00), (Command::Put, 0x40)] {
+        large::wait_for_none();
+        Served::start(&serve, FACT_BUDGET).a_stop_behind_replies_nobody_reads(command, subcmd);
+    }
+}
+
 fn encodes_an_update_at_its_turn<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     for pv in ["ring", "raw ring"] {
         Served::start(&serve, FACT_BUDGET).a_turn_sends_the_newest(pv);
@@ -575,8 +588,9 @@ fn the_blocking_driver_stops_behind_replies_nobody_reads() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    Served::start(driven_with(DriverKind::Blocking), FACT_BUDGET)
-        .a_stop_behind_replies_nobody_reads();
+    stops_behind_replies_nobody_reads(|source, config| {
+        driven_with(DriverKind::Blocking)(source, config)
+    });
 }
 
 #[cfg(unix)]
@@ -585,8 +599,9 @@ fn the_reactor_driver_stops_behind_replies_nobody_reads() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    Served::start(driven_with(DriverKind::Reactor), FACT_BUDGET)
-        .a_stop_behind_replies_nobody_reads();
+    stops_behind_replies_nobody_reads(|source, config| {
+        driven_with(DriverKind::Reactor)(source, config)
+    });
 }
 
 #[cfg(tokio_backend)]
@@ -595,6 +610,5 @@ fn the_tokio_driver_stops_behind_replies_nobody_reads() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    Served::start(super::read_race::driven_by_tokio_with, FACT_BUDGET)
-        .a_stop_behind_replies_nobody_reads();
+    stops_behind_replies_nobody_reads(super::read_race::driven_by_tokio_with);
 }

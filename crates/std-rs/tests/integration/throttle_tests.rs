@@ -1,4 +1,5 @@
 #![allow(clippy::field_reassign_with_default)]
+use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::record::{ProcessAction, Record};
 use epics_base_rs::types::EpicsValue;
@@ -144,17 +145,17 @@ fn test_process_queues_during_delay() {
     assert_eq!(rec.wait, 1, "value queued during the delay -> WAIT set");
 }
 
-#[test]
-fn test_process_updates_oval() {
-    let mut rec = ThrottleRecord::default();
-    rec.dly = 0.0;
-    rec.val = 10.0;
-    rec.process().unwrap();
-    assert_eq!(rec.oval, 10.0);
-
-    rec.val = 20.0;
-    rec.process().unwrap();
-    assert_eq!(rec.oval, 20.0);
+#[epics_base_rs::epics_test]
+async fn test_process_updates_oval() {
+    let db = PvDatabase::new();
+    db.add_record("T", Box::new(ThrottleRecord::default()))
+        .await
+        .unwrap();
+    for val in [10.0, 20.0] {
+        db.put_pv("T.VAL", EpicsValue::Double(val)).await.unwrap();
+        db.process_record("T").await.unwrap();
+        assert_eq!(db.get_pv("T.OVAL").unwrap(), EpicsValue::Double(val));
+    }
 }
 
 #[test]
@@ -323,6 +324,7 @@ fn test_pending_value_rejected_on_drain_when_clipping_off() {
     process_ok(&mut rec);
     assert_eq!(rec.sent, 50.0);
 
+    rec.oval = 50.0; // the close of the first cycle
     rec.val = 150.0; // out of range — rejected by this process()'s limit block
     process_ok(&mut rec);
     assert_eq!(rec.val, 50.0, "out-of-range value restored to OVAL=50");
@@ -500,7 +502,7 @@ fn test_no_forward_link_on_queuing_cycle() {
     rec.dly = 10.0; // long delay
     rec.out = "OUTPUT:PV".into();
     rec.val = 42.0;
-    rec.process().unwrap(); // first value sent — wrote OUT
+    process_ok(&mut rec); // first value sent — wrote OUT
     assert!(
         rec.should_fire_forward_link(),
         "first send wrote OUT — FLNK fires"
@@ -713,8 +715,9 @@ fn put_dly(rec: &mut ThrottleRecord, dly: f64) -> Vec<ProcessAction> {
 
 /// The cooldown timer firing — C `delayFuncCallback` (:530-538).
 fn fire_timer(rec: &mut ThrottleRecord) -> Vec<ProcessAction> {
-    let actions: Vec<_> = rec.delayed_value_put().into_iter().collect();
-    report_put(rec, &actions, false);
+    let mut actions: Vec<_> = rec.delayed_value_put().into_iter().collect();
+    let answers = report_put(rec, &actions, false);
+    actions.extend(answers);
     actions
 }
 
@@ -876,26 +879,39 @@ fn dly_put_with_no_cooldown_running_arms_nothing() {
 
 /// The framework reporting the outcome of the `WriteDbLink` the record
 /// emitted, the way `execute_process_actions` does.
-fn report_put(rec: &mut ThrottleRecord, actions: &[ProcessAction], failed: bool) {
+/// Returns what the record answers.
+fn report_put(
+    rec: &mut ThrottleRecord,
+    actions: &[ProcessAction],
+    failed: bool,
+) -> Vec<ProcessAction> {
+    let mut answers = Vec::new();
     for a in actions {
         if let ProcessAction::WriteDbLink { link_field, value } = a {
             let status = match failed {
                 true => Err(epics_base_rs::error::DbStatus::FAILED),
                 false => Ok(()),
             };
-            rec.set_out_link_write_status(link_field, value, status, &mut Dpvt::Null);
+            answers.extend(rec.set_out_link_write_status(
+                link_field,
+                value,
+                status,
+                &mut Dpvt::Null,
+            ));
         }
     }
     // The framework then posts `valuePut`'s tail, which catches OSENT up.
     let _ = rec.take_value_put_tail();
+    answers
 }
 
 /// One full cycle: `process()` plus the framework's report that the OUT put
 /// it emitted landed. STS and SENT are decided only by that report, so a test
 /// that reads them has to run both halves, as the framework does.
 fn process_ok(rec: &mut ThrottleRecord) -> Vec<ProcessAction> {
-    let actions = rec.process().unwrap().actions;
-    report_put(rec, &actions, false);
+    let mut actions: Vec<_> = rec.process().unwrap().actions.into_iter().collect();
+    let answers = report_put(rec, &actions, false);
+    actions.extend(answers);
     actions
 }
 

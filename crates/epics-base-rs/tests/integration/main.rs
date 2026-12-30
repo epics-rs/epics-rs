@@ -5,6 +5,7 @@
 
 mod a_device_call_that_panics_frees_the_record;
 mod a_lock_holder_delivers_no_event;
+mod a_put_by_target_is_answered_once;
 mod an_async_put_follows_the_delay;
 mod autosave_pass;
 mod autosave_wait;
@@ -1070,6 +1071,7 @@ mod sseq_db_link_put_posts_like_softioc;
 mod sseq_dly_quantization;
 mod sseq_dol_source_typed;
 mod sseq_dol_string;
+mod sseq_ends_its_step_after_the_put;
 mod sseq_filtered_link_switches_on_the_filtered_type;
 mod sseq_filtered_lnk_puts_the_filtered_count;
 mod sseq_internal_put_coerces;

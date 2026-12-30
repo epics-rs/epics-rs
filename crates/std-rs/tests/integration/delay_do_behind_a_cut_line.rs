@@ -226,6 +226,7 @@ impl Far {
         self.active_and_over().await;
         self.until("doSeq run again", |far| far.runs() > runs).await;
         self.shows("idle").await;
+        self.until("doSeq over again", |far| !far.running()).await;
         assert_eq!(self.runs(), runs + 1.0);
     }
 }

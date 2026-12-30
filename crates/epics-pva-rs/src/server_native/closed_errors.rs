@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::AccessChecked;
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use super::crossed_exec::op as op_frame;
 use super::read_race::{Client, driven_by, nt_scalar, op_reply};

@@ -3087,7 +3087,7 @@ mod tests {
         src: &GatewayChannelSource,
         sid: u32,
         name: &str,
-        closes: &tokio::sync::mpsc::UnboundedSender<ChannelControl>,
+        closes: &epics_base_rs::runtime::sync::mpsc::UnboundedSender<ChannelControl>,
     ) -> ChannelControl {
         let channel = ChannelControl::new(sid, closes.clone());
         let ctx = make_ctx("", "", "anonymous");
@@ -3098,7 +3098,7 @@ mod tests {
     /// The next channel closed by its source.
     #[cfg(tokio_backend)]
     async fn next_closed(
-        closed: &mut tokio::sync::mpsc::UnboundedReceiver<ChannelControl>,
+        closed: &mut epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<ChannelControl>,
     ) -> ChannelControl {
         tokio::time::timeout(fact_budget::FACT_BUDGET, closed.recv())
             .await
@@ -3117,7 +3117,7 @@ mod tests {
             for upstream in ["US:A", "US:B", "GW:SAME"] {
                 src.cache.insert_test_connection(upstream).await;
             }
-            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n"));
             let moved = open_channel(&src, 1, "GW:N", &tx);
             open_channel(&src, 2, "GW:M", &tx);
@@ -3152,7 +3152,7 @@ mod tests {
     #[tokio::test]
     async fn a_channel_reopened_across_a_reload_is_credited_to_its_own_upstream() {
         let src = make_source();
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         src.cache.insert_test_connection("US:A").await;
         src.cache.insert_test_connection("US:B").await;
         src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\n"));
@@ -3184,7 +3184,7 @@ mod tests {
         src.set_pvlist(list(0));
         let ctx = make_ctx("", "", "anonymous");
         for n in 1..=RELOADS {
-            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let next = list(n);
             let start = Arc::new(std::sync::Barrier::new(2));
             let opening = std::thread::spawn({
@@ -3219,7 +3219,7 @@ mod tests {
         for upstream in ["US:A", "US:B"] {
             src.cache.insert_test_connection(upstream).await;
         }
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let on_a = ".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n";
         src.set_pvlist(pvlist(on_a));
         let moved = open_channel(&src, 1, "GW:N", &tx);
@@ -3367,7 +3367,7 @@ mod tests {
     async fn a_channel_opening_on_an_unconnected_upstream_is_closed() {
         let src = make_source();
         let ctx = make_ctx("", "", "anonymous");
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         src.cache.insert_test_connection("US:LOST").await;
         src.cache.lose_test_connection("US:LOST").await;
         src.cache.insert_test_connection("US:DROPPED").await;
@@ -4195,7 +4195,8 @@ ASG(LOCKED) {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_put_after_its_identitys_eviction_is_not_cut_by_the_close() {
         let (us, pv) = writable_upstream("US:W");
-        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (started_tx, mut started) =
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel::<()>();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = Mutex::new(released);
         pv.on_put(move |_pv, _value| {
@@ -5941,7 +5942,7 @@ ASG(LOCKED) {
             "admitted by the list the reload replaced"
         );
 
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         src.notify_channel_open(b"US:A", &ctx, &ChannelControl::new(1, tx));
         assert_eq!(closed.try_recv().ok().map(|c| c.sid()), Some(1));
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
@@ -5999,7 +6000,7 @@ ASG(LOCKED) {
             let src = make_source();
             src.set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
             let (answer, answered) = tokio::sync::watch::channel(false);
-            let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+            let (asked, mut asks) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let served = tokio::spawn({
                 let src = src.clone();
                 async move {
@@ -6183,7 +6184,7 @@ ASG(LOCKED) {
         src.server_policy().store(None, pvlist(".* ALLOW\n")).await;
         assert!(found_by_searching(&src, b"US:B", peer).await);
         assert!(src.has_pv_checked(b"US:B", ctx.clone()).await);
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         src.notify_channel_open(b"US:B", &ctx, &ChannelControl::new(1, tx));
         assert!(closed.try_recv().is_err(), "the allowed channel was closed");
     }

@@ -1266,7 +1266,7 @@ impl<F: Fn(AuditEvent) + Send + Sync + 'static> AuditSink for ClosureAudit<F> {
 /// Mirrors the pattern in `epics_ca_rs::audit::AuditLogger` but
 /// generalised to the gateway's `AuditEvent` shape.
 pub struct MpscAuditSink {
-    tx: tokio::sync::mpsc::Sender<AuditEvent>,
+    tx: epics_base_rs::runtime::sync::mpsc::Sender<AuditEvent>,
     /// Counter of events dropped due to a full queue. Read via
     /// [`Self::drops`] for diagnostics. Drops happen when the
     /// blocking sink can't keep up — losing audit events under
@@ -1284,7 +1284,8 @@ impl MpscAuditSink {
     /// increment. `inner` runs on the blocking pool, so its `record()`
     /// is allowed to block; one that panics loses only its own event.
     pub fn wrap<A: AuditSink>(reactor: &Reactor, capacity: usize, inner: A) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditEvent>(capacity.max(1));
+        let (tx, mut rx) =
+            epics_base_rs::runtime::sync::mpsc::channel::<AuditEvent>(capacity.max(1));
         let audits = AuditedKinds::of(&inner);
         let inner = Arc::new(inner);
         let blocking = reactor.clone();
@@ -3564,10 +3565,10 @@ mod tests {
     /// that thread which lets the sink go.
     #[epics_base_rs::epics_test]
     async fn a_blocking_sink_leaves_the_runtime_running() {
-        let (entered, mut recording) = tokio::sync::mpsc::unbounded_channel();
+        let (entered, mut recording) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = parking_lot::Mutex::new(released);
-        let (ended, mut end) = tokio::sync::mpsc::unbounded_channel();
+        let (ended, mut end) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let sink = MpscAuditSink::wrap(
             &crate::test_reactor(),
             8,
@@ -3586,7 +3587,7 @@ mod tests {
 
     #[epics_base_rs::epics_test]
     async fn a_sink_that_panics_records_the_next_event() {
-        let (recorded, mut rows) = tokio::sync::mpsc::unbounded_channel();
+        let (recorded, mut rows) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let sink = MpscAuditSink::wrap(
             &crate::test_reactor(),
             8,
@@ -4034,7 +4035,7 @@ mod tests {
         );
         let channel = epics_pva_rs::server_native::ChannelControl::new(
             1,
-            tokio::sync::mpsc::unbounded_channel().0,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
         );
         stack.notify_channel_open(b"X", &test_ctx(), &channel);
         stack.notify_channel_operation(b"X", &test_ctx(), &channel);
@@ -4368,7 +4369,7 @@ mod tests {
                 Arc::new(NoopAudit) as Arc<dyn AuditSink>,
             );
 
-            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let channel = ChannelControl::new(1, tx);
             // The server calls this on the BOUND source — the layered stack.
             layered.notify_channel_open(b"GW:LAYERED:PV", &test_ctx(), &channel);

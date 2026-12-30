@@ -4,14 +4,14 @@
 //! public surface.
 
 use epics_base_rs::error::CaError;
+use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use epics_base_rs::server::database::{ClientPutStarted, PvDatabase};
 use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::update_queue::{QueueBudget, held_bytes};
 use crate::proto::{BitSet, MessageType, Status};

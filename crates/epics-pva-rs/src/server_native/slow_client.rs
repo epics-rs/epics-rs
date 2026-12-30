@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use std::io::{Read, Write};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 
@@ -641,7 +642,7 @@ struct Gated {
     told: parking_lot::Mutex<Sender<Told>>,
     gate: ::tokio::sync::Semaphore,
     late: parking_lot::Mutex<Option<ChannelControl>>,
-    updates: parking_lot::Mutex<Option<::tokio::sync::mpsc::Receiver<PvField>>>,
+    updates: parking_lot::Mutex<Option<mpsc::Receiver<PvField>>>,
 }
 
 #[derive(PartialEq)]
@@ -741,7 +742,7 @@ impl<S> Late<S> {
     /// With its ops open.
     fn start(
         serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-        updates: Option<::tokio::sync::mpsc::Receiver<PvField>>,
+        updates: Option<mpsc::Receiver<PvField>>,
     ) -> Self {
         let (tell, told) = channel();
         let source = Arc::new(Gated {
@@ -947,7 +948,7 @@ fn a_channel_its_server_closes_sends_the_value_it_was_given<S>(
     const MONITOR: u32 = 90;
     for given in [true, false] {
         large::wait_for_none();
-        let (post, updates) = ::tokio::sync::mpsc::channel(8);
+        let (post, updates) = mpsc::channel(8);
         let mut served = Late::start(&serve, Some(updates));
         let (codec, dut, late) = (PvaCodec::new(), served.client.sid, served.late);
         let request = build_pv_request_value_only(false);

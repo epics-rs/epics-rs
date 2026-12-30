@@ -2799,6 +2799,13 @@ impl PlainMonitor {
         }
     }
 
+    fn front_behind(&self) -> Option<u64> {
+        match &self.0 {
+            PlainMonitorKind::Ring(ring) => ring.front_behind(),
+            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => None,
+        }
+    }
+
     fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
         match &self.0 {
             PlainMonitorKind::Ring(ring) => ring.poll_holds(cx),
@@ -2938,6 +2945,16 @@ impl<T> MonitorStream<T> {
             Self::Ring(ring) => ring.queued(),
             Self::Upstream(up) => up.held(),
             Self::Mapped { inner, seated, .. } => usize::from(seated.is_some()) + inner.queued(),
+        }
+    }
+
+    /// The reply the next update of a [`MonitorStream::Ring`], the op's queue,
+    /// stands behind.
+    pub(crate) fn front_behind(&self) -> Option<u64> {
+        match self {
+            Self::Ring(ring) => ring.front_behind(),
+            Self::Mapped { inner, seated, .. } if seated.is_none() => inner.front_behind(),
+            _ => None,
         }
     }
 

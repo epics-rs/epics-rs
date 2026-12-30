@@ -159,6 +159,7 @@ async fn a_local_array_or_text_is_recorded_as_dbget_reads_it() {
             reached(&db, field, 0.0).await;
         }
         put(&db, "EXSC", EpicsValue::Short(1)).await;
+        reached(&db, "S.EXSC", 0.0).await;
         reached(&db, "S.DATA", 1.0).await;
         reached(&db, "S.BUSY", 0.0).await;
         assert_eq!(array(&db, "S.D01DA"), recorded, "D01DA of {target}");

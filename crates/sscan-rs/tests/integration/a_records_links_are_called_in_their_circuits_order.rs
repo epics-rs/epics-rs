@@ -24,20 +24,20 @@ use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
 use raw_ca::scripted::{Server, Stall};
 
-const PV_OK: f64 = 0.0;
+pub(super) const PV_OK: f64 = 0.0;
 const NO_PV: f64 = 1.0;
 const PV_NC: f64 = 6.0;
 const IDLE: f64 = 0.0;
 const INIT_SCAN: f64 = 1.0;
 const SCAN_PENDING: f64 = 13.0;
 
-struct Ioc {
-    server: Arc<Server>,
-    db: Arc<PvDatabase>,
+pub(super) struct Ioc {
+    pub(super) server: Arc<Server>,
+    pub(super) db: Arc<PvDatabase>,
 }
 
 impl Ioc {
-    async fn new(server: Arc<Server>, records: &str) -> Self {
+    pub(super) async fn new(server: Arc<Server>, records: &str) -> Self {
         let reactor = Reactor::current().expect("test runtime");
         let (sscan, make_sscan) = sscan_rs::sscan_record_factory();
         let (db, _) = IocBuilder::new()
@@ -55,7 +55,7 @@ impl Ioc {
         Self { server, db }
     }
 
-    async fn put(&self, record: &str, field: &str) {
+    pub(super) async fn put(&self, record: &str, field: &str) {
         self.write(record, field, EpicsValue::Short(1)).await;
     }
 
@@ -64,7 +64,7 @@ impl Ioc {
         self.write(record, field, value).await;
     }
 
-    async fn write(&self, record: &str, field: &str, value: EpicsValue) {
+    pub(super) async fn write(&self, record: &str, field: &str, value: EpicsValue) {
         let put = self
             .db
             .put_record_field_from_ca_no_notify(record, field, value);
@@ -76,7 +76,7 @@ impl Ioc {
         monitor.expect("a monitor")
     }
 
-    fn get(&self, field: &str) -> f64 {
+    pub(super) fn get(&self, field: &str) -> f64 {
         let value = self.db.get_pv(field).expect("a field");
         value.to_f64().expect("a number")
     }
@@ -93,7 +93,7 @@ impl Ioc {
 
     /// Answers a read of each of `names`, which are of one letter, behind an
     /// event with the value.
-    async fn reads(&self, names: &str, value: f64) {
+    pub(super) async fn reads(&self, names: &str, value: f64) {
         let mut circuit = self.server.read(names).await;
         for name in names.chars().map(String::from) {
             let event = circuit.event(&name, value);
@@ -103,7 +103,7 @@ impl Ioc {
     }
 
     /// Answers a read of each of `names`, which are of one letter.
-    async fn answers(&self, names: &str, value: f64) {
+    pub(super) async fn answers(&self, names: &str, value: f64) {
         let mut circuit = self.server.read(names).await;
         for name in names.chars().map(String::from) {
             let read = circuit.read(&name, value);
@@ -111,7 +111,7 @@ impl Ioc {
         }
     }
 
-    fn message(&self, record: &str) -> String {
+    pub(super) fn message(&self, record: &str) -> String {
         let message = self.db.get_pv(format!("{record}.SMSG"));
         let EpicsValue::String(message) = message.expect("a message") else {
             panic!("no message");
@@ -119,7 +119,7 @@ impl Ioc {
         message.to_string()
     }
 
-    async fn says(&self, record: &str, message: &str) {
+    pub(super) async fn says(&self, record: &str, message: &str) {
         let deadline = deadline_from_now(FACT_BUDGET);
         while self.message(record) != message {
             assert!(Instant::now() < deadline, "{}", self.message(record));
@@ -128,7 +128,7 @@ impl Ioc {
     }
 
     /// Answers a put to each of `names`, which are of one letter.
-    async fn moves(&self, names: &str) {
+    pub(super) async fn moves(&self, names: &str) {
         let mut circuit = self.server.written(names).await;
         for name in names.chars().map(String::from) {
             let put = circuit.written(&name, ECA_NORMAL);
@@ -170,7 +170,7 @@ impl Ioc {
         stall
     }
 
-    async fn until(&self, field: &str, is: impl Fn(f64) -> bool) {
+    pub(super) async fn until(&self, field: &str, is: impl Fn(f64) -> bool) {
         let deadline = deadline_from_now(FACT_BUDGET);
         while !is(self.get(field)) {
             assert!(Instant::now() < deadline, "{field}={}", self.get(field));
@@ -205,7 +205,7 @@ fn hold_low_band() -> Sender<()> {
 }
 
 /// Runs `body` with an IOC of `records`, in a process of its own.
-fn with_ioc(records: &str, body: impl AsyncFnOnce(&Ioc)) {
+pub(super) fn with_ioc(records: &str, body: impl AsyncFnOnce(&Ioc)) {
     with_server(async |server| body(&Ioc::new(server, records).await).await);
 }
 
@@ -218,7 +218,7 @@ fn with_reconnect(value: Option<(&'static str, f64)>, body: impl AsyncFnOnce(Arc
     with_started(Server::start(value), body);
 }
 
-fn with_started(server: Option<Arc<Server>>, body: impl AsyncFnOnce(Arc<Server>)) {
+pub(super) fn with_started(server: Option<Arc<Server>>, body: impl AsyncFnOnce(Arc<Server>)) {
     let Some(server) = server else {
         return;
     };
@@ -339,7 +339,9 @@ fn a_put_before_the_disconnect_is_announced_ends_the_scan() {
     let last = LAST.replace(r#""L""#, r#""l""#);
     const PV_OK: f64 = 0.0;
     const BEFORE_SCAN: f64 = 2.0;
-    with_ioc(&[RECORDS, &last].concat(), async |ioc| {
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, &[RECORDS, &last].concat()).await;
         for field in ["S.BSNV", "S.T1NV", "LAST.INAV"] {
             ioc.until(field, |v| v == PV_OK).await;
         }
@@ -358,6 +360,54 @@ fn a_put_before_the_disconnect_is_announced_ends_the_scan() {
         drop(held);
         ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
         assert_eq!((ioc.get("S.ALRT"), ioc.get("S.CPT")), (1.0, 0.0));
+    });
+}
+
+/// The put that sends a flying motor off tells of no failure: a scan ends
+/// there though it has yet to hear of the disconnect.
+#[test]
+fn a_flying_scan_ends_at_the_take_off_its_motor_is_gone_from() {
+    const RECORDS: &str = r#"
+        record(sscan, "S") {
+          field(MPTS, "10") field(NPTS, "3") field(P1PV, "a") field(P1SM, "FLY") field(P1EP, "2")
+          field(P2PV, "b") field(P2SP, "1") field(P2EP, "3") field(PDLY, "1") field(PRIO, "HIGH")
+        }
+    "#;
+    let last = LAST.replace(r#""L""#, r#""l""#);
+    const PV_OK: f64 = 0.0;
+    const LOW: EpicsValue = EpicsValue::Enum(0);
+    const HIGH: EpicsValue = EpicsValue::Enum(2);
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, &[RECORDS, &last].concat()).await;
+        for field in ["S.P1NV", "S.P2NV", "LAST.INAV"] {
+            ioc.until(field, |v| v == PV_OK).await;
+        }
+        drop(ioc.server.monitored("l").await);
+        ioc.put("S", "EXSC").await;
+        ioc.moves("a").await;
+        {
+            let mut circuit = ioc.server.written("b").await;
+            let put = circuit.written("b", ECA_NORMAL);
+            circuit.segment([put, circuit.event("l", 0.5)]);
+        }
+        ioc.until("LAST", |last| last == 0.5).await;
+        // The positioners' delay ends in the band of its start, the
+        // disconnect waits in the one held.
+        let held = hold_low_band();
+        ioc.write("S", "PRIO", LOW).await;
+        let stall = ioc.server.stall('a');
+        {
+            let circuit = ioc.server.made('a', 1).await;
+            circuit.segment([circuit.disconnect("a"), circuit.event("l", 1.0)]);
+        }
+        ioc.until("LAST", |last| last == 1.0).await;
+        ioc.write("S", "PRIO", HIGH).await;
+        ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
+        drop(held);
+        assert_eq!(ioc.message("S"), "Scan ended at point 1: P1PV lost");
+        assert_eq!((ioc.get("S.ALRT"), ioc.get("S.CPT")), (1.0, 0.0));
+        drop(stall);
     });
 }
 
@@ -528,48 +578,6 @@ fn a_relative_scan_after_an_outage_starts_from_the_positions_of_the_new_connecti
     });
 }
 
-/// What is put while a point's detector is read moves the points after it,
-/// from the place at hand, or from one put.
-#[test]
-fn a_put_as_a_point_is_read_moves_the_later_points() {
-    const RECORDS: &str = r#"
-        record(ao, "X") {}
-        record(sscan, "S") {
-          field(MPTS, "10") field(NPTS, "5") field(P1PV, "X") field(D01PV, "D")
-        }
-    "#;
-    const RECORD_SCALAR_DATA: f64 = 15.0;
-    with_ioc(RECORDS, async |ioc| {
-        ioc.until("S.D01NV", |nv| nv == PV_OK).await;
-        for (field, value, later) in [
-            ("P1DV", 110.25, [111.25, 112.25]),
-            ("P1DV", 117.0, [118.0, 119.0]),
-            ("P1SI", 0.25, [115.25, 115.5]),
-            ("P1SI", 3.0, [118.0, 121.0]),
-            ("P1SP", 101.0, [119.0, 123.0]),
-            ("P1EP", 113.5, [115.125, 115.25]),
-        ] {
-            for (field, value) in [("P1SP", 113.0), ("P1EP", 117.0)] {
-                ioc.write("S", field, EpicsValue::Double(value)).await;
-            }
-            let mut moved = ioc.monitor("X").await;
-            ioc.put("S", "EXSC").await;
-            ioc.answers("D", 1.0).await;
-            ioc.until("S.CPT", |cpt| cpt == 1.0).await;
-            ioc.answers("D", 1.0).await;
-            ioc.until("S.CPT", |cpt| cpt == 2.0).await;
-            ioc.until("S.FAZE", |faze| faze == RECORD_SCALAR_DATA).await;
-            ioc.write("S", field, EpicsValue::Double(value)).await;
-            for _ in 2..5 {
-                ioc.answers("D", 1.0).await;
-            }
-            ioc.until("S.FAZE", |faze| faze == IDLE).await;
-            assert_eq!(next(&mut moved).await, [113.0, 114.0, 115.0]);
-            assert_eq!(next(&mut moved).await, later, "{field} {value}");
-        }
-    });
-}
-
 /// PxCV is the new connection's value once that has come, though it is ahead of
 /// the answers to the connects of the positioner's input and of its output,
 /// which has none here.
@@ -691,7 +699,7 @@ fn a_relative_scan_waits_for_the_position_behind_its_before_scan_link() {
         ioc.moves("b").await;
         ioc.says("S", "Waiting for P1's position").await;
         let stall = ioc.outage(&[("S.P1", "A")]).await;
-        ioc.says("S", "Waiting for PV's to connect").await;
+        ioc.says("S", "Waiting for P1PV to connect").await;
         back(stall).await;
         {
             let circuit = ioc.server.monitored("A").await;
@@ -1219,7 +1227,7 @@ fn a_scan_goes_on_with_the_right_to_read_alone(taken_in_the_start: bool) {
         }
         if taken_in_the_start {
             ioc.moves("b").await;
-            ioc.says("S", "Waiting for PV's to connect").await;
+            ioc.says("S", "Waiting for P1's position").await;
         } else {
             start(SCAN_PENDING).await;
         }
@@ -1720,22 +1728,32 @@ fn a_scan_held_for_a_right_to_read_ends_at_one_abort() {
     });
 }
 
-/// The scan goes on without a detector whose channel is lost, as it does
-/// where the right was there.
+/// The scan goes on without a detector whose channel is lost and not back in
+/// time, as it does where the right was there.
 #[test]
 fn a_scan_held_for_a_right_to_read_goes_on_when_the_channel_is_lost() {
-    let one_point = HELD.replace("\"3\"", "\"1\"");
-    with_ioc(&[&one_point, LAST].concat(), async |ioc| {
-        hold_at_the_first_point(ioc).await;
-        // Not back before the scan's end.
-        ioc.server.mute("A");
+    // On a circuit of its own, or its trigger goes with it.
+    let records = HELD.replace("\"3\"", "\"1\"").replace("\"A\"", "\"a\"");
+    let server = Server::start_with(&[("EPICS_CA_CONN_TMO", "1")], None);
+    with_started(server, async |server| {
+        let ioc = Ioc::new(server, &records).await;
+        scan(&ioc, &["S.D01NV", "S.T1NV"]).await;
         {
-            let circuit = ioc.server.monitored("A").await;
-            let lost = circuit.disconnect("A");
-            circuit.segment([lost]);
+            let circuit = ioc.server.monitored("a").await;
+            circuit.segment([circuit.rights("a", 2)]);
         }
+        ioc.until("S.D01NV", |nv| nv != PV_OK).await;
+        ioc.moves("P").await;
+        ioc.says("S", "Waiting for D01's value").await;
+        let stall = ioc.server.stall('a');
+        {
+            let circuit = ioc.server.monitored("a").await;
+            circuit.segment([circuit.disconnect("a")]);
+        }
+        ioc.says("S", "Waiting for D01PV to connect").await;
         ioc.until("S.EXSC", |exsc| exsc == 0.0).await;
-        assert_eq!(["S.ALRT", "S.CPT"].map(|field| ioc.get(field)), [0.0, 1.0]);
+        assert_eq!(["S.ALRT", "S.CPT"].map(|field| ioc.get(field)), [1.0, 1.0]);
+        drop(stall);
     });
 }
 

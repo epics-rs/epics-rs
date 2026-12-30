@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use epics_base_rs::error::CaResult;
+use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::task::{sleep, timeout};
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::database::{
@@ -29,6 +29,7 @@ struct Remote {
     /// The element counts of the gets not answered yet.
     out: Arc<Mutex<Vec<u32>>>,
     fails: Mutex<usize>,
+    puts: Mutex<usize>,
     connection: Mutex<Option<ConnectionHandler>>,
 }
 
@@ -39,6 +40,7 @@ impl Remote {
             open: watch::channel(true).0,
             out: Arc::default(),
             fails: Mutex::new(0),
+            puts: Mutex::new(0),
             connection: Mutex::new(None),
         }
     }
@@ -48,6 +50,32 @@ impl Remote {
         async move {
             let _ = open.wait_for(|open| *open).await;
         }
+    }
+
+    fn connects(&self) {
+        self.is(Connection::Connected(Connect {
+            native_type: DbFieldType::Double,
+            element_count: 3,
+            access: (true, true),
+        }));
+    }
+
+    /// What is out fails with it.
+    fn disconnects(&self, out: usize) {
+        *self.fails.lock().unwrap() = out;
+        self.is(Connection::Disconnected);
+        self.release();
+    }
+
+    fn is(&self, connection: Connection) {
+        self.connection.lock().unwrap().as_ref().unwrap()(connection);
+    }
+
+    fn fails(&self) -> bool {
+        let mut fails = self.fails.lock().unwrap();
+        let failed = *fails > 0;
+        *fails -= usize::from(failed);
+        failed
     }
 
     fn hold(&self) {
@@ -83,12 +111,8 @@ impl ClientChannel for Channel {
         &self,
         handler: ConnectionHandler,
     ) -> Result<ClientSubscription, String> {
-        handler(Connection::Connected(Connect {
-            native_type: DbFieldType::Double,
-            element_count: 3,
-            access: (true, true),
-        }));
         *self.0.connection.lock().unwrap() = Some(handler);
+        self.0.connects();
         Ok(ClientSubscription::new(()))
     }
 
@@ -100,16 +124,14 @@ impl ClientChannel for Channel {
             out.len()
         };
         assert_eq!(out, 1, "a get goes out while one is unanswered");
+        let value = remote.value.lock().unwrap()[..count as usize].to_vec();
         let opened = remote.opened();
         IssuedGet::Pending(Box::pin(async move {
             opened.await;
             remote.out.lock().unwrap().clear();
-            let mut fails = remote.fails.lock().unwrap();
-            if *fails > 0 {
-                *fails -= 1;
+            if remote.fails() {
                 return Err("ECA_GETFAIL".into());
             }
-            let value = remote.value.lock().unwrap()[..count as usize].to_vec();
             Ok(Snapshot::new(
                 EpicsValue::DoubleArray(value.into()),
                 0,
@@ -130,9 +152,14 @@ impl ClientChannel for Channel {
     }
 
     async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
-        let opened = self.0.opened();
+        let remote = self.0.clone();
+        *remote.puts.lock().unwrap() += 1;
+        let opened = remote.opened();
         Ok(Some(Box::pin(async move {
             opened.await;
+            if remote.fails() {
+                return Err(CaError::Disconnected.to_string());
+            }
             Ok(())
         })))
     }
@@ -187,7 +214,10 @@ const ARRAY_READ_WAIT: f64 = 2.0;
 const ARRAY_GET_CALLBACK_WAIT: f64 = 3.0;
 const SAVE_DATA_WAIT: f64 = 5.0;
 const RECORD_SCALAR_DATA: f64 = 15.0;
-/// What a lost detector's `NV` shows.
+
+/// `A1NV` of a link that names no PV.
+const NO_PV: f64 = 1.0;
+/// `D01NV` of a lost link.
 const PV_NO_READ: f64 = 2.0;
 
 const W: [f64; 3] = [7.0, 6.0, 5.0];
@@ -215,7 +245,7 @@ impl Ioc {
     /// trigger `A`.
     async fn new((mode, detectors): (&str, usize)) -> Ioc {
         let names = (1..=detectors).map(|n| format!("D{n}"));
-        let remotes = names.chain(["A".into(), "E".into()]);
+        let remotes = names.chain(["A".into(), "E".into(), "R".into()]);
         let remote = Network(Arc::new(
             remotes.map(|n| (n, Arc::new(Remote::new()))).collect(),
         ));
@@ -286,11 +316,16 @@ record(sscan, "S") {{
         self.db.get_pv("S.SMSG").unwrap().text_g().to_string()
     }
 
-    fn array(&self, detector: usize) -> Vec<f64> {
-        match self.db.get_pv(format!("S.D0{detector}DA")).unwrap() {
-            EpicsValue::FloatArray(v) => v[..3].iter().map(|x| f64::from(*x)).collect(),
+    fn read<const N: usize>(&self, field: &str) -> [f64; N] {
+        match self.db.get_pv(format!("S.{field}")).unwrap() {
+            EpicsValue::FloatArray(v) => std::array::from_fn(|i| f64::from(v[i])),
+            EpicsValue::DoubleArray(v) => std::array::from_fn(|i| v[i]),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn array(&self, detector: usize) -> [f64; 3] {
+        self.read(&format!("D0{detector}DA"))
     }
 
     async fn until(&self, what: &str, mut holds: impl FnMut() -> bool) {
@@ -331,6 +366,11 @@ record(sscan, "S") {{
         }
     }
 
+    async fn waits_for(&self, link: &str) {
+        let waits = format!("Waiting for {link} to connect");
+        self.until(&waits, || self.message() == waits).await;
+    }
+
     /// A client's put-callback of 1 to EXSC.
     async fn scan(&mut self) -> ProcessCompletion {
         self.announced();
@@ -342,15 +382,26 @@ record(sscan, "S") {{
 
     /// Starts a scan and holds the answer to the last detector's array get.
     async fn scan_to_the_final_get(&mut self) -> ProcessCompletion {
+        let client = self.scan_to_the_array_trigger().await;
+        self.detector().hold();
+        self.remote("A").release();
+        self.asked_for_the_arrays(3).await;
+        client
+    }
+
+    async fn scan_to_the_array_trigger(&mut self) -> ProcessCompletion {
         self.remote("A").hold();
         let client = self.scan().await;
         self.reached("DSTATE", ARRAY_READ_WAIT).await;
-        self.detector().hold();
-        self.remote("A").release();
-        self.reached("DSTATE", ARRAY_GET_CALLBACK_WAIT).await;
-        self.until("asked for the array", || self.detector().out() == [3])
-            .await;
         client
+    }
+
+    async fn asked_for_the_arrays(&self, elements: u32) {
+        self.reached("DSTATE", ARRAY_GET_CALLBACK_WAIT).await;
+        self.until("asked for the array", || {
+            self.detector().out() == [elements]
+        })
+        .await;
     }
 
     /// Starts a scan and holds the answer to the last detector's get of the
@@ -648,6 +699,48 @@ async fn the_arrays_are_read_after_their_trigger() {
     }
 }
 
+/// A client may prepare the next scan while this one waits for its arrays or
+/// for `AWAIT`. As in C, arrays not in yet go by the new points: `NPTS` of
+/// each, and the places of a scan that has them from no point of its own.
+#[epics_base_rs::epics_test]
+async fn the_next_scans_points_are_taken_behind_the_last_point() {
+    for held in [ARRAY_READ_WAIT, ARRAY_GET_CALLBACK_WAIT, SAVE_DATA_WAIT] {
+        for scan in SCANS {
+            println!("{scan:?} {held}");
+            let mut ioc = Ioc::new(scan).await;
+            let client = if held == ARRAY_GET_CALLBACK_WAIT {
+                ioc.scan_to_the_final_get().await
+            } else {
+                ioc.remote("A").hold();
+                ioc.put("AWAIT", EpicsValue::Short(1)).await;
+                let client = ioc.scan().await;
+                ioc.reached("DSTATE", ARRAY_READ_WAIT).await;
+                client
+            };
+            if held == SAVE_DATA_WAIT {
+                ioc.remote("A").release();
+                ioc.reached("DSTATE", SAVE_DATA_WAIT).await;
+            }
+            assert_eq!(ioc.number("FAZE"), RECORD_SCALAR_DATA);
+            ioc.put("NPTS", EpicsValue::Long(2)).await;
+            ioc.put("P1SP", EpicsValue::Double(-1.0)).await;
+            ioc.scan_up_to(5.0).await;
+            assert_eq!(ioc.number("DSTATE"), held);
+            ioc.remote("A").release();
+            ioc.detector().release();
+            ioc.put("AWAIT", EpicsValue::Short(0)).await;
+            ioc.ends(client).await;
+            let (places, read) = match scan.0.contains("1D ARRAY") {
+                _ if held == SAVE_DATA_WAIT => ([1.0, 2.0, 3.0], W),
+                false => ([1.0, 2.0, 3.0], [7.0, 6.0, 7.0]),
+                true => ([-1.0, 5.0, 5.0], [7.0, 6.0, 6.0]),
+            };
+            ioc.arrays_are(read);
+            assert_eq!(ioc.read("P1RA"), places);
+        }
+    }
+}
+
 /// The late answer to a killed scan's get is none of the PV's that took the
 /// detector's place.
 #[epics_base_rs::epics_test]
@@ -680,24 +773,109 @@ async fn a_renamed_detector_takes_no_late_answer() {
     }
 }
 
-/// A detector that disconnects while its array is out does not hold the scan,
-/// nor the other detectors' arrays.
+/// A detector that disconnects while its array is out and is not back in time
+/// does not hold the scan any longer, nor the other detectors' arrays.
 #[epics_base_rs::epics_test]
 async fn a_detector_lost_in_the_final_get_does_not_hold_the_scan() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
     for scan in SCANS {
-        println!("{scan:?}");
         let mut ioc = Ioc::new(scan).await;
         let client = ioc.scan_to_the_final_get().await;
-        *ioc.detector().fails.lock().unwrap() = 1;
-        ioc.detector().connection.lock().unwrap().as_ref().unwrap()(Connection::Disconnected);
-        ioc.reached(&format!("D0{}NV", ioc.detectors), PV_NO_READ)
-            .await;
-        ioc.detector().release();
+        ioc.detector().disconnects(1);
+        held.push((scan, ioc, client));
+    }
+    for (scan, mut ioc, client) in held {
+        println!("{scan:?}");
         ioc.ends(client).await;
+        assert_eq!(ioc.number("ALRT"), 1.0);
         for n in 1..ioc.detectors {
             assert_eq!(ioc.array(n), W);
         }
         assert_eq!(ioc.array(ioc.detectors), NOTHING);
+    }
+}
+
+/// An array detector lost in a point is waited for where its array is read.
+#[epics_base_rs::epics_test]
+async fn an_array_detector_lost_in_a_point_holds_only_its_array() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
+    for back in [true, false] {
+        for scan in SCANS {
+            let mut ioc = Ioc::new(scan).await;
+            let client = ioc.scan_to_the_first_get().await;
+            ioc.detector().disconnects(1);
+            ioc.waits_for(&format!("D0{}PV", ioc.detectors)).await;
+            assert_ne!(ioc.number("CPT"), 0.0);
+            if back {
+                ioc.detector().connects();
+            }
+            held.push((back, scan, ioc, client));
+        }
+    }
+    for (back, scan, mut ioc, client) in held {
+        println!("{scan:?} {back}");
+        ioc.ends(client).await;
+        assert_eq!(ioc.message(), "SCAN Complete");
+        assert_eq!(ioc.number("ALRT") == 0.0, back);
+        for n in 1..ioc.detectors {
+            assert_eq!(ioc.array(n), W);
+        }
+        let last = if back { W } else { NOTHING };
+        assert_eq!(ioc.array(ioc.detectors), last);
+        assert_eq!(*ioc.remote("A").puts.lock().unwrap(), 1);
+    }
+}
+
+/// The arrays are read behind a lost trigger too, which is put again when it
+/// is back.
+#[epics_base_rs::epics_test]
+async fn a_lost_array_trigger_leaves_the_arrays_to_be_read() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
+    for (put, back) in [(0, true), (0, false), (1, true), (1, false)] {
+        for scan in SCANS {
+            let mut ioc = Ioc::new(scan).await;
+            let client = if put == 0 {
+                let client = ioc.scan_to_the_first_get().await;
+                ioc.remote("A").disconnects(0);
+                ioc.detector().release();
+                client
+            } else {
+                ioc.remote("A").hold();
+                let client = ioc.scan().await;
+                ioc.reached("DSTATE", ARRAY_READ_WAIT).await;
+                ioc.remote("A").disconnects(1);
+                client
+            };
+            ioc.waits_for("A1PV").await;
+            if back {
+                ioc.remote("A").connects();
+            }
+            held.push((put, back, scan, ioc, client));
+        }
+    }
+    for (put, back, scan, mut ioc, client) in held {
+        println!("{scan:?} {put} {back}");
+        ioc.ends(client).await;
+        let end = if back {
+            ("SCAN Complete", 0.0)
+        } else {
+            ("Array trigger A1PV lost", 1.0)
+        };
+        assert_eq!((&*ioc.message(), ioc.number("ALRT")), end);
+        ioc.arrays_are(W);
+        assert_eq!(
+            *ioc.remote("A").puts.lock().unwrap(),
+            put + usize::from(back)
+        );
     }
 }
 
@@ -712,5 +890,192 @@ async fn a_failed_array_get_is_asked_again() {
         ioc.detector().release();
         ioc.ends(client).await;
         ioc.arrays_are(W);
+    }
+}
+
+/// An array on its way as `NPTS` changes keeps what came of it, and is 0
+/// beyond that.
+#[epics_base_rs::epics_test]
+async fn an_array_asked_for_other_points_keeps_what_came() {
+    for (asked, npts, point_scan, array_scan) in [
+        (3, 5, [7.0, 6.0, 5.0, 5.0, 5.0], [7.0, 6.0, 5.0, 0.0, 0.0]),
+        (1, 3, [7.0, 7.0, 7.0, 7.0, 7.0], [7.0, 0.0, 0.0, 0.0, 0.0]),
+        (3, 3, [7.0, 6.0, 5.0, 5.0, 5.0], [7.0, 6.0, 5.0, 5.0, 5.0]),
+        (5, 3, [7.0, 6.0, 5.0, 7.0, 7.0], [7.0, 6.0, 5.0, 5.0, 5.0]),
+        (3, 2, [7.0, 6.0, 7.0, 7.0, 7.0], [7.0, 6.0, 6.0, 6.0, 6.0]),
+    ] {
+        for (mode, detectors) in SCANS {
+            println!("{mode} {detectors} {asked} {npts}");
+            let of_points = mode.contains("P1SM");
+            let mode = format!(r#"{mode} field(R1PV, "R")"#);
+            let mut ioc = Ioc::new((&mode, detectors)).await;
+            ioc.reached("R1NV", 0.0).await;
+            let table = [1.0, 2.0, 3.0, 4.0, 5.0].to_vec();
+            ioc.put("P1PA", EpicsValue::DoubleArray(table.into())).await;
+            ioc.put("NPTS", EpicsValue::Long(asked)).await;
+            let client = ioc.scan_to_the_array_trigger().await;
+            ioc.detector().hold();
+            ioc.remote("R").hold();
+            ioc.remote("A").release();
+            let elements = asked.min(3) as u32;
+            ioc.asked_for_the_arrays(elements).await;
+            ioc.until("asked for R", || ioc.remote("R").out() == [elements])
+                .await;
+            ioc.put("NPTS", EpicsValue::Long(npts)).await;
+            assert_eq!(ioc.number("DSTATE"), ARRAY_GET_CALLBACK_WAIT);
+            ioc.remote("R").release();
+            ioc.detector().release();
+            ioc.ends(client).await;
+            let (points, came) = if of_points {
+                (asked, point_scan)
+            } else {
+                (npts, array_scan)
+            };
+            assert_eq!(ioc.number("CPT"), f64::from(points));
+            assert_eq!(ioc.read("P1RA"), came, "P1RA");
+            for n in 1..=detectors {
+                assert_eq!(ioc.read(&format!("D0{n}DA")), came, "D0{n}DA");
+            }
+        }
+    }
+}
+
+/// The answer still out as the arrays are asked for, to the read of a point
+/// or to the array of the scan before, is not the array's.
+#[epics_base_rs::epics_test]
+async fn an_answer_still_out_is_not_the_arrays() {
+    let new = [3.0, 2.0, 1.0];
+    for before in [false, true] {
+        for scan in SCANS {
+            println!("{scan:?} {before}");
+            let mut ioc = Ioc::new(scan).await;
+            let client = if before {
+                let client = ioc.scan_to_the_final_get().await;
+                ioc.act(&[Abort, Abort]).await;
+                ioc.ends(client).await;
+                let client = ioc.scan().await;
+                ioc.reached("FAZE", RECORD_SCALAR_DATA).await;
+                client
+            } else {
+                ioc.scan_to_the_first_get().await
+            };
+            for n in 1..=ioc.detectors {
+                *ioc.remote(&format!("D{n}")).value.lock().unwrap() = new;
+            }
+            ioc.act(&[Abort]).await;
+            ioc.reached("DSTATE", ARRAY_GET_CALLBACK_WAIT).await;
+            ioc.put("NPTS", EpicsValue::Long(5)).await;
+            ioc.detector().release();
+            ioc.ends(client).await;
+            let points = scan.0.contains("P1SM");
+            let expected = if points { [new[0]; 3] } else { new };
+            ioc.arrays_are(expected);
+        }
+    }
+}
+
+/// A scan killed in a point, its aborts seen by no pass of the record, asked
+/// for no array: what its detectors gave for the point is not one.
+#[epics_base_rs::epics_test]
+async fn a_points_answer_is_not_the_array_of_a_killed_scan() {
+    for (npts, scan) in SCANS.iter().flat_map(|scan| [(3, *scan), (1, *scan)]) {
+        println!("{scan:?} {npts}");
+        let mut ioc = Ioc::new(scan).await;
+        ioc.put("NPTS", EpicsValue::Long(npts)).await;
+        ioc.put("A1PV", EpicsValue::String("".into())).await;
+        ioc.reached("A1NV", NO_PV).await;
+        let client = ioc.scan_to_the_first_get().await;
+        ioc.put("DISA", EpicsValue::Short(1)).await;
+        ioc.detector().release();
+        ioc.until("answered", || ioc.detector().out().is_empty())
+            .await;
+        ioc.act(&[Abort, Abort]).await;
+        ioc.put("DISA", EpicsValue::Short(0)).await;
+        ioc.act(&[Process]).await;
+        ioc.ends(client).await;
+        ioc.arrays_are(NOTHING);
+    }
+}
+
+/// Nor is the rest of a longer array read before, which its link has once it
+/// is back from a loss that an aborted scan does not track.
+#[epics_base_rs::epics_test]
+async fn an_answered_array_grows_by_no_reconnect() {
+    for scan in SCANS.into_iter().filter(|(_, detectors)| *detectors > 1) {
+        println!("{scan:?}");
+        let mut ioc = Ioc::new(scan).await;
+        let client = ioc.scan().await;
+        ioc.ends(client).await;
+        ioc.arrays_are(W);
+
+        ioc.put("NPTS", EpicsValue::Long(2)).await;
+        let client = ioc.scan_to_the_array_trigger().await;
+        ioc.detector().hold();
+        ioc.remote("A").release();
+        ioc.asked_for_the_arrays(2).await;
+        ioc.until("D1 answered", || ioc.remote("D1").out().is_empty())
+            .await;
+        ioc.act(&[Abort]).await;
+        ioc.put("NPTS", EpicsValue::Long(3)).await;
+        ioc.remote("D1").disconnects(0);
+        ioc.reached("D01NV", PV_NO_READ).await;
+        ioc.remote("D1").connects();
+        ioc.reached("D01NV", 0.0).await;
+        ioc.detector().release();
+        ioc.ends(client).await;
+        let past = match scan.0.contains("1D ARRAY") {
+            true => 0.0,
+            false => W[1],
+        };
+        ioc.arrays_are([W[0], W[1], past]);
+    }
+}
+
+/// A detector the scan gave up waiting for has no array, though it is back
+/// before the others' are in: not a point's answer, nor the array from before
+/// it was lost.
+#[epics_base_rs::epics_test]
+async fn a_detector_back_too_late_gives_no_array() {
+    if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+        return;
+    }
+    let mut held = Vec::new();
+    for npts in [3, 1] {
+        for array_was_in in [false, true] {
+            for scan in SCANS.into_iter().filter(|(_, detectors)| *detectors > 1) {
+                let mut ioc = Ioc::new(scan).await;
+                ioc.put("NPTS", EpicsValue::Long(npts)).await;
+                let client = ioc.scan_to_the_array_trigger().await;
+                if array_was_in {
+                    ioc.detector().hold();
+                    ioc.remote("A").release();
+                    ioc.asked_for_the_arrays(npts as u32).await;
+                    ioc.until("D1 answered", || ioc.remote("D1").out().is_empty())
+                        .await;
+                    ioc.remote("D2").disconnects(0);
+                }
+                ioc.remote("D1").disconnects(0);
+                ioc.detector().release();
+                ioc.remote("A").release();
+                ioc.waits_for("D01PV").await;
+                ioc.detector().hold();
+                if array_was_in {
+                    ioc.remote("D2").connects();
+                }
+                held.push((npts, array_was_in, scan, ioc, client));
+            }
+        }
+    }
+    for (npts, array_was_in, scan, mut ioc, client) in held {
+        println!("{scan:?} {npts} {array_was_in}");
+        ioc.asked_for_the_arrays(npts as u32).await;
+        ioc.remote("D1").connects();
+        ioc.reached("D01NV", 0.0).await;
+        ioc.detector().release();
+        ioc.ends(client).await;
+        assert_eq!(ioc.array(1), NOTHING);
+        for n in 2..=ioc.detectors {
+            assert_eq!(ioc.array(n)[0], W[0], "D0{n}DA");
+        }
     }
 }

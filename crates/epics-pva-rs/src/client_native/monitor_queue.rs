@@ -35,9 +35,11 @@
 //! circuit's [`DeliveryFence`]: one task on the client's callback thread that
 //! runs each cycle's [`Deliver`] step in the order the reader routed the
 //! frames, woken once per read, and that a reply routed after a frame waits
-//! on.
+//! on. No merge crosses such a reply: it would reach the subscriber after a
+//! newer update. So with `n` replies waiting, up to `n + 1` updates stand
+//! where `queueSize` is less.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
@@ -45,7 +47,7 @@ use std::task::{Context, Poll, Waker};
 use epics_base_rs::runtime::background::JoinFuture;
 use epics_base_rs::runtime::task::Reactor;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::decode::Frame;
 use crate::proto::PvaHeader;
@@ -53,6 +55,7 @@ use crate::pvdata::FieldDesc;
 use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
 
 use super::channel::{Channel, ClientThread, ThreadWork};
+use super::server_conn::Reply;
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -107,7 +110,8 @@ struct Armed {
 }
 
 struct Inner {
-    q: VecDeque<Frame>,
+    /// Each frame with the number of its entry in the fence, 0 without.
+    q: VecDeque<(u64, Frame)>,
     /// pvxs `MonitorOp::queueSize` (`clientmon.cpp:52`, set from
     /// `record._options.queueSize` at `:763-766`).
     limit: usize,
@@ -161,65 +165,47 @@ impl Inner {
         }
     }
 
-    /// `true` when `frame` took a place of its own; `false` when it merged
-    /// into the tail, whose place is older, so a reply routed after either
-    /// still waits for the merge. A consumer that `waits` is behind no
-    /// update, so nothing merges for it.
-    fn push(&mut self, frame: Frame, waits: bool) -> bool {
-        if !is_data(&frame) || self.pipeline || waits || self.q.len() < self.limit {
-            self.q.push_back(frame);
+    /// `true` when `frame` took the place `at`; `false` when it merged into
+    /// the tail, whose place is older, so a reply routed after either still
+    /// waits for the merge. A consumer that `waits` is behind no update, so
+    /// nothing merges for it.
+    fn push(&mut self, at: u64, frame: Frame, waits: bool, replies: &Replies) -> bool {
+        let last = self.q.len();
+        let full = last >= self.limit && is_data(&frame) && !self.pipeline && !waits;
+        self.q.push_back((at, frame));
+        if !full {
             return true;
         }
-        // Full. pvxs squashes onto `queue.back()` only when that entry
-        // holds a value (`mon->queue.back().val`); a control tail is not
-        // assignable, and neither is a body we cannot decode. Every such
-        // case appends, which is the pre-bound behaviour for that one
-        // frame — the queue re-converges on the next DATA whose tail is
-        // mergeable.
-        let mergeable = self
-            .armed
-            .clone()
-            .filter(|_| self.q.back().is_some_and(is_data));
-        let Some(Armed { intro, counters }) = mergeable else {
-            self.q.push_back(frame);
-            return true;
+        // An older pair is there for sure once the pairs outnumber the replies.
+        let pairs = if last > replies.len() { last } else { 1 };
+        let pair = (1..=last).rev().take(pairs).find(|&i| {
+            let parted = self.q[i - 1].0..self.q[i].0;
+            replies.range(parted).next().is_none()
+        });
+        !pair.is_some_and(|i| self.merge_into(i - 1) && i == last)
+    }
+
+    /// Merges the frame behind `i` into the one at `i`.
+    ///
+    /// pvxs squashes onto `queue.back()` only when that entry holds a value
+    /// (`mon->queue.back().val`); a control frame is not assignable, and
+    /// neither is a body we cannot decode. Those stay apart, and the queue
+    /// converges on the next update that can merge.
+    fn merge_into(&mut self, i: usize) -> bool {
+        let Some(Armed { intro, counters }) = &self.armed else {
+            return false;
         };
-        let tail = self.q.back().expect("filtered on `back().is_some_and`");
-        let merged = squash_monitor_bodies(
-            &intro,
-            MonitorBody {
-                bytes: &tail.payload[BODY_AT..],
-                order: tail.order(),
-            },
-            MonitorBody {
-                bytes: &frame.payload[BODY_AT..],
-                order: frame.order(),
-            },
-            frame.order(),
-        );
-        match merged {
-            Ok(Squashed::Newer) => {
-                *self.q.back_mut().expect("filtered on `back().is_some_and`") = frame;
-                counters.n_squash.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-            Ok(Squashed::Body(body)) => {
-                let mut payload = Vec::with_capacity(BODY_AT + body.len());
-                payload.extend_from_slice(&frame.payload[..BODY_AT]);
-                payload.extend_from_slice(&body);
-                let header = PvaHeader::application(
-                    true,
-                    frame.order(),
-                    frame.header.command,
-                    payload.len() as u32,
-                );
-                *self.q.back_mut().expect("filtered on `back().is_some_and`") = Frame {
-                    header,
-                    payload: payload.into(),
-                };
-                counters.n_squash.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+        let (older, newer) = (&self.q[i].1, &self.q[i + 1].1);
+        if !is_data(older) || !is_data(newer) {
+            return false;
+        }
+        let [prior, next] = [older, newer].map(|frame| MonitorBody {
+            bytes: &frame.payload[BODY_AT..],
+            order: frame.order(),
+        });
+        let body = match squash_monitor_bodies(intro, prior, next, newer.order()) {
+            Ok(Squashed::Newer) => None,
+            Ok(Squashed::Body(body)) => Some(body),
             Err(reason) => {
                 // A malformed body cannot be merged. Deliver it: the drain
                 // loop's own decode faults it and resets the circuit, which
@@ -227,10 +213,25 @@ impl Inner {
                 // (`clientmon.cpp:596`). Swallowing it here would hide an
                 // upstream wire fault behind a squash.
                 tracing::debug!(%reason, "monitor squash skipped — malformed body");
-                self.q.push_back(frame);
-                true
+                return false;
             }
+        };
+        counters.n_squash.fetch_add(1, Ordering::Relaxed);
+        let (_, mut merged) = self.q.remove(i + 1).expect("a frame behind `i`");
+        if let Some(body) = body {
+            let mut payload = Vec::with_capacity(BODY_AT + body.len());
+            payload.extend_from_slice(&merged.payload[..BODY_AT]);
+            payload.extend_from_slice(&body);
+            merged.header = PvaHeader::application(
+                true,
+                merged.order(),
+                merged.header.command,
+                payload.len() as u32,
+            );
+            merged.payload = payload.into();
         }
+        self.q[i].1 = merged;
+        true
     }
 }
 
@@ -307,12 +308,13 @@ impl MonitorBacklog {
         match g.taker {
             Taker::Fence => {
                 let mut ready = fence.ready.lock();
-                if g.push(frame, ready.parked.is_some()) {
+                let (at, waits) = (ready.appended + 1, ready.parked.is_some());
+                if g.push(at, frame, waits, &ready.replies) {
                     ready.append(Arc::clone(self));
                 }
             }
             Taker::Cycle => {
-                g.push(frame, false);
+                g.push(0, frame, false, &Replies::new());
             }
         }
         g.publish_depth();
@@ -362,7 +364,9 @@ impl MonitorBacklog {
             let queued = std::mem::take(&mut g.q);
             g.publish_depth();
             match g.taker {
-                Taker::Fence => fence.append(Arc::clone(self)),
+                Taker::Fence => {
+                    fence.append(Arc::clone(self));
+                }
                 Taker::Cycle => self.notify.notify_one(),
             }
             queued
@@ -394,8 +398,8 @@ impl MonitorBacklog {
         *self.step.lock() = Some(step);
         let mut g = self.inner.lock();
         g.taker = Taker::Fence;
-        for _ in 0..g.q.len() {
-            fence.append(Arc::clone(self));
+        for queued in &mut g.q {
+            queued.0 = fence.append(Arc::clone(self));
         }
         if matches!(g.life, Life::Closed) {
             fence.append(Arc::clone(self));
@@ -404,11 +408,15 @@ impl MonitorBacklog {
         fence.flush();
     }
 
-    /// One ready entry: the oldest frame, handed to the step.
-    fn hand_on(&self) {
+    /// The ready entry numbered `at`: the oldest frame, handed to the step,
+    /// unless a merge has left this entry none.
+    fn hand_on(&self, at: u64) {
         let next = {
             let mut g = self.inner.lock();
-            let frame = g.q.pop_front();
+            if g.q.front().is_some_and(|oldest| oldest.0 > at) {
+                return;
+            }
+            let frame = g.q.pop_front().map(|(_, frame)| frame);
             if frame.is_some() {
                 g.publish_depth();
             }
@@ -459,7 +467,7 @@ impl MonitorBacklog {
             tokio::pin!(notified);
             {
                 let mut g = self.inner.lock();
-                if let Some(f) = g.q.pop_front() {
+                if let Some((_, f)) = g.q.pop_front() {
                     g.publish_depth();
                     return Some(f);
                 }
@@ -630,27 +638,76 @@ struct Progress {
 /// A fence as a [`FencePoint`] holds it: kept alive, its queue unnamed.
 trait Fence: Send + Sync {
     fn progress(&self) -> &Progress;
+    fn leave(&self, at: u64);
 }
 
 impl Fence for DeliveryFence {
     fn progress(&self) -> &Progress {
         &self.progress
     }
+
+    fn leave(&self, at: u64) {
+        leave(&mut self.ready.lock().replies, at);
+    }
+}
+
+/// How many replies wait behind the entry of each number: each has its
+/// [`Place`], or stands in [`Ready::waiting`].
+type Replies = BTreeMap<u64, usize>;
+
+fn leave(replies: &mut Replies, at: u64) {
+    if let Some(left) = replies.get_mut(&at) {
+        *left -= 1;
+        if *left == 0 {
+            replies.remove(&at);
+        }
+    }
+}
+
+/// A reply not sent yet: its caller is woken once the entry `at` is handed on.
+struct Waiting {
+    at: u64,
+    frame: Frame,
+    to: oneshot::Sender<Reply>,
 }
 
 #[derive(Default)]
 struct Ready {
     entries: VecDeque<Arc<MonitorBacklog>>,
     appended: u64,
+    replies: Replies,
+    /// In wire order.
+    waiting: VecDeque<Waiting>,
+    /// How many of `waiting` there may be before those whose caller has gone
+    /// are dropped from it.
+    sweep_at: usize,
+    /// One taken from `waiting` is being sent: a later one goes behind it.
+    sending: bool,
     /// The task, while it waits for entries.
     parked: Option<Waker>,
     started: bool,
 }
 
 impl Ready {
-    fn append(&mut self, backlog: Arc<MonitorBacklog>) {
+    fn append(&mut self, backlog: Arc<MonitorBacklog>) -> u64 {
         self.entries.push_back(backlog);
         self.appended += 1;
+        self.appended
+    }
+
+    fn wait(&mut self, reply: Waiting) {
+        if self.waiting.len() >= self.sweep_at {
+            self.waiting.retain(|gone| {
+                let kept = !gone.to.is_closed();
+                if !kept {
+                    leave(&mut self.replies, gone.at);
+                }
+                kept
+            });
+            self.sweep_at = 2 * self.waiting.len().max(2);
+        }
+        *self.replies.entry(reply.at).or_default() += 1;
+        self.waiting.push_back(reply);
     }
 }
 
@@ -666,8 +723,8 @@ impl DeliveryFence {
         })
     }
 
-    fn append(&self, backlog: Arc<MonitorBacklog>) {
-        self.ready.lock().append(backlog);
+    fn append(&self, backlog: Arc<MonitorBacklog>) -> u64 {
+        self.ready.lock().append(backlog)
     }
 
     /// Wakes the task if entries wait for it: once per read.
@@ -687,11 +744,44 @@ impl DeliveryFence {
     /// The place of a reply the reader routes now: behind every entry
     /// appended so far.
     pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
-        let at = self.ready.lock().appended;
+        let mut ready = self.ready.lock();
+        let at = ready.appended;
         if self.progress.handed.load(Ordering::Acquire) >= at {
             return FencePoint(None);
         }
-        FencePoint(Some((self.clone(), at)))
+        *ready.replies.entry(at).or_default() += 1;
+        drop(ready);
+        FencePoint(Some(Arc::new(Place {
+            fence: self.clone(),
+            at,
+        })))
+    }
+
+    /// Wakes the caller behind `to` with `frame`, once every entry appended so
+    /// far is handed on.
+    pub(super) fn wake_behind(&self, frame: Frame, to: oneshot::Sender<Reply>) {
+        let mut ready = self.ready.lock();
+        let at = ready.appended;
+        let sent = ready.waiting.is_empty() && !ready.sending;
+        if !sent || self.progress.handed.load(Ordering::Acquire) < at {
+            return ready.wait(Waiting { at, frame, to });
+        }
+        drop(ready);
+        let _ = to.send(Reply::new(frame, FencePoint::default()));
+    }
+
+    /// Sends every reply that waited for an entry up to `handed`.
+    fn wake_due(&self, handed: u64) {
+        let mut ready = self.ready.lock();
+        while ready.waiting.front().is_some_and(|next| next.at <= handed) {
+            let Waiting { at, frame, to } = ready.waiting.pop_front().expect("the front");
+            leave(&mut ready.replies, at);
+            ready.sending = true;
+            drop(ready);
+            let _ = to.send(Reply::new(frame, FencePoint::default()));
+            ready = self.ready.lock();
+        }
+        ready.sending = false;
     }
 
     /// Every entry appended so far into `batch`, or the task's waker kept
@@ -733,15 +823,39 @@ impl DeliveryFence {
 
     fn hand_on(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, work: &ThreadWork) {
         for backlog in batch.drain(..) {
-            backlog.hand_on();
-            work.callback_returned();
             let progress = &self.progress;
-            let handed = progress.handed.fetch_add(1, Ordering::SeqCst) + 1;
-            if handed >= progress.awaited.load(Ordering::SeqCst) {
+            let at = progress.handed.load(Ordering::Relaxed) + 1;
+            backlog.hand_on(at);
+            work.callback_returned();
+            progress.handed.store(at, Ordering::SeqCst);
+            if at >= progress.awaited.load(Ordering::SeqCst) {
                 progress.awaited.store(u64::MAX, Ordering::SeqCst);
                 progress.released.notify_waiters();
             }
+            self.wake_due(at);
         }
+    }
+
+    /// An update read now, which waits for [`Self::hand_on_ready`].
+    #[cfg(test)]
+    pub(crate) fn hold_an_update(self: &Arc<Self>) -> MonitorStream {
+        struct Update;
+        impl Deliver for Update {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let (sink, monitor) = MonitorSink::new(1, false, self);
+        monitor.attach_unrun(Box::new(Update));
+        let order = crate::proto::ByteOrder::Little;
+        let command = crate::proto::Command::Monitor.code();
+        sink.push(Frame {
+            header: crate::proto::PvaHeader::application(true, order, command, 0),
+            payload: bytes::Bytes::new(),
+        });
+        monitor
     }
 
     /// Hands on every entry appended so far, as the task does once woken.
@@ -776,21 +890,43 @@ async fn deliver_ready(fence: Weak<DeliveryFence>, work: Arc<ThreadWork>) {
 /// A reply's place in its connection's [`DeliveryFence`]; `None` when no
 /// entry was waiting to be handed on as it was routed.
 #[derive(Clone, Default)]
-pub(crate) struct FencePoint(Option<(Arc<dyn Fence>, u64)>);
+pub(crate) struct FencePoint(Option<Arc<Place>>);
+
+/// Behind the entry appended as number `at`, until dropped.
+struct Place {
+    fence: Arc<dyn Fence>,
+    at: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.fence.leave(self.at);
+    }
+}
 
 impl FencePoint {
+    /// The later of two places, `next` told of after this one: on another
+    /// fence it is the newer circuit's.
+    pub(crate) fn later(self, next: Self) -> Self {
+        match (&self.0, &next.0) {
+            (_, None) => self,
+            (Some(a), Some(b)) if Arc::ptr_eq(&a.fence, &b.fence) && a.at > b.at => self,
+            _ => next,
+        }
+    }
+
     pub(crate) fn is_reached(&self) -> bool {
         self.0
             .as_ref()
-            .is_none_or(|(fence, at)| fence.progress().handed.load(Ordering::Acquire) >= *at)
+            .is_none_or(|p| p.fence.progress().handed.load(Ordering::Acquire) >= p.at)
     }
 
     /// Once every entry appended before this point is handed on.
     pub(crate) async fn reached(self) {
-        let Some((fence, at)) = self.0 else {
+        let Some(place) = self.0 else {
             return;
         };
-        let progress = fence.progress();
+        let (progress, at) = (place.fence.progress(), place.at);
         loop {
             let released = progress.released.notified();
             let mut released = std::pin::pin!(released);
@@ -981,7 +1117,7 @@ mod tests {
         sink.push(data(&["b"], (0, 2, 0)));
         sink.push(data(&["c"], (0, 0, 3)));
         assert_eq!(q.counters(), (2, 1, 1));
-        let f = q.inner.lock().q.pop_front().expect("one entry");
+        let (_, f) = q.inner.lock().q.pop_front().expect("one entry");
         let (changed, a, b, c) = read(&f);
         assert_eq!(
             changed,
@@ -1003,7 +1139,7 @@ mod tests {
         assert_eq!(q.counters().0, 0);
         let g = q.inner.lock();
         assert_eq!(g.q.len(), 4, "the FINISH and the post-FINISH DATA append");
-        assert_eq!(g.q[2].payload[4], 0x10, "the FINISH survives in place");
+        assert_eq!(g.q[2].1.payload[4], 0x10, "the FINISH survives in place");
     }
 
     /// pvxs disables the squash under `pipeline` (`clientmon.cpp:686`) —
@@ -1123,6 +1259,224 @@ mod tests {
         fence.hand_on_ready();
         assert_eq!(log.taken(), ["q 120"]);
         assert!(ready(reached.as_mut()));
+    }
+
+    /// A caller waiting for `frame`, whose wake runs `woken`.
+    struct Caller(oneshot::Receiver<Reply>, Waker);
+
+    impl Caller {
+        fn new(woken: impl Fn() + Send + Sync + 'static) -> (oneshot::Sender<Reply>, Self) {
+            struct Runs<F>(F);
+            impl<F: Fn() + Send + Sync> std::task::Wake for Runs<F> {
+                fn wake(self: Arc<Self>) {
+                    (self.0)();
+                }
+            }
+            let (to, reply) = oneshot::channel();
+            let mut caller = Self(reply, Waker::from(Arc::new(Runs(woken))));
+            assert!(caller.poll().is_pending());
+            (to, caller)
+        }
+
+        fn poll(&mut self) -> Poll<Option<i32>> {
+            std::pin::Pin::new(&mut self.0)
+                .poll(&mut Context::from_waker(&self.1))
+                .map(|reply| reply.ok().map(|reply| read(reply.frame()).1))
+        }
+    }
+
+    /// Each waiting caller is woken once the updates read before its reply
+    /// are handed on, before those read after it; with none before it, as the
+    /// reply is read.
+    #[test]
+    fn a_caller_is_woken_between_the_updates_before_its_reply_and_those_after() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 4, false);
+        stream.attach_unrun(log.step("a"));
+        let call = |name: &'static str, a: i32| {
+            let log = log.clone();
+            let (to, caller) = Caller::new(move || log.0.lock().push(name.into()));
+            fence.wake_behind(data(&["a"], (a, 0, 0)), to);
+            caller
+        };
+        let mut first = call("first", 1);
+        assert_eq!(log.taken(), ["first"]);
+        sink.push(data(&["a"], (1, 0, 0)));
+        let mut second = call("second", 2);
+        let mut third = call("third", 3);
+        sink.push(data(&["a"], (2, 0, 0)));
+        let mut fourth = call("fourth", 4);
+        sink.push(data(&["a"], (3, 0, 0)));
+        assert!(log.taken().is_empty());
+        fence.hand_on_ready();
+        assert_eq!(
+            log.taken(),
+            ["a 100", "second", "third", "a 200", "fourth", "a 300"]
+        );
+        let mut fifth = call("fifth", 5);
+        assert_eq!(log.taken(), ["fifth"]);
+        let replies = [&mut first, &mut second, &mut third, &mut fourth, &mut fifth]
+            .map(|caller| caller.poll());
+        assert_eq!(replies, [1, 2, 3, 4, 5].map(|a| Poll::Ready(Some(a))));
+        assert!(fence.ready.lock().replies.is_empty());
+    }
+
+    /// The reader may route a reply while the task still wakes the caller of
+    /// an earlier one.
+    #[test]
+    fn a_reply_read_while_an_earlier_caller_is_woken_goes_behind_it() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 4, false);
+        stream.attach_unrun(log.step("a"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        let (to_later, mut later) = Caller::new({
+            let log = log.clone();
+            move || log.0.lock().push("later".into())
+        });
+        let to_later = Mutex::new(Some(to_later));
+        let (to_earlier, mut earlier) = Caller::new({
+            let (fence, log) = (fence.clone(), log.clone());
+            move || {
+                let to = to_later.lock().take().expect("woken once");
+                fence.wake_behind(data(&["a"], (2, 0, 0)), to);
+                log.0.lock().push("earlier".into());
+            }
+        });
+        fence.wake_behind(data(&["a"], (1, 0, 0)), to_earlier);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["a 100", "earlier", "later"]);
+        assert_eq!(earlier.poll(), Poll::Ready(Some(1)));
+        assert_eq!(later.poll(), Poll::Ready(Some(2)));
+    }
+
+    /// Callers that give up while a callback keeps the fence from handing on
+    /// leave no more replies in it than twice those that still wait, and hold
+    /// no update back.
+    #[test]
+    fn a_reply_whose_caller_has_gone_is_dropped_from_the_fence() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 1, false);
+        stream.attach_unrun(log.step("a"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        let held = || {
+            let ready = fence.ready.lock();
+            (ready.waiting.len(), ready.replies.values().sum::<usize>())
+        };
+        let mut callers = Vec::new();
+        for i in 1..=6 {
+            let (to, caller) = Caller::new(|| ());
+            fence.wake_behind(data(&["a"], (i, 0, 0)), to);
+            callers.push(caller);
+            for _ in 0..100 {
+                fence.wake_behind(data(&["a"], (0, 0, 0)), oneshot::channel().0);
+                let most = 2 * callers.len().max(2);
+                assert!(held().0 <= most, "{} replies stand", held().0);
+                assert_eq!(held().0, held().1);
+            }
+            sink.push(data(&["a"], (i + 1, 0, 0)));
+        }
+        assert_eq!(stream.counters().2, 7);
+        fence.hand_on_ready();
+        assert_eq!(held(), (0, 0));
+        assert_eq!(
+            callers.iter_mut().map(Caller::poll).collect::<Vec<_>>(),
+            (1..=6).map(|i| Poll::Ready(Some(i))).collect::<Vec<_>>()
+        );
+    }
+
+    /// Whatever ends the subscription an entry belongs to, the entry is
+    /// passed, and a fence that goes ends the wait of its callers.
+    #[test]
+    fn a_caller_is_woken_though_the_updates_before_its_reply_reach_no_one() {
+        let fence = DeliveryFence::new();
+        let mut callers = Vec::new();
+        let mut call = |a| {
+            let (to, caller) = Caller::new(|| ());
+            fence.wake_behind(data(&["a"], (a, 0, 0)), to);
+            callers.push(caller);
+        };
+        let (dropped_sink, dropped) = armed_on(&fence, 4, false);
+        dropped.attach_unrun(Log::default().step("a"));
+        dropped_sink.push(data(&["a"], (1, 0, 0)));
+        call(1);
+        drop(dropped);
+        let (ended_sink, ended) = armed_on(&fence, 4, false);
+        ended.attach_unrun(Box::new(Recorder {
+            name: "b",
+            log: Log::default(),
+            ends_after: 1,
+        }));
+        ended_sink.push(data(&["a"], (2, 0, 0)));
+        ended_sink.push(data(&["a"], (3, 0, 0)));
+        call(2);
+        drop(ended_sink);
+        call(3);
+        fence.hand_on_ready();
+        ended.cancel();
+        let (sink, stream) = armed_on(&fence, 4, false);
+        stream.attach_unrun(Log::default().step("c"));
+        sink.push(data(&["a"], (4, 0, 0)));
+        call(4);
+        drop((sink, stream, dropped_sink, ended));
+        drop(fence);
+        assert_eq!(
+            callers.iter_mut().map(Caller::poll).collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(3), None].map(Poll::Ready)
+        );
+    }
+
+    /// A reply takes the updates behind it apart from those before it, on
+    /// every subscription; once no one waits for it, it does not.
+    #[test]
+    fn an_update_behind_a_reply_merges_into_none_before_it() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink_a, a) = armed_on(&fence, 1, false);
+        let (sink_b, b) = armed_on(&fence, 1, false);
+        a.attach_unrun(log.step("a"));
+        b.attach_unrun(log.step("b"));
+        sink_a.push(data(&["a"], (1, 0, 0)));
+        let reply = fence.point();
+        sink_b.push(data(&["a"], (5, 0, 0)));
+        drop(fence.point());
+        sink_a.push(data(&["b"], (0, 2, 0)));
+        sink_a.push(data(&["c"], (0, 0, 3)));
+        sink_b.push(data(&["b"], (0, 6, 0)));
+        assert_eq!((a.counters().0, b.counters().0), (1, 1));
+        drop(reply);
+        sink_a.push(data(&["a"], (4, 0, 0)));
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["a 100", "b 560", "a 423"]);
+        assert!(fence.ready.lock().replies.is_empty());
+    }
+
+    /// Replies nobody waits for any more leave no update behind, and an entry
+    /// left without its update hands on none that is behind a reply.
+    #[test]
+    fn at_most_one_update_more_than_waiting_replies_stands_in_the_queue() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 1, false);
+        stream.attach_unrun(log.step("a"));
+        let mut replies = Vec::new();
+        for i in 1..=20 {
+            sink.push(data(&["a"], (i, 0, 0)));
+            let reply = fence.point();
+            replies.truncate(3);
+            replies.push(reply);
+        }
+        sink.push(data(&["a"], (21, 0, 0)));
+        assert_eq!(stream.counters(), (16, 5, 5));
+        let mut batch = std::mem::take(&mut fence.ready.lock().entries);
+        let mut newest = batch.split_off(20);
+        fence.hand_on(&mut batch, &ThreadWork::default());
+        assert!(replies.iter().all(FencePoint::is_reached));
+        assert_eq!(log.taken(), ["a 100", "a 200", "a 300", "a 2000"]);
+        fence.hand_on(&mut newest, &ThreadWork::default());
+        assert_eq!(log.taken(), ["a 2100"]);
     }
 
     /// A closed slot is reported to the step once, after what it queued.

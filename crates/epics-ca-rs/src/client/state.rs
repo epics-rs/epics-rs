@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -204,6 +205,8 @@ pub(crate) struct ChannelInner {
     pub access_rights: AccessRights,
     /// Connection event broadcaster
     pub conn_tx: ConnEvents,
+    /// How many connects it has announced.
+    pub connections: u64,
     /// When the last successful connection was established
     pub last_connected_at: Option<Instant>,
 }
@@ -241,7 +244,9 @@ impl ChannelInner {
         snapshots: &ChannelSnapshots,
         fresh: Option<ChannelSnapshotPublic>,
     ) {
-        if let Some(snap) = fresh {
+        self.connections += 1;
+        if let Some(mut snap) = fresh {
+            snap.connection = NonZeroU64::new(self.connections);
             snapshots.insert(self.cid, snap);
         }
         self.publish(snapshots, Some(self.access_rights));
@@ -256,6 +261,7 @@ impl ChannelInner {
         if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
                 snap.state = self.state();
+                snap.connection = NonZeroU64::new(self.connections);
                 if let Some(rights) = rights {
                     snap.access_rights = rights;
                 }
@@ -854,7 +860,25 @@ mod announce_tests {
             server_addr: Some("127.0.0.1:5064".parse().unwrap()),
             access_rights,
             conn_tx,
+            connections: 0,
             last_connected_at: None,
+        }
+    }
+
+    fn snapshot_of(ch: &ChannelInner, state: ChannelState) -> ChannelSnapshotPublic {
+        ChannelSnapshotPublic {
+            sid: ch.sid,
+            native_type: DbFieldType::Double,
+            element_count: 1,
+            server_addr: ch.server_addr.unwrap(),
+            access_rights: GRANTED,
+            state,
+            connection: None,
+            writer: crate::client::types::DirectServerWriter::new(
+                epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+                crate::client::types::CircuitIo::new(),
+            ),
+            server_minor: 13,
         }
     }
 
@@ -876,22 +900,7 @@ mod announce_tests {
         announce: impl FnOnce(&mut ChannelInner, &ChannelSnapshots) + Send + 'static,
     ) -> Seen {
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
-        snapshots.insert(
-            ch.cid,
-            ChannelSnapshotPublic {
-                sid: ch.sid,
-                native_type: DbFieldType::Double,
-                element_count: 1,
-                server_addr: ch.server_addr.unwrap(),
-                access_rights: GRANTED,
-                state: held_state,
-                writer: crate::client::types::DirectServerWriter::new(
-                    epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
-                    crate::client::types::CircuitIo::new(),
-                ),
-                server_minor: 13,
-            },
-        );
+        snapshots.insert(ch.cid, snapshot_of(&ch, held_state));
         let cid = ch.cid;
         let mut rx = ch.conn_tx.view().subscribe();
         let (reply, mut woke) = epics_base_rs::runtime::sync::oneshot::channel();
@@ -1001,6 +1010,43 @@ mod announce_tests {
         assert_eq!(seen.after, None);
     }
 
+    /// A connect, also of a circuit that only stopped answering, and also one
+    /// nothing looked at before the next, publishes a number of its own; a
+    /// change of the rights keeps it.
+    #[test]
+    fn each_connect_is_a_connection_of_its_own() {
+        let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        let mut ch = channel(Link::Disconnected, GRANTED);
+        let mut seen = Vec::new();
+        for connects in [vec![false], vec![false, true], vec![true, false, false]] {
+            for recovers in connects {
+                let circuit = CircuitIo::new();
+                ch.link = Link::Unresponsive(Installed::new(DbFieldType::Double, circuit.clone()));
+                let fresh = (!recovers).then(|| {
+                    ch.link = Link::Disconnected;
+                    ch.announce(&snapshots, Announce::Disconnected);
+                    snapshot_of(&ch, ChannelState::Connected)
+                });
+                if recovers {
+                    ch.announce(&snapshots, Announce::Disconnected);
+                }
+                ch.link = Link::connected(DbFieldType::Double, circuit);
+                ch.announce_connected(&snapshots, fresh);
+            }
+            let connection = |snapshots: &ChannelSnapshots| snapshots.get(&1).unwrap().connection;
+            let now = connection(&snapshots);
+            assert!(now.is_some() && !seen.contains(&now), "{now:?} again");
+            let rights = AccessRights {
+                read: true,
+                write: false,
+            };
+            ch.announce(&snapshots, Announce::Rights(rights));
+            assert_eq!(connection(&snapshots), now, "a change of the rights");
+            seen.push(now);
+        }
+        assert_eq!(seen, [1, 3, 6].map(NonZeroU64::new));
+    }
+
     /// Recovery from an unresponsive circuit: a `wait_connected` caller is
     /// woken like any receiver, so it must not return while the snapshot
     /// still reads Unresponsive (and `access_rights()` none).
@@ -1050,6 +1096,7 @@ mod announce_tests {
                 server_addr: ch.server_addr.unwrap(),
                 access_rights: AccessRights::from_u32(0),
                 state: ChannelState::Unresponsive,
+                connection: NonZeroU64::new(1),
                 writer: crate::client::types::DirectServerWriter::new(
                     epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
                     crate::client::types::CircuitIo::new(),

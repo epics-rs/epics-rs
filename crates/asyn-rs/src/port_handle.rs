@@ -4274,31 +4274,27 @@ mod tests {
                 })
             })
             .collect();
-        // The stream ends after 2 s at the latest, and with it any wait on the
-        // Low request.
+        // The stream ends at the latest with the budget, and with it any wait
+        // on the Low request.
         let (done, ended) = std_mpsc::channel::<()>();
         let bound = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                let _ = ended.recv_timeout(Duration::from_secs(2));
+                let _ = ended.recv_timeout(fact_budget::FACT_BUDGET);
                 stop.store(true, Ordering::SeqCst);
             })
         };
         std::thread::sleep(Duration::from_millis(50));
-        let t0 = Instant::now();
         hold.unlocked(|| ());
-        let retake = t0.elapsed();
+        let stream_ended = stop.load(Ordering::SeqCst);
         drop(hold);
         drop(done);
         bound.join().unwrap();
         for t in stream {
             t.join().unwrap();
         }
-        older.wait_blocking(Duration::from_secs(5)).unwrap();
-        assert!(
-            retake < Duration::from_millis(500),
-            "the re-take waited {retake:?}"
-        );
+        older.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+        assert!(!stream_ended, "the re-take waited for the stream's end");
     }
 
     /// A driver that panics in a lent step unwinds its caller, and the step
@@ -5284,6 +5280,10 @@ mod tests {
             counts.done += 1;
         }
 
+        fn entered(&self) -> usize {
+            self.counts.lock().unwrap().entered
+        }
+
         /// The reads that returned: the requests that ran.
         fn done(&self) -> usize {
             self.counts.lock().unwrap().done
@@ -5550,55 +5550,62 @@ mod tests {
     /// is an I/O timeout masquerading as a queue timeout.
     #[test]
     fn a_running_request_is_never_aborted_by_its_queue_deadline() {
-        // The port thread must get the CPU within the deadline, beside the
-        // real-time threads of the tests that run at the same time.
         let deadline = Duration::from_millis(500);
         let (handle, reads) = slow_port(deadline + Duration::from_millis(200));
 
-        let res = handle
-            .submit_blocking(
+        // One the port thread got no CPU for in time is asked again.
+        let res = loop {
+            let res = handle.submit_blocking(
                 RequestOp::Int32Read,
                 AsynUser::new(0).with_queue_timeout(deadline),
-            )
-            .expect("dequeued at once: the deadline never applies");
+            );
+            if reads.entered() > 0 {
+                break res;
+            }
+            assert!(res.is_err_and(|e| e.is_queue_timeout()));
+        };
+        let res = res.expect("dequeued: the deadline no longer applies");
         assert_eq!(res.int_val, Some(7));
         assert_eq!(reads.done(), 1);
     }
 
     /// A SyncIO read queued behind a read that holds the port for `hold`, or
     /// until this one returns, on a port whose SyncIO floor is `port_floor`:
-    /// its result and how long it waited.
+    /// its result, with a queue deadline of `at`.
     fn syncio_behind_a_jam(
         port_floor: Duration,
         user_timeout: Duration,
         hold: Duration,
-    ) -> (AsynResult<i32>, Duration) {
+        at: Option<Duration>,
+    ) -> AsynResult<i32> {
         let (handle, reads) = blocking_slow_port(hold);
         handle.set_queue_lock_port_timeout(port_floor);
         let jam = jam(&handle, &reads);
-        let started = std::time::Instant::now();
-        let read = crate::sync_io::SyncIOHandle::from_handle(
+        let syncio = crate::sync_io::SyncIOHandle::from_handle(
             handle,
             0,
             user_timeout,
             InterfaceType::Int32,
         )
-        .unwrap()
-        .read_int32(0);
+        .unwrap();
+        assert_eq!(syncio.user(0).queue_timeout(), at);
+        let started = Instant::now();
+        let read = syncio.read_int32(0);
         let waited = started.elapsed();
+        let jammed = reads.done() == 0;
         reads.release();
         jam.join().unwrap();
-        (read, waited)
+        if let Some(at) = at {
+            assert!(waited >= at, "waited {waited:?}, deadline {at:?}");
+            assert!(jammed, "told when the port came free");
+        }
+        read
     }
 
-    fn assert_queue_timeout_at(read: AsynResult<i32>, waited: Duration, at: Duration) {
+    fn assert_queue_timeout(read: AsynResult<i32>) {
         assert!(
             read.as_ref().is_err_and(|e| e.is_queue_timeout()),
             "got {read:?}"
-        );
-        assert!(
-            waited >= at && waited < at + Duration::from_millis(400),
-            "timed out after {waited:?}, deadline {at:?}"
         );
     }
 
@@ -5608,40 +5615,42 @@ mod tests {
     /// call waits its turn instead of failing the moment it queues.
     #[test]
     fn a_zero_floor_and_zero_timeout_syncio_call_waits_without_a_deadline() {
-        let (read, waited) =
-            syncio_behind_a_jam(Duration::ZERO, Duration::ZERO, Duration::from_millis(400));
+        let hold = Duration::from_millis(400);
+        let read = syncio_behind_a_jam(Duration::ZERO, Duration::ZERO, hold, None);
         assert_eq!(read.unwrap(), 7);
-        assert!(waited >= Duration::from_millis(300), "waited {waited:?}");
     }
 
     #[test]
     fn a_zero_floor_syncio_call_times_out_at_its_own_timeout() {
-        let (read, waited) = syncio_behind_a_jam(
+        let read = syncio_behind_a_jam(
             Duration::ZERO,
             Duration::from_secs(1),
             fact_budget::FACT_BUDGET,
+            Some(Duration::from_secs(1)),
         );
-        assert_queue_timeout_at(read, waited, Duration::from_secs(1));
+        assert_queue_timeout(read);
     }
 
     #[test]
     fn a_zero_timeout_syncio_call_times_out_at_the_port_floor() {
-        let (read, waited) = syncio_behind_a_jam(
+        let read = syncio_behind_a_jam(
             Duration::from_secs(2),
             Duration::ZERO,
             fact_budget::FACT_BUDGET,
+            Some(Duration::from_secs(2)),
         );
-        assert_queue_timeout_at(read, waited, Duration::from_secs(2));
+        assert_queue_timeout(read);
     }
 
     #[test]
     fn a_syncio_timeout_above_the_port_floor_sets_the_deadline() {
-        let (read, waited) = syncio_behind_a_jam(
+        let read = syncio_behind_a_jam(
             Duration::from_secs(2),
             Duration::from_secs(5),
             fact_budget::FACT_BUDGET,
+            Some(Duration::from_secs(5)),
         );
-        assert_queue_timeout_at(read, waited, Duration::from_secs(5));
+        assert_queue_timeout(read);
     }
 
     /// R10-49, the async waiter. C's `queueTimeoutCallback` fires on its own

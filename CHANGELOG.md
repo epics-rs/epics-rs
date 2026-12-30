@@ -273,6 +273,7 @@ Command lines
 - autosave: a priority set with `set_saveTask_priority` right after the first `create_*_set` line is kept.
 - autosave: the console names the file, the line and the text that is not read, when a request file does not end with a newline or a line is longer than 198 bytes. As in C, that PV is not saved; nothing said so. End the file with a newline.
 - autosave: on RTEMS, where folders cannot be listed, the config menu reports that and fails; it showed an empty list.
+- Examples: `sim-detector` and `mini-beamline` restore the settings of their detector and plugins at a restart; their `st.cmd` gave the restore the `.req` file. A `.sav` that an earlier start left is read at the next one.
 - caputlog-rs: a record behind the log PV that runs `caPutJsonLogInit` no longer stops the logger and itself for good.
 - asyn: a waveform of UCHAR sends its bytes to the device; it sent the text `[65, 66, ...]`.
 - asyn: `\x02` in AOUT, OEOS or IEOS of an asyn record, or in the command of `asynOctetCmdResponse` and `asynOctetWriteRead`, is the byte 2, as in C; it was taken as four characters.

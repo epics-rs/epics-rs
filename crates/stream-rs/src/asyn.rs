@@ -1965,7 +1965,7 @@ impl Inner {
                     ));
                     self.fail_read(
                         wait,
-                        |stands| matches!(stands, Wait::Open(_)),
+                        |stands| stands == Wait::Open(None),
                         StreamIoStatus::StreamIoNoReply,
                         buffer,
                     );

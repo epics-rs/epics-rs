@@ -4853,3 +4853,26 @@ both_ends! {
     an_answer_behind_lines_as_the_driver_gives_the_answer
     an_output_drops_what_was_put_back
 }
+
+/// The line begun goes on past the read it came in, which gives nothing.
+fn a_read_that_ends_as_the_line_is_asked_for(ends: Ends) {
+    let protocol = "p { ReplyTimeout = 100000; ReadTimeout = 300; in \"%s\"; }";
+    with_lines_and(ends, IO_INTR, protocol, async |ioc| {
+        polls(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UTIMEOUT".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let read = holds_read(ioc);
+        asks_as_it_hears(ioc);
+        ioc.in_a_read();
+        piece(ioc, "5");
+        silence_of(Duration::from_millis(450));
+        read.send(()).unwrap();
+        match ends {
+            Ends::OfProtocol => ioc.until("REC.STAT", READ).await,
+            Ends::OfPort => ioc.until("REC", "5").await,
+        }
+    });
+}
+
+both_ends! { a_read_that_ends_as_the_line_is_asked_for }

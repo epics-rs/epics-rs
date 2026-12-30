@@ -1875,14 +1875,18 @@ impl Scene {
     }
 
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
+        self.held_short_of(11.0, r, e, mode).await;
+    }
+
+    async fn held_short_of(&self, degrees: f64, r: &Rig, e: f64, mode: f64) {
         r.rests().await;
-        assert!(self.at(r) < 10.9, "{}", r.shown());
+        assert!(self.at(r) < degrees - 0.1, "{}", r.shown());
         self.unless_lost(r, ("E", e)).await;
         self.assert_told_of_the_stop(r, mode);
         self.stays(r).await;
-        assert!(self.at(r) < 10.9, "{}", r.shown());
+        assert!(self.at(r) < degrees - 0.1, "{}", r.shown());
         self.assert_shown(r, e);
-        self.assert_not_sent_on(r, r.f(r.prog.theta));
+        self.assert_not_sent_on(degrees, r, r.f(r.prog.theta));
     }
 
     fn assert_shown(&self, r: &Rig, e: f64) {
@@ -1943,13 +1947,14 @@ impl Scene {
         SETPOINTS.iter().filter(shown).count()
     }
 
-    /// Short of 11 degrees, and not sent on to `held` after the stop. The stop can
+    /// Short of `degrees`, and not sent on to `held` after the stop. The stop can
     /// catch the motor just there; it puts VAL to the readback, which no setpoint
     /// of a program is to the last digit.
-    fn assert_not_sent_on(&self, r: &Rig, held: f64) {
+    fn assert_not_sent_on(&self, degrees: f64, r: &Rig, held: f64) {
         let [to, at] = ["VAL", "RBV"].map(|of| r.f(&self.first(of)));
         let sent_on = to != at && (to / self.degree - held).abs() < 1e-3;
-        assert!(!sent_on && self.at(r) < 10.9, "{held}: {}", r.shown());
+        let short = self.at(r) < degrees - 0.1;
+        assert!(!sent_on && short, "{held}: {}", r.shown());
     }
 
     fn e_is(&self, r: &Rig, e: f64) -> bool {
@@ -3266,7 +3271,7 @@ impl Scene {
         assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
-        self.assert_not_sent_on(&r, 10.6);
+        self.assert_not_sent_on(11.0, &r, 10.6);
         self.stays(&r).await;
         self.put_to(&r, 10.6).await;
         r.rests().await;
@@ -3303,7 +3308,7 @@ impl Scene {
         r.until("the tweak taken", |r| r.f("M:HR1_worldIncBO") == 0.0)
             .await;
         r.rests().await;
-        self.assert_not_sent_on(&r, r.f("M:HR1_phi1SetAO") / self.degree);
+        self.assert_not_sent_on(11.0, &r, r.f("M:HR1_phi1SetAO") / self.degree);
         self.stays(&r).await;
     }
 
@@ -3402,7 +3407,7 @@ impl Scene {
         assert!(self.at(&r) < 10.9, "{}", r.shown());
         self.unless_lost(&r, ("E", e)).await;
         self.assert_told_of_the_stop(&r, 1.0);
-        self.assert_not_sent_on(&r, 10.6);
+        self.assert_not_sent_on(11.0, &r, 10.6);
         self.stays(&r).await;
         self.assert_shown(&r, e);
     }
@@ -4019,7 +4024,7 @@ impl Scene {
         self.start_held_by(&self.stands_on_the_way().0).await
     }
 
-    /// In Auto from 10 to 11 degrees, or by Put, and past 10.2, where the program
+    /// In Auto from 10 to `degrees`, or by Put, and past 10.2, where the program
     /// stands: what is typed until [`Self::goes_on`] is all there at its next look.
     /// One put between a look and what the program puts of it is lost, as in C.
     async fn sent_and_held(
@@ -4027,14 +4032,15 @@ impl Scene {
         r: &Rig,
         hold: &Mutex<Option<Hold>>,
         auto: bool,
+        degrees: f64,
     ) -> std::sync::mpsc::Sender<()> {
         self.back_to_10(r).await;
         r.ready(f64::from(auto)).await;
         let state = self.stands_on_the_way().1;
         let go = if auto {
-            self.stopped_in(state, r, hold, 11.0).await
+            self.stopped_in(state, r, hold, degrees).await
         } else {
-            self.request(r, 11.0).await;
+            self.request(r, degrees).await;
             r.idle().await;
             let go = self.hold(r, hold, state);
             r.put(self.prog.put, 1.0).await;
@@ -4055,7 +4061,7 @@ impl Scene {
         let (r, hold) = self.start_held_on_the_way().await;
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            let go = self.sent_and_held(&r, &hold, auto).await;
+            let go = self.sent_and_held(&r, &hold, auto, 11.0).await;
             for (pv, v) in typed {
                 r.put(pv, v).await;
             }
@@ -4399,7 +4405,7 @@ impl Scene {
         let (r, hold) = self.start_held_on_the_way().await;
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            let go = self.sent_and_held(&r, &hold, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             for (pv, v) in &typed {
                 r.put(pv, *v).await;
             }
@@ -4442,19 +4448,24 @@ impl Scene {
         }
     }
 
-    /// Neither is done, and the last one is what Put does.
+    /// Neither is done, and the last one is what Put does. The motors ride while the
+    /// program stands; a round in which STOP comes past half way says nothing, as it
+    /// can reach them at their targets.
     async fn a_stop_behind_two(mut self, orders: &[&str]) {
         self.goes_slowly();
         let (r, hold) = self.start_held_on_the_way().await;
         for kinds in left(orders) {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            let go = self.sent_and_held(&r, &hold, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 14.0).await;
             for (pv, v) in typed {
                 r.put(pv, v).await;
             }
             self.goes_on(&r, go).await;
-            self.stop(&r).await;
-            self.held(&r, shown[0].1).await;
+            self.stop_all(&r).await;
+            if self.at(&r) > 12.0 {
+                another_round(8);
+            }
+            self.held_short_of(14.0, &r, shown[0].1, 1.0).await;
             self.shows(&r, &shown);
             self.quickly(&r, self.put_to(&r, 10.6)).await;
             tell(PASSED);
@@ -4468,7 +4479,7 @@ impl Scene {
             let typed = self.typed(&r, kinds);
             let e = self.energy(&r, 10.55);
             r.put(step, (e - self.energy(&r, 10.6)) * unit).await;
-            let go = self.sent_and_held(&r, &hold, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(typed[0].0, typed[0].1).await;
             r.put(up, 1.0).await;
             r.put(typed[1].0, typed[1].1).await;
@@ -4490,7 +4501,7 @@ impl Scene {
         let ratio = r.f(&z) / r.f(offset);
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            let go = self.sent_and_held(&r, &hold, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(typed[0].0, typed[0].1).await;
             r.put(offset, r.f(offset) * 0.98).await;
             r.put(typed[1].0, typed[1].1).await;
@@ -4514,7 +4525,7 @@ impl Scene {
         let speeds = r.speeds();
         for kinds in left(orders) {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            let go = self.sent_and_held(&r, &hold, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(&disabled, 1.0).await;
             for (pv, v) in typed {
                 r.put(pv, v).await;
@@ -4552,7 +4563,7 @@ impl Scene {
         for kinds in orders {
             let first = self.typed(&r, kinds)[0];
             let last = self.one_for(&r, kinds.chars().last().unwrap(), 14.0);
-            let go = self.sent_and_held(&r, &hold, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(first.0, first.1).await;
             r.put(last.0, last.1).await;
             self.goes_on(&r, go).await;

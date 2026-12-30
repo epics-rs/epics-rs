@@ -130,10 +130,10 @@ fn is_put_off(ioc: &Ioc) -> Instant {
     begun
 }
 
-/// What the scene did by now it did in a pause of a second.
-fn in_the_pause(begun: Instant) {
+/// What the scene did by now it did in the pause.
+fn in_the_pause(begun: Instant, pause: Duration) {
     // not-a-wait: the pause goes by the clock
-    if begun.elapsed() >= LONG {
+    if begun.elapsed() >= pause {
         panic!("the pause is over: {}", crate::common::TOO_LATE);
     }
 }
@@ -215,10 +215,11 @@ fn is_not_sent_to_a_device_that_is_away() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(LISTENS, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         asks(ioc, RequestOp::SetAutoConnect { yes: false });
         let begun = Instant::now();
         asks(ioc, RequestOp::Disconnect);
+        in_the_pause(put_off, LONG);
         wait_until("the loss", || ioc.get("REC.SEVR") == "3");
         let told = begun.elapsed();
         sends_no_more(ioc);
@@ -241,8 +242,9 @@ fn is_not_sent_to_a_port_that_is_shut_down() {
     let protocol = format!("Terminator = LF; {SELDOM} p {{ in \"%s\"; @init {{ out \"I\"; }} }}");
     test_block_on(async {
         let ioc = &ioc_on(flags, &protocol, LISTENS, |_| {}).await;
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         asks(ioc, RequestOp::ShutdownPort);
+        in_the_pause(put_off, LONG);
         sends_no_more(ioc);
         let cycles = ioc.get("N");
         // absence-window: a run that started itself anew would show it.
@@ -259,9 +261,10 @@ fn is_not_sent_by_a_protocol_that_is_gone() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(LISTENS, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         let next = format!("Terminator = LF; {SELDOM} p {{ in \"%s\"; }}");
         ioc.reload("REC", &next, "").output();
+        in_the_pause(put_off, LONG);
         sends_no_more(ioc);
         piece(ioc, "last\n");
         ioc.until("REC", "last").await;
@@ -315,7 +318,7 @@ fn is_sent_behind_a_break(times: &str) {
         let begun = is_put_off(ioc);
         piece(ioc, "4");
         std::thread::sleep(Duration::from_millis(200)); // not-a-wait: the silence the line breaks off in
-        in_the_pause(begun);
+        in_the_pause(begun, LONG);
         is_sent_once(ioc, begun, LONG).await;
     });
 }
@@ -676,12 +679,13 @@ fn goes_before_the_lines_of_each_connection() {
     let records = [LISTENS, SHOWN].concat();
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(&records, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         piece(ioc, "1\n2\n");
         ioc.driver(reconnect);
         piece(ioc, "3\n");
         ioc.driver(reconnect);
         piece(ioc, "4\n5\n");
+        in_the_pause(put_off, LONG);
         wait_until("the third", || {
             let shown = ioc.get("SHOWN");
             let is_sent = wire(ioc) != "I I ";
@@ -759,13 +763,15 @@ fn loses_no_line_of_a_megabyte() {
     }
     let protocol = "ExtraInput = Ignore; in \"%1c\"; @init { out \"I\"; }";
     with_ioc(LISTENS, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         let line = format!("7{}\n", "x".repeat((1 << 16) - 2)).leak();
         for _ in 0..15 {
             piece(ioc, line);
         }
         piece(ioc, "8\n");
-        assert_eq!(wire(ioc), "I I ");
+        let seen = wire(ioc);
+        in_the_pause(put_off, LONG);
+        assert_eq!(seen, "I I ");
         sent(ioc, "I I I");
         ioc.until("N", "16").await;
         assert_eq!((&*ioc.get("REC"), &*ioc.get("REC.SEVR")), ("8", "0"));
@@ -780,10 +786,11 @@ fn polls_at_its_pace_meanwhile() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(LISTENS, POLLS, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         let (begun, before) = (Instant::now(), ioc.reads.load(Ordering::Relaxed));
         let data = b"P4\n|5\n|6\n".to_vec();
         asks(ioc, RequestOp::OctetWrite { data });
+        in_the_pause(put_off, POLL);
         sent(ioc, "I I P4 |5 |6 I");
         ioc.until("REC", "6").await;
         let reads = ioc.reads.load(Ordering::Relaxed) - before;
@@ -824,11 +831,13 @@ fn parts_the_values_that_came_before_it() {
                     p { in \"%s\"; @init { out \"I\"; } }";
     test_block_on(async {
         let ioc = &ioc(protocol, LISTENS, true, |_| {}).await;
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         piece(ioc, "12");
         std::thread::sleep(Duration::from_millis(300)); // not-a-wait: the silence that ends the value
         piece(ioc, "34");
-        assert_eq!(wire(ioc), "I I ");
+        let seen = wire(ioc);
+        in_the_pause(put_off, LONG);
+        assert_eq!(seen, "I I ");
         sent(ioc, "I I I");
         ioc.until("N", "2").await;
         assert_eq!((&*ioc.get("REC"), &*ioc.get("REC.SEVR")), ("34", "0"));
@@ -1118,9 +1127,10 @@ fn is_sent_to_the_device_behind_one_that_is_gone() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(LISTENS, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         piece(ioc, "4\n");
         asks(ioc, RequestOp::Int32Write { value: 7 });
+        in_the_pause(put_off, LONG);
         sent(ioc, "I I I");
         ioc.until("REC", "4").await;
         piece(ioc, "last\n");
@@ -1138,10 +1148,11 @@ fn is_sent_behind_a_read_that_finds_no_device() {
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     let times = "PollPeriod = 100000;";
     with_ioc(LISTENS, times, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         let data = b"QGONE".to_vec();
         asks(ioc, RequestOp::OctetWrite { data });
         piece(ioc, "4\n");
+        in_the_pause(put_off, LONG);
         sent(ioc, "I I QGONEI");
         ioc.until("REC", "4").await;
     });
@@ -1161,7 +1172,7 @@ fn is_sent_behind_a_read_in_its_pause_that_finds_no_device() {
         ioc.db_put("REC", "SCAN", "I/O Intr");
         ioc.until("REC.SEVR", "3").await;
         let seen = wire(ioc);
-        in_the_pause(begun);
+        in_the_pause(begun, LONG);
         assert_eq!(seen, "I I QGONE");
         sent(ioc, "I I QGONEI");
         piece(ioc, "4\n");
@@ -1178,9 +1189,10 @@ fn is_sent_to_a_port_that_calls_nothing_back() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(LISTENS, POLLS, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         let data = b"Q4\n|5\n".to_vec();
         asks(ioc, RequestOp::OctetWrite { data });
+        in_the_pause(put_off, POLL);
         sent(ioc, "I I Q4 |5 I");
         piece(ioc, "6\n");
         ioc.until("N", "1").await;
@@ -1225,10 +1237,11 @@ fn hands_no_line_to_the_run_that_begins_behind_it() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(PASSIVE, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let put_off = is_put_off(ioc);
         piece(ioc, "4\n");
         answers(ioc, b"PPAUSE|5\n");
         ioc.put("REC", "PROC", "1");
+        in_the_pause(put_off, LONG);
         sent(ioc, "I I PPAUSE|5 I");
         ioc.until("N", "1").await;
         assert_eq!(ioc.get("REC"), "5");

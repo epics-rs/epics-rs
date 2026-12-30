@@ -1364,16 +1364,16 @@ impl DrvAsynIPServerPort {
         // ahead of the bind on both hosted and embedded targets.
         let socket = socket::udp_socket(addr, socket::SocketOptions::FANOUT)
             .map_err(|e| self.setup_failure(&e))?;
-        socket
-            .set_nonblocking(OWNED_NONBLOCKING)
-            .map_err(|e| AsynError::Status {
-                status: AsynStatus::Error,
-                message: format!("UDP set_nonblocking failed: {e}"),
-            })?;
         let socket = Arc::new(socket);
+        let reader =
+            socket::DatagramReader::new(Arc::clone(&socket), UDP_SHUTDOWN_LOOK).map_err(|e| {
+                AsynError::Status {
+                    status: AsynStatus::Error,
+                    message: format!("UDP set_read_timeout failed: {e}"),
+                }
+            })?;
 
         self.udp_shutdown.store(false, Ordering::SeqCst);
-        let socket_t = Arc::clone(&socket);
         let cache_t = Arc::clone(&self.udp_cache);
         let shutdown_t = Arc::clone(&self.udp_shutdown);
         let port_name = self.base.port_name.to_string();
@@ -1386,14 +1386,7 @@ impl DrvAsynIPServerPort {
             .name(format!("udp-server-{port_name}"))
             .spawn(move || {
                 trace_listening(&trace_t, &port_name, &server_info);
-                udp_recv_loop(
-                    socket_t,
-                    UDP_SHUTDOWN_LOOK,
-                    cache_t,
-                    shutdown_t,
-                    port_name,
-                    interrupts_t,
-                )
+                udp_recv_loop(reader, cache_t, shutdown_t, port_name, interrupts_t)
             })
             .map_err(|e| AsynError::Status {
                 status: AsynStatus::Error,
@@ -1870,13 +1863,10 @@ const UDP_SHUTDOWN_LOOK: Duration = Duration::from_millis(200);
 /// discarded — C parity, line 311 `recvfrom(fd, buf, size, 0,
 /// NULL, NULL)`). Only fetches a fresh datagram when the cache is
 /// empty (C parity, line 190 `if Pos==0 && Size==0 then recvfrom
-/// else sleep`). Exits when `shutdown` flips to true, looked at every `look`.
-///
-/// Only the poll waits: on Windows a `recv` that its timeout ends may lose the
-/// datagram that arrives at that moment. `socket` is non-blocking.
+/// else sleep`). Exits when `shutdown` flips to true, looked at after each read
+/// of `reader`.
 fn udp_recv_loop(
-    socket: Arc<UdpSocket>,
-    look: Duration,
+    reader: socket::DatagramReader<Arc<UdpSocket>>,
     cache: Arc<Mutex<UdpCache>>,
     shutdown: Arc<AtomicBool>,
     port_name: String,
@@ -1896,13 +1886,9 @@ fn udp_recv_loop(
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let received = match socket::poll_ready(&*socket, socket::Readiness::Readable, Some(look)) {
-            Ok(false) => continue,
-            Ok(true) => socket.recv(&mut buf),
-            Err(e) => Err(e),
-        };
-        match received {
-            Ok(n) => {
+        match reader.read(|socket| socket.recv(&mut buf)) {
+            Ok(None) => continue,
+            Ok(Some(n)) => {
                 {
                     let mut c = cache.lock();
                     c.data.clear();
@@ -1930,10 +1916,9 @@ fn udp_recv_loop(
                     },
                 );
             }
-            // DRV-56: a non-fatal recv error (a datagram dropped after the
-            // poll saw it, or an EINTR signal interruption) must NOT exit the
-            // worker — loop and re-check shutdown. C's UDP worker
-            // (drvAsynIPServerPort.c:322-337) assigns `UDPbufferSize =
+            // DRV-56: a non-fatal recv error (an EINTR signal interruption)
+            // must NOT exit the worker — loop and re-check shutdown. C's UDP
+            // worker (drvAsynIPServerPort.c:322-337) assigns `UDPbufferSize =
             // recvfrom(...)` with no error check, so on EINTR it stores -1 and
             // silently stops receiving; that is a C bug, not a contract —
             // recover here by retrying instead of copying it.
@@ -3511,9 +3496,9 @@ mod tests {
         srv.disconnect(&AsynUser::default()).unwrap();
     }
 
-    /// Datagrams sent as the worker's poll expires arrive once each, in order.
+    /// Datagrams sent as the worker's wait ends arrive once each, in order.
     #[test]
-    fn a_datagram_sent_as_the_poll_expires_arrives_once() {
+    fn a_datagram_sent_as_the_wait_ends_arrives_once() {
         use std::net::UdpSocket as ClientSock;
         const LOOK: Duration = Duration::from_millis(1);
         let mut srv = DrvAsynIPServerPort::new("udp_look", "127.0.0.1:0 UDP").unwrap();
@@ -3521,11 +3506,6 @@ mod tests {
         // The port's own worker looks too rarely for this.
         srv.stop_udp_worker();
         let socket = srv.udp_socket.lock().clone().unwrap();
-        assert_eq!(
-            socket.read_timeout().unwrap(),
-            None,
-            "on Windows a recv that expires may lose a datagram"
-        );
 
         let (seen, arrived) = std::sync::mpsc::channel();
         let _cb = srv
@@ -3539,18 +3519,19 @@ mod tests {
             .unwrap();
         let client = ClientSock::bind("127.0.0.1:0").unwrap();
         let to = socket.local_addr().unwrap();
+        let reader = socket::DatagramReader::new(socket, LOOK).unwrap();
         let cache = Arc::clone(&srv.udp_cache);
         let shutdown = Arc::new(AtomicBool::new(false));
         let interrupts = InterruptManager::from_shared_state(srv.base.interrupts.shared_state());
         let worker = {
             let (cache, shutdown) = (Arc::clone(&cache), Arc::clone(&shutdown));
             std::thread::spawn(move || {
-                udp_recv_loop(socket, LOOK, cache, shutdown, "udp_look".into(), interrupts)
+                udp_recv_loop(reader, cache, shutdown, "udp_look".into(), interrupts)
             })
         };
 
         for i in 0..300u32 {
-            // not-a-wait: spreads the sends over the ends of the polls.
+            // not-a-wait: spreads the sends over the ends of the waits.
             std::thread::sleep(LOOK + Duration::from_micros(u64::from(i % 20) * 50));
             client.send_to(&i.to_be_bytes(), to).unwrap();
             assert_eq!(arrived.recv_timeout(FACT_BUDGET).unwrap(), i.to_be_bytes());

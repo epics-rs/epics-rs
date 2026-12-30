@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 use super::SEARCH_WORK_TIME_LIMIT;
 use super::search::{Again, Claim, Claims, Open, SearchRequest};
-use super::search_room::{Counted, Places};
+use super::search_room::Places;
 
 /// The bytes of a name that one place of [`Claims::room`] stands for.
 const NAME_BYTES: usize = 256;
@@ -32,11 +32,11 @@ const ASKS: usize = 8;
 pub(crate) struct Kept(Arc<Mutex<Questions>>);
 
 #[derive(Default)]
-struct Questions(HashMap<(SocketAddr, u32), (RecordName, AbortHandle, Counted)>);
+struct Questions(HashMap<(SocketAddr, u32), (RecordName, AbortHandle)>);
 
 impl Questions {
     fn end(&mut self, requester: SocketAddr, cid: u32) {
-        if let Some((_, wait, _)) = self.0.remove(&(requester, cid)) {
+        if let Some((_, wait)) = self.0.remove(&(requester, cid)) {
             wait.abort();
         }
     }
@@ -64,7 +64,7 @@ impl Drop for Asked {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        for (_, (_, wait, _)) in self.0.lock().0.drain() {
+        for (_, (_, wait)) in self.0.lock().0.drain() {
             wait.abort();
         }
     }
@@ -96,21 +96,17 @@ impl Kept {
                 kept.end(requester, *cid);
                 continue;
             };
+            let earlier = kept.0.get(&(requester, cid));
+            if earlier.is_some_and(|(earlier, _)| *earlier != name) {
+                kept.end(requester, cid);
+            }
             let places = 1 + name.as_bytes().len() / NAME_BYTES;
-            let earlier = match kept.0.get(&(requester, cid)) {
-                Some((earlier, ..)) if *earlier == name => places,
-                Some(_) => {
-                    kept.end(requester, cid);
-                    0
-                }
-                None => 0,
-            };
-            let Some((room, counted)) = client.take(places, earlier) else {
+            let Some(room) = client.take(places) else {
                 continue;
             };
             let (wait, registration) = AbortHandle::new_pair();
-            let question = (name.clone(), wait.clone(), counted);
-            if let Some((_, wait, _)) = kept.0.insert((requester, cid), question) {
+            let question = (name.clone(), wait.clone());
+            if let Some((_, wait)) = kept.0.insert((requester, cid), question) {
                 wait.abort();
             }
             let asked = Asked {
@@ -187,9 +183,10 @@ impl Waiting {
 mod tests {
     use super::*;
     use crate::proto::ByteOrder;
+    use crate::server_native::CompositeSource;
     use crate::server_native::search::SearchRequest;
     use crate::server_native::search::held::HeldSource;
-    use crate::server_native::{CompositeSource, SEARCH_WORK_LIMIT};
+    use crate::server_native::search_room::PLACES;
     use fact_budget::FACT_BUDGET;
     use tokio::sync::mpsc;
 
@@ -395,7 +392,7 @@ mod tests {
             cid: 1,
             name: "LATER:x".into(),
             wait: rig.kept.0.lock().0[&(asker(1), 1)].1.clone(),
-            _room: rig.claims.room.client(asker(1)).take(1, 0).unwrap().0,
+            _room: rig.claims.room.client(asker(1)).take(1).unwrap(),
         };
         assert!(ended.end());
         rig.search(asker(1), &[(1, "LATER:y")]);
@@ -455,7 +452,7 @@ mod tests {
         let (_, waiting) = rig.asked(asker(1), &[(1, "LATER:x")]);
         assert_eq!(rig.search(asker(1), &[(1, "A")]), [1]);
         assert_eq!(rig.kept.len(), 0);
-        assert_eq!(rig.claims.room.free(), SEARCH_WORK_LIMIT - 1);
+        assert_eq!(rig.claims.room.free(), PLACES - 1);
         drop(waiting);
         rig.nothing_is_left().await;
     }
@@ -475,7 +472,7 @@ mod tests {
         }));
         assert_eq!(rig.answer().await, (asker(1), vec![2]));
         assert_eq!(rig.kept.len(), 0);
-        assert_eq!(rig.claims.room.free(), SEARCH_WORK_LIMIT - 1);
+        assert_eq!(rig.claims.room.free(), PLACES - 1);
         sent.notify_one();
         rig.nothing_is_left().await;
     }
@@ -613,9 +610,9 @@ mod tests {
         for names in names.chunks(1_000) {
             rig.search(asker(1), names);
         }
-        assert_eq!(rig.kept.len(), 4_096);
+        assert_eq!(rig.kept.len(), 16_384);
         rig.search(asker(2), &[(1, "LATER:x")]);
-        assert_eq!(rig.kept.len(), 4_097);
+        assert_eq!(rig.kept.len(), 16_385);
         let listener = std::mem::take(&mut rig.kept);
         rig.search(asker(3), &names[..200]);
         assert_eq!(rig.kept.len(), 200);
@@ -630,21 +627,69 @@ mod tests {
         rig.nothing_is_left().await;
     }
 
-    /// A name asked for again has the place it had, so an asker with as many
-    /// as it may have gets them all anew, and one with more gets none.
+    /// Names searched again are all asked anew, beside an asker with many
+    /// names no one has too.
     #[epics_macros_rs::epics_test]
-    async fn an_asker_at_its_bound_asks_all_its_names_again() {
-        for (count, anew) in [(200, 200), (201, 0)] {
+    async fn names_searched_again_are_asked_anew() {
+        for dead in [0, 20_000] {
+            let mut rig = Rig::new();
+            let names: Vec<_> = (0..dead).map(|cid| (cid, "LATER:no")).collect();
+            let dead = rig.asked(asker(1), &names);
+            let names: Vec<_> = (0..3_000).map(|cid| (cid, "LATER:x")).collect();
+            let first = rig.asked(asker(2), &names);
+            let (_, again) = rig.asked(asker(2), &names);
+            assert_eq!(again.as_ref().map(|again| again.0.len()), Some(3_000));
+            drop((dead, first, again));
+            rig.nothing_is_left().await;
+        }
+    }
+
+    /// A name searched again takes a place more until its earlier question is
+    /// gone. Where the asker may hold no more, that question stays open.
+    #[epics_macros_rs::epics_test]
+    async fn an_asker_at_its_bound_keeps_all_its_names() {
+        for (count, anew) in [(100, 100), (101, 99), (200, 0)] {
             let mut rig = Rig::new();
             let names: Vec<_> = (0..count).map(|cid| (cid, "LATER:x")).collect();
             let (_, first) = rig.asked(asker(1), &names);
             let taken = rig.claims.room.taken_but(6_000);
             let (_, again) = rig.asked(asker(1), &names);
             assert_eq!(again.as_ref().map_or(0, |again| again.0.len()), anew);
-            assert_eq!(rig.kept.len(), count as usize);
-            drop((first, again, taken));
+            rig.source.looked_up(&["LATER:x"], true);
+            let answers = Mutex::new(Vec::new());
+            for waiting in [first, again].into_iter().flatten() {
+                let answer = |cids: Vec<u32>| {
+                    answers.lock().extend(cids);
+                    ready(())
+                };
+                waiting.answered(answer).await;
+            }
+            let mut answers = answers.into_inner();
+            answers.sort_unstable();
+            assert_eq!(answers, (0..count).collect::<Vec<_>>());
+            drop(taken);
             rig.nothing_is_left().await;
         }
+    }
+
+    /// Questions that ended count while their places are held, so an asker
+    /// that takes no answer and searches the same CIDs for ever new names
+    /// leaves room for others.
+    #[epics_macros_rs::epics_test]
+    async fn an_asker_that_reads_nothing_leaves_room_for_others() {
+        let mut rig = Rig::new();
+        let names: Vec<_> = (0..40_000).map(|n| format!("LATER:{n}")).collect();
+        let ask = |names: &[String]| {
+            let names: Vec<_> = (0..).zip(names.iter().map(String::as_str)).collect();
+            rig.asked(asker(1), &names).1
+        };
+        let held: Vec<_> = names.chunks(100).map(ask).collect();
+        assert_eq!(rig.claims.room.free(), PLACES - 16_384);
+        let names: Vec<_> = (0..200).map(|cid| (cid, "LATER:x")).collect();
+        let (_, other) = rig.asked(asker(2), &names);
+        assert_eq!(other.as_ref().map(|other| other.0.len()), Some(200));
+        drop((held, other));
+        rig.nothing_is_left().await;
     }
 
     /// A question ends [`SEARCH_WORK_TIME_LIMIT`] after its SEARCH.

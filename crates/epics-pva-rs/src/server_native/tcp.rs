@@ -20133,7 +20133,7 @@ mod tests {
         let mut circuit = Circuit::open();
         circuit.search(&[(50, "LATER:X"), (51, "A")]).await;
         assert_eq!(circuit.next().await, Some(vec![51]));
-        let room = super::super::SEARCH_WORK_LIMIT;
+        let room = super::super::search_room::PLACES;
         assert_eq!(circuit.claims.room.free(), room - 1);
         drop(std::mem::replace(
             &mut circuit.client,

@@ -5,7 +5,7 @@
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use asyn_rs::request::{OctetReadOp, RequestOp};
+use asyn_rs::request::{OctetReadOp, PortCalls, RequestOp};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{sleep, test_block_on};
 use stream_rs::bus::StreamIoStatus::{StreamIoEnd, StreamIoSuccess, StreamIoTimeout};
@@ -44,20 +44,21 @@ fn piece(ioc: &Ioc, text: &'static str) {
     ioc.driver(move |port| port.interrupts().notify(octet(text)));
 }
 
-/// Reads of a client on a new connection, a piece each.
+/// Reads of a client on a new connection, a piece each. It holds the port: the
+/// look of a record would tell the loss as its own.
 fn read(ioc: &Ioc, pieces: &'static str) {
     ioc.driver(move |port| {
-        let submit = |op| port.submit_blocking(op, AsynUser::new(0));
-        let write = RequestOp::OctetWrite {
-            data: format!("P{pieces}").into(),
+        let reads = move |port: &mut dyn PortCalls| {
+            let data = format!("P{pieces}").into();
+            for mut op in [RequestOp::Connect, RequestOp::OctetWrite { data }] {
+                port.call(&mut op, AsynUser::new(0)).unwrap();
+            }
+            for _ in pieces.split('|') {
+                let read = OctetReadOp::Read { buf_size: 16 };
+                let _ = port.octet_read(read, AsynUser::new(0));
+            }
         };
-        submit(RequestOp::Connect).unwrap();
-        submit(write).unwrap();
-        for _ in pieces.split('|') {
-            // a record's poll may have been first
-            let read = OctetReadOp::Read { buf_size: 16 };
-            let _ = port.submit_octet_read_blocking(read, AsynUser::new(0));
-        }
+        port.lock_port_blocking(AsynUser::new(0), reads).unwrap();
     });
 }
 

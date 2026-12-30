@@ -1752,9 +1752,9 @@ enum ExecState {
 /// task, or `None` to IGNORE this EXEC — either the op is already
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
 /// in-flight task), the op no longer exists, or the source ended the channel:
-/// the client sends the EXEC again on its next one. An op whose answers fill
-/// the line counts as still `Executing` ([`ReplyLine::make_room`]). The
-/// returned `op_id`
+/// on its next one a pvxs client sends the EXEC again, this crate's only a
+/// GET's. An op whose answers fill the line counts as still `Executing`
+/// ([`ReplyLine::make_room`]). The returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32, replies: &ReplyLine) -> Option<u64> {
@@ -8662,7 +8662,8 @@ impl ChannelTx {
     ///
     /// There is no permit for an error the client is to ask again for
     /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
-    /// there is: the client would run the PUT or RPC again.
+    /// there is: without it a pvxs client would run the PUT or RPC again, and
+    /// this crate's would not know that it ran.
     async fn reserve_reply<E>(
         &self,
         reply: UnsentReply<E>,
@@ -11966,6 +11967,19 @@ async fn open_op(
         };
     }
 
+    // The source may end the channel here, before the client hands it a
+    // command: one that arrives on an ended channel is dropped, and its client
+    // cannot know that it never ran.
+    if kind == OpKind::Rpc {
+        let ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: None,
+            log: crate::server_native::source::RemoteLog::unread(),
+        };
+        source.notify_channel_operation(ch.name.as_bytes(), &ctx, &ch.control);
+    }
+
     // Attribute the op INIT reply to the channel (pvxs
     // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
     if let Some(buf) = accept_init(&mut ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
@@ -12195,19 +12209,13 @@ async fn handle_op(
     let op = ch.ops().get(&ioid).cloned();
     let (intro, mask, init_pv_request, put_sink) = match op {
         Some(o) => {
-            // data/control frames must match the operation
-            // kind bound at INIT. pvxs `serverget.cpp:421-436`
-            // resets the connection when a GET/PUT/RPC IOID is hit
-            // by the wrong operation class, and `servermon.cpp:
-            // 611-632` does the same for MONITOR. Pre-fix Rust
-            // looked up only descriptor+mask and proceeded into the
-            // current command's branch — a client could INIT a GET
-            // and later run MONITOR start/ack against the same IOID,
-            // spawning a subscriber task or sending a stray response
-            // the original operation never negotiated.
+            // An op takes no command but its INIT's. pvxs resets the circuit too
+            // where one of the two is a MONITOR (`serverget.cpp:429`,
+            // `servermon.cpp:621`) or the op is an RPC (`serverget.cpp:437`);
+            // any other mix it runs and never answers (CBUG-AP289).
             if o.kind != kind {
                 return Err(PvaError::Decode(format!(
-                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid} (pvxs serverget.cpp:421-436 protocol error)",
+                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid}",
                     kind, o.kind
                 )));
             }

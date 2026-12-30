@@ -29,7 +29,8 @@ async fn until(what: &str, fact: impl Fn() -> bool) {
     }
 }
 
-/// `Q`, whose steps put into `T` and `N`; `T` writes on through `out`.
+/// `Q`, whose steps put into `T` and `N`; `T` writes on through `t`'s `OUT`.
+/// `SEEN` counts its runs that find `Q` busy.
 async fn ioc(steps: &str, t: &str) -> Arc<PvDatabase> {
     IocBuilder::new()
         .register_record_type("sseq", || Box::new(SseqRecord::default()))
@@ -39,6 +40,7 @@ async fn ioc(steps: &str, t: &str) -> Arc<PvDatabase> {
                 record(sseq, "Q") {{ {steps} field(FLNK, "ENDED") }}
                 record(ao, "T") {{ {t} }}
                 record(ao, "N") {{ }}
+                record(calc, "SEEN") {{ field(INPA, "Q.BUSY") field(CALC, "VAL+A") }}
                 record(calc, "ENDED") {{ field(CALC, "VAL+1") }}
                 "#
             ),
@@ -110,6 +112,132 @@ async fn an_abort_in_a_delay_leaves_the_step_unput() {
     write("ABORT").await.unwrap();
     until("the sequence has ended", || read(&db, "Q.BUSY") == 0.0).await;
     assert_eq!(read(&db, "N"), 1.0);
+}
+
+/// `processCallback` asks for an abort ahead of the `DOLn` read and
+/// `processNextLink` behind the put (`sseqRecord.c:621`, `:446`).
+#[epics_macros_rs::epics_test]
+async fn an_abort_by_a_steps_own_read_comes_after_its_put() {
+    let db = ioc(
+        r#"field(DOL1, "T PP") field(LNK1, "N PP")"#,
+        r#"field(VAL, "3") field(OUT, "Q.ABORT")"#,
+    )
+    .await;
+    for _ in 0..3 {
+        put(&db, "DO1", EpicsValue::Double(0.0)).await;
+        sequence(&db).await;
+        assert_eq!((read(&db, "Q.ABORT"), read(&db, "Q.ABORTING")), (0.0, 0.0));
+        assert_eq!(read(&db, "N"), 3.0);
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_abort_by_a_steps_own_read_drops_the_later_ones() {
+    let db = ioc(
+        r#"field(DO1, "5") field(LNK1, "N.HOPR") field(DLY2, "0.01") field(DOL2, "T PP")
+           field(LNK2, "N.LOPR") field(DLY3, "600") field(DO3, "7") field(LNK3, "N.HIHI")"#,
+        r#"field(VAL, "3") field(OUT, "Q.ABORT")"#,
+    )
+    .await;
+    sequence(&db).await;
+    let puts = ["N.HOPR", "N.LOPR", "N.HIHI"].map(|pv| read(&db, pv));
+    assert_eq!(puts, [5.0, 3.0, 0.0]);
+}
+
+/// `process` holds `PACT` and `BUSY` over the `SELL` read
+/// (`sseqRecord.c:300-317`).
+#[epics_macros_rs::epics_test]
+async fn an_abort_by_the_chain_of_sell_puts_no_step() {
+    let db = ioc(
+        r#"field(SELM, "Mask") field(SELL, "T PP") field(DO1, "7") field(LNK1, "N PP")"#,
+        r#"field(VAL, "1") field(OUT, "Q.ABORT") field(FLNK, "SEEN")"#,
+    )
+    .await;
+    for n in [1.0, 2.0] {
+        sequence(&db).await;
+        assert_eq!((read(&db, "SEEN"), read(&db, "N")), (n, 0.0));
+        assert_eq!((read(&db, "Q.ABORT"), read(&db, "Q.ABORTING")), (0.0, 0.0));
+    }
+}
+
+/// An `ABORT` behind `asyncFinish` stays for the next start, which raises no
+/// `BUSY` (`sseqRecord.c:302`) and so refuses the one its own end brings.
+#[epics_macros_rs::epics_test]
+async fn an_abort_by_every_forward_link_stops_every_other_sequence() {
+    let db = ioc(
+        r#"field(DO1, "1") field(LNK1, "SEEN.PROC")"#,
+        r#"field(VAL, "1") field(OUT, "Q.ABORT")"#,
+    )
+    .await;
+    db.put_record_field_from_ca("ENDED", "FLNK", EpicsValue::String("T".into()))
+        .await
+        .unwrap();
+    for (steps, abort) in [(1.0, 1.0), (1.0, 0.0), (2.0, 1.0), (2.0, 0.0), (3.0, 1.0)] {
+        sequence(&db).await;
+        assert_eq!((read(&db, "SEEN"), read(&db, "Q.ABORT")), (steps, abort));
+    }
+
+    // One refused on the idle record takes the stored one away (`:1173-1178`).
+    let refused = db.put_record_field_from_ca("Q", "ABORT", EpicsValue::Short(1));
+    assert!(refused.await.is_err());
+    sequence(&db).await;
+    assert_eq!((read(&db, "SEEN"), read(&db, "Q.ABORT")), (4.0, 1.0));
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_abort_by_one_forward_link_stops_one_sequence() {
+    let db = ioc(
+        r#"field(DO1, "1") field(LNK1, "SEEN.PROC")"#,
+        r#"field(VAL, "1") field(OUT, "Q.ABORT")"#,
+    )
+    .await;
+    let flnk =
+        |to: &str| db.put_record_field_from_ca("ENDED", "FLNK", EpicsValue::String(to.into()));
+    flnk("T").await.unwrap();
+    sequence(&db).await;
+    flnk("").await.unwrap();
+    for steps in [1.0, 2.0, 3.0] {
+        sequence(&db).await;
+        assert_eq!((read(&db, "SEEN"), read(&db, "Q.ABORT")), (steps, 0.0));
+    }
+}
+
+/// C asks for the callback twice here, and the second one runs the sequence
+/// again from the idle record (`sseqRecord.c:1187-1188` beside `:446`).
+#[epics_macros_rs::epics_test]
+async fn a_second_abort_by_a_steps_own_read_ends_the_sequence_once() {
+    let db = ioc(
+        r#"field(DOL1, "T PP") field(LNK1, "N.HOPR") field(DO2, "5") field(LNK2, "N.LOPR")
+           field(DO3, "7") field(LNK3, "N.HIHI")"#,
+        r#"field(VAL, "3") field(OUT, "Q.ABORT") field(FLNK, "AGAIN") }
+           record(ao, "AGAIN") { field(VAL, "1") field(OUT, "Q.ABORT")"#,
+    )
+    .await;
+    for _ in 0..2 {
+        sequence(&db).await;
+        let puts = ["N.HOPR", "N.LOPR", "N.HIHI"].map(|pv| read(&db, pv));
+        assert_eq!(puts, [3.0, 0.0, 0.0]);
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_refused_put_of_the_last_step_alarms_its_sequence() {
+    let db = ioc(r#"field(DO1, "1") field(LNK1, "N.SEVR")"#, "").await;
+    sequence(&db).await;
+    assert_eq!([read(&db, "Q.STAT"), read(&db, "Q.SEVR")], [14.0, 3.0]);
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_proc_by_the_chain_of_sell_starts_no_other_sequence() {
+    let db = ioc(
+        r#"field(SELM, "Mask") field(SELL, "T PP") field(DO1, "7") field(LNK1, "N PP")"#,
+        r#"field(VAL, "1") field(OUT, "Q.PROC") field(FLNK, "SEEN")"#,
+    )
+    .await;
+    for n in [1.0, 2.0] {
+        sequence(&db).await;
+        assert_eq!((read(&db, "SEEN"), read(&db, "N")), (n, 7.0));
+    }
 }
 
 #[epics_macros_rs::epics_test]

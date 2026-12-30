@@ -89,6 +89,27 @@ async fn a_delay_written_by_the_puts_chain_holds_the_next_put() {
 }
 
 #[epics_base_rs::epics_test]
+async fn a_delay_written_by_a_held_puts_chain_holds_the_next_put() {
+    let (db, _scan) = ioc(
+        "600",
+        "",
+        r#"record(calcout, "W") { field(CALC, "VAL+600") field(OUT, "T.DLY") }"#,
+    )
+    .await;
+    answered(put(&db, "T", "VAL", 1.0).await).await;
+    let held = put(&db, "T", "VAL", 2.0).await;
+    write(&db, "O.FLNK", EpicsValue::String("W".into())).await;
+    write(&db, "T.DLY", EpicsValue::Double(0.0)).await;
+    answered(held).await;
+    assert_eq!((read(&db, "O"), read(&db, "W")), (2.0, 600.0));
+    let held = put(&db, "T", "VAL", 3.0).await;
+    assert_eq!((read(&db, "T.WAIT"), read(&db, "O")), (1.0, 2.0));
+    write(&db, "T.DLY", EpicsValue::Double(0.0)).await;
+    answered(held).await;
+    assert_eq!((read(&db, "O"), read(&db, "W")), (3.0, 1200.0));
+}
+
+#[epics_base_rs::epics_test]
 async fn a_delay_taken_away_by_the_puts_chain_holds_nothing() {
     let (db, _scan) = ioc(
         "600",

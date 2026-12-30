@@ -236,21 +236,23 @@ struct StepWrite {
 ///
 /// Mirrors the C `sseqRecord.c` control flow: a sequence is a series of
 /// per-step continuations driven through the framework PACT primitive,
-/// never an all-at-once loop. `Idle` is the only state in which a fresh
-/// `process()` trigger (scan / FLNK / `VAL` put) starts a sequence — the
-/// framework's PACT entry guard already rejects a foreign trigger while
-/// the record is mid-sequence, so a `process()` call reaching the body
-/// with `busy == 0` is necessarily a genuine start, exactly as C branches
-/// on `!pR->pact`.
+/// never an all-at-once loop. The framework's PACT entry guard rejects a
+/// foreign trigger (scan / FLNK / `VAL` put) while the record is
+/// mid-sequence, so the pass that finds PACT clear is a genuine start,
+/// exactly as C branches on `!pR->pact`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum SeqPhase {
     /// No sequence running.
     #[default]
     Idle,
+    /// The pass that starts a sequence, from ahead of its `SELL` read.
+    Starting,
     /// `active[cursor]` is scheduled to fire after its `DLYn` delay
-    /// (C `processNextLink` → `callbackRequestDelayed`); the next
-    /// continuation reads `DOLn` and writes `LNKn`.
+    /// (C `processNextLink` → `callbackRequestDelayed`).
     Fire,
+    /// The pass of `active[cursor]`, from ahead of its `DOLn` read: past C's
+    /// abort gate (sseqRecord.c:621), so its put is made.
+    Step,
     /// The put of `active[cursor]` is out; its answer
     /// ([`Record::set_out_link_write_status`]) decides what comes next.
     Put,
@@ -438,8 +440,8 @@ pub struct SseqRecord {
     cursor: usize,
     /// No further step fires; the sequence finishes once `in_flight` drains
     /// (C `processCallback`'s abort gate, sseqRecord.c:621-627). Set by an
-    /// `ABORT` put while busy, whatever it wrote, and by a refused
-    /// put-callback; cleared by `finish`.
+    /// `ABORT` put while busy, whatever it wrote, by a refused put-callback,
+    /// and by a start that finds `abort` set; cleared by `finish`.
     #[state]
     stopping: bool,
     /// The sequence `finish` ended in this cycle was `stopping`; taken by
@@ -674,11 +676,9 @@ impl SseqRecord {
     /// `!pact` branch). Returns the first step's scheduling outcome, or a
     /// `Complete` (running the forward link) when nothing is selected.
     fn start_sequence(&mut self, live: &mut Vec<ProcessAction>) -> ProcessOutcome {
-        // C `process` (sseqRecord.c:302-305) raises `busy` at the top of a
-        // start, before the selection is resolved — so an invalid selection
-        // posts the same `busy` 1→0 transition C does.
-        if self.busy == 0 {
-            self.busy = 1;
+        // Raised ahead of the `SELL` read ([`Record::pre_input_link_actions`]);
+        // an invalid selection posts the same `busy` 1→0 transition C does.
+        if self.busy != 0 {
             live.push(ProcessAction::PutInLinkStage {
                 field: "BUSY",
                 value: CycleValue::Short(1),
@@ -1011,13 +1011,17 @@ impl SseqRecord {
     }
 
     /// An `ABORT` brings the machine's next pass now: one asked for in place
-    /// of the step's delay, or the parked task's. A put that is out has its
-    /// answer, and the end its pass.
+    /// of the step's delay, or the parked task's. A pass that runs goes on to
+    /// its own end, a put that is out has its answer, and the end its pass.
     fn cut_wait(&mut self) {
         match self.phase {
             SeqPhase::Fire => self.finish_now = true,
             SeqPhase::Wait => self.wake_machine(),
-            SeqPhase::Idle | SeqPhase::Put | SeqPhase::End => {}
+            SeqPhase::Idle
+            | SeqPhase::Starting
+            | SeqPhase::Step
+            | SeqPhase::Put
+            | SeqPhase::End => {}
         }
     }
 
@@ -1695,17 +1699,12 @@ impl Record for SseqRecord {
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         let mut live = Vec::new();
-        // `busy == 0` (phase `Idle`) is a genuine start: the framework PACT
-        // entry guard already rejected any foreign trigger while a sequence
-        // was running, so reaching the body un-busy mirrors C's `!pR->pact`.
-        // `busy == 1` is a per-step continuation. An abort in flight fires no
-        // step (C `processCallback`, :621-627). The gate is the machine's
-        // `stopping`, not the record's `abort`: an `ABORT` put stores what the
-        // client wrote, 0 included, and only the machine knows the sequence
-        // was stopped.
+        // What this pass is was decided ahead of its first link read: an
+        // `ABORT` by that read's chain ends the sequence behind the pass, as
+        // in C (:621-627).
         let mut outcome = match self.phase {
-            SeqPhase::Idle => self.start_sequence(&mut live),
-            SeqPhase::Fire if !self.stopping => self.fire_current_step(&mut live),
+            SeqPhase::Starting => self.start_sequence(&mut live),
+            SeqPhase::Step => self.fire_current_step(&mut live),
             SeqPhase::Put => Self::async_pending(),
             _ => self.advance_sequence(&mut live),
         };
@@ -1728,12 +1727,15 @@ impl Record for SseqRecord {
         _dol_is_constant: bool,
         _dpvt: &mut crate::server::device_support::Dpvt,
     ) -> ProcessActions {
-        // C `process` (sseqRecord.c:315-317) reads `SELL` into `SELN` before
-        // building the selection mask, and only when `SELM != All`. This is
-        // the earliest hook (it runs before the selection is resolved), and
-        // only at a sequence start (`busy == 0`); a continuation must not
-        // re-read `SELL` mid-sequence.
-        if self.busy == 0 && self.selm != 0 && !parse_link_v2(&self.sell).is_constant_type() {
+        // Only the pass that finds PACT clear gets here, C's start. It raises
+        // `busy` (sseqRecord.c:302-305), or takes away an `abort` left behind
+        // the last sequence, and reads `SELL` when `SELM != All` (:315-317).
+        self.phase = SeqPhase::Starting;
+        self.stopping = self.abort != 0;
+        if !self.stopping {
+            self.busy = 1;
+        }
+        if self.selm != 0 && !parse_link_v2(&self.sell).is_constant_type() {
             ProcessActions::from(vec![ProcessAction::ReadDbLink {
                 link_field: "SELL",
                 target_field: "SELN",
@@ -1748,7 +1750,12 @@ impl Record for SseqRecord {
         // has elapsed (sseqRecord.c:643-666). The per-step `ReprocessAfter`
         // re-enters in phase `Fire` with `cursor` on that step, so the DOL
         // read is scoped to exactly that step here — not all steps up front.
+        //
+        // An abort in flight fires no step (:621-627). The gate is the
+        // machine's `stopping`, not the record's `abort`: an `ABORT` put stores
+        // what the client wrote, 0 included.
         if self.phase == SeqPhase::Fire && !self.stopping {
+            self.phase = SeqPhase::Step;
             let i = self.active[self.cursor];
             let mut actions = Vec::with_capacity(3);
             if self.steps[i].reads_dol() {
@@ -2302,6 +2309,7 @@ mod tests {
     #[test]
     fn test_sseq_process() {
         let mut rec = SseqRecord::new();
+        rec.pre_input_link_actions(true, &mut Default::default());
         let outcome = rec.process().unwrap();
         // A record with nothing selected raises `busy` (C `process:302-305`)
         // and reaches `asyncFinish` in the same call. The raise is stored, the

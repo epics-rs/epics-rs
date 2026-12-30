@@ -16,6 +16,7 @@
 //! pure codec. `client_native::decode` remains as a re-export so the
 //! existing public path keeps resolving.
 
+use std::hash::BuildHasher;
 use std::io::Cursor;
 use std::net::SocketAddr;
 
@@ -861,10 +862,10 @@ pub(crate) fn decode_monitor_frame_into(
 ///
 /// Invariant: only the reader task calls this, exactly once per inbound
 /// application frame, in wire order.
-pub fn flatten_type_cache_markers(
+pub fn flatten_type_cache_markers<S: BuildHasher + Clone>(
     frame: &mut Frame,
     cache: &mut crate::pvdata::encode::TypeCache,
-    introspection: &dashmap::DashMap<u32, FieldDesc>,
+    introspection: &dashmap::DashMap<u32, FieldDesc, S>,
 ) -> Option<(u32, FieldDesc)> {
     let order = frame.header.flags.byte_order();
     let cmd = Command::from_code(frame.header.command)?;
@@ -1000,14 +1001,14 @@ fn rewrite_after_status(
 /// FINISH that carries a trailing update); the value type is the introspection
 /// captured from the op's INIT. On any difficulty — including a frame with no
 /// value body at all — the frame is left as-is for the per-op decoder.
-fn flatten_op_data_value(
+fn flatten_op_data_value<S: BuildHasher + Clone>(
     frame: &mut Frame,
     order: ByteOrder,
     cache: &mut crate::pvdata::encode::TypeCache,
     cmd: Command,
     subcmd: u8,
     ioid: u32,
-    introspection: &dashmap::DashMap<u32, FieldDesc>,
+    introspection: &dashmap::DashMap<u32, FieldDesc, S>,
 ) {
     // Only a variant-bearing type is captured, so a value without an entry
     // cannot carry a marker and goes verbatim. Clone the entry and drop the

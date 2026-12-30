@@ -55,10 +55,11 @@ use super::channel::Binding;
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
 };
+use super::ioid_map::IoidMap;
 use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::CircuitFault;
-use super::turns::{Number, Turns};
+use super::turns::{Number, Op, Turns};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
 
@@ -1462,13 +1463,12 @@ impl ServerConn {
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let outbox = Arc::new(Outbox::new(writer_owned, bytes_tx.clone()));
-        let by_ioid: Arc<DashMap<u32, IoidSlot>> = Arc::new(DashMap::new());
+        let by_ioid: Arc<IoidMap<IoidSlot>> = Arc::default();
         let by_cid: Arc<DashMap<u32, CidWaiter>> = Arc::new(DashMap::new());
         let by_sid_close: Arc<DashMap<u32, CloseEntry>> = Arc::new(DashMap::new());
         let ioid_to_sid: Arc<IoidBindings> = Arc::default();
-        let ioid_to_cmd: Arc<DashMap<u32, u8>> = Arc::new(DashMap::new());
-        let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
-            Arc::new(DashMap::new());
+        let ioid_to_cmd: Arc<IoidMap<u8>> = Arc::default();
+        let op_introspection: Arc<IoidMap<crate::pvdata::FieldDesc>> = Arc::default();
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let route_gate = Arc::new(Mutex::new(()));
 
@@ -1872,12 +1872,11 @@ impl ServerConn {
         due: Option<Instant>,
     ) -> PvaResult<bool> {
         let mut turns = self.circuit.line.turns().ok_or(PvaError::Disconnected)?;
-        let is_channels = |ioid| self.circuit.ioid_to_sid.sid_of(ioid) == Some(sid);
-        if !is_channels(ioid) {
+        if !turns.has_place(ioid) && self.circuit.ioid_to_sid.sid_of(ioid) != Some(sid) {
             return Err(PvaError::Disconnected);
         }
         let now = match due {
-            Some(due) => turns.fill(ioid, frame, due, is_channels),
+            Some(due) => turns.fill(Op { ioid, sid }, frame, due),
             None => Some(frame),
         };
         let Some(frame) = now else {
@@ -1901,7 +1900,9 @@ impl ServerConn {
 
     /// Gives back the open place of the link put on `ioid`.
     pub(crate) fn leave_turn(&self, ioid: u32) {
-        self.circuit.drop_turns(&[ioid]);
+        if let Some(mut turns) = self.circuit.line.turns() {
+            self.circuit.drop_turns(&mut turns, &[ioid]);
+        }
     }
 
     /// Ends the link put on `ioid` by `end`, or, while its request waits its
@@ -1910,9 +1911,7 @@ impl ServerConn {
         let Some(mut turns) = self.circuit.line.turns() else {
             return end(self, ioid);
         };
-        if let Some(sid) = self.circuit.ioid_to_sid.sid_of(ioid)
-            && let Some(made) = turns.waiting(ioid)
-        {
+        if let Some((sid, made)) = turns.waiting(ioid) {
             if made.destroy.is_none() {
                 made.destroy = Some(self.destroy_request(sid, ioid));
                 let (circuit, due) = (Arc::clone(&self.circuit), made.due);
@@ -2591,8 +2590,8 @@ impl Line {
     }
 
     #[cfg(test)]
-    pub(super) fn take(&self, ioid: u32, number: Number) {
-        self.change(|turns| turns.claim(ioid, number));
+    pub(super) fn take(&self, op: Op, number: Number) {
+        self.change(|turns| turns.claim(op, number));
     }
 
     fn change(&self, change: impl FnOnce(&mut Turns)) {
@@ -2630,7 +2629,7 @@ pub(super) struct Circuit {
     /// returns after the first.
     route_gate: Arc<Mutex<()>>,
     /// Per-IOID routing: DashMap for lock-free access.
-    by_ioid: Arc<DashMap<u32, IoidSlot>>,
+    by_ioid: Arc<IoidMap<IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, CidWaiter>>,
     /// Each live SID's close registration: the channel's [`Binding`], which
@@ -2647,7 +2646,7 @@ pub(super) struct Circuit {
     /// command checks. Without this gate a buggy or malicious
     /// server could satisfy a GET with a MONITOR-shaped frame
     /// because IOID alone is enough to find a registered sink.
-    ioid_to_cmd: Arc<DashMap<u32, u8>>,
+    ioid_to_cmd: Arc<IoidMap<u8>>,
     /// Per-IOID introspection captured by the reader task from each op's
     /// INIT response (Get/Put/Monitor → the single descriptor). The reader consults it to value-flatten 0xFD/0xFE markers
     /// embedded in an `any` DATA value (see
@@ -2656,7 +2655,7 @@ pub(super) struct Circuit {
     /// ([`Self::forget_ioid`], [`Self::retired`]). The connection's single 0xFD/0xFE type-
     /// cache lives reader-task-local (`reader_type_cache`) — there is no
     /// shared decode-time cache, so per-op decoders never race over it.
-    op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
+    op_introspection: Arc<IoidMap<crate::pvdata::FieldDesc>>,
     /// Per-channel (by server-assigned SID) byte counters + PV name, for
     /// pvxs `Context::report` per-channel `Report::Channel` parity
     /// (src/client.cpp:464-501). pvxs bumps `chan->statTx` on each op-body send
@@ -2814,10 +2813,11 @@ impl Circuit {
         let Some(mut turns) = self.line.turns() else {
             return;
         };
-        if self.ioid_to_sid.sid_of(ioid).is_some() {
+        if let Some(sid) = self.ioid_to_sid.sid_of(ioid) {
+            let op = Op { ioid, sid };
             match number {
-                Some(number) => turns.claim(ioid, number),
-                None => turns.open(ioid, data),
+                Some(number) => turns.claim(op, number),
+                None => turns.open(op, data),
             }
         }
     }
@@ -2827,21 +2827,21 @@ impl Circuit {
         let Some(mut turns) = self.line.turns() else {
             return;
         };
-        if self.ioid_to_sid.sid_of(to).is_some() {
-            turns.hand_over(from, to);
+        if let Some(sid) = self.ioid_to_sid.sid_of(to) {
+            turns.hand_over(from, Op { ioid: to, sid });
         }
     }
 
     /// Sends what no open place holds back any longer.
     fn send_made(&self, turns: &mut Turns) {
-        while let Some((ioid, made)) = turns.pop_made() {
-            let Some(ioid) = ioid else {
+        while let Some((op, made)) = turns.pop_made() {
+            let Some(op) = op else {
                 let _ = self.send_sync(made.frame);
                 continue;
             };
-            self.send_for_op(ioid, made.frame);
+            let _ = self.send_for_channel(op.sid, made.frame);
             if let Some(destroy) = made.destroy {
-                self.cancel_op(ioid, |_| destroy);
+                self.cancel_op(op.ioid, |_| destroy);
             }
         }
     }
@@ -2854,18 +2854,15 @@ impl Circuit {
         self.send_made(&mut turns);
     }
 
-    /// Takes the places of the ops a channel's end unbound, and releases
-    /// those whose owners ended them.
-    fn drop_turns(&self, ioids: &[u32]) {
-        let Some(mut turns) = self.line.turns() else {
-            return;
-        };
+    /// Takes the places of `ioids`, and releases those whose owners ended
+    /// them.
+    fn drop_turns(&self, turns: &mut Turns, ioids: &[u32]) {
         for &ioid in ioids {
             if (turns.remove(ioid)).is_some_and(|made| made.destroy.is_some()) {
                 self.forget_ioid(ioid);
             }
         }
-        self.send_made(&mut turns);
+        self.send_made(turns);
     }
 
     /// Keeps the type an op's INIT reply declared, for the op's owner to
@@ -3479,15 +3476,24 @@ fn end_sid(
         ..
     } = circuit;
     binding.end(fence, || {
+        // Held until the ops have neither a binding nor a place: whoever sees
+        // a place then sends for a channel that is there, and not for the one
+        // the server gives the SID to next.
+        let mut turns = circuit.line.turns();
         shut_sid_gate(chan_stats, sid, destroy_channel, send);
         let detached = ioid_to_sid.detach(sid);
-        for ioid in &detached {
-            if let Some(mut slot) = by_ioid.get_mut(ioid) {
-                *slot = IoidSlot::Ended;
-            }
+        let end = |ioid| {
             ioid_to_cmd.remove(ioid);
+            let mut slot = by_ioid.get_mut(ioid)?;
+            Some(std::mem::replace(&mut *slot, IoidSlot::Ended))
+        };
+        let ended: Vec<_> = detached.iter().filter_map(end).collect();
+        if let Some(turns) = &mut turns {
+            circuit.drop_turns(turns, &detached);
         }
-        circuit.drop_turns(&detached);
+        drop(turns);
+        // Their waiters wake with nothing locked.
+        drop(ended);
         detached.len()
     })
 }
@@ -3499,7 +3505,7 @@ fn end_sid(
 /// Whoever removes an IOID's binding (`take`, `detach`) owns that op's end.
 #[derive(Default)]
 struct IoidBindings {
-    sid: DashMap<u32, u32>,
+    sid: IoidMap<u32>,
     /// A SID's entry outlives its last op, so an op per request allocates
     /// nothing here; the channel's end removes it.
     ioids: DashMap<u32, Vec<u32>>,
@@ -7116,7 +7122,7 @@ pub(crate) mod tests {
         use std::task::{Context, Wake, Waker};
         const IOID: u32 = 5;
         struct Probe {
-            by_ioid: Arc<DashMap<u32, IoidSlot>>,
+            by_ioid: Arc<IoidMap<IoidSlot>>,
             locked: Mutex<Vec<bool>>,
         }
         impl Wake for Probe {
@@ -7898,6 +7904,44 @@ pub(crate) mod tests {
             conn.end_in_turn(ioid, ServerConn::cancel_op);
             assert_refused(conn.send_in_turn(1, ioid, Vec::new(), due));
         }
+    }
+
+    /// The server may give a SID to its next channel once it has read the
+    /// DESTROY_CHANNEL, while this side is still ending the ops of the first.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_put_of_an_ending_channel_is_not_sent_to_the_next_with_its_sid() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("ENDS:PV"));
+        let next = ChanStat::new("NEXT:PV");
+        let (ioid, _replies) = put_at(&conn, 1);
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let send = || conn.send_in_turn(1, ioid, codec.build_put_init(1, ioid, &[]), later());
+        let sent = std::thread::scope(|threads| {
+            let held = conn.circuit.by_ioid.get_mut(&ioid).unwrap();
+            let ending = threads.spawn(|| {
+                end_sid(
+                    conn.circuit.by_sid_close.remove(&1).unwrap(),
+                    codec.build_destroy_channel(1, 1),
+                    |frame| conn.try_send(frame),
+                    &conn.circuit,
+                )
+            });
+            let begun = std::time::Instant::now();
+            while conn.circuit.ioid_to_sid.sid_of(ioid).is_some() {
+                assert!(begun.elapsed() < fact_budget::FACT_BUDGET, "no end");
+                std::thread::yield_now();
+            }
+            let _next = register(&conn, 1, &next);
+            // Where another thread's send can run, it does.
+            let sent = (!conn.circuit.line.turns.is_locked()).then(send);
+            drop(held);
+            ending.join().unwrap();
+            sent.unwrap_or_else(send)
+        });
+        assert_refused(sent);
+        assert_eq!(next.tx(), 0);
     }
 
     /// Its request waits for no turn, so nothing else would see to its end.

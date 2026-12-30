@@ -446,7 +446,8 @@ impl Connection {
     /// The put goes on, or by a new op if that has a later place or its DATA is
     /// out.
     fn goes_on(self: &Arc<Self>, out: &mut Outbox, second: bool) -> Option<Sending> {
-        (!out.renumber(second)).then(|| self.begin(out, second))?
+        let order = out.renumber(second)?;
+        Some(self.begin(out, second, order))
     }
 
     /// pvxs `pvaLinkChannel::put(force)` under its lock
@@ -460,15 +461,15 @@ impl Connection {
         out.queue_staged(away);
         [false, true].map(|second| match out.slot(second) {
             Some(_) => self.goes_on(out, second),
-            None => self.begin(out, second),
+            None => (out.order(second)).map(|order| self.begin(out, second, order)),
         })
     }
 
-    fn begin(self: &Arc<Self>, out: &mut Outbox, second: bool) -> Option<Sending> {
+    fn begin(self: &Arc<Self>, out: &mut Outbox, second: bool, order: u64) -> Sending {
         let op = Arc::new(ChannelPut {
             state: watch::Sender::default(),
             answer: OnceLock::new(),
-            owed: OwedPut::new(out.order(second)?),
+            owed: OwedPut::new(order),
         });
         let is_closed = second && out.put.as_ref().is_some_and(|slot| slot.is_closed);
         let slot = if second {
@@ -485,10 +486,10 @@ impl Connection {
             answered: Vec::new(),
             is_closed,
         });
-        Some(Sending {
+        Sending {
             channel: self.clone(),
             op,
-        })
+        }
     }
 
     /// A newer write waited its time for the answer to the request of `asked`:
@@ -500,7 +501,11 @@ impl Connection {
         let mut out = self.outbox.lock();
         let second = out.second.is_some();
         let is_newest = out.slot(second).is_some_and(|slot| slot.is_of(op));
-        (is_newest && op.owed.asked() == Some(asked)).then(|| self.begin(&mut out, second))?
+        if !is_newest || op.owed.asked() != Some(asked) {
+            return None;
+        }
+        let order = out.order(second)?;
+        Some(self.begin(&mut out, second, order))
     }
 
     /// `op` asks for its readback, which has what every reply before it told
@@ -544,7 +549,7 @@ impl Connection {
                 if passes {
                     out.end_put();
                     out.put = out.second.take();
-                    again = self.begin(&mut out, true);
+                    again = (out.order(true)).map(|order| self.begin(&mut out, true, order));
                 } else {
                     out.promote();
                 }
@@ -1724,13 +1729,22 @@ impl Outbox {
     /// newest write's, and what it only stores must be there for what is
     /// processed after, so the oldest's.
     fn order(&self, second: bool) -> Option<u64> {
-        let stores = self.proc(second) == ProcMode::Npp;
-        let of = |stored| {
-            (self.of(second).map(|g| g.write))
-                .filter(move |w| (stores || w.put.proc == ProcMode::Npp) == stored)
-        };
-        let stored = of(true).map(|w| w.since.load(Ordering::Relaxed)).min();
-        stored.max(of(false).map(|w| w.order).max())
+        let [mut oldest, mut stored, mut newest] = [None; 3];
+        let older = |a: Option<u64>, b| Some(a.map_or(b, |a| a.min(b)));
+        let proc = combine_proc(self.of(second).map(|g| {
+            let since = g.write.since.load(Ordering::Relaxed);
+            oldest = older(oldest, since);
+            if g.write.put.proc == ProcMode::Npp {
+                stored = older(stored, since);
+            } else {
+                newest = newest.max(Some(g.write.order));
+            }
+            g.write.put.proc
+        }));
+        match proc {
+            ProcMode::Npp => oldest,
+            _ => stored.max(newest),
+        }
     }
 
     fn slot(&self, second: bool) -> Option<&Slot> {
@@ -1738,19 +1752,17 @@ impl Outbox {
     }
 
     /// The put goes by what it owes now, unless that goes later than what it
-    /// began for or its DATA is out: then false.
-    fn renumber(&self, second: bool) -> bool {
-        let slot = self.slot(second);
-        let Some((slot, order)) = slot.and_then(|slot| Some((slot, self.order(second)?))) else {
-            return true;
-        };
+    /// began for or its DATA is out: then the order of the op it needs.
+    fn renumber(&self, second: bool) -> Option<u64> {
+        let slot = self.slot(second)?;
+        let order = self.order(second)?;
         let mut out = self.unanswered.iter().filter(|u| u.data.on.is_alive());
         let is_out = out.any(|u| slot.is_of(&u.op));
-        let keeps = !is_out && order <= slot.op.owed.order();
-        if keeps {
-            slot.op.owed.renumber(order);
+        if is_out || order > slot.op.owed.order() {
+            return Some(order);
         }
-        keeps
+        slot.op.owed.renumber(order);
+        None
     }
 
     /// The one owner of when there is a second put: whether that changed.
@@ -2053,7 +2065,7 @@ impl Outbox {
                 Err(unput) => self.end_unput(unput, pv_name),
             }
             // [`Connection::left`] sees to it.
-            if !self.renumber(false) {
+            if self.renumber(false).is_some() {
                 return Build::Ended;
             }
             next = match self.next(op) {

@@ -789,10 +789,12 @@ record(sub, "LATER") {{ field(SNAM, "held") }}
 
     /// Puts to these and no other target leave, in this order.
     async fn leaves(&self, targets: &[&str]) {
-        until(&format!("{targets:?} leave"), || {
-            self.targets().len() >= targets.len()
-        })
-        .await;
+        let all = async {
+            while self.targets().len() < targets.len() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let _ = timeout(FACT_BUDGET, all).await;
         assert_eq!(self.targets(), targets);
     }
 
@@ -1101,6 +1103,8 @@ record(calc, "T") { alias("T_TOO") }"#,
         ioc.db.process_record("THIRD").await.unwrap();
         ioc.leaves(&["T_NEW"]).await;
         ioc.db.add_alias("T_NEW", "T").await.unwrap();
+        // A CA link that first opens once PV.X is here is one to PV.X itself.
+        ioc.db.sync_external_link_puts().await;
         ioc.db.add_pv("PV.X", EpicsValue::Long(0)).await.unwrap();
         ioc.db.process_record("STRANGER").await.unwrap();
         until("a stranger's begins", || ioc.begun.try_recv().is_ok()).await;
@@ -1900,7 +1904,9 @@ fn a_run_by_a_cp_link_to_a_field_two_chains_write() {
 record(ao, "PUTS_A") {{ field(OUT, {{pva:"A"}}) field(FLNK, "WRITES_1") }}
 record(ao, "SECOND") {{ field(OUT, {{pva:"Q"}}) field(FLNK, "WRITES_2") }}
 record(calcout, "WRITES_1") {{ field(CALC, "1") field(OUT, "S.B NPP") }}
-record(calcout, "WRITES_2") {{ field(CALC, "2") field(OUT, "S.B NPP") }}
+record(calcout, "WRITES_2") {{ field(CALC, "2") field(OUT, "S.B NPP") field(FLNK, "LAST") }}
+record(calc, "LAST") {{ field(CALC, "VAL+1") }}
+record(calc, "SEES") {{ field(INPA, "LAST CA") field(SCAN, ".1 second") }}
 record(calc, "S") {{ }}
 record(calc, "R") {{ field(INPA, "S.B CP") field(FLNK, "PUTS") }}
 record(fanout, "PUTS") {{ field(LNK1, {{pva:"B"}}) field(LNK2, "COUNT") }}"#
@@ -1916,6 +1922,12 @@ record(fanout, "PUTS") {{ field(LNK1, {{pva:"B"}}) field(LNK2, "COUNT") }}"#
         until("the thread stops", || stopped.try_recv().is_ok()).await;
         ioc.db.process_record("FIRST").await.unwrap();
         ioc.db.process_record("SECOND").await.unwrap();
+        // One thread hands the links their events, in the order posted: an
+        // event of `S.B` it still held would run `R` once more.
+        until("the links have the events", || {
+            number(&ioc.db, "SEES.A") == 1.0
+        })
+        .await;
         go_on.send(()).unwrap();
         until("both have run", || number(&ioc.db, "COUNT") == 2.0).await;
         assert_eq!(number(&ioc.db, "R.A"), 2.0);

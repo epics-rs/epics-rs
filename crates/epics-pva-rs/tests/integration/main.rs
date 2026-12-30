@@ -8,6 +8,8 @@ mod interop_helpers_pv_builders;
 #[cfg(tokio_backend)]
 #[path = "interop_helpers/raw_client.rs"]
 mod interop_helpers_raw_client;
+#[cfg(all(tokio_backend, feature = "client"))]
+mod served_client;
 
 mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;
@@ -23,11 +25,13 @@ mod a_closed_client_finishes_its_callbacks;
 mod a_command_is_sent_once;
 mod a_connect_watcher_alone_follows_its_server_restart;
 mod a_cp_pva_link_processes_its_record_once_the_ioc_is_built;
+mod a_dotted_member_name_is_one_member;
 mod a_failed_monitor_ack_keeps_the_queued_updates;
 mod a_filtered_monitor_sends_whole_updates;
 mod a_flood_of_requests_is_read_beside_a_get;
 mod a_flooded_monitor_keeps_delivering_beside_a_get;
 mod a_held_medium_callback_leaves_a_pva_client_answering;
+mod a_made_up_type_keeps_its_members_apart;
 mod a_monitor_names_the_circuit_it_connects_on;
 mod a_monitor_open_answers_its_init;
 mod a_monitor_stopped_while_connecting_ends;

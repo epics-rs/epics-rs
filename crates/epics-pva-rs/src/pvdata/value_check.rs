@@ -9,9 +9,11 @@
 //! pvxs allocates storage per member and has no nested null
 //! (`data.cpp:96-121`).
 
+use std::borrow::Cow;
+
 use super::encode::encode_pv_field;
 use super::{FieldDesc, PvField, PvStructure, ScalarValue, VariantValue};
-use crate::proto::ByteOrder;
+use crate::proto::{BitSet, ByteOrder};
 
 /// Reason a value does not fit a descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -282,11 +284,76 @@ impl Pairing {
         if i < self.same {
             return Some(i);
         }
+        if self.same == there.len() {
+            return None;
+        }
         let name = &here[i].0;
         let nth = here[self.same..i].iter().filter(|m| m.0 == *name).count();
         (self.same..there.len())
             .filter(|&at| there[at].0 == *name)
             .nth(nth)
+    }
+}
+
+/// Where the members of one type are in another, by [`Pairing`] level by
+/// level: how marks made under the one are read under the other.
+#[derive(Debug, Clone)]
+pub(crate) struct Renumber(
+    /// The other type's bit for each of this one's; `None` for equal types.
+    Option<Vec<Option<usize>>>,
+);
+
+impl Renumber {
+    pub(crate) fn between(from: &FieldDesc, to: &FieldDesc) -> Self {
+        fn pair(
+            from: &FieldDesc,
+            bit: usize,
+            to: &FieldDesc,
+            at: usize,
+            map: &mut [Option<usize>],
+        ) {
+            map[bit] = Some(at);
+            let (
+                FieldDesc::Structure { fields: here, .. },
+                FieldDesc::Structure { fields: there, .. },
+            ) = (from, to)
+            else {
+                return;
+            };
+            let mut starts = Vec::with_capacity(there.len());
+            there.iter().fold(at + 1, |start, (_, child)| {
+                starts.push(start);
+                start + child.total_bits()
+            });
+            let mut bit = bit + 1;
+            let mut pairing = Pairing::default();
+            for (i, (_, child)) in here.iter().enumerate() {
+                if let Some(n) = pairing.find(here, i, there) {
+                    pair(child, bit, &there[n].1, starts[n], map);
+                }
+                bit += child.total_bits();
+            }
+        }
+        if std::ptr::eq(from, to) || from == to {
+            return Self(None);
+        }
+        let mut map = vec![None; from.total_bits()];
+        pair(from, 0, to, 0, &mut map);
+        Self(Some(map))
+    }
+
+    /// `marks` in the other type's numbering, less those it has no member for.
+    pub(crate) fn apply<'a>(&self, marks: &'a BitSet) -> Cow<'a, BitSet> {
+        let Some(map) = &self.0 else {
+            return Cow::Borrowed(marks);
+        };
+        let mut out = BitSet::new();
+        for bit in marks.iter() {
+            if let Some(&Some(bit)) = map.get(bit) {
+                out.set(bit);
+            }
+        }
+        Cow::Owned(out)
     }
 }
 

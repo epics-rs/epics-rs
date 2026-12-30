@@ -5,8 +5,8 @@
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use parking_lot::Mutex;
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::peers::MonitorStat;
 use super::shared_pv::{SealQueue, SquashTail};
@@ -163,7 +163,7 @@ impl<T> Channel<T> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc;
+    use epics_base_rs::runtime::sync::mpsc;
 
     use super::*;
 

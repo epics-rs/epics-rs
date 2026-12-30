@@ -1,7 +1,7 @@
 //! The line between a program and the IOC its records are in. It can be cut
-//! or fall silent, also at a put of one PV, or blink there, hold back a read or
-//! a put, let a read overtake the events, and leave the reads of others without
-//! a value.
+//! or fall silent, also at a put of one PV, or blink there, hold back a PV, a
+//! read or a put, let a read overtake the events, and leave the reads of others
+//! without a value.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_ca_rs::protocol::{
@@ -28,6 +28,8 @@ struct State {
     unread: Vec<String>,
     /// The PV that connects behind the others, and how far.
     late: Option<(String, Duration)>,
+    /// The PVs that do not connect yet, and what the client asks of them.
+    away: HashMap<String, Vec<(TcpStream, Vec<u8>)>>,
     /// The PV whose next read or put waits, with all the client says behind it.
     held: Option<(u16, String, mpsc::Receiver<()>)>,
     lets_go: Option<mpsc::Sender<()>>,
@@ -64,6 +66,7 @@ impl Line {
             ends_at: None,
             unread: Vec::new(),
             late: None,
+            away: HashMap::new(),
             held: None,
             lets_go: None,
             overtaken: None,
@@ -115,6 +118,22 @@ impl Line {
     /// `pv` connects `by` this much behind the others from now on.
     pub fn late(&self, pv: &str, by: Duration) {
         self.0.lock().unwrap().late = Some((pv.to_owned(), by));
+    }
+
+    /// `pv` connects no more until it [`Self::comes`].
+    pub fn keep_away(&self, pv: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .away
+            .insert(pv.to_owned(), Vec::new());
+    }
+
+    pub fn comes(&self, pv: &str) {
+        let asked = self.0.lock().unwrap().away.remove(pv);
+        for (mut far, said) in asked.expect("kept away") {
+            let _ = far.write_all(&said);
+        }
     }
 
     /// The next read of `pv` reaches the server only once it is let go.
@@ -291,9 +310,14 @@ fn asks(
             CA_PROTO_CREATE_CHAN => {
                 let pv = String::from_utf8_lossy(&said[CaHeader::SIZE..]);
                 let pv = pv.trim_end_matches('\0').to_owned();
-                let late = on.lock().unwrap().late.clone();
-                let late = late.filter(|(name, _)| *name == pv);
-                names.lock().unwrap().asked.insert(header.cid, pv);
+                names.lock().unwrap().asked.insert(header.cid, pv.clone());
+                let mut state = on.lock().unwrap();
+                if let Some(asked) = state.away.get_mut(&pv) {
+                    asked.push((far.try_clone()?, said));
+                    continue;
+                }
+                let late = state.late.clone().filter(|(name, _)| *name == pv);
+                drop(state);
                 if let Some((_, by)) = late {
                     let mut far = far.try_clone()?;
                     thread::spawn(move || {

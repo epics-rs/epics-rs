@@ -291,14 +291,26 @@ impl Scene {
         self.ends_there(r, 10.6).await;
     }
 
-    /// No motor starts either when the name comes back behind the energy.
+    /// No motor starts either when the program has only its own look at the cut: the
+    /// name, whose event tells of one too, comes back last.
     async fn an_energy_in_the_cut_before_the_name(self, ports: [u16; 2]) {
         let far = self.far(ports).await;
         let r = &far.r;
-        far.line.late(r.prog.name, Duration::from_millis(400));
         let mut starts = Stops::starts(r).await;
-        far.cut(async |r| self.request(r, 10.6).await).await;
+        let energy = r.prog.e.trim_end_matches(".VAL");
+        far.line.keep_away(energy);
+        far.line.keep_away(r.prog.name);
+        far.line.cut();
+        // E, its monitored twin and the name.
+        r.until("the channels lost", |_| lost_channels() > 3).await;
+        self.request(r, 10.6).await;
+        far.line.mend();
+        r.until("the others back", |_| lost_channels() == 3).await;
+        r.told().await;
+        far.line.comes(energy);
         r.until("told", |r| r.s(r.prog.msg1) == LOST_LINE).await;
+        far.line.comes(r.prog.name);
+        r.until("the name back", |_| lost_channels() == 0).await;
         r.moving_ends().await;
         r.idle().await;
         assert_eq!(

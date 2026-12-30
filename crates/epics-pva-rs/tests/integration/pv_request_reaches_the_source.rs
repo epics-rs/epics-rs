@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::error::PvaError;
@@ -22,7 +23,6 @@ use epics_pva_rs::server_native::source::{
 use epics_pva_rs::server_native::{ChannelSource, PvaServer};
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 const NAME: &str = "SEL:PV";
 

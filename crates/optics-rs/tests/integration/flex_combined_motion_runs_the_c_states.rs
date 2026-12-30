@@ -2867,6 +2867,7 @@ async fn a_set_point_waits_for_the_fine_axis() {
         command(&a.f, sp).await;
         a.owes(SHORT).await;
         put(&a.fine.ioc, "X:fm", 3.0).await;
+        reaches(&a.fine.ioc, "X:fm.RBV", 3.0).await;
         a.fine.back();
         a.arrives(sp).await;
         assert_eq!(a.coarse_to(), 0.0, "mode {mode}");
@@ -3140,13 +3141,14 @@ async fn a_set_point_ends_the_one_that_is_owed() {
     a.owes(SHORT).await;
     put(&a.coarse.ioc, "X:cm.STOP", 1.0).await;
     reaches(&a.coarse.ioc, "X:cm.DMOV", 1.0).await;
-    let at = f64_of(&a.coarse.ioc, "X:cm.RBV");
-    put(&a.f.ioc, "X:flex:setPoint", 5.0).await;
+    // Out of the fine axis's reach wherever the stop has left the coarse one.
+    let sp = f64_of(&a.coarse.ioc, "X:cm.RBV") - 15.0;
+    put(&a.f.ioc, "X:flex:setPoint", sp).await;
     a.coarse.back();
-    a.arrives(5.0).await;
+    a.arrives(sp).await;
     let asked = asked_for(&mut moves);
     assert_eq!(asked.len(), 2, "{asked:?}");
-    assert!((asked[1] - (5.0 - at)).abs() < 1.5e-3, "{asked:?} at {at}");
+    assert!((asked[1] + 15.0).abs() < 1.5e-3, "{asked:?}");
     seq_stop(a.f.tid);
 }
 

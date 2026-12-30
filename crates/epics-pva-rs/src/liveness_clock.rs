@@ -171,6 +171,27 @@ impl ManualClock {
         (!state.away).then_some(state.listened)
     }
 
+    /// Wait until a server's connection times the silence of its peer, which
+    /// it may be away from.
+    pub(crate) fn wait_timed(&self) {
+        self.wait_for("a timer on the silence", |state| !state.armed.is_empty());
+    }
+
+    /// Wait until it also listens: the time from here on is silence.
+    pub(crate) fn wait_at_rest(&self) {
+        self.wait_for("a connection at rest", |state| {
+            !state.armed.is_empty() && !state.away
+        });
+    }
+
+    fn wait_for(&self, what: &str, done: impl Fn(&ManualClockState) -> bool) {
+        let by = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !done(&self.state.lock().unwrap()) {
+            assert!(Instant::now() < by, "no {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn now_nanos(&self) -> u64 {
         self.state.lock().unwrap().now
     }

@@ -10,7 +10,7 @@
 #![cfg(tokio_backend)]
 #![cfg(feature = "client-core")]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ use epics_ca_rs::protocol::{
 };
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::{CaError, DbFieldType};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Command;
@@ -35,15 +35,43 @@ const LATER: &str = "REFUSE:LATER";
 const BAD_TYPE: u16 = 7;
 const REFUSAL: &str = "Ignored conn resp with bad native data type 7";
 
-/// The cids the client created `BAD` under, how many of their replies the
-/// proxy has retyped, and when it retyped each. With `disconnect`, the proxy
+/// The cids the client created `BAD` under, each with whether a new search led
+/// to its last create, how many of their replies the proxy has retyped, and
+/// when it retyped each that a new search led to. With `disconnect`, the proxy
 /// follows each retyped reply with a `CA_PROTO_SERVER_DISCONN` for its cid.
-#[derive(Default)]
 struct Retype {
-    cids: Mutex<HashSet<u32>>,
+    cids: Mutex<HashMap<u32, bool>>,
     sent: AtomicUsize,
     at: Mutex<Vec<Instant>>,
     disconnect: bool,
+    searches: Mutex<Searches>,
+}
+
+/// The proxy's search socket, and the searches for `BAD` between two of its
+/// creates. The client repeats a search whose answer is late, and the answer to
+/// the repeat has it create the refused channel again without a new search. C
+/// takes such an answer too (`cac::transferChanToVirtCircuit`).
+struct Searches {
+    socket: std::net::UdpSocket,
+    creates: usize,
+    answered: bool,
+}
+
+impl Searches {
+    /// The next search, with the number of creates before it.
+    fn next(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr, usize)> {
+        let (n, client) = self.socket.recv_from(buf)?;
+        Ok((n, client, self.creates))
+    }
+
+    /// Whether the client searched anew for this create. It sends no search for
+    /// a channel between the answer and the create, so whatever is queued now
+    /// is a repeat.
+    fn created(&mut self) -> bool {
+        while self.socket.recv_from(&mut [0u8; 4096]).is_ok() {}
+        self.creates += 1;
+        std::mem::take(&mut self.answered)
+    }
 }
 
 /// Relay one direction of a circuit frame by frame, handing each frame to
@@ -91,16 +119,20 @@ fn note_bad_creates(frame: &[u8], retype: &Retype) {
     let name = &frame[CaHeader::SIZE..];
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     if cmmd == CA_PROTO_CREATE_CHAN && name == BAD.as_bytes() {
-        retype.cids.lock().unwrap().insert(cid);
+        let searched = retype.searches.lock().unwrap().created();
+        retype.cids.lock().unwrap().insert(cid, searched);
     }
 }
 
 /// Server to client: give the reply to a create of `BAD` the bad type.
 fn retype_bad_replies(frame: &mut Vec<u8>, retype: &Retype) {
     let (cmmd, cid) = cmmd_and_cid(frame);
-    if cmmd == CA_PROTO_CREATE_CHAN && retype.cids.lock().unwrap().contains(&cid) {
+    let searched = retype.cids.lock().unwrap().get(&cid).copied();
+    if let (CA_PROTO_CREATE_CHAN, Some(searched)) = (cmmd, searched) {
         frame[4..6].copy_from_slice(&BAD_TYPE.to_be_bytes());
-        retype.at.lock().unwrap().push(Instant::now());
+        if searched {
+            retype.at.lock().unwrap().push(Instant::now());
+        }
         retype.sent.fetch_add(1, Ordering::SeqCst);
         if retype.disconnect {
             let mut disconn = CaHeader::new(CA_PROTO_SERVER_DISCONN);
@@ -110,11 +142,11 @@ fn retype_bad_replies(frame: &mut Vec<u8>, retype: &Retype) {
     }
 }
 
-/// Serve the three PVs behind a proxy searched on `udp` that retypes as
-/// `retype` says: the proxy's search port, and its record of retyped replies.
+/// Serve the three PVs behind a proxy searched on `udp`: the proxy's search
+/// port, and its record of retyped replies.
 async fn served_behind_retyping_proxy(
     udp: std::net::UdpSocket,
-    retype: Retype,
+    disconnect: bool,
 ) -> (u16, Arc<Retype>) {
     let server = CaServer::builder()
         .port(0)
@@ -129,6 +161,17 @@ async fn served_behind_retyping_proxy(
     tokio::spawn(async move { server.run().await });
 
     udp.set_nonblocking(true).expect("nonblocking proxy UDP");
+    let retype = Arc::new(Retype {
+        cids: Mutex::default(),
+        sent: AtomicUsize::new(0),
+        at: Mutex::default(),
+        disconnect,
+        searches: Mutex::new(Searches {
+            socket: udp.try_clone().expect("clone proxy UDP"),
+            creates: 0,
+            answered: false,
+        }),
+    });
     let udp = UdpSocket::from_std(udp).expect("proxy UDP");
     let tcp = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -137,16 +180,19 @@ async fn served_behind_retyping_proxy(
     let circuit_port = tcp.local_addr().unwrap().port();
 
     // Relay searches, pointing each SEARCH reply's TCP port (its `data_type`)
-    // at the proxy so the circuit comes through it.
+    // at the proxy so the circuit comes through it. Each has its own upstream
+    // socket: a reply past the timeout must not pass for the next one's.
+    let shared = retype.clone();
     tokio::spawn(async move {
-        let upstream = UdpSocket::bind(("127.0.0.1", 0))
-            .await
-            .expect("bind proxy upstream UDP");
         let mut buf = [0u8; 4096];
         loop {
-            let Ok((n, client)) = udp.recv_from(&mut buf).await else {
+            let next = || shared.searches.lock().unwrap().next(&mut buf);
+            let Ok((n, client, creates)) = udp.async_io(Interest::READABLE, next).await else {
                 return;
             };
+            let upstream = UdpSocket::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind proxy upstream UDP");
             if upstream.send_to(&buf[..n], search).await.is_err() {
                 continue;
             }
@@ -165,11 +211,14 @@ async fn served_behind_retyping_proxy(
                 }
                 off += CaHeader::SIZE + postsize;
             }
+            {
+                let mut searches = shared.searches.lock().unwrap();
+                searches.answered |= creates == searches.creates;
+            }
             let _ = udp.send_to(&reply[..rn], client).await;
         }
     });
 
-    let retype = Arc::new(retype);
     let shared = retype.clone();
     tokio::spawn(async move {
         loop {
@@ -199,7 +248,7 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
         return;
     };
     let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("bind UDP");
-    let (_, retype) = served_behind_retyping_proxy(udp, Retype::default()).await;
+    let (_, retype) = served_behind_retyping_proxy(udp, false).await;
     let client = CaClient::new().await.expect("CA client");
 
     let good = client.create_channel(GOOD);
@@ -267,7 +316,7 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn caget_logs_each_refusal_once_and_reports_the_pv_unconnected() {
     let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind proxy UDP");
-    let (search_port, retype) = served_behind_retyping_proxy(udp, Retype::default()).await;
+    let (search_port, retype) = served_behind_retyping_proxy(udp, false).await;
     let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caget-rs")))
         .args(["-w", "3", BAD])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
@@ -288,7 +337,8 @@ async fn caget_logs_each_refusal_once_and_reports_the_pv_unconnected() {
     );
     // The governor's first tick comes one period after the client starts, so
     // 3 s hold no re-search after the first refusal.
-    assert_eq!(refused, 1, "{refused} refusals in 3 s");
+    let searched = retype.at.lock().unwrap().len();
+    assert_eq!(searched, 1, "{searched} searches refused in 3 s");
     assert!(
         stderr.contains(&format!("Channel connect timed out: '{BAD}' not found.")),
         "stderr: {stderr:?}"
@@ -301,30 +351,28 @@ async fn caget_logs_each_refusal_once_and_reports_the_pv_unconnected() {
 /// channel searches again on the next tick of a timer with this period.
 const GOVERNOR: Duration = Duration::from_secs(10);
 
-/// What a search, its reply and the create after it may add to a refusal's
-/// time on a loaded host.
-const SLACK: Duration = Duration::from_secs(1);
-
-/// The refusals came on the governor's ticks: none later than one period
-/// after the one before it, and none sooner once the first refusal had put
-/// the channel on the governor's phase.
-fn assert_on_governor_ticks(at: &[Instant]) {
-    for (n, pair) in (2..).zip(at.windows(2)) {
-        let gap = pair[1].duration_since(pair[0]);
+/// Each refusal after the first came on a governor's tick of its own, the next
+/// one after the refusal before it. The `k`th tick is due no sooner than `k`
+/// periods after `started`, taken before the client was, so a loaded host has
+/// what is left of the period to spare.
+fn assert_on_governor_ticks(started: Instant, at: &[Instant]) {
+    let after = |at: &Instant| at.duration_since(started);
+    let passed = (after(&at[0]).as_secs() / GOVERNOR.as_secs()) as u32;
+    for (tick, after) in (1..).zip(at[1..].iter().map(after)) {
+        let n = tick + 1;
         assert!(
-            gap <= GOVERNOR + SLACK,
-            "refusal {n} came {gap:?} after the one before it, over one governor period"
+            after >= GOVERNOR * tick,
+            "refusal {n} came {after:?} after the client's start, before the governor's tick {tick}"
         );
-        if n > 2 {
-            assert!(
-                gap + SLACK >= GOVERNOR,
-                "refusal {n} came {gap:?} after the one before it, under one governor period"
-            );
-        }
+        let next = passed + tick + 1;
+        assert!(
+            after < GOVERNOR * next,
+            "refusal {n} came {after:?} after the client's start, past the governor's tick {next}"
+        );
     }
 }
 
-/// When the proxy retyped its `n`th reply, once it has.
+/// When the proxy retyped the reply to `BAD`'s `n`th new search, once it has.
 async fn nth_refusal(retype: &Retype, n: usize) -> Instant {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     loop {
@@ -375,19 +423,19 @@ fn held_for_refusals() -> Option<[u16; 2]> {
     )
 }
 
-/// When the proxy refused each of the first `n` creates of `BAD`, at the
-/// shortest normal search tick. With `beacons`, beacons from ever-new servers
-/// hold the client on its fast search tick from the first refusal on: every
-/// beacon wakes its searching channels.
+/// A time before the client's start, and when the proxy refused each of the
+/// first `n` creates of `BAD`, at the shortest normal search tick. With
+/// `beacons`, beacons from ever-new servers hold the client on its fast search
+/// tick from the first refusal on: every beacon wakes its searching channels.
 #[cfg(feature = "client")]
 async fn refusals(
     [search, repeater]: [u16; 2],
-    retype: Retype,
+    disconnect: bool,
     n: usize,
     beacons: bool,
-) -> Vec<Instant> {
+) -> (Instant, Vec<Instant>) {
     let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search)).expect("bind UDP");
-    let (_, retype) = served_behind_retyping_proxy(udp, retype).await;
+    let (_, retype) = served_behind_retyping_proxy(udp, disconnect).await;
     // C caRepeater's plain INADDR_ANY bind (repeater.cpp:115-117), which the
     // client's own wildcard bind then finds taken, so it starts no repeater.
     let repeater =
@@ -396,6 +444,7 @@ async fn refusals(
         .set_nonblocking(true)
         .expect("nonblocking repeater");
     let repeater = UdpSocket::from_std(repeater).expect("repeater");
+    let started = Instant::now();
     let client = CaClient::new().await.expect("CA client");
     let beacon_socket = registered_client(&repeater).await;
     repeater
@@ -427,7 +476,7 @@ async fn refusals(
     if let Some(burst) = burst {
         burst.abort();
     }
-    at
+    (started, at)
 }
 
 /// A refused channel searches again on the disconnect governor's next tick,
@@ -438,7 +487,8 @@ async fn a_refused_channel_searches_again_on_the_governors_tick() {
     let Some(ports) = held_for_refusals() else {
         return;
     };
-    assert_on_governor_ticks(&refusals(ports, Retype::default(), 3, false).await);
+    let (started, at) = refusals(ports, false, 3, false).await;
+    assert_on_governor_ticks(started, &at);
 }
 
 /// Beacons waking a refused channel do not bring its search before the
@@ -449,7 +499,8 @@ async fn a_beacon_burst_does_not_hasten_a_refused_channels_search() {
     let Some(ports) = held_for_refusals() else {
         return;
     };
-    assert_on_governor_ticks(&refusals(ports, Retype::default(), 3, true).await);
+    let (started, at) = refusals(ports, false, 3, true).await;
+    assert_on_governor_ticks(started, &at);
 }
 
 /// A server that retires the refused cid at once sends
@@ -461,9 +512,6 @@ async fn a_server_disconnect_does_not_hasten_a_refused_channels_search() {
     let Some(ports) = held_for_refusals() else {
         return;
     };
-    let retype = Retype {
-        disconnect: true,
-        ..Retype::default()
-    };
-    assert_on_governor_ticks(&refusals(ports, retype, 3, true).await);
+    let (started, at) = refusals(ports, true, 3, true).await;
+    assert_on_governor_ticks(started, &at);
 }

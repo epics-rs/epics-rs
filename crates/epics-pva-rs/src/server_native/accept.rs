@@ -49,7 +49,6 @@ use super::source::{ChannelInvalidator, DynSource};
 #[cfg(feature = "tls")]
 use super::tcp::SinceProgress;
 use super::tcp::{ConnInit, handle_connection_io};
-use crate::liveness_clock::LivenessClock;
 
 /// The write half of an accepted TLS stream. Its stall is judged beneath
 /// TLS, by the [`SinceProgress`] its type requires, so the writer task above
@@ -353,6 +352,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                 };
                 let src = source.clone();
                 let cfg = config.clone();
+                let liveness_clock = cfg.liveness_clock();
                 let acceptor = tls_acceptor.clone();
                 let conn_invalidator = channel_invalidator.clone();
                 let conn_claims = claims.clone();
@@ -454,7 +454,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                                             channel_invalidator: conn_invalidator,
                                             tx_limit,
                                             writer_reactor,
-                                            liveness_clock: LivenessClock::System,
+                                            liveness_clock,
                                             tcp_port,
                                             claims: conn_claims,
                                         },
@@ -492,7 +492,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                                     channel_invalidator: conn_invalidator,
                                     tx_limit,
                                     writer_reactor,
-                                    liveness_clock: LivenessClock::System,
+                                    liveness_clock,
                                     tcp_port,
                                     claims: conn_claims,
                                 },

@@ -12,6 +12,8 @@ use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::background::callback_executor::{
     CallbackPriority, set_parallel_threads,
 };
+use epics_base_rs::runtime::task::timeout;
+use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::database::{
     LinkDbfType, LinkMetadata, LinkPutOp, LinkRef, LinkSet, PvDatabase,
 };
@@ -104,7 +106,7 @@ impl Ioc {
                 "field(DO{n}, \"{n}\") field(LNK{n}, {link}) field(WAIT{n}, \"{wait}\")\n"
             );
         }
-        q += "}\n";
+        q += "field(FLNK, \"ENDED\") }\nrecord(calc, \"ENDED\") { field(CALC, \"VAL+1\") }\n";
         let taken = puts.clone();
         let sent = Arc::new(Sent {
             puts: puts.clone(),
@@ -232,4 +234,37 @@ async fn an_abort_before_the_answer_ends_the_sequence_at_the_answer() {
     assert_eq!(ioc.read("WTG1"), 0.0);
     ioc.db.sync_external_link_puts().await;
     assert_eq!(*ioc.puts.lock().unwrap(), [1.0]);
+}
+
+/// Between two plain steps, one that waits for its answer over CA.
+#[epics_base_rs::epics_test]
+async fn plain_steps_go_before_and_after_one_that_waits() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let ioc = Ioc::new(8, [DB[0], CA[0], DB[0]], [N, "Wait", N]).await;
+    let mut posts = Vec::new();
+    let start_wait_end: [(&str, &[f64]); 2] =
+        [("Q.BUSY", &[1.0, 0.0]), ("Q.WTG2", &[0.0, 1.0, 0.0])];
+    for (field, expected) in start_wait_end {
+        let subscribed = DbSubscription::subscribe(&ioc.db, field).await;
+        posts.push((field, expected, subscribed.unwrap()));
+    }
+    ioc.answers.store(false, Ordering::SeqCst);
+    ioc.put("PROC").await;
+    let sent = || ioc.puts.lock().unwrap().clone();
+    ioc.until("the step that waits is sent", || sent() == [1.0, 2.0])
+        .await;
+    let ended = || ioc.db.get_pv("ENDED").unwrap().to_f64().unwrap();
+    assert_eq!((ioc.read("WTG2"), ended()), (1.0, 0.0));
+    ioc.answers.store(true, Ordering::SeqCst);
+    ioc.until("the sequence ends", || ioc.read("BUSY") == 0.0)
+        .await;
+    assert_eq!((sent(), ended()), (vec![1.0, 2.0, 3.0], 1.0));
+    for (field, expected, posted) in &mut posts {
+        for &value in *expected {
+            let next = timeout(fact_budget::FACT_BUDGET, posted.recv_f64()).await;
+            assert_eq!(next.expect(field), Some(value), "{field}");
+        }
+    }
 }

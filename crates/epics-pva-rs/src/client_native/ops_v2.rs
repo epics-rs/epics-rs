@@ -38,7 +38,7 @@ use crate::pvdata::encode::{
 };
 use crate::pvdata::{
     FieldDesc, Pairing, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem,
-    VariantValue,
+    VariantValue, member_bit, member_with_bit,
 };
 
 use super::channel::{Binding, Channel, OpAt, OwedPut, Sent};
@@ -50,7 +50,7 @@ use super::monitor_queue::{DeliveryTask, FencePoint};
 use super::pvput_text::{
     bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
 };
-use super::server_conn::{Circuit, CircuitId, Reply, ServerConn};
+use super::server_conn::{Circuit, CircuitId, OpEnd, Reply, ServerConn};
 use super::turns::Number;
 
 /// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
@@ -355,8 +355,8 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// server holds is sent its DESTROY_REQUEST at most once.
 ///
 /// [`Self::done`] ends an op on the server's last reply or refusal through
-/// [`ServerConn::finish_op`]. Drop ends it any other way — a dropped
-/// future, a timeout, a lost circuit — through [`ServerConn::cancel_op`],
+/// [`OpEnd::Finish`]. Drop ends it any other way — a dropped
+/// future, a timeout, a lost circuit — through [`OpEnd::Cancel`],
 /// whether or not the INIT was answered. pvxs's client sends none before
 /// the answer (`clientget.cpp:198-209`), which leaves the op on the server
 /// until its channel closes; its server takes one at any stage
@@ -364,9 +364,6 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// A GET_FIELD's reply ends it on the server too, which leaves its Drop
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
 /// instead, and [`Self::hold`] to a two-phase PUT's caller.
-///
-/// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
-/// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
 struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
@@ -447,9 +444,9 @@ impl IoidGuard {
         }
     }
 
-    fn end(&self, how: fn(&ServerConn, u32)) {
+    fn end(&self, how: OpEnd) {
         match self.turn {
-            Turn::None => how(&self.server, self.ioid),
+            Turn::None => self.server.end_op(self.ioid, how),
             _ => self.server.end_in_turn(self.ioid, how),
         }
     }
@@ -462,8 +459,8 @@ impl IoidGuard {
     /// End the op on the server's reply.
     fn done(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
-            OpStage::Live => self.end(ServerConn::finish_op),
-            OpStage::Unsent | OpStage::Ended => self.end(ServerConn::unregister_ioid),
+            OpStage::Live => self.end(OpEnd::Finish),
+            OpStage::Unsent | OpStage::Ended => self.end(OpEnd::Forget),
         }
     }
 
@@ -501,8 +498,8 @@ impl Drop for IoidGuard {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
             OpStage::Ended => {}
-            OpStage::Unsent => self.end(ServerConn::unregister_ioid),
-            OpStage::Live => self.end(ServerConn::cancel_op),
+            OpStage::Unsent => self.end(OpEnd::Forget),
+            OpStage::Live => self.end(OpEnd::Cancel),
         }
     }
 }
@@ -1679,54 +1676,80 @@ pub async fn op_put_field(
     .await
 }
 
-/// Clone the sub-value at a dotted path out of a value tree.
-fn value_at_path(root: &PvField, parts: &[&str]) -> Option<PvField> {
-    field_at_path(root, parts).cloned()
-}
-
-fn field_at_path<'a>(root: &'a PvField, parts: &[&str]) -> Option<&'a PvField> {
-    match parts.split_first() {
-        None => Some(root),
-        Some((head, tail)) => match root {
-            PvField::Structure(s) => s.get_field(head).and_then(|c| field_at_path(c, tail)),
-            _ => None,
-        },
+/// Clone the member each of `names` leads to out of a value tree.
+fn value_at_path(root: &PvField, names: &[&str]) -> Option<PvField> {
+    let mut at = root;
+    for name in names {
+        let PvField::Structure(s) = at else {
+            return None;
+        };
+        at = s.get_field(name)?;
     }
+    Some(at.clone())
 }
 
-/// Assign `leaf` at a dotted path inside a value tree of shape `desc`,
-/// adding each member on the path that the tree lacks, and writing it over
-/// what is there with [`write_over`]. No-op if `desc` has no such path.
-fn assign_at_path(root: &mut PvField, desc: &FieldDesc, parts: &[&str], leaf: PvField) {
-    let Some((head, tail)) = parts.split_first() else {
-        write_over(root, desc, leaf);
-        return;
-    };
+/// The field at `bit` of a value tree of shape `desc`, if the tree has it.
+fn field_at_bit<'a>(root: &'a PvField, desc: &FieldDesc, bit: usize) -> Option<&'a PvField> {
+    if bit == 0 {
+        return Some(root);
+    }
     let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (root, desc) else {
-        return;
+        return None;
     };
-    let Some((_, child_desc)) = fields.iter().find(|(n, _)| n == head) else {
-        return;
-    };
-    if let Some(child) = s.get_field_mut(head) {
-        assign_at_path(child, child_desc, tail, leaf);
-        return;
+    let (at, bit) = member_with_bit(fields, bit)?;
+    let held = Pairing::default().find(fields, at, &s.fields)?;
+    field_at_bit(&s.fields[held].1, &fields[at].1, bit)
+}
+
+/// Write what `leaf` makes of the field at `bit` of a value tree of shape
+/// `desc`, if the tree has it, over what is there with [`write_over`], adding
+/// each member on the way that the tree lacks: whether it made anything. An
+/// `Err` leaves the tree as it was.
+fn assign_at_bit(
+    root: &mut PvField,
+    desc: &FieldDesc,
+    bit: usize,
+    leaf: impl FnOnce(Option<&PvField>) -> PvaResult<Option<PvField>>,
+) -> PvaResult<bool> {
+    if bit == 0 {
+        let made = leaf(Some(root))?;
+        return Ok(made.map(|made| write_over(root, desc, made)).is_some());
     }
-    let child = if tail.is_empty() {
-        leaf
-    } else {
-        let mut child = delta_root(child_desc);
-        assign_at_path(&mut child, child_desc, tail, leaf);
-        child
-    };
-    s.fields.push((head.to_string(), child));
+    if let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (root, desc)
+        && let Some((at, bit)) = member_with_bit(fields, bit)
+    {
+        let (name, desc) = &fields[at];
+        if let Some(held) = Pairing::default().find(fields, at, &s.fields) {
+            return assign_at_bit(&mut s.fields[held].1, desc, bit, leaf);
+        }
+        let made = leaf(None)?.map(|made| (name.clone(), with_at_bit(desc, bit, made)));
+        let any = made.is_some();
+        s.fields.extend(made);
+        return Ok(any);
+    }
+    Ok(leaf(None)?.is_some())
+}
+
+/// A value tree of shape `desc` that has `leaf` at `bit` and nothing beside.
+fn with_at_bit(desc: &FieldDesc, bit: usize, leaf: PvField) -> PvField {
+    if bit == 0 {
+        return leaf;
+    }
+    let mut root = delta_root(desc);
+    if let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (&mut root, desc)
+        && let Some((at, bit)) = member_with_bit(fields, bit)
+    {
+        let (name, desc) = &fields[at];
+        (s.fields).push((name.clone(), with_at_bit(desc, bit, leaf)));
+    }
+    root
 }
 
 /// Write `leaf` over `dst`, a field of shape `desc`. A structure goes member
 /// by member, so no assignment removes a member another wrote, as pvxs's
 /// struct-to-struct `copyIn` fills members and removes none
 /// (`data.cpp:731-760`); anything else replaces `dst`. Kept out of line:
-/// inlined into `assign_at_path`, it cost a one-field PUT +0.4-0.6% cycles.
+/// inlined into its caller, it cost a one-field PUT +0.4-0.6% cycles.
 #[inline(never)]
 fn write_over(dst: &mut PvField, desc: &FieldDesc, leaf: PvField) {
     let (PvField::Structure(to), FieldDesc::Structure { fields, .. }) = (&mut *dst, desc) else {
@@ -1901,43 +1924,60 @@ pub async fn op_put_value_field_with_request(
         op_timeout,
         OneShotPut {
             pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
-            // Resolve the effective leaf path: if the introspected field at
-            // `field_path` is an NT-style struct carrying a `value` child,
-            // drill one level deeper so the typed value lands on the actual
-            // scalar/array leaf (pvxs `linkBuildPut:138-143`).
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
-                let effective_path = effective_typed_put_path(intro, field_path);
-                build_field_delta(intro, &[(effective_path, PutLeaf::Typed(value.clone()))])
+                let (target, _) = typed_put_target(intro, field_path)?;
+                let (mut delta, mut changed) = (delta_root(intro), BitSet::new());
+                let leaf = PutLeaf::Typed(value.clone());
+                assign_field(intro, &mut delta, &mut changed, target, &leaf)?;
+                Ok((delta, changed))
             },
         },
     )
     .await
 }
 
-/// Resolve the effective leaf path for a typed field-targeted PUT, as pvxs
-/// `linkBuildPut` does (`pvalink_channel.cpp:138-154`): a structure with a
-/// `value` sub-field drills into it, and an `enum_t` there drills into its
-/// `index`.
+/// The field a typed PUT to `field_path` writes, as pvxs `linkBuildPut` finds
+/// it (`pvalink_channel.cpp:138-154`), and the names it is below that path: a
+/// structure with a `value` sub-field drills into it, and an `enum_t` there
+/// drills into its `index`.
+pub(crate) fn typed_put_target<'a>(
+    intro: &'a FieldDesc,
+    field_path: &str,
+) -> PvaResult<((usize, &'a FieldDesc), Vec<&'static str>)> {
+    let named: Vec<&str> = field_path.split('.').collect();
+    let mut target = put_target(intro, &named)?;
+    let mut drilled = Vec::new();
+    for name in ["value", "index"] {
+        let (bit, FieldDesc::Structure { struct_id, fields }) = target else {
+            break;
+        };
+        if name == "index" && struct_id != "enum_t" {
+            break;
+        }
+        if let Some(at) = member_named(fields, name)? {
+            target = (bit + member_bit(fields, at), &fields[at].1);
+            drilled.push(name);
+        }
+    }
+    if drilled.is_empty() {
+        // Empty names are passed over only on the way to a drilled one.
+        target = put_target(intro, &[field_path])?;
+    }
+    Ok((target, drilled))
+}
+
+/// The path of the field a typed PUT to `field_path` writes, to be shown or
+/// given to [`PutOp::send_fields_typed`]: a structure with a `value` sub-field
+/// drills into it, and an `enum_t` there drills into its `index`.
 pub fn effective_typed_put_path(intro: &FieldDesc, field_path: &str) -> String {
-    let parts: Vec<&str> = field_path.split('.').filter(|s| !s.is_empty()).collect();
-    let Some(mut target) = field_desc_at_path(intro, &parts) else {
-        return field_path.to_string();
-    };
-    let mut drill: Vec<&str> = Vec::new();
-    if let Some(value) = field_desc_at_path(target, &["value"]) {
-        drill.push("value");
-        target = value;
+    match typed_put_target(intro, field_path) {
+        Ok((_, drilled)) if !drilled.is_empty() => {
+            let named = field_path.split('.').filter(|name| !name.is_empty());
+            named.chain(drilled).collect::<Vec<_>>().join(".")
+        }
+        _ => field_path.to_string(),
     }
-    if matches!(target, FieldDesc::Structure { struct_id, .. } if struct_id == "enum_t")
-        && field_desc_at_path(target, &["index"]).is_some()
-    {
-        drill.push("index");
-    }
-    if drill.is_empty() {
-        return field_path.to_string();
-    }
-    parts.into_iter().chain(drill).collect::<Vec<_>>().join(".")
 }
 
 /// The delta a whole-value PUT sends: `value` assigned through
@@ -2124,7 +2164,7 @@ impl OpLife {
     /// it. One that has ended sends nothing.
     pub(crate) fn cancel(&self) {
         if let Some(server) = self.op.0.upgrade() {
-            server.end_in_turn(self.op.1, ServerConn::cancel_op);
+            server.end_in_turn(self.op.1, OpEnd::Cancel);
         }
     }
 }
@@ -2545,28 +2585,27 @@ impl PutOp {
         (self.present.as_ref()).map_or_else(BitSet::new, |(_, marks)| marks.clone())
     }
 
-    /// Assign `leaf` to the field at `path` of the readback, or of an empty
-    /// delta with no readback, for [`Self::send_present_now`]: the bits it
-    /// assigned, none for an empty array into a scalar field. An `Err`
-    /// leaves the op as it was, to take the next.
-    pub(crate) fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
-        let target = put_target(&self.intro, path)?;
+    /// Assign `leaf` to the field `target`, its bit and type, of the readback,
+    /// or of an empty delta with no readback, for [`Self::send_present_now`]:
+    /// the bits it assigned, none for an empty array into a scalar field. An
+    /// `Err` leaves the op as it was, to take the next.
+    pub(crate) fn assign(
+        &mut self,
+        target: (usize, &FieldDesc),
+        leaf: &PutLeaf,
+    ) -> PvaResult<BitSet> {
         let (value, _) =
             (self.present).get_or_insert_with(|| (delta_root(&self.intro), BitSet::new()));
         let mut assigned = BitSet::new();
-        assign_field(&self.intro, value, &mut assigned, path, target, leaf)?;
+        assign_field(&self.intro, value, &mut assigned, target, leaf)?;
         Ok(assigned)
     }
 
-    /// Whether the readback has at `path` what [`Self::assign`] would make of
-    /// `leaf` there.
-    pub(crate) fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
-        let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        let present = self.present.as_ref().map(|(value, _)| value);
-        let (Some(cur), Ok((bit, desc))) = (
-            present.and_then(|value| field_at_path(value, &parts)),
-            put_target(&self.intro, path),
-        ) else {
+    /// Whether the readback has in the field `target` what [`Self::assign`]
+    /// would make of `leaf` there.
+    pub(crate) fn holds(&self, (bit, desc): (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        let present = self.present.as_ref();
+        let Some(cur) = present.and_then(|(held, _)| field_at_bit(held, &self.intro, bit)) else {
             return false;
         };
         // Another put or a record writing to the channel may wait for this: an
@@ -5938,13 +5977,9 @@ fn resolve_enum_index(token: &[u8], choices: Option<&[PvString]>) -> PvaResult<i
 /// array.
 fn build_enum_value_delta(intro: &FieldDesc, index: i32) -> PvaResult<(PvField, BitSet)> {
     let mut value = delta_root(intro);
-    let (bit, _) = put_target(intro, "value.index")?;
-    assign_at_path(
-        &mut value,
-        intro,
-        &["value", "index"],
-        PvField::Scalar(ScalarValue::Int(index)),
-    );
+    let (bit, _) = put_target(intro, &["value", "index"])?;
+    let index = PvField::Scalar(ScalarValue::Int(index));
+    assign_at_bit(&mut value, intro, bit, |_| Ok(Some(index)))?;
     let mut changed = BitSet::new();
     changed.set(bit);
     Ok((value, changed))
@@ -6054,37 +6089,32 @@ fn assign_fields(
         }
     };
     for (slot, (i, (path, _))) in order.iter_mut().zip(assignments.iter().enumerate()) {
-        let (bit, desc) = put_target(intro, path)?;
+        let (bit, desc) = put_target(intro, &[path])?;
         *slot = (bit, i, desc);
     }
     if order.len() > 1 {
         order.sort_unstable_by_key(|&(bit, i, _)| (bit, i));
     }
     for &(bit, i, desc) in &*order {
-        let (path, leaf) = &assignments[i];
-        assign_field(intro, &mut value, &mut changed, path, (bit, desc), leaf)?;
+        let (_, leaf) = &assignments[i];
+        assign_field(intro, &mut value, &mut changed, (bit, desc), leaf)?;
     }
     Ok((value, changed))
 }
 
-/// Assign `leaf` to the field at `path`, whose [`put_target`] is `(bit,
-/// desc)`, marking in `changed` each leaf it writes: whether it wrote any. An
-/// `Err` leaves `value` as it was.
+/// Assign `leaf` to the field at `bit`, of shape `desc`, marking in `changed`
+/// each leaf it writes: whether it wrote any. An `Err` leaves `value` as it
+/// was.
 fn assign_field(
     intro: &FieldDesc,
     value: &mut PvField,
     changed: &mut BitSet,
-    path: &str,
     (bit, desc): (usize, &FieldDesc),
     leaf: &PutLeaf,
 ) -> PvaResult<bool> {
-    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-    let cur = field_at_path(value, &parts);
-    let Some(pv) = leaf_into_field(desc, cur, leaf, bit, changed)? else {
-        return Ok(false);
-    };
-    assign_at_path(value, intro, &parts, pv);
-    Ok(true)
+    assign_at_bit(value, intro, bit, |cur| {
+        leaf_into_field(desc, cur, leaf, bit, changed)
+    })
 }
 
 /// What `leaf` assigns into a field of shape `desc` at `bit`, holding
@@ -6187,7 +6217,7 @@ fn members_into(
 }
 
 /// The name of the first leaf `s` holds at any depth.
-fn first_leaf(s: &PvStructure) -> Option<&str> {
+pub(crate) fn first_leaf(s: &PvStructure) -> Option<&str> {
     s.fields.iter().find_map(|(name, member)| match member {
         PvField::Structure(inner) => first_leaf(inner),
         _ => Some(name.as_str()),
@@ -6290,50 +6320,37 @@ fn refused(desc: &FieldDesc, pv: &PvField) -> PvaError {
 /// the name alone then does not say which member is meant: an error.
 fn member_named<T>(fields: &[(String, T)], name: &str) -> PvaResult<Option<usize>> {
     let at = fields.iter().position(|(n, _)| n == name);
-    match at {
-        Some(at) if fields[at + 1..].iter().any(|(n, _)| n == name) => Err(PvaError::InvalidValue(
-            format!("field name '{name}' is ambiguous: the type has more than one of that name"),
-        )),
-        at => Ok(at),
-    }
+    at.map(|at| one_of_its_name(fields, at)).transpose()
 }
 
-/// The bit and shape of the field a PUT names by dotted `path`.
-fn put_target<'a>(intro: &'a FieldDesc, path: &str) -> PvaResult<(usize, &'a FieldDesc)> {
-    let missing =
-        || PvaError::InvalidValue(format!("field path '{path}' not present in introspection"));
-    let (mut bit, mut desc) = (0, intro);
-    if !path.is_empty() {
-        for name in path.split('.') {
-            let FieldDesc::Structure { fields, .. } = desc else {
-                return Err(missing());
-            };
-            let at = member_named(fields, name)?.ok_or_else(missing)?;
-            bit += 1 + fields[..at]
-                .iter()
-                .map(|(_, d)| d.total_bits())
-                .sum::<usize>();
-            desc = &fields[at].1;
-        }
+/// `at`, unless a later member has the same name.
+fn one_of_its_name<T>(fields: &[(String, T)], at: usize) -> PvaResult<usize> {
+    let name = &fields[at].0;
+    if fields[at + 1..].iter().any(|(n, _)| n == name) {
+        return Err(PvaError::InvalidValue(format!(
+            "field name '{name}' is ambiguous: the type has more than one of that name"
+        )));
     }
-    Ok((bit, desc))
+    Ok(at)
 }
 
-/// The descriptor at a dotted field path inside `desc`, or `None` when a
-/// segment is missing or a non-structure is traversed. The descriptor
-/// twin of [`value_at_path`].
-pub(crate) fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
-    match parts.split_first() {
-        None => Some(desc),
-        Some((head, tail)) => {
-            if let FieldDesc::Structure { fields, .. } = desc {
-                let child = fields.iter().find(|(n, _)| n == head).map(|(_, d)| d)?;
-                field_desc_at_path(child, tail)
-            } else {
-                None
-            }
+/// The bit and shape of the field a PUT names by dotted `path`, in one piece
+/// or more.
+pub(crate) fn put_target<'a>(
+    intro: &'a FieldDesc,
+    path: &[&str],
+) -> PvaResult<(usize, &'a FieldDesc)> {
+    let mut one = Ok(0);
+    let target = intro.member_of_text(path, |fields, at| {
+        if let Err(e) = one_of_its_name(fields, at) {
+            one = Err(e);
         }
-    }
+    });
+    let target = target.ok_or_else(|| {
+        let path = path.join(".");
+        PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
+    })?;
+    one.map(|_| target)
 }
 
 /// One JSON scalar into a field of type `st`: its text, as [`parse_to_pod`]
@@ -6828,8 +6845,7 @@ fn build_put_field_pairs(
     let mut value = delta_root(intro);
     let mut changed = BitSet::new();
     for (fname, raw) in pairs {
-        let parts: Vec<&str> = fname.split('.').filter(|s| !s.is_empty()).collect();
-        let (bit, desc) = put_target(intro, fname)?;
+        let (bit, desc) = put_target(intro, &[fname])?;
         let fv = if let Some(numbers) = bracketed_numbers(desc, raw) {
             changed.set(bit);
             numbers?
@@ -6851,7 +6867,7 @@ fn build_put_field_pairs(
             epics_libcom_rs::stderr_println!("{fname} : Error: need a scalar field");
             continue;
         };
-        assign_at_path(&mut value, intro, &parts, fv);
+        assign_at_bit(&mut value, intro, bit, |_| Ok(Some(fv)))?;
     }
     Ok((value, changed))
 }
@@ -8313,7 +8329,8 @@ mod tests {
             });
             let mut previous = delta_root(&menu);
             let choices = PvField::ScalarArray(vec![string(b"\xe8"), string(b"\xe9")]);
-            assign_at_path(&mut previous, &menu, &["value", "choices"], choices);
+            let (at, _) = put_target(&menu, &["value", "choices"]).unwrap();
+            assign_at_bit(&mut previous, &menu, at, |_| Ok(Some(choices))).unwrap();
             let (value, _) = build_put_from_args(&menu, &[b"\xe9"], Some(&previous)).unwrap();
             assert_eq!(scalar_at(&value, &["value", "index"]), &ScalarValue::Int(1));
         }
@@ -8915,6 +8932,21 @@ mod tests {
                 "alarm.severity"
             );
             assert_eq!(effective_typed_put_path(&desc, "nosuch"), "nosuch");
+        }
+
+        /// Empty names are passed over where the path is drilled, and refused
+        /// where it is the whole path.
+        #[test]
+        fn a_typed_put_takes_an_empty_name_only_where_it_drills() {
+            let desc = nt_enum();
+            let index = desc.bit_for_path("value.index").unwrap();
+            for path in ["value", "value.", ".value", "."] {
+                let ((bit, _), drilled) = typed_put_target(&desc, path).unwrap();
+                assert_eq!((bit, drilled.last()), (index, Some(&"index")), "{path}");
+            }
+            for path in ["value.index.", ".value.index", "value..index", "alarm."] {
+                assert!(typed_put_target(&desc, path).is_err(), "{path}");
+            }
         }
 
         /// A get-first snapshot whose `value.choices` are the given labels.
@@ -9616,7 +9648,7 @@ mod tests {
             let mut bits = BitSet::new();
             for (path, leaf) in assignments {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-                let desc = field_desc_at_path(intro, &parts).unwrap();
+                let (_, desc) = intro.member_of_text(&parts, |_, _| ()).unwrap();
                 if let Some(pv) = leaf_into_field(desc, None, leaf, 0, &mut BitSet::new()).unwrap()
                 {
                     let mut slot = &mut value;
@@ -9806,7 +9838,8 @@ mod tests {
         let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
         let int = |i| PvField::Scalar(ScalarValue::Int(i));
         let mut base = crate::pvdata::encode::default_value_for(&intro);
-        assign_at_path(&mut base, &intro, &["alarm", "severity"], int(1));
+        let (severity, _) = put_target(&intro, &["alarm", "severity"]).unwrap();
+        assign_at_bit(&mut base, &intro, severity, |_| Ok(Some(int(1)))).unwrap();
         let mut marked = BitSet::new();
         marked.set(intro.bit_for_path("alarm.severity").unwrap());
         let mut alarm = PvStructure::new("alarm_t");
@@ -10044,6 +10077,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_put_by_path_writes_the_member_meant() {
+        use crate::pvdata::made_up_types::{meant, paths, types, written, zeros};
+        for desc in types() {
+            for path in paths() {
+                let seven = PutLeaf::Typed(PvField::Scalar(ScalarValue::Int(7)));
+                let put = [(path.clone(), seven)];
+                let onto = |value| assign_fields(&desc, value, BitSet::new(), &put);
+                let Some((bit, FieldDesc::Scalar(_))) = meant(&desc, &path) else {
+                    assert!(onto(zeros(&desc)).is_err(), "{path} in {desc}");
+                    continue;
+                };
+                let (value, changed) = onto(zeros(&desc)).unwrap();
+                assert_eq!(written(&value), [bit], "{path} in {desc}");
+                assert_eq!(changed.iter().collect::<Vec<_>>(), [bit]);
+                let (delta, changed) = onto(delta_root(&desc)).unwrap();
+                let mut sent = zeros(&desc);
+                crate::pvdata::apply_marked_delta(&desc, &changed, 0, &delta, &mut sent).unwrap();
+                assert_eq!(written(&sent), [bit], "{path} in {desc}");
+            }
+        }
+    }
+
     /// A type may repeat a member name. A structure's members go in order, the
     /// nth of a name into the nth; a name given alone means no one of them.
     mod a_type_that_repeats_a_name {
@@ -10126,22 +10182,24 @@ mod tests {
                 put(vec![value(1, 2, 3, 4), value(5, 6, 7, 8)]),
                 value(5, 6, 7, 8)
             );
-            // An empty array assigns a scalar nothing.
-            let second = |a, b| {
-                structure(vec![
-                    ("x", none()),
-                    ("s", structure(vec![("x", none()), ("x", int(a))])),
-                    ("x", int(b)),
-                ])
-            };
-            assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
-            assert_eq!(
-                put(vec![value(1, 2, 3, 4), second(7, 8)]),
-                value(1, 2, 7, 8)
-            );
-            let first = structure(vec![("x", int(9))]);
-            assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
-            assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+            // An empty array assigns a scalar nothing, as an empty structure.
+            for nothing in [none, || structure(vec![])] {
+                let second = |a, b| {
+                    structure(vec![
+                        ("x", nothing()),
+                        ("s", structure(vec![("x", nothing()), ("x", int(a))])),
+                        ("x", int(b)),
+                    ])
+                };
+                assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
+                assert_eq!(
+                    put(vec![value(1, 2, 3, 4), second(7, 8)]),
+                    value(1, 2, 7, 8)
+                );
+                let first = structure(vec![("x", int(9))]);
+                assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
+                assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+            }
         }
 
         #[test]

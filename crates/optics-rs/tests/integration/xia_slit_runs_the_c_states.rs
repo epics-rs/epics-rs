@@ -2549,6 +2549,199 @@ async fn a_put_repeated_beside_the_target_is_sent() {
     assert_eq!(orders(&rig, n), [l, "!H-1 K", l]);
 }
 
+/// An axis whose blades stand at 1 and 2.
+#[derive(Debug, Clone, Copy)]
+struct Axis {
+    id: &'static str,
+    a: &'static str,
+    b: &'static str,
+}
+const H: Axis = Axis {
+    id: "H-1",
+    a: "l",
+    b: "r",
+};
+const V: Axis = Axis {
+    id: "V-1",
+    a: "t",
+    b: "b",
+};
+
+impl Axis {
+    async fn boot() -> Rig {
+        boot(|hsc| {
+            hsc.set("V-1", |m| {
+                (m.outer, m.origin, m.a, m.b) = (4800, 800, 1200, 1600)
+            })
+        })
+        .await
+    }
+
+    /// [`h_at`] or [`v_at`].
+    async fn at(self, rig: &Rig, a: f64, b: f64) {
+        match self.id {
+            "H-1" => h_at(rig, a, b).await,
+            _ => v_at(rig, b, a).await,
+        }
+    }
+
+    /// Put blade a to 1.5, and hold the program in the `nth` pass after it.
+    async fn in_the_pass_after_a_put(self, rig: &Rig, nth: usize) -> Held {
+        let mut pass = rig.hold_at("!ALL P");
+        put_hsc(rig, self.a, "1.5").await;
+        for _ in 1..nth {
+            pass.arrived().await;
+            put_hsc(rig, "locate", "1").await;
+            pass = rig.hold_at("!ALL P");
+        }
+        pass.arrived().await;
+        pass
+    }
+}
+
+/// A move was lost. The first position beside its target may be of before the
+/// move, the second gives the target up: a put of it during either read, or
+/// after them, is a new order.
+#[epics_base_rs::epics_test]
+async fn a_target_put_again_while_it_is_given_up_is_sent() {
+    let Some(&(axis, nth, early)) = rig::case_of(&[
+        (H, 1, false),
+        (H, 2, false),
+        (H, 2, true),
+        (H, 3, false),
+        (V, 1, false),
+        (V, 2, false),
+        (V, 2, true),
+        (V, 3, false),
+    ]) else {
+        return;
+    };
+    let rig = Axis::boot().await;
+    let n = rig.hsc.seen().len();
+    rig.hsc.lose(&format!("!{} M", axis.id));
+    let pass = axis
+        .in_the_pass_after_a_put(&rig, if early { nth - 1 } else { nth })
+        .await;
+    let asks = early.then(|| rig.hold("port"));
+    let pass = if early {
+        // the next pass has begun, and has not asked yet
+        put_hsc(&rig, "locate", "1").await;
+        drop(pass);
+        quiet().await;
+        None
+    } else {
+        Some(pass)
+    };
+    let mut shown = DbSubscription::subscribe(&rig.db, &format!("T:hsc1:{}", axis.a))
+        .await
+        .unwrap();
+    put_hsc(&rig, axis.a, "1.5").await;
+    drop((pass, asks));
+    axis.at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    let mut want = vec![format!("!{} M 1400 1600", axis.id)];
+    if nth < 3 {
+        want.insert(0, format!("!{} K", axis.id)); // the axis was still busy
+    }
+    assert_eq!(orders(&rig, n), want);
+    while let Ok(post) = shown.try_recv_event() {
+        assert_eq!(post.value().as_value().and_then(|v| v.to_f64()), Some(1.5));
+    }
+}
+
+/// A put of another target during the read that gives one up starts from where
+/// the blades are.
+#[epics_base_rs::epics_test]
+async fn a_second_position_beside_its_target_gives_it_up() {
+    let Some(&(axis, put, b)) = rig::case_of(&[
+        (H, None, 2.0),
+        (H, Some((H.a, "1")), 2.0),
+        (H, Some((H.b, "3")), 3.0),
+        (V, None, 2.0),
+        (V, Some((V.a, "1")), 2.0),
+        (V, Some((V.b, "3")), 3.0),
+    ]) else {
+        return;
+    };
+    let rig = Axis::boot().await;
+    let n = rig.hsc.seen().len();
+    rig.hsc.lose(&format!("!{} M", axis.id));
+    let pass = axis.in_the_pass_after_a_put(&rig, 2).await;
+    if let Some((pv, target)) = put {
+        put_hsc(&rig, pv, target).await;
+    }
+    drop(pass);
+    axis.at(&rig, 1.0, b).await;
+    quiet().await;
+    let sent = (b == 3.0).then(|| format!("!{} M 1200 2000", axis.id));
+    assert_eq!(orders(&rig, n), Vec::from_iter(sent));
+    axis.at(&rig, 1.0, b).await;
+}
+
+/// The position of before a move came first: its target is put again while the
+/// one that says it is reached is read.
+#[epics_base_rs::epics_test]
+async fn a_target_put_again_as_it_is_reached_moves_nothing() {
+    let Some(&axis) = rig::case_of(&[H, V]) else {
+        return;
+    };
+    let rig = Axis::boot().await;
+    let n = rig.hsc.seen().len();
+    let before = "%H-1 1200 1600 DONE;\r\n%V-1 1200 1600 DONE;";
+    let stands = format!("%{} 1200", axis.id);
+    let reached = before.replace(&stands, &format!("%{} 1400", axis.id));
+    rig.hsc.replies_to("!ALL P", &[before, &reached]);
+    let pass = axis.in_the_pass_after_a_put(&rig, 2).await;
+    put_hsc(&rig, axis.a, "1.5").await;
+    drop(pass);
+    axis.at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    assert_eq!(orders(&rig, n), [format!("!{} M 1400 1600", axis.id)]);
+    axis.at(&rig, 1.5, 2.0).await;
+}
+
+/// A target is processed, and not put, while the read runs that finds its
+/// blade moved by hand.
+#[epics_base_rs::epics_test]
+async fn a_target_processed_as_its_blade_is_moved_by_hand_moves_nothing() {
+    let Some(&axis) = rig::case_of(&[H, V]) else {
+        return;
+    };
+    let rig = Axis::boot().await;
+    let n = rig.hsc.seen().len();
+    rig.hsc.set(axis.id, |m| m.a = 1300);
+    let pass = in_a_pass(&rig).await;
+    put_hsc(&rig, &format!("{}.PROC", axis.a), "1").await;
+    drop(pass);
+    axis.at(&rig, 1.25, 2.0).await;
+    quiet().await;
+    assert_eq!(orders(&rig, n), [""; 0]);
+    axis.at(&rig, 1.25, 2.0).await;
+}
+
+/// A target processed while its move runs is not sent again by the positions
+/// beside it.
+#[epics_base_rs::epics_test]
+async fn a_target_processed_during_its_move_is_not_sent_again() {
+    let Some(&axis) = rig::case_of(&[H, V]) else {
+        return;
+    };
+    let rig = Axis::boot().await;
+    let n = rig.hsc.seen().len();
+    rig.hsc.set(axis.id, |m| m.busy_polls = 1000);
+    put_hsc(&rig, axis.a, "1.5").await;
+    assert!(eventually(|| orders(&rig, n).len() == 1).await);
+    put_hsc(&rig, &format!("{}.PROC", axis.a), "1").await;
+    quiet().await;
+    rig.hsc.set(axis.id, |m| {
+        *m = Module::new();
+        (m.outer, m.origin, m.a, m.b) = (4800, 800, 1200, 1600);
+    });
+    axis.at(&rig, 1.0, 2.0).await;
+    quiet().await;
+    assert_eq!(orders(&rig, n), [format!("!{} M 1400 1600", axis.id)]);
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

@@ -440,7 +440,7 @@ impl<T> Permit<'_, T> {
         sender
             .tx
             .send(message)
-            .inspect_err(|_| sender.room().give())
+            .inspect_err(|_| sender.room().count_refused())
     }
 }
 
@@ -936,6 +936,46 @@ mod tests {
         assert_eq!(poll(without), Poll::Ready(Err(SendError(3))));
         assert_eq!(poll(pin!(tx.send(4))), Poll::Ready(Err(SendError(4))));
         assert_eq!(tx.try_send(5), Err(TrySendError::Closed(5)));
+        assert_eq!(tx.capacity(), 1);
+    }
+
+    /// The sender may hold a lock that who waits takes where it is woken.
+    #[test]
+    fn a_refused_send_wakes_nobody() {
+        struct Sends(Permit<'static, i32>, Arc<Woken>);
+        impl Sends {
+            fn now(self) {
+                let before = self.1.times();
+                assert_eq!(self.0.send(1), Err(SendError(1)));
+                assert_eq!(self.1.times(), before);
+            }
+        }
+        struct Between(Mutex<Option<Sends>>);
+        impl Wake for Between {
+            fn wake(self: Arc<Self>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .into_iter()
+                    .for_each(Sends::now);
+            }
+        }
+        let (tx, rx) = channel(1);
+        let tx: &'static Sender<_> = Box::leak(Box::new(tx));
+        let (woken, second) = Woken::new();
+        let sends = Sends(tx.try_reserve().unwrap(), woken.clone());
+        let first = Waker::from(Arc::new(Between(Mutex::new(Some(sends)))));
+        let mut waits = [&first, &second].map(|waker| {
+            let mut waits = Box::pin(tx.reserve());
+            assert!(poll_with(waits.as_mut(), waker).is_pending());
+            waits
+        });
+        drop(rx);
+        assert_eq!(woken.times(), 1);
+        for waits in &mut waits {
+            assert!(matches!(poll(waits.as_mut()), Poll::Ready(Err(_))));
+        }
         assert_eq!(tx.capacity(), 1);
     }
 

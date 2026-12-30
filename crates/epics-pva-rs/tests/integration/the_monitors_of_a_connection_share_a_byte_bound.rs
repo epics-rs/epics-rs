@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::proto::Command;
 use epics_pva_rs::pvdata::encode::encode_pv_field;
@@ -18,7 +19,6 @@ use epics_pva_rs::server_native::{
 };
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use crate::interop_helpers_raw_client::{INIT, ORDER, RawClient, define, op_message};
 

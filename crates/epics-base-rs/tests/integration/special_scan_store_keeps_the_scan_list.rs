@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::PvDatabase;
@@ -112,12 +112,16 @@ async fn a_stored_scan_leaves_the_record_on_its_periodic_list() {
     assert_eq!(scan_of(&db), 0, "SCAN reads Passive");
     assert!(on(&db, ScanType::SEC01).await, "no scanDelete ran");
 
+    // Two passes: the first may have begun before the store.
     let before = processed.load(Ordering::Relaxed);
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(350)).await;
-    assert!(
-        processed.load(Ordering::Relaxed) > before,
-        "the .1 second list still processes it"
-    );
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while processed.load(Ordering::Relaxed) < before + 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the .1 second list still processes it"
+        );
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[epics_macros_rs::epics_test]

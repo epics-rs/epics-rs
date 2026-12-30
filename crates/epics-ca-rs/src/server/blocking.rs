@@ -140,7 +140,7 @@ use std::time::Duration;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::blocking_io;
-use epics_base_rs::runtime::socket::{AcceptWaker, server_listener};
+use epics_base_rs::runtime::socket::{AcceptWaker, DatagramReader, server_listener};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
@@ -1173,6 +1173,7 @@ fn handle_udp_search_blocking(
     tcp_port: u16,
     run: &RunControl,
 ) -> CaResult<()> {
+    const IDLE_WAIT: Duration = Duration::from_millis(200);
     if ParkToken::here().is_none() {
         return Err(CaError::Protocol(
             "blocking UDP responder: thread is inside an async runtime".into(),
@@ -1199,7 +1200,7 @@ fn handle_udp_search_blocking(
     // The lookups that wait. This thread is the only executor here, so it
     // polls them between datagrams.
     let mut lookups = FuturesUnordered::new();
-    let mut read_timeout = None;
+    let mut reader = DatagramReader::new(socket, IDLE_WAIT).map_err(CaError::Io)?;
     // 64 KB = IPv4 max datagram, matching the async responder's recv buffer.
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -1220,23 +1221,20 @@ fn handle_udp_search_blocking(
                 send_udp_reply(reply, peer, &dg);
             }
         }
-        // Cap each blocking `recv_from` so the loop can observe a stop, and an
-        // answered lookup, between datagrams. C `cast_server` blocks in
-        // `recvfrom` forever; the timeout is otherwise transparent to the
-        // protocol.
-        let cap = Some(match lookups.is_empty() {
-            true => Duration::from_millis(200),
-            false => Duration::from_millis(10),
-        });
-        if read_timeout != cap {
-            socket.set_read_timeout(cap).map_err(CaError::Io)?;
-            read_timeout = cap;
-        }
-        let (len, src) = match socket.recv_from(&mut buf) {
-            Ok(v) => v,
+        // Cap each read so the loop can observe a stop, and an answered
+        // lookup, between datagrams. C `cast_server` blocks in `recvfrom`
+        // forever; the cap is otherwise transparent to the protocol.
+        reader
+            .set_wait(match lookups.is_empty() {
+                true => IDLE_WAIT,
+                false => Duration::from_millis(10),
+            })
+            .map_err(CaError::Io)?;
+        let (len, src) = match reader.read(|socket| socket.recv_from(&mut buf)) {
+            Ok(Some(v)) => v,
             // Idle cap fired: the recv queue is drained, so flush any held
             // batch (C flushes on FIONREAD == 0) and re-check `run`.
-            Err(ref e) if is_read_timeout(e.kind()) => {
+            Ok(None) => {
                 flush_held_batch(reply, &mut batch, &mut batch_addr);
                 continue;
             }

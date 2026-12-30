@@ -2736,7 +2736,8 @@ async fn group_monitor_seed_marks_the_negotiated_queue_size() {
     let marked = first_update(seed)
         .await
         .marked
-        .expect("a group seed frames by what it assigned");
+        .expect("a group seed frames by what it assigned")
+        .into_vec();
     for path in ["record._options.queueSize", "record._options.atomic"] {
         assert!(
             marked.iter().any(|p| p == path),

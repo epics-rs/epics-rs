@@ -78,7 +78,7 @@ impl Drop for OnDrop {
 struct Source {
     events: std_mpsc::Sender<Event>,
     gate: Arc<tokio::sync::Notify>,
-    updates: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<MonitorUpdate>>>,
+    updates: std::sync::Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<MonitorUpdate>>>,
     /// The last channel opened.
     channel: std::sync::Mutex<Option<ChannelControl>>,
 }
@@ -135,7 +135,7 @@ impl ChannelSource for Source {
             let channel = self.channel.lock().expect("channel").take();
             channel.expect("the monitor's channel").close();
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
         self.updates.lock().expect("updates").push(tx);
         Ok(Some(SubscriptionSeed {
             initial: Some(value(2.0).into()),

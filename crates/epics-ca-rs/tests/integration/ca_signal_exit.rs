@@ -2021,8 +2021,11 @@ mod with_a_save_under_way {
 /// lets it, still ends by a signal.
 #[cfg(target_os = "linux")]
 mod after_the_exit_callbacks {
+    use super::once_the_run_has_gone::inside_a_grace;
     use super::with_a_write_open::{a_line, a_line_comes_in, child};
     use super::*;
+
+    use std::io::Write;
 
     use epics_base_rs::runtime::{exit, task};
     use epics_ca_rs::server::CaServer;
@@ -2041,9 +2044,9 @@ mod after_the_exit_callbacks {
         unreachable!("the run returns to no main");
     }
 
-    /// `asks_to_end` before or after the callbacks have run.
-    fn check(test: &str, drain: Option<&str>, asks_to_end: fn(&mut Ioc, &dyn Fn()), sig: i32) {
-        let (mut child, rx) = spawn_child(test, drain, None);
+    /// `asks_to_end` once the callbacks have run.
+    fn check(test: &str, asks_to_end: fn(&mut Ioc, &dyn Fn()), sig: i32) {
+        let (mut child, rx) = spawn_child(test, None, None);
         serves(&rx);
         asks_to_end(&mut child, &|| {
             while !rx.recv().expect("the child ended").contains(GONE_ON) {}
@@ -2059,7 +2062,6 @@ mod after_the_exit_callbacks {
         }
         check(
             "ca_signal_exit::after_the_exit_callbacks::a_sigterm_ends_the_program",
-            None,
             |child, gone_on| {
                 a_line(child);
                 gone_on();
@@ -2076,7 +2078,6 @@ mod after_the_exit_callbacks {
         }
         check(
             "ca_signal_exit::after_the_exit_callbacks::a_sigint_ends_the_program",
-            None,
             |child, gone_on| {
                 a_line(child);
                 gone_on();
@@ -2092,16 +2093,18 @@ mod after_the_exit_callbacks {
         if own_process::is_child() {
             child(goes_on());
         }
-        check(
-            "ca_signal_exit::after_the_exit_callbacks::a_drain_still_ends_the_program",
-            Some("1"),
-            |child, gone_on| {
-                kill(child, libc::SIGTERM);
-                a_line(child);
-                gone_on();
-            },
-            libc::SIGTERM,
-        );
+        let test = "ca_signal_exit::after_the_exit_callbacks::a_drain_still_ends_the_program";
+        inside_a_grace(|grace| {
+            let (mut child, rx) = spawn_child(test, Some(&grace.to_string()), None);
+            serves(&rx);
+            kill(&mut child, libc::SIGTERM);
+            // Fails once the grace is over.
+            let _ = writeln!(child.0.process().stdin.as_mut().unwrap());
+            let gone_on = rx.iter().any(|line| line.contains(GONE_ON));
+            let st = ended(&mut child, fact_budget::FACT_BUDGET).expect("the program outlived it");
+            assert_eq!(st.signal(), Some(libc::SIGTERM), "{st:?}");
+            gone_on
+        });
     }
 }
 
@@ -2440,6 +2443,13 @@ mod once_the_run_has_gone {
         }
     }
 
+    /// Whether `server` takes a new client, as it does until it drains.
+    async fn greets_a_client(server: &CaServer) -> bool {
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+        let client = TcpStream::connect(("127.0.0.1", server.tcp_port()));
+        client.await.unwrap().read_u8().await.is_ok()
+    }
+
     /// Returns once this process catches both signals.
     pub(super) async fn caught() {
         once(|| BOTH.iter().all(|&sig| catches("self", sig))).await;
@@ -2498,6 +2508,12 @@ mod once_the_run_has_gone {
     }
 
     pub(super) type Lines = Receiver<String>;
+
+    /// Asks `shows` what a child does inside its grace, given in seconds: again
+    /// with a longer one when the child was held up until that was over.
+    pub(super) fn inside_a_grace(shows: impl FnMut(u64) -> bool) {
+        assert!([1, 6, 36].into_iter().any(shows), "not inside its grace");
+    }
 
     pub(super) fn has_gone(rx: &Lines) {
         assert!(rx.iter().any(|line| line.contains(GONE)), "it never went");
@@ -2719,13 +2735,11 @@ mod once_the_run_has_gone {
                 let server = server().await;
                 let draining = async {
                     once(|| received().is_some()).await;
-                    let looks = std::cell::Cell::new(0);
-                    once(|| looks.replace(looks.get() + 1) == 20).await;
+                    while greets_a_client(&server).await {}
                 };
                 tokio::select! {
                     biased;
                     ended = server.run() => panic!("{ended:?}"),
-                    // Its caller's turn is over.
                     () = draining => {}
                 }
                 println!("{GONE}");
@@ -2733,12 +2747,22 @@ mod once_the_run_has_gone {
             });
         }
         let test = "a_run_dropped_in_its_drain_ends_the_process_after_the_grace";
-        let (mut child, rx) = spawn(test, "", Some("1"), None);
-        serves(&rx);
-        kill(&mut child, libc::SIGTERM);
-        has_gone(&rx);
-        assert_eq!(ended(&mut child, Duration::from_millis(400)), None);
-        killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
+        inside_a_grace(|grace| {
+            let (mut child, rx) = spawn(test, "", Some(&grace.to_string()), None);
+            serves(&rx);
+            let asked = Instant::now();
+            kill(&mut child, libc::SIGTERM);
+            // Held up until the grace is over, it may exit ahead of saying it.
+            let mut says = rx
+                .iter()
+                .filter(|l| l.contains(GONE) || l.contains(AT_EXIT));
+            if !says.next().is_some_and(|l| l.contains(GONE)) {
+                return false;
+            }
+            killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
+            assert!(asked.elapsed() >= Duration::from_secs(grace), "no grace");
+            true
+        });
     }
 
     #[test]

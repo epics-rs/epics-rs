@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use crate::channel_shape::{ChannelShape, ChannelValue};
 use crate::nt::NTScalar;
@@ -5149,7 +5149,7 @@ mod tests {
 
             let mut ctx = make_ctx("lab-pc1", "op", "ca");
             ctx.peer = requester();
-            let (close, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (close, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             src.notify_channel_open(name, &ctx, &ChannelControl::new(1, close));
             assert!(closed.try_recv().is_err(), "closed at its open");
             assert!(db.remove_simple_pv(resolved).await.is_some());
@@ -6338,8 +6338,10 @@ ASG(LOCKED) {
             "a second peer's channel owns its own filter state"
         );
 
-        let channel =
-            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let channel = crate::server_native::ChannelControl::new(
+            1,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        );
         source.notify_channel_close(name.as_bytes(), &ctx_a, &channel);
         assert!(
             source.channels.lock().get(&ctx_a.peer).is_none(),
@@ -6361,7 +6363,7 @@ ASG(LOCKED) {
         let open = || {
             let channel = crate::server_native::ChannelControl::new(
                 1,
-                tokio::sync::mpsc::unbounded_channel().0,
+                epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
             );
             openings.open(&db, [&b"PV"[..]], &channel);
             channel
@@ -6396,8 +6398,10 @@ ASG(LOCKED) {
             db.add_pv(name, EpicsValue::Double(1.0)).await.unwrap();
         }
         let openings = Openings::watching(&db);
-        let channel =
-            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let channel = crate::server_native::ChannelControl::new(
+            1,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        );
         openings.open(&db, [&b"A"[..], b"B"], &channel);
         for name in ["A", "B"] {
             db.remove_simple_pv(name).await.unwrap();
@@ -7011,7 +7015,10 @@ ASG(LOCKED) {
                 .await
                 .expect("an update must post within 2s")
                 .expect("stream open");
-        let marked = update.marked.expect("a record update declares its marks");
+        let marked = update
+            .marked
+            .expect("a record update declares its marks")
+            .into_vec();
 
         assert!(
             marked.iter().any(|m| m == "value"),
@@ -7707,6 +7714,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             property
                 .marked
                 .as_ref()
+                .and_then(|m| m.paths())
                 .is_some_and(|m| m.iter().any(|l| l == "display.units")),
             "the EGU post marks display.units"
         );
@@ -7785,7 +7793,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     /// drain a monitor without a reactor.
     #[epics_macros_rs::epics_test]
     async fn the_upstream_seed_is_the_first_item_and_needs_no_await() {
-        use tokio::sync::mpsc::error::TryRecvError;
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 
         let db = Arc::new(PvDatabase::new());
         db.add_pv("SEED:MON", EpicsValue::Double(7.0))
@@ -7844,6 +7852,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             value
                 .marked
                 .expect("a record update declares its marks")
+                .into_vec()
                 .iter()
                 .any(|m| m == "value"),
             "the positive control: a marking event still comes through"
@@ -7934,8 +7943,8 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     /// monitor, which is why the mapping is spelled once in `from_queue_err`.
     #[epics_macros_rs::epics_test]
     async fn an_idle_record_monitor_is_empty_not_disconnected() {
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
         use epics_base_rs::server::records::ai::AiRecord;
-        use tokio::sync::mpsc::error::TryRecvError;
 
         let db = Arc::new(PvDatabase::new());
         db.add_record("AI:IDLE", Box::new(AiRecord::new(0.0)))
@@ -8990,7 +8999,7 @@ ASG(PLAIN) {
     /// involved in the alarm-only one staying empty.
     #[epics_macros_rs::epics_test]
     async fn a_dbe_alarm_monitor_is_not_woken_by_a_value_only_post() {
-        use tokio::sync::mpsc::error::TryRecvError;
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 
         let db = ai_db("AI:DBEALARM").await;
         let source = PvDatabaseSource::new(db.clone());
@@ -9059,7 +9068,10 @@ ASG(PLAIN) {
                 .await
                 .expect("a DBE_PROPERTY post must reach every monitor")
                 .expect("stream open");
-        let marked = update.marked.expect("a record update declares its marks");
+        let marked = update
+            .marked
+            .expect("a record update declares its marks")
+            .into_vec();
         assert!(
             marked.iter().any(|m| m.starts_with("display.")),
             "a property post marks the getProperties leaves, got {marked:?}"
@@ -9116,7 +9128,8 @@ ASG(PLAIN) {
                         )
                     })
                     .expect("stream open");
-            marked_sets.push(update.marked.expect("a record update declares its marks"));
+            let marked = update.marked.expect("a record update declares its marks");
+            marked_sets.push(marked.into_vec());
         }
 
         assert!(
@@ -10215,7 +10228,8 @@ ASG(PLAIN) {
                         monitor.recv(),
                     );
                     let update = next.await.expect("an update").expect("stream open");
-                    if update.marked.iter().any(|m| m.iter().any(|m| m == "value")) {
+                    let marked = update.marked.as_ref().and_then(|m| m.paths());
+                    if marked.is_some_and(|m| m.iter().any(|m| m == "value")) {
                         break update;
                     }
                 };
@@ -10287,7 +10301,8 @@ ASG(PLAIN) {
             let marks = update
                 .marked
                 .clone()
-                .expect("a record update declares its marks");
+                .expect("a record update declares its marks")
+                .into_vec();
             if !marks.iter().any(|m| m == "value") {
                 // the DBE_PROPERTY subscription's own post — not this test's
                 continue;

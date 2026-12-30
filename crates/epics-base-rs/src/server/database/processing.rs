@@ -10846,19 +10846,26 @@ impl PvDatabase {
     /// the actions the record answers it with, the caller's to run next.
     /// `returned` takes the status on a [`ProcessStatusRule::status_links`]
     /// link. `done` is C `dbCaPutLinkCallback`: the set the put's completion
-    /// leaves, in place of the record's put-notify.
+    /// leaves, in place of the record's put-notify. A `value` of `None` is
+    /// the record's to give, by the target's type.
     ///
     /// [`ProcessStatusRule::status_links`]: crate::server::record::ProcessStatusRule::status_links
     fn write_db_link_action(
         &self,
         rec: InFrame<'_>,
         link_field: &'static str,
-        value: EpicsValue,
+        value: Option<EpicsValue>,
         done: Option<&Arc<NotifyWaitSet>>,
         visited: &mut ProcStack,
         returned: &mut DbResult,
     ) -> (DbResult, crate::server::record::ProcessActions) {
-        let status = self.put_stored_link(rec, link_field, &value, done, visited);
+        let (value, status) = match value {
+            Some(value) => {
+                let status = self.put_stored_link(rec, link_field, &value, done, visited);
+                (value, status)
+            }
+            None => self.put_stored_link_by_target(rec, link_field, visited),
+        };
         // The record-owned half of the put's outcome. The alarm
         // half was already raised by `write_out_link_value`; this
         // is what lets a record keep a C-truthful status field
@@ -10924,13 +10931,14 @@ impl PvDatabase {
         )
     }
 
-    /// A record's `WriteDbLinkByTarget`. Its status is the link alarm alone.
-    fn write_db_link_by_target(
+    /// [`Self::put_stored_link`] of what the record gives for the target's
+    /// type, and the value to report: 0 when it gives none, which is no put.
+    fn put_stored_link_by_target(
         &self,
         rec: InFrame<'_>,
         link_field: &'static str,
         visited: &mut ProcStack,
-    ) {
+    ) -> (EpicsValue, DbResult) {
         let (link, putf, notify) = {
             let instance = rec.read();
             (
@@ -10939,16 +10947,23 @@ impl PvDatabase {
                 instance.notify_set().cloned(),
             )
         };
-        let Some(link) = link else { return };
-        let Some(src) = self.typed_out_buffer(rec, link_field, &link) else {
-            return;
+        let Some((link, src)) = link.and_then(|link| {
+            let src = self.typed_out_buffer(rec, link_field, &link)?;
+            Some((link, src))
+        }) else {
+            return (EpicsValue::Double(0.0), Ok(()));
+        };
+        let value = match &src {
+            super::PutSrc::ByTarget(forms) => forms.untyped_value(),
+            src => src.value().cloned().unwrap_or(EpicsValue::Double(0.0)),
         };
         let out = super::links::OutLinkSrc {
             putf,
             notify: super::links::OutNotify::chain(notify.as_ref()),
             field: link_field,
         };
-        let _ = self.write_out_link_value(rec, link, src, out, visited);
+        let status = self.write_out_link_value(rec, link, src, out, visited);
+        (value, status)
     }
 
     /// A `dbPutLink` whose status C's `process()` keeps to return.
@@ -11088,14 +11103,23 @@ impl PvDatabase {
                 // stage — the resolve here would be too late to change anything.
                 ProcessAction::ResolveOutTarget { .. } => {}
                 ProcessAction::WriteDbLink { link_field, value } => {
-                    let (_, more) =
-                        self.write_db_link_action(rec, link_field, value, None, visited, returned);
+                    let (_, more) = self.write_db_link_action(
+                        rec,
+                        link_field,
+                        Some(value),
+                        None,
+                        visited,
+                        returned,
+                    );
                     answers.push(more);
                 }
                 ProcessAction::WriteDbLinkByTarget { link_field } => {
-                    self.write_db_link_by_target(rec, link_field, visited);
+                    let (_, more) =
+                        self.write_db_link_action(rec, link_field, None, None, visited, returned);
+                    answers.push(more);
                 }
                 ProcessAction::WriteDbLinkOrReturn { link_field, value } => {
+                    let value = Some(value);
                     let (put, more) =
                         self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     if let Err(status) = put {
@@ -11200,7 +11224,7 @@ impl PvDatabase {
                     let (_, more) = self.write_db_link_action(
                         rec,
                         link_field,
-                        value,
+                        Some(value),
                         Some(&waitset),
                         visited,
                         returned,
@@ -11225,7 +11249,7 @@ impl PvDatabase {
                     let (_, more) = self.write_db_link_action(
                         rec,
                         link_field,
-                        value,
+                        Some(value),
                         Some(done),
                         visited,
                         returned,

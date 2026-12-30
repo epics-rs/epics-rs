@@ -1739,7 +1739,7 @@ async fn client_as_server_sees_it(
         require_client_cert: true,
         trust_roots,
     };
-    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
         let _ = seen_tx.send((
             cred.method.clone(),
@@ -2595,7 +2595,7 @@ fn an_asserted_identity_is_not_overridden_by_a_certificate() {
         require_client_cert: false,
         trust_roots,
     };
-    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
         let _ = seen_tx.send((cred.method.clone(), cred.account.to_string()));
     });
@@ -2659,7 +2659,7 @@ fn an_asserted_identity_finds_what_its_gateway_would_over_its_transport() {
         require_client_cert: false,
         trust_roots,
     };
-    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
         let _ = seen_tx.send((cred.method.clone(), cred.account.to_string()));
     });

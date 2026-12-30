@@ -129,7 +129,8 @@ async fn a_gate_closed_during_the_wait_stops_the_next_cycle_only() {
 
         gate(&db, true).await;
         resume(&db, "W").await.unwrap();
-        assert_eq!(num(&db, "W.PACT"), 0.0, "{rtype} is done");
+        let done = format!("{rtype} is done");
+        until(&done, || num(&db, "W.PACT") == 0.0).await;
         assert_eq!(num(&db, target), 7.0, "{rtype} finished its cycle");
         assert_eq!(num(&db, "F"), 1.0, "{rtype} ran its FLNK");
 

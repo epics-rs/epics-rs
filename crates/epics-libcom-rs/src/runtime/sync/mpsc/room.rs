@@ -125,6 +125,12 @@ impl Room {
         }
     }
 
+    /// The room of a message that was refused. It goes to nobody who waits: the
+    /// receiver's end refuses them all, and wakes them itself.
+    pub(super) fn count_refused(&self) {
+        self.word.fetch_add(ONE, Ordering::AcqRel);
+    }
+
     /// Hands out what is owed, or refuses everybody after the end. `own` is
     /// about to look for itself and not woken.
     fn serve<'a>(&'a self, mut line: PriorityInheritanceMutexGuard<'a, Line>, own: Option<&Waits>) {

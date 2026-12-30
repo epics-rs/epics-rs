@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::time::deadline_from_now;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::{
     AccessChecked, AccessGate, AcfCell, AsgAslResolver, new_acf_cell, parse_acf,
 };
@@ -51,7 +52,7 @@ use epics_pva_rs::server_native::{
     MonitorStream, MonitorUpdate, OpError, PvaServer,
 };
 use fact_budget::{FACT_BUDGET, with_read_timeout};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 const PV: &str = "ORDER:PV";
 const RUNS: usize = 25;
@@ -452,7 +453,9 @@ impl Case {
             Case::UpdateThenDestroy | Case::UpdateThenDestroyBit => {
                 &[&[Seen::Update, Seen::Echo], &[Seen::Echo]]
             }
-            Case::UpdateThenStop | Case::UpdateThenCancel => &[&[Seen::Update, Seen::Echo]],
+            // The update is still owed, but an ECHO read beside it may be
+            // answered first, so the client sends none until it has come.
+            Case::UpdateThenStop | Case::UpdateThenCancel => &[&[Seen::Update]],
             Case::UpdateThenRevoke => &[&[Seen::Update, Seen::Finish]],
             Case::PutThenCancel => &[&[Seen::PutDone, Seen::Echo]],
             Case::GetThenDestroy => &[&[Seen::GetDone, Seen::Echo]],
@@ -501,6 +504,7 @@ impl Case {
                 wait_for(script, |h| h.monitor.is_some());
             }
         }
+        let last = *self.expected()[0].last().expect("a last frame");
         let (case, script_on_rt) = (self, script.clone());
         match self.client_end(&wire) {
             None => {
@@ -517,11 +521,13 @@ impl Case {
                     std::thread::sleep(HOLD);
                 });
                 has_acted.recv().expect("the source acted");
-                wire.send_then_echo(end);
+                match last {
+                    Seen::Echo => wire.send_then_echo(end),
+                    _ => wire.send(&end),
+                }
                 rt.block_on(source).expect("the source's task");
             }
         }
-        let last = *self.expected()[0].last().expect("a last frame");
         wire.record(|ev| ev == last)
     }
 

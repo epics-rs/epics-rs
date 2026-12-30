@@ -202,6 +202,7 @@ impl Puts {
     const DRAINED: Range<usize> = 4000..15_000;
 
     fn make(&self, put: impl Fn() -> PvStat) -> PvStat {
+        fix_socket_buffers();
         loop {
             let status = put();
             let made = 1 + self.made.fetch_add(1, Ordering::SeqCst);
@@ -240,9 +241,10 @@ impl Puts {
     }
 
     /// The one that waited with `before` made ahead of it does still, or went
-    /// on with the room its circuit made and another waits: a kernel may
-    /// enlarge its buffers at any time, for a peer that reads nothing too. A
-    /// wait that anything else ends lets one put go.
+    /// on with the room its circuit made and another waits: a kernel that
+    /// [`fix_socket_buffers`] leaves alone may enlarge its buffers at any
+    /// time, for a peer that reads nothing too. A wait that anything else ends
+    /// lets one put go.
     fn still_waiting(&self, before: usize, done: &Receiver<PvStat>) {
         let more = self.waiting() - before;
         let drained = more == 0 || Self::DRAINED.contains(&more);
@@ -257,6 +259,26 @@ impl Puts {
         end();
         self.ends.store(true, Ordering::SeqCst);
         done.recv_timeout(FACT_BUDGET).expect("the put still waits")
+    }
+}
+
+/// Gives this process's sockets buffers of a fixed size, which Linux doubles:
+/// too small for the 6 times 16 KiB that let a waiting put go. The ones it
+/// sizes itself it may enlarge as it probes a peer that reads nothing: 1 MB
+/// more went out after a second's standstill.
+fn fix_socket_buffers() {
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc/self/fd").expect("list our descriptors") {
+        let name = entry.expect("a descriptor").file_name();
+        let fd = name.to_str().unwrap().parse().unwrap();
+        let fixed: libc::c_int = 32 * 1024;
+        let len = size_of_val(&fixed) as libc::socklen_t;
+        for buffer in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            let value = (&raw const fixed).cast();
+            // SAFETY: it reads `fixed` alone; a descriptor that is no socket,
+            // or closed by now, refuses it.
+            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, buffer, value, len) };
+        }
     }
 }
 
@@ -365,16 +387,30 @@ fn a_waiting_put_holds_up_its_state_set_only() {
 fn a_given_up_circuit_refuses_the_puts_after_it_at_once() {
     const CONN_TMO: Duration = Duration::from_secs(1);
     const PUTS: u32 = 20;
+    const WIDE: u16 = 2000;
     with_circuit_env(&[("EPICS_CA_CONN_TMO", "1")], async |circuit| {
         let s = ss(&circuit.prog, 0);
         assert_eq!(s.pv_assign(M, "q"), PvStat::Ok);
         until("connect", || s.pv_connected(M));
+        circuit.server.array("A", WIDE);
+        let (filler, _connections) = connected(&circuit.prog.pv_sys, "A");
         let _stall = circuit.server.stall('P');
+        // A few hundred of these fill the circuit. Of the program's own it
+        // takes thousands, and one given up between two of them leaves no put
+        // to report: the next finds its channel gone.
+        let (full, filled) = channel();
+        let fill = move || {
+            let wide = EpicsValue::DoubleArray(vec![1.0; WIDE.into()].into());
+            let put = || filler.put_no_block(PvType::Double, WIDE.into(), wide.clone());
+            while put() == PvStat::Ok {}
+            full.send(()).unwrap();
+        };
         let action = circuit.prog.clone();
         let (tx, done) = channel();
         spawn(move || {
             let s = ss(&action, 0);
             let errlog = ErrlogCapture::start();
+            spawn(fill);
             let given_up = Puts::default().make(|| s.pv_put(W, CompType::Default));
             let lines = errlog.finish();
             let refused = Instant::now();
@@ -384,6 +420,7 @@ fn a_given_up_circuit_refuses_the_puts_after_it_at_once() {
             tx.send((given_up, lines, after, refused, other)).unwrap();
         });
         let (given_up, lines, after, refused, other) = done.recv_timeout(FACT_BUDGET).unwrap();
+        filled.recv_timeout(FACT_BUDGET).unwrap();
         assert_eq!(given_up, PvStat::Disconn);
         let line = "pvPut(var w, pv P): pvVarPutNoBlock() failure: Virtual circuit disconnect";
         let told = lines.iter().filter(|l| l.contains(line)).count();

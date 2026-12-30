@@ -28,14 +28,14 @@ use std::sync::{
 };
 
 use epics_base_rs::runtime::background::facility;
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use super::update_queue::{Posted, QueueBudget, UpdateQueue, held_bytes};
 use crate::proto::BitSet;
-use crate::pvdata::{FieldDesc, PvField, RpcReply, Value};
+use crate::pvdata::{FieldDesc, PvField, Renumber, RpcReply, Value};
 use crate::server_native::source::{ChannelControl, OpError};
 
 /// User-provided put handler, installed with [`SharedPV::on_put`]. Mirrors
@@ -153,6 +153,8 @@ struct MonitorQueueInner<T> {
     /// The op's request mask, once the server adopted this queue.
     admission: Option<Admission<T>>,
     seat: Seat<T>,
+    /// The reply the op's first post stands behind.
+    opened: u64,
 }
 
 /// Where the op's first post is when the ring's reader keeps it as another
@@ -162,25 +164,30 @@ enum Seat<T> {
     Free,
     /// The reader holds it, and it takes one of `limit`'s slots ahead of
     /// `items`. At `limit` 1 it is the tail too, so a post folds into it
-    /// (`queue.back().assign(val)`): `fold` is what did, for the reader to
-    /// apply as it takes the seed.
+    /// (`queue.back().assign(val)`) unless it stands behind a reply that waits:
+    /// `fold` is what did, for the reader to apply as it takes the seed.
     Held { fold: Option<T> },
 }
 
 impl<T: SquashTail> MonitorQueueInner<T> {
-    /// [`UpdateQueue::post`] on this ring, past a seat the reader holds.
     fn post(&mut self, value: T, maybe: bool) -> Posted {
+        self.post_behind(value, maybe, self.items.last_reply())
+    }
+
+    /// [`UpdateQueue::post_behind`] on this ring, past a seat the reader holds.
+    fn post_behind(&mut self, value: T, maybe: bool, behind: u64) -> Posted {
         let limit = self.limit;
         match &mut self.seat {
-            Seat::Free => self.items.post(limit, value, maybe),
+            Seat::Free => self.items.post_behind(limit, value, maybe, behind),
             Seat::Held { .. }
                 if limit > 1
                     || value.is_terminal()
                     || value.is_rights_change()
-                    || !self.items.is_empty() =>
+                    || !self.items.is_empty()
+                    || !self.items.is_due(behind) =>
             {
-                match self.items.post(limit - 1, value, maybe) {
-                    Posted::Queued(behind) => Posted::Queued(behind + 1),
+                match self.items.post_behind(limit - 1, value, maybe, behind) {
+                    Posted::Queued(len) => Posted::Queued(len + 1),
                     posted => posted,
                 }
             }
@@ -393,8 +400,10 @@ impl<T: SquashTail> MonitorRing<T> {
     /// connection's `budget`.
     pub(crate) fn charge_to(&self, budget: &Arc<QueueBudget>) {
         let mut inner = self.shared.inner.lock();
-        let held = inner.items.take();
+        let opened = budget.replies.latest();
+        let held = inner.items.take().map(|(value, _)| (value, opened));
         inner.items = UpdateQueue::new(Some(Arc::clone(budget)));
+        inner.opened = opened;
         self.requeue(&mut inner, held);
     }
 
@@ -405,7 +414,8 @@ impl<T: SquashTail> MonitorRing<T> {
     pub(crate) fn put_first(&self, seed: T) {
         let mut inner = self.shared.inner.lock();
         let behind = inner.items.take();
-        inner.post(seed, false);
+        let opened = inner.opened;
+        inner.post_behind(seed, false, opened);
         self.requeue(&mut inner, behind);
         drop(inner);
         self.shared.reader.wake();
@@ -430,10 +440,11 @@ impl<T: SquashTail> MonitorRing<T> {
         }
     }
 
-    /// Post `behind` again, after the seed, as if posted after it.
-    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: impl Iterator<Item = T>) {
-        for value in behind {
-            let posted = inner.post(value, false);
+    /// Post `updates` again, after the seed, each behind the reply it stood
+    /// behind.
+    fn requeue(&self, inner: &mut MonitorQueueInner<T>, updates: impl Iterator<Item = (T, u64)>) {
+        for (value, behind) in updates {
+            let posted = inner.post_behind(value, false, behind);
             if let Some(stat) = self.shared.stat.get() {
                 posted.count_into(stat);
             }
@@ -451,6 +462,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             sealed: false,
             admission: None,
             seat: Seat::Free,
+            opened: 0,
         }),
         reader: epics_base_rs::runtime::sync::AtomicWaker::new(),
         receiver_dropped: AtomicBool::new(false),
@@ -596,7 +608,7 @@ impl<T> MonitorRing<T> {
     /// discipline that *does* carry over is the one above: one lock acquisition,
     /// items examined before the closed flag.
     ///
-    /// The error type is `tokio::sync::mpsc::error::TryRecvError` rather than a
+    /// The error type is our channel's `TryRecvError` rather than a
     /// private mirror so that a consumer polling this ring and a consumer polling
     /// an mpsc-backed monitor stream read identically — the server's existing
     /// drain idiom (`tcp.rs:2245`, `while let Ok(e) = rx.try_recv()`) works over
@@ -638,7 +650,7 @@ enum PvState {
     /// frame (`sharedpv.cpp:209-212`, `:286`). Wire bit numbering of
     /// `desc`; the root bit means every field.
     Open {
-        desc: FieldDesc,
+        desc: Arc<FieldDesc>,
         /// Shared with every post of it that a monitor still holds.
         value: Arc<PvField>,
         marks: BitSet,
@@ -646,28 +658,24 @@ enum PvState {
     },
 }
 
-/// The last [`SharedPV::post_delta`]'s marks and the set it handed its
-/// monitors. A post that repeats them hands over that same set, so each
-/// monitor's changed-bitset, keyed on the set's identity ([`Marks`]), is
-/// resolved once for the run of posts instead of once per post.
+/// The marks the last post handed its monitors. A post that repeats them
+/// hands over that same set, not a copy.
 #[derive(Default)]
-struct PostedMarks(Option<(BitSet, Arc<[String]>)>);
+struct PostedMarks(Option<Marks>);
 
 impl PostedMarks {
     /// `marks` as the set a monitor gets: `None` for every field.
-    fn marks(&mut self, desc: &FieldDesc, marks: &BitSet) -> Option<Marks> {
+    fn marks(&mut self, desc: &Arc<FieldDesc>, marks: &BitSet) -> Option<&Marks> {
         if marks.get(0) {
             return None;
         }
-        if let Some((bits, set)) = &self.0
-            // `==` tells apart equal sets whose storage differs in length.
-            && (bits == marks || bits.iter().eq(marks.iter()))
-        {
-            return Some(Marks::Shared(Arc::clone(set)));
+        if !matches!(&self.0, Some(Marks::Bits { bits, .. }) if **bits == *marks) {
+            self.0 = Some(Marks::Bits {
+                desc: desc.clone(),
+                bits: marks.clone().into(),
+            });
         }
-        let set: Arc<[String]> = crate::pvdata::encode::changed_bitset_paths(desc, marks).into();
-        self.0 = Some((marks.clone(), Arc::clone(&set)));
-        Some(Marks::Shared(set))
+        self.0.as_ref()
     }
 }
 
@@ -697,11 +705,6 @@ fn mark_subtrees(desc: &FieldDesc, marks: &BitSet) -> BitSet {
     let mut out = BitSet::new();
     walk(desc, 0, marks, &mut out);
     out
-}
-
-/// `marks` as the server frames them: `None` for every field.
-fn marked_paths(desc: &FieldDesc, marks: &BitSet) -> Option<Vec<String>> {
-    (!marks.get(0)).then(|| crate::pvdata::encode::changed_bitset_paths(desc, marks))
 }
 
 /// A monitor subscriber, in the form it subscribed for.
@@ -763,9 +766,9 @@ impl Subscribers {
     /// Queue a post of `value`, which assigned `marked` (`None`: all of it),
     /// on every subscriber. A full queue squashes its tail (pvxs
     /// `servermon.cpp:283-286`).
-    fn deliver(&self, value: &Arc<PvField>, marked: Option<Marks>) {
+    fn deliver(&self, value: &Arc<PvField>, marked: Option<&Marks>) {
         for (_, subscriber) in &self.live {
-            subscriber.post(value, marked.as_ref());
+            subscriber.post(value, marked);
         }
     }
 }
@@ -1005,7 +1008,7 @@ impl SharedPV {
             )));
         }
         g.state = PvState::Open {
-            desc,
+            desc: Arc::new(desc),
             value: Arc::new(initial),
             marks,
             posted: PostedMarks::default(),
@@ -1069,7 +1072,7 @@ impl SharedPV {
     /// Type descriptor (None while closed).
     pub fn introspection(&self) -> Option<FieldDesc> {
         match &self.inner.lock().state {
-            PvState::Open { desc, .. } => Some(desc.clone()),
+            PvState::Open { desc, .. } => Some(FieldDesc::clone(desc)),
             PvState::Closed => None,
         }
     }
@@ -1188,7 +1191,7 @@ impl SharedPV {
                 "SharedPV not open".to_string(),
             ));
         };
-        if of_type.is_some_and(|t| t != desc) {
+        if of_type.is_some_and(|t| *t != **desc) {
             return Err(crate::error::PvaError::InvalidValue(
                 "SharedPV::post_value: not the opened type".to_string(),
             ));
@@ -1285,7 +1288,10 @@ impl SharedPV {
         };
         Some(SourceRead {
             value: PvField::clone(value),
-            marked: marked_paths(desc, marks).map(ReadMarks::Paths),
+            marked: (!marks.get(0)).then(|| ReadMarks::Bits {
+                desc: desc.clone(),
+                bits: marks.clone(),
+            }),
         })
     }
 
@@ -1388,7 +1394,7 @@ impl SharedPV {
                         desc: opened,
                         value: prior,
                         marks,
-                        ..
+                        posted: last,
                     } = &mut inner.state
                     else {
                         return Err("SharedPV not open".into());
@@ -1417,7 +1423,8 @@ impl SharedPV {
                     // close-race fix. pvxs servermon.cpp:283-286:
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
-                    let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
+                    let posted = Renumber::between(desc, opened).apply(&posted);
+                    let marked = last.marks(opened, &posted);
                     let merged = Arc::new(merged);
                     inner.subscribers.deliver(&merged, marked);
                     *prior = merged;
@@ -2578,11 +2585,11 @@ mod tests {
         assert_eq!(pv.try_post(nt_scalar_int_value(1)), 0);
     }
 
-    type Closes = tokio::sync::mpsc::UnboundedReceiver<ChannelControl>;
+    type Closes = epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<ChannelControl>;
 
     /// Channel `sid`, and the end its connection takes its closes from.
     fn channel(sid: u32) -> (ChannelControl, Closes) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         (ChannelControl::new(sid, tx), rx)
     }
 
@@ -3950,7 +3957,7 @@ mod tests {
     }
 
     fn update_marks(u: MonitorUpdate) -> Option<Vec<String>> {
-        u.marked.map(|m| m.to_vec())
+        u.marked.map(Marks::into_vec)
     }
 
     /// pvxs `current` keeps the marks of `open()` and of every post since
@@ -3999,6 +4006,46 @@ mod tests {
         assert_eq!(
             whole.read().unwrap().marked.map(ReadMarks::into_paths),
             None
+        );
+    }
+
+    /// A put of a type with the members in another order marks the members it
+    /// names, not those at its bits.
+    #[test]
+    fn a_mailbox_put_of_another_member_order_marks_its_own_members() {
+        let of = |names: [&str; 2], value: i32| {
+            let int = FieldDesc::Scalar(ScalarType::Int);
+            let mut held = crate::pvdata::PvStructure::new("");
+            for name in names {
+                let value = ScalarValue::Int(value);
+                (held.fields).push((name.into(), PvField::Scalar(value)));
+            }
+            let fields = names.map(|name| (name.into(), int.clone()));
+            let fields = fields.into_iter().collect();
+            let struct_id = String::new();
+            (
+                FieldDesc::Structure { struct_id, fields },
+                PvField::Structure(held),
+            )
+        };
+        let (desc, value) = of(["left", "right"], 0);
+        let pv = SharedPV::build_mailbox();
+        pv.open_value(crate::pvdata::Value::create_from(desc))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(4).unwrap();
+        let (turned, delta) = of(["right", "left"], 7);
+        pv.put_delta(&turned, &bits(&[1]), delta).unwrap();
+
+        assert_eq!(update_marks(rx.try_recv().unwrap()), paths(&["right"]));
+        let read = pv.read().unwrap();
+        assert_eq!(read.marked.map(ReadMarks::into_paths), paths(&["right"]));
+        let (PvField::Structure(now), PvField::Structure(was)) = (read.value, value) else {
+            panic!("structures");
+        };
+        assert_eq!(now.get_field("left"), was.get_field("left"));
+        assert_eq!(
+            now.get_field("right"),
+            Some(&PvField::Scalar(ScalarValue::Int(7)))
         );
     }
 
@@ -4069,8 +4116,9 @@ mod tests {
             .collect();
         assert!(sets[0].same_set(&sets[1]));
         assert!(!sets[1].same_set(&sets[2]));
-        assert_eq!(sets[1], vec!["value".to_string()]);
-        assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
+        let shown: Vec<_> = sets.into_iter().map(Marks::into_vec).collect();
+        assert_eq!(shown[1], ["value"]);
+        assert_eq!(shown[2], ["timeStamp.secondsPastEpoch"]);
     }
 
     /// Marks are the same when the same bits are set, whatever was set and
@@ -4113,6 +4161,51 @@ mod tests {
             });
         }
         assert_eq!(got, [0, 3, -1]);
+    }
+
+    /// The reader may seat the op's first post long after the opening, with a
+    /// reply numbered between two updates or behind them all.
+    #[test]
+    fn what_waits_in_a_ring_keeps_its_place_as_the_first_is_seated() {
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        for (held, before, after) in [(false, 3, 1), (true, 2, 1)] {
+            let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(4);
+            let budget = Arc::new(QueueBudget::new(1 << 20));
+            post.post(update(1), false);
+            budget.replies.set(1, None);
+            rx.charge_to(&budget);
+            post.post(update(2), false);
+            budget.replies.set(2, Some(2));
+            post.post(update(3), false);
+            match held {
+                true => rx.hold_first(),
+                false => rx.put_first(update(0)),
+            }
+            assert!(rx.release_first().is_none());
+            let mut due = || std::iter::from_fn(|| rx.try_recv().ok()).count();
+            assert_eq!(due(), before, "posted ahead of the reply, held: {held}");
+            budget.replies.set(2, None);
+            assert_eq!(due(), after, "posted behind it, held: {held}");
+        }
+    }
+
+    /// At `limit` 1 what is posted before the reader takes the seed folds into
+    /// it, unless a reply between the two still waits.
+    #[test]
+    fn a_seed_goes_without_what_stands_behind_a_reply() {
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        for waits in [false, true] {
+            let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(1);
+            let budget = Arc::new(QueueBudget::new(1 << 20));
+            rx.charge_to(&budget);
+            rx.hold_first();
+            budget.replies.set(1, waits.then_some(1));
+            post.post(update(1), false);
+            assert_eq!(rx.release_first().is_none(), waits);
+            assert!(rx.try_recv().is_err());
+            budget.replies.set(1, None);
+            assert_eq!(rx.try_recv().is_ok(), waits);
+        }
     }
 
     /// A ring that a connection takes over holds no more than the connection
@@ -4222,8 +4315,8 @@ mod tests {
             false,
             Box::new(|u: &MonitorUpdate| {
                 u.marked
-                    .as_ref()
-                    .is_none_or(|m| m.iter().any(|p| p == "value"))
+                    .clone()
+                    .is_none_or(|m| m.into_vec().iter().any(|p| p == "value"))
             }),
         );
         value(5, 1);

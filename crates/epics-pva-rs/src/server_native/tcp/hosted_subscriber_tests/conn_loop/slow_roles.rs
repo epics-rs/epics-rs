@@ -8,6 +8,7 @@ use epics_base_rs::types::PvString;
 
 use super::*;
 use crate::auth::staged::{Staged, stage};
+use crate::liveness_clock::{LivenessClock, ManualClock};
 use crate::server_native::config::ClientCredentials;
 use crate::server_native::source::ChannelContext;
 use crate::server_native::{SearchContext, SharedPV, SharedSource};
@@ -437,14 +438,19 @@ fn a_peer_that_leaves_during_the_lookup_is_let_go(driver: Driver) {
 }
 
 fn a_peer_silent_during_the_lookup_is_let_go(driver: Driver) {
+    const IDLE: Duration = Duration::from_millis(500);
+    let clock = Arc::new(ManualClock::default());
     let config = PvaServerConfig {
-        idle_timeout: Duration::from_millis(500),
+        idle_timeout: IDLE,
+        liveness_clock: LivenessClock::Manual(clock.clone()),
         ..isolated_config()
     };
     let (server, mut asking) = (driver.serve)(Arc::new(dut()), config);
     let slow = Slow::stage("slow-silent", Vec::new);
     asking.write_all(&validation("ca", "slow-silent")).unwrap();
     slow.wait_asked();
+    clock.wait_timed();
+    clock.advance(IDLE);
     during(
         &slow,
         "the end of a connection whose peer is silent",
@@ -494,7 +500,7 @@ async fn a_certificates_roles_are_there_on_the_first_operation() {
     use tokio::io::AsyncWriteExt;
 
     use crate::server_native::peers::PeerEntry;
-    use crate::server_native::tcp::{Claims, ConnInit, LivenessClock, handle_connection_io};
+    use crate::server_native::tcp::{Claims, ConnInit, handle_connection_io};
 
     for (first, account, held_until) in [
         (

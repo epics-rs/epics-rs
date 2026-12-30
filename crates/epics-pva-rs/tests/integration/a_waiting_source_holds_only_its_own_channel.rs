@@ -116,7 +116,7 @@ impl ChannelSource for Source {
         Ok(())
     }
     async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(1);
         tx.send(nt(ScalarValue::Double(1.0)).1).await.expect("room");
         // The stream stays open for the test's life.
         std::mem::forget(tx);

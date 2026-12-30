@@ -17,6 +17,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::types::RecordName;
@@ -29,7 +30,7 @@ use epics_pva_rs::server_native::{
     ChannelContext, ChannelControl, ChannelSource, MonitorStream, OpError, PvaServer,
 };
 use fact_budget::{FACT_BUDGET, with_read_timeout};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 const RUNS: usize = 10;
 

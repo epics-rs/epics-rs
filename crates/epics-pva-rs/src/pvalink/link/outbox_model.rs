@@ -1521,7 +1521,13 @@ impl FakeOp {
         }
     }
 
-    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+    fn leaves(&self, (bit, desc): (usize, &FieldDesc)) -> Leaves {
+        let at = |leaf: &&str| self.intro.bit_for_path(leaf).expect("a leaf");
+        let of = |leaf: &&str| (bit..bit + desc.total_bits()).contains(&at(leaf));
+        LEAVES.into_iter().filter(of).collect()
+    }
+
+    fn holds(&self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
         let mut made = FakeOp {
             intro: self.intro.clone(),
             life: self.life.clone(),
@@ -1531,7 +1537,7 @@ impl FakeOp {
             sent: None,
         };
         let same = |(leaf, value): (&&str, &String)| content(value) == content(&self.present[leaf]);
-        (&mut made).assign(path, leaf).is_ok() && made.present.iter().all(same)
+        (&mut made).assign(target, leaf).is_ok() && made.present.iter().all(same)
     }
 }
 
@@ -1613,26 +1619,26 @@ impl PutWire for &mut FakeOp {
         self.marks.clone()
     }
 
-    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
+    fn assign(&mut self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> PvaResult<BitSet> {
         let mut assigned = BitSet::new();
         match leaf {
             PutLeaf::Str(s) if s.starts_with(BAD) => {
                 return Err(PvaError::InvalidValue(s.clone()));
             }
             PutLeaf::Str(s) => {
-                for leaf in leaves(path) {
+                for leaf in self.leaves(target) {
                     self.present.insert(leaf, s.clone());
                     assigned.set(self.intro.bit_for_path(leaf).expect("a leaf"));
                 }
             }
             PutLeaf::Typed(PvField::ScalarArray(items)) if items.is_empty() => {}
             PutLeaf::Typed(PvField::Scalar(ScalarValue::String(s))) => {
-                return self.assign(path, &PutLeaf::Str(s.to_string()));
+                return self.assign(target, &PutLeaf::Str(s.to_string()));
             }
             PutLeaf::Typed(PvField::Structure(s)) => {
-                for (name, member) in &s.fields {
+                for ((_, member), target) in s.fields.iter().zip(targets(s, target)) {
                     let member = PutLeaf::Typed(member.clone());
-                    assigned.union_with(&self.assign(&format!("{path}.{name}"), &member)?);
+                    assigned.union_with(&self.assign(target.expect("a member"), &member)?);
                 }
             }
             _ => unreachable!("the model writes no other"),
@@ -1640,8 +1646,8 @@ impl PutWire for &mut FakeOp {
         Ok(assigned)
     }
 
-    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
-        FakeOp::holds(self, path, leaf)
+    fn holds(&self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        FakeOp::holds(self, target, leaf)
     }
 
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<(Box<dyn DataReply>, ())> {
@@ -2088,12 +2094,12 @@ impl PutWire for ReadOp {
         self.target.marks.clone()
     }
 
-    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
-        (&mut self.target).assign(path, leaf)
+    fn assign(&mut self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> PvaResult<BitSet> {
+        (&mut self.target).assign(target, leaf)
     }
 
-    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
-        self.target.holds(path, leaf)
+    fn holds(&self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        self.target.holds(target, leaf)
     }
 
     /// The older ops end before the DATA fails to go out, or goes.

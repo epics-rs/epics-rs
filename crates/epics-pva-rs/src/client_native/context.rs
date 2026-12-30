@@ -1387,13 +1387,15 @@ impl PvaClient {
     pub async fn discover(
         &self,
     ) -> PvaResult<
-        tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
+        epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<
+            crate::client_native::search_engine::Discovered,
+        >,
     > {
         let mut heard = self.searching_engine().await?.discover().await?;
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("discovery is awaited on the client's executor");
         let reactor = self.inner.pool.bind(reactor)?;
-        let (events, stream) = tokio::sync::mpsc::unbounded_channel();
+        let (events, stream) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let pool = self.inner.pool.clone();
         // The engine may outlive this client, whose close ends the stream.
         reactor.spawn(async move {

@@ -214,7 +214,7 @@ enum News {
 struct State {
     /// `connected`, which a read that finds no device clears as well.
     connected: bool,
-    /// What the port said last, of which alone there is news.
+    /// What the port said last, whatever a read found.
     open: bool,
     io_action: IoAction,
     /// `pasynGpib != NULL`
@@ -889,8 +889,12 @@ impl Inner {
             }
         });
         let connected = user.is_connected().unwrap_or(false);
-        // an exception writes what is newer behind this
-        self.state.lock().connected = connected;
+        {
+            // an exception writes what is newer behind this
+            let mut state = self.state.lock();
+            state.connected = connected;
+            state.open = connected;
+        }
         drop(user);
         debug!(format!(
             "{}: AsynDriverInterface::connectToBus({portname}, {addr}): device is now {}\n",
@@ -2532,7 +2536,7 @@ impl Inner {
                 return self.wind(&state);
             }
             if let Wait::Unread(due) = state.wait
-                && state.connected
+                && state.open
             {
                 state.wait = Wait::Open(Some(due));
                 self.wind(&state);
@@ -2725,11 +2729,11 @@ impl Inner {
         if line.is_some() {
             state.wait = Wait::Open(line); // the timer does not ask beside this
         }
-        let (buf_size, connected) = (state.input_buffer.capacity(), state.connected);
+        let (buf_size, open) = (state.input_buffer.capacity(), state.open);
         drop(state);
         let read = reads.then(|| port.octet_read(OctetReadOp::Read { buf_size }, user));
         let mut state = self.state.lock();
-        let lost = reads && connected && !state.connected;
+        let lost = reads && open && !state.open;
         let answers = if let Some(read) = read {
             state.finds(asked, &read, true)
         } else {

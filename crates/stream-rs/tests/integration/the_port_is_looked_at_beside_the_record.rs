@@ -116,6 +116,26 @@ fn a_poll_ends(behind: u64) {
     );
 }
 
+/// The end of a line begun comes late to a busy port, which stayed open when an
+/// earlier read found no device.
+#[test]
+fn a_line_begun_behind_a_read_that_found_no_device() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with(POLLS, |ioc| {
+        write(ioc, b"PGONE");
+        wait_until("the next run", || ioc.get("N") == "1" && polls(ioc));
+        let go = busy(ioc);
+        piece(ioc, "12");
+        pause(LINE_LOOK);
+        piece(ioc, "3\n");
+        drop(go);
+        wait_until("the line", || ioc.get("N") == "2");
+        assert_eq!(ioc.get("REC"), "123");
+    });
+}
+
 /// The run ends while its look waits for the port: the cycle's own reads.
 fn a_run_ends(begun: bool) {
     with(NO_POLLS, |ioc| {

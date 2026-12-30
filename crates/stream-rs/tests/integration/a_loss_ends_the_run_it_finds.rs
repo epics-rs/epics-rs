@@ -246,6 +246,28 @@ fn a_loss_that_the_look_finds_before_the_poll() {
     });
 }
 
+/// That read ends its run as a loss does, but the port stays open.
+#[test]
+fn a_loss_that_the_look_finds_behind_a_read_that_found_no_device() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_protocol(&looks(100), true, async |ioc| {
+        drop(poll_until(ioc, "GONE"));
+        shows(ioc, "", LOST, 1).await;
+        ioc.driver(|port| line(port, "0\n"));
+        shows(ioc, "0", OK, 2).await;
+        ioc.while_held("REC", || {
+            ioc.driver(|port| line(port, "1\n"));
+            drop(poll_until_the_loss(ioc));
+            closed(ioc);
+        });
+        shows(ioc, "1", LOST, 4).await;
+        back(ioc, "2");
+        shows(ioc, "2", OK, 5).await;
+    });
+}
+
 /// The record still has its line to take then.
 #[test]
 fn a_loss_that_the_look_finds_before_the_line_is_taken() {

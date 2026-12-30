@@ -173,6 +173,7 @@ fn a_foreign_socket_on_the_port_is_not_counted_as_ours() {
     let at = |ip: [u8; 4], inode| PortHolder {
         local: SocketAddr::from((ip, 0x1F90)),
         inode,
+        queued: 0,
     };
     let holders = [
         at([127, 0, 0, 1], 111),

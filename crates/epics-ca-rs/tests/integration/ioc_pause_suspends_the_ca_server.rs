@@ -17,6 +17,7 @@ use epics_ca_rs::protocol::{
 use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
 use fact_budget::FACT_BUDGET;
+use named_port::port_holders::{PortHolder, tcp_listeners, udp_holders};
 use raw_ca::{Circuit, connect_and_handshake, create_channel};
 
 const PV: &str = "PAUSE:PV";
@@ -52,25 +53,23 @@ fn answered(client: &UdpSocket) -> u32 {
         .available
 }
 
-/// Wait until the server has taken what is queued on `port`: the datagrams of
-/// a `udp` socket, the connections of a `tcp` listener. The table skips lines
-/// while other sockets come and go, so a missing one is read again.
-fn until_taken(proto: &str, port: u16) {
+/// Wait until the server has taken what is queued on the sockets `on` lists
+/// for `port`: every one, since Linux picks which of the two that a loopback
+/// interface binds for UDP gets a client's datagrams.
+fn until_taken(on: fn(u16) -> std::io::Result<Vec<PortHolder>>, port: u16) {
     let deadline = deadline_from_now(FACT_BUDGET);
-    let local = format!("0100007F:{port:04X}");
     loop {
-        let sockets = std::fs::read_to_string(format!("/proc/net/{proto}")).unwrap();
-        let drained = sockets
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .find(|f| f[1] == local)
-            .is_some_and(|f| f[4].ends_with(":00000000"));
-        if drained {
+        let mut sockets = on(port).expect("sock_diag dump of the port");
+        // The number may be another process's at another address.
+        let served = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        sockets.retain(|socket| socket.local == served);
+        assert!(!sockets.is_empty(), "nothing serves port {port}");
+        if sockets.iter().all(|socket| socket.queued == 0) {
             return;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "{proto} port {port} is not served"
+            "port {port} is not served: {sockets:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -89,7 +88,7 @@ fn pause_suspends(ioc: &mut dyn Ioc, tcp: u16, udp: u16) {
 
     ioc.pause();
     client.send(&search(2)).unwrap();
-    until_taken("udp", udp);
+    until_taken(udp_holders, udp);
     circuit.send(&CaHeader::new(CA_PROTO_ECHO).to_bytes());
     circuit.expect(CA_PROTO_ECHO, "the request read while pausing");
     circuit.expect_closed("a circuit past its request on a paused IOC");
@@ -148,7 +147,7 @@ fn a_paused_blocking_server_stops() {
     Hooks.pause();
     let _waiting = TcpStream::connect((Ipv4Addr::LOCALHOST, serving.tcp_port()))
         .expect("the port still listens");
-    until_taken("tcp", serving.tcp_port());
+    until_taken(tcp_listeners, serving.tcp_port());
     serving.shutdown();
     serving.join().expect("every serving thread ends");
 }

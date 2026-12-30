@@ -5,7 +5,7 @@
 //!
 //! The startup script creates an IP octet port, a Modbus driver port, and
 //! loads `db/modbus.db`. A Modbus/TCP server (a real PLC or a simulator such
-//! as `diagslave` / pymodbus) must be reachable at the address in `st.cmd`.
+//! as `diagslave`) must be reachable at the address in `st.cmd`.
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below is unreachable in that configuration by construction.
 // The default build still lints the file in full.

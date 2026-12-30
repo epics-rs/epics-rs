@@ -641,7 +641,7 @@ fn a_queued_cell_times_out_while_the_driver_blocks() {
             cell.queue(&user).unwrap();
             allocs += thread_allocs() - before;
             while counts.timed_out.load(Ordering::SeqCst) < round
-                && started.elapsed() < Duration::from_secs(5)
+                && started.elapsed() < fact_budget::FACT_BUDGET
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -657,7 +657,7 @@ fn a_queued_cell_times_out_while_the_driver_blocks() {
         allocs += thread_allocs() - before;
         release.send(()).unwrap();
         jam.join().unwrap();
-        while cell.is_outstanding() && started.elapsed() < Duration::from_secs(5) {
+        while cell.is_outstanding() && started.elapsed() < fact_budget::FACT_BUDGET {
             std::thread::sleep(Duration::from_millis(1));
         }
         // Room for a stale entry to run after the last request did.

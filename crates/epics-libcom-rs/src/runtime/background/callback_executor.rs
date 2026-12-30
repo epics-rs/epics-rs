@@ -2910,11 +2910,15 @@ mod tests {
         })
     }
 
-    /// A SCHED_FIFO spinner holding `cpu` for `len` at the highest priority
-    /// this process may take, returned once it holds the CPU. `Err` names
-    /// why it could not, which is the caller's reason to skip.
+    /// A SCHED_FIFO spinner holding `cpu` at the highest priority this process
+    /// may take until `let_go` is set, `FACT_BUDGET` long; returned once it
+    /// holds the CPU. `Err` names why it could not, which is the caller's
+    /// reason to skip.
     #[cfg(target_os = "linux")]
-    fn fifo_hog(cpu: usize, len: Duration) -> Result<(std::thread::JoinHandle<()>, i32), String> {
+    fn fifo_hog(
+        cpu: usize,
+        let_go: Arc<AtomicBool>,
+    ) -> Result<(std::thread::JoinHandle<()>, i32), String> {
         let (tx, rx) = mpsc::channel();
         let hog = std::thread::spawn(move || {
             let held = pin(0, cpu).and_then(|()| {
@@ -2934,9 +2938,12 @@ mod tests {
                 }
             });
             let held_ok = held.is_ok();
-            let until = crate::runtime::time::deadline_from_now(len);
+            let began = Instant::now();
             let _ = tx.send(held);
-            while held_ok && Instant::now() < until {
+            while held_ok
+                && !let_go.load(Ordering::SeqCst)
+                && began.elapsed() < fact_budget::FACT_BUDGET
+            {
                 std::hint::spin_loop();
             }
         });
@@ -3059,23 +3066,19 @@ mod tests {
 
     /// The rescue case: a band of `WORKERS`, one per CPU, `busy` of them held
     /// inside callbacks and the rest parked, and a SCHED_FIFO hog holding the
-    /// CPU of the worker the next wake goes to for `HOG`. Then `requests`
-    /// requests, `pace` apart, from a thread on another CPU. Returns the worst
-    /// request-to-run latency, or `None` with the reason printed when this
-    /// machine cannot pin threads or enter SCHED_FIFO.
+    /// CPU of the worker the next wake goes to until every request has run.
+    /// Then `requests` requests, `pace` apart, from a thread on another CPU,
+    /// none of which the wakee may run. Passes with the reason printed when
+    /// this machine cannot pin threads or enter SCHED_FIFO.
     #[cfg(target_os = "linux")]
-    fn worst_latency_behind_a_preempted_wakee(
+    fn requests_run_behind_a_preempted_wakee(
         name: &str,
         busy: usize,
         requests: usize,
         pace: Duration,
-    ) -> Option<Duration> {
+    ) {
         const WORKERS: usize = 4;
-        const HOG: Duration = Duration::from_millis(100);
-        let skip = |why: String| {
-            eprintln!("SKIPPED: {name}: {why}");
-            None
-        };
+        let skip = |why: String| eprintln!("SKIPPED: {name}: {why}");
         let cpus = allowed_cpus();
         if cpus.len() < WORKERS + 1 {
             return skip(format!(
@@ -3140,7 +3143,8 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        let (hog, hog_prio) = match fifo_hog(cpus[busy], HOG) {
+        let all_ran = Arc::new(AtomicBool::new(false));
+        let (hog, hog_prio) = match fifo_hog(cpus[busy], Arc::clone(&all_ran)) {
             Ok(h) => h,
             Err(why) => return skip(why),
         };
@@ -3152,6 +3156,7 @@ mod tests {
             (libc::sched_getscheduler(wakee), param.sched_priority)
         };
         if (policy == libc::SCHED_FIFO || policy == libc::SCHED_RR) && prio >= hog_prio {
+            all_ran.store(true, Ordering::SeqCst);
             hog.join().unwrap();
             return skip(format!(
                 "worker {busy} runs at real-time priority {prio}, which a hog at \
@@ -3159,58 +3164,45 @@ mod tests {
             ));
         }
 
-        let worst_us = Arc::new(AtomicU64::new(0));
         let (ran_tx, ran_rx) = mpsc::channel();
         for i in 0..requests {
             if i > 0 {
                 // not-a-wait: the spacing between requests is the stimulus; a
-                // longer gap adds to no request's latency.
+                // longer gap changes nothing the test asks for.
                 std::thread::sleep(pace);
             }
-            let (worst_us, ran_tx) = (Arc::clone(&worst_us), ran_tx.clone());
-            let asked = Instant::now();
+            let ran_tx = ran_tx.clone();
             handle
                 .request(
                     CallbackPriority::Low,
                     Box::new(move || {
-                        worst_us.fetch_max(asked.elapsed().as_micros() as u64, Ordering::SeqCst);
-                        ran_tx.send(()).unwrap();
+                        let worker = std::thread::current().name().unwrap().to_owned();
+                        ran_tx.send(worker).unwrap();
                     }),
                 )
                 .unwrap();
         }
         for i in 0..requests {
-            ran_rx
+            let worker = ran_rx
                 .recv_timeout(fact_budget::FACT_BUDGET)
                 .unwrap_or_else(|_| panic!("only {i} of {requests} requests ran"));
+            assert_ne!(
+                worker,
+                format!("{name}-{busy}"),
+                "request {i} waited for the preempted wakee"
+            );
         }
+        all_ran.store(true, Ordering::SeqCst);
         hog.join().unwrap();
         drop(held);
-        let worst = Duration::from_micros(worst_us.load(Ordering::SeqCst));
-        eprintln!("{name}: worst latency {worst:?} behind a {HOG:?} hog");
-        Some(worst)
     }
-
-    /// The bound both rescue cases are held to: well clear of the 1 ms pace
-    /// and of scheduling noise on a loaded host, well short of the 100 ms
-    /// the hog holds a stranded batch for.
-    #[cfg(target_os = "linux")]
-    const RESCUED_WITHIN: Duration = Duration::from_millis(25);
 
     /// Requests 1 ms apart: the request after the one whose wakee is held off
     /// its CPU must bring another worker, not join the stranded batch.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_preempted_wakee_does_not_strand_requests_a_millisecond_apart() {
-        let Some(worst) =
-            worst_latency_behind_a_preempted_wakee("cbpaced", 0, 20, Duration::from_millis(1))
-        else {
-            return;
-        };
-        assert!(
-            worst < RESCUED_WITHIN,
-            "worst latency {worst:?} behind a preempted wakee"
-        );
+        requests_run_behind_a_preempted_wakee("cbpaced", 0, 20, Duration::from_millis(1));
     }
 
     /// 21 requests at once: every request after the first lands in the batch
@@ -3219,14 +3211,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_preempted_wakee_does_not_strand_a_burst() {
-        let Some(worst) = worst_latency_behind_a_preempted_wakee("cbburst", 0, 21, Duration::ZERO)
-        else {
-            return;
-        };
-        assert!(
-            worst < RESCUED_WITHIN,
-            "worst latency {worst:?} behind a preempted wakee"
-        );
+        requests_run_behind_a_preempted_wakee("cbburst", 0, 21, Duration::ZERO);
     }
 
     /// Two workers held inside callbacks and the wakee held off its CPU: the
@@ -3235,14 +3220,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_preempted_wakee_beside_busy_workers_does_not_strand_a_burst() {
-        let Some(worst) = worst_latency_behind_a_preempted_wakee("cbheld", 2, 21, Duration::ZERO)
-        else {
-            return;
-        };
-        assert!(
-            worst < RESCUED_WITHIN,
-            "worst latency {worst:?} behind a preempted wakee beside two busy workers"
-        );
+        requests_run_behind_a_preempted_wakee("cbheld", 2, 21, Duration::ZERO);
     }
 
     /// `used` and the high-water mark share one word, so the two boundaries of

@@ -9,23 +9,25 @@
 //! the value cached by the monitor `eventCallback` (`dbCa.c:891`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::DbFieldType;
 use crate::client::{
     CaChannel, CaClient, CallbackMonitor, ConnState, DbrType, EnumReadback, SubscribeType,
 };
+use crate::protocol::{ECA_DISCONN, ECA_NORDACCESS};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use epics_base_rs::error::eca::ECA_NORDACCESS;
 use epics_base_rs::error::{CaError, CaOp, CaResult};
+use epics_base_rs::runtime::log::errlog_vprintf;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
     LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRead, LinkRef,
     LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, OpenPass, PutAdmission,
-    PvDatabase, StagedValue, link_put_convert, report_put_not_issued,
+    PvDatabase, StagedValue, Unsent, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
@@ -131,7 +133,7 @@ impl LinkEvents {
             return;
         }
         if self.store.note_string(&monitor.value, snapshot) {
-            connected.request_process();
+            connected.note_value();
         }
     }
 }
@@ -299,6 +301,12 @@ impl LinkAttributes {
 /// for the same reason the disconnect dispatch lives inside
 /// [`Self::mark_disconnected`]: a second site that stored the rights without
 /// dispatching would be the §11.4 defect again on the access axis.
+///
+/// A value may come before the read right that goes with it: rsrv posts the
+/// one and answers the other from two threads (`casAccessRightsCB`,
+/// `camessage.c:1064-1132`). C processes the holder at the event, whose read
+/// fails, and not at the right (`dbCa.c:1091`), so the value waits for the
+/// next change. Here [`Self::note_value`] leaves the process to the right.
 struct LinkConnState {
     flag: AtomicBool,
     /// C `pca->hasReadAccess` (`dbCa.c:831`, `:1027`) — the read half of the
@@ -312,7 +320,9 @@ struct LinkConnState {
     /// access flags inside one `pca->lock` critical section
     /// (`dbCa.c:817-832`), so a connected link never shows the calloc
     /// default; [`Self::sync`] stores a connect's rights before the flag.
-    read_access: AtomicBool,
+    ///
+    /// [`Self::GRANTED`], [`Self::DENIED`] or [`Self::OWED`].
+    read_access: AtomicU8,
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
     /// the same rights event, kept for the link's report. A put asks
     /// [`CaChannel::put_target`].
@@ -322,10 +332,6 @@ struct LinkConnState {
     /// C `pca->dbrType` and `pca->nelements` (`dbCa.c:862-864`): the last
     /// connect's native type above its element count, stored before the flag.
     native: AtomicU64,
-    /// The database whose CP/CPP holder of the link must be processed on a
-    /// disconnect. Attached after the resolver is mounted, hence the lock and
-    /// the `Option`; a `None` here is a link opened with no database, which
-    /// has no holders to process.
     /// C `pca->nDisconnect` (`dbCa.c:822`), which `dbcar` prints per link
     /// and sums into its trailing `(%lu disconnects, ...)` total
     /// (`dbCaTest.c:99`, `:115`, `:153`). Counted in `mark_disconnected`, the
@@ -343,14 +349,23 @@ struct LinkConnState {
     /// [`Self::request_process`], taken by [`run_processor`]. It owns the
     /// holders' dispatch, so nothing here can process them inline.
     process: ExternalCpProcess,
+    /// The database whose CP/CPP holder of the link must be processed on a
+    /// disconnect. Attached after the resolver is mounted, hence the lock and
+    /// the `Option`; a `None` here is a link opened with no database, which
+    /// has no holders to process.
     db: Arc<RwLock<Option<PvDatabase>>>,
 }
 
 impl LinkConnState {
+    const GRANTED: u8 = 0;
+    const DENIED: u8 = 1;
+    /// Denied, and a value has come that no process has been asked for.
+    const OWED: u8 = 2;
+
     fn new(db: Arc<RwLock<Option<PvDatabase>>>, link: LinkRef<'_>) -> Self {
         Self {
             flag: AtomicBool::new(false),
-            read_access: AtomicBool::new(true),
+            read_access: AtomicU8::new(Self::GRANTED),
             write_access: AtomicBool::new(true),
             native: AtomicU64::new(0),
             n_disconnect: AtomicU64::new(0),
@@ -396,7 +411,29 @@ impl LinkConnState {
     /// The read half of the cached access rights — C `dbCaGetLink`'s
     /// `!pca->hasReadAccess` operand (`dbCa.c:430`).
     fn has_read_access(&self) -> bool {
-        self.read_access.load(Ordering::Acquire)
+        self.read_access.load(Ordering::Acquire) == Self::GRANTED
+    }
+
+    /// A value is stored: process the holder, once it may read it.
+    fn note_value(&self) {
+        let owe = || {
+            let (from, to) = (Self::DENIED, Self::OWED);
+            self.read_access
+                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+        };
+        // The right may have come since the first look.
+        if self.has_read_access() || owe() == Err(Self::GRANTED) {
+            self.request_process();
+        }
+    }
+
+    /// The server's word that the channel may not be read. A value from before
+    /// it was not that of the right to come, which brings its own.
+    fn note_refusal(&self) {
+        let (from, to) = (Self::OWED, Self::DENIED);
+        let _ = self
+            .read_access
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     fn has_write_access(&self) -> bool {
@@ -442,7 +479,8 @@ impl LinkConnState {
             (false, Some((native, count))) => {
                 let packed = u64::from(native as u16) << 32 | u64::from(count);
                 self.native.store(packed, Ordering::Release);
-                self.read_access.store(read, Ordering::Release);
+                let access = if read { Self::GRANTED } else { Self::DENIED };
+                self.read_access.store(access, Ordering::Release);
                 self.write_access.store(write, Ordering::Release);
                 self.mark_connected();
             }
@@ -473,7 +511,8 @@ impl LinkConnState {
     ///   `if (hasReadAccess && hasWriteAccess) goto done`). C processes on
     ///   the loss of EITHER right — not read loss alone — and processes
     ///   NOTHING on a full regain: the holder's alarm clears on the next
-    ///   monitor event, not here. The dispatch is per rights change (one
+    ///   monitor event, not here, unless that event came first
+    ///   ([`Self::note_value`]). The dispatch is per rights change (one
     ///   `accessRightsCallback` per change in C), not edge-deduplicated.
     ///
     /// A dispatched holder whose link lost READ access fails its value
@@ -486,9 +525,14 @@ impl LinkConnState {
         if !self.flag.load(Ordering::Acquire) {
             return false;
         }
-        self.read_access.store(read, Ordering::Release);
+        let owed = if read {
+            self.read_access.swap(Self::GRANTED, Ordering::AcqRel) == Self::OWED
+        } else {
+            self.read_access.fetch_max(Self::DENIED, Ordering::AcqRel);
+            false
+        };
         self.write_access.store(write, Ordering::Release);
-        if read && write {
+        if read && write && !owed {
             return false;
         }
         self.request_process();
@@ -747,11 +791,45 @@ pub struct CaLinkResolver {
     /// the client's context thread is bound to. Handed in by the owner
     /// rather than taken from the client, which is created lazily.
     reactor: task::Reactor,
+    lost_puts: Arc<LostPuts>,
     /// The client's context thread, started once by the first link work that
     /// needs it, as `dbCaTask` makes its one `ca_context_create`
     /// (`dbCa.c:1162`): a start that failed stays failed.
     #[cfg(exec_backend)]
     context: Arc<std::sync::OnceLock<Result<Arc<crate::client::context::ContextThread>, String>>>,
+}
+
+/// The report of puts that a lost connection takes with it: each of the
+/// first [`Self::NAMED`] by record and target, then how many more followed
+/// within [`Self::WITHIN`]. A circuit may take one put of each of its links.
+#[derive(Default)]
+struct LostPuts {
+    /// Since the first of the present report; none runs at 0.
+    puts: AtomicUsize,
+}
+
+impl LostPuts {
+    const NAMED: usize = 5;
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn report(self: &Arc<Self>, within: std::time::Duration, holder: Option<&[u8]>, target: &[u8]) {
+        let before = self.puts.fetch_add(1, Ordering::Relaxed);
+        if before < Self::NAMED {
+            report_put_not_issued(ECA_DISCONN, holder, target);
+        }
+        if before == 0 {
+            let lost = self.clone();
+            task::spawn_background_after(task::CallbackPriority::Low, within, async move {
+                let more = lost.puts.swap(0, Ordering::Relaxed);
+                if let Some(more @ 1..) = more.checked_sub(Self::NAMED) {
+                    errlog_vprintf(format_args!(
+                        "dbCaTask ca_array_put {more} more puts through CA links lost \
+                         with their connection\n"
+                    ));
+                }
+            });
+        }
+    }
 }
 
 /// One [`LinkSet::begin_open_pass`]. Its drop tells the client that the set
@@ -783,6 +861,7 @@ impl CaLinkResolver {
             pass: Arc::default(),
             db: Arc::new(RwLock::new(None)),
             reactor,
+            lost_puts: Arc::default(),
             #[cfg(exec_backend)]
             context: Arc::default(),
         }
@@ -795,6 +874,7 @@ impl CaLinkResolver {
     pub fn with_client(client: Arc<CaClient>) -> Self {
         Self {
             reactor: client.reactor().clone(),
+            lost_puts: Arc::default(),
             #[cfg(exec_backend)]
             context: Arc::new(match client.context_thread() {
                 Some(context) => std::sync::OnceLock::from(Ok(context.clone())),
@@ -1093,10 +1173,10 @@ impl LinkIntake {
             event,
             Err(CaError::Disconnected | CaError::ServerError(ECA_NORDACCESS))
         );
-        if let Some(snapshot) = good_event(event, pv_name) {
+        if let Some(snapshot) = good_event(event, &self.connected, pv_name) {
             self.value(snapshot);
         } else if !elsewhere && self.events.store.note_failed() {
-            self.connected.request_process();
+            self.connected.note_value();
         }
     }
 
@@ -1111,16 +1191,23 @@ impl LinkIntake {
             .store
             .note_native(snapshot, native_count, self.events.string_wanted())
         {
-            self.connected.request_process();
+            self.connected.note_value();
         }
     }
 }
 
 /// The value of a monitor's event. By itself an error leaves the last cached
 /// value in place, as C `dbCa.c` keeps it; the next good event refreshes it.
-fn good_event(event: CaResult<Snapshot>, pv_name: &RecordName) -> Option<Snapshot> {
+fn good_event(
+    event: CaResult<Snapshot>,
+    connected: &LinkConnState,
+    pv_name: &RecordName,
+) -> Option<Snapshot> {
     event
         .inspect_err(|e| {
+            if matches!(e, CaError::ServerError(ECA_NORDACCESS)) {
+                connected.note_refusal();
+            }
             tracing::debug!(
                 pv = %pv_name,
                 error = %e,
@@ -1181,7 +1268,7 @@ async fn run_string_monitor(
             processes_holder,
             Box::new(move |event| {
                 if let (Some(intake), Some(this)) = (intake.upgrade(), this.upgrade())
-                    && let Some(event) = good_event(event, &pv)
+                    && let Some(event) = good_event(event, &intake.connected, &pv)
                 {
                     intake.events.note_string(&this, &intake.connected, event);
                 }
@@ -1390,11 +1477,16 @@ impl LinkSet for CaLinkResolver {
     /// link at `dbCaAddLink` (iocInit's open pass, or a relink here) and
     /// refuses its puts until it connects.
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
-        match self.cached_link(link) {
-            Some(link) if link.channel.put_target().is_ok_and(|(.., r)| r.write) => {
-                PutAdmission::Connected
-            }
-            _ => PutAdmission::Refused,
+        self.admit_put(link).0
+    }
+
+    fn admit_put(&self, link: LinkRef<'_>) -> (PutAdmission, Option<NonZeroU64>) {
+        let links = self.links.read();
+        let connection =
+            (links.get(&link.serial())).and_then(|(_, link)| link.channel.put_connection());
+        match connection {
+            Some(_) => (PutAdmission::Connected, connection),
+            None => (PutAdmission::Refused, None),
         }
     }
 
@@ -1475,31 +1567,49 @@ impl LinkSet for CaLinkResolver {
         // `admit_write`'s count refusal unreachable from this path by
         // construction rather than by a second bound inside the client.
         //
-        // No native description: the channel is down, which `dbCaTask`
-        // skips without sending (`dbCa.c:1221`).
-        if channel_native(&link.channel).is_none() {
+        let lost = || {
+            let within = LostPuts::WITHIN;
+            (self.lost_puts).report(within, holder, name);
+            let reason = format!(
+                "CA link {} lost the connection the put was staged on",
+                String::from_utf8_lossy(name)
+            );
+            (LinkPutDone::NotIssued, Err(reason))
+        };
+        // Down, also on an unresponsive circuit: `dbCaTask` skips the put
+        // without sending or reporting it (`dbCa.c:1221`). One that a
+        // connection admitted is reported here.
+        let Ok(circuit) = link.channel.circuit() else {
+            if let Err(Unsent::ConnectionLost) = value.take(LinkShape::default(), None) {
+                return lost();
+            }
             let reason = format!("CA link {} not connected", String::from_utf8_lossy(name));
             return (LinkPutDone::NotIssued, Err(reason));
-        }
-        let issued = link.channel.put_link(|name, native, nelements| {
-            let (value, op) = value.take(LinkShape {
-                dbf_type: Some(native.into()),
-                element_count: Some(i64::from(nelements)),
-            })?;
-            match link_put_convert(name, value, native, nelements) {
+        };
+        let issued = link.channel.put_link(circuit, |name, now| {
+            let target = LinkShape {
+                dbf_type: Some(now.native_type.into()),
+                element_count: Some(i64::from(now.element_count)),
+            };
+            let (value, op) = value.take(target, now.connection)?;
+            match link_put_convert(name, value, now.native_type, now.element_count) {
                 Ok(mut value) => {
                     cut_to_dbr_string(&mut value);
                     Ok((value, op))
                 }
-                Err(e) => Err((LinkPutDone::Callback, Err(e))),
+                Err(e) => Err(Unsent::Answer(LinkPutDone::Callback, Err(e))),
             }
         });
         match issued.await {
-            Err(e) => {
-                report_put_not_issued(e.to_eca_status(CaOp::Write), holder, name);
-                (LinkPutDone::NotIssued, Err(e.to_string()))
-            }
-            Ok(Err(unsent)) => unsent,
+            Err(e) => match e.to_eca_status(CaOp::Write) {
+                ECA_DISCONN => lost(),
+                status => {
+                    report_put_not_issued(status, holder, name);
+                    (LinkPutDone::NotIssued, Err(e.to_string()))
+                }
+            },
+            Ok(Err(Unsent::ConnectionLost)) => lost(),
+            Ok(Err(Unsent::Answer(done, result))) => (done, result),
             Ok(Ok(None)) => (LinkPutDone::Callback, Ok(())),
             Ok(Ok(Some(write))) => {
                 let reply = write.reply().await;
@@ -1590,6 +1700,10 @@ pub async fn install_calink_resolver(db: &PvDatabase, reactor: task::Reactor) ->
 mod tests {
     use super::*;
     use crate::channel::AccessRights;
+    use crate::client::{ChannelState, TestCircuit};
+    use crate::protocol::ECA_GETFAIL;
+    use epics_base_rs::runtime::log::ErrlogCapture;
+    use fact_budget::FACT_BUDGET;
     use source_guard::{Comments, production};
 
     /// Boundary: 39 bytes fit a `DBR_STRING`, of a scalar and of each array
@@ -1853,6 +1967,11 @@ mod tests {
     /// A link state on `UP:PV` and a database whose ai `HOLDER` reads it
     /// through a CP link served by a [`FlagLset`].
     fn cp_holder() -> (Arc<LinkConnState>, Arc<FlagLset>, PvDatabase) {
+        holder("UP:PV CP")
+    }
+
+    /// [`cp_holder`] with `inp` as the link.
+    fn holder(inp: &str) -> (Arc<LinkConnState>, Arc<FlagLset>, PvDatabase) {
         use epics_base_rs::server::records::ai::AiRecord;
         let db_slot = Arc::new(RwLock::new(None));
         let (state, lset, db) = block(async {
@@ -1860,7 +1979,7 @@ mod tests {
             db.add_record("HOLDER", Box::new(AiRecord::new(0.0)))
                 .await
                 .unwrap();
-            db.put_pv_static("HOLDER.INP", "UP:PV CP").await.unwrap();
+            db.put_pv_static("HOLDER.INP", inp).await.unwrap();
             let inp = held(&db, "HOLDER", "INP");
             let ext = inp.external().unwrap();
             let state = Arc::new(LinkConnState::new(
@@ -2027,16 +2146,16 @@ mod tests {
         let link = LinkRef::new(ext.name, ext.open);
         let resolver = CaLinkResolver::with_client(Arc::new(CaClient::new().await.unwrap()));
         let opened = resolver.open_link(link).await.expect("an open");
-        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+        const NONE: (PutAdmission, Option<NonZeroU64>) = (PutAdmission::Refused, None);
+        const FIRST: (PutAdmission, Option<NonZeroU64>) =
+            (PutAdmission::Connected, NonZeroU64::new(1));
+        assert_eq!(resolver.admit_put(link), NONE);
 
-        for (write, admission) in [
-            (true, PutAdmission::Connected),
-            (false, PutAdmission::Refused),
-        ] {
+        for (write, admission) in [(true, FIRST), (false, NONE)] {
             let rights = AccessRights { read: true, write };
             opened.channel.publish_double(rights);
             assert!(!opened.is_connected(), "told of the connect");
-            assert_eq!(resolver.put_admission(link), admission, "write {write}");
+            assert_eq!(resolver.admit_put(link), admission, "write {write}");
             assert_eq!(
                 resolver.link_shape(link),
                 Some(LinkShape {
@@ -2051,11 +2170,147 @@ mod tests {
             write: true,
         });
         opened.intake.connection(up(RW));
-        assert_eq!(resolver.put_admission(link), PutAdmission::Connected);
+        assert_eq!(resolver.admit_put(link), FIRST);
         opened.channel.unpublish();
         assert!(opened.is_connected(), "told of the loss");
-        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+        assert_eq!(resolver.admit_put(link), NONE);
         assert_eq!(resolver.link_shape(link), None);
+    }
+
+    /// What became of the channel's first connection as a put staged on it
+    /// comes to its turn decides the put, and the record's next one is staged
+    /// or refused by the same state: the link itself is told nothing of what
+    /// came after, nor always of the first connect.
+    #[epics_base_rs::epics_test]
+    async fn a_put_at_its_turn_asks_the_state_that_admitted_it() {
+        use ChannelState::{Connected, Unresponsive};
+        #[derive(Debug)]
+        enum Then {
+            Stays,
+            Recovers,
+            Reconnects,
+            StopsAnswering,
+            Goes,
+        }
+        let cases = [
+            (Then::Stays, &[0.0, 1.0, 2.0][..]),
+            (Then::Recovers, &[0.0, 2.0]),
+            (Then::Reconnects, &[0.0, 2.0]),
+            (Then::StopsAnswering, &[0.0]),
+            (Then::Goes, &[0.0]),
+        ];
+        for ((then, sent), told) in (cases.iter()).flat_map(|case| [(case, false), (case, true)]) {
+            let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+                .db_string(
+                    r#"record(ao, "FULL") { field(OUT, "UP:FULL CA") }
+                       record(ao, "H") { field(OUT, "UP:PV CA") }"#,
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let resolver = CaLinkResolver::with_client(Arc::new(CaClient::new().await.unwrap()));
+            db.register_link_set("ca", Arc::new(resolver.clone())).await;
+            db.process_cp_links_on_connect().await;
+            let open = async |record| {
+                let out = held(&db, record, "OUT");
+                let ext = out.external().unwrap();
+                let opened = resolver.open_link(LinkRef::new(ext.name, ext.open)).await;
+                opened.expect("an open")
+            };
+            let (full, opened) = (open("FULL").await, open("H").await);
+            let put = async |record: &str, value| {
+                let value = EpicsValue::Double(value);
+                db.put_record_field_from_ca(record, "VAL", value)
+                    .await
+                    .unwrap();
+            };
+
+            let log = ErrlogCapture::start();
+            let mut old = TestCircuit::full();
+            full.channel.publish_on(&old, 1, Connected);
+            opened.channel.publish_on(&old, 1, Connected);
+            if told {
+                opened.intake.connection(up(RW));
+            }
+            put("FULL", 0.0).await;
+            put("H", 1.0).await;
+            let mut new = TestCircuit::new(0);
+            match then {
+                Then::Stays => {}
+                Then::Recovers => opened.channel.publish_on(&old, 2, Connected),
+                Then::Reconnects => opened.channel.publish_on(&new, 2, Connected),
+                Then::StopsAnswering => opened.channel.publish_on(&old, 1, Unresponsive),
+                Then::Goes => opened.channel.unpublish(),
+            }
+            assert_eq!(old.written(), [0.0; 0], "{then:?}: sent ahead of its turn");
+            old.drain();
+            db.sync_external_link_puts().await;
+            put("H", 2.0).await;
+            db.sync_external_link_puts().await;
+            assert_eq!(opened.is_connected(), told);
+            let written = [old.written(), new.written()].concat();
+            assert_eq!(written, *sent, "{then:?}, told {told}");
+            let invalid = db.get_pv("H.SEVR").unwrap() == EpicsValue::Short(3);
+            assert_eq!(
+                invalid,
+                !sent.contains(&2.0),
+                "{then:?}, told {told}: its alarm"
+            );
+            let lost = [
+                "dbCaTask ca_array_put Virtual circuit disconnect\n",
+                "H has DB CA link to UP:PV\n",
+            ];
+            let lost = if sent.contains(&1.0) { &[][..] } else { &lost };
+            assert_eq!(log.finish(), lost, "{then:?}, told {told}: its report");
+        }
+    }
+
+    /// 1,000 links whose circuit is lost: five are named and the others
+    /// counted, and so again the next time.
+    #[epics_macros_rs::epics_test]
+    async fn a_lost_circuit_names_its_first_puts_and_counts_the_others() {
+        let lost = Arc::new(LostPuts::default());
+        for puts in [1000, 1, 5, 6] {
+            let mut log = ErrlogCapture::start();
+            for n in 0..puts {
+                let (holder, target) = (format!("R{n}"), format!("T{n}"));
+                let within = std::time::Duration::from_millis(500);
+                lost.report(within, Some(holder.as_bytes()), target.as_bytes());
+            }
+            let mut due: Vec<_> = (0..puts.min(5))
+                .flat_map(|n| {
+                    [
+                        "dbCaTask ca_array_put Virtual circuit disconnect\n".to_string(),
+                        format!("R{n} has DB CA link to T{n}\n"),
+                    ]
+                })
+                .collect();
+            assert_eq!(log.take(), due, "{puts} puts");
+            due = (puts > 5)
+                .then(|| {
+                    format!(
+                        "dbCaTask ca_array_put {} more puts through CA links lost \
+                         with their connection\n",
+                        puts - 5
+                    )
+                })
+                .into_iter()
+                .collect();
+            let deadline = task::deadline_from_now(FACT_BUDGET);
+            while lost.puts.load(Ordering::Relaxed) > 0 {
+                assert!(task::Instant::now() < deadline, "the report ends");
+                task::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut counted = log.take();
+            while counted.len() < due.len() {
+                assert!(task::Instant::now() < deadline, "{puts} puts: {due:?}");
+                task::sleep(std::time::Duration::from_millis(5)).await;
+                counted = log.take();
+            }
+            assert_eq!(counted, due, "{puts} puts");
+        }
     }
 
     /// A first event whose pass ran before the link's CP edge was published
@@ -2118,6 +2373,179 @@ mod tests {
         assert_eq!(reads() - base, one);
         step(&state);
         assert_eq!(reads() - base, one, "both were taken");
+    }
+
+    /// The value of a returning read right may come before the right (rsrv
+    /// `casAccessRightsCB`): its holder processes once, when it can read it.
+    #[test]
+    fn a_value_ahead_of_its_read_right_processes_when_the_right_is_there() {
+        for (link, processes) in [("UP:PV CP", 1), ("UP:PV CPP", 1), ("UP:PV CA", 0)] {
+            value_and_right_in_every_order(link, processes);
+        }
+    }
+
+    /// `one`: what one request comes to through `link`.
+    fn value_and_right_in_every_order(link: &str, one: u64) {
+        let (state, lset, db) = holder(link);
+        let (intake, _fetches) = intake(&state);
+        let reads = || lset.reads.load(Ordering::Relaxed);
+        let base = reads();
+        let _not_connected_yet = block(db.process_record("HOLDER"));
+        let per_pass = reads() - base;
+        let passes = || {
+            let base = reads();
+            step(&state);
+            (reads() - base) / per_pass
+        };
+        const NONE: (bool, bool) = (false, false);
+        intake.connection(up(RW));
+        assert_eq!(passes(), 0, "{link}");
+
+        for back in [RW, (true, false)] {
+            intake.connection(up(NONE));
+            assert_eq!(passes(), one, "{link}: the loss");
+            intake.value(double(1.0));
+            intake.value(double(2.0));
+            assert_eq!(passes(), 0, "{link}: not readable yet");
+            intake.connection(up(back));
+            assert_eq!(passes(), one, "{link}: the value, once");
+            intake.connection(up(RW));
+            assert_eq!(passes(), 0, "{link}: nothing is owed");
+        }
+
+        // A right too short to be told leaves a value and a refusal.
+        for back in [RW, (true, false)] {
+            intake.connection(up(NONE));
+            assert_eq!(passes(), one);
+            intake.value(double(2.5));
+            let refused = Err(CaError::ServerError(ECA_NORDACCESS));
+            assert!(good_event(refused, &state, &RecordName::from("UP:PV")).is_none());
+            intake.connection(up(back));
+            assert_eq!(passes(), if back == RW { 0 } else { one }, "{link}");
+            intake.value(double(2.6));
+            assert_eq!(passes(), one, "{link}: its own value");
+            intake.connection(up(RW));
+            step(&state);
+        }
+
+        // The right first: the event processes.
+        intake.connection(up(NONE));
+        assert_eq!(passes(), one);
+        intake.connection(up(RW));
+        assert_eq!(passes(), 0, "{link}: no value came");
+        intake.value(double(3.0));
+        assert_eq!(passes(), one);
+
+        // The write right alone does not make the value readable.
+        intake.connection(up(NONE));
+        assert_eq!(passes(), one);
+        intake.value(double(4.0));
+        intake.connection(up((false, true)));
+        assert_eq!(passes(), one, "{link}: a change of the rights, as in C");
+        intake.connection(up(RW));
+        assert_eq!(passes(), one, "{link}: the value");
+
+        // An outage takes the value with it.
+        for rights in [RW, NONE] {
+            intake.connection(up(NONE));
+            step(&state);
+            intake.value(double(5.0));
+            intake.connection(DOWN);
+            assert_eq!(passes(), one, "{link}: the disconnect");
+            intake.connection(up(rights));
+            assert_eq!(passes(), 0, "{link}: a connect");
+            intake.connection(up(RW));
+            assert_eq!(passes(), 0, "{link}: no value came");
+        }
+
+        // An event that fails the reads of a typed link waits for the right too.
+        intake.events.store.ask_for(DbFieldType::Double);
+        intake.connection(up(NONE));
+        assert_eq!(passes(), one);
+        let failed = Err(CaError::ServerError(ECA_GETFAIL));
+        intake.event(failed, &RecordName::from("UP:PV"));
+        assert_eq!(passes(), 0, "{link}: no right to read yet");
+        intake.connection(up(RW));
+        assert_eq!(passes(), one, "{link}: the failed read, once");
+    }
+
+    /// The circuit's thread brings the value, the coordinator the right: one
+    /// process, whichever is first and wherever they meet.
+    #[test]
+    fn a_value_that_meets_its_right_processes_once() {
+        const ROUNDS: usize = 5_000;
+        let (state, lset, db) = cp_holder();
+        let base = lset.reads.load(Ordering::Relaxed);
+        process_once(&db);
+        let per_pass = lset.reads.load(Ordering::Relaxed) - base;
+        state.sync(up(RW));
+        let (round, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reached = |count: &AtomicUsize, n| {
+            while count.load(Ordering::Acquire) < n {
+                std::thread::yield_now();
+            }
+        };
+        let mut other_than_once = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1..=ROUNDS {
+                    reached(&round, n);
+                    state.note_value();
+                    done.store(n, Ordering::Release);
+                }
+            });
+            for n in 1..=ROUNDS {
+                state.note_access_rights(false, false);
+                step(&state);
+                let base = lset.reads.load(Ordering::Relaxed);
+                round.store(n, Ordering::Release);
+                // Each round the right is a little later.
+                (0..n % 128).for_each(|_| std::hint::spin_loop());
+                state.note_access_rights(true, true);
+                reached(&done, n);
+                step(&state);
+                let passes = (lset.reads.load(Ordering::Relaxed) - base) / per_pass;
+                other_than_once += usize::from(passes != 1);
+            }
+        });
+        assert_eq!(other_than_once, 0);
+    }
+
+    /// A menu read as a string has a monitor of its own, under the same rule.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_string_ahead_of_its_read_right_processes_when_the_right_is_there() {
+        let (state, lset, _db) = cp_holder();
+        let (intake, _fetches) = intake(&state);
+        let menu = |read| {
+            let rights = AccessRights { read, write: read };
+            ConnState::INITIAL.connected(rights, Some(DbFieldType::Enum), 1)
+        };
+        intake.connection(menu(true));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let reactor = task::Reactor::current().unwrap();
+        let mut monitor = std::sync::Weak::new();
+        let opened = intake.events.read_string((DbFieldType::Enum, 1), |m| {
+            monitor = m;
+            AbortOnDrop(reactor.spawn(std::future::pending::<()>()))
+        });
+        assert!(opened.is_none());
+        let monitor = monitor.upgrade().unwrap();
+
+        intake.connection(menu(false));
+        step(&state);
+        let lost = lset.reads.load(Ordering::Relaxed);
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let one = Snapshot::new(EpicsValue::String("one".into()), 0, 0, at);
+        intake.events.note_string(&monitor, &state, one);
+        step(&state);
+        assert_eq!(lset.reads.load(Ordering::Relaxed), lost, "not readable yet");
+        intake.connection(menu(true));
+        step(&state);
+        assert!(lset.reads.load(Ordering::Relaxed) > lost, "the string");
     }
 
     /// C `eventCallback` only adds `CA_DBPROCESS` (`dbCa.c:958-962`): a

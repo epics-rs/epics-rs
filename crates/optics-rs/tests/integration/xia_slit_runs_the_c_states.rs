@@ -31,7 +31,8 @@ use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
 use rig::{
-    Held, Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, settled, v,
+    Held, Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, said_upon,
+    settled, v,
 };
 
 const HV: &[&str] = &["H-1", "V-1"];
@@ -1040,8 +1041,8 @@ async fn an_origin_not_below_the_outer_limit_is_refused() {
     let limit = format!("{blade}.LOPR");
     settled(&rig, &[("error", 18.0), (&limit, -1.0)]).await;
     let n = rig.hsc.seen().len();
-    put_hsc(&rig, blade, "3").await;
-    said(&rig, &format!("{axis} origin or limits not read")).await;
+    let refused = format!("{axis} origin or limits not read");
+    said_upon(&rig, async || put_hsc(&rig, blade, "3").await, &refused).await;
     settled(&rig, &[(blade, 0.0)]).await;
     locate_until(&rig, || s(&rig, "errMsg") == shown).await;
     rig.hsc.reply_to(&question, &format!("%{axis}-1 OK"));

@@ -2946,7 +2946,7 @@ pub struct RecordCell {
     /// put the record's own processing makes.
     in_process: AtomicBool,
     /// A `scanOnce` of this record waits on the ring ([`Self::queue_once`]).
-    once_queued: AtomicBool,
+    once: crate::server::database::OnceRequest,
     /// How many dset calls hold this record lent, its device out
     /// ([`Self::lend_to_dset`]). Touched only by the set's holder, as
     /// `borrow` is.
@@ -2954,6 +2954,15 @@ pub struct RecordCell {
     /// This record's slot in the database's record table, given at
     /// registration; `None` for a cell no database registered.
     index: Option<crate::server::database::RecordIdx>,
+    /// The puts of the run that left this record active, of its device's holds
+    /// or of its `special()`, for what follows
+    /// ([`crate::server::database::ProcStack::begin_run`]).
+    pub(crate) chain_puts: crate::server::database::LeftPuts,
+    /// The puts of the chains that have come to this record, for the runs asked
+    /// for in their wake: its own, or a local CP link's whose event the chain
+    /// posted.
+    pub(crate) came_with: crate::server::database::KeptPuts,
+    pub(crate) own_run: crate::server::database::OwnRun,
     /// C `dbCommon::rdes` — the record type's description, reachable without
     /// a borrow of the record because a cell's type never changes. What a
     /// link target's field address ([`FieldAddr`]) is resolved against.
@@ -3743,13 +3752,22 @@ impl Drop for PactHold<'_> {
 /// A record's place on the `scanOnce` ring, from [`RecordCell::queue_once`]:
 /// given up when the process it was queued for starts, or when the ring
 /// refuses or discards it.
-pub(crate) struct OnceTicket(Arc<RecordCell>);
+pub(crate) struct OnceTicket(Option<Arc<RecordCell>>);
+
+impl OnceTicket {
+    /// The process starts, behind the puts of the runs that asked for it.
+    pub(crate) fn start(mut self) -> crate::server::database::ChainPuts {
+        self.give_up()
+    }
+
+    fn give_up(&mut self) -> crate::server::database::ChainPuts {
+        self.0.take().map(|rec| rec.once.take()).unwrap_or_default()
+    }
+}
 
 impl Drop for OnceTicket {
     fn drop(&mut self) {
-        // A read-modify-write, so the process that starts after this sees
-        // what each request merged into it wrote before asking.
-        self.0.once_queued.swap(false, Ordering::AcqRel);
+        self.give_up();
     }
 }
 
@@ -3800,8 +3818,11 @@ impl RecordCell {
     /// Claim this record's place on the `scanOnce` ring, or `None` while a
     /// process queued for it has yet to start: that one starts after this
     /// request and serves it.
-    pub(crate) fn queue_once(self: &Arc<Self>) -> Option<OnceTicket> {
-        (!self.once_queued.swap(true, Ordering::AcqRel)).then(|| OnceTicket(self.clone()))
+    pub(crate) fn queue_once(
+        self: &Arc<Self>,
+        puts: crate::server::database::ChainPuts,
+    ) -> Option<OnceTicket> {
+        self.once.ask(puts).then(|| OnceTicket(Some(self.clone())))
     }
 
     /// Whether this thread is inside the record: it holds the record's set
@@ -3931,8 +3952,11 @@ impl RecordCell {
             takes_forwards: AtomicBool::new(true),
             chain_pact: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
-            once_queued: AtomicBool::new(false),
+            once: Default::default(),
             lent: std::sync::atomic::AtomicU32::new(0),
+            chain_puts: Default::default(),
+            came_with: Default::default(),
+            own_run: Default::default(),
             string_typed: std::sync::atomic::AtomicU64::new(string_typed_mask(&instance)),
             cvt_pending_more: (0..dbaddr_counts.len().saturating_sub(1) / 64)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -13798,9 +13822,12 @@ mod record_cell_layout_tests {
             takes_forwards,
             chain_pact,
             in_process,
-            once_queued,
+            once,
             lent,
             index,
+            chain_puts,
+            came_with,
+            own_run,
             rdes,
             slots,
             put_facts,

@@ -41,6 +41,7 @@ mod pva_gateway_status;
 mod pva_link_empty_name_processes_invalid;
 mod pva_link_forward_to_a_group_of_its_ioc;
 mod pva_link_parse_warnings;
+mod pva_link_put_after_a_ca_put_a_group_reads;
 mod pva_link_put_error_prints_the_pvxs_line;
 mod pva_link_put_relinks_cp_holder;
 mod pva_link_scan_needs_an_inlink;

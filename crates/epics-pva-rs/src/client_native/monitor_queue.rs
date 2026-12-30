@@ -836,6 +836,28 @@ impl DeliveryFence {
         }
     }
 
+    /// An update read now, which waits for [`Self::hand_on_ready`].
+    #[cfg(test)]
+    pub(crate) fn hold_an_update(self: &Arc<Self>) -> MonitorStream {
+        struct Update;
+        impl Deliver for Update {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let (sink, monitor) = MonitorSink::new(1, false, self);
+        monitor.attach_unrun(Box::new(Update));
+        let order = crate::proto::ByteOrder::Little;
+        let command = crate::proto::Command::Monitor.code();
+        sink.push(Frame {
+            header: crate::proto::PvaHeader::application(true, order, command, 0),
+            payload: bytes::Bytes::new(),
+        });
+        monitor
+    }
+
     /// Hands on every entry appended so far, as the task does once woken.
     #[cfg(test)]
     pub(crate) fn hand_on_ready(&self) {
@@ -883,6 +905,16 @@ impl Drop for Place {
 }
 
 impl FencePoint {
+    /// The later of two places, `next` told of after this one: on another
+    /// fence it is the newer circuit's.
+    pub(crate) fn later(self, next: Self) -> Self {
+        match (&self.0, &next.0) {
+            (_, None) => self,
+            (Some(a), Some(b)) if Arc::ptr_eq(&a.fence, &b.fence) && a.at > b.at => self,
+            _ => next,
+        }
+    }
+
     pub(crate) fn is_reached(&self) -> bool {
         self.0
             .as_ref()

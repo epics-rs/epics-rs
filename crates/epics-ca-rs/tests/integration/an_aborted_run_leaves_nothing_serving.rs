@@ -24,9 +24,12 @@ fn released<T>(what: &str, bind: impl Fn() -> std::io::Result<T>) {
 
 #[test]
 fn an_aborted_run_leaves_nothing_serving() {
-    let Some([http_port]) =
-        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
-    else {
+    // The server's number is leased too: one that port 0 gave it on 127.0.0.1
+    // may be another program's on another address, and the binds below fail.
+    let Some([http_port, ca_port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp, named_port::HeldPort::tcp_and_udp],
+        own_process::ca_name_servers,
+    ) else {
         return;
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -37,18 +40,18 @@ fn an_aborted_run_leaves_nothing_serving() {
     let http = SocketAddr::from((Ipv4Addr::LOCALHOST, http_port));
     let server = rt.block_on(async {
         CaServer::builder()
-            .port(0)
-            .tcp_port(0)
+            .port(ca_port)
+            .tcp_port(ca_port)
             .pv("ABORTED:PV", EpicsValue::Double(1.0))
             .with_introspection(http)
             .build()
             .await
             .expect("build CA server")
     });
-    let (tcp_port, udp_port) = (server.tcp_port(), server.udp_port());
+    assert_eq!((server.tcp_port(), server.udp_port()), (ca_port, ca_port));
     let run = rt.spawn(async move { server.run().await });
 
-    let mut circuit = connect_and_handshake(SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port)));
+    let mut circuit = connect_and_handshake(SocketAddr::from((Ipv4Addr::LOCALHOST, ca_port)));
     create_channel(&mut circuit, 1, "ABORTED:PV");
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let _request = loop {
@@ -64,10 +67,10 @@ fn an_aborted_run_leaves_nothing_serving() {
     circuit.expect_closed("the circuit of an aborted server");
     let any = Ipv4Addr::UNSPECIFIED;
     released("the TCP port", || {
-        std::net::TcpListener::bind((any, tcp_port))
+        std::net::TcpListener::bind((any, ca_port))
     });
     released("the search port", || {
-        std::net::UdpSocket::bind((any, udp_port))
+        std::net::UdpSocket::bind((any, ca_port))
     });
     released("the introspection port", || {
         std::net::TcpListener::bind(http)

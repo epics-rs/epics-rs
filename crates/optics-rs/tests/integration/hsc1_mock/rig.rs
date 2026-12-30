@@ -609,6 +609,20 @@ pub async fn said(rig: &Rig, msg: &str) {
     );
 }
 
+/// Do `order` and wait until errMsg is posted as `msg`, which the program may
+/// change again before a poll can see it.
+pub async fn said_upon(rig: &Rig, order: impl AsyncFnOnce(), msg: &str) {
+    let posts = DbSubscription::subscribe(&rig.db, "T:hsc1:errMsg").await;
+    let mut posts = posts.unwrap();
+    order().await;
+    let is_msg = |v: &EpicsValue| matches!(v, EpicsValue::String(said) if said == msg);
+    let seen = || {
+        std::iter::from_fn(|| posts.try_recv_event().ok())
+            .any(|post| post.value().as_value().is_some_and(is_msg))
+    };
+    assert!(eventually(seen).await, "errMsg never {msg:?}");
+}
+
 /// Wait until `value` is among the posts, of a value the program may change
 /// again before a poll can see it. Returns the record's time of it.
 pub async fn posted(posts: &mut DbSubscription, value: f64) -> WallTime {

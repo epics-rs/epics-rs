@@ -619,15 +619,13 @@ pub(crate) mod recording {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "pva-gateway")]
-    use epics_base_rs::server::access_security::AccessLevel;
-    use epics_base_rs::server::access_security::{InpReading, parse_acf};
+    use epics_base_rs::server::access_security::{AccessLevel, InpReading, parse_acf};
     use epics_base_rs::server::record::AlarmSeverity;
 
     use super::recording::Recording;
     use super::*;
 
-    // RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the
+    // RTEMS-EXEC-MODEL-ALLOW(12): checked - these run and pass in the
     // exec-backend suite (`EPICS_RS_BUILD_EXEC_BACKEND=thread`).
 
     fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
@@ -753,6 +751,30 @@ mod tests {
                 .is_pending(),
             "no sink left is no update"
         );
+    }
+
+    /// C `asComputeAsgPvt` runs on every event: with `VAL` in a CALC, one
+    /// between two others decides.
+    #[tokio::test]
+    async fn a_rule_that_reads_its_last_result_sees_every_value_queued() {
+        let cfg = Arc::new(
+            parse_acf(r#"ASG(G) { INPA(x) RULE(1,WRITE) { CALC("A<10&&(VAL||A<5)") } }"#).unwrap(),
+        );
+        let client = Recording::new();
+        let mut served = Some(Served::attach(cfg.clone(), client.as_ref()).await);
+        let mut access = async |values: &[f64]| {
+            for &value in values {
+                client
+                    .sink("x")
+                    .post(reading(value, AlarmSeverity::NoAlarm));
+            }
+            let batch = updates(&mut served).await;
+            served.as_mut().unwrap().deliver(batch);
+            cfg.check_access_asl("G", "h", "u", 1)
+        };
+        assert_eq!(access(&[4.0]).await, AccessLevel::ReadWrite);
+        assert_eq!(access(&[7.0]).await, AccessLevel::ReadWrite);
+        assert_eq!(access(&[12.0, 7.0]).await, AccessLevel::NoAccess);
     }
 
     #[tokio::test]

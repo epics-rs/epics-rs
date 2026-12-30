@@ -3022,6 +3022,7 @@ name = "own-process"
 version = "0.38.2"
 dependencies = [
  "ctor",
+ "fastrand",
  "libc",
  "serde_json",
  "tempfile",
@@ -3786,9 +3787,9 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.8.7"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "378fc293e308396c94f64223ed0dfc58f206f2e8a509e4d87d5263f196e5b40a"
+checksum = "7e7e281f87752908f1a713be8aee0a577dd6fa6c592c55d3059bac44b2e37d63"
 dependencies = [
  "bzip2",
  "fearless_simd",

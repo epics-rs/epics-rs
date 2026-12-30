@@ -378,7 +378,7 @@ tests! {
         with("Terminator = LF; PollPeriod = 0; ReadTimeout = 100; p { in \"%s\"; }", |ioc| {
             piece(ioc, "1\n");
             wait_until("the line", || ioc.get("REC") == "1" && polls(ioc));
-            pause(LINE_LOOK);
+            pause(LOOK);
             let before = reads(ioc);
             pause(LOOK);
             assert_eq!(reads(ioc) - before, 0);

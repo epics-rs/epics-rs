@@ -15,7 +15,9 @@ use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background, test_block_on};
+use epics_base_rs::runtime::task::{
+    CallbackPriority, spawn_background, spawn_background_after, test_block_on,
+};
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::*;
 use epics_libcom_rs::runtime::time::deadline_from_now;
@@ -3899,14 +3901,18 @@ fn an_end_behind_a_line_that_has_one(ends: Ends) {
 const SHORT: &str = "ReplyTimeout = 100000; ReadTimeout = 100;";
 
 /// The ReadTimeout of [`SHORT`] goes by with no input.
-pub(super) fn silence() {
-    silence_of(Duration::from_millis(200));
+fn silence(ioc: &Ioc) {
+    silence_of(Duration::from_millis(100));
+    ioc.driver(Ioc::port_idle);
 }
 
+/// The look for what came before is due before this timer, on the same band.
+/// It is not waited for: an `@init` may hold the port.
 pub(super) fn silence_of(age: Duration) {
-    let since = Instant::now();
-    // not-a-wait: the age at which a line begun is over
-    wait_until("silence", || since.elapsed() >= age);
+    let (over, is_over) = channel();
+    let timer = async move { over.send(()).unwrap() };
+    drop(spawn_background_after(CallbackPriority::Low, age, timer));
+    is_over.recv_timeout(FACT_BUDGET).unwrap();
 }
 
 /// A line cut is over with the device's silence, so an end alone that comes
@@ -3918,7 +3924,8 @@ fn an_end_behind_a_cut_line_and_silence(ends: Ends) {
         held(ioc, || ioc.driver(|port| too_much(port, "x", "x")));
         ioc.until("N", "1").await;
         polls(ioc);
-        silence_of(Duration::from_millis(2200));
+        silence_of(Duration::from_millis(2000));
+        ioc.driver(Ioc::port_idle);
         pieces(ioc, &["\n", "5\n"]);
         shows_all(ioc, 2, &["5"]).await;
     });
@@ -3927,7 +3934,7 @@ fn an_end_behind_a_cut_line_and_silence(ends: Ends) {
 fn an_end_behind_a_line_begun_and_silence(ends: Ends) {
     let begun = |ioc: &Ioc| {
         piece(ioc, "3\n4");
-        silence();
+        silence(ioc);
     };
     let last = ["\n", "5\n"];
     ends_behind_the_output_with(ends, SHORT, "", begun, &last, &["3", "4", "5"]);
@@ -3936,7 +3943,7 @@ fn an_end_behind_a_line_begun_and_silence(ends: Ends) {
 fn a_line_behind_a_line_begun_and_silence(ends: Ends) {
     let begun = |ioc: &Ioc| {
         piece(ioc, "3\n4");
-        silence();
+        silence(ioc);
     };
     ends_behind_the_output_with(ends, SHORT, "", begun, &["5\n"], &["3", "45"]);
 }
@@ -3948,7 +3955,7 @@ fn the_rest_of_a_line_that_waits_in_the_port(ends: Ends) {
         piece(ioc, "3\n4");
         let data = b"P5\n".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
-        silence();
+        silence(ioc);
         go_on(ioc);
         sent(ioc, "QHELLO F QHELLO P5 F");
         at_the_init(ioc);
@@ -3965,7 +3972,7 @@ fn the_rest_of_a_line_that_waits_in_the_port(ends: Ends) {
 fn an_end_behind_silence(init: &str, begun: &'static str, then: impl AsyncFnOnce(&Ioc)) {
     at_an_owed_init_with(Ends::OfPort, SHORT, init, async |ioc| {
         piece(ioc, begun);
-        silence();
+        silence(ioc);
         let read = holds_read(ioc);
         go_on(ioc);
         ioc.in_a_read();
@@ -4025,7 +4032,7 @@ fn an_empty_answer_behind_a_prompt_and_silence(ends: Ends) {
     let init = "out \"Q\"; in \"\";";
     at_an_owed_init_with(ends, SHORT, init, async |ioc| {
         piece(ioc, ">");
-        silence();
+        silence(ioc);
         go_on(ioc);
         polls(ioc);
         piece(ioc, "5\n");
@@ -4049,7 +4056,7 @@ fn an_end_and_silence_and_an_answer() {
         sent(ioc, "QHELLO F F");
         at_the_init(ioc);
         piece(ioc, "\n");
-        silence_of(Duration::from_millis(5100));
+        silence_of(Duration::from_millis(5000));
         pieces(ioc, &["HELLO\n", "5\n"]);
         go_on(ioc);
         shows_all(ioc, 2, &["3", "4", "5"]).await;
@@ -4066,7 +4073,7 @@ fn a_line_with_silence_in_its_rest(ends: Ends) {
         sent(ioc, "QHELLO F F");
         at_the_init(ioc);
         piece(ioc, "5");
-        silence();
+        silence_of(Duration::from_millis(100));
         piece(ioc, "6\n");
         go_on(ioc);
         shows_all(ioc, 2, &["3", "456"]).await;

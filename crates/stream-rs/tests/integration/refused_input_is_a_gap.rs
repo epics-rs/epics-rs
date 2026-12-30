@@ -237,7 +237,7 @@ fn a_line_begun_behind_a_cut_one_and_silence() {
     }
     let refused = |ioc: &Ioc| {
         piece("2")(ioc);
-        silence_of(Duration::from_millis(1100));
+        silence_of(Duration::from_millis(1000));
         piece("3")(ioc);
     };
     let value = async |ioc: &Ioc| ioc.until("REC", "3").await;

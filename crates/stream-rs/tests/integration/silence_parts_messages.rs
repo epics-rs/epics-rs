@@ -186,13 +186,18 @@ impl CallbackBody for Due {
     }
 }
 
-/// A silence of 300 ms the port was asked in: a timer that is due behind the
-/// look's has run, and the port's queue is empty.
+/// A silence of 300 ms the port was asked in.
 fn silence(ioc: &Ioc) {
     pause(200);
+    look_over(ioc, READ_TIMEOUT);
+}
+
+/// A look due within `time` is over: a timer due behind it has run, and the
+/// port's queue is empty.
+fn look_over(ioc: &Ioc, time: Duration) {
     let (due, is_due) = channel();
     let timer = CallbackCell::new(Due(Mutex::new(due)));
-    start_cell_background(CallbackPriority::High, READ_TIMEOUT, &timer);
+    start_cell_background(CallbackPriority::High, time, &timer);
     is_due.recv_timeout(FACT_BUDGET).unwrap();
     ioc.driver(port_idle);
 }
@@ -510,29 +515,43 @@ fn polled(eos: Option<&'static str>, taken: bool, behind: u64) {
         let interrupts = ioc.port.interrupts();
         let _behind =
             interrupts.register_sync_callback(InterruptFilter::default(), move |_| pause(behind));
-        let read = |times| {
-            wait_until("the port's read", || {
-                ioc.reads.load(Ordering::Relaxed) >= times
-            });
-        };
-        if taken {
+        let read_at = || *ioc.read_at.lock().unwrap();
+        // the read that brings `12`, and how long it took
+        let comes = || {
             socket(ioc, b"<12");
-            read(1);
-            drop(LowBand::all(1));
-        }
-        ioc.while_held("REC", || {
-            if taken {
-                // the question for the rest
-                read(2);
-            } else {
-                socket(ioc, b"<12");
-                read(1);
-            }
+            wait_until("the port's read", || ioc.reads.load(Ordering::Relaxed) > 0);
+            let at = read_at();
+            ioc.driver(port_idle);
+            (at, at.elapsed())
+        };
+        // whether the port was asked behind the silence
+        let silent = |(at, took): (Instant, Duration)| {
             pause(400);
-            socket(ioc, b"<34");
+            took < Duration::from_millis(behind + 20)
+                && read_at().duration_since(at) >= Duration::from_millis(behind + 200)
+        };
+        wait_until("a run of the scene in time", || {
+            let begun = Instant::now();
+            let came = taken.then(comes);
+            if taken {
+                drop(LowBand::all(1));
+            }
+            let mut asked = false;
+            ioc.while_held("REC", || {
+                asked = silent(came.unwrap_or_else(comes));
+                socket(ioc, b"<34");
+            });
+            wait_until("the first", || ioc.get("SEEN") != "0");
+            let in_time = asked && begun.elapsed() < OLD;
+            wait_until("34", || ioc.get("SEEN").ends_with("34"));
+            let got = ["REC", "SEEN", "AL"].map(|pv| ioc.get(pv));
+            if in_time {
+                assert_eq!(got, ["34", "1234", "0"]);
+            }
+            run_out(ioc);
+            cleared(ioc);
+            in_time
         });
-        sees(ioc, "1234", 0);
-        assert_eq!(ioc.get("REC"), "34");
     });
 }
 
@@ -1077,22 +1096,34 @@ fn a_half_read(second: &'static [u8], [last, seen]: [&str; 2]) {
     test_block_on(async {
         let protocol = "ReadTimeout = 1000; p { PollPeriod = 300; in '%d'; }";
         let ioc = &started(protocol, None).await;
-        socket(ioc, second);
-        let busy = busy(ioc);
-        pause(400);
-        let sent = ioc.reads.load(Ordering::Relaxed);
-        piece(ioc, "1");
-        pause(600);
-        drop(busy);
-        wait_until("the second half read", || {
-            ioc.reads.load(Ordering::Relaxed) > sent
+        wait_until("a run of the scene in time", || {
+            socket(ioc, second);
+            let busy = busy(ioc);
+            pause(400);
+            let sent = ioc.reads.load(Ordering::Relaxed);
+            let first = Instant::now();
+            piece(ioc, "1");
+            pause(600);
+            let read = Instant::now();
+            let mut in_time = read.duration_since(first) < OLD;
+            drop(busy);
+            wait_until("the second half read", || {
+                ioc.reads.load(Ordering::Relaxed) > sent
+            });
+            in_time &= first.elapsed() < OLD;
+            ioc.while_held("REC", || {
+                look_over(ioc, Duration::from_millis(700));
+                piece(ioc, "3");
+                in_time &= read.elapsed() < OLD;
+            });
+            wait_until("3", || ioc.get("SEEN").ends_with('3'));
+            if in_time {
+                assert_eq!(["REC", "SEEN"].map(|pv| ioc.get(pv)), [last, seen]);
+            }
+            run_out(ioc);
+            cleared(ioc);
+            in_time
         });
-        ioc.while_held("REC", || {
-            pause(700);
-            piece(ioc, "3");
-        });
-        ioc.until("SEEN", seen).await;
-        assert_eq!(ioc.get("REC"), last);
     });
 }
 

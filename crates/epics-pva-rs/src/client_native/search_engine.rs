@@ -3779,6 +3779,10 @@ mod tests {
     use epics_base_rs::net::iface_v4::{IfaceV4, flags};
     use tokio::io::AsyncReadExt;
 
+    /// A silence limit past every wait of a test here: a circuit that ends is
+    /// then ended by what the test does, not by the time it takes.
+    const PAST_THE_TEST: Duration = fact_budget::FACT_BUDGET.saturating_mul(2);
+
     /// Destinations of just `addr`, worked out over a host with no
     /// interfaces, so it is unicast.
     #[cfg(any(feature = "tls", all(exec_backend, unix)))]
@@ -7381,7 +7385,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             NsConnParams {
                 login: Arc::new(Login::own("", "")),
-                tcp_timeout: Duration::from_secs(5),
+                tcp_timeout: PAST_THE_TEST,
                 tls: None,
                 taken: over_tcp(&[]),
             },
@@ -7477,7 +7481,7 @@ mod tests {
             name_servers,
             Default::default(),
             Default::default(),
-            heartbeat_timeout(),
+            PAST_THE_TEST,
         )
         .await
         .unwrap()
@@ -7587,6 +7591,7 @@ mod tests {
                 .addr_list(Vec::new())
                 .auto_addr_list(false)
                 .timeout(fact_budget::FACT_BUDGET)
+                .tcp_timeout(PAST_THE_TEST)
                 .build();
             first.log_in.send(()).unwrap();
             let access = async {
@@ -7634,19 +7639,21 @@ mod tests {
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let engine = engine_asking(&udp, vec![stuck.local_addr().unwrap()]).await;
         let mut finds = tokio::task::JoinSet::new();
-        for i in 0..WAITING {
-            let engine = engine.clone();
-            finds.spawn(async move {
-                let name = format!("TEST:{i:01000}");
-                engine.find(&name, SearchReason::Initial).await
-            });
-        }
         let run = async {
             let mut datagram = [0; 1500];
             let mut asked = std::collections::HashSet::new();
-            while asked.len() < WAITING {
-                let n = udp.recv(&mut datagram).await.unwrap();
-                asked.extend(searched(&datagram[..n]).unwrap());
+            for i in 1..=WAITING {
+                let engine = engine.clone();
+                finds.spawn(async move {
+                    let name = format!("TEST:{i:01000}");
+                    engine.find(&name, SearchReason::Initial).await
+                });
+                // 25 at a time: a search the socket has no room for is lost,
+                // and comes again rounds later only.
+                while i % 25 == 0 && asked.len() < i {
+                    let n = udp.recv(&mut datagram).await.unwrap();
+                    asked.extend(searched(&datagram[..n]).unwrap());
+                }
             }
             let (mut sock, _) = stuck.accept().await.unwrap();
             let methods = validation_request(&["anonymous"]);
@@ -7658,7 +7665,8 @@ mod tests {
             let seen = async {
                 loop {
                     let n = udp.recv(&mut datagram).await.unwrap();
-                    if searched(&datagram[..n]).unwrap() == ["TEST:NEXT"] {
+                    let names = searched(&datagram[..n]).unwrap();
+                    if names.iter().any(|name| name == "TEST:NEXT") {
                         break;
                     }
                 }
@@ -7672,7 +7680,7 @@ mod tests {
                 assert_ne!(sock.read_buf(&mut buf).await.unwrap(), 0);
                 while let Ok(Some((_, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
                     let frame: Vec<u8> = buf.drain(..n).collect();
-                    for name in searched(&frame).unwrap() {
+                    for name in searched(&frame).into_iter().flatten() {
                         asked.remove(&name);
                     }
                 }
@@ -8053,7 +8061,7 @@ mod tests {
         let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
-            tcp_timeout: Duration::from_secs(30),
+            tcp_timeout: PAST_THE_TEST,
             tls: None,
             taken: over_tcp(&[]),
         };
@@ -8132,7 +8140,7 @@ mod tests {
         let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
-            tcp_timeout: Duration::from_secs(30),
+            tcp_timeout: PAST_THE_TEST,
             tls: None,
             taken: over_tcp(ignored),
         };
@@ -8220,7 +8228,7 @@ mod tests {
         let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
-            tcp_timeout: Duration::from_secs(30),
+            tcp_timeout: PAST_THE_TEST,
             tls: None,
             taken: over_tcp(&[]),
         };

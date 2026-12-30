@@ -8929,19 +8929,18 @@ pub(crate) mod tests {
         frame.extend_from_slice(&payload);
         sock.write_all(&frame).await.unwrap();
         tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !destroyed.is_destroyed() {
+            let slot = || conn.circuit.by_ioid.get(&ioid);
+            while !matches!(slot().as_deref(), Some(IoidSlot::Ended)) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the client did not handle the DESTROY_CHANNEL");
-        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !conn.channel_reports(false).is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the server's destroy left the channel's counters on its SID");
+        assert!(destroyed.is_destroyed());
+        assert!(
+            conn.channel_reports(false).is_empty(),
+            "the server's destroy left the channel's counters on its SID"
+        );
 
         assert!(
             !conn.make_ioid_reusable(ioid),

@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use std::io::{Read, Write};
 
@@ -21,6 +21,7 @@ use super::source::{
 };
 use super::{PvaServerConfig, SharedPV, SharedSource};
 use crate::codec::PvaCodec;
+use crate::liveness_clock::{LivenessClock, ManualClock};
 use crate::proto::{ByteOrder, Command, PvaHeader};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, ScalarType, TypedScalarArray};
@@ -167,6 +168,24 @@ struct Reader {
 impl Reader {
     /// Send an ECHO every `period` for as long as the returned end is held.
     fn keep_alive(&self, period: Duration) -> std::sync::mpsc::Sender<()> {
+        self.speak(period, || ())
+    }
+
+    /// [`Self::keep_alive`] with the server's idle limit on `clock`, which
+    /// goes on by `period` behind each ECHO, not while this client is starved.
+    fn keep_alive_on(
+        &self,
+        clock: Arc<ManualClock>,
+        period: Duration,
+    ) -> std::sync::mpsc::Sender<()> {
+        self.speak(period, move || clock.advance(period))
+    }
+
+    fn speak(
+        &self,
+        period: Duration,
+        spoken: impl Fn() + Send + 'static,
+    ) -> std::sync::mpsc::Sender<()> {
         let mut stream = self.client.stream.try_clone().expect("clone");
         let (held, over) = channel();
         std::thread::spawn(move || {
@@ -174,6 +193,7 @@ impl Reader {
                 if stream.write_all(&echo(b"alive")).is_err() {
                     break;
                 }
+                spoken();
             }
         });
         held
@@ -234,12 +254,25 @@ impl Reader {
 
 const ALIVE: Duration = Duration::from_millis(250);
 
+/// Serve with an idle limit that the login of a starved client cannot reach.
+fn start_idle<S>(
+    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+    limit: Duration,
+) -> (Served<S>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::default());
+    let served = Served::start(serve, |config| {
+        config.idle_timeout = limit;
+        config.liveness_clock = LivenessClock::Manual(clock.clone());
+    });
+    (served, clock)
+}
+
 fn a_slow_reader_keeps_its_line<S>(
     serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
-    let served = Served::start(serve, |config| config.idle_timeout = Duration::from_secs(4));
+    let (served, clock) = start_idle(serve, Duration::from_secs(4));
     let mut reader = served.reader();
-    let alive = reader.keep_alive(ALIVE);
+    let alive = reader.keep_alive_on(clock, ALIVE);
     for _ in 0..CHUNKS {
         // not-a-wait: the pace of the client, 10 s for the whole reply.
         std::thread::sleep(Duration::from_millis(50));
@@ -276,11 +309,12 @@ fn a_silent_client_is_dropped<S>(
     serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
     const IDLE: Duration = Duration::from_secs(1);
-    let served = Served::start(serve, |config| config.idle_timeout = IDLE);
-    let asked = Instant::now();
+    let (served, clock) = start_idle(serve, IDLE);
     let _client = Client::connect_small(served.addr);
+    clock.wait_at_rest();
+    assert_eq!(clock.armed(), [IDLE]);
+    clock.advance(IDLE);
     assert_eq!(served.gone.recv_timeout(FACT_BUDGET), Ok(()));
-    assert!(asked.elapsed() >= IDLE);
 }
 
 fn a_client_that_never_reads_is_dropped<S>(
@@ -347,14 +381,14 @@ fn a_client_outlives_a_source_that_blocks<S>(
     serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
     const IDLE: Duration = Duration::from_secs(2);
-    let served = Served::start(serve, |config| config.idle_timeout = IDLE);
+    let (served, clock) = start_idle(serve, IDLE);
     let mut reader = served.reader();
     served.knob.on_put(|_, _| {
         // not-a-wait: how long the source blocks.
         std::thread::sleep(IDLE * 3);
         Ok(())
     });
-    let _alive = reader.keep_alive(ALIVE);
+    let _alive = reader.keep_alive_on(clock, ALIVE);
     reader.read(LARGE * 2);
     reader.put();
     assert_eq!(

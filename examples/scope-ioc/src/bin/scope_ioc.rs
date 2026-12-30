@@ -4,7 +4,7 @@
 //! Uses universal asyn device support (standard asyn DTYPs with @asyn() links).
 //!
 //! Usage:
-//!   cargo run --release -p scope-ioc --features ioc --bin scope_ioc -- ioc/st.cmd
+//!   cargo run --release -p scope-ioc --features ioc --bin scope-ioc -- ioc/st.cmd
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below is unreachable in that configuration by construction.
 // The default build still lints the file in full.

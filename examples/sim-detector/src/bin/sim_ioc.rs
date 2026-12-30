@@ -1,7 +1,7 @@
 //! SimDetector IOC binary — CA + PVA dual-protocol.
 //!
 //! Usage:
-//!   cargo run --bin sim_ioc --features ioc -- ioc/st.cmd
+//!   cargo run --bin sim-ioc --features ioc -- ioc/st.cmd
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below is unreachable in that configuration by construction.
 // The default build still lints the file in full.

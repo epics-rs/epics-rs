@@ -3686,8 +3686,8 @@ mod tests {
 
         /// Lives in the connect's callback, so it drops with the connect.
         struct Watched {
-            called: tokio::sync::mpsc::UnboundedSender<()>,
-            gone: tokio::sync::mpsc::UnboundedSender<()>,
+            called: epics_base_rs::runtime::sync::mpsc::UnboundedSender<()>,
+            gone: epics_base_rs::runtime::sync::mpsc::UnboundedSender<()>,
         }
         impl Watched {
             fn call(&self) {
@@ -3719,8 +3719,8 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
-            let (gone, mut gone_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (called, mut calls) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
+            let (gone, mut gone_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let watched = Watched { called, gone };
             let handle = client
                 .connect(&format!("TEARDOWN:{n}"))
@@ -4131,7 +4131,7 @@ mod tests {
         source.add("PANIC:PV", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
         let client = server.client_config();
-        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, mut events) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .pvmonitor_handle(
                 "PANIC:PV",

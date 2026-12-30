@@ -12214,7 +12214,7 @@ mod tests {
         source.add("OPS:PINNED", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
         let client = server.client_config();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = client
             .pvmonitor_handle_from(
                 "OPS:PINNED",
@@ -12264,7 +12264,7 @@ mod tests {
         let client = server.client_config();
         let ch = client.channel("OPS:RAW").await.unwrap();
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<FieldDesc>>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Arc<FieldDesc>>();
         let _handle = op_monitor_raw_frames_handle(
             ch.clone(),
             &[],

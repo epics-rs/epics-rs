@@ -4042,7 +4042,7 @@ mod tests {
         let client = quiet_client(&sink);
         let ch = client.channel(NAME).await.unwrap();
         let downs = Arc::new(AtomicUsize::new(0));
-        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut connected) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .connect(NAME)
             .on_connect(move || {
@@ -4127,7 +4127,10 @@ mod tests {
     #[cfg(tokio_backend)]
     async fn scripted_creates(
         answers: Vec<CreateAnswer>,
-    ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<u32>) {
+    ) -> (
+        SocketAddr,
+        epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<u32>,
+    ) {
         use crate::proto::{
             ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
             encode_string_into,
@@ -4145,7 +4148,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (seen_tx, seen) = tokio::sync::mpsc::unbounded_channel();
+        let (seen_tx, seen) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let answers = Arc::new(parking_lot::Mutex::new(
             answers
                 .into_iter()
@@ -4263,7 +4266,7 @@ mod tests {
             async move { ch.ensure_active().await.map(|_| ()) }
         });
         answer_search(&ch, hit).await;
-        let (lost_tx, mut lost) = tokio::sync::mpsc::unbounded_channel();
+        let (lost_tx, mut lost) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _watch = tokio::spawn({
             let ch = ch.clone();
             async move { ch.watch_lost(|| lost_tx.send(()).unwrap()).await }
@@ -4519,7 +4522,7 @@ mod tests {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = quiet_client(&sink);
         let ch = client.channel(NAME).await.unwrap();
-        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut connected) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
 
         // Current-thread: no task runs, or is reaped, between the counts.
         let before = alive_tasks();
@@ -4650,7 +4653,7 @@ mod tests {
             .timeout(std::time::Duration::from_nanos(1))
             .build();
         let ch = client.channel(NAME).await.unwrap();
-        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut connected) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .connect(NAME)
             .on_connect(move || {
@@ -4690,7 +4693,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (created_tx, created) = tokio::sync::oneshot::channel();
         let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
-        let (destroyed_tx, mut destroyed) = tokio::sync::mpsc::unbounded_channel();
+        let (destroyed_tx, mut destroyed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut hello = Vec::new();
@@ -4785,7 +4788,7 @@ mod tests {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = quiet_client(&sink);
         let ch = client.channel(NAME).await.unwrap();
-        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut connected) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .connect(NAME)
             .on_connect(move || {
@@ -5315,7 +5318,7 @@ mod tests {
         let client = crate::client_native::context::PvaClient::builder()
             .timeout(fact_budget::FACT_BUDGET)
             .build();
-        let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut entered) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .connect(NAME)
             .server(hit.server)
@@ -5395,7 +5398,7 @@ mod tests {
             .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel(NAME).await.unwrap();
-        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut connected) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let handle = client
             .connect(NAME)
             .on_connect(move || {
@@ -5581,7 +5584,7 @@ mod tests {
             .timeout(FACT_BUDGET)
             .build();
         let ch = client.channel(NAME).await.unwrap();
-        let (tx, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut connected) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .connect(NAME)
             .on_connect(move || {

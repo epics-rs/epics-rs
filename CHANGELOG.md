@@ -142,7 +142,7 @@ Command lines
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.55.1 or later: `cargo update -p tokio`. Its `full` no longer switches `parking_lot` on, and neither do we: a CA or PVA client takes 0.6 to 2.0 % more instructions per operation, a CA server 0.6 to 2.6 % fewer. An application that wants the former locks names tokio's feature `parking_lot`, which needs Rust 1.95.
-- ad-plugins: needs rust-hdf5 0.8.8 or later. A project that names `rust-hdf5` in its own Cargo.toml and has an older one in its lock file runs `cargo update -p rust-hdf5`; without it cargo finds no version that fits.
+- ad-plugins: needs rust-hdf5 0.8.9 or later. A project that names `rust-hdf5` in its own Cargo.toml and has an older one in its lock file runs `cargo update -p rust-hdf5`; without it cargo finds no version that fits.
 - **BREAKING** libcom: `net::SearchUdpSocketV6::bind_search` and `bind_search_on` take the `SearchUdpSocket` they stand beside as their first argument, and bind its port number.
 - Motor: `PollCommand::Post` is removed. A driver whose own thread reads the status posts it with `MotorAxis::status_reporter`: `StatusReporter::report` reads under the controller's lock and the axis's, so call it with neither held. `SimMotor::start_task` takes that `StatusReporter`.
 - libcom, Database, asyn and motor: `runtime::sync::mpsc` is a module of our own, no longer tokio's. Make the channel that `DeviceSupport::io_intr_receiver`, `QueuedSubscription::new`, `MotorAxis::new`, `MotorDeviceSupport::new` or `AxisSubscribers::attach` takes or gives by `epics_base_rs::runtime::sync::mpsc`, not by tokio's name. `Permit::send` returns the message when the receiver has gone, and `recv_many`, `send_timeout`, `reserve_many`, `reserve_owned`, `same_channel` and `weak_count` are not there. For `sender_strong_count` ask a weak sender's `strong_count`.
@@ -557,7 +557,7 @@ Command lines
 - HDF5 plugin: attribute values that a flush of a SWMR file could not write go out with the next flush or the close; they were lost.
 - HDF5 plugin: a long capture no longer grows by some 600 bytes a frame; attribute values and performance rows go to the file as they come. The performance rows of a SWMR file wait for its close, as in C.
 - HDF5 plugin: a SWMR capture that runs past the extra dimensions refuses the frame, as a standard file does; it went round and wrote over the first frames.
-- HDF5 plugin, on rust-hdf5 0.8.8: more of the files that meet a full disk can be opened afterwards, with the frames written before; some still cannot.
+- HDF5 plugin, on rust-hdf5 0.8.9: more of the files that meet a full disk can be opened afterwards, with the frames written before; some still cannot.
 - A width or precision above 65535 in `FileTemplate`, a stream protocol, a seq program's printf or the scaler's PV template no longer ends the IOC; one above 2147483647 is an error, as in C.
 
 ### New

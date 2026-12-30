@@ -198,6 +198,8 @@ enum Sent {
     Post(PlaceRef, Post),
     /// C `wakeupPoller`.
     Wakeup,
+    /// [`AxisSender::look`].
+    Look,
 }
 
 struct Requests {
@@ -207,6 +209,7 @@ struct Requests {
     /// C `pollEventId_`, a binary event: a wakeup with no pass waiting is
     /// kept for the next wait.
     woken: bool,
+    look: bool,
 }
 
 impl Default for RequestQueue {
@@ -219,6 +222,7 @@ impl Default for RequestQueue {
                 waiting: Default::default(),
                 posts: Default::default(),
                 woken: false,
+                look: false,
             }),
         }
     }
@@ -230,6 +234,7 @@ impl Requests {
             Sent::Request(to, request) => self.waiting.push_back((to, request)),
             Sent::Post(to, post) => self.posts.push_back((to, post)),
             Sent::Wakeup => self.woken = true,
+            Sent::Look => self.look = true,
         }
     }
 
@@ -313,8 +318,8 @@ impl RequestQueue {
         self.lock().has_posts(axes)
     }
 
-    /// What the poller wakes for: the next request, or a wakeup or a post,
-    /// which stay for [`MotorPollLoop::serve`] to take.
+    /// What the poller wakes for: the next request, or a wakeup, a look or a
+    /// post, which stay for [`MotorPollLoop::serve`] to take.
     fn poll_next(&self, axes: &[Axis], cx: &mut std::task::Context<'_>) -> std::task::Poll<Wake> {
         use std::task::Poll;
         let mut requests = self.lock();
@@ -322,7 +327,7 @@ impl RequestQueue {
             if let Some((at, request)) = requests.next(axes) {
                 return Poll::Ready(Wake::Request(at, request));
             }
-            if requests.woken || requests.has_posts(axes) {
+            if requests.woken || requests.look || requests.has_posts(axes) {
                 return Poll::Ready(Wake::Look);
             }
             match requests.channel.poll_recv(cx) {
@@ -430,6 +435,14 @@ impl AxisSender {
             Self::Harness(_, polls) => {
                 let _ = polls.try_send(PollCommand::Wakeup);
             }
+        }
+    }
+
+    /// One timed pass if none is due, which posts what has changed. A harness
+    /// makes its passes itself.
+    pub(crate) fn look(&self) {
+        if let Self::Queue(queue, _) = self {
+            let _ = queue.channel.send(Sent::Look);
         }
     }
 
@@ -2803,6 +2816,8 @@ impl MotorPollLoop {
                 }
                 Wake::Look => {}
             }
+            let look = std::mem::take(&mut self.requests.0.lock().look);
+            due = due.or(look.then(Instant::now));
             // A pass that is due runs before the next request, as C's
             // poller, a thread of its own, takes the controller lock
             // between two of the port thread's.

@@ -58,6 +58,7 @@ impl MotorRecord {
         // The GET_INFO response has arrived. STUP itself stays BUSY until
         // process_exit (`after_outputs`).
         self.internal.stup_ack = update.is_some() && self.stat.stup == 2;
+        self.internal.polled = update.is_some();
         // C process_reason == CALLBACK_DATA, whatever the record is doing.
         let status = update.map(|status| self.take_status(&status));
         if delay_id.is_some() {
@@ -75,6 +76,13 @@ impl MotorRecord {
             || self.stat.mip.contains(MipFlags::DELAY_ACK);
         self.store_status(status);
         Taken::Status { awaited }
+    }
+
+    /// A motion is not over, and no command waits for its first status: only
+    /// another status can send or end it.
+    pub(super) fn owes_motion(&self) -> bool {
+        let answered = self.internal.in_flight == InFlight::Nothing;
+        self.stat.dmov == 0 && answered
     }
 
     /// The settle delay the record waits out: the last one asked for, until
@@ -126,9 +134,19 @@ impl MotorRecord {
                 }
                 return built;
             }
-            Err((BuildError::Queue, refused)) => refused,
-            Err((BuildError::CommAlarm, refused)) if load => refused,
-            Err(_) => return Vec::new(),
+            Err((BuildError::CommAlarm, refused)) if !load => {
+                let owed = new == Some(InFlight::Motion)
+                    || self.misses_target() && self.retry.rcnt < self.retry.rtry;
+                let again = owed && self.pursues_target() && self.dol_is_last_target();
+                if let Some(dol) = self.internal.dol.as_mut().filter(|_| again) {
+                    dol.order = DolOrder::Refused;
+                }
+                if self.internal.away {
+                    return Vec::new();
+                }
+                refused
+            }
+            Err((_, refused)) => refused,
         };
         let known = self.internal.refused.get_or_insert_default();
         known.extend_from_slice(&refused);
@@ -156,7 +174,7 @@ impl MotorRecord {
         refused.cloned().is_some_and(|r| self.end_refused(&r))
     }
 
-    /// The port's queue refused `commands`, so no callback of theirs will end
+    /// The device refused `commands`, so no callback of theirs will end
     /// what they were to begin. C leaves such a record with DMOV FALSE for
     /// good. Whether the record is done here: an axis in motion ends it by
     /// coming to rest.
@@ -360,6 +378,7 @@ impl MotorRecord {
         }
         self.stat.msta = msta;
         let contact = !msta.contains(MstaFlags::COMM_ERR);
+        self.internal.away = !contact;
         if let Some(sent) = self.internal.load_sent.take_if(|_| contact) {
             // One of its own reads what it did or the place at ERES, to a count.
             let off = |count: f64| (f64::from(rep) - count).abs();

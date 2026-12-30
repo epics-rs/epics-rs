@@ -1003,6 +1003,11 @@ impl CommandPort {
         }
     }
 
+    /// [`AxisSender::look`].
+    pub(crate) fn look(&self) {
+        let _ = self.axis().map(|(axis, _)| axis.motor_cmd_tx.look());
+    }
+
     /// The settle delay, C `callbackRequestDelayed` (motorRecord.cc:1437):
     /// the record's own callback, run on the callback pool whatever the axis
     /// is doing, on the band of the record's `PRIO`. On expiry it hands the

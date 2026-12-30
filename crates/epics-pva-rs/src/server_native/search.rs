@@ -17,7 +17,7 @@
 //! SEARCH must be filtered by the requested protocol list, an established
 //! circuit must not be (pvxs `serverchan.cpp:184-244`). That policy
 //! differs per transport, so `udp::search_matched_cids` wraps
-//! `Claims::of` with it and `tcp` calls it directly.
+//! `Claims::decide` with it and `tcp` calls it directly.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -41,7 +41,7 @@ use tokio::sync::Semaphore;
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
 // tcp.rs can reuse this struct + the parser below. The fields are
 // read-only after parse. The TCP-circuit handler consults `queries` (through
-// [`Claims::of`]), `must_reply`, `seq` and `byte_order`.
+// [`Claims::decide`]), `must_reply`, `seq` and `byte_order`.
 //
 // It does NOT consult `protocols`, and that is upstream parity rather than an
 // omission: pvxs `serverchan.cpp:185-192` decodes the TCP circuit's protocol
@@ -227,16 +227,6 @@ impl Claims {
         &self.source
     }
 
-    /// The CIDs of `req` claimed for `requester` now, in request order.
-    pub(crate) fn of(
-        &self,
-        req: &SearchRequest,
-        requester: SocketAddr,
-        reactor: &Reactor,
-    ) -> Vec<u32> {
-        self.decide(req, requester, reactor).0
-    }
-
     /// The CIDs of `req` claimed for `requester` now, in request order, and
     /// the names left open, with what the answers leave behind spawned on
     /// `reactor`. A name listed under several CIDs is asked once, for all of
@@ -352,10 +342,13 @@ mod tests {
         let requester = SocketAddr::from((Ipv4Addr::LOCALHOST, 5075));
         let reactor = super::super::blocking::tests::harness_reactor();
 
-        assert_eq!(claims.of(&req, requester, &reactor), Vec::<u32>::new());
+        assert_eq!(
+            claims.decide(&req, requester, &reactor).0,
+            Vec::<u32>::new()
+        );
         assert_eq!(source.asks(b"HOLD:a"), 1);
         source.release.send_replace(true);
-        assert_eq!(claims.of(&req, requester, &reactor), [1, 2]);
+        assert_eq!(claims.decide(&req, requester, &reactor).0, [1, 2]);
         assert_eq!(source.asks(b"HOLD:a"), 2);
     }
 
@@ -370,7 +363,7 @@ mod tests {
 
         for asked in 1..=2 {
             assert_eq!(
-                claims.of(&request(&["HOLD:a"]), requester, &reactor),
+                claims.decide(&request(&["HOLD:a"]), requester, &reactor).0,
                 Vec::<u32>::new()
             );
             assert_eq!(source.asks(b"HOLD:a"), asked);

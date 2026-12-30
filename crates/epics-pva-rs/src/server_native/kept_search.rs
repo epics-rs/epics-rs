@@ -44,7 +44,8 @@ impl Questions {
 /// A question while it is open. `wait` is aborted under the lock of `kept`
 /// as `kept` lets go of it, so while it is not, the entry there is this one:
 /// who takes it out, and no other, may answer it. It has its places of
-/// [`Claims::room`] until it is dropped, which is after it ended.
+/// [`Claims::room`] until it is dropped, which is after it ended, and if it is
+/// answered after its answer is sent.
 struct Asked {
     kept: Arc<Mutex<Questions>>,
     requester: SocketAddr,
@@ -134,15 +135,20 @@ impl Asked {
         open
     }
 
-    /// The CID once the source claims the name, `None` once it gives it up or
-    /// has been asked [`ASKS`] times more.
-    async fn claimed(self, mut again: Again, claims: Arc<Claims>, reactor: Reactor) -> Option<u32> {
+    /// This question, ended, once the source claims the name, `None` once it
+    /// gives it up or has been asked [`ASKS`] times more.
+    async fn claimed(
+        self,
+        mut again: Again,
+        claims: Arc<Claims>,
+        reactor: Reactor,
+    ) -> Option<Self> {
         for _ in 0..ASKS {
             if !again.await {
                 return None;
             }
             again = match claims.ask(&self.name, self.requester, &reactor) {
-                Claim::Yes => return self.end().then_some(self.cid),
+                Claim::Yes => return self.end().then_some(self),
                 Claim::No => return None,
                 Claim::Later(again) => again,
             };
@@ -152,7 +158,7 @@ impl Asked {
 }
 
 /// The names one SEARCH left open.
-pub(crate) struct Waiting(FuturesUnordered<Abortable<BoxFuture<'static, Option<u32>>>>);
+pub(crate) struct Waiting(FuturesUnordered<Abortable<BoxFuture<'static, Option<Asked>>>>);
 
 impl Waiting {
     /// `answer` the CIDs of the names as they are claimed, those claimed
@@ -160,7 +166,10 @@ impl Waiting {
     pub(crate) async fn answered<F: Future<Output = ()>>(self, answer: impl Fn(Vec<u32>) -> F) {
         let names = self.0.len();
         let claimed = self.0.filter_map(|ended| ready(ended.ok().flatten()));
-        let answering = claimed.ready_chunks(names).for_each(answer);
+        let answering = claimed.ready_chunks(names).for_each(|asked| {
+            let answer = answer(asked.iter().map(|asked| asked.cid).collect());
+            answer.map(|()| drop(asked))
+        });
         let _ = timeout(SEARCH_WORK_TIME_LIMIT, answering).await;
     }
 }
@@ -443,6 +452,26 @@ mod tests {
         let room = Arc::clone(&rig.claims.room);
         assert_eq!(room.available_permits(), SEARCH_WORK_LIMIT - 1);
         drop(waiting);
+        rig.nothing_is_left().await;
+    }
+
+    /// An answer the asker does not take yet holds the places of its names.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_has_its_places_until_it_is_sent() {
+        let mut rig = Rig::new();
+        let (_, waiting) = rig.asked(asker(1), &[(1, "READY:x"), (2, "LATER:x")]);
+        rig.source.looked_up(&["LATER:x"], true);
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let (answered, sending) = (rig.answered.clone(), sent.clone());
+        crate::test_reactor().spawn(waiting.unwrap().answered(move |cids| {
+            answered.send((asker(1), cids)).unwrap();
+            let sending = sending.clone();
+            async move { sending.notified().await }
+        }));
+        assert_eq!(rig.answer().await, (asker(1), vec![2]));
+        assert_eq!(rig.kept.len(), 0);
+        assert_eq!(rig.claims.room.available_permits(), SEARCH_WORK_LIMIT - 1);
+        sent.notify_one();
         rig.nothing_is_left().await;
     }
 

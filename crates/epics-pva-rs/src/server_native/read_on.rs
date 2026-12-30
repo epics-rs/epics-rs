@@ -657,25 +657,10 @@ enum End {
     AskedOverAPut,
 }
 
-/// The IOIDs of the array's GETs over a connection that is dropped.
+/// The IOIDs of the array's GETs over a connection that is dropped. Their 8 MB
+/// of answers are more than the sockets and the pump take of a client that reads
+/// nothing.
 const GETS: std::ops::Range<u32> = 100..164;
-
-/// The client asks for the array until the server leaves a value unread: that
-/// answer waits for room, whatever the sockets and the pump have taken.
-fn ask_until_an_answer_waits(client: &mut Client, sid: u32, values: &AtomicUsize) {
-    let codec = PvaCodec::new();
-    for (ioid, asked) in GETS.zip(1..) {
-        client.send(&codec.build_get(sid, ioid));
-        let still = deadline_from_now(Duration::from_millis(500));
-        while values.load(Ordering::Relaxed) < asked {
-            if Instant::now() > still {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    panic!("no answer waits: {} values are read", GETS.len());
-}
 
 /// A connection dropped while the end of a channel is under way: the source
 /// hears of each channel's end once, and of one its client asked for before the
@@ -698,7 +683,10 @@ fn a_dropped_connection_ends_each_channel_once<S>(
         let mut client = Client::connect_small(addr);
         let ended = client.create(LARGE, "ended");
         let (codec, req) = (PvaCodec::new(), build_pv_request_value_only(false));
-        let mut asks = vec![codec.build_put_init(ended, PUT, &req)];
+        let mut asks = vec![
+            codec.build_put_init(ended, PUT, &req),
+            codec.build_put_init(client.sid, NEW, &req),
+        ];
         asks.extend(GETS.map(|ioid| codec.build_get_init(ended, ioid, &req)));
         for ask in asks {
             client.send(&ask);
@@ -708,7 +696,14 @@ fn a_dropped_connection_ends_each_channel_once<S>(
             client.send(&codec.build_put(ended, PUT, &[0]));
             assert_eq!(puts.recv_timeout(FACT_BUDGET), Ok(()));
         } else {
-            ask_until_an_answer_waits(&mut client, ended, &source.values);
+            GETS.for_each(|ioid| client.send(&codec.build_get(ended, ioid)));
+            // The server has come to each of them when it carries this out.
+            let _ = goes.send(());
+            client.send(&codec.build_put(client.sid, NEW, &[0]));
+            assert_eq!(puts.recv_timeout(FACT_BUDGET), Ok(()));
+            // Before the client drops: those that wait then read their values too.
+            let read = source.values.load(Ordering::Relaxed);
+            assert!(read < GETS.len(), "{end:?}: no answer waits");
         }
         if end == End::Revoked {
             let invalidator = source.invalidator.get().expect("the server's");

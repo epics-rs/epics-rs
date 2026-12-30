@@ -79,19 +79,9 @@ struct Op {
 }
 
 impl Op {
-    fn at(&self, path: &str) -> Option<(usize, &'static str)> {
-        let bit = self.intro.bit_for_path(path)?;
-        (written_bits(&self.intro).into_iter()).find(|(at, _)| *at == bit)
-    }
-
-    fn assign_members(&mut self, paths: Vec<String>) -> PvaResult<BitSet> {
-        let mut assigned = BitSet::new();
-        for path in paths {
-            let bit = self.intro.bit_for_path(&path);
-            assigned.set(bit.ok_or(PvaError::InvalidValue(path))?);
-        }
-        self.members.union_with(&assigned);
-        Ok(assigned)
+    fn at(&self, bit: usize) -> Option<&'static str> {
+        let mut written = written_bits(&self.intro).into_iter();
+        written.find(|(at, _)| *at == bit).map(|(_, name)| name)
     }
 }
 
@@ -123,29 +113,35 @@ impl PutWire for &mut Op {
         marks
     }
 
-    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
+    fn assign(&mut self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> PvaResult<BitSet> {
+        let mut assigned = BitSet::new();
         if let PutLeaf::Typed(PvField::Structure(s)) = leaf {
-            let paths = (s.fields.iter()).map(|(name, _)| format!("{path}.{name}"));
-            return self.assign_members(paths.collect());
+            for member in targets(s, target) {
+                let member = member.ok_or(PvaError::InvalidValue("no member".into()))?;
+                assigned.set(member.0);
+            }
+            self.members.union_with(&assigned);
+            return Ok(assigned);
         }
-        if path == "c.x" {
-            return self.assign_members(vec![path.into()]);
+        let (bit, _) = target;
+        assigned.set(bit);
+        if self.intro.bit_for_path("c.x") == Some(bit) {
+            self.members.set(bit);
+            return Ok(assigned);
         }
-        let Some((bit, name)) = self.at(path) else {
-            return Err(PvaError::InvalidValue(path.into()));
+        let Some(name) = self.at(bit) else {
+            return Err(PvaError::InvalidValue(format!("bit {bit}")));
         };
         if !converts(&self.intro, name, number(leaf)) {
             return Err(PvaError::InvalidValue("no state".into()));
         }
         self.values.insert(name, number(leaf));
-        let mut assigned = BitSet::new();
-        assigned.set(bit);
         Ok(assigned)
     }
 
-    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
-        let at = self.at(path);
-        at.is_some_and(|(_, name)| self.values.get(name) == Some(&number(leaf)))
+    fn holds(&self, (bit, _): (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        let name = self.at(bit);
+        name.is_some_and(|name| self.values.get(name) == Some(&number(leaf)))
     }
 
     fn send(
@@ -776,31 +772,64 @@ fn a_write_staged_behind_a_put_that_its_init_ends_goes_out() {
     assert_eq!(values, Values::from([("value", 4)]));
 }
 
-/// Newer writes to every member, however deep, leave none of a structure.
-#[test]
-fn a_structure_is_over_with_its_last_member() {
-    let double = || FieldDesc::Scalar(ScalarType::Double);
-    let inner = structure("", vec![("x", double())]);
-    let within = structure("", vec![("a", inner), ("y", double())]);
-    let intro = structure("", vec![("c", within)]);
-    let one = || PvField::Scalar(ScalarValue::Double(1.0));
-    let (mut a, mut c) = (PvStructure::new(""), PvStructure::new(""));
-    a.fields.push(("x".into(), one()));
-    c.fields.push(("a".into(), PvField::Structure(a)));
-    c.fields.push(("y".into(), one()));
+fn holding(fields: Vec<(&str, PvField)>) -> PvField {
+    let mut s = PvStructure::new("");
+    s.fields = (fields.into_iter())
+        .map(|(name, member)| (name.into(), member))
+        .collect();
+    PvField::Structure(s)
+}
+
+/// Whether `value`, written to `field` of a target of type `intro`, is over
+/// with each more of its bits written newer, which are all it names.
+fn is_over_with(value: PvField, field: &'static str, intro: &FieldDesc, bits: &[usize]) {
     let script = Script::new();
     let staged = StagedPut {
-        value: QueuedPut::Field(PvField::Structure(c)),
+        value: QueuedPut::Field(value),
         proc: ProcMode::Npp,
         block: false,
         retry: true,
     };
-    let (_put, _) = script.stage("c", staged, false);
+    let (_put, _) = script.stage(field, staged, false);
     let out = script.channel.outbox.lock();
     let write = out.going().next().expect("the write").write;
+    assert_eq!(write.names(intro).iter().collect::<Vec<_>>(), bits);
     let mut over = BitSet::new();
-    for (path, all) in [("c.a.x", false), ("c.y", true)] {
-        over.set(intro.bit_for_path(path).expect("a member"));
-        assert_eq!(write.is_over(&over, &intro), all, "{path}");
+    for bit in bits {
+        assert!(!write.is_over(&over, intro), "{bit}");
+        over.set(*bit);
     }
+    assert!(write.is_over(&over, intro));
+}
+
+/// Newer writes to every member, however deep, leave none of a structure.
+#[test]
+fn a_structure_is_over_with_its_last_member() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let one = || PvField::Scalar(ScalarValue::Double(1.0));
+    let inner = structure("", vec![("x", double())]);
+    let within = structure("", vec![("a", inner), ("y", double())]);
+    let intro = structure("", vec![("c", within)]);
+    let bits = ["c.a.x", "c.y"].map(|path| intro.bit_for_path(path).expect("a member"));
+    let written = holding(vec![("a", holding(vec![("x", one())])), ("y", one())]);
+    is_over_with(written, "c", &intro, &bits);
+}
+
+/// Two members the text `a.b` could name are two, in what is written and in
+/// what stays of it.
+#[test]
+fn both_spellings_of_a_name_are_two_members() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let one = || PvField::Scalar(ScalarValue::Double(1.0));
+    let intro = structure(
+        "",
+        vec![
+            ("a.b", double()),
+            ("a", structure("", vec![("b", double())])),
+        ],
+    );
+    let written = holding(vec![("a.b", one()), ("a", holding(vec![("b", one())]))]);
+    is_over_with(written, "", &intro, &[1, 3]);
+    let members: HashMap<_, _> = Member::all(&intro).into_iter().zip(0..).collect();
+    assert_eq!(members.len(), intro.total_bits());
 }

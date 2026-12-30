@@ -24,7 +24,7 @@ pub mod fmt;
 pub use convert::{Kind, NoConvert};
 pub use field::{FieldDesc, Member, StructFields, TypeDef};
 #[cfg(feature = "client")]
-pub(crate) use field::{member_bit, member_with_bit};
+pub(crate) use field::{TextParts, member_bit, member_of_text, member_with_bit};
 pub use fmt::{render_value, render_value_limited};
 pub use pv_array::PvArray;
 pub use rpc_reply::RpcReply;

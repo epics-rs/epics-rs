@@ -24,13 +24,16 @@ use crate::client_native::context::ConnectHandle;
 use crate::client_native::monitor_queue::FencePoint;
 use crate::client_native::ops_v2::{
     CircuitFault, MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutAnswered, PutClaim, PutEnd,
-    PutHold, PutLeaf, PutOp, PutReply, effective_typed_put_path, field_desc_at_path,
+    PutHold, PutLeaf, PutOp, PutReply, put_target, typed_put_target,
 };
 use crate::client_native::turns::next_order;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::BitSet;
 use crate::pv_request::PvRequestExpr;
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, is_empty_array};
+use crate::pvdata::{
+    FieldDesc, Pairing, PvField, PvStructure, ScalarType, ScalarValue, TextParts, is_empty_array,
+    member_bit, member_of_text, member_with_bit,
+};
 use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
@@ -762,9 +765,9 @@ trait PutWire {
     /// [`PutOp::present_marks`].
     fn present_marks(&self) -> BitSet;
     /// [`PutOp::assign`].
-    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet>;
+    fn assign(&mut self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> PvaResult<BitSet>;
     /// [`PutOp::holds`].
-    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool;
+    fn holds(&self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> bool;
     /// [`PutOp::send_present_now`].
     fn send(
         self,
@@ -800,12 +803,12 @@ impl PutWire for PutOp {
         PutOp::present_marks(self)
     }
 
-    fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
-        PutOp::assign(self, path, leaf)
+    fn assign(&mut self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> PvaResult<BitSet> {
+        PutOp::assign(self, target, leaf)
     }
 
-    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
-        PutOp::holds(self, path, leaf)
+    fn holds(&self, target: (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        PutOp::holds(self, target, leaf)
     }
 
     fn send(
@@ -1015,7 +1018,7 @@ impl Wrote {
     /// Where it goes in a target of type `intro`: `None` for a forward and
     /// for a field the target lacks, left out unreported as `linkBuildPut`
     /// skips it (`pvxs/ioc/pvalink_channel.cpp:145`).
-    fn place(&self, intro: &FieldDesc) -> Option<Place> {
+    fn place<'a>(&self, intro: &'a FieldDesc) -> Option<Place<'a>> {
         (!self.is_forward()).then(|| Place::of(intro, &self.field))?
     }
 
@@ -1024,18 +1027,21 @@ impl Wrote {
     /// that type.
     fn assign(
         &self,
-        at: &Place,
+        at: &Place<'_>,
         over: &BitSet,
         put: &mut impl PutWire,
     ) -> Option<PvaResult<BitSet>> {
         let leaf = match &self.put.value {
             _ if over.get(at.bits.start) => return Some(Ok(BitSet::new())),
             QueuedPut::Field(PvField::Structure(s)) if !over.is_empty() => {
-                PutLeaf::Typed(PvField::Structure(without(s, &at.path, put.intro(), over)))
+                PutLeaf::Typed(PvField::Structure(without(s, at.target(), over)))
             }
-            value => value.leaf(put.intro(), &at.path)?,
+            value => value.leaf(put.intro(), at)?,
         };
-        Some(put.assign(&at.path, &leaf))
+        Some(match &at.refused {
+            Some(why) => Err(retell(why)),
+            None => put.assign(at.target(), &leaf),
+        })
     }
 
     /// Whether [`Self::assign`] has nothing to assign but for `over`, in a
@@ -1045,7 +1051,7 @@ impl Wrote {
             over.get(at.bits.start)
                 || match &self.put.value {
                     QueuedPut::Field(PvField::Structure(s)) => {
-                        without(s, &at.path, intro, over).fields.is_empty()
+                        without(s, at.target(), over).fields.is_empty()
                     }
                     _ => false,
                 }
@@ -1059,22 +1065,22 @@ impl Wrote {
         let Some(at) = self.place(intro) else {
             return bits;
         };
-        let start = at.bits.start;
-        let mut value = |path: &str, empty, bit| {
-            if !(empty && is_scalar(intro, path)) {
+        // An empty array assigns nothing to a scalar field.
+        let mut value = |(bit, desc): (usize, &FieldDesc), empty| {
+            if !(empty && matches!(desc, FieldDesc::Scalar(_))) {
                 bits.set(bit);
             }
         };
         match &self.put.value {
             QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
-                members(s, &at.path, intro, &mut |path, member, bit| {
-                    value(path, is_empty_array(member), bit)
+                members(s, at.target(), &mut |target, member| {
+                    value(target, is_empty_array(member))
                 });
             }
-            QueuedPut::Field(field) => value(&at.path, is_empty_array(field), start),
+            QueuedPut::Field(field) => value(at.target(), is_empty_array(field)),
             QueuedPut::Forms(forms) => {
-                if let Some(form) = forms.for_target(Some(target_shape(intro, &at.path))) {
-                    value(&at.path, form.count() == 0, start);
+                if let Some(form) = forms.for_target(Some(target_shape(intro, &at))) {
+                    value(at.target(), form.count() == 0);
                 }
             }
             QueuedPut::Str(_) => at.bits.for_each(|bit| bits.set(bit)),
@@ -1084,73 +1090,75 @@ impl Wrote {
     }
 }
 
-/// Whether `path` is a scalar field, which an empty array assigns nothing.
-fn is_scalar(intro: &FieldDesc, path: &str) -> bool {
-    let names: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-    matches!(
-        field_desc_at_path(intro, &names),
-        Some(FieldDesc::Scalar(_))
-    )
+/// The bit and type in a target of each member of `s`, which goes to the
+/// target's field `to`, or `None` for one that lacks.
+fn targets<'a>(s: &PvStructure, to: (usize, &'a FieldDesc)) -> Vec<Option<(usize, &'a FieldDesc)>> {
+    let fields = to.1.members().unwrap_or_default();
+    let mut typed = Pairing::default();
+    let target = |i| {
+        let at = typed.find(&s.fields, i, fields)?;
+        Some((to.0 + member_bit(fields, at), &fields[at].1))
+    };
+    (0..s.fields.len()).map(target).collect()
 }
 
-/// Gives `f` each member of `s`, at path `at` in a target of type `intro`,
-/// that the target has as one value: its path there, and its bit.
-fn members(
+/// Gives `f` each member of `s`, which goes to the target's field `to`, that
+/// the target has as one value: its bit and type there.
+fn members<'a>(
     s: &PvStructure,
-    at: &str,
-    intro: &FieldDesc,
-    f: &mut impl FnMut(&str, &PvField, usize),
+    to: (usize, &'a FieldDesc),
+    f: &mut impl FnMut((usize, &'a FieldDesc), &PvField),
 ) {
-    for (name, member) in &s.fields {
-        let path = member_path(at, name);
-        match (intro.bit_span_for_path(&path), member) {
-            (Some((bit, end)), _) if end == bit + 1 => f(&path, member, bit),
-            (Some(_), PvField::Structure(s)) => members(s, &path, intro, f),
+    for ((_, member), to) in s.fields.iter().zip(targets(s, to)) {
+        match (to, member) {
+            (Some(to), _) if to.1.total_bits() == 1 => f(to, member),
+            (Some(to), PvField::Structure(s)) => members(s, to, f),
             _ => {}
         }
     }
 }
 
-/// `s`, at path `at` in a target of type `intro`, without what it has of
-/// `over`.
-fn without(s: &PvStructure, at: &str, intro: &FieldDesc, over: &BitSet) -> PvStructure {
+/// `s`, which goes to the target's field `to`, without what it has of `over`.
+fn without(s: &PvStructure, to: (usize, &FieldDesc), over: &BitSet) -> PvStructure {
     let mut left = s.clone();
-    left.fields.retain_mut(|(name, member)| {
-        let path = member_path(at, name);
-        match (intro.bit_span_for_path(&path), member) {
-            (Some((bit, end)), _) if end == bit + 1 => !over.get(bit),
-            (Some(_), PvField::Structure(s)) => {
-                *s = without(s, &path, intro, over);
+    let mut targets = targets(s, to).into_iter();
+    left.fields
+        .retain_mut(|(_, member)| match (targets.next().flatten(), member) {
+            (Some((bit, desc)), _) if desc.total_bits() == 1 => !over.get(bit),
+            (Some(to), PvField::Structure(s)) => {
+                *s = without(s, to, over);
                 !s.fields.is_empty()
             }
             _ => true,
-        }
-    });
+        });
     left
 }
 
-fn member_path(at: &str, name: &str) -> String {
-    match at {
-        "" => name.to_owned(),
-        _ => format!("{at}.{name}"),
-    }
-}
-
 /// Where a write to a field goes in a target.
-struct Place {
-    path: String,
+struct Place<'a> {
+    desc: &'a FieldDesc,
     /// Those it may assign, its field's own first.
     bits: Range<usize>,
+    /// Why a put to the field is refused: its name does not say which it is.
+    refused: Option<PvaError>,
 }
 
-impl Place {
-    fn of(intro: &FieldDesc, field: &str) -> Option<Self> {
-        let path = effective_typed_put_path(intro, field);
-        let (start, end) = intro.bit_span_for_path(&path)?;
+impl<'a> Place<'a> {
+    fn of(intro: &'a FieldDesc, field: &str) -> Option<Self> {
+        let value = typed_put_target(intro, field).map(|(target, _)| target);
+        let ((bit, desc), refused) = match value.or_else(|_| put_target(intro, &[field])) {
+            Ok(target) => (target, None),
+            Err(why) => (intro.member_of_text(&[field], |_, _| ())?, Some(why)),
+        };
         Some(Self {
-            path,
-            bits: start..end,
+            desc,
+            bits: bit..bit + desc.total_bits(),
+            refused,
         })
+    }
+
+    fn target(&self) -> (usize, &'a FieldDesc) {
+        (self.bits.start, self.desc)
     }
 }
 
@@ -1297,23 +1305,29 @@ impl Carried {
         bits
     }
 
-    /// Gives `f` what it wrote of `bits` to a target of type `intro`, with
-    /// the path: of a structure in one of the target's, each member alone.
-    fn each(&self, intro: &FieldDesc, bits: &BitSet, f: &mut impl FnMut(&str, &PutLeaf)) {
-        let Some(at) = self.wrote.place(intro) else {
+    /// Gives `f` what it wrote of `bits` to a target of type `intro`, with its
+    /// bit and type there: of a structure in one of the target's, each member
+    /// alone.
+    fn each(
+        &self,
+        intro: &FieldDesc,
+        bits: &BitSet,
+        f: &mut impl FnMut((usize, &FieldDesc), &PutLeaf),
+    ) {
+        let Some(at) = self.wrote.place(intro).filter(|at| at.refused.is_none()) else {
             return;
         };
         match &self.wrote.put.value {
             QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
-                members(s, &at.path, intro, &mut |path, member, bit| {
-                    if bits.get(bit) {
-                        f(path, &PutLeaf::Typed(member.clone()));
+                members(s, at.target(), &mut |target, member| {
+                    if bits.get(target.0) {
+                        f(target, &PutLeaf::Typed(member.clone()));
                     }
                 });
             }
             value => {
-                if let Some(leaf) = value.leaf(intro, &at.path) {
-                    f(&at.path, &leaf);
+                if let Some(leaf) = value.leaf(intro, &at) {
+                    f(at.target(), &leaf);
                 }
             }
         }
@@ -1323,8 +1337,8 @@ impl Carried {
     /// all of its own where another type had its field.
     fn lay(&self, intro: &FieldDesc, put: &mut impl PutWire) -> BitSet {
         let mut laid = BitSet::new();
-        self.each(intro, &self.bits, &mut |path, leaf| {
-            laid.union_with(&put.assign(path, leaf).unwrap_or_default());
+        self.each(intro, &self.bits, &mut |target, leaf| {
+            laid.union_with(&put.assign(target, leaf).unwrap_or_default());
         });
         laid
     }
@@ -2223,8 +2237,8 @@ impl Outbox {
             }
             let mut holds = true;
             if !newest.is_empty() {
-                carried.each(intro, &newest, &mut |path, leaf| {
-                    holds &= put.holds(path, leaf);
+                carried.each(intro, &newest, &mut |target, leaf| {
+                    holds &= put.holds(target, leaf);
                 });
             }
             !holds
@@ -2444,29 +2458,27 @@ impl TargetType {
     }
 }
 
-/// What a bit stands for in every type a target may have.
+/// What a bit stands for in every type a target may have, by the names on the
+/// way to it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Member {
-    Structure(String),
-    /// By the shortest path a link may name it by
-    /// ([`effective_typed_put_path`]): an NTEnum has its value at another than
-    /// an NTScalar.
-    Value(String),
+    Structure(Vec<String>),
+    /// By the fewest names a link may give it ([`typed_put_target`]): an
+    /// NTEnum has its value at others than an NTScalar.
+    Value(Vec<String>),
 }
 
 impl Member {
     /// Those of a target of type `intro`, by bit.
     fn all(intro: &FieldDesc) -> Vec<Self> {
-        fn walk(desc: &FieldDesc, path: String, value: String, out: &mut Vec<Member>) {
+        fn walk(desc: &FieldDesc, path: Vec<String>, value: Vec<String>, out: &mut Vec<Member>) {
             let FieldDesc::Structure { struct_id, fields } = desc else {
                 return out.push(Member::Value(value));
             };
             out.push(Member::Structure(path.clone()));
             for (name, member) in fields {
-                let at = match &*path {
-                    "" => name.clone(),
-                    _ => format!("{path}.{name}"),
-                };
+                let mut at = path.clone();
+                at.push(name.clone());
                 let value = match &**name {
                     "value" => value.clone(),
                     "index" if struct_id == "enum_t" => value.clone(),
@@ -2476,7 +2488,7 @@ impl Member {
             }
         }
         let mut members = Vec::new();
-        walk(intro, String::new(), String::new(), &mut members);
+        walk(intro, Vec::new(), Vec::new(), &mut members);
         members
     }
 }
@@ -2535,12 +2547,12 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
 /// A write to assign, but for `over` of it.
 struct Assign<'a> {
     wrote: &'a Arc<Wrote>,
-    at: Place,
+    at: Place<'a>,
     over: BitSet,
 }
 
 impl<'a> Assign<'a> {
-    fn of(wrote: &'a Arc<Wrote>, over: BitSet, intro: &FieldDesc) -> Option<Self> {
+    fn of(wrote: &'a Arc<Wrote>, over: BitSet, intro: &'a FieldDesc) -> Option<Self> {
         let at = wrote.place(intro)?;
         Some(Self { wrote, at, over })
     }
@@ -3114,12 +3126,12 @@ enum QueuedPut {
 }
 
 impl QueuedPut {
-    /// What goes to the field at `path` of a target of type `intro`.
-    fn leaf(&self, intro: &FieldDesc, path: &str) -> Option<PutLeaf> {
+    /// What goes to the field at `at` of a target of type `intro`.
+    fn leaf(&self, intro: &FieldDesc, at: &Place<'_>) -> Option<PutLeaf> {
         match self {
             QueuedPut::Field(f) => Some(PutLeaf::Typed(f.clone())),
             QueuedPut::Forms(forms) => {
-                let value = forms.for_target(Some(target_shape(intro, path)))?;
+                let value = forms.for_target(Some(target_shape(intro, at)))?;
                 Some(PutLeaf::Typed(crate::epics_convert::epics_to_pv_field(
                     value,
                 )))
@@ -4616,10 +4628,22 @@ fn monitor_request(config: &PvaLinkConfig) -> Option<crate::pv_request::PvReques
 /// valueAlarm metadata.
 fn select_target<'v>(root: &'v PvField, field: &str) -> &'v PvField {
     if field.is_empty() {
-        root
-    } else {
-        extract_field(root, field)
+        return root;
     }
+    field_at(root, field).unwrap_or_else(|met| dotted_field(root, field).unwrap_or(met))
+}
+
+/// The field the text `field` means by a member whose own name holds a dot.
+#[cold]
+fn dotted_field<'v>(root: &'v PvField, field: &str) -> Option<&'v PvField> {
+    fn members(value: &PvField) -> Option<&[(String, PvField)]> {
+        value.deref_selected().members()
+    }
+    let pieces = [field];
+    let mut parts = TextParts::of(&pieces);
+    let head = parts.next()?;
+    member_of_text(members(root)?, head, parts, &members, &mut |_, _| ())
+        .map(PvField::deref_selected)
 }
 
 /// What a path that names no field selects.
@@ -4671,17 +4695,22 @@ fn select_link_value<'v>(root: &'v PvField, field: &str) -> &'v PvField {
 /// so a path that crosses an NTNDArray-style union resolves to the
 /// active member instead of stopping at the union.
 fn extract_field<'v>(root: &'v PvField, path: &str) -> &'v PvField {
+    field_at(root, path).unwrap_or_else(|met| met)
+}
+
+/// [`extract_field`], what it returns for a path that names no field an `Err`.
+fn field_at<'v>(root: &'v PvField, path: &str) -> Result<&'v PvField, &'v PvField> {
     if path.is_empty() {
-        return root.deref_selected();
+        return Ok(root.deref_selected());
     }
     let mut cursor = root;
     for segment in path.split('.') {
         cursor = match cursor.deref_selected() {
-            PvField::Structure(s) => s.get_field(segment).unwrap_or(&NULL_FIELD),
-            other => return other,
+            PvField::Structure(s) => s.get_field(segment).ok_or(&NULL_FIELD)?,
+            other => return Err(other),
         };
     }
-    cursor.deref_selected()
+    Ok(cursor.deref_selected())
 }
 
 fn scalar_as_f64(field: &PvField) -> Option<f64> {
@@ -4719,22 +4748,23 @@ fn scalar_value_to_f64(v: &ScalarValue) -> Option<f64> {
     })
 }
 
-/// The shape of the target field at `path`, an [`effective_typed_put_path`]
-/// of `intro`: [`link_shape_of`] of its value, but that an array is one at
-/// any length.
-fn target_shape(intro: &FieldDesc, path: &str) -> LinkShape {
-    let names: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-    let of_enum = match names.split_last() {
-        Some((&"index", parent)) => matches!(
-            field_desc_at_path(intro, parent),
-            Some(FieldDesc::Structure { struct_id, .. }) if struct_id == "enum_t"
-        ),
-        _ => false,
-    };
-    let (dbf_type, count) = match field_desc_at_path(intro, &names) {
-        _ if of_enum => (LinkDbfType::Enum, 1),
-        Some(FieldDesc::Scalar(t)) => (scalar_dbf_type(*t), 1),
-        Some(FieldDesc::ScalarArray(t)) => (scalar_dbf_type(*t), i64::MAX),
+/// The shape of the target field at `at` in `intro`: [`link_shape_of`] of its
+/// value, but that an array is one at any length.
+fn target_shape(intro: &FieldDesc, at: &Place<'_>) -> LinkShape {
+    fn is_state(desc: &FieldDesc, bit: usize) -> bool {
+        let FieldDesc::Structure { struct_id, fields } = desc else {
+            return false;
+        };
+        match member_with_bit(fields, bit) {
+            Some((at, 0)) => struct_id == "enum_t" && fields[at].0 == "index",
+            Some((at, bit)) => is_state(&fields[at].1, bit),
+            None => false,
+        }
+    }
+    let (dbf_type, count) = match at.desc {
+        _ if is_state(intro, at.bits.start) => (LinkDbfType::Enum, 1),
+        FieldDesc::Scalar(t) => (scalar_dbf_type(*t), 1),
+        FieldDesc::ScalarArray(t) => (scalar_dbf_type(*t), i64::MAX),
         _ => (LinkDbfType::Long, 1),
     };
     LinkShape {

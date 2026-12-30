@@ -30,7 +30,7 @@ use std::sync::Arc;
 use epics_base_rs::types::PvString;
 
 use crate::proto::BitSet;
-use crate::pvdata::field::{Members, TextParts, member_of_text};
+use crate::pvdata::field::{TextParts, member_of_text};
 use crate::pvdata::value_check::{Pairing, structure_matches};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, StructFields, UnionItem, VariantValue,
@@ -855,12 +855,16 @@ fn struct_fields(dcur: Option<&FieldDesc>) -> Option<&StructFields> {
 /// The member names `run` holds: those of the type `dcur` of `s`, or, where
 /// the type is not known, those `s` itself has.
 fn names_in<'p>(run: &'p str, dcur: Option<&FieldDesc>, s: &PvStructure) -> Option<Vec<&'p str>> {
-    fn among<'p, N: Members>(run: &'p str, fields: &[(String, N)]) -> Option<Vec<&'p str>> {
+    fn among<'p, 'a, N>(
+        run: &'p str,
+        fields: &'a [(String, N)],
+        members: &impl Fn(&'a N) -> Option<&'a [(String, N)]>,
+    ) -> Option<Vec<&'p str>> {
         let mut names = Vec::new();
         let mut left = run;
         let run = [run];
         let mut parts = TextParts::of(&run);
-        member_of_text(fields, parts.next()?, parts, &mut |fields, at| {
+        member_of_text(fields, parts.next()?, parts, members, &mut |fields, at| {
             let (outer, name) = left.split_at(left.len() - fields[at].0.len());
             names.push(name);
             left = outer.strip_suffix('.').unwrap_or(outer);
@@ -868,8 +872,8 @@ fn names_in<'p>(run: &'p str, dcur: Option<&FieldDesc>, s: &PvStructure) -> Opti
         names.reverse();
         Some(names)
     }
-    let typed = struct_fields(dcur).and_then(|fields| among(run, fields));
-    typed.or_else(|| among(run, &s.fields))
+    let typed = struct_fields(dcur).and_then(|fields| among(run, fields, &FieldDesc::members));
+    typed.or_else(|| among(run, &s.fields, &PvField::members))
 }
 
 /// Mutable union dereference / selection — pvxs `traverse(modify=true)`

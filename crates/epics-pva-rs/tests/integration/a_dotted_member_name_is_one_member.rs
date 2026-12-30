@@ -4,13 +4,16 @@
 #![cfg(feature = "client")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::runtime::sync::mpsc;
-use epics_base_rs::runtime::task::timeout;
+use epics_base_rs::runtime::task::{sleep, timeout};
+use epics_base_rs::server::database::LinkSerial;
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask, PutLeaf};
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
+use epics_pva_rs::pvalink::{LinkDirection, PvaLink, PvaLinkConfig};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, Value};
 use epics_pva_rs::server_native::{SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
@@ -254,5 +257,59 @@ async fn a_post_beside_its_other_spelling_marks_the_one_posted() {
                 assert_eq!(read.marked, Some(bits(&[bit])), "{driver:?}");
             }
         }
+    }
+}
+
+async fn link(scene: &Scene, field: &str, direction: LinkDirection) -> Arc<PvaLink> {
+    let config = PvaLinkConfig {
+        field: field.into(),
+        ..PvaLinkConfig::defaults_for(PV, direction)
+    };
+    let link = PvaLink::open(config, scene.client.clone()).await;
+    let link = Arc::new(link.expect("link"));
+    let connected = async {
+        while !link.is_connected() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(FACT_BUDGET, connected).await.expect("connected");
+    link
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_input_link_reads_it() {
+    let scene = serve(Driver::Blocking, &table(), &rows(1, 2, 3));
+    let link = link(&scene, "value.X:Y.VAL", LinkDirection::Inp).await;
+    assert_eq!(link.read().await.expect("read"), int(1));
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_output_link_writes_it() {
+    let scene = serve(Driver::Blocking, &table(), &rows(1, 2, 3));
+    let out = link(&scene, "value.X:Y.VAL", LinkDirection::Out).await;
+    let put = out.write_with_block(LinkSerial::new(), "7", true).await;
+    put.expect("scalar");
+    assert_eq!(scene.holds(), rows(7, 2, 3));
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_output_link_writes_a_structure_that_has_it() {
+    let scene = serve(Driver::Blocking, &table(), &rows(1, 2, 3));
+    let out = link(&scene, "", LinkDirection::Out).await;
+    let columns = val([("X:Y.VAL", int(8)), ("n", int(9))]);
+    let put = out.write_pv_field_with_block(LinkSerial::new(), &columns, true);
+    put.await.expect("structure");
+    assert_eq!(scene.holds(), rows(8, 9, 3));
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_output_link_beside_its_other_spelling_writes_both() {
+    for (desc, _, value) in both_spellings() {
+        let scene = serve(Driver::Blocking, &desc, &value(1, 2));
+        let out = link(&scene, "", LinkDirection::Out).await;
+        let whole = value(7, 8);
+        let put = out.write_pv_field_with_block(LinkSerial::new(), &whole, true);
+        put.await.expect("structure");
+        assert_eq!(scene.holds(), value(7, 8));
     }
 }

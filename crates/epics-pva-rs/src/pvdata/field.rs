@@ -125,13 +125,9 @@ impl IntoIterator for StructFields {
     }
 }
 
-/// A type or a value whose members have names.
-pub(crate) trait Members: Sized {
-    fn members(&self) -> Option<&[(String, Self)]>;
-}
-
-impl Members for FieldDesc {
-    fn members(&self) -> Option<&[(String, Self)]> {
+impl FieldDesc {
+    /// A structure's.
+    pub(crate) fn members(&self) -> Option<&[(String, Self)]> {
         match self {
             FieldDesc::Structure { fields, .. } => Some(fields),
             _ => None,
@@ -139,8 +135,9 @@ impl Members for FieldDesc {
     }
 }
 
-impl Members for PvField {
-    fn members(&self) -> Option<&[(String, Self)]> {
+impl PvField {
+    /// A structure's.
+    pub(crate) fn members(&self) -> Option<&[(String, Self)]> {
         match self {
             PvField::Structure(s) => Some(&s.fields),
             _ => None,
@@ -206,19 +203,20 @@ impl<'p> Iterator for TextParts<'p> {
 
 /// The member of `fields` that text with the parts `head` and `rest` means. A
 /// name may hold dots itself, so each is tried on as few parts as it can take,
-/// then on more. `on` gets every list of members passed and the position taken
-/// in it, the innermost first.
-pub(crate) fn member_of_text<'a, N: Members>(
+/// then on more. `members` gives those of a member; `on` gets every list of
+/// them passed and the position taken in it, the innermost first.
+pub(crate) fn member_of_text<'a, N>(
     fields: &'a [(String, N)],
     head: &str,
     rest: TextParts<'_>,
+    members: &impl Fn(&'a N) -> Option<&'a [(String, N)]>,
     on: &mut impl FnMut(&'a [(String, N)], usize),
 ) -> Option<&'a N> {
     let mut enter = |at: usize, mut rest: TextParts<'_>| {
         let child = &fields[at].1;
         let found = match rest.next() {
             None => child,
-            Some(head) => member_of_text(child.members()?, head, rest, on)?,
+            Some(head) => member_of_text(members(child)?, head, rest, members, on)?,
         };
         on(fields, at);
         Some(found)
@@ -332,7 +330,8 @@ impl FieldDesc {
             return Some((0, self));
         };
         let mut bit = 0;
-        let desc = member_of_text(self.members()?, head, parts, &mut |fields, at| {
+        let members = &FieldDesc::members;
+        let desc = member_of_text(members(self)?, head, parts, members, &mut |fields, at| {
             bit += member_bit(fields, at);
             on(fields, at);
         })?;

@@ -1941,7 +1941,7 @@ pub async fn op_put_value_field_with_request(
 /// it (`pvalink_channel.cpp:138-154`), and the names it is below that path: a
 /// structure with a `value` sub-field drills into it, and an `enum_t` there
 /// drills into its `index`.
-fn typed_put_target<'a>(
+pub(crate) fn typed_put_target<'a>(
     intro: &'a FieldDesc,
     field_path: &str,
 ) -> PvaResult<((usize, &'a FieldDesc), Vec<&'static str>)> {
@@ -2585,12 +2585,15 @@ impl PutOp {
         (self.present.as_ref()).map_or_else(BitSet::new, |(_, marks)| marks.clone())
     }
 
-    /// Assign `leaf` to the field at `path` of the readback, or of an empty
-    /// delta with no readback, for [`Self::send_present_now`]: the bits it
-    /// assigned, none for an empty array into a scalar field. An `Err`
-    /// leaves the op as it was, to take the next.
-    pub(crate) fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
-        let target = put_target(&self.intro, &[path])?;
+    /// Assign `leaf` to the field `target`, its bit and type, of the readback,
+    /// or of an empty delta with no readback, for [`Self::send_present_now`]:
+    /// the bits it assigned, none for an empty array into a scalar field. An
+    /// `Err` leaves the op as it was, to take the next.
+    pub(crate) fn assign(
+        &mut self,
+        target: (usize, &FieldDesc),
+        leaf: &PutLeaf,
+    ) -> PvaResult<BitSet> {
         let (value, _) =
             (self.present).get_or_insert_with(|| (delta_root(&self.intro), BitSet::new()));
         let mut assigned = BitSet::new();
@@ -2598,15 +2601,11 @@ impl PutOp {
         Ok(assigned)
     }
 
-    /// Whether the readback has at `path` what [`Self::assign`] would make of
-    /// `leaf` there.
-    pub(crate) fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
-        let (Some((present, _)), Ok((bit, desc))) =
-            (&self.present, put_target(&self.intro, &[path]))
-        else {
-            return false;
-        };
-        let Some(cur) = field_at_bit(present, &self.intro, bit) else {
+    /// Whether the readback has in the field `target` what [`Self::assign`]
+    /// would make of `leaf` there.
+    pub(crate) fn holds(&self, (bit, desc): (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        let present = self.present.as_ref();
+        let Some(cur) = present.and_then(|(held, _)| field_at_bit(held, &self.intro, bit)) else {
             return false;
         };
         // Another put or a record writing to the channel may wait for this: an
@@ -6337,7 +6336,10 @@ fn one_of_its_name<T>(fields: &[(String, T)], at: usize) -> PvaResult<usize> {
 
 /// The bit and shape of the field a PUT names by dotted `path`, in one piece
 /// or more.
-fn put_target<'a>(intro: &'a FieldDesc, path: &[&str]) -> PvaResult<(usize, &'a FieldDesc)> {
+pub(crate) fn put_target<'a>(
+    intro: &'a FieldDesc,
+    path: &[&str],
+) -> PvaResult<(usize, &'a FieldDesc)> {
     let mut one = Ok(0);
     let target = intro.member_of_text(path, |fields, at| {
         if let Err(e) = one_of_its_name(fields, at) {
@@ -6349,23 +6351,6 @@ fn put_target<'a>(intro: &'a FieldDesc, path: &[&str]) -> PvaResult<(usize, &'a 
         PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
     })?;
     one.map(|_| target)
-}
-
-/// The descriptor at a dotted field path inside `desc`, or `None` when a
-/// segment is missing or a non-structure is traversed. The descriptor
-/// twin of [`value_at_path`].
-pub(crate) fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
-    match parts.split_first() {
-        None => Some(desc),
-        Some((head, tail)) => {
-            if let FieldDesc::Structure { fields, .. } = desc {
-                let child = fields.iter().find(|(n, _)| n == head).map(|(_, d)| d)?;
-                field_desc_at_path(child, tail)
-            } else {
-                None
-            }
-        }
-    }
 }
 
 /// One JSON scalar into a field of type `st`: its text, as [`parse_to_pod`]
@@ -9632,7 +9617,7 @@ mod tests {
             let mut bits = BitSet::new();
             for (path, leaf) in assignments {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-                let desc = field_desc_at_path(intro, &parts).unwrap();
+                let (_, desc) = intro.member_of_text(&parts, |_, _| ()).unwrap();
                 if let Some(pv) = leaf_into_field(desc, None, leaf, 0, &mut BitSet::new()).unwrap()
                 {
                     let mut slot = &mut value;

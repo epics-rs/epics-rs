@@ -208,6 +208,10 @@ impl Rig {
     }
 
     async fn polled(port: &str, fields: &str, moving: Duration, idle: Duration) -> Self {
+        Self::served(port, &motor("AW:m", port, 0, fields), moving, idle).await
+    }
+
+    async fn served(port: &str, motors: &str, moving: Duration, idle: Duration) -> Self {
         register_controller_port(&open_owner(), port, 2, ()).unwrap();
         let axis = Axis::default();
         let beside = Axis::default();
@@ -217,19 +221,17 @@ impl Rig {
             let user = TraceUser::Asyn { port, addr };
             controller.axis(Arc::new(Mutex::new(axis.clone())), user)
         };
-        let handle = add(&axis, 0).axis;
-        let asks = add(&beside, 1).poll_cmd_tx;
+        let (first, second) = (add(&axis, 0), add(&beside, 1));
+        let asks = second.poll_cmd_tx;
         controller.build(moving, idle, 0).start();
         startup_pass_ended().await;
-        register_axis(handle).unwrap();
+        register_axis(first.axis).unwrap();
+        register_axis(second.axis).unwrap();
         let text = format!(
             r#"record(ao, "AW:goal") {{ field(VAL, "0") }}
             record(calc, "AW:passes") {{ field(CALC, "VAL+1") }}
             record(calcout, "AW:behind") {{ field(INPA, "AW:goal") field(CALC, "A") }}
-            record(motor, "AW:m") {{ field(DTYP, "asynMotor") field(OUT, "@asyn({port},0)")
-                field(MRES, "1") field(VELO, "10") field(HVEL, "10") field(ACCL, "1")
-                field(DHLM, "100") field(DLLM, "-100")
-                field(SDIS, "AW:passes PP") field(DISV, "-1") {fields} }}"#
+            {motors}"#
         );
         let (name, factory) = motor_rs::motor_record_factory();
         let (db, _) = IocBuilder::new()
@@ -481,6 +483,15 @@ enum Step {
 use Step::{Order, Pass, Source};
 
 const DOL: &str = "AW:goal";
+
+fn motor(name: &str, port: &str, addr: i32, fields: &str) -> String {
+    format!(
+        r#"record(motor, "{name}") {{ field(DTYP, "asynMotor") field(OUT, "@asyn({port},{addr})")
+            field(MRES, "1") field(VELO, "10") field(HVEL, "10") field(ACCL, "1")
+            field(DHLM, "100") field(DLLM, "-100")
+            field(SDIS, "AW:passes PP") field(DISV, "-1") {fields} }}"#
+    )
+}
 
 fn fields(dol: Option<&str>, retries: u32) -> String {
     let dol = dol.map_or(String::new(), |dol| {
@@ -830,6 +841,37 @@ async fn a_motion_found_by_a_single_poll_is_polled_to_its_end() {
                 rig.pass().await;
             }
             rig.ends(&case, 30.0).await;
+        }
+    }
+}
+
+/// The motion of any axis keeps the poller going, not the first one's alone.
+#[epics_base_rs::epics_test]
+async fn a_motion_found_beside_another_axis_is_polled_to_its_end() {
+    for idle in [Duration::ZERO, Duration::from_secs(3600)] {
+        for (first, stray) in [(0.0, 15.0), (10.0, 40.0), (40.0, 10.0)] {
+            let case = format!("idle {idle:?}, first {first}, beside {stray}");
+            let port = format!("AWBESIDE{idle:?}F{first}");
+            let motors = motor("AW:m", &port, 0, "") + &motor("AW:n", &port, 1, "");
+            let rig = Rig::served(&port, &motors, PERIOD, idle).await;
+            rig.pass().await;
+            rig.axis.stage().stride = 1.0;
+            rig.val(first).await;
+            {
+                let mut beside = rig.beside.stage();
+                (beside.stride, beside.target) = (1.0, Some(stray));
+            }
+            rig.db
+                .put_record_field_from_ca_no_notify("AW:n", "STUP", EpicsValue::Short(1))
+                .await
+                .unwrap();
+            for (record, at) in [("AW:m", first), ("AW:n", stray)] {
+                let shown =
+                    || ["DMOV", "RBV"].map(|f| rig.db.get_pv(format!("{record}.{f}")).unwrap());
+                let there = || shown() == [EpicsValue::Short(1), EpicsValue::Double(at)];
+                assert!(wait_until(there).await, "{case}: {record} {:?}", shown());
+            }
+            assert_eq!(rig.polls_of(async {}).await, 0, "{case}: polled at rest");
         }
     }
 }

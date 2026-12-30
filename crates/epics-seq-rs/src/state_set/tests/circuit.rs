@@ -365,16 +365,30 @@ fn a_waiting_put_holds_up_its_state_set_only() {
 fn a_given_up_circuit_refuses_the_puts_after_it_at_once() {
     const CONN_TMO: Duration = Duration::from_secs(1);
     const PUTS: u32 = 20;
+    const WIDE: u16 = 2000;
     with_circuit_env(&[("EPICS_CA_CONN_TMO", "1")], async |circuit| {
         let s = ss(&circuit.prog, 0);
         assert_eq!(s.pv_assign(M, "q"), PvStat::Ok);
         until("connect", || s.pv_connected(M));
+        circuit.server.array("A", WIDE);
+        let (filler, _connections) = connected(&circuit.prog.pv_sys, "A");
         let _stall = circuit.server.stall('P');
+        // A few hundred of these fill the circuit. Of the program's own it
+        // takes thousands, and one given up between two of them leaves no put
+        // to report: the next finds its channel gone.
+        let (full, filled) = channel();
+        let fill = move || {
+            let wide = EpicsValue::DoubleArray(vec![1.0; WIDE.into()].into());
+            let put = || filler.put_no_block(PvType::Double, WIDE.into(), wide.clone());
+            while put() == PvStat::Ok {}
+            full.send(()).unwrap();
+        };
         let action = circuit.prog.clone();
         let (tx, done) = channel();
         spawn(move || {
             let s = ss(&action, 0);
             let errlog = ErrlogCapture::start();
+            spawn(fill);
             let given_up = Puts::default().make(|| s.pv_put(W, CompType::Default));
             let lines = errlog.finish();
             let refused = Instant::now();
@@ -384,6 +398,7 @@ fn a_given_up_circuit_refuses_the_puts_after_it_at_once() {
             tx.send((given_up, lines, after, refused, other)).unwrap();
         });
         let (given_up, lines, after, refused, other) = done.recv_timeout(FACT_BUDGET).unwrap();
+        filled.recv_timeout(FACT_BUDGET).unwrap();
         assert_eq!(given_up, PvStat::Disconn);
         let line = "pvPut(var w, pv P): pvVarPutNoBlock() failure: Virtual circuit disconnect";
         let told = lines.iter().filter(|l| l.contains(line)).count();

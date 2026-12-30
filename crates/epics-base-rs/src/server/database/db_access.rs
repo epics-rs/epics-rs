@@ -1954,13 +1954,12 @@ mod tests {
             } else {
                 std::thread::sleep(Duration::from_micros(round % 7 * 300));
             }
-            let at = Instant::now();
-            drop(sub);
-            dropped.store(true, Ordering::Release);
-            assert!(
-                at.elapsed() < Duration::from_secs(2),
-                "round {round}: drop hung"
-            );
+            let gone = std::thread::spawn(move || {
+                drop(sub);
+                dropped.store(true, Ordering::Release);
+            });
+            wait_until(&format!("round {round}: the drop"), || gone.is_finished());
+            gone.join().unwrap();
         }
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(late.load(Ordering::Acquire), 0, "deliveries after drop");

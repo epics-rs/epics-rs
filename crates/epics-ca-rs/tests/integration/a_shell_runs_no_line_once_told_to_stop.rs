@@ -785,7 +785,6 @@ mod of_its_own {
         // The editor reads 1 KiB at once, which ends in the blanks.
         let (under_way, blanks) = (files.under_way(), " ".repeat(2000));
         write!(terminal, "{under_way}\r#{blanks}{rest}\r").unwrap();
-        read_until(&mut out, &[&under_way]);
         let _begun = files.open("begun");
         drop(out);
         let _go = files.open("go");

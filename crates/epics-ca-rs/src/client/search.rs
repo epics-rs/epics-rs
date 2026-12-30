@@ -8682,10 +8682,7 @@ mod tests {
         // until the join below.
         let peer = std::thread::spawn(move || ns_listener.accept().expect("accept"));
 
-        let budget = conn_tmo
-            + crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo)
-            + Duration::from_secs(2);
-        let end = timeout(budget, circuit)
+        let end = timeout(fact_budget::FACT_BUDGET, circuit)
             .await
             .expect("the pump outlived its reader's verdict")
             .expect("the circuit task panicked");

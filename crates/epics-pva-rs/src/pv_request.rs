@@ -251,53 +251,43 @@ fn mask_from_selector_fields(
         return Ok(select_all_bits(value_desc));
     }
 
-    // Flatten the selector into dotted entries, mirroring the request
-    // side's `mlookup` (nested children contribute "parent.child" keys;
-    // propagation descends structures only, type.cpp:274).
-    fn flatten<'a>(
-        prefix: &str,
+    // One entry of the request's `mlookup` a structure child, its key the
+    // names in `path` joined (propagation descends structures only,
+    // type.cpp:274): whether any is a field of `value_desc`.
+    fn select<'a>(
+        value_desc: &FieldDesc,
+        path: &mut Vec<&'a str>,
         fields: &'a [(String, FieldDesc)],
-        out: &mut Vec<(String, &'a FieldDesc)>,
-    ) {
+        mask: &mut crate::proto::BitSet,
+    ) -> bool {
+        let mut matched = false;
         for (name, child) in fields {
+            let FieldDesc::Structure { fields: sub, .. } = child else {
+                continue;
+            };
             if name.is_empty() {
                 continue;
             }
-            if let FieldDesc::Structure { fields: sub, .. } = child {
-                let path = if prefix.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{prefix}.{name}")
-                };
-                flatten(&path, sub, out);
-                out.push((path, child));
-            }
-        }
-    }
-    let mut entries: Vec<(String, &FieldDesc)> = Vec::new();
-    flatten("", selector_fields, &mut entries);
-
-    let mut mask = crate::proto::BitSet::new();
-    let mut any_matched = false;
-    for (path, req_child) in &entries {
-        let Some((start, end)) = value_desc.bit_span_for_path(path) else {
+            path.push(name);
+            matched |= select(value_desc, path, sub, mask);
             // Request of a non-existent field — silently skipped
             // (pvrequest.cpp:48-50).
-            continue;
-        };
-        any_matched = true;
-        mask.set(start);
-        // No sub-selectors → implicit select of the entire sub-tree
-        // (pvrequest.cpp:41-46). For a leaf the span is the single bit.
-        let leaf_selector =
-            matches!(req_child, FieldDesc::Structure { fields, .. } if fields.is_empty());
-        if leaf_selector {
-            for bit in start..end {
-                mask.set(bit);
+            if let Some((start, desc)) = value_desc.member_of_text(path, |_, _| ()) {
+                matched = true;
+                mask.set(start);
+                // No sub-selectors → implicit select of the entire sub-tree
+                // (pvrequest.cpp:41-46). For a leaf the span is the single bit.
+                if sub.is_empty() {
+                    (start..start + desc.total_bits()).for_each(|bit| mask.set(bit));
+                }
             }
+            path.pop();
         }
+        matched
     }
 
+    let mut mask = crate::proto::BitSet::new();
+    let any_matched = select(value_desc, &mut Vec::new(), selector_fields, &mut mask);
     if !any_matched {
         return Err(RequestMaskError::EmptyMask);
     }

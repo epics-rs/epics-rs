@@ -183,6 +183,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_dotted_member_name_passes_the_gateway.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_gateway_monitor_waits_for_a_late_upstream.rs",
     ),
     (

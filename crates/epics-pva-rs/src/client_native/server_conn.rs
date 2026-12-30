@@ -460,6 +460,12 @@ impl CircuitWrite for Progress<DynWrite> {
         self.written.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
+
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let n = self.inner.try_write_vectored(bufs)?;
+        self.written.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
@@ -548,8 +554,15 @@ struct Outgoing {
     /// Taken only by [`Outbox::retire`], which shuts the outbox with it.
     writer: Option<Box<dyn CircuitWrite>>,
     queue: Queue,
-    /// Frames sent while the reader routes one read; see [`Outbox::hold`].
-    held: Option<Vec<Vec<u8>>>,
+    /// Frames sent while a [`Held`] or a [`Gathered`] stands.
+    held: Option<HeldFrames>,
+}
+
+#[derive(Default)]
+struct HeldFrames {
+    frames: Vec<Vec<u8>>,
+    /// How many of the two stand: the last to be released sends the frames.
+    holds: usize,
 }
 
 /// What became of a frame put to an [`Outgoing`].
@@ -566,7 +579,7 @@ impl Outgoing {
     /// Puts `frame` to an open outbox.
     fn put(&mut self, frame: Vec<u8>, bytes_tx: &AtomicU64) -> Put {
         if let Some(held) = &mut self.held {
-            held.push(frame);
+            held.frames.push(frame);
             return Put::Sent;
         }
         let writer = match (&mut self.queue, self.writer.as_mut()) {
@@ -594,6 +607,42 @@ impl Outgoing {
         };
         Put::Wake
     }
+
+    /// Puts `frames`, in order, to an open outbox nobody holds: what the
+    /// socket takes at once goes out in as few writes as it takes.
+    fn put_all(&mut self, frames: Vec<Vec<u8>>, bytes_tx: &AtomicU64) -> Put {
+        let mut frames = VecDeque::from(frames);
+        let writer = match (&mut self.queue, self.writer.as_mut()) {
+            (
+                Queue::Draining {
+                    frames: waiting, ..
+                },
+                _,
+            ) => {
+                waiting.append(&mut frames);
+                return Put::Sent;
+            }
+            (Queue::Idle, Some(writer)) => writer,
+            (Queue::Idle, None) => return Put::Failed,
+        };
+        let mut head = 0;
+        while !frames.is_empty() {
+            match writer.try_write_vectored(&front_slices(&frames, head)) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
+                    advance(&mut frames, &mut head, n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return Put::Failed,
+            }
+        }
+        if frames.is_empty() {
+            return Put::Sent;
+        }
+        self.queue = Queue::Draining { frames, head };
+        Put::Wake
+    }
 }
 
 enum Queue {
@@ -609,6 +658,28 @@ enum Queue {
 
 /// At most this many frames go into one vectored write.
 const DRAIN_SLICES: usize = 64;
+
+/// The first of `frames`, from byte `head`, for one vectored write.
+fn front_slices(frames: &VecDeque<Vec<u8>>, head: usize) -> Vec<std::io::IoSlice<'_>> {
+    let slices = frames.iter().take(DRAIN_SLICES).enumerate();
+    slices
+        .map(|(i, f)| std::io::IoSlice::new(if i == 0 { &f[head..] } else { f }))
+        .collect()
+}
+
+/// Takes the next `n` bytes, which are written, off `frames`.
+fn advance(frames: &mut VecDeque<Vec<u8>>, head: &mut usize, mut n: usize) {
+    while let Some(front) = frames.front() {
+        let left = front.len() - *head;
+        if n < left {
+            *head += n;
+            return;
+        }
+        n -= left;
+        *head = 0;
+        frames.pop_front();
+    }
+}
 
 impl Outbox {
     fn new(writer: Box<dyn CircuitWrite>, bytes_tx: Arc<AtomicU64>) -> Self {
@@ -653,29 +724,43 @@ impl Outbox {
     /// Holds every frame sent until [`Held::release`], so what routing one
     /// read sends goes out once the read is routed or, should routing it end
     /// the circuit, never: pvxs's output waits in the bufferevent while
-    /// `bevRead` routes, and goes with it (clientconn.cpp:183-184). Frames
-    /// held and not released go with [`Self::close`].
+    /// `bevRead` routes, and goes with it (clientconn.cpp:183-184).
     fn hold(&self) -> Held<'_> {
-        self.state.lock().held.get_or_insert_with(Vec::new);
+        self.begin_hold();
         Held(self)
+    }
+
+    /// Holds every frame sent until the guard drops, for one write.
+    fn gather(&self) -> Gathered<'_> {
+        self.begin_hold();
+        Gathered(self)
+    }
+
+    fn begin_hold(&self) {
+        self.state.lock().held.get_or_insert_default().holds += 1;
     }
 
     fn release(&self) {
         let mut out = self.state.lock();
-        let Some(frames) = out.held.take() else {
+        let Some(held) = &mut out.held else {
             return;
         };
-        let mut wake = false;
-        for frame in frames {
-            match out.put(frame, &self.bytes_tx) {
-                Put::Sent => {}
-                Put::Wake => wake = true,
-                Put::Failed => return self.shut(out),
-            }
+        held.holds -= 1;
+        if held.holds > 0 {
+            return;
         }
-        drop(out);
-        if wake {
-            self.kick.notify_one();
+        let frames = std::mem::take(&mut held.frames);
+        out.held = None;
+        if frames.is_empty() {
+            return;
+        }
+        match out.put_all(frames, &self.bytes_tx) {
+            Put::Sent => {}
+            Put::Wake => {
+                drop(out);
+                self.kick.notify_one();
+            }
+            Put::Failed => self.shut(out),
         }
     }
 
@@ -698,27 +783,13 @@ impl Outbox {
                 *queue = Queue::Idle;
                 return Poll::Ready(Ok(()));
             }
-            let slices: Vec<std::io::IoSlice<'_>> = frames
-                .iter()
-                .take(DRAIN_SLICES)
-                .enumerate()
-                .map(|(i, f)| std::io::IoSlice::new(if i == 0 { &f[*head..] } else { f }))
-                .collect();
-            let mut n = ready!(std::pin::Pin::new(&mut **writer).poll_write_vectored(cx, &slices))?;
+            let slices = front_slices(frames, *head);
+            let n = ready!(std::pin::Pin::new(&mut **writer).poll_write_vectored(cx, &slices))?;
             if n == 0 {
                 return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
             }
             self.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
-            while let Some(front) = frames.front() {
-                let left = front.len() - *head;
-                if n < left {
-                    *head += n;
-                    break;
-                }
-                n -= left;
-                *head = 0;
-                frames.pop_front();
-            }
+            advance(frames, head, n);
         }
     }
 
@@ -749,12 +820,31 @@ impl Outbox {
     }
 }
 
-/// An [`Outbox::hold`], which only its release ends.
+/// An [`Outbox::hold`]. Dropped without its release it closes the circuit, so
+/// no way out of the routing leaves one that sends nothing.
 #[must_use = "held frames go out only on release"]
 struct Held<'a>(&'a Outbox);
 
 impl Held<'_> {
     fn release(self) {
+        self.0.release();
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// An [`Outbox::gather`], whose frames go out as it drops, by whatever way
+/// out: they and what other threads send wait for nothing else.
+#[must_use = "the frames go out as it drops"]
+struct Gathered<'a>(&'a Outbox);
+
+impl Drop for Gathered<'_> {
+    fn drop(&mut self) {
         self.0.release();
     }
 }
@@ -2832,9 +2922,14 @@ impl Circuit {
         }
     }
 
-    /// Sends what no open place holds back any longer.
+    /// Sends what no open place holds back any longer, in one write where it
+    /// is more than one frame.
     fn send_made(&self, turns: &mut Turns) {
+        let mut gathered = None;
         while let Some((op, made)) = turns.pop_made() {
+            if gathered.is_none() && (made.destroy.is_some() || turns.has_made()) {
+                gathered = Some(self.outbox.gather());
+            }
             let Some(op) = op else {
                 let _ = self.send_sync(made.frame);
                 continue;
@@ -3998,6 +4093,8 @@ pub(crate) mod tests {
     struct Gate {
         wire: Wire,
         room: Arc<std::sync::atomic::AtomicUsize>,
+        /// How often a sender wrote.
+        writes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Gate {
@@ -4044,7 +4141,18 @@ pub(crate) mod tests {
         }
 
         fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
             self.take(buf)
+        }
+
+        fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.take(
+                &bufs
+                    .iter()
+                    .flat_map(|b| b.iter().copied())
+                    .collect::<Vec<_>>(),
+            )
         }
     }
 
@@ -4055,8 +4163,22 @@ pub(crate) mod tests {
         let gate = Gate {
             wire: wire.clone(),
             room: room.clone(),
+            writes: Arc::default(),
         };
         (Outbox::new(Box::new(gate), Arc::default()), wire, room)
+    }
+
+    /// An outbox with room for all, and how often it wrote.
+    fn counted() -> (Outbox, Wire, Arc<std::sync::atomic::AtomicUsize>) {
+        let wire = Wire::default();
+        let writes = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let gate = Gate {
+            wire: wire.clone(),
+            room: Arc::new(usize::MAX.into()),
+            writes: writes.clone(),
+        };
+        let outbox = Outbox::new(Box::new(gate), Arc::default());
+        (outbox, wire, writes)
     }
 
     fn drain(outbox: &Outbox) -> std::task::Poll<std::io::Result<()>> {
@@ -4135,10 +4257,198 @@ pub(crate) mod tests {
         held.release();
         assert_eq!(wire.take(), b"during");
 
-        let _faulted = outbox.hold();
+        let faulted = outbox.hold();
         assert!(outbox.send(b"lost".to_vec()));
-        outbox.close();
+        drop(faulted);
+        assert!(!outbox.is_open());
         assert!(wire.take().is_empty());
+    }
+
+    /// Frames held go out in one write per [`DRAIN_SLICES`] of them.
+    #[test]
+    fn held_frames_go_out_in_one_write() {
+        for (frames, writes) in [(0, 0), (1, 1), (64, 1), (65, 2)] {
+            let (outbox, wire, wrote) = counted();
+            let held = outbox.hold();
+            let sent: Vec<u8> = (0..frames).flat_map(|i| [i, i]).collect();
+            for frame in sent.chunks(2) {
+                assert!(outbox.send(frame.to_vec()));
+            }
+            held.release();
+            assert_eq!(wire.take(), sent);
+            assert_eq!(wrote.load(Ordering::SeqCst), writes, "{frames} frames");
+        }
+    }
+
+    /// Of held frames the socket takes `room` bytes, wherever that ends in
+    /// them: the rest, and a frame sent after, wait in order for the writer
+    /// task, which is woken once.
+    #[test]
+    fn held_frames_a_socket_takes_part_of_keep_their_order() {
+        let frames: [&[u8]; 4] = [b"AAA", b"B", b"CCCC", b"DD"];
+        let all = frames.concat();
+        for room in 0..=all.len() {
+            let (outbox, wire, gate) = gated(room);
+            let held = outbox.hold();
+            for frame in frames {
+                assert!(outbox.send(frame.to_vec()));
+            }
+            held.release();
+            assert_eq!(wire.take(), all[..room]);
+            let woken = std::pin::pin!(outbox.kick.notified())
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert_eq!(woken.is_ready(), room < all.len(), "{room}");
+            gate.store(usize::MAX, Ordering::SeqCst);
+            assert!(outbox.send(b"after".to_vec()));
+            assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+            assert_eq!(wire.take(), [&all[room..], b"after"].concat(), "{room}");
+        }
+    }
+
+    /// What is gathered while a read is routed waits for the read, and what
+    /// the read sends while another thread gathers waits for that.
+    #[test]
+    fn the_last_of_two_holds_sends_the_frames_of_both() {
+        for read_ends_first in [false, true] {
+            let (outbox, wire, _) = gated(usize::MAX);
+            let read = outbox.hold();
+            assert!(outbox.send(b"A".to_vec()));
+            let gathered = outbox.gather();
+            assert!(outbox.send(b"B".to_vec()));
+            let (first, last): (Box<dyn FnOnce()>, Box<dyn FnOnce()>) =
+                (Box::new(|| read.release()), Box::new(|| drop(gathered)));
+            let (first, last) = if read_ends_first {
+                (first, last)
+            } else {
+                (last, first)
+            };
+            first();
+            assert!(wire.take().is_empty());
+            assert!(outbox.send(b"C".to_vec()));
+            last();
+            assert_eq!(wire.take(), b"ABC");
+        }
+    }
+
+    /// A read that ends the circuit takes what was gathered meanwhile with it.
+    #[test]
+    fn a_fault_in_a_read_drops_what_was_gathered() {
+        let (outbox, wire, _) = gated(usize::MAX);
+        let read = outbox.hold();
+        let gathered = outbox.gather();
+        assert!(outbox.send(b"lost".to_vec()));
+        drop(read);
+        assert!(!outbox.send(b"after".to_vec()));
+        drop(gathered);
+        assert!(!outbox.is_open());
+        assert!(wire.take().is_empty());
+    }
+
+    /// However a sender leaves while it gathers, its frames go out, and so
+    /// does what is sent after.
+    #[test]
+    fn every_way_out_of_a_gathering_sends_what_it_gathered() {
+        let (outbox, wire, _) = gated(usize::MAX);
+        let left_early = |early: bool| {
+            let _gathered = outbox.gather();
+            assert!(outbox.send(b"A".to_vec()));
+            if early {
+                return;
+            }
+            panic!("by design");
+        };
+        for early in [true, false] {
+            let left = std::panic::AssertUnwindSafe(|| left_early(early));
+            assert_eq!(std::panic::catch_unwind(left).is_ok(), early);
+            assert_eq!(wire.take(), b"A");
+            assert!(outbox.send(b"B".to_vec()));
+            assert_eq!(wire.take(), b"B");
+        }
+    }
+
+    /// Several requests behind an open place, or one with its DESTROY.
+    #[test]
+    fn requests_an_open_place_held_back_go_out_in_one_write() {
+        const SID: u32 = 1;
+        let op = |ioid| Op { ioid, sid: SID };
+        for (last, destroy, sent) in [(2, false, 1), (2, true, 2), (4, false, 3)] {
+            let (outbox, wire, writes) = counted();
+            let circuit = Circuit {
+                outbox: Arc::new(outbox),
+                ..fresh_router().0
+            };
+            circuit.chan_stats.insert(SID, ChanStat::new("X"));
+            let mut turns = Turns::default();
+            turns.open(op(1), true);
+            for ioid in 2..=last {
+                circuit.ioid_to_sid.bind(ioid, SID);
+                turns.open(op(ioid), true);
+                assert!(
+                    turns
+                        .fill(op(ioid), vec![ioid as u8], Instant::now())
+                        .is_none()
+                );
+            }
+            if destroy {
+                turns.waiting(2).unwrap().1.destroy = Some(vec![3]);
+            }
+            circuit.drop_turns(&mut turns, &[1]);
+            assert_eq!(wire.take(), [2, 3, 4][..sent]);
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Sends, holds, releases, a socket with little room and a writer task
+    /// that runs now and then, in any order: the wire is what was sent.
+    #[test]
+    fn whatever_the_order_of_sends_and_holds_the_wire_is_what_was_sent() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let (outbox, wire, room) = gated(0);
+            let (mut sent, mut got) = (Vec::new(), Vec::new());
+            let mut held: Vec<Box<dyn FnOnce() + '_>> = Vec::new();
+            let mut byte = 0u8;
+            for _ in 0..40 {
+                match draw(6) {
+                    0..=2 => {
+                        let frame: Vec<u8> =
+                            (0..=draw(5)).map(|i| byte.wrapping_add(i as u8)).collect();
+                        byte = byte.wrapping_add(frame.len() as u8);
+                        sent.extend_from_slice(&frame);
+                        assert!(outbox.send(frame));
+                    }
+                    3 => match draw(4) {
+                        0 => {
+                            let read = outbox.hold();
+                            held.push(Box::new(|| read.release()));
+                        }
+                        1 => {
+                            let gathered = outbox.gather();
+                            held.push(Box::new(|| drop(gathered)));
+                        }
+                        _ if held.is_empty() => {}
+                        _ => held.swap_remove(draw(held.len() as u64) as usize)(),
+                    },
+                    4 => room.store(draw(12) as usize, Ordering::SeqCst),
+                    _ => drop(drain(&outbox)),
+                }
+                got.append(&mut wire.take());
+                assert!(sent.starts_with(&got));
+            }
+            for release in held {
+                release();
+            }
+            room.store(usize::MAX, Ordering::SeqCst);
+            assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+            got.append(&mut wire.take());
+            assert_eq!(got, sent);
+        }
     }
 
     /// A socket its peer has reset.
@@ -7904,6 +8214,50 @@ pub(crate) mod tests {
             conn.end_in_turn(ioid, ServerConn::cancel_op);
             assert_refused(conn.send_in_turn(1, ioid, Vec::new(), due));
         }
+    }
+
+    /// The end of a put wakes its waiter, whose waker is the caller's own.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_waker_that_panics_leaves_no_circuit_that_sends_nothing() {
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::AsyncReadExt;
+        struct Panics;
+        impl Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("by design");
+            }
+        }
+        let (conn, mut sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let [(ahead, _replies), (ioid, mut replies)] = [1, 2].map(|order| put_at(&conn, order));
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let init = codec.build_put_init(1, ioid, &[]);
+        assert!(conn.send_in_turn(1, ioid, init.clone(), later()).unwrap());
+        conn.end_in_turn(ioid, ServerConn::cancel_op);
+        let waker = Waker::from(Arc::new(Panics));
+        assert!(
+            replies
+                .poll_recv(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let leave = std::panic::AssertUnwindSafe(|| conn.leave_turn(ahead));
+        assert!(std::panic::catch_unwind(leave).is_err());
+        assert!(conn.circuit.send_echo(ByteOrder::Little));
+
+        let mut echo = Vec::new();
+        PvaHeader::application(false, ByteOrder::Little, Command::Echo.code(), 0)
+            .write_into(&mut echo);
+        let sent = [init, codec.build_destroy_request(1, ioid), echo].concat();
+        let mut got = vec![0; sent.len()];
+        let read = sock.read_exact(&mut got);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, read)
+            .await
+            .expect("nothing came")
+            .unwrap();
+        assert_eq!(got, sent);
     }
 
     /// The server may give a SID to its next channel once it has read the

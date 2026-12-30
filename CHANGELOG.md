@@ -588,6 +588,7 @@ Command lines
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
+- libcom: `runtime::readiness::WriteHalf::try_write_vectored`, which is `try_write` for several buffers in one write.
 - libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up. `Seen` tells a program that hears of signals in two ways which of them it has been told.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.

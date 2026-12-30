@@ -342,13 +342,19 @@ impl Turns {
 
     /// The first request, with its op, once no place is open ahead of it.
     pub(super) fn pop_made(&mut self) -> Option<(Option<Op>, Made)> {
+        let (number, op) = self.first_made()?;
+        Some((op, self.take(number)?))
+    }
+
+    /// Whether [`Self::pop_made`] has one.
+    pub(super) fn has_made(&self) -> bool {
+        self.first_made().is_some()
+    }
+
+    fn first_made(&self) -> Option<(Number, Option<Op>)> {
         let (&number, first) = self.places.first_key_value()?;
         first.made.as_ref()?;
-        let op = first.op;
-        if self.awaits_create(number) {
-            return None;
-        }
-        Some((op, self.take(number)?))
+        (!self.awaits_create(number)).then_some((number, first.op))
     }
 
     #[cfg(test)]

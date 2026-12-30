@@ -1,6 +1,7 @@
 //! The names of a SEARCH its source still looks up, each kept until the
 //! source claims it or gives it up, or the SEARCH is too old.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::future::ready;
 use std::net::SocketAddr;
@@ -12,10 +13,10 @@ use futures_util::future::{AbortHandle, Abortable, BoxFuture};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use parking_lot::Mutex;
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::SEARCH_WORK_TIME_LIMIT;
 use super::search::{Again, Claim, Claims, Open, SearchRequest};
+use super::search_room::{Counted, Places};
 
 /// The bytes of a name that one place of [`Claims::room`] stands for.
 const NAME_BYTES: usize = 256;
@@ -31,11 +32,11 @@ const ASKS: usize = 8;
 pub(crate) struct Kept(Arc<Mutex<Questions>>);
 
 #[derive(Default)]
-struct Questions(HashMap<(SocketAddr, u32), (RecordName, AbortHandle)>);
+struct Questions(HashMap<(SocketAddr, u32), (RecordName, AbortHandle, Counted)>);
 
 impl Questions {
     fn end(&mut self, requester: SocketAddr, cid: u32) {
-        if let Some((_, wait)) = self.0.remove(&(requester, cid)) {
+        if let Some((_, wait, _)) = self.0.remove(&(requester, cid)) {
             wait.abort();
         }
     }
@@ -52,7 +53,7 @@ struct Asked {
     cid: u32,
     name: RecordName,
     wait: AbortHandle,
-    _room: OwnedSemaphorePermit,
+    _room: Places,
 }
 
 impl Drop for Asked {
@@ -63,7 +64,7 @@ impl Drop for Asked {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        for (_, (_, wait)) in self.0.lock().0.drain() {
+        for (_, (_, wait, _)) in self.0.lock().0.drain() {
             wait.abort();
         }
     }
@@ -85,6 +86,7 @@ impl Kept {
         if open.is_empty() && kept.0.is_empty() {
             return None;
         }
+        let client = LazyCell::new(|| claims.room.client(requester));
         let waits = FuturesUnordered::new();
         let mut open = open.into_iter().peekable();
         for (cid, name) in &req.queries {
@@ -95,15 +97,22 @@ impl Kept {
                 continue;
             };
             let places = 1 + name.as_bytes().len() / NAME_BYTES;
-            let room = Arc::clone(&claims.room).try_acquire_many_owned(places as u32);
-            let earlier = kept.0.get(&(requester, cid));
-            if room.is_ok() || earlier.is_some_and(|(earlier, _)| *earlier != name) {
-                kept.end(requester, cid);
-            }
-            let Ok(room) = room else { continue };
+            let earlier = match kept.0.get(&(requester, cid)) {
+                Some((earlier, ..)) if *earlier == name => places,
+                Some(_) => {
+                    kept.end(requester, cid);
+                    0
+                }
+                None => 0,
+            };
+            let Some((room, counted)) = client.take(places, earlier) else {
+                continue;
+            };
             let (wait, registration) = AbortHandle::new_pair();
-            let question = (name.clone(), wait.clone());
-            kept.0.insert((requester, cid), question);
+            let question = (name.clone(), wait.clone(), counted);
+            if let Some((_, wait, _)) = kept.0.insert((requester, cid), question) {
+                wait.abort();
+            }
             let asked = Asked {
                 kept: Arc::clone(&self.0),
                 requester,
@@ -260,9 +269,7 @@ mod tests {
         /// No question is open and all of their room is given back, by the
         /// work of the ended ones too.
         async fn nothing_is_left(&mut self) {
-            let all = self.claims.room.acquire_many(SEARCH_WORK_LIMIT as u32);
-            let all = timeout(FACT_BUDGET, all).await;
-            drop(all.expect("room is given back").expect("never closed"));
+            self.claims.room.is_whole().await;
             assert_eq!(self.kept.len(), 0);
             assert!(self.answers.try_recv().is_err(), "an answer too many");
         }
@@ -388,7 +395,7 @@ mod tests {
             cid: 1,
             name: "LATER:x".into(),
             wait: rig.kept.0.lock().0[&(asker(1), 1)].1.clone(),
-            _room: Arc::clone(&rig.claims.room).try_acquire_owned().unwrap(),
+            _room: rig.claims.room.client(asker(1)).take(1, 0).unwrap().0,
         };
         assert!(ended.end());
         rig.search(asker(1), &[(1, "LATER:y")]);
@@ -418,8 +425,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn a_name_searched_again_in_a_full_room_stays_open() {
         let mut rig = Rig::new();
-        let room = Arc::clone(&rig.claims.room);
-        let taken = room.try_acquire_many(SEARCH_WORK_LIMIT as u32 - 3).unwrap();
+        let taken = rig.claims.room.taken_but(3);
         let names = [(1, "LATER:x"), (2, "LATER:y"), (3, "LATER:x")];
         rig.search(asker(1), &names);
         let again = [
@@ -449,8 +455,7 @@ mod tests {
         let (_, waiting) = rig.asked(asker(1), &[(1, "LATER:x")]);
         assert_eq!(rig.search(asker(1), &[(1, "A")]), [1]);
         assert_eq!(rig.kept.len(), 0);
-        let room = Arc::clone(&rig.claims.room);
-        assert_eq!(room.available_permits(), SEARCH_WORK_LIMIT - 1);
+        assert_eq!(rig.claims.room.free(), SEARCH_WORK_LIMIT - 1);
         drop(waiting);
         rig.nothing_is_left().await;
     }
@@ -470,7 +475,7 @@ mod tests {
         }));
         assert_eq!(rig.answer().await, (asker(1), vec![2]));
         assert_eq!(rig.kept.len(), 0);
-        assert_eq!(rig.claims.room.available_permits(), SEARCH_WORK_LIMIT - 1);
+        assert_eq!(rig.claims.room.free(), SEARCH_WORK_LIMIT - 1);
         sent.notify_one();
         rig.nothing_is_left().await;
     }
@@ -569,15 +574,20 @@ mod tests {
     async fn a_question_past_the_room_is_dropped() {
         let mut rig = Rig::new();
         let room = Arc::clone(&rig.claims.room);
-        let taken = room.try_acquire_many(SEARCH_WORK_LIMIT as u32 - 3).unwrap();
+        let taken = room.taken_but(3);
         let long = format!("LATER:{}", "l".repeat(NAME_BYTES));
         rig.search(asker(1), &[(1, "LATER:x"), (2, "LATER:y")]);
         rig.search(asker(1), &[(3, &long), (4, "LATER:z"), (5, "LATER:late")]);
         assert_eq!(rig.kept.len(), 3);
         rig.source.looked_up(&["LATER:x"], true);
         assert_eq!(rig.answer().await, (asker(1), vec![1]));
-        let place = timeout(FACT_BUDGET, room.acquire()).await;
-        drop(place.expect("the answered name gives its place back"));
+        let given_back = async {
+            while room.free() == 0 {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        };
+        let given_back = timeout(FACT_BUDGET, given_back).await;
+        given_back.expect("the answered name gives its place back");
         rig.search(asker(1), &[(5, "LATER:late")]);
         assert_eq!(rig.kept.len(), 3);
         rig.source
@@ -590,6 +600,51 @@ mod tests {
         assert_eq!(cids, [2, 4, 5]);
         drop(taken);
         rig.nothing_is_left().await;
+    }
+
+    /// An asker with more names than it gets places for leaves room for the
+    /// names of others, on its listener and on circuits, and keeps the names
+    /// it has places for when it asks again.
+    #[epics_macros_rs::epics_test]
+    async fn an_asker_with_many_names_leaves_room_for_others() {
+        let mut rig = Rig::new();
+        let names: Vec<_> = (0..20_000).map(|n| format!("LATER:{n}")).collect();
+        let names: Vec<_> = (0..).zip(names.iter().map(String::as_str)).collect();
+        for names in names.chunks(1_000) {
+            rig.search(asker(1), names);
+        }
+        assert_eq!(rig.kept.len(), 4_096);
+        rig.search(asker(2), &[(1, "LATER:x")]);
+        assert_eq!(rig.kept.len(), 4_097);
+        let listener = std::mem::take(&mut rig.kept);
+        rig.search(asker(3), &names[..200]);
+        assert_eq!(rig.kept.len(), 200);
+        let circuit = std::mem::replace(&mut rig.kept, listener);
+        rig.search(asker(1), &names[..2]);
+        rig.source.looked_up(&["LATER:x"], true);
+        assert_eq!(rig.answer().await, (asker(2), vec![1]));
+        drop(circuit);
+        rig.source.looked_up(&["LATER:0"], true);
+        assert_eq!(rig.answer().await, (asker(1), vec![0]));
+        rig.kept = Kept::default();
+        rig.nothing_is_left().await;
+    }
+
+    /// A name asked for again has the place it had, so an asker with as many
+    /// as it may have gets them all anew, and one with more gets none.
+    #[epics_macros_rs::epics_test]
+    async fn an_asker_at_its_bound_asks_all_its_names_again() {
+        for (count, anew) in [(200, 200), (201, 0)] {
+            let mut rig = Rig::new();
+            let names: Vec<_> = (0..count).map(|cid| (cid, "LATER:x")).collect();
+            let (_, first) = rig.asked(asker(1), &names);
+            let taken = rig.claims.room.taken_but(6_000);
+            let (_, again) = rig.asked(asker(1), &names);
+            assert_eq!(again.as_ref().map_or(0, |again| again.0.len()), anew);
+            assert_eq!(rig.kept.len(), count as usize);
+            drop((first, again, taken));
+            rig.nothing_is_left().await;
+        }
     }
 
     /// A question ends [`SEARCH_WORK_TIME_LIMIT`] after its SEARCH.

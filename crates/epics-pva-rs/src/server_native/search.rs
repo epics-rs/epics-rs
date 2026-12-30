@@ -29,14 +29,14 @@ use crate::proto::{
     encode_string_into, ip_from_bytes, ip_to_bytes,
 };
 
-use super::search_work::{AskAgain, SEARCH_WORK_LIMIT, SearchContext};
+use super::search_room::Room;
+use super::search_work::{AskAgain, SearchContext};
 use super::source::DynSource;
 use epics_base_rs::runtime::task::Reactor;
 use epics_base_rs::types::RecordName;
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::Semaphore;
 
 // exposed pub(crate) so the TCP-circuit SEARCH handler in
 // tcp.rs can reuse this struct + the parser below. The fields are
@@ -193,8 +193,8 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
 /// (`pvxs_gw.cpp:849-881`), unless the source says when to ask it again.
 pub(crate) struct Claims {
     source: DynSource,
-    /// Places for the names kept to be asked again, of all who ask.
-    pub(crate) room: Arc<Semaphore>,
+    /// Places for the names kept to be asked again.
+    pub(crate) room: Arc<Room>,
 }
 
 /// What the source said of a name.
@@ -218,7 +218,7 @@ impl Claims {
     pub(crate) fn new(source: DynSource) -> Self {
         Self {
             source,
-            room: Arc::new(Semaphore::new(SEARCH_WORK_LIMIT)),
+            room: Arc::new(Room::new()),
         }
     }
 

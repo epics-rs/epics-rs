@@ -20110,10 +20110,7 @@ mod tests {
         }
 
         async fn room_is_whole(&self) {
-            let all = super::super::SEARCH_WORK_LIMIT as u32;
-            let all = self.claims.room.acquire_many(all);
-            let all = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, all).await;
-            drop(all.expect("room is given back").expect("never closed"));
+            self.claims.room.is_whole().await;
         }
     }
 
@@ -20137,7 +20134,7 @@ mod tests {
         circuit.search(&[(50, "LATER:X"), (51, "A")]).await;
         assert_eq!(circuit.next().await, Some(vec![51]));
         let room = super::super::SEARCH_WORK_LIMIT;
-        assert_eq!(circuit.claims.room.available_permits(), room - 1);
+        assert_eq!(circuit.claims.room.free(), room - 1);
         drop(std::mem::replace(
             &mut circuit.client,
             tokio::io::duplex(1).0,

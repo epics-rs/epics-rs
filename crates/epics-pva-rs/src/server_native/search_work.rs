@@ -52,7 +52,8 @@ impl<'a> SearchContext<'a> {
     /// if the name is claimed then; at `false` no answer is to come. Without
     /// it a name not claimed is left to the requester's next SEARCH, and so is
     /// one [`SEARCH_WORK_TIME_LIMIT`] after its SEARCH, or past the
-    /// [`SEARCH_WORK_LIMIT`] names a server waits for at once.
+    /// [`SEARCH_WORK_LIMIT`] names a server waits for at once, a quarter of
+    /// them at most for one requester, fewer beside others.
     pub fn ask_again<F: Future<Output = bool> + Send + 'static>(&self, when: F) {
         if let Some(again) = self.again {
             let mut again = again.lock().unwrap_or_else(PoisonError::into_inner);

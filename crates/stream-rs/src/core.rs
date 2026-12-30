@@ -1405,6 +1405,8 @@ pub struct StreamCore<H: StreamCoreHooks> {
     ages: RefCell<Ages>,
     /// An `in` waits for more of the input since then.
     stands: Cell<Option<Instant>>,
+    /// The `in` found the line begun, and none of it has come since.
+    found: Cell<bool>,
     late: Cell<Late>,
     /// The run has taken an input or dropped what was kept for an output.
     read: Cell<bool>,
@@ -1502,6 +1504,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             rest: Cell::default(),
             ages: RefCell::default(),
             stands: Cell::new(None),
+            found: Cell::new(false),
             late: Cell::new(Late::No),
             read: Cell::default(),
             consumed_input: Cell::new(0),
@@ -3491,11 +3494,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         std::mem::swap(&mut *self.ages.borrow_mut(), &mut kept.ages);
     }
 
-    /// A line is begun that only a silence ends.
+    /// A line is begun, and a silence behind it is the timeout of its read. If
+    /// it has an end that is the read of the `in` that waits, which gives one it
+    /// found begun all its time.
     fn is_parted(&self) -> bool {
         self.has(ACCEPT_INPUT)
             && self.unasked()
-            && self.timeout_ends_input()
+            && (self.timeout_ends_input() || self.active_command.get() == IN && !self.found.get())
             && self.at_last_input(|| self.has_begun_line())
     }
 
@@ -3836,6 +3841,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if begun {
             self.stand();
         }
+        self.found.set(begun);
         if self.late.get() != Late::No {
             self.late.set(Late::Asks);
         }
@@ -3891,6 +3897,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// illegal status has no counterpart; the enum holds none.
     fn read_callback(&self, status: StreamIoStatus, input: ReadInput<'_>) -> isize {
         self.stand_no_more();
+        if input.size() > 0 {
+            self.found.set(false);
+        }
         if self.late.get() == Late::Asks
             && self.active_command.get() == IN
             && !self.bus().bus_found_at_once()

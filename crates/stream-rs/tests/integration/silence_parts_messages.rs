@@ -1,7 +1,8 @@
 //! Where only a timeout ends the input of an I/O Intr record, a piece that
 //! comes later than ReadTimeout behind the one before it is a new message,
 //! whatever the record did meanwhile. C joins them while its run waits for
-//! something else.
+//! something else. A line begun that a terminator or a length ends is given up
+//! behind such a pause, the record held or not.
 
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -85,18 +86,30 @@ fn scene(
     protocol: &str,
     eos: Option<&'static str>,
     steps: &[Step],
-    (last, seen, alarms): (&str, &str, u32),
+    left: (&str, &str, u32),
+    behind: &'static str,
+) {
+    one_by_one(protocol, eos, &[steps], left, behind);
+}
+
+/// Each of `scenes` gives the same.
+fn one_by_one(
+    protocol: &str,
+    eos: Option<&'static str>,
+    scenes: &[&[Step]],
+    left: (&str, &str, u32),
     behind: &'static str,
 ) {
     test_block_on(async {
         let ioc = &started(&format!("PollPeriod = 100000; {protocol}"), eos).await;
-        wait_until("a run of the scene in time", || {
-            let in_time = taken(ioc, steps, (last, seen, alarms), behind);
-            if !in_time {
+        for steps in scenes {
+            wait_until("a run of the scene in time", || {
+                let in_time = taken(ioc, steps, left, behind);
+                run_out(ioc);
                 cleared(ioc);
-            }
-            in_time
-        });
+                in_time
+            });
+        }
     });
 }
 
@@ -348,14 +361,25 @@ scenes! {
         [Hold, Comes("12"), Silence(300), Release, Comes("34")] => ("34", "1234", 0), "77";
     the_second_is_the_first_to_find_an_in: EVENT, Some("\n"),
         [Runs("9"), Comes("12"), Silence(300), Event, Comes("34")] => ("34", "91234", 0), "77";
-    a_terminator_held: "InTerminator = LF; ReadTimeout = 100; p { in '%d'; }", Some(""),
-        [Hold, Comes("12"), Silence(300), Comes("34\n"), Release] => ("1234", "1234", 0), "77\n";
     a_terminator_waiting: "InTerminator = LF; ReadTimeout = 100; p { in '%d'; event(4); }", Some(""),
         [Runs("9\n"), Comes("12"), Silence(300), Comes("34\n")] => ("1234", "2134", 0), "77\n";
+    a_line_begun_while_the_run_waits:
+        "InTerminator = LF; ReadTimeout = 400; p { in '%d'; event(4); }", Some(""),
+        [Runs("9\n"), Comes("12"), Silence(450), Event, Taken("9", 0), Pause(50), Comes("34\n"),
+        Within(800)]
+        => ("1234", "2134", 0), "77\n";
+    a_line_begun_and_nothing_while_the_run_waits:
+        "InTerminator = LF; ReadTimeout = 400; p { in '%d'; event(4); }", Some(""),
+        [Runs("9\n"), Comes("12"), Silence(450), Comes(""), Event, Taken("9", 0), Pause(50),
+        Comes("34\n"), Within(800)]
+        => ("1234", "2134", 0), "77\n";
+    a_line_begun_while_the_record_is_held:
+        "InTerminator = LF; ReadTimeout = 400; p { in '%d'; }", Some(""),
+        [Hold, Comes("12\n3"), Silence(450), Release, Taken("12", 0), Pause(50), Comes("45\n"),
+        Within(800)]
+        => ("345", "1545", 0), "77\n";
     whole_lines_of_the_port_held: IN, Some("\n"),
         [Hold, Comes("12\n"), Silence(300), Comes("34\n"), Release] => ("34", "1234", 0), "77";
-    a_length_held: "MaxInput = 4; ReadTimeout = 100; p { in '%d'; }", Some("\n"),
-        [Hold, Comes("12"), Silence(300), Comes("34"), Release] => ("1234", "1234", 0), "0077";
     an_empty_piece_between_held: IN, Some("\n"),
         [Hold, Comes("12"), Silence(300), Comes(""), Comes("34"), Release]
         => ("34", "1234", 0), "77";
@@ -413,6 +437,39 @@ scenes! {
         => ("56", "123456", 0), "T1,77";
     a_new_connection_in_the_message_held: IN, Some("\n"),
         [Hold, Comes("12"), Reconnect, Comes("34"), Release] => ("34", "1234", 0), "77";
+}
+
+const LINES: &str = "InTerminator = LF; ReadTimeout = 100; p { in '%d'; }";
+const LENGTH: &str = "MaxInput = 4; ReadTimeout = 100; p { in '%d'; }";
+
+/// What a held record is left with by `steps`, a free one is as well: the
+/// value, the alarms and the passes, which `SEEN` joins behind the first.
+macro_rules! held_as_free {
+    ($($name:ident: $protocol:expr, $eos:expr, $steps:expr => $seen:expr, $behind:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            if crate::common::ran_in_own_process() {
+                return;
+            }
+            let is_free = |step: &Step| !matches!(step, Hold | Release);
+            let free: Vec<Step> = $steps.into_iter().filter(is_free).collect();
+            one_by_one($protocol, $eos, &[&free, &$steps], $seen, $behind);
+        }
+    )*};
+}
+
+held_as_free! {
+    a_line_broken_off: LINES, Some(""),
+        [Comes("9\n"), Taken("9", 0), Hold, Comes("12"), Silence(300), Comes("34\n"), Release]
+        => ("34", "934", 0), "77\n";
+    a_length_not_reached: LENGTH, Some("\n"),
+        [Comes("0009"), Taken("9", 0), Hold, Comes("12"), Silence(300), Comes("34"), Release]
+        => ("9", "9", 0), "0077";
+    a_line_with_a_short_pause: LINES, Some(""),
+        [Hold, Comes("12"), Pause(50), Comes("34\n"), Within(100), Release]
+        => ("1234", "1234", 0), "77\n";
+    whole_lines: LINES, Some(""),
+        [Hold, Comes("12\n"), Silence(300), Comes("34\n"), Release] => ("34", "1234", 0), "77\n";
 }
 
 fn socket(ioc: &Ioc, data: impl Into<Vec<u8>>) {

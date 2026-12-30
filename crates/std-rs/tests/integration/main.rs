@@ -35,6 +35,7 @@ mod record_seam_gate;
 mod snl_runners_drive_the_db;
 mod throttle_ca_link_to_a_local_name_is_local;
 mod throttle_checks_its_out_link_on_accepted_cycles;
+mod throttle_ends_its_put_after_the_chain;
 mod throttle_link_put_leaves_the_other_status;
 mod throttle_never_posts_its_old_copies;
 mod throttle_out_refuses_a_hardware_link;

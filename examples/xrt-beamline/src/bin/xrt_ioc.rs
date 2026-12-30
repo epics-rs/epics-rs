@@ -6,7 +6,7 @@
 //! The beam profile at sample position is published as an AreaDetector image.
 //!
 //! Usage:
-//!   cargo run -p xrt-beamline --features ioc --bin xrt_ioc -- ioc/st.cmd
+//!   cargo run -p xrt-beamline --features ioc --bin xrt-ioc -- ioc/st.cmd
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below is unreachable in that configuration by construction.
 // The default build still lints the file in full.

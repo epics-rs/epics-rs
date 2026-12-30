@@ -346,11 +346,6 @@ impl Turns {
         Some((op, self.take(number)?))
     }
 
-    /// Whether [`Self::pop_made`] has one.
-    pub(super) fn has_made(&self) -> bool {
-        self.first_made().is_some()
-    }
-
     fn first_made(&self) -> Option<(Number, Option<Op>)> {
         let (&number, first) = self.places.first_key_value()?;
         first.made.as_ref()?;

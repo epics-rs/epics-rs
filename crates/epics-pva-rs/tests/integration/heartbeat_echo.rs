@@ -23,7 +23,7 @@
 
 use epics_base_rs::types::RecordName;
 use std::io::{Cursor, Read};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::MonitorStream;
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
+use fact_budget::FACT_BUDGET;
 
 /// The server's beat period (`tcp.rs`, `interval(Duration::from_secs(15))`),
 /// matching pvxs. Not configurable, so the idle test has to wait it out.
@@ -66,10 +67,13 @@ impl ChannelSource for EmptySource {
     }
 }
 
+/// A connection here ends by what the test does to it, never by its own
+/// silence.
 fn isolated_cfg() -> PvaServerConfig {
     PvaServerConfig {
         wire_byte_order: ByteOrder::Little,
         tcp_port: 0,
+        idle_timeout: Duration::from_secs(3600),
         ..PvaServerConfig::isolated()
     }
 }
@@ -97,14 +101,12 @@ async fn the_heartbeat_fires_on_a_connection_that_sends_nothing() {
     let port = server.tcp_addr().port();
 
     let waited = tokio::task::spawn_blocking(move || {
+        // The server starts its period after this.
+        let start = std::time::Instant::now();
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_nodelay(true).ok();
-        // One beat plus slack; a miss fails as a read timeout, not a hang.
-        stream
-            .set_read_timeout(Some(BEAT + Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(FACT_BUDGET)).unwrap();
 
-        let start = std::time::Instant::now();
         loop {
             let f = read_frame(&mut stream);
             if f.flags.is_control() && f.command == ControlCommand::EchoRequest.code() {
@@ -119,7 +121,7 @@ async fn the_heartbeat_fires_on_a_connection_that_sends_nothing() {
     // immediately; only the heartbeat is on a timer, so anything that
     // arrived promptly cannot have been mistaken for one.
     assert!(
-        waited >= BEAT - Duration::from_secs(2),
+        waited >= BEAT,
         "the ECHO_REQUEST must be the timed beat, not a handshake frame — \
          got one after {waited:?}"
     );
@@ -127,50 +129,39 @@ async fn the_heartbeat_fires_on_a_connection_that_sends_nothing() {
 
 /// The heartbeat used to be aborted by an `AbortOnDrop` guard when the read
 /// loop returned. Folded in, there is no guard to drop: the arm ends with
-/// the loop. Prove the loop still ends — a client disconnect must retire
-/// the peer rather than leave the folded arm beating into a dead socket.
+/// the loop. Prove the loop still ends — a client that ends its stream must
+/// be retired rather than leave the folded arm beating at it. The client's
+/// socket stays open, so no beat fails and only the read loop, seeing EOF,
+/// can end the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_disconnect_retires_the_peer_with_the_heartbeat_folded_in() {
     let server = PvaServer::start(Arc::new(EmptySource), isolated_cfg()).expect("server start");
     let port = server.tcp_addr().port();
 
-    {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream.set_nodelay(true).ok();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        // Read the handshake so the connection is fully established before
-        // the drop — otherwise a retired peer proves nothing.
-        let first = read_frame(&mut stream);
-        assert_eq!(
-            first.command,
-            ControlCommand::SetByteOrder.code(),
-            "first server frame must be SET_BYTE_ORDER"
-        );
-        for _ in 0..50 {
-            if server.report().peer_count > 0 {
-                break;
-            }
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+    // Read the handshake so the connection is fully established before
+    // its end — otherwise a retired peer proves nothing.
+    let first = read_frame(&mut stream);
+    assert_eq!(
+        first.command,
+        ControlCommand::SetByteOrder.code(),
+        "first server frame must be SET_BYTE_ORDER"
+    );
+    peer_count_becomes(&server, 1).await;
+
+    stream.shutdown(Shutdown::Write).expect("end the stream");
+    peer_count_becomes(&server, 0).await;
+}
+
+async fn peer_count_becomes(server: &PvaServer, count: usize) {
+    let seen = async {
+        while server.report().peer_count != count {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            server.report().peer_count,
-            1,
-            "the connection must be registered before we test its teardown"
-        );
-    } // socket dropped -> EOF at the server
-
-    // Well under one beat: teardown must come from the read loop seeing EOF,
-    // not from the heartbeat's idle watchdog.
-    for _ in 0..100 {
-        if server.report().peer_count == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    if tokio::time::timeout(FACT_BUDGET, seen).await.is_err() {
+        panic!("{} peers, not {count}", server.report().peer_count);
     }
-    panic!(
-        "peer still registered 2s after disconnect: {}",
-        server.report().peer_count
-    );
 }

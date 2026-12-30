@@ -10,6 +10,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use epics_pva_rs::proto::{Command, ReadExt, WriteExt, encode_string_into};
+use fact_budget::FACT_BUDGET;
 
 use super::interop_helpers::{
     PvxsLogs, SOFT_IOC_PVX, ioc_ready, require_pvxs, soft_ioc_pvx_command, start_pvxs,
@@ -33,7 +34,7 @@ fn replies_to_inits(addr: SocketAddr, commands: &[Command]) -> (Vec<u8>, SocketA
     let mut stream = TcpStream::connect(addr).expect("connect");
     let me = stream.local_addr().expect("local addr");
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(FACT_BUDGET))
         .expect("read timeout");
     let order = handshake(&mut stream);
 
@@ -100,7 +101,7 @@ pub(super) fn on_pvxs(commands: &[Command]) -> (Vec<u8>, SocketAddr, String) {
     ioc.ports.extend(ports);
     let (replies, me) = replies_to_inits(addr, commands);
     let line = ignore_line(me, Command::Array);
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     let err = loop {
         let err = std::fs::read_to_string(&logs.err).unwrap_or_default();
         if err.contains(&line) || std::time::Instant::now() > deadline {

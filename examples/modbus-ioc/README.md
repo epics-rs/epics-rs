@@ -11,9 +11,7 @@ package is `epics-modbus-rs`.
 A reachable Modbus/TCP server is required. Start a simulator first:
 
 ```sh
-pip install pymodbus
-pymodbus.simulator                 # listens on 127.0.0.1:502
-# or:  diagslave -m tcp
+diagslave -m tcp                   # listens on port 502, as HOST in ioc/st.cmd
 ```
 
 Then run the IOC from this directory (`ioc/st.cmd` is relative):

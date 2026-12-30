@@ -39,11 +39,13 @@ Output:
 qsrv-ioc: dual-protocol IOC
   CA  port: 5064
   PVA port: 5075
-  PVs (4):
+  PVs (15):
     DEMO:AI
     DEMO:AO
     DEMO:BI
     DEMO:GROUP
+    DEMO:ntndarray
+    ...
 epics>
 ```
 

@@ -8,6 +8,8 @@ mod interop_helpers_pv_builders;
 #[cfg(tokio_backend)]
 #[path = "interop_helpers/raw_client.rs"]
 mod interop_helpers_raw_client;
+#[cfg(all(tokio_backend, feature = "client"))]
+mod served_client;
 
 mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;

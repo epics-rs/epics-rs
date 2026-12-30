@@ -13781,6 +13781,36 @@ mod tests {
         );
     }
 
+    /// A source may post under two types: a bit is a member of its own.
+    #[test]
+    fn the_same_bit_of_two_types_marks_two_members() {
+        let desc = |names: [&str; 2]| {
+            let int = FieldDesc::Scalar(ScalarType::Int);
+            Arc::new(FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: names
+                    .map(|name| (name.to_string(), int.clone()))
+                    .to_vec()
+                    .into(),
+            })
+        };
+        let (intro, turned) = (desc(["a", "b"]), desc(["b", "a"]));
+        let mut request = RequestMask::new(intro.clone(), Arc::new(BitSet::all_set(3)));
+        let mut bits = BitSet::new();
+        bits.set(1);
+        let bits = Arc::new(bits);
+        for (desc, member) in [(&intro, 1), (&turned, 2), (&intro, 1)] {
+            let value = PvField::Scalar(ScalarValue::Int(0));
+            let mut update = crate::server_native::MonitorUpdate::from(value);
+            update.marked = Some(crate::server_native::Marks::Bits {
+                desc: desc.clone(),
+                bits: bits.clone(),
+            });
+            let changed = request.wire_changed(&update);
+            assert_eq!(changed.iter().collect::<Vec<_>>(), [member]);
+        }
+    }
+
     /// What stayed back has had its wait: the reply the next one stands behind
     /// is not its own.
     #[test]

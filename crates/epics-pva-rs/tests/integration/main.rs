@@ -29,6 +29,7 @@ mod a_filtered_monitor_sends_whole_updates;
 mod a_flood_of_requests_is_read_beside_a_get;
 mod a_flooded_monitor_keeps_delivering_beside_a_get;
 mod a_held_medium_callback_leaves_a_pva_client_answering;
+mod a_made_up_type_keeps_its_members_apart;
 mod a_monitor_names_the_circuit_it_connects_on;
 mod a_monitor_open_answers_its_init;
 mod a_monitor_stopped_while_connecting_ends;

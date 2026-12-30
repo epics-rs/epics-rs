@@ -20,7 +20,7 @@ use fact_budget::FACT_BUDGET;
 
 use crate::a_pv_s_end_ends_its_channels::{Driver, Serving};
 
-const PV: &str = "DOTTED";
+pub(crate) const PV: &str = "DOTTED";
 const INT: FieldDesc = FieldDesc::Scalar(ScalarType::Int);
 
 fn desc<const N: usize>(members: [(&str, FieldDesc); N]) -> FieldDesc {
@@ -58,9 +58,9 @@ fn rows(xy: i32, n: i32, k: i32) -> PvField {
     val([("value", value), ("k", int(k))])
 }
 
-struct Scene {
-    pv: SharedPV,
-    client: PvaClient,
+pub(crate) struct Scene {
+    pub(crate) pv: SharedPV,
+    pub(crate) client: PvaClient,
     _server: Serving,
 }
 
@@ -70,7 +70,7 @@ fn serve(driver: Driver, desc: &FieldDesc, start: &PvField) -> Scene {
     serve_pv(driver, pv)
 }
 
-fn serve_pv(driver: Driver, pv: SharedPV) -> Scene {
+pub(crate) fn serve_pv(driver: Driver, pv: SharedPV) -> Scene {
     let source = SharedSource::new();
     source.add(PV, pv.clone());
     let server = driver.serve_source(Arc::new(source));

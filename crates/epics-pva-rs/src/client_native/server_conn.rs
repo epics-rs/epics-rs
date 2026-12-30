@@ -4687,7 +4687,7 @@ pub(crate) mod tests {
 
     type Act = Box<dyn FnMut(&[u8]) -> std::io::Result<usize> + Send>;
 
-    /// A socket whose every write is `Act`.
+    /// A socket whose every write is `Act`, a flush one of no bytes.
     struct Acting(Act);
 
     impl tokio::io::AsyncWrite for Acting {
@@ -4703,9 +4703,9 @@ pub(crate) mod tests {
         }
         fn poll_flush(
             self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
+            cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
+            tokio::io::AsyncWrite::poll_write(self, cx, &[]).map_ok(drop)
         }
         fn poll_shutdown(
             self: std::pin::Pin<&mut Self>,
@@ -4839,6 +4839,29 @@ pub(crate) mod tests {
         assert!(kicked(&outbox));
         assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
         assert_eq!(wire.take(), all[SENDER_WRITES..]);
+        assert!(outbox.send(b"next".to_vec()));
+        assert_eq!(wire.take(), b"next");
+    }
+
+    /// A frame sent while the writer task flushes, its last write done, is
+    /// written by it: the sender leaves it there and wakes nobody.
+    #[test]
+    fn a_frame_left_during_the_last_flush_is_written_by_the_writer_task() {
+        let (outbox, wire, _) = acting(|outbox, number, buf| {
+            if number == 1 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            if number == 3 {
+                assert!(buf.is_empty(), "not the flush");
+                assert!(outbox.send(b"left".to_vec()));
+            }
+            Ok(buf.len())
+        });
+        assert!(outbox.send(b"first".to_vec()));
+        assert!(kicked(&outbox));
+        assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+        assert_eq!(wire.take(), b"firstleft");
+        assert!(!kicked(&outbox));
         assert!(outbox.send(b"next".to_vec()));
         assert_eq!(wire.take(), b"next");
     }

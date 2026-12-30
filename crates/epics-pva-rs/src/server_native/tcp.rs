@@ -35127,6 +35127,7 @@ mod hosted_subscriber_tests {
             let start = stuck.codec.build_monitor_start(stuck.mon_sid, 1);
             stuck.stream.write_all(&start).unwrap();
             assert_eq!(stuck.seen_through(Seen::Update), [Seen::Update]);
+            assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
         }
 
         /// Each way a client ends or pauses a monitor, whether it is the

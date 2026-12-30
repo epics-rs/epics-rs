@@ -528,6 +528,7 @@ Command lines
 - HDF5 plugin: attribute values that a flush of a SWMR file could not write go out with the next flush or the close; they were lost.
 - HDF5 plugin: a long capture no longer grows by some 600 bytes a frame; attribute values and performance rows go to the file as they come. The performance rows of a SWMR file wait for its close, as in C.
 - HDF5 plugin: a SWMR capture that runs past the extra dimensions refuses the frame, as a standard file does; it went round and wrote over the first frames.
+- HDF5 plugin, on rust-hdf5 0.8.8: more of the files that meet a full disk can be opened afterwards, with the frames written before; some still cannot.
 - A width or precision above 65535 in `FileTemplate`, a stream protocol, a seq program's printf or the scaler's PV template no longer ends the IOC; one above 2147483647 is an error, as in C.
 
 ### New

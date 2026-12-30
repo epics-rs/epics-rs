@@ -83,7 +83,7 @@ mod win_adapters;
 /// it.
 pub const ORIGIN_TAG_MCAST_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 128);
 
-pub use fanout::{PortOrigin, PortUse, bind_falls_back, bind_fanout, port_held};
+pub use fanout::{PortOrigin, PortUse, bind_falls_back, bind_fanout, bind_v6_beside, port_held};
 pub use iface_v4::{IfaceV4, broadcast_addrs, local_addr};
 pub use mcast_prep::{McastSocket, mcast_prep_v4, mcast_prep_v6};
 pub use search_udp::{

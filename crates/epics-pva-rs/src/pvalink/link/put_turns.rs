@@ -385,7 +385,7 @@ impl Wake for Woken {
     }
 }
 
-/// A put's task, run by [`Self::run`] alone.
+/// A put's task, run by [`Self::poll`] alone.
 struct Task {
     task: Pin<Box<dyn Future<Output = ()> + Send>>,
     woken: Arc<Woken>,
@@ -394,14 +394,33 @@ struct Task {
 }
 
 impl Task {
-    fn poll(&mut self) -> Poll<()> {
-        self.woken.0.send_replace(false);
-        let waker = Waker::from(self.woken.clone());
-        self.task.as_mut().poll(&mut Context::from_waker(&waker))
+    /// Runs the task once it is woken, as a runtime does: one run without a wake
+    /// may take a reply whose own wake is still to come, and that wake would
+    /// pass for the next reply's.
+    #[track_caller]
+    fn poll(&mut self) -> impl Future<Output = Poll<()>> {
+        let woken = self.woken();
+        async {
+            woken.await;
+            self.woken.0.send_replace(false);
+            let waker = Waker::from(self.woken.clone());
+            self.task.as_mut().poll(&mut Context::from_waker(&waker))
+        }
     }
 
-    fn run(&mut self) {
-        let _ = self.poll();
+    #[track_caller]
+    fn run(&mut self) -> impl Future<Output = ()> {
+        let polled = self.poll();
+        async {
+            let _ = polled.await;
+        }
+    }
+
+    /// For a put that another may have replaced, which has then woken it.
+    async fn run_if_woken(&mut self) {
+        if *self.woken.0.borrow() {
+            self.run().await;
+        }
     }
 
     /// Runs the task at each wake until it has made its next request: its
@@ -409,26 +428,23 @@ impl Task {
     async fn ask(&mut self) {
         loop {
             let made = REQUESTS_MADE.get();
-            let polled = self.poll();
+            let polled = self.poll().await;
             if REQUESTS_MADE.get() > made {
                 return;
             }
             assert!(polled.is_pending(), "over, no request made");
-            self.woken().await;
         }
     }
 
     /// Runs the task at each wake until it is over: one that waits for its
     /// DATA's reply is woken by the channel's other puts as well.
     async fn over(&mut self) {
-        while self.poll().is_pending() {
-            self.woken().await;
-        }
+        while self.poll().await.is_pending() {}
     }
 
-    /// Until something woke the task since its last [`Self::run`].
+    /// Until something woke the task since its last [`Self::poll`].
     #[track_caller]
-    fn woken(&self) -> impl Future<Output = ()> {
+    fn woken(&self) -> impl Future<Output = ()> + use<> {
         let mut woken = self.woken.0.subscribe();
         let woken = within("wake", async move {
             woken.wait_for(|woken| *woken).await.map(drop)
@@ -660,7 +676,7 @@ impl Bench {
     fn task(&self, pv: usize, sending: Sending) -> Task {
         Task {
             task: Box::pin(put_task(&self.client, &pv_name(pv), sending)),
-            woken: Arc::new(Woken(watch::Sender::new(false))),
+            woken: Arc::new(Woken(watch::Sender::new(true))),
             result: oneshot::channel().1,
         }
     }
@@ -818,7 +834,7 @@ async fn a_put_that_makes_no_request_holds_a_thousand_others_once() {
         }
         let mut results = Vec::new();
         for mut put in held {
-            put.run();
+            put.run().await;
             results.push(put.let_go());
         }
         match why {
@@ -916,7 +932,7 @@ async fn a_put_left_with_nothing_to_send_gives_its_place_back() {
         .hand_over(A, Writer::Link(link), "b", five(ProcMode::Pp, false), false)
         .unwrap();
     bench.links[A].detach(link.serial(), &crate::test_reactor());
-    left.run();
+    left.run().await;
     let b = bench.start(B).let_go();
     let circuits = bench.finish_each([None, Some(Step::Init)]).await;
     assert_eq!(circuits, [0, 0], "held back until its circuit was given up");
@@ -1065,10 +1081,9 @@ async fn run_to_data(bench: &mut Bench, mut put: Task) -> (Task, Request) {
     (put, data)
 }
 
-/// Answers `data`, whose put `next`'s has replaced.
+/// Answers `data`, whose put another may have replaced.
 async fn answered(bench: &mut Bench, (mut put, data): (Task, Request)) {
-    // It was woken when the other put replaced its own.
-    put.run();
+    put.run_if_woken().await;
     bench.server.answer(&data);
     put.over().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
@@ -1156,7 +1171,7 @@ async fn a_forward_with_a_readback_older_than_the_forward_before_it_asks_again()
     let mut bench = up(1, NEVER).await;
     let (mut value, data) = sent(&mut bench, five(ProcMode::Npp, false)).await;
     let before = sent(&mut bench, forward()).await;
-    value.run();
+    value.run().await;
     bench.server.refuse(&data);
     value.over().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
@@ -1489,8 +1504,8 @@ async fn a_second_put_read_back_with_one_that_asks_again_stays_behind_it() {
     let gets = [A, B, A].map(|pv| (pv, Step::Get));
     let gets = bench.server.read_of(gets).await;
     answered(&mut bench, value).await;
-    // Clears a wake the value's end may have given it.
-    second.run();
+    // It was woken at the value's end.
+    second.run().await;
     for get in &gets {
         bench.server.answer(get);
     }
@@ -1501,7 +1516,7 @@ async fn a_second_put_read_back_with_one_that_asks_again_stays_behind_it() {
         again = bench.server.read_of(again) => again,
         () = first.over() => panic!("the first is over unanswered"),
     };
-    second.run();
+    second.run().await;
     let results = [first, other, second].map(Task::let_go);
     bench.server.answer(&init);
     let sent = datas(&mut bench).await.map(|(pv, _)| pv);
@@ -1684,7 +1699,7 @@ async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward(
     a.ask().await;
     let [get] = bench.server.read_of([(A, Step::Get)]).await;
     answered(&mut bench, seven).await;
-    refused.run();
+    refused.run().await;
     bench.server.refuse(&data);
     refused.over().await;
     bench.server.read_of([(A, Step::Destroy)]).await;
@@ -1696,8 +1711,7 @@ async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward(
 
 /// Answers `data`: its put, whose task stands still from then on.
 async fn come(bench: &mut Bench, (mut put, data): (Task, Request), refused: bool) -> Task {
-    // It was woken when another put replaced its own.
-    put.run();
+    put.run_if_woken().await;
     match refused {
         true => bench.server.refuse(&data),
         false => bench.server.answer(&data),
@@ -1810,7 +1824,7 @@ async fn a_reply_that_came_before_its_circuit_ended_counts() {
         assert!(left.one_put().is_none(), "{case}");
         assert!(!block || told(&mut held.result, refused), "{case}");
         assert!(channel.connect().one_put().is_none(), "{case}");
-        held.run();
+        held.run().await;
         // All the next circuit gets is what is written on it.
         let next = bench.start_with(A, "b", five(ProcMode::Npp, true));
         let next = next.let_go();
@@ -1875,11 +1889,10 @@ async fn a_lost_write_goes_by_the_reply_that_came_to_a_newer_one() {
         let (mut lost, _) = sent(&mut bench, five(ProcMode::Pp, false)).await;
         let seven = staged(QueuedPut::Str("7".into()), ProcMode::Npp, false);
         let seven = sent(&mut bench, seven).await;
-        lost.run();
+        lost.run().await;
         let held = come(&mut bench, seven, refused).await;
         bench.server.lose(0);
-        lost.woken().await;
-        lost.run();
+        lost.run().await;
         lost.let_go();
         held.let_go();
         for step in STEPS {
@@ -2138,8 +2151,7 @@ async fn a_second_put_keeps_its_place_while_it_waits_for_the_first_to_go() {
         bench.step(step, puts).await;
     }
     for put in [&mut other, &mut second] {
-        put.woken().await;
-        put.run();
+        put.run().await;
     }
     for put in [first, second, other] {
         put.let_go();
@@ -2165,10 +2177,8 @@ async fn a_second_put_waits_for_the_firsts_request_to_go_and_not_for_its_answer(
     for request in [&others, &older, &readback] {
         bench.server.answer(request);
     }
-    second.woken().await;
-    second.run();
+    second.run().await;
     first.ask().await;
-    second.run();
     other.ask().await;
     bench.server.read_of([B, A].map(|pv| (pv, Step::Get))).await;
     second.woken().await;
@@ -2212,13 +2222,12 @@ async fn a_second_put_without_a_place_goes_behind_the_firsts_data() {
     second.woken().await;
     let mut passes = bench.start(B);
     passes.ask().await;
-    passes.woken().await;
-    passes.run();
+    passes.run().await;
     bench.server.read_of([(B, Step::Init)]).await;
     let open = bench.start(C);
     bench.server.answer(&older);
     first.ask().await;
-    second.run();
+    second.run().await;
     for put in [first, second, open] {
         put.let_go();
     }
@@ -2370,7 +2379,7 @@ async fn a_put_the_server_does_not_answer_is_left_while_writes_go_on() {
                 }
                 second.woken().await;
                 let made = REQUESTS_MADE.get();
-                second.run();
+                second.run().await;
                 if REQUESTS_MADE.get() > made {
                     break bench.server.read_live().await;
                 }
@@ -2479,8 +2488,7 @@ async fn a_second_put_that_waited_for_the_first_passes_no_other() {
     let [older, others, newer] = bench.server.read_of(asked).await;
     bench.server.answer(&newer);
     bench.step(Step::Get, [(A, &mut second)]).await;
-    second.woken().await;
-    second.run();
+    second.run().await;
     bench.server.answer(&older);
     bench.server.answer(&others);
     let puts = [(A, &mut first), (B, &mut other)];
@@ -2506,8 +2514,7 @@ async fn a_second_put_that_waited_for_the_first_stays_ahead_of_the_next() {
     let [older, newer] = bench.server.read_of([(A, Step::Init); 2]).await;
     bench.server.answer(&newer);
     bench.step(Step::Get, [(A, &mut second)]).await;
-    second.woken().await;
-    second.run();
+    second.run().await;
     bench.server.answer(&older);
     bench.step(Step::Get, [(A, &mut first)]).await;
     first.ask().await;

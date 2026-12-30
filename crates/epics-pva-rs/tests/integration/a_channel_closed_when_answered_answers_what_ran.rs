@@ -1,4 +1,4 @@
-//! A client sends a PUT or RPC again on its next channel when the channel
+//! A pvxs client sends a PUT or RPC again on its next channel when the channel
 //! closes ahead of the reply, so a source that ends a channel with
 //! `ChannelControl::close_when_answered` has each run once: what runs is
 //! answered before the DESTROY_CHANNEL, and what comes after the call is
@@ -452,6 +452,7 @@ async fn an_operation_its_source_ends_the_channel_at_does_not_run() {
         (Command::Put, 0),
         (Command::Put, READBACK),
         (Command::Rpc, 0),
+        (Command::Rpc, INIT),
         (Command::Put, INIT),
         (Command::Monitor, INIT),
     ] {

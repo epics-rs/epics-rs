@@ -1,9 +1,4 @@
-//! Reactor-dependent in full: its mock source delays `slow` with
-//! `tokio::time::sleep` inside `get_introspection`/`get_value`, and under
-//! `exec_backend` the `runtime::task` seam drives that future on a `cbMedium`
-//! executor worker with no tokio reactor, so the fixture panics with "there is
-//! no reactor running". Gated at file scope because every test here shares
-//! that source.
+//! Gated at file scope: `PvaServer` exists on the tokio backend alone.
 #![cfg(tokio_backend)]
 #![cfg(feature = "client")]
 
@@ -14,33 +9,35 @@
 //! whole `JoinSet` and only then return an ordered `Vec`, so every
 //! completed PV was buffered behind the slowest sibling.
 //!
-//! These tests exercise the streaming helpers end-to-end against an
-//! isolated server whose `"slow"` PV delays its describe by ~1 s while
-//! `"fast"` resolves immediately. They assert the fast PV's callback fires
-//! in completion order — long before the slow sibling's — not after the
-//! batch joins.
+//! The server of these tests describes its `"slow"` PV only once the
+//! `"fast"` one has been reported, so `"slow"` can succeed only where a
+//! result is reported while its sibling is still under way.
 //!
 //! FAIL-proof: reverting `pvget_many_full_streaming` /
-//! `pvinfo_many_full_streaming` to collect-then-callback makes both
-//! callbacks fire only after the slow sibling finishes (~1 s), so the
-//! `fast_elapsed < 500 ms` and gap assertions fail.
+//! `pvinfo_many_full_streaming` to collect-then-callback leaves `"slow"`
+//! without its describe until the client's limit ends it with an error.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+
+use crate::served_client::client_of;
+use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::error::PvaResult;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServer};
 
-/// Delay applied to the `"slow"` PV's introspection. The describe is what
-/// both CREATE_CHANNEL resolution and `pvinfo`'s GET_FIELD wait on, so this
-/// makes the slow sibling genuinely slow on both the GET and INFO paths.
-const SLOW: Duration = Duration::from_millis(1000);
+/// Neither helper may report by the order of the names.
+const NAMES: [&str; 2] = ["slow", "fast"];
 
-/// A source with one instant PV (`"fast"`) and one that stalls its
-/// introspection by [`SLOW`] (`"slow"`). The server spawns CREATE_CHANNEL
-/// resolvers, so the slow describe does not head-of-line block the fast
-/// sibling's channel from opening.
-struct TwoSpeedSource;
+/// Describes `"fast"` at once and `"slow"` when `fast_reported` turns true.
+/// The describe is what both CREATE_CHANNEL resolution and `pvinfo`'s
+/// GET_FIELD wait on, so it holds the GET and the INFO path alike. The
+/// server spawns CREATE_CHANNEL resolvers, so the slow describe does not
+/// head-of-line block the fast sibling's channel from opening.
+struct TwoSpeedSource {
+    fast_reported: watch::Receiver<bool>,
+}
 
 impl ChannelSource for TwoSpeedSource {
     fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
@@ -51,7 +48,8 @@ impl ChannelSource for TwoSpeedSource {
     }
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
         if name == b"slow" {
-            tokio::time::sleep(SLOW).await;
+            let mut fast_reported = self.fast_reported.clone();
+            fast_reported.wait_for(|reported| *reported).await.ok()?;
         }
         Some(FieldDesc::Scalar(ScalarType::Double))
     }
@@ -73,85 +71,59 @@ impl ChannelSource for TwoSpeedSource {
     }
 }
 
-/// `pvget_many_full_streaming` must deliver the fast PV's result in
-/// completion order — well before the slow sibling — not after the whole
-/// batch joins.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pvget_streaming_reports_fast_before_slow_sibling() {
-    let server =
-        PvaServer::isolated(Arc::new(TwoSpeedSource)).expect("isolated test server must start");
-    let client = server.client_config();
-
-    // idx 0 = slow, idx 1 = fast. Completion order must put the fast PV
-    // first regardless of input order.
-    let names = ["slow", "fast"];
-    let mut events: Vec<(usize, Duration, bool)> = Vec::new();
-    let t0 = Instant::now();
-    client
-        .pvget_many_full_streaming(&names, None, |idx, result| {
-            events.push((idx, t0.elapsed(), result.is_ok()));
-        })
-        .await;
-
-    assert_eq!(events.len(), 2, "both PVs must be reported: {events:?}");
-    let (first_idx, first_elapsed, first_ok) = events[0];
-    let (second_idx, second_elapsed, second_ok) = events[1];
-
-    assert_eq!(
-        first_idx, 1,
-        "fast PV (idx 1) must be reported first, in completion order, got: {events:?}"
-    );
-    assert!(first_ok, "fast PV GET must succeed, got: {events:?}");
-    assert_eq!(second_idx, 0, "slow PV (idx 0) must be reported second");
-    assert!(second_ok, "slow PV GET must succeed, got: {events:?}");
-    assert!(
-        first_elapsed < Duration::from_millis(500),
-        "fast PV must be reported at completion time (<500ms), not buffered \
-         behind the slow sibling; fast fired at {first_elapsed:?}"
-    );
-    assert!(
-        second_elapsed.saturating_sub(first_elapsed) >= Duration::from_millis(400),
-        "fast PV must be reported well before the slow sibling; \
-         fast at {first_elapsed:?}, slow at {second_elapsed:?}"
-    );
+/// What the callback was given, in the order it came.
+struct Reports {
+    fast_reported: watch::Sender<bool>,
+    seen: Vec<(&'static str, Result<(), String>)>,
 }
 
-/// `pvinfo_many_full_streaming` has the same completion-time contract: the
-/// fast PV's describe is reported before the slow sibling's.
+impl Reports {
+    fn take<T>(&mut self, idx: usize, result: PvaResult<T>) {
+        let name = NAMES[idx];
+        self.seen
+            .push((name, result.map(drop).map_err(|e| e.to_string())));
+        if name == "fast" {
+            self.fast_reported.send_replace(true);
+        }
+    }
+
+    fn assert_each_came_as_it_completed(&self) {
+        assert_eq!(self.seen, [("fast", Ok(())), ("slow", Ok(()))]);
+    }
+}
+
+fn serve() -> (PvaServer, PvaClient, Reports) {
+    let (fast_reported, reported) = watch::channel(false);
+    let source = TwoSpeedSource {
+        fast_reported: reported,
+    };
+    let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
+    let client = client_of(&server);
+    let reports = Reports {
+        fast_reported,
+        seen: Vec::new(),
+    };
+    (server, client, reports)
+}
+
+/// `pvget_many_full_streaming` must deliver the fast PV's result while the
+/// slow sibling is still under way, not after the whole batch joins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pvget_streaming_reports_fast_before_slow_sibling() {
+    let (_server, client, mut reports) = serve();
+    client
+        .pvget_many_full_streaming(&NAMES, None, |idx, result| reports.take(idx, result))
+        .await;
+    reports.assert_each_came_as_it_completed();
+}
+
+/// `pvinfo_many_full_streaming` has the same contract: the fast PV's
+/// describe is reported before the slow sibling's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pvinfo_streaming_reports_fast_before_slow_sibling() {
-    let server =
-        PvaServer::isolated(Arc::new(TwoSpeedSource)).expect("isolated test server must start");
-    let client = server.client_config();
-
-    let names = ["slow", "fast"];
-    let mut events: Vec<(usize, Duration, bool)> = Vec::new();
-    let t0 = Instant::now();
+    let (_server, client, mut reports) = serve();
     client
-        .pvinfo_many_full_streaming(&names, |idx, result| {
-            events.push((idx, t0.elapsed(), result.is_ok()));
-        })
+        .pvinfo_many_full_streaming(&NAMES, |idx, result| reports.take(idx, result))
         .await;
-
-    assert_eq!(events.len(), 2, "both PVs must be reported: {events:?}");
-    let (first_idx, first_elapsed, first_ok) = events[0];
-    let (second_idx, second_elapsed, second_ok) = events[1];
-
-    assert_eq!(
-        first_idx, 1,
-        "fast PV (idx 1) must be reported first, in completion order, got: {events:?}"
-    );
-    assert!(first_ok, "fast PV describe must succeed, got: {events:?}");
-    assert_eq!(second_idx, 0, "slow PV (idx 0) must be reported second");
-    assert!(second_ok, "slow PV describe must succeed, got: {events:?}");
-    assert!(
-        first_elapsed < Duration::from_millis(500),
-        "fast PV must be reported at completion time (<500ms), not buffered \
-         behind the slow sibling; fast fired at {first_elapsed:?}"
-    );
-    assert!(
-        second_elapsed.saturating_sub(first_elapsed) >= Duration::from_millis(400),
-        "fast PV must be reported well before the slow sibling; \
-         fast at {first_elapsed:?}, slow at {second_elapsed:?}"
-    );
+    reports.assert_each_came_as_it_completed();
 }

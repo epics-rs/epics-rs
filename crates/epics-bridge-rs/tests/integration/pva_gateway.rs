@@ -53,7 +53,7 @@ use epics_pva_rs::pvdata::{
 };
 use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{
-    ChannelSource, PvaServer, PvaServerConfig, SearchContext, SharedPV, SharedSource,
+    ChannelSource, PvaServer, PvaServerConfig, SearchContext, ServerReport, SharedPV, SharedSource,
 };
 use fact_budget::FACT_BUDGET;
 
@@ -103,6 +103,17 @@ fn serve_upstream_pv(
     (server, bound, pv)
 }
 
+/// A client of the gateway server of `report`, for a name it serves. Its limit
+/// is shorter than the 40 s after which a client gives up a silent connection
+/// and asks again, so a reply the gateway loses still fails the test. A name
+/// the gateway denies is asked with `client_config`: the wait for it runs out.
+fn client_of(report: ServerReport) -> PvaClient {
+    PvaClient::builder()
+        .server_addr(([127, 0, 0, 1], report.tcp_port).into())
+        .timeout(FACT_BUDGET / 2)
+        .build()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_get_forwards_upstream_value() {
     let (_us_server, us_addr, us_pv) = spawn_upstream("GW:GET:PV", 42.5);
@@ -119,7 +130,7 @@ async fn gateway_get_forwards_upstream_value() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -135,7 +146,7 @@ async fn gateway_get_forwards_upstream_value() {
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
     // Downstream client pinned at the gateway.
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
     let result = ds.pvget_full("GW:GET:PV").await.expect("downstream get");
     match result.value {
         PvField::Scalar(ScalarValue::Double(v)) => assert_eq!(v, 42.5),
@@ -165,7 +176,7 @@ async fn gateway_monitor_fans_out_to_two_clients() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -292,7 +303,7 @@ async fn gateway_155_monitor_seeds_current_value_once() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -423,7 +434,7 @@ async fn gateway_control_prefix_cache_size() {
         upstream_client: Some(upstream_client),
         server_config,
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: Some("gw".to_string()),
@@ -438,7 +449,7 @@ async fn gateway_control_prefix_cache_size() {
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
 
     // Initial cache is empty.
     let snap = ds.pvget_full("gw:cacheSize").await.expect("cacheSize get");
@@ -536,7 +547,10 @@ async fn multi_tenant_gateway_routes_to_correct_upstream() {
 
     // Build a downstream client pointed at the "merged" server.
     let server = gw.downstream("merged").expect("merged server present");
-    let ds = server.client_config();
+    let ds = PvaClient::builder()
+        .server_addr(server.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
 
     let snap = ds.pvget_full("A:VAL").await.expect("A:VAL via gateway");
     let v = match snap.value {
@@ -634,7 +648,7 @@ async fn multi_tenant_get_holdoff_combines_gets_upstream() {
             .connect_timeout(FACT_BUDGET)
             .start(&test_reactor())
             .expect("multi-tenant start");
-        let ds = gw.downstream("D").expect("downstream").client_config();
+        let ds = client_of(gw.downstream("D").expect("downstream").report());
 
         let (a, b, c) = tokio::join!(ds.pvget_full(PV), ds.pvget_full(PV), ds.pvget_full(PV));
         let mut values: Vec<f64> = [a, b, c]
@@ -692,7 +706,7 @@ async fn multi_tenant_get_holdoff_is_shared_by_aliases_of_one_upstream_pv() {
         .connect_timeout(FACT_BUDGET)
         .start(&test_reactor())
         .expect("multi-tenant start");
-    let ds = gw.downstream("D").expect("downstream").client_config();
+    let ds = client_of(gw.downstream("D").expect("downstream").report());
 
     let (one, two) = tokio::join!(ds.pvget_full("GW:ONE"), ds.pvget_full("GW:TWO"));
     let one = scalar_double(&one.expect("GET GW:ONE").value);
@@ -749,7 +763,10 @@ async fn multi_tenant_downstream_acl_denies_pv() {
     let server = gw
         .downstream("restricted")
         .expect("restricted server present");
-    let ds = server.client_config();
+    let ds = PvaClient::builder()
+        .server_addr(server.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
 
     // Denied: the ACL short-circuits before reaching upstream S.
     // absence-window: the denied name must not resolve.
@@ -800,7 +817,7 @@ async fn multi_tenant_downstream_read_only_rejects_put() {
         .expect("multi-tenant start");
 
     let server = gw.downstream("ro").expect("ro server present");
-    let ds = server.client_config();
+    let ds = client_of(server.report());
     let err = ds
         .pvput("MT:RO:PV", "99")
         .await
@@ -828,7 +845,7 @@ fn gateway_cfg(upstream: Arc<PvaClient>) -> PvaGatewayConfig {
         upstream_client: Some(upstream),
         server_config: PvaServerConfig::isolated(),
         cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: FACT_BUDGET,
         max_cache_entries: 1024,
         max_subscribers: 1024,
         control_prefix: None,
@@ -860,7 +877,7 @@ async fn critical1_read_only_gateway_rejects_put() {
     cfg.read_only = true;
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("read-only gateway start");
 
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
     let err = ds
         .pvput("GW:RO:PV", "99")
         .await
@@ -1869,7 +1886,7 @@ async fn critical1_audit_layer_records_put() {
     })));
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("audit gateway start");
 
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
     // PUT is rejected by the inner ReadOnly layer; the outer Audit
     // layer must still record it.
     let _ = ds.pvput("GW:AUDIT:PV", "12").await;
@@ -1955,7 +1972,7 @@ async fn br_r6_gateway_typed_put_passthrough() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(2);
+    src.connect_timeout = FACT_BUDGET;
 
     // Two strings with spaces: pvfield_to_pvput_string (main) recurses into
     // "value", joins with spaces → "hello world foo bar", then pvput's
@@ -2028,7 +2045,7 @@ async fn gateway_is_writable_proxies_upstream_connection_not_cache_presence() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_millis(400);
+    src.connect_timeout = FACT_BUDGET;
 
     // Connectable upstream PV → writable, WITHOUT any prior op having cached a
     // monitor. The pre-fix `self.cache.peek(name).is_some()` returned false on
@@ -2040,6 +2057,7 @@ async fn gateway_is_writable_proxies_upstream_connection_not_cache_presence() {
 
     // A PV no upstream serves cannot be connected, so it is not writable — the
     // probe fails within `connect_timeout` rather than reporting a stale flag.
+    src.connect_timeout = Duration::from_millis(400);
     assert!(
         !src.is_writable(b"GW:NOSUCH:PV").await,
         "is_writable must be false for a PV the gateway cannot connect to"
@@ -2095,7 +2113,7 @@ async fn br_r41_typed_subscribe_delivers_updates() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(2);
+    src.connect_timeout = FACT_BUDGET;
 
     // subscribe() routes through subscribe_inner → typed broadcast
     // fallback path. Under the single-seed contract this ctx-less stream
@@ -2998,7 +3016,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
             upstream_client: Some(upstream_client.clone()),
             server_config: PvaServerConfig::isolated(),
             cleanup_interval: Period::new(Duration::from_secs(60)).unwrap(),
-            connect_timeout: Duration::from_secs(2),
+            connect_timeout: FACT_BUDGET,
             max_cache_entries: 1024,
             max_subscribers: 1024,
             control_prefix: None,
@@ -3026,8 +3044,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
         "upstream must frame only the leaf it assigned"
     );
 
-    let down = gw
-        .client_config()
+    let down = client_of(gw.report())
         .pvget_marked(pv)
         .await
         .expect("downstream get must succeed");
@@ -3140,7 +3157,7 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let entry = cache
-        .lookup(pv, Duration::from_secs(5))
+        .lookup(pv, FACT_BUDGET)
         .await
         .expect("the upstream monitor opens");
     tokio::time::timeout(FACT_BUDGET, async {
@@ -3151,7 +3168,7 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
     .await
     .expect("the upstream monitor's seed reaches the cache");
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(5);
+    src.connect_timeout = FACT_BUDGET;
 
     let ctx = ChannelContext {
         peer: "127.0.0.1:1234".parse().unwrap(),
@@ -3228,7 +3245,7 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let (tx, mut edges) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     let (up, down) = (tx.clone(), tx);
     let _watch = client
@@ -3481,7 +3498,7 @@ async fn a_put_lost_after_its_data_went_out_is_not_retried() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let mut session = client
         .pvput_open(SwallowingUpstream::PV, None)
         .await
@@ -3559,7 +3576,7 @@ fn long_ids_gateway(pv_name: &str, held: usize) -> (PvaServer, SharedPV, PvaGate
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
     let (_us, _pv, gw) = long_ids_gateway("GW:LONG:PV", PAST_A_SERVERS_CEILING);
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let read = client.pvget("GW:LONG:PV").await.expect("GET");
     assert_eq!(elements(&read), Some(PAST_A_SERVERS_CEILING));
 
@@ -3585,7 +3602,7 @@ async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_downstream_put_past_the_servers_ceiling_is_refused() {
     let (_us, pv, gw) = long_ids_gateway("GW:LONG:PUT", 1);
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     for (sent, held) in [(PAST_A_SERVERS_CEILING, 1), (2, 2)] {
         let mut session = client
             .pvput_open("GW:LONG:PUT", None)
@@ -3709,7 +3726,7 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let request = epics_pva_rs::pv_request::PvRequestExpr::parse("field(value)")
         .unwrap()
         .to_pv_field();
@@ -3841,7 +3858,7 @@ async fn a_union_in_a_request_reaches_the_upstream() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let mut monitors = Vec::new();
     let mut asked = async || {
         let request = tokio::time::timeout(FACT_BUDGET, seen.recv()).await;
@@ -4127,7 +4144,7 @@ async fn r18_27_gateway_forwards_the_upstream_status_verbatim() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
 
     let err = client
         .pvput_pv_field(RefusingUpstream::PV, &nt_double_value(7.0))
@@ -4164,8 +4181,7 @@ async fn the_gateway_forwards_the_upstream_get_refusal() {
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
 
-    let err = gw
-        .client_config()
+    let err = client_of(gw.report())
         .pvget_full(RefusingUpstream::PV)
         .await
         .expect_err("the upstream refuses this read, so the gateway GET must fail");
@@ -4213,7 +4229,7 @@ async fn a_trapwrite_put_writes_one_p4p_audit_line() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("put.log");
     let mut src = GatewayChannelSource::new(cache);
-    src.connect_timeout = Duration::from_secs(5);
+    src.connect_timeout = FACT_BUDGET;
     src.putlog = Some(Arc::new(epics_bridge_rs::putlog::PutLog::new(path.clone())));
     src.set_acf(Some(
         epics_base_rs::server::access_security::parse_acf(
@@ -4325,13 +4341,18 @@ async fn a_pvlist_deny_refuses_the_name_and_allow_forwards_it() {
         9.0
     );
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:SECRET.* DENY\n").await;
-    let ds = gw.client_config();
 
     assert_eq!(
-        get_double(ds.pvget_full("US:OPEN").await.expect("allowed get")),
+        get_double(
+            client_of(gw.report())
+                .pvget_full("US:OPEN")
+                .await
+                .expect("allowed get")
+        ),
         4.5
     );
-    ds.pvget_full("US:SECRET")
+    gw.client_config()
+        .pvget_full("US:SECRET")
         .await
         .expect_err("a DENYed name must not be served");
     let cached: Vec<String> = gw
@@ -4378,7 +4399,7 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
 async fn a_pvlist_alias_routes_to_the_upstream_name() {
     let (_us, us_addr, _pv) = spawn_upstream("US:REAL", 12.25);
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:(.*) ALIAS US:\\1\n").await;
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
 
     assert_eq!(
         get_double(ds.pvget_full("GW:REAL").await.expect("alias get")),
@@ -4504,7 +4525,7 @@ async fn a_reload_allowing_a_name_serves_it() {
     reload_pvlist(&gw, ".* ALLOW\n");
     assert_eq!(
         get_double(
-            gw.client_config()
+            client_of(gw.report())
                 .pvget_full("US:LATER")
                 .await
                 .expect("served after the reload")
@@ -4617,7 +4638,7 @@ async fn the_acf_inputs_are_read_through_the_upstream_client() {
     .await
     .expect("ACF loads");
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
 
     assert_eq!(
         get_double(
@@ -5145,6 +5166,26 @@ async fn an_rpc_on_an_upstream_that_never_connects_ends_at_rpc_timeout() {
     );
 }
 
+/// The next frame `from` sends, header and payload, or `None` at its end.
+async fn next_frame(from: &mut tokio::net::tcp::OwnedReadHalf) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut frame = vec![0u8; 8];
+    from.read_exact(&mut frame).await.ok()?;
+    let size: [u8; 4] = frame[4..].try_into().unwrap();
+    let size = match (frame[2] & 0x01 != 0, frame[2] & 0x80 != 0) {
+        (true, _) => 0,
+        (false, true) => u32::from_be_bytes(size),
+        (false, false) => u32::from_le_bytes(size),
+    };
+    frame.resize(8 + size as usize, 0);
+    from.read_exact(&mut frame[8..]).await.ok()?;
+    Some(frame)
+}
+
+fn is_app(frame: &[u8], command: epics_pva_rs::proto::Command) -> bool {
+    frame[2] & 0x01 == 0 && frame[3] == command.code()
+}
+
 /// Forwards connections to `upstream` and reports the pvRequest bytes of
 /// each RPC INIT a client sends over them.
 async fn rpc_init_recorder(
@@ -5154,7 +5195,7 @@ async fn rpc_init_recorder(
     epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     use epics_pva_rs::proto::Command;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (init, inits) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
@@ -5168,28 +5209,83 @@ async fn rpc_init_recorder(
                 tokio::spawn(async move {
                     let _ = tokio::io::copy(&mut from_up, &mut to_down).await;
                 });
-                let mut header = [0u8; 8];
-                while from_down.read_exact(&mut header).await.is_ok() {
-                    let size: [u8; 4] = header[4..].try_into().unwrap();
-                    let (control, big_endian) = (header[2] & 0x01 != 0, header[2] & 0x80 != 0);
-                    let size = match (control, big_endian) {
-                        (true, _) => 0,
-                        (false, true) => u32::from_be_bytes(size),
-                        (false, false) => u32::from_le_bytes(size),
-                    };
-                    let mut payload = vec![0u8; size as usize];
-                    from_down.read_exact(&mut payload).await.unwrap();
+                while let Some(frame) = next_frame(&mut from_down).await {
                     // sid, ioid, subcommand, then an INIT's pvRequest.
-                    if !control && header[3] == Command::Rpc.code() && payload[8] & 0x08 != 0 {
-                        let _ = init.send(payload[9..].to_vec());
+                    if is_app(&frame, Command::Rpc) && frame[16] & 0x08 != 0 {
+                        let _ = init.send(frame[17..].to_vec());
                     }
-                    to_up.write_all(&header).await.unwrap();
-                    to_up.write_all(&payload).await.unwrap();
+                    to_up.write_all(&frame).await.unwrap();
                 }
             });
         }
     });
     (addr, inits)
+}
+
+/// Forwards connections to `upstream`, and has the channel of the first RPC
+/// INIT destroyed in the very write that answers that INIT.
+async fn first_rpc_channel_destroyer(upstream: SocketAddr) -> SocketAddr {
+    use epics_pva_rs::proto::Command;
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut destroys = true;
+        while let Ok((down, _)) = listener.accept().await {
+            let up = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            let (mut from_up, mut to_up) = up.into_split();
+            let (mut from_down, mut to_down) = down.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_down, &mut to_up).await;
+            });
+            let mut destroys = std::mem::take(&mut destroys);
+            tokio::spawn(async move {
+                // sid, cid
+                let mut channel = Vec::new();
+                while let Some(mut frame) = next_frame(&mut from_up).await {
+                    if is_app(&frame, Command::CreateChannel) {
+                        channel = [&frame[12..16], &frame[8..12]].concat();
+                    }
+                    if is_app(&frame, Command::Rpc) && std::mem::take(&mut destroys) {
+                        let size = match frame[2] & 0x80 != 0 {
+                            true => 8u32.to_be_bytes(),
+                            false => 8u32.to_le_bytes(),
+                        };
+                        let head = [frame[0], frame[1], frame[2]];
+                        frame.extend(head);
+                        frame.push(Command::DestroyChannel.code());
+                        frame.extend(size);
+                        frame.extend(&channel);
+                    }
+                    if to_down.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// An RPC whose upstream channel is lost between the INIT's answer and the
+/// argument is opened anew, and runs once. This holds the client alone, as the
+/// proxy ends the channel: that a server asks its source at the INIT is held by
+/// `an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream`.
+// One thread: the client reads the answer and the loss before the RPC goes on.
+#[tokio::test]
+async fn an_rpc_whose_channel_is_lost_before_its_argument_is_opened_anew() {
+    let (us, mut calls, answer) = rpc_upstream();
+    let (recorder, mut inits) = rpc_init_recorder(us.tcp_addr()).await;
+    let upstream = PvaClient::builder()
+        .server_addr(first_rpc_channel_destroyer(recorder).await)
+        .timeout(FACT_BUDGET)
+        .build();
+    let paths = RpcPaths::new(upstream, FACT_BUDGET);
+    answer.notify_one();
+    paths.call("no peer", SLOW_RPC).await.unwrap();
+    assert!(inits.try_recv().is_ok() && inits.try_recv().is_ok());
+    assert!(calls.try_recv().is_ok());
+    assert!(calls.try_recv().is_err(), "it ran twice");
 }
 
 /// An RPC whose downstream sent no pvRequest goes upstream with the very

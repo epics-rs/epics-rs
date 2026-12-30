@@ -17,10 +17,10 @@
 
 #![cfg(tokio_backend)]
 
-use std::io::Read;
-use std::time::Duration;
+use std::io::{Cursor, ErrorKind, Read};
 
-use epics_pva_rs::proto::{ByteOrder, Command, PvaHeader, ReadExt, WriteExt};
+use epics_pva_rs::proto::{ByteOrder, Command, ControlCommand, PvaHeader, ReadExt, WriteExt};
+use fact_budget::FACT_BUDGET;
 
 /// Build a TCP-circuit SEARCH frame for one PV name.
 /// Wire layout (pvxs `ContextImpl::tickSearch`, `src/client.cpp:1067-1096`
@@ -156,7 +156,7 @@ async fn interop_r11_tcp_circuit_search_returns_matching_cid() {
     // Connect a plain TCP socket and run a minimal handshake.
     let stream = std::net::TcpStream::connect(addr).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(FACT_BUDGET))
         .expect("read timeout");
     let mut stream = stream;
     let order = complete_handshake(&mut stream);
@@ -346,8 +346,8 @@ fn build_truncated_tcp_search_frame(order: ByteOrder) -> Vec<u8> {
 /// continuing to serve a peer that already corrupted the stream.
 ///
 /// We assert closure by reading after the malformed frame: a closed
-/// circuit yields EOF (`read` returns 0) — pre-fix the server kept the
-/// connection open and the read would instead block to the timeout.
+/// circuit yields EOF — pre-fix the server kept the connection open, and
+/// would instead answer the echo sent behind the malformed frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interop_r11_malformed_tcp_search_closes_circuit() {
     use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
@@ -376,35 +376,32 @@ async fn interop_r11_malformed_tcp_search_closes_circuit() {
 
     let mut stream = std::net::TcpStream::connect(addr).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(FACT_BUDGET))
         .expect("read timeout");
     let order = complete_handshake(&mut stream);
 
-    // Send the malformed SEARCH and then expect the circuit to close.
+    // A server that skips the malformed SEARCH answers the echo behind it.
     use std::io::Write;
-    let bad = build_truncated_tcp_search_frame(order);
-    stream.write_all(&bad).expect("write malformed SEARCH");
+    let mut sent = build_truncated_tcp_search_frame(order);
+    PvaHeader::control(false, order, ControlCommand::EchoRequest.code(), 0).write_into(&mut sent);
+    stream.write_all(&sent).expect("write malformed SEARCH");
 
-    // The server should drop the connection. Read until EOF; any bytes
-    // we see first are stale control frames already queued before the
-    // fault. A closed circuit ends in a 0-length read.
-    let mut buf = [0u8; 64];
-    let mut closed = false;
-    for _ in 0..16 {
-        match stream.read(&mut buf) {
-            Ok(0) => {
-                closed = true;
-                break;
-            }
-            Ok(_) => continue, // drain any pre-fault frames, keep reading
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
-            Err(_) => {
-                closed = true;
-                break;
-            }
+    // The server should drop the connection. Read until EOF; any frames
+    // we see first were queued before the fault.
+    let closed = loop {
+        let mut hdr = [0u8; PvaHeader::SIZE];
+        match stream.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) => break !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
         }
-    }
+        let hdr = PvaHeader::decode(&mut Cursor::new(&hdr[..])).expect("decode frame header");
+        if !hdr.flags.is_control() {
+            let mut body = vec![0u8; hdr.payload_length as usize];
+            stream.read_exact(&mut body).expect("read frame body");
+        } else if hdr.command == ControlCommand::EchoResponse.code() {
+            break false;
+        }
+    };
     assert!(
         closed,
         "malformed TCP SEARCH must close the circuit (EOF), but the \

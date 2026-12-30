@@ -80,7 +80,8 @@ default-filter = """
     (binary(integration) & test(/^stress_load::/)) |
     (binary(integration) & test(/^wire_golden_pvxs::/)) |
     (binary(integration) & test(/^wire_golden_ext::/)) |
-    (binary(integration) & test(/^interop_pvxs::/))
+    (binary(integration) & test(/^interop_pvxs::/)) |
+    (package(epics-pva-rs) & test(/::slow_roles::pvxput_over_a_name_server_/))
   )
 """
 
@@ -101,6 +102,7 @@ default-filter = """
   (binary(integration) & test(/^wire_golden_pvxs::/)) |
   (binary(integration) & test(/^wire_golden_ext::/)) |
   (binary(integration) & test(/^interop_pvxs::/)) |
+  (package(epics-pva-rs) & test(/::slow_roles::pvxput_over_a_name_server_/)) |
   (binary(integration) & test(/^attributes_file_over_ca::/)) |
   (binary(integration) & test(/^stress_load::/)) |
   (binary(integration) & test(/^calink_rights_match_softioc::/)) |
@@ -170,6 +172,7 @@ default-filter = """
     (binary(integration) & test(/^wire_golden_pvxs::/)) |
     (binary(integration) & test(/^wire_golden_ext::/)) |
     (binary(integration) & test(/^interop_pvxs::/)) |
+    (package(epics-pva-rs) & test(/::slow_roles::pvxput_over_a_name_server_/)) |
     (binary(integration) & test(/^reference_/)) |
     package(epics-oracle-rs) |
     (binary(integration) & test(=rt_priority_default::the_default_gets_fifo_where_the_process_may_have_it)) |

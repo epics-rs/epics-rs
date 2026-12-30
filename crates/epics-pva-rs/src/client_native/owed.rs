@@ -268,7 +268,7 @@ impl Owed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_native::turns::next_order;
+    use crate::client_native::turns::{Op, next_order};
 
     const BOUND: Duration = Duration::from_secs(5);
 
@@ -349,7 +349,7 @@ mod tests {
         for (put, takes) in [(first, true), (second, false), (third, false)] {
             owed.claim(put, BOUND, (&line, 1));
             if takes {
-                line.take(7, put);
+                line.take(Op { ioid: 7, sid: 1 }, put);
             }
         }
         assert_eq!(line.places(), [first, second, third]);

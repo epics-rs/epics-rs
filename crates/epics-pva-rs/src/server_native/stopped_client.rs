@@ -128,21 +128,19 @@ fn whole_update(body: &[u8]) -> (u32, f64) {
 /// and a `ring` one keeps each monitor's queue, of one update, itself.
 struct Arrays {
     now: PvField,
-    /// The array of `now`, which a GET shares until its reply is encoded.
-    elements: Arc<Vec<f64>>,
     monitors: Mutex<Vec<Box<dyn Fn(&Post) + Send>>>,
     /// The channel of the PV [`ENDS`], and the RPCs it has served.
     ends: Mutex<(Option<ChannelControl>, u32)>,
-    /// A GET has its value; its reply is still to be sent.
-    got: std::sync::mpsc::Sender<()>,
+    /// The RPC to [`HOLDS`] has its thread.
+    holds: std::sync::mpsc::Sender<()>,
     closed: std::sync::mpsc::Sender<()>,
 }
 
 /// Its source closes its channel as it serves the last of `OPS` RPCs.
 const ENDS: &str = "ends";
 
-/// A GET of it keeps its thread until half of `GETS` others have lost their
-/// value.
+/// An RPC to it keeps its thread until half of the `GETS` its client sent
+/// before it are gone.
 const HOLDS: &str = "holds";
 const GETS: u32 = 4 * 1024;
 
@@ -158,15 +156,7 @@ impl ChannelSource for Arrays {
     async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
         Some(desc())
     }
-    async fn get_value(&self, name: &[u8]) -> Option<PvField> {
-        let _ = self.got.send(());
-        if name == HOLDS.as_bytes() {
-            let by = deadline_from_now(FACT_BUDGET);
-            while Arc::strong_count(&self.elements) > GETS as usize / 2 {
-                assert!(Instant::now() < by, "the GETs keep their values");
-                std::thread::yield_now();
-            }
-        }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
         Some(self.now.clone())
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
@@ -184,11 +174,22 @@ impl ChannelSource for Arrays {
     }
     async fn rpc_checked(
         &self,
-        _: AccessChecked,
+        checked: AccessChecked,
         _: FieldDesc,
         _: PvField,
         ctx: ChannelContext,
     ) -> Result<RpcReply, OpError> {
+        if checked.pv_name().as_ref() == HOLDS.as_bytes() {
+            // Each GET that waits has its context.
+            let waiting = || Arc::strong_count(&ctx.creds);
+            assert!(waiting() > GETS as usize / 4 * 3, "{} wait", waiting());
+            let _ = self.holds.send(());
+            let by = deadline_from_now(FACT_BUDGET);
+            while waiting() > GETS as usize / 2 {
+                assert!(Instant::now() < by, "the GETs are not gone");
+                std::thread::yield_now();
+            }
+        }
         ctx.log.warn("served");
         let mut ends = self.ends.lock();
         ends.1 += 1;
@@ -246,7 +247,7 @@ struct Served<S> {
     _server: S,
     addr: SocketAddr,
     source: Arc<Arrays>,
-    got: std::sync::mpsc::Receiver<()>,
+    holds: std::sync::mpsc::Receiver<()>,
     closed: std::sync::mpsc::Receiver<()>,
 }
 
@@ -264,15 +265,13 @@ impl<S> Served<S> {
         send_timeout: Duration,
         bytes: usize,
     ) -> Self {
-        let (got_tx, got) = std::sync::mpsc::channel();
+        let (holds_tx, holds) = std::sync::mpsc::channel();
         let (tx, closed) = std::sync::mpsc::channel();
-        let elements = Arc::new(vec![0.0; bytes / 8]);
         let source = Arc::new(Arrays {
-            now: array_of(PvArray::from_owner(elements.clone()), 0.0),
-            elements,
+            now: array_of(vec![0.0; bytes / 8].into(), 0.0),
             monitors: Mutex::default(),
             ends: Mutex::default(),
-            got: got_tx,
+            holds: holds_tx,
             closed: tx,
         });
         let config = PvaServerConfig {
@@ -284,7 +283,7 @@ impl<S> Served<S> {
             _server: server,
             addr,
             source,
-            got,
+            holds,
             closed,
         }
     }
@@ -371,19 +370,17 @@ impl<S> Served<S> {
         self.assert_held(client, &since, 2 * (send_budget() + 2 * bytes));
     }
 
-    /// The server is stopped while the replies of thousands of GETs wait for a
-    /// client that reads none, and the thread that would end them is taken.
+    /// The server is stopped while thousands of GETs wait for a client that
+    /// reads no reply, and the thread that would end them is taken.
     fn a_stop_behind_replies_nobody_reads(self) {
         let (mut client, execs) = self.execs(Command::Get, 0x00, "ring", GETS);
         let holds = client.create(3, HOLDS);
         let request = build_pv_request_fields(&["value"], false);
-        client.send(&op_frame(Command::Get, holds, GETS, 0x08, &[&request]));
-        client.reply(Command::Get);
+        client.send(&op_frame(Command::Rpc, holds, GETS, 0x08, &[&request]));
+        client.reply(Command::Rpc);
         client.send(&execs);
-        client.send(&op_frame(Command::Get, holds, GETS, 0x00, &[]));
-        for _ in 0..=GETS {
-            self.got.recv_timeout(FACT_BUDGET).expect("a GET's value");
-        }
+        client.send(&op_frame(Command::Rpc, holds, GETS, 0x00, &[&request]));
+        self.holds.recv_timeout(FACT_BUDGET).expect("the RPC runs");
         let source = Arc::downgrade(&self.source);
         drop(self);
         let by = deadline_from_now(FACT_BUDGET);

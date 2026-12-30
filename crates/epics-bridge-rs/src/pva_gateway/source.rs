@@ -1067,8 +1067,8 @@ impl SourcePolicy {
     /// Close the channels open now whose name `names`, just put in force,
     /// forwards to another upstream name than they opened on: their monitors
     /// are on the old one, and the peer's next open goes to the new. A put or
-    /// RPC running on one is answered first, as its client would send it again
-    /// on the new. One the list no longer serves stays, its monitors ending in
+    /// RPC running on one is answered first, as a pvxs client would send it
+    /// again on the new. One the list no longer serves stays, its monitors ending in
     /// their streams.
     fn close_moved(self: &Arc<Self>, names: Arc<ServedNames>) {
         let open: Vec<_> = {
@@ -3254,8 +3254,8 @@ mod tests {
     /// A GET, a PUT, an RPC and a put on a held session that reach a channel
     /// a reload moved, ahead of the reload's own close: the channel ends
     /// instead of running them with the old PV's type, so the client's next
-    /// channel gives the GET and the PUT the new PV's, once, and the RPC and
-    /// the held put, sent already, run nowhere.
+    /// channel gives the GET, the PUT and the RPC the new PV's, once, and the
+    /// held put, sent already, runs nowhere.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream() {
@@ -3328,9 +3328,6 @@ mod tests {
                 "PUT" => ds.pvput("GW:N", "text").await.expect("a put"),
                 "RPC" => {
                     let (desc, arg) = typed(ScalarType::Double, ScalarValue::Double(3.0));
-                    let ended = ds.pvrpc("GW:N", &desc, &arg).await;
-                    assert!(matches!(ended, Err(PvaError::Disconnected)), "{ended:?}");
-                    assert!(ran.lock().is_empty());
                     let reply = ds.pvrpc("GW:N", &desc, &arg).await.expect("an RPC");
                     assert_eq!(value_in(reply.into_value().unwrap().1), new);
                 }

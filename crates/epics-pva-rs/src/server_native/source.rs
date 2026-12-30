@@ -85,7 +85,7 @@ impl RemoteLog {
         self.push(MessageType::Fatal, message.into());
     }
 
-    fn push(&self, level: MessageType, message: String) {
+    pub(crate) fn push(&self, level: MessageType, message: String) {
         if let Some(queued) = &self.queued {
             queued
                 .lock()

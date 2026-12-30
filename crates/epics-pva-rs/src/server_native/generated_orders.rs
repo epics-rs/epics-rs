@@ -310,8 +310,37 @@ struct Shown {
     ended: Option<u32>,
 }
 
+/// What is asked without an op, by the id its reply names.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Aside {
+    Create(u32),
+    Search(u32),
+    GetField(u32),
+    /// Of a channel, by its CID.
+    Destroy(u32),
+}
+
+impl Aside {
+    fn answered_by(command: u8, body: &[u8]) -> Option<Self> {
+        let id = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("an id"));
+        let is = |of: Command| command == of.code();
+        Some(match () {
+            _ if is(Command::CreateChannel) => Self::Create(id(0)),
+            // Its last is the one name asked for.
+            _ if is(Command::SearchResponse) => Self::Search(id(body.len() - 4)),
+            _ if is(Command::GetField) => Self::GetField(id(0)),
+            _ if is(Command::DestroyChannel) => Self::Destroy(id(4)),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Session {
+    /// Those not answered, and when each was asked.
+    asides: HashMap<Aside, u32>,
+    /// The CID and the SID of each channel created in a round before.
+    channels: Vec<(u32, u32)>,
     /// Whether the client has monitors.
     monitors_too: bool,
     /// The requests sent so far.
@@ -366,6 +395,9 @@ impl Session {
         let codec = PvaCodec::new();
         let ioid = 1 + dice.below(IOIDS.into()) as u32;
         self.at += 1;
+        if dice.one_in(10) {
+            return self.aside(dice, sids);
+        }
         let Some(mut op_) = self.ops.get(&ioid).copied() else {
             return self.init(dice, sids, ioid);
         };
@@ -447,6 +479,59 @@ impl Session {
         encode_type_desc(&arg_desc(), LE, &mut arg);
         encode_pv_field(&nt_scalar(told), &arg_desc(), LE, &mut arg).expect("it fits");
         op(Command::Rpc, sid, ioid, last, &[&arg])
+    }
+
+    fn aside(&mut self, dice: &mut Dice, sids: [u32; 2]) -> Vec<u8> {
+        // No other's IOID or CID.
+        let (codec, id) = (PvaCodec::new(), 1000 + self.at);
+        let (aside, frame) = match dice.below(4) {
+            0 => (Aside::Create(id), codec.build_create_channel(id, PVS[0])),
+            1 => {
+                let frame = codec.build_search(id, id, PVS[1], [0; 4], 0, true);
+                (Aside::Search(id), frame)
+            }
+            2 => {
+                let sid = sids[dice.below(2) as usize];
+                (Aside::GetField(id), codec.build_get_field(sid, id, ""))
+            }
+            _ => {
+                let Some((cid, sid)) = self.channels.pop() else {
+                    return Vec::new();
+                };
+                let mut frames = Vec::new();
+                if dice.one_in(2) {
+                    self.ask(id, 0, What::Init(Kind::Get));
+                    let req = build_pv_request_fields(&["value"], false);
+                    frames = codec.build_get_init(sid, id, &req);
+                }
+                frames.extend(codec.build_destroy_channel(sid, cid));
+                (Aside::Destroy(cid), frames)
+            }
+        };
+        self.asides.insert(aside, self.at);
+        frame
+    }
+
+    fn aside_answered(&mut self, aside: Aside, body: &[u8]) {
+        let asked = self.asides.remove(&aside);
+        let asked = asked.unwrap_or_else(|| panic!("a reply to no {aside:?}"));
+        match aside {
+            Aside::Create(cid) => {
+                assert_eq!(body[8], 0xff, "{aside:?} refused");
+                let sid = u32::from_le_bytes(body[4..8].try_into().expect("a SID"));
+                self.channels.push((cid, sid));
+            }
+            Aside::GetField(_) => assert_eq!(body[4], 0xff, "{aside:?} refused"),
+            Aside::Search(_) => {}
+            Aside::Destroy(_) => {
+                assert!(
+                    asked >= self.answered,
+                    "{aside:?} of {asked} behind the reply to {}",
+                    self.answered
+                );
+                self.answered = asked;
+            }
+        }
     }
 
     fn ack(&mut self, ioid: u32, sid: u32, more: u32) -> Vec<u8> {
@@ -635,6 +720,9 @@ impl Session {
     fn next(&mut self, client: &mut Client, counters: &Counters) {
         let (command, body) = client.next();
         counters.read.fetch_add(1, Ordering::Relaxed);
+        if let Some(aside) = Aside::answered_by(command, &body) {
+            return self.aside_answered(aside, &body);
+        }
         let (ioid, subcmd, _) = op_reply(&body);
         if command == Command::Monitor.code() && subcmd & 0x08 == 0 {
             let bytes = (crate::proto::PvaHeader::SIZE + body.len()) as u64;
@@ -652,7 +740,7 @@ impl Session {
 
     fn owed(&self) -> bool {
         let mut asked = self.asked.values().flatten();
-        asked.any(|asked| asked.dropped.is_none())
+        !self.asides.is_empty() || asked.any(|asked| asked.dropped.is_none())
     }
 
     /// Every reply is in: what the client knows of each op.

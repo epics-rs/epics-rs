@@ -2432,15 +2432,17 @@ pub(super) mod tests {
         reads_again_after(Duration::from_secs(60)).await;
     }
 
-    /// Every `has_pv` waits until the gate opens.
+    /// Finds "here" at once, all other names once the gate opens.
     struct GatedSource(tokio::sync::watch::Sender<bool>);
 
     impl crate::server_native::ChannelSource for GatedSource {
         fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
             Vec::new()
         }
-        async fn has_pv(&self, _: &[u8]) -> bool {
-            let _ = self.0.subscribe().wait_for(|open| *open).await;
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            if name != b"here" {
+                let _ = self.0.subscribe().wait_for(|open| *open).await;
+            }
             true
         }
         async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
@@ -2481,10 +2483,10 @@ pub(super) mod tests {
         }
     }
 
-    /// A connection on a [`ManualClock`] that sent `first`, and then asked
+    /// A connection on a [`ManualClock`] that sent each `first`, and then asked
     /// for a channel that is found once the gate opens.
     fn waits_for_a_channel(
-        first: &[u8],
+        first: &[Vec<u8>],
     ) -> (
         Arc<crate::liveness_clock::ManualClock>,
         tokio::sync::watch::Sender<bool>,
@@ -2510,7 +2512,7 @@ pub(super) mod tests {
         let create = create_channel_payload(1, "G", order);
         let create = app_frame(Command::CreateChannel, order, create);
         let mut listened = 0;
-        for frame in [first, &create] {
+        for frame in first.iter().chain([&create]) {
             h.client.send(frame);
             listened = listens_again(&clock, listened);
         }
@@ -2520,10 +2522,15 @@ pub(super) mod tests {
     /// While the answer of a channel waits for room, nobody listens.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_that_waits_for_room_is_no_silence_of_the_client() {
+        use super::super::tcp::{LOOP_REPLIES_BYTES, LOOP_REPLY_COST};
         // More than the queue and the sockets hold.
         const LARGE: usize = 8 << 20;
         let echo = |payload: Vec<u8>| app_frame(Command::Echo, ByteOrder::Little, payload);
-        let (clock, gate, mut h) = waits_for_a_channel(&echo(vec![0; LARGE]));
+        // Its reply takes all room there is for those of the read loop.
+        const _: () = assert!(4 * u16::MAX as usize + LOOP_REPLY_COST > LOOP_REPLIES_BYTES);
+        let found = vec![(1, "here"); u16::MAX as usize];
+        let search = PvaCodec::new().build_search_batch(1, &found, [0; 4], 0, true);
+        let (clock, gate, mut h) = waits_for_a_channel(&[echo(vec![0; LARGE]), search]);
         let listened = clock.listening().expect("at rest");
         gate.send_replace(true);
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
@@ -2542,7 +2549,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_does_not_end_the_silence_of_the_client() {
         let ping = app_frame(Command::Echo, ByteOrder::Little, b"ping".to_vec());
-        let (clock, gate, mut h) = waits_for_a_channel(&ping);
+        let (clock, gate, mut h) = waits_for_a_channel(&[ping]);
         let listened = clock.listening().expect("at rest");
         clock.advance(GATED_IDLE / 2);
         gate.send_replace(true);

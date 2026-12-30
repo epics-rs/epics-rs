@@ -87,6 +87,8 @@ mod put_answers;
 #[cfg(unix)]
 pub mod reactor;
 #[cfg(test)]
+mod read_on;
+#[cfg(test)]
 mod read_race;
 #[cfg(test)]
 mod reply_order;

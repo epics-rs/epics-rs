@@ -312,6 +312,12 @@ impl<S> Served<S> {
 
 pub(super) struct Driven(Arc<dyn crate::server_native::driver::PvaServerDriver>);
 
+impl Driven {
+    pub(super) fn peers(&self) -> Arc<crate::server_native::peers::PeerRegistry> {
+        self.0.peers().clone()
+    }
+}
+
 impl Drop for Driven {
     fn drop(&mut self) {
         self.0.shutdown();
@@ -375,6 +381,20 @@ pub(super) fn driven_by_tokio_with_buffers(
     config: PvaServerConfig,
     send_buffer: Option<usize>,
 ) -> (tokio::runtime::Runtime, SocketAddr) {
+    let (server, addr, _) = tokio_and_peers(source, config, send_buffer);
+    (server, addr)
+}
+
+#[cfg(tokio_backend)]
+pub(super) fn tokio_and_peers(
+    source: DynSource,
+    config: PvaServerConfig,
+    send_buffer: Option<usize>,
+) -> (
+    tokio::runtime::Runtime,
+    SocketAddr,
+    Arc<crate::server_native::peers::PeerRegistry>,
+) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -389,14 +409,17 @@ pub(super) fn driven_by_tokio_with_buffers(
             .expect("SO_SNDBUF");
     }
     let addr = listener.local_addr().expect("addr");
+    let peers = crate::server_native::peers::PeerRegistry::new();
+    let invalidator = crate::server_native::source::ChannelInvalidator::new();
+    source.set_channel_invalidator(invalidator.clone());
     runtime.spawn(crate::server_native::accept::run_tcp_server_on_listener(
         source,
         listener,
         config,
-        crate::server_native::peers::PeerRegistry::new(),
-        crate::server_native::source::ChannelInvalidator::new(),
+        peers.clone(),
+        invalidator,
     ));
-    (runtime, addr)
+    (runtime, addr, peers)
 }
 
 #[test]

@@ -315,11 +315,13 @@ pub struct PvaServerConfig {
     /// unused (pvxs notes the `onLowMark` callback isn't fully
     /// implemented either). Reserved for future flow-control logic.
     pub monitor_low_watermark: usize,
-    /// Optional post-handshake hook. Fires once per accepted client
-    /// connection, immediately after the server has parsed the
-    /// peer's `CONNECTION_VALIDATION` reply and sent
-    /// `CONNECTION_VALIDATED`. Receives the peer address and the
-    /// parsed [`ClientCredentials`].
+    /// Optional post-handshake hook. Fires for each
+    /// `CONNECTION_VALIDATION` of a client, a later one included, when
+    /// the groups of its account have been looked up and before anything
+    /// the client sends next is handled. `CONNECTION_VALIDATED` was sent
+    /// before the lookup: the client may have seen it already, and one
+    /// that leaves during the lookup never reaches the hook. Receives
+    /// the peer address and the [`ClientCredentials`] now in force.
     /// Mirrors pvxs `auth_complete` server-side hook
     /// (serverconn.cpp:181). Use this to integrate per-peer ACF
     /// state — e.g., look up `cred.account` + `cred.roles` against a

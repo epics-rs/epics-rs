@@ -117,6 +117,11 @@ impl SearchUdpSocket {
         self.0.local_addrs()
     }
 
+    /// The number every reply comes to.
+    fn port(&self) -> u16 {
+        self.local_addrs().first().map_or(0, |a| a.port())
+    }
+
     /// The next SEARCH reply datagram.
     ///
     /// `BrokenPipe` means the socket's receive path has stopped, its pump
@@ -1188,7 +1193,8 @@ fn dislodge_reader(_socket: &std::net::UdpSocket) {}
 pub struct SearchUdpSocketV6(sys::SockV6);
 
 impl SearchUdpSocketV6 {
-    /// Bind an ephemeral v6 SEARCH socket.
+    /// Bind a v6 SEARCH socket beside the client's v4 one, by
+    /// [`bind_v6_beside`](super::bind_v6_beside)'s rule.
     ///
     /// `pump_name`/`pump_priority` describe the `exec_backend` receive thread,
     /// exactly as on [`SearchUdpSocket::bind_ephemeral`]; the host arm has no
@@ -1199,19 +1205,21 @@ impl SearchUdpSocketV6 {
     /// engine error: the caller drops to IPv4-only, which is why this returns
     /// the error rather than deciding the policy itself.
     pub fn bind_search(
+        beside: &SearchUdpSocket,
         pump_name: &str,
         pump_priority: crate::runtime::task::ThreadPriority,
     ) -> io::Result<Self> {
-        sys::SockV6::bind_search(pump_name, pump_priority).map(Self)
+        sys::SockV6::bind_search(beside.port(), pump_name, pump_priority).map(Self)
     }
 
     /// [`Self::bind_search`] with no receive thread, as on
     /// [`SearchUdpSocket::bind_ephemeral_on`].
     #[cfg(all(exec_backend, unix))]
     pub fn bind_search_on(
+        beside: &SearchUdpSocket,
         poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
     ) -> io::Result<Self> {
-        sys::SockV6::bind_search_on(poller).map(Self)
+        sys::SockV6::bind_search_on(beside.port(), poller).map(Self)
     }
 
     /// Join an IPv6 multicast group (`IPV6_JOIN_GROUP`).
@@ -1379,6 +1387,7 @@ mod sys {
 
     impl SockV6 {
         pub(super) fn bind_search(
+            v4_port: u16,
             pump_name: &str,
             pump_priority: crate::runtime::task::ThreadPriority,
         ) -> io::Result<Self> {
@@ -1389,7 +1398,9 @@ mod sys {
             // (`udp_collector.cpp`). Best-effort: a stack that refuses it still
             // reaches the link.
             let _ = sock.set_multicast_hops_v6(1);
-            PortUse::Exclusive.bind(&sock, v6_bind_addr(0), PortOrigin::Chosen)?;
+            crate::net::bind_v6_beside(v4_port, |port| {
+                PortUse::Exclusive.bind(&sock, v6_bind_addr(port), PortOrigin::Chosen)
+            })?;
             Self::adopt(sock)
         }
 
@@ -1900,17 +1911,23 @@ mod sys {
 
     impl SockV6 {
         pub(super) fn bind_search(
+            v4_port: u16,
             pump_name: &str,
             pump_priority: ThreadPriority,
         ) -> io::Result<Self> {
-            Self::search(Sock::with_pump(bind_v6()?, pump_name, pump_priority)?)
+            Self::search(Sock::with_pump(
+                bind_v6(v4_port)?,
+                pump_name,
+                pump_priority,
+            )?)
         }
 
         #[cfg(unix)]
         pub(super) fn bind_search_on(
+            v4_port: u16,
             poller: &std::sync::Arc<crate::runtime::readiness::Poller>,
         ) -> io::Result<Self> {
-            Self::search(Sock::on_poller(bind_v6()?, poller)?)
+            Self::search(Sock::on_poller(bind_v6(v4_port)?, poller)?)
         }
 
         fn search(sock: Sock) -> io::Result<Self> {
@@ -1995,16 +2012,16 @@ mod sys {
         io::Error::new(io::ErrorKind::BrokenPipe, "SEARCH receive pump stopped")
     }
 
-    /// An ephemeral `AF_INET6` datagram socket on `[::]`, with `IPV6_V6ONLY`
-    /// set **before** the bind, which is the only point at which it takes
-    /// effect.
+    /// An `AF_INET6` datagram socket on `[::]` beside the v4 one on `v4_port`,
+    /// with `IPV6_V6ONLY` set **before** the bind, which is the only point at
+    /// which it takes effect.
     ///
     /// Hand-rolled for that ordering, as `std::net::UdpSocket::bind` binds as
     /// it constructs. `IPV6_V6ONLY` is not optional here: without it a
     /// dual-stack bind would take the v4-mapped copy of traffic the v4 SEARCH
     /// socket is already receiving, and the engine would see every reply twice.
     #[cfg(unix)]
-    fn bind_v6() -> io::Result<UdpSocket> {
+    fn bind_v6(v4_port: u16) -> io::Result<UdpSocket> {
         use std::os::fd::AsRawFd;
         let socket = UdpSocket::from(crate::runtime::socket::os_socket(
             libc::AF_INET6,
@@ -2018,22 +2035,26 @@ mod sys {
         // SAFETY: `sockaddr_in6` is plain-old-data.
         let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
         sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-        // SAFETY: `sin6` is fully initialized and the length is exact.
-        let rc = unsafe {
-            libc::bind(
-                fd,
-                std::ptr::addr_of!(sin6).cast(),
-                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::net::bind_v6_beside(v4_port, |port| {
+            sin6.sin6_port = port.to_be();
+            // SAFETY: `sin6` is fully initialized and the length is exact.
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    std::ptr::addr_of!(sin6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })?;
         Ok(socket)
     }
 
     #[cfg(not(unix))]
-    fn bind_v6() -> io::Result<UdpSocket> {
+    fn bind_v6(_v4_port: u16) -> io::Result<UdpSocket> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "IPv6 bind on a non-Unix exec-backend socket",
@@ -2824,7 +2845,7 @@ mod tests {
     /// The v6 cases need an IPv6 stack and a routable `::1`; a host without
     /// them fails here, because an early return would score as a pass.
     fn bind_v6() -> SearchUdpSocketV6 {
-        SearchUdpSocketV6::bind_search("test-PVAC-UDP6", ThreadPriority::Medium)
+        SearchUdpSocketV6::bind_search(&bind(), "test-PVAC-UDP6", ThreadPriority::Medium)
             .expect("these tests need an IPv6 stack (and `::1` on loopback)")
     }
 
@@ -2886,6 +2907,46 @@ mod tests {
             .expect_err("no interface has that index");
         sock.send_to(b"end", to.into()).await.expect("send");
         assert_eq!(datagrams_until_end(&rx), [b"by any"]);
+    }
+
+    /// Beside the v4 socket on its number, or, where a stranger holds that, on
+    /// another: the search goes on over IPv6.
+    #[epics_macros_rs::epics_test]
+    async fn v6_binds_beside_the_v4_socket() {
+        let beside = |v4: &SearchUdpSocket| {
+            let v6 = SearchUdpSocketV6::bind_search(v4, "test-PVAC-UDP6", ThreadPriority::Medium)
+                .expect("these tests need an IPv6 stack");
+            (v6.local_addrs()[0].port(), v6)
+        };
+        let hold = |port: u16| {
+            let udp = Some(socket2::Protocol::UDP);
+            let s = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, udp).unwrap();
+            s.set_only_v6(true).unwrap();
+            let held = s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into());
+            held.map(|()| s)
+        };
+
+        let v4 = bind();
+        let (port, _v6) = beside(&v4);
+        assert!(
+            port == v4.port() || hold(v4.port()).is_err(),
+            "[::]:{port} beside {}, which is free on IPv6",
+            v4.port()
+        );
+
+        let v4 = bind();
+        let _held = hold(v4.port());
+        let (port, v6) = beside(&v4);
+        assert_ne!(port, v4.port());
+        v6.send_to(b"PVA-SEARCH6", (Ipv6Addr::LOCALHOST, port).into())
+            .await
+            .expect("send");
+        let mut buf = [0u8; 64];
+        let dg = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, v6.recv(&mut buf))
+            .await
+            .expect("a datagram sent to ourselves arrives")
+            .expect("recv");
+        assert_eq!(&buf[..dg.n], b"PVA-SEARCH6");
     }
 
     /// Round-trip over `::1`, through whichever receive path this build

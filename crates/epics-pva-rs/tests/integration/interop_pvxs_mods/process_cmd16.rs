@@ -12,6 +12,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use epics_pva_rs::proto::{ByteOrder, Command, PvaHeader, ReadExt, WriteExt, encode_string_into};
+use fact_budget::FACT_BUDGET;
 
 use super::interop_helpers::{
     PvxsLogs, SOFT_IOC_PVX, ioc_ready, require_pvxs, soft_ioc_pvx_command, start_pvxs,
@@ -98,7 +99,7 @@ fn replies_to_cmd16(addr: SocketAddr) -> (Vec<u8>, SocketAddr) {
     let mut stream = TcpStream::connect(addr).expect("connect");
     let me = stream.local_addr().expect("local addr");
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(FACT_BUDGET))
         .expect("read timeout");
     let order = handshake(&mut stream);
 
@@ -160,7 +161,7 @@ fn pvxs_ignores_a_process_request() {
     let (replies, me) = replies_to_cmd16(addr);
     assert_eq!(replies, Vec::<u8>::new());
     let lines = ignore_lines(me);
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     let err = loop {
         let err = std::fs::read_to_string(&logs.err).unwrap_or_default();
         if lines.iter().all(|l| err.contains(l)) || std::time::Instant::now() > deadline {

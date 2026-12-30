@@ -13,6 +13,7 @@ use fact_budget::FACT_BUDGET;
 
 use super::blocking::tests::isolated_config;
 use super::crossed_exec::op;
+use super::held_write::Hold;
 use super::read_race::{Client, nt_scalar, op_reply};
 use super::source::{
     ChannelContext, ChannelControl, ChannelSource, DynSource, MonitorStream, OpError,
@@ -24,7 +25,8 @@ use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, ScalarType, TypedScalarArray};
 use crate::test_alloc::large;
 
-/// Far more than the sockets of one connection hold.
+/// The sockets of one connection take less than two of these: Windows takes the
+/// first whole.
 const LARGE: usize = 8 << 20;
 const CHUNKS: usize = 200;
 
@@ -612,6 +614,8 @@ struct Gated {
 enum Told {
     Late,
     KnobPut,
+    /// The server has ended `late`.
+    Closed,
 }
 
 /// What `late` answers to [`Late::ask`]; its PUT reads what it changes.
@@ -675,6 +679,11 @@ impl ChannelSource for Gated {
             *self.late.lock() = Some(channel.clone());
         }
     }
+    fn notify_channel_close(&self, name: &[u8], _: &ChannelContext, _: &ChannelControl) {
+        if name == b"late" {
+            let _ = self.told.lock().send(Told::Closed);
+        }
+    }
 }
 
 /// A client of [`Gated`] that reads nothing unless told to.
@@ -683,6 +692,7 @@ struct Late<S> {
     source: Arc<Gated>,
     told: Receiver<Told>,
     client: Client,
+    held: Option<Hold>,
     late: u32,
     knob: u32,
 }
@@ -691,7 +701,7 @@ const LATE_CID: u32 = 2;
 const READBACK: u32 = 10;
 const LATE_PUT: u32 = 11;
 const RPC: u32 = 12;
-const KNOB_PUTS: [u32; 2] = [13, 14];
+const KNOB_PUTS: [u32; 3] = [13, 14, 15];
 
 impl<S> Late<S> {
     /// With its ops open.
@@ -715,6 +725,7 @@ impl<S> Late<S> {
             (late, LATE_PUT),
             (knob, KNOB_PUTS[0]),
             (knob, KNOB_PUTS[1]),
+            (knob, KNOB_PUTS[2]),
         ] {
             client.send(&PvaCodec::new().build_put_init(sid, ioid, &request));
             assert!(op_reply(&client.reply(Command::Put)).2);
@@ -729,9 +740,22 @@ impl<S> Late<S> {
             source,
             told,
             client,
+            held: None,
             late,
             knob,
         }
+    }
+
+    /// From here to [`Self::read`] nothing leaves the server: its writer stands in
+    /// the answer to a PUT. An image takes the whole of the send budget, so none
+    /// gets there beside that answer.
+    fn stop_reading(&mut self) {
+        let addr = self.client.stream.local_addr().expect("local addr");
+        let held = Hold::new(addr);
+        self.put(KNOB_PUTS[0]);
+        self.wait_for(Told::KnobPut, 1);
+        held.wait_for_writer();
+        self.held = Some(held);
     }
 
     /// One op of each kind on `late`.
@@ -746,13 +770,16 @@ impl<S> Late<S> {
             .send(&op(Command::Rpc, late, RPC, 0, &[&request]));
     }
 
-    /// GETs of the other image, more than the server has room for.
+    /// GETs of the other image, more than the line has room for. The server answers
+    /// one that has room before it reads on, so the line is full once the PUT behind
+    /// them has run.
     fn fill_line(&mut self) {
         for ioid in ASKED..ASKED + MORE {
             let get = PvaCodec::new().build_get(self.client.sid, ioid);
             self.client.send(&get);
         }
-        self.put(KNOB_PUTS[0]);
+        self.put(KNOB_PUTS[1]);
+        self.wait_for(Told::KnobPut, 1);
     }
 
     fn put(&mut self, ioid: u32) {
@@ -770,6 +797,7 @@ impl<S> Late<S> {
     /// All that comes until the images, the last of the PUTs and, if `closed`,
     /// the end of `late` are there, and until an ECHO asked for then.
     fn read(&mut self, closed: bool) -> Vec<(u8, u32)> {
+        self.held = None;
         let mut came = Vec::new();
         let mut asked = false;
         loop {
@@ -781,7 +809,7 @@ impl<S> Late<S> {
             let of_op = [Command::Get, Command::Put, Command::Rpc].map(|c| c.code());
             assert!(success || !of_op.contains(&command));
             came.push((command, ioid));
-            let answered = came.contains(&(Command::Put.code(), KNOB_PUTS[1]))
+            let answered = came.contains(&(Command::Put.code(), KNOB_PUTS[2]))
                 && gets(&came).len() == MORE as usize;
             if answered && (!closed || self.closed_at(&came).is_some()) && !asked {
                 self.client.send(&echo(b"last"));
@@ -829,13 +857,13 @@ fn an_op_its_client_ends_holds_up_nothing<S>(
     for late in [true, false] {
         for by in [By::Cancel, By::DestroyRequest, By::DestroyChannel] {
             let mut served = Late::start(&serve, None);
+            served.stop_reading();
             served.ask();
             if !late {
                 served.source.open();
                 served.wait_for(Told::Late, LATE_ANSWERS);
             }
             served.fill_line();
-            served.wait_for(Told::KnobPut, 1);
             if late {
                 served.source.open();
                 served.wait_for(Told::Late, LATE_ANSWERS);
@@ -853,11 +881,9 @@ fn an_op_its_client_ends_holds_up_nothing<S>(
                     });
                 }
             }
-            served.put(KNOB_PUTS[1]);
+            served.put(KNOB_PUTS[2]);
             // DESTROY_CHANNEL has a reply of its own, which waits for room.
-            if !whole {
-                served.wait_for(Told::KnobPut, 1);
-            }
+            served.wait_for(if whole { Told::Closed } else { Told::KnobPut }, 1);
             let came = served.read(whole);
             assert_eq!(gets(&came), Vec::from_iter(ASKED..ASKED + MORE), "{by:?}");
             for (command, ioid) in [
@@ -894,10 +920,10 @@ fn a_channel_its_server_closes_sends_the_value_it_was_given<S>(
         let monitor = codec.build_monitor_init(dut, MONITOR, &request, None);
         served.client.send(&monitor);
         assert!(op_reply(&served.client.reply(Command::Monitor)).2);
+        served.stop_reading();
         served.client.send(&codec.build_monitor_start(dut, MONITOR));
         served.client.send(&codec.build_get(late, GET));
         served.fill_line();
-        served.wait_for(Told::KnobPut, 1);
         post.try_send(image().1).expect("post");
         if given {
             served.source.open();
@@ -905,7 +931,7 @@ fn a_channel_its_server_closes_sends_the_value_it_was_given<S>(
         }
         served.source.late.lock().take().expect("open").close();
         post.try_send(image().1).expect("post");
-        served.put(KNOB_PUTS[1]);
+        served.put(KNOB_PUTS[2]);
         served.wait_for(Told::KnobPut, 1);
         let came = served.read(true);
         assert_eq!(gets(&came), Vec::from_iter(ASKED..ASKED + MORE));

@@ -5,8 +5,8 @@
 //! work to a task takes a unit here for each piece, and once the turn's units
 //! are gone it wakes the task and is [`Poll::Pending`]: the poll ends and the
 //! task goes to the end of its worker's queue. This is tokio's `coop` budget,
-//! which tokio sets only for its own runtime's tasks; there [`poll`] takes its
-//! unit from that one, whatever waker it is polled with.
+//! which tokio sets only for its own runtime's tasks; there a unit is one of
+//! tokio's, whatever waker it is asked for with.
 //!
 //! The units are for ops polled with the task's own waker, or with one that
 //! stands for it ([`poll_under`]). One polled with any other waker is neither
@@ -60,6 +60,18 @@ impl Drop for Back<'_> {
 /// asks [`poll`] for next is, once none is left.
 #[inline]
 pub fn take() {
+    count();
+    // The waker is for a refusal, and nothing is refused here.
+    #[cfg(tokio_backend)]
+    if let Poll::Ready(unit) =
+        tokio::task::coop::poll_proceed(&mut Context::from_waker(std::task::Waker::noop()))
+    {
+        unit.made_progress();
+    }
+}
+
+#[inline]
+fn count() {
     // `Err`: a thread-local's destructor runs after this one's, in no turn.
     let _ = TURN.try_with(|turn| turn.left.set(turn.left.get().saturating_sub(1)));
 }
@@ -80,7 +92,7 @@ pub fn poll<T>(cx: &mut Context<'_>, op: impl FnOnce(&mut Context<'_>) -> Poll<T
         #[cfg(tokio_backend)]
         unit.made_progress();
         if TURN.try_with(|turn| turn.task.get() == waker) == Ok(true) {
-            take();
+            count();
         }
     }
     polled
@@ -146,7 +158,7 @@ pub(crate) async fn look<T>(mut op: impl FnMut(&mut Context<'_>) -> Poll<T>) -> 
     std::future::poll_fn(|cx| {
         std::task::ready!(poll_due(cx, &mut put_off));
         if TURN.try_with(|turn| turn.task.get() == cx.waker().data()) == Ok(true) {
-            take();
+            count();
         }
         #[cfg(tokio_backend)]
         if let Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx) {
@@ -169,6 +181,10 @@ pub fn poll_under<T>(
     own: &mut Context<'_>,
     op: impl FnOnce(&mut Context<'_>) -> Poll<T>,
 ) -> Poll<T> {
+    #[cfg(tokio_backend)]
+    if !tokio::task::coop::has_budget_remaining() {
+        drop(std::task::ready!(tokio::task::coop::poll_proceed(own)));
+    }
     TURN.with(|turn| {
         let before = turn.task.get();
         if before == task.waker().data() {
@@ -297,6 +313,31 @@ pub(super) mod tests {
                     }
                 });
                 assert_eq!(seen, before_next, "{work} pieces of work, {worker:?}");
+            }
+        }
+    }
+
+    /// A frame that was read with others is such a piece, taken under the
+    /// waker of the arm that reads.
+    #[test]
+    fn work_that_cannot_be_refused_ends_the_turn_at_the_next_poll() {
+        let units = UNITS as usize;
+        for &worker in WORKERS {
+            for (at_a_time, before_next) in [(1, units), (units - 1, 2 * (units - 1)), (300, 300)] {
+                let seen = done_when_the_next_task_runs(worker, |done| async move {
+                    while done.load(Ordering::Relaxed) < 10 * units {
+                        poll_fn(|cx| {
+                            let arm = cx.waker().clone();
+                            poll_under(cx, &mut Context::from_waker(&arm), |_| Poll::Ready(()))
+                        })
+                        .await;
+                        for _ in 0..at_a_time {
+                            take();
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+                assert_eq!(seen, before_next, "{at_a_time} at a time, {worker:?}");
             }
         }
     }

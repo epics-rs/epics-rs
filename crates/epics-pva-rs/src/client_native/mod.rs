@@ -21,6 +21,7 @@
 pub mod beacon_throttle;
 pub mod channel;
 pub mod context;
+mod ioid_map;
 mod login;
 pub(crate) mod monitor_queue;
 pub mod operation;
@@ -67,6 +68,7 @@ mod seam_guard {
         ("beacon_throttle.rs", "impl BeaconTracker"),
         ("channel.rs", "impl ConnectionPool"),
         ("context.rs", "impl PvaClient"),
+        ("ioid_map.rs", "impl Hasher for IoidHasher"),
         ("login.rs", "impl Login"),
         ("mod.rs", "pub mod context;"),
         ("monitor_queue.rs", "impl MonitorBacklog"),

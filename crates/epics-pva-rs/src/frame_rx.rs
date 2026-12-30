@@ -327,14 +327,11 @@ mod tests {
         assert_eq!(read_now(&mut rx, &mut reader), None, "nothing in hand");
     }
 
-    /// One read may hold thousands of small frames: they count against the
-    /// turn, so the reader gives way before its next read, and never while a
-    /// frame is in hand.
-    #[test]
-    fn a_flood_of_small_frames_does_not_keep_the_worker() {
-        use epics_base_rs::runtime::background::{CallbackPool, CallbackPriority, spawn_future};
-        use epics_base_rs::runtime::task::block_on_sync;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    const ONE_READ: usize = STAGING / PvaHeader::SIZE;
+
+    /// Takes small frames without end, as many as a read holds at a time.
+    async fn flooded(taken: std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
 
         struct Flood(Vec<u8>);
         impl AsyncRead for Flood {
@@ -352,32 +349,50 @@ mod tests {
             }
         }
 
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        let mut reader = Flood(control_frame(ControlCommand::EchoRequest.code(), 0));
+        while taken.load(Ordering::Relaxed) < 3 * ONE_READ {
+            while rx.next_frame().unwrap().is_some() {
+                taken.fetch_add(1, Ordering::Relaxed);
+            }
+            rx.read_from(&mut reader).await.unwrap().expect("open");
+        }
+    }
+
+    /// One read may hold thousands of small frames: they count against the
+    /// turn, so the reader gives way before its next read, and never while a
+    /// frame is in hand.
+    #[test]
+    fn a_flood_of_small_frames_does_not_keep_the_worker() {
+        use epics_base_rs::runtime::background::{CallbackPool, CallbackPriority, spawn_future};
+        use epics_base_rs::runtime::task::block_on_sync;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         const BAND: CallbackPriority = CallbackPriority::Medium;
-        const ONE_READ: usize = STAGING / PvaHeader::SIZE;
         let pool = CallbackPool::with_config(16, 1);
         let (queued, both_queued) = std::sync::mpsc::channel::<()>();
         pool.request(BAND, Box::new(move || both_queued.recv().expect("queued")))
             .expect("request");
         let taken = std::sync::Arc::new(AtomicUsize::new(0));
-        let seen = taken.clone();
-        let connection = spawn_future(&pool.handle(), BAND, async move {
-            let mut rx = FrameRx::new(PeerRole::Client, None);
-            let mut reader = Flood(control_frame(ControlCommand::EchoRequest.code(), 0));
-            while taken.load(Ordering::Relaxed) < 3 * ONE_READ {
-                while rx.next_frame().unwrap().is_some() {
-                    taken.fetch_add(1, Ordering::Relaxed);
-                }
-                rx.read_from(&mut reader).await.unwrap().expect("open");
-            }
+        let connection = spawn_future(&pool.handle(), BAND, flooded(taken.clone()));
+        let next = spawn_future(&pool.handle(), BAND, async move {
+            taken.load(Ordering::Relaxed)
         });
-        let next = spawn_future(
-            &pool.handle(),
-            BAND,
-            async move { seen.load(Ordering::Relaxed) },
-        );
         queued.send(()).expect("the worker waits");
         assert_eq!(block_on_sync(next).unwrap().expect("next"), ONE_READ);
         block_on_sync(connection).unwrap().expect("connection");
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_flood_of_small_frames_does_not_keep_a_worker_of_tokio() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let taken = std::sync::Arc::new(AtomicUsize::new(0));
+        let connection = tokio::spawn(flooded(taken.clone()));
+        let next = tokio::spawn(async move { taken.load(Ordering::Relaxed) });
+        assert_eq!(next.await.unwrap(), ONE_READ);
+        connection.await.unwrap();
     }
 
     /// Reading ahead sees the peer close whatever frame is in hand, waits

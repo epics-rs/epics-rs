@@ -155,6 +155,7 @@ pub(crate) fn member_bit(fields: &[(String, FieldDesc)], at: usize) -> usize {
 
 /// The member of `fields` that has `bit` in its span, `bit` counted as for
 /// [`member_bit`], and the bit counted from the member's own.
+#[cfg(feature = "client")]
 pub(crate) fn member_with_bit(
     fields: &[(String, FieldDesc)],
     bit: usize,

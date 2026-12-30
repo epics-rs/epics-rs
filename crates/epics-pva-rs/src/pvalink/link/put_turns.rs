@@ -2849,10 +2849,9 @@ async fn a_second_put_waits_once_for_a_channel_that_is_never_created() {
             .write(&[link; 4], &[VALUE_2, SAME_3], true)
             .into_iter()
             .for_each(|put| drop(put.let_go()));
-        bench
-            .server
-            .read_of([(A, Step::Destroy), (A, Step::Init)])
-            .await;
+        // The end of the replaced put's op is its own task's to send.
+        let init = bench.server.read_live().await;
+        assert_eq!((init.pv, init.step), (A, Step::Init));
     }
     assert!(
         went.elapsed() < Duration::from_secs(2),

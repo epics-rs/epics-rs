@@ -245,22 +245,35 @@ fn a_client_that_never_reads_is_dropped<S>(
 }
 
 fn a_flood_of_echoes_holds_one_answer<S>(
-    serve: impl FnOnce(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
 ) {
     const FLOOD: usize = 64;
-    let served = Served::start(serve, |_| ());
-    let mut reader = served.reader();
-    let frame = echo(&vec![0; large::SIZE]);
-    let since = large::since_now();
-    for _ in 0..FLOOD {
-        reader.client.send(&frame);
+    // The system may take the large reply whole, as Windows does. The second
+    // client has read it, so that ECHO answers leave there on every system.
+    for reply_left in [false, true] {
+        large::wait_for_none();
+        let served = Served::start(&serve, |_| ());
+        let mut reader = served.reader();
+        let frame = echo(&vec![0; large::SIZE]);
+        if reply_left {
+            reader.read(LARGE * 2);
+            // The server has freed the reply once another one is here.
+            reader.client.send(&echo(b"next"));
+            reader.client.reply(Command::Echo);
+        }
+        let since = large::since_now();
+        for _ in 0..FLOOD {
+            reader.client.send(&frame);
+        }
+        reader.put();
+        assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
+        // The answer that waits, the ECHO being read, and room to grow it into.
+        let held = since.most();
+        assert!(held <= 4 * large::SIZE, "{held} bytes held");
+        let more = reader.finish(&[Command::Echo, Command::Put]);
+        assert!(more.iter().all(|&c| c == Command::Echo.code()), "{more:?}");
+        assert!(more.len() + 1 < FLOOD, "{} answers", more.len() + 1);
     }
-    reader.put();
-    assert_eq!(served.puts.recv_timeout(FACT_BUDGET), Ok(()));
-    // The answer that waits, the ECHO being read, and room to grow it into.
-    let held = since.most();
-    assert!(held <= 4 * large::SIZE, "{held} bytes held");
-    assert!(reader.finish(&[Command::Echo, Command::Put]).is_empty());
 }
 
 fn a_channel_ends_while_nothing_is_read<S>(

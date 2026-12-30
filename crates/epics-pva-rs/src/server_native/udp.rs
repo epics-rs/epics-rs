@@ -773,14 +773,15 @@ mod tests {
     }
 
     /// Start a server on `config` and send one SEARCH for its PV to `dest` on
-    /// its search port, out of the loopback interface; whether it answered.
+    /// its search port, out of the loopback interface, which it answers or not.
     /// The SEARCH is unicast-flagged whatever `dest` is: pvxs decides by the
     /// destination whether to forward or answer.
     #[cfg(target_os = "linux")]
-    async fn answers_search_to(
-        mut config: crate::server_native::PvaServerConfig,
+    async fn assert_search_to(
         dest: Ipv4Addr,
-    ) -> bool {
+        mut config: crate::server_native::PvaServerConfig,
+        answered: bool,
+    ) {
         use crate::nt::typed::TypedNT;
         use crate::server_native::{PvaServer, SharedPV, SharedSource};
         let pv = SharedPV::new();
@@ -808,16 +809,19 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         let client = tokio::net::UdpSocket::from_std(client).unwrap();
         let mut buf = [0u8; 1024];
+        let wait = if answered {
+            fact_budget::FACT_BUDGET
+        } else {
+            Duration::from_secs(1)
+        };
         loop {
-            let Ok(got) =
-                tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf)).await
-            else {
-                return false;
+            let Ok(got) = tokio::time::timeout(wait, client.recv_from(&mut buf)).await else {
+                return assert!(!answered, "{dest}: no answer");
             };
             let (n, _) = got.unwrap();
             let hdr = PvaHeader::decode(&mut Cursor::new(&buf[..n])).unwrap();
             if hdr.command == Command::SearchResponse.code() {
-                return true;
+                return assert!(answered, "{dest}: answered");
             }
         }
     }
@@ -836,24 +840,15 @@ mod tests {
             ],
             ..lo_mcast_server()
         };
-        assert!(
-            answers_search_to(config(true), group).await,
-            "AUTO_BEACON=YES"
-        );
-        assert!(
-            !answers_search_to(config(false), group).await,
-            "AUTO_BEACON=NO"
-        );
+        assert_search_to(group, config(true), true).await;
+        assert_search_to(group, config(false), false).await;
         // An address that no interface lists, but that the loopback one takes:
         // the SEARCH is answered from there.
         let unlisted = crate::server_native::PvaServerConfig {
             interfaces: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0).into()],
             ..config(true)
         };
-        assert!(
-            answers_search_to(unlisted, group).await,
-            "interface not listed"
-        );
+        assert_search_to(group, unlisted, true).await;
     }
 
     /// A unicast SEARCH to a local address outside `EPICS_PVAS_INTF_ADDR_LIST`
@@ -861,8 +856,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_search_to_an_unlisted_address_is_not_answered() {
-        assert!(answers_search_to(lo_mcast_server(), Ipv4Addr::LOCALHOST).await);
-        assert!(!answers_search_to(lo_mcast_server(), Ipv4Addr::new(127, 0, 0, 2)).await);
+        assert_search_to(Ipv4Addr::LOCALHOST, lo_mcast_server(), true).await;
+        assert_search_to(Ipv4Addr::new(127, 0, 0, 2), lo_mcast_server(), false).await;
     }
 
     /// Beacons leave from pvxs's unbound `beaconSender4`, so a group or a

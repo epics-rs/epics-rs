@@ -255,9 +255,18 @@ impl<S> Served<S> {
         serve: impl FnOnce(DynSource, PvaServerConfig) -> (S, SocketAddr),
         send_timeout: Duration,
     ) -> Self {
+        Self::start_of(serve, send_timeout, ARRAY)
+    }
+
+    /// The source's array has `bytes`, until the first post.
+    fn start_of(
+        serve: impl FnOnce(DynSource, PvaServerConfig) -> (S, SocketAddr),
+        send_timeout: Duration,
+        bytes: usize,
+    ) -> Self {
         let (got_tx, got) = std::sync::mpsc::channel();
         let (tx, closed) = std::sync::mpsc::channel();
-        let elements = Arc::new(vec![0.0; ARRAY / 8]);
+        let elements = Arc::new(vec![0.0; bytes / 8]);
         let source = Arc::new(Arrays {
             now: array_of(PvArray::from_owner(elements.clone()), 0.0),
             elements,
@@ -354,12 +363,12 @@ impl<S> Served<S> {
         (client, execs)
     }
 
-    fn replies_nobody_reads(&self, command: Command, subcmd: u8) {
+    fn replies_nobody_reads(&self, command: Command, subcmd: u8, bytes: usize) {
         let (mut client, execs) = self.execs(command, subcmd, "ring", OPS);
         let since = large::since_now();
         client.send(&execs);
         // A block is up to twice the frame that grew it.
-        self.assert_held(client, &since, 2 * (send_budget() + 2 * ARRAY));
+        self.assert_held(client, &since, 2 * (send_budget() + 2 * bytes));
     }
 
     /// The server is stopped while the replies of thousands of GETs wait for a
@@ -486,7 +495,12 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
         (Command::Put, 0x40),
         (Command::Rpc, 0x00),
     ] {
-        start(Duration::from_secs(1)).replies_nobody_reads(command, subcmd);
+        // The second fills the budget alone, however much the system buffers.
+        for bytes in [ARRAY, ARRAY.max(2 * send_budget().next_power_of_two())] {
+            large::wait_for_none();
+            Served::start_of(&serve, Duration::from_secs(1), bytes)
+                .replies_nobody_reads(command, subcmd, bytes);
+        }
     }
 }
 

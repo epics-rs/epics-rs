@@ -4510,6 +4510,19 @@ pub(crate) mod tests {
         assert!(outbox.ended.is_cancelled());
     }
 
+    /// A client of `server` whose ops wait up to `FACT_BUDGET`, and which gives
+    /// a silent circuit up only later: no op is answered through that.
+    #[cfg(tokio_backend)]
+    fn patient_client(
+        server: &crate::server_native::PvaServer,
+    ) -> crate::client_native::context::PvaClient {
+        crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .tcp_timeout(fact_budget::FACT_BUDGET * 2)
+            .build()
+    }
+
     /// A GET whose circuit the peer reset, sent before the client's own tasks
     /// have seen it, is answered over a new circuit.
     #[cfg(tokio_backend)]
@@ -4527,7 +4540,7 @@ pub(crate) mod tests {
         let source = SharedSource::new();
         source.add("RESET:PV", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
-        let client = server.client_config();
+        let client = patient_client(&server);
         client.pvget("RESET:PV").await.expect("the first GET");
         let channel = client.channel("RESET:PV").await.unwrap();
         let (first, _) = channel.ensure_active().await.unwrap();
@@ -4598,7 +4611,7 @@ pub(crate) mod tests {
         let source = SharedSource::new();
         source.add("LAST:PV", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
-        let client = server.client_config();
+        let client = patient_client(&server);
         let fields = [("value".to_owned(), PutLeaf::Str("2".into()))];
         for onto_present in [false, true] {
             let op = client.pvput_begin("LAST:PV", None, onto_present).await;

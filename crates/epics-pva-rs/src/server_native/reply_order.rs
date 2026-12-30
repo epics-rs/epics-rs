@@ -285,7 +285,10 @@ fn no_event_passes_a_read_older_than_it<S>(
     let mut newest = 0.0;
     let mut late = Vec::new();
     let mut crossed = 0;
-    for _ in 0..2000 {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    let mut rounds = 0;
+    while rounds < 2000 {
+        assert!(rounds > 0 || Instant::now() < deadline, "no event came");
         client.send(&codec.build_get(sid, 2));
         client.send(&op(Command::Put, sid, 3, 0x40, &[]));
         let mut replies = Vec::new();
@@ -305,10 +308,10 @@ fn no_event_passes_a_read_older_than_it<S>(
             }
         }
         crossed += u32::from(replies != [2, 3]);
+        rounds += u32::from(newest > 0.0);
     }
     source.over.store(true, Ordering::Relaxed);
     raiser.join().expect("the raiser");
-    assert!(newest > 0.0, "no event came");
     assert_eq!(
         late.first(),
         None,

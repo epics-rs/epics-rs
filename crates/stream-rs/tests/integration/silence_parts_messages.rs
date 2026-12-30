@@ -1527,12 +1527,12 @@ never_times_out! {
     a_cut_line_beside_empty_reads_called_back_to_nobody: "UNOTHING", true;
 }
 
-/// A message the port says is over has no silence to prove: its record held or
-/// not, no read goes to a device that may have nothing to say.
-fn asks_for_no_look(eos: Option<&'static str>, message: fn(&PortHandle, &'static str)) {
+/// A message the port says is over has no silence to prove: one look and no
+/// more, its record held or not.
+fn asks_no_more(period: u64, eos: Option<&'static str>, message: fn(&PortHandle, &'static str)) {
     test_block_on(async {
-        let protocol = "PollPeriod = 0; ReadTimeout = 100; p { in '%d'; }";
-        let ioc = &started(protocol, eos).await;
+        let protocol = format!("PollPeriod = {period}; ReadTimeout = 100; p {{ in '%d'; }}");
+        let ioc = &started(&protocol, eos).await;
         let reads = || ioc.reads.load(Ordering::Relaxed);
         let before = reads();
         ioc.while_held("REC", || {
@@ -1542,32 +1542,38 @@ fn asks_for_no_look(eos: Option<&'static str>, message: fn(&PortHandle, &'static
                 message(port, "2");
             });
             pause(400);
-            assert_eq!(reads() - before, 0);
+            assert_eq!(reads() - before, 1);
         });
         sees(ioc, "12", 0);
         pause(400);
-        assert_eq!(reads() - before, 1, "the first poll of the next run");
+        assert_eq!(reads() - before, 2, "the first poll of the next run");
         ioc.driver(move |port| message(port, "34"));
         sees(ioc, "1234", 0);
         pause(400);
-        assert_eq!(reads() - before, 2);
+        assert_eq!(reads() - before, 3);
     });
 }
 
-#[test]
-fn no_look_behind_a_message_the_device_ends() {
-    if !crate::common::ran_in_own_process() {
-        asks_for_no_look(None, ended);
-    }
+fn terminated(port: &PortHandle, text: &'static str) {
+    port.interrupts().notify(octet(&format!("{text}\n")));
 }
 
-#[test]
-fn no_look_behind_the_terminator_of_the_port() {
-    if !crate::common::ran_in_own_process() {
-        asks_for_no_look(Some("\n"), |port, text| {
-            port.interrupts().notify(octet(&format!("{text}\n")));
-        });
-    }
+macro_rules! one_look {
+    ($($name:ident: $period:expr, $eos:expr, $message:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            if !crate::common::ran_in_own_process() {
+                asks_no_more($period, $eos, $message);
+            }
+        }
+    )*};
+}
+
+one_look! {
+    one_look_behind_a_message_the_device_ends: 100_000, None, ended;
+    one_look_behind_a_message_the_device_ends_without_a_period: 0, None, ended;
+    one_look_behind_the_terminator_of_the_port: 100_000, Some("\n"), terminated;
+    one_look_behind_the_terminator_of_the_port_without_a_period: 0, Some("\n"), terminated;
 }
 
 /// The first half of the port's terminator is input as well, though no line

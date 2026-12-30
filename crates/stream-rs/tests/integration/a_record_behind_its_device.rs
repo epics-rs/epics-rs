@@ -4,7 +4,7 @@
 //! for it joins what comes during a run and drops that when it matches as
 //! nothing.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -664,8 +664,8 @@ record(calc, "CYCLES") { field(CALC, "VAL+1") }
     });
 }
 
-/// `PollPeriod = 0` polls again at once, also where the port has no
-/// connection yet.
+/// `PollPeriod = 0` polls once a second, also where the port has no connection
+/// yet and where its first poll finds nothing.
 #[test]
 fn reads_a_new_connection_without_a_poll_period() {
     if crate::common::ran_in_own_process() {
@@ -678,6 +678,8 @@ fn reads_a_new_connection_without_a_poll_period() {
         std::thread::spawn(move || {
             while let Ok((mut device, _)) = listener.accept() {
                 let Ok(line) = sends.recv() else { return };
+                // not-a-wait: the first poll comes before the line
+                std::thread::sleep(Duration::from_millis(300));
                 device.write_all(line.as_bytes()).unwrap();
                 let Ok(_) = sends.recv() else { return };
             }
@@ -697,6 +699,50 @@ record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
             send.send(line).unwrap();
             ioc.until("R", value).await;
             send.send("close").unwrap();
+        }
+    });
+}
+
+/// The first poll behind the `@init` of a reconnect finds a port that the
+/// `@init` has just read empty.
+#[test]
+fn listens_on_behind_an_init_without_a_poll_period() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (close, closes) = channel::<()>();
+        std::thread::spawn(move || {
+            for n in 1.. {
+                let Ok((mut device, _)) = listener.accept() else {
+                    return;
+                };
+                let mut init = [0; 2];
+                device.read_exact(&mut init).unwrap();
+                assert_eq!(&init, b"I\n");
+                // not-a-wait: the first poll comes before the line
+                std::thread::sleep(Duration::from_millis(50));
+                device.write_all(format!("E{n}\n").as_bytes()).unwrap();
+                let Ok(()) = closes.recv() else { return };
+            }
+        });
+        let records = r#"
+record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
+    field(SCAN, "I/O Intr") }
+"#;
+        let protocol = "ReadTimeout = 2000; PollPeriod = 0; OutTerminator = LF; \
+                        r { in 'E%d'; @init { out 'I'; } } p { in 'E%d'; }";
+        let ioc = ioc(protocol, &format!("{RECORDS}{records}"), true, |_| {
+            let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+            let port = ip_port("TCP", &addr);
+            port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+        })
+        .await;
+        for value in ["1", "2", "3"] {
+            ioc.until("R", value).await;
+            close.send(()).unwrap();
         }
     });
 }

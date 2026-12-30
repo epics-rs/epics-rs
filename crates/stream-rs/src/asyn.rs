@@ -341,6 +341,15 @@ impl State {
         self.inits && self.news != News::No
     }
 
+    /// How long a client that listens waits for its next poll. 0 is no time
+    /// given: as a time it left the client deaf, or polled without a pause.
+    fn period(&self) -> Duration {
+        match self.reply_timeout_ms {
+            0 => LONGEST_PAUSE,
+            poll_ms => Duration::from_millis(poll_ms),
+        }
+    }
+
     /// When the client is to be told of a connection. A device that closes
     /// each for what the `@init` sends would have that at the pace asyn
     /// connects, so a record that asks it for nothing but input is told of one
@@ -349,10 +358,7 @@ impl State {
         if !(self.news == News::Held && self.connected) {
             return None;
         }
-        let pause = match self.reply_timeout_ms {
-            0 => LONGEST_PAUSE,
-            poll_ms => Duration::from_millis(poll_ms).min(LONGEST_PAUSE),
-        };
+        let pause = self.period().min(LONGEST_PAUSE);
         let waits = self.io_action == IoAction::None || self.io_action.polls();
         let told = self.told.filter(|_| waits);
         Some(told.map_or_else(Instant::now, |told| deadline_after(told, pause)))
@@ -373,7 +379,7 @@ impl State {
 
     /// The run has the port asked again and again for the start of its input.
     fn polls(&self) -> bool {
-        self.io_action == IoAction::AsyncRead && self.reply_timeout_ms != 0
+        self.io_action == IoAction::AsyncRead
     }
 
     /// The port, `asked` then, had nothing: that may prove the silence.
@@ -935,12 +941,8 @@ impl Inner {
         };
         if status.is_err() && matches!(state.stands(wait), Wait::Open(_)) {
             match action {
-                IoAction::AsyncRead => {
-                    // silently try again later
-                    let reply_timeout = secs(state.reply_timeout_ms);
-                    self.start_timer(&mut state, reply_timeout, Wait::Timed);
-                }
-                IoAction::AsyncReadMore => self.poll_later(&mut state),
+                // silently try again later
+                IoAction::AsyncRead | IoAction::AsyncReadMore => self.poll_later(&mut state),
                 _ => {
                     state.io_action = IoAction::None;
                     state.wait = Wait::Closed;
@@ -2683,8 +2685,7 @@ impl Inner {
         let silence = state.silence;
         match state.last_input {
             Some(last) => self.ask_in(silence.saturating_sub(last.elapsed())),
-            None if state.polls() => self
-                .ask_in(silence.saturating_add(duration_from_secs(secs(state.reply_timeout_ms)))),
+            None if state.polls() => self.ask_in(silence.saturating_add(state.period())),
             None => {}
         }
     }
@@ -2778,10 +2779,7 @@ impl Inner {
     fn end_poll(&self, wait: u64) {
         self.waiting(wait, |state| {
             state.look = Look::Empty;
-            // Every other retry C makes with a time of 0 too.
-            if state.io_action != IoAction::AsyncRead || state.reply_timeout_ms != 0 {
-                self.poll_later(state);
-            }
+            self.poll_later(state);
         });
     }
 
@@ -2790,7 +2788,7 @@ impl Inner {
     fn poll_later(&self, state: &mut State) {
         match (state.wait, state.io_action) {
             (Wait::Open(_), IoAction::AsyncRead) => {
-                self.start_timer(state, secs(state.reply_timeout_ms), Wait::Timed);
+                self.start_timer(state, state.period().as_secs_f64(), Wait::Timed);
                 self.ask_later(state);
             }
             (Wait::Open(Some(due)), IoAction::AsyncReadMore) => {

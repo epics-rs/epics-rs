@@ -375,7 +375,7 @@ tests! {
     }
     /// Nobody asks, but for the end of a silence.
     a_port_that_is_not_polled {
-        with("Terminator = LF; PollPeriod = 0; ReadTimeout = 100; p { in \"%s\"; }", |ioc| {
+        with("Terminator = LF; PollPeriod = 100000; ReadTimeout = 100; p { in \"%s\"; }", |ioc| {
             piece(ioc, "1\n");
             wait_until("the line", || ioc.get("REC") == "1" && polls(ioc));
             pause(LOOK);

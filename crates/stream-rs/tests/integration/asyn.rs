@@ -4114,15 +4114,16 @@ fn a_poll_that_failed_is_made_again_a_reply_timeout_later() {
         });
         port.handle.interrupts().notify(octet(b"2\r"));
         assert_eq!(port.read(), read(Success, b"2\r"));
-        // PollPeriod 0 makes it again at once.
+        // PollPeriod 0 makes it again a second later.
         fails(1, lost);
-        let made = port.reads.load(Ordering::Relaxed);
+        let (made, start) = (port.reads.load(Ordering::Relaxed), Instant::now());
         port.listen(0, NEVER_MS);
         ends();
         port.listen(0, NEVER_MS);
         until("a poll without a time", || {
             port.reads.load(Ordering::Relaxed) > made + 1
         });
+        assert!(start.elapsed() >= Duration::from_secs(1));
         port.handle.interrupts().notify(octet(b"3\r"));
         assert_eq!(port.read(), read(Success, b"3\r"));
     }
@@ -4147,6 +4148,20 @@ fn a_poll_that_failed_is_made_again_a_reply_timeout_later() {
     assert_eq!(port.read(), read(Success, b"1\r"));
     port.listen(NEVER_MS, NEVER_MS);
     until("a poll at once", || port.reads.load(Ordering::Relaxed) > 2);
+}
+
+/// At a port that calls no read back, too, `PollPeriod = 0` polls on, but does
+/// not spin.
+#[test]
+fn a_poll_without_a_period_is_made_once_a_second() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::answering("AZ", false, |_, buf| given(buf, b"1", VALUE));
+    let start = Instant::now();
+    port.listen(0, NEVER_MS);
+    until("three polls", || port.reads.load(Ordering::Relaxed) >= 3);
+    assert!(start.elapsed() >= Duration::from_secs(2));
 }
 
 /// One device of a port comes back only for a request of its own, which the

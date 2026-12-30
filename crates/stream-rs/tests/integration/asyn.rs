@@ -9,8 +9,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use asyn_rs::interfaces::InterfaceMask;
 use asyn_rs::manager::{PortManager, claim_port_driver};
@@ -3303,8 +3303,8 @@ struct Always {
     fails: Fails,
 }
 
-/// How many reads fail once all posts are made, with what, and whether the port
-/// goes down with each.
+/// How many reads fail once all posts are made, with what, and whether the
+/// device goes down with each.
 type Fails = Arc<Mutex<(usize, AsynStatus, bool)>>;
 
 impl PortDriver for Always {
@@ -3314,7 +3314,7 @@ impl PortDriver for Always {
     fn base_mut(&mut self) -> &mut PortDriverBase {
         &mut self.base
     }
-    fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+    fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let post = self.posts.pop_front();
         if let Some(text) = post {
@@ -3324,7 +3324,7 @@ impl PortDriver for Always {
             if fails.0 > 0 {
                 fails.0 -= 1;
                 if fails.2 {
-                    self.base.set_connected(false);
+                    self.base.set_addr_connected(user.addr, false);
                 }
                 return OctetReadResult::failed(no_answer(fails.1));
             }
@@ -3879,4 +3879,231 @@ fn a_poll_that_loses_its_port_tells_it() {
         assert_eq!(port.read(), read(Success, b"new\r"));
         assert!(port.calls.disconnects.try_recv().is_err());
     }
+}
+
+/// A record that listens starts anew at once when its poll fails. Where no
+/// read is called back, as at a parameter without a value, the next poll is the
+/// timer's, and what comes meanwhile is heard.
+#[test]
+fn a_poll_that_failed_is_made_again_a_reply_timeout_later() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, can_block, status, lost) in [
+        ("AF0", false, AsynStatus::Error, false),
+        ("AF1", true, AsynStatus::Error, false),
+        ("AF2", true, AsynStatus::Disabled, false),
+        ("AF3", true, AsynStatus::Disconnected, true),
+        ("AF4", true, AsynStatus::Overflow, false),
+        ("AF5", true, AsynStatus::Disconnected, false),
+        ("AF6", false, AsynStatus::Disconnected, false),
+    ] {
+        let port = Listening::on(name, can_block, &[]);
+        let fails = |times, down| *port.fails.lock().unwrap() = (times, status, down);
+        let ends = || {
+            if status == AsynStatus::Disconnected {
+                assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+            } else {
+                assert_eq!(port.read(), read(Fault, b""));
+            }
+        };
+        // As a Modbus port without its PLC, which stays up itself.
+        fails(1, false);
+        port.listen(NEVER_MS, NEVER_MS);
+        ends();
+        port.listen(NEVER_MS, NEVER_MS);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 1);
+        port.handle.interrupts().notify(octet(b"1\r"));
+        assert_eq!(port.read(), read(Success, b"1\r"));
+        // The next is due 20 ms after each, and the last of them succeeds.
+        fails(3, lost);
+        let start = Instant::now();
+        for _ in 0..3 {
+            port.listen(20, NEVER_MS);
+            ends();
+        }
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        port.listen(20, NEVER_MS);
+        until("the polls to go on", || {
+            port.reads.load(Ordering::Relaxed) >= 6
+        });
+        port.handle.interrupts().notify(octet(b"2\r"));
+        assert_eq!(port.read(), read(Success, b"2\r"));
+    }
+    // The poll behind it brings the line, and the next is made at once again.
+    let posts = Arc::new(OnceLock::<asyn_rs::port_handle::PortHandle>::new());
+    let port = Listening::answering("AF7", false, {
+        let posts = posts.clone();
+        move |at, buf| {
+            if at == 0 {
+                return OctetReadResult::failed(no_answer(AsynStatus::Error));
+            }
+            if at == 1 {
+                posts.get().unwrap().interrupts().notify(octet(b"1\r"));
+            }
+            given(buf, b"old", VALUE)
+        }
+    });
+    let _ = posts.set(port.handle.clone());
+    port.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(port.read(), read(Fault, b""));
+    port.listen(20, NEVER_MS);
+    assert_eq!(port.read(), read(Success, b"1\r"));
+    port.listen(NEVER_MS, NEVER_MS);
+    until("a poll at once", || port.reads.load(Ordering::Relaxed) > 2);
+}
+
+/// One device of a port comes back only for a request of its own, which the
+/// next poll has to be, as in C.
+#[test]
+fn a_poll_that_failed_brings_its_device_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, can_block) in [("AD0", false), ("AD1", true)] {
+        let flags = PortFlags {
+            multi_device: true,
+            can_block,
+            ..PortFlags::default()
+        };
+        let octets = InterfaceMask::OCTET;
+        let base = PortDriverBase::new(name, 2, flags, octets, octets);
+        let port = Listening::to(name, base, |base, reads, fails| Always {
+            base,
+            posts: VecDeque::new(),
+            reads,
+            fails,
+        });
+        *port.fails.lock().unwrap() = (1, AsynStatus::Disconnected, true);
+        port.listen(20, NEVER_MS);
+        assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+        port.listen(20, NEVER_MS);
+        until("the device to be read again", || {
+            port.reads.load(Ordering::Relaxed) >= 2
+        });
+    }
+}
+
+/// A device that answers no read and goes down at its first; `up` lets it
+/// come back.
+struct Comes {
+    base: PortDriverBase,
+    up: Arc<AtomicBool>,
+    polls: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl PortDriver for Comes {
+    fn base(&self) -> &PortDriverBase {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut PortDriverBase {
+        &mut self.base
+    }
+    fn connect(&mut self, _user: &AsynUser) -> asyn_rs::error::AsynResult<()> {
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(no_answer(Disconnected));
+        }
+        self.base.set_connected(true);
+        Ok(())
+    }
+    fn io_read_octet(&mut self, _user: &AsynUser, _buf: &mut [u8]) -> OctetReadResult {
+        let mut polls = self.polls.lock().unwrap();
+        polls.push(Instant::now());
+        if polls.len() > 1 {
+            return OctetReadResult::failed(no_answer(AsynErr));
+        }
+        self.up.store(false, Ordering::SeqCst);
+        self.base.set_connected(false);
+        OctetReadResult::failed(no_answer(Disconnected))
+    }
+}
+
+/// The poll that waits for its port and the timer's are one: also where the
+/// record starts anew at the connection, each comes a `ReplyTimeout` after the
+/// one before.
+#[test]
+fn a_poll_that_failed_is_made_once_as_its_port_comes_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const REPLY_MS: u64 = 50;
+    for (name, can_block, anew) in [
+        ("AC0", false, false),
+        ("AC1", true, false),
+        ("AC2", false, true),
+        ("AC3", true, true),
+    ] {
+        let up = Arc::new(AtomicBool::new(true));
+        let polls = Arc::new(Mutex::new(Vec::new()));
+        let base = Listening::base(InterfaceMask::OCTET, false, name, can_block);
+        let port = Listening::to(name, base, |base, _, _| Comes {
+            base,
+            up: up.clone(),
+            polls: polls.clone(),
+        });
+        let listen = || assert!(port.bus.bus().read_request(REPLY_MS, NEVER_MS, 0, true));
+        listen();
+        assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+        listen();
+        // absence-window: a poll of the port that is gone, over several timeouts.
+        std::thread::sleep(Duration::from_millis(4 * REPLY_MS));
+        assert_eq!(polls.lock().unwrap().len(), 1);
+        up.store(true, Ordering::SeqCst);
+        port.handle
+            .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+            .unwrap();
+        if anew {
+            listen();
+        }
+        for _ in 0..5 {
+            assert_eq!(port.read(), read(Fault, b""));
+            listen();
+        }
+        for polls in polls.lock().unwrap().windows(2) {
+            let apart = polls[1] - polls[0];
+            assert!(
+                apart >= Duration::from_millis(REPLY_MS),
+                "{name}: {apart:?}"
+            );
+        }
+    }
+}
+
+/// Only there and then: a port that calls its reads back and a GPIB one are
+/// read at once, and so is any behind the rest of a line or a command.
+#[test]
+fn a_read_that_failed_is_made_again_at_once_elsewhere() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let octets = InterfaceMask::OCTET;
+    for (name, interfaces, calls_back) in [
+        ("AG0", octets, true),
+        ("AGG", octets | InterfaceMask::GPIB, false),
+    ] {
+        let port = Listening::of(interfaces, calls_back, name, true, &[]);
+        port.fails.lock().unwrap().0 = 2;
+        for _ in 0..2 {
+            port.listen(NEVER_MS, NEVER_MS);
+            assert_eq!(port.read(), read(Fault, b""));
+        }
+    }
+
+    let begun = Listening::on("AG1", true, &[b"a"]);
+    begun.fails.lock().unwrap().0 = 1;
+    begun.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(begun.read(), read(Success, b"a"));
+    assert_eq!(begun.read(), read(Fault, b""));
+    begun.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(begun.reads.load(Ordering::Relaxed), 3);
+
+    let commanded = Listening::on("AG2", true, &[]);
+    commanded.fails.lock().unwrap().0 = 1;
+    commanded.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(commanded.read(), read(Fault, b""));
+    assert!(commanded.bus.bus().lock_request(WAIT.as_millis() as u64));
+    assert_eq!(commanded.calls.locks.recv_timeout(WAIT), Ok(Success));
+    assert!(commanded.bus.bus().unlock());
+    commanded.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(commanded.reads.load(Ordering::Relaxed), 2);
 }

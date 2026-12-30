@@ -165,6 +165,8 @@ enum Look {
     First,
     /// The first one found nothing.
     Empty,
+    /// It failed where none is called back: the next would at once, too.
+    Failed,
 }
 
 /// Whether [`Inner::write_output`] is at the port. The connection it makes is
@@ -758,9 +760,14 @@ impl Inner {
     ) -> Result<(), AsynError> {
         let bound = self.bound.get().expect("a live interface is bound");
         let mut state = self.state.lock();
+        let failed = state.look == Look::Failed && action == IoAction::AsyncRead && !state.gpib;
         let wait = state.open(action);
         with(&mut state);
-        let status = if bound.port.can_block() {
+        let status = if failed {
+            state.look = Look::Failed;
+            self.poll_later(&mut state);
+            Ok(())
+        } else if bound.port.can_block() {
             self.cell().unqueue();
             self.queue_request(priority, timeout)
         } else {
@@ -1443,6 +1450,8 @@ impl Inner {
             self.waiting(wait, |state| {
                 if state.look == Look::No {
                     state.look = Look::First;
+                } else if state.look == Look::Failed {
+                    state.look = Look::Empty;
                 }
                 let mut bytes_to_read = state.peeksize;
                 let buffersize = if state.expected_length > 0 {
@@ -1652,6 +1661,10 @@ impl Inner {
             }
             let copy = copied && own && status == AsynStatus::Success;
             let line_ends = eom_reason.intersects(EomReason::END | EomReason::EOS);
+            let in_time = !matches!(status, AsynStatus::Success | AsynStatus::Timeout);
+            if in_time && !calls_back && io_action == IoAction::AsyncRead {
+                self.waiting(wait, |state| state.look = Look::Failed);
+            }
             match status {
                 AsynStatus::Success if puts_back => {
                     let mut state = self.state.lock();
@@ -2259,7 +2272,7 @@ impl Inner {
 
     /// `timerExpired()`
     fn timer_expired(self: &Arc<Self>) {
-        let (io_action, connected) = {
+        let (io_action, put_off) = {
             let mut state = self.state.lock();
             if state.lost {
                 drop(state);
@@ -2296,7 +2309,7 @@ impl Inner {
                 IoAction::AsyncReadMore => state.wait = Wait::Closed,
                 _ => state.wait = Wait::Open(None),
             }
-            (io_action, state.connected)
+            (io_action, state.look == Look::Failed)
         };
         match io_action {
             IoAction::ReceiveEvent => {
@@ -2315,7 +2328,10 @@ impl Inner {
             IoAction::AsyncRead => {
                 // No async input for some time, thus let's poll.
                 let autoconnect = self.user.lock().is_auto_connect().unwrap_or(false);
-                if autoconnect && !connected {
+                // a read may answer asynDisconnected on a port that is up
+                let connected = self.user.lock().is_connected().unwrap_or(false);
+                // a poll put off brings a single device back, as C's next one
+                if autoconnect && !put_off && !connected {
                     // has explicitely been disconnected: a poll would
                     // autoConnect which is not what we want; just retry later
                     self.poll_later(&mut self.state.lock());

@@ -155,8 +155,8 @@ set_requestfile_path("$(ADSIMDETECTOR)/db")
 set_savefile_path("$(ADSIMDETECTOR)/ioc/autosave")
 
 # Restore saved values (pass0 = before device init, pass1 = after)
-set_pass0_restoreFile("simDetector_settings.req", "P=$(PREFIX),R=$(CAM)")
-set_pass1_restoreFile("simDetector_settings.req", "P=$(PREFIX),R=$(CAM)")
+set_pass0_restoreFile("simDetector_settings.sav")
+set_pass1_restoreFile("simDetector_settings.sav")
 
 # Periodic save every 5 seconds
 create_monitor_set("simDetector_settings.req", 5, "P=$(PREFIX),R=$(CAM)")

@@ -24,12 +24,12 @@ use epics_pva_rs::server_native::MonitorStream;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Duration;
 
 use epics_pva_rs::proto::{ByteOrder, ControlCommand, PvaHeader};
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
+use fact_budget::FACT_BUDGET;
 
 /// Minimal source — the control-frame path is independent of channels, so
 /// the server needs no real PVs to handle SET_BYTE_ORDER / ECHO.
@@ -88,9 +88,7 @@ async fn server_relatches_outbound_order_on_mid_stream_set_byte_order() {
     let response_order = tokio::task::spawn_blocking(move || {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_nodelay(true).ok();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(FACT_BUDGET)).unwrap();
 
         // The server's first frame is its handshake SET_BYTE_ORDER; assert
         // it announces Little (the configured starting order).

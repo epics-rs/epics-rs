@@ -165,8 +165,23 @@ pub(crate) fn build_beacon(
     out
 }
 
-/// pvxs `beaconSender4`: unbound until the first send, broadcast on.
-pub(crate) fn beacon_socket_v4() -> std::io::Result<std::net::UdpSocket> {
+/// The sockets that beacon to `dests`, bound beside each other: the IPv6 one
+/// for an IPv6 destination, and `None` where the host has no IPv6 (the beacons
+/// stay IPv4-only).
+pub(crate) fn beacon_sockets(
+    dests: &[Endpoint],
+) -> std::io::Result<(std::net::UdpSocket, Option<std::net::UdpSocket>)> {
+    let v4 = beacon_socket_v4()?;
+    let v6 = if dests.iter().any(|e| e.addr.is_ipv6()) {
+        beacon_socket_v6(v4.local_addr()?.port())
+    } else {
+        None
+    };
+    Ok((v4, v6))
+}
+
+/// pvxs `beaconSender4`: broadcast on.
+fn beacon_socket_v4() -> std::io::Result<std::net::UdpSocket> {
     let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     sock.set_broadcast(true)?;
     Ok(sock)
@@ -198,10 +213,9 @@ pub(crate) fn egress(
     ep.scoped_addr(ifmap)
 }
 
-/// pvxs `beaconSender6`: a v6-only ephemeral socket for the v6 groups, or
-/// `None` where the host has no v6 (the beacons stay v4-only).
+/// pvxs `beaconSender6`: a v6-only socket for the v6 groups.
 #[cfg(not(epics_embedded_target))]
-pub(crate) fn beacon_socket_v6() -> Option<std::net::UdpSocket> {
+fn beacon_socket_v6(v4_port: u16) -> Option<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let sock = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
@@ -214,21 +228,18 @@ pub(crate) fn beacon_socket_v6() -> Option<std::net::UdpSocket> {
     if let Err(e) = sock.set_only_v6(true) {
         debug!("v6 beacon socket: set_only_v6 failed: {e}");
     }
-    let bind = SocketAddr::V6(std::net::SocketAddrV6::new(
-        std::net::Ipv6Addr::UNSPECIFIED,
-        0,
-        0,
-        0,
-    ));
-    if let Err(e) = sock.bind(&bind.into()) {
-        debug!("v6 beacon socket: bind {bind} failed: {e}; v6 beacon disabled");
+    let bound = epics_base_rs::net::bind_v6_beside(v4_port, |port| {
+        sock.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())
+    });
+    if let Err(e) = bound {
+        debug!("v6 beacon socket: bind failed: {e}; v6 beacon disabled");
         return None;
     }
     Some(sock.into())
 }
 
 #[cfg(epics_embedded_target)]
-pub(crate) fn beacon_socket_v6() -> Option<std::net::UdpSocket> {
+fn beacon_socket_v6(_v4_port: u16) -> Option<std::net::UdpSocket> {
     None
 }
 
@@ -272,14 +283,11 @@ impl BeaconSender {
             &interfaces.bcast_ifaces(),
             udp_port,
         );
+        let (v4, v6) = beacon_sockets(&dests)?;
         Ok(Self {
             source,
-            v4: beacon_socket_v4()?,
-            v6: if dests.iter().any(|e| e.addr.is_ipv6()) {
-                beacon_socket_v6()
-            } else {
-                None
-            },
+            v4,
+            v6,
             dests: dests.into_iter().map(BeaconDest::from).collect(),
             cycle: BeaconCycle::new(
                 config.beacon_period,
@@ -332,6 +340,17 @@ pub(crate) mod tests {
 
     fn tcp(port: u16) -> Transport {
         Transports::Tcp(port).announced()
+    }
+
+    /// Our IPv6 socket has our IPv4 one's number, unless another socket
+    /// holds that on IPv6.
+    pub(crate) fn assert_beside(v4: u16, v6: u16) {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let alone = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        alone.set_only_v6(true).unwrap();
+        let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, v4));
+        let free = alone.bind(&addr.into()).is_ok();
+        assert!(v4 == v6 || !free, "IPv4 on {v4}, IPv6 on {v6}");
     }
 
     /// The burst runs at `beacon_period`, then the long period; the
@@ -421,7 +440,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_v6_group_destination_takes_its_ttl_and_interface() {
-        let Some(sock) = beacon_socket_v6() else {
+        let Some(sock) = beacon_socket_v6(0) else {
             return;
         };
         let group = std::net::SocketAddrV6::new("ff02::1".parse().unwrap(), 5076, 0, 0);
@@ -468,7 +487,7 @@ pub(crate) mod tests {
     fn a_ttl_the_system_refuses_goes_out_as_the_default() {
         let ifmap = crate::config::IfaceMap::current();
         let v4 = beacon_socket_v4().unwrap();
-        let v6 = beacon_socket_v6();
+        let v6 = beacon_socket_v6(0);
         let group = |addr: &str, ttl| Endpoint {
             addr: addr.parse().unwrap(),
             ttl,
@@ -538,7 +557,7 @@ pub(crate) mod tests {
     #[test]
     fn a_destination_on_an_interface_that_is_not_up_is_not_sent_elsewhere() {
         let v4 = beacon_socket_v4().expect("a beacon socket");
-        let Some(v6) = beacon_socket_v6() else {
+        let Some(v6) = beacon_socket_v6(0) else {
             return;
         };
         let to = |addr: &str, iface: Option<&str>| {
@@ -645,7 +664,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_v6_interface_the_system_refuses_is_an_error() {
-        let Some(sock) = beacon_socket_v6() else {
+        let Some(sock) = beacon_socket_v6(0) else {
             return;
         };
         let to = Refused::new();
@@ -664,7 +683,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_destination_may_name_its_interface_by_address() {
-        let Some(sock) = beacon_socket_v6() else {
+        let Some(sock) = beacon_socket_v6(0) else {
             return;
         };
         let ifmap = crate::config::IfaceMap::current();
@@ -750,6 +769,35 @@ pub(crate) mod tests {
                 cycles >= 2 && had.iter().all(|had| !had.is_empty())
             });
             had
+        }
+
+        /// A server beacons to both families from one number. An IPv6-only
+        /// socket alone on its own lets the kernel hand that number to a pvxs
+        /// client's IPv4 socket, and the client ends.
+        #[epics_macros_rs::epics_test]
+        async fn the_beacons_of_both_families_leave_from_one_number() {
+            for driver in DRIVERS {
+                let clients = ["127.0.0.1:0", "[::1]:0"].map(|addr| {
+                    let client = UdpSocket::bind(addr).expect("a client");
+                    let wait = Some(fact_budget::FACT_BUDGET);
+                    client.set_read_timeout(wait).expect("a read timeout");
+                    client
+                });
+                let mut config = PvaServerConfig::isolated();
+                config.auto_beacon = false;
+                config.beacon_destinations = clients
+                    .iter()
+                    .map(|c| c.local_addr().unwrap().into())
+                    .collect();
+                let (server, _) = serve(driver, config);
+                // The server may run on this thread.
+                let ports = crate::test_reactor().spawn_blocking(move || {
+                    clients.map(|c| c.recv_from(&mut [0; 256]).expect("a beacon").1.port())
+                });
+                let [v4, v6] = ports.await.unwrap_or_else(|e| panic!("{driver}: {e}"));
+                assert_beside(v4, v6);
+                drop(server);
+            }
         }
 
         fn to(addr: &str, port: u16, iface: &str) -> Endpoint {

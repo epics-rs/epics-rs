@@ -1,11 +1,11 @@
 # Motor positions
-mini:ph:mtr.VAL
+mini:ph:mtr.DVAL
 mini:ph:mtr.OFF
-mini:edge:mtr.VAL
+mini:edge:mtr.DVAL
 mini:edge:mtr.OFF
-mini:slit:mtr.VAL
+mini:slit:mtr.DVAL
 mini:slit:mtr.OFF
-mini:dot:mtrx.VAL
+mini:dot:mtrx.DVAL
 mini:dot:mtrx.OFF
-mini:dot:mtry.VAL
+mini:dot:mtry.DVAL
 mini:dot:mtry.OFF

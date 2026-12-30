@@ -1875,14 +1875,18 @@ impl Scene {
     }
 
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
+        self.held_short_of(11.0, r, e, mode).await;
+    }
+
+    async fn held_short_of(&self, degrees: f64, r: &Rig, e: f64, mode: f64) {
         r.rests().await;
-        assert!(self.at(r) < 10.9, "{}", r.shown());
+        assert!(self.at(r) < degrees - 0.1, "{}", r.shown());
         self.unless_lost(r, ("E", e)).await;
         self.assert_told_of_the_stop(r, mode);
         self.stays(r).await;
-        assert!(self.at(r) < 10.9, "{}", r.shown());
+        assert!(self.at(r) < degrees - 0.1, "{}", r.shown());
         self.assert_shown(r, e);
-        self.assert_not_sent_on(r, r.f(r.prog.theta));
+        self.assert_not_sent_on(degrees, r, r.f(r.prog.theta));
     }
 
     fn assert_shown(&self, r: &Rig, e: f64) {
@@ -1943,13 +1947,14 @@ impl Scene {
         SETPOINTS.iter().filter(shown).count()
     }
 
-    /// Short of 11 degrees, and not sent on to `held` after the stop. The stop can
+    /// Short of `degrees`, and not sent on to `held` after the stop. The stop can
     /// catch the motor just there; it puts VAL to the readback, which no setpoint
     /// of a program is to the last digit.
-    fn assert_not_sent_on(&self, r: &Rig, held: f64) {
+    fn assert_not_sent_on(&self, degrees: f64, r: &Rig, held: f64) {
         let [to, at] = ["VAL", "RBV"].map(|of| r.f(&self.first(of)));
         let sent_on = to != at && (to / self.degree - held).abs() < 1e-3;
-        assert!(!sent_on && self.at(r) < 10.9, "{held}: {}", r.shown());
+        let short = self.at(r) < degrees - 0.1;
+        assert!(!sent_on && short, "{held}: {}", r.shown());
     }
 
     fn e_is(&self, r: &Rig, e: f64) -> bool {
@@ -3266,7 +3271,7 @@ impl Scene {
         assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
-        self.assert_not_sent_on(&r, 10.6);
+        self.assert_not_sent_on(11.0, &r, 10.6);
         self.stays(&r).await;
         self.put_to(&r, 10.6).await;
         r.rests().await;
@@ -3303,7 +3308,7 @@ impl Scene {
         r.until("the tweak taken", |r| r.f("M:HR1_worldIncBO") == 0.0)
             .await;
         r.rests().await;
-        self.assert_not_sent_on(&r, r.f("M:HR1_phi1SetAO") / self.degree);
+        self.assert_not_sent_on(11.0, &r, r.f("M:HR1_phi1SetAO") / self.degree);
         self.stays(&r).await;
     }
 
@@ -3402,7 +3407,7 @@ impl Scene {
         assert!(self.at(&r) < 10.9, "{}", r.shown());
         self.unless_lost(&r, ("E", e)).await;
         self.assert_told_of_the_stop(&r, 1.0);
-        self.assert_not_sent_on(&r, 10.6);
+        self.assert_not_sent_on(11.0, &r, 10.6);
         self.stays(&r).await;
         self.assert_shown(&r, e);
     }
@@ -3996,26 +4001,71 @@ impl Scene {
         }
     }
 
-    /// In Auto from 10 to 11 degrees, or by Put, and past 10.2.
-    async fn sent_by(&self, r: &Rig, auto: bool) {
+    /// In Auto from 10 to 11 degrees, and past 10.2.
+    async fn sent_from_10(&self, r: &Rig) {
+        self.back_to_10(r).await;
+        r.ready(1.0).await;
+        self.request(r, 11.0).await;
+        self.under_way(r).await;
+    }
+
+    /// The put, and the program's state in it, at which it can stand while its
+    /// first motor goes on and somebody types. The readbacks of kohzu_soft are in
+    /// one lock set with its setpoints.
+    fn stands_on_the_way(&self) -> (String, &'static str) {
+        if std::ptr::eq(self.prog, &SOFT) {
+            (format!("{}.SDIS", self.prog.motors.last().unwrap()), "move")
+        } else {
+            (self.prog.e_rdbk.to_owned(), "updateRdbk")
+        }
+    }
+
+    async fn start_held_on_the_way(&self) -> (Rig, Arc<Mutex<Option<Hold>>>) {
+        self.start_held_by(&self.stands_on_the_way().0).await
+    }
+
+    /// In Auto from 10 to `degrees`, or by Put, and past 10.2, where the program
+    /// stands: what is typed until [`Self::goes_on`] is all there at its next look.
+    /// One put between a look and what the program puts of it is lost, as in C.
+    async fn sent_and_held(
+        &self,
+        r: &Rig,
+        hold: &Mutex<Option<Hold>>,
+        auto: bool,
+        degrees: f64,
+    ) -> std::sync::mpsc::Sender<()> {
         self.back_to_10(r).await;
         r.ready(f64::from(auto)).await;
-        self.request(r, 11.0).await;
-        if !auto {
+        let state = self.stands_on_the_way().1;
+        let go = if auto {
+            self.stopped_in(state, r, hold, degrees).await
+        } else {
+            self.request(r, degrees).await;
             r.idle().await;
+            let go = self.hold(r, hold, state);
             r.put(self.prog.put, 1.0).await;
-        }
+            r.until("the program held", |_| hold.lock().unwrap().is_none())
+                .await;
+            go
+        };
+        r.until("past 10.2", |r| self.at(r) > 10.2).await;
+        go
+    }
+
+    async fn goes_on(&self, r: &Rig, go: std::sync::mpsc::Sender<()>) {
+        drop(go);
         self.under_way(r).await;
     }
 
     async fn the_last_typed_counts(self, orders: &[&str], auto: bool) {
-        let (r, _) = self.start().await;
+        let (r, hold) = self.start_held_on_the_way().await;
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            self.sent_by(&r, auto).await;
+            let go = self.sent_and_held(&r, &hold, auto, 11.0).await;
             for (pv, v) in typed {
                 r.put(pv, v).await;
             }
+            self.goes_on(&r, go).await;
             if !auto {
                 r.put(self.prog.put, 1.0).await;
             }
@@ -4088,7 +4138,7 @@ impl Scene {
         self.auto(&r).await;
         let shown = self.all_for(&r, 10.6);
         let (first, v) = shown[kind(0)];
-        self.sent_by(&r, true).await;
+        self.sent_from_10(&r).await;
         self.stop(&r).await;
         r.rests().await;
         self.stays(&r).await;
@@ -4118,7 +4168,7 @@ impl Scene {
         let records = records.replacen("(bo,", "(motor,", 1);
         let r = local_on(builder, p, &self.axes, &records).await;
         self.auto(&r).await;
-        self.sent_by(&r, true).await;
+        self.sent_from_10(&r).await;
         self.stop(&r).await;
         r.rests().await;
         self.stays(&r).await;
@@ -4247,7 +4297,7 @@ impl Scene {
         let (r, _) = self.start().await;
         let sent = self.crawls(&r).await;
         for pv in [self.prog.e, self.prog.lambda, self.prog.theta] {
-            self.sent_by(&r, true).await;
+            self.sent_from_10(&r).await;
             self.stop(&r).await;
             r.until("theta at rest", |r| r.f(&self.first("DMOV")) == 1.0)
                 .await;
@@ -4352,13 +4402,14 @@ impl Scene {
 
     /// A record of the site processes the older ones: that types nothing.
     async fn an_older_one_processed(self, orders: &[&str]) {
-        let (r, _) = self.start().await;
+        let (r, hold) = self.start_held_on_the_way().await;
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            self.sent_by(&r, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             for (pv, v) in &typed {
                 r.put(pv, *v).await;
             }
+            self.goes_on(&r, go).await;
             for (pv, _) in &typed[..typed.len() - 1] {
                 let record = pv.trim_end_matches(".VAL");
                 r.ioc.process_record(record).await.unwrap();
@@ -4379,7 +4430,7 @@ impl Scene {
         for kinds in orders {
             let (older, shown) = (self.all_for(&r, 10.5), self.all_for(&r, 10.6));
             let typed = self.typed(&r, kinds);
-            self.sent_by(&r, true).await;
+            self.sent_from_10(&r).await;
             r.put(typed[0].0, typed[0].1).await;
             self.stop(&r).await;
             self.held(&r, older[0].1).await;
@@ -4397,18 +4448,24 @@ impl Scene {
         }
     }
 
-    /// Neither is done, and the last one is what Put does.
+    /// Neither is done, and the last one is what Put does. The motors ride while the
+    /// program stands; a round in which STOP comes past half way says nothing, as it
+    /// can reach them at their targets.
     async fn a_stop_behind_two(mut self, orders: &[&str]) {
         self.goes_slowly();
-        let (r, _) = self.start().await;
+        let (r, hold) = self.start_held_on_the_way().await;
         for kinds in left(orders) {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            self.sent_by(&r, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 14.0).await;
             for (pv, v) in typed {
                 r.put(pv, v).await;
             }
-            self.stop(&r).await;
-            self.held(&r, shown[0].1).await;
+            self.goes_on(&r, go).await;
+            self.stop_all(&r).await;
+            if self.at(&r) > 12.0 {
+                another_round(8);
+            }
+            self.held_short_of(14.0, &r, shown[0].1, 1.0).await;
             self.shows(&r, &shown);
             self.quickly(&r, self.put_to(&r, 10.6)).await;
             tell(PASSED);
@@ -4417,15 +4474,16 @@ impl Scene {
 
     /// The tweak goes on top of the last one, whenever it was pressed.
     async fn a_tweak_between_two(self, orders: &[&str], step: &str, unit: f64, up: &str) {
-        let (r, _) = self.start().await;
+        let (r, hold) = self.start_held_on_the_way().await;
         for kinds in orders {
             let typed = self.typed(&r, kinds);
             let e = self.energy(&r, 10.55);
             r.put(step, (e - self.energy(&r, 10.6)) * unit).await;
-            self.sent_by(&r, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(typed[0].0, typed[0].1).await;
             r.put(up, 1.0).await;
             r.put(typed[1].0, typed[1].1).await;
+            self.goes_on(&r, go).await;
             r.until(&format!("{kinds} and the tweak"), |r| {
                 r.f(up) == 0.0 && (self.at(r) - 10.55).abs() < 1e-3
             })
@@ -4436,17 +4494,18 @@ impl Scene {
 
     /// ml_monoCtl's own offset is where its Y motor stands, as in C.
     async fn an_offset_between_two(self, orders: &[&str], offset: &str) {
-        let (r, _) = self.start().await;
+        let (r, hold) = self.start_held_on_the_way().await;
         let z = format!("{}.VAL", self.prog.motors.last().unwrap());
         let moving = self.sent_to(&r, 10.6).await;
         self.at_when_done(&r, moving, 10.6).await;
         let ratio = r.f(&z) / r.f(offset);
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            self.sent_by(&r, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(typed[0].0, typed[0].1).await;
             r.put(offset, r.f(offset) * 0.98).await;
             r.put(typed[1].0, typed[1].1).await;
+            self.goes_on(&r, go).await;
             r.until(&format!("{kinds} and the offset"), |r| {
                 (self.at(r) - 10.6).abs() < 1e-3
                     && (r.f(&z) / r.f(offset) / ratio - 1.0).abs() < 1e-4
@@ -4459,22 +4518,25 @@ impl Scene {
 
     /// The last one is told, and the one before it is not done instead.
     async fn the_last_typed_is_refused(self, orders: &[&str]) {
-        let (r, _) = self.start().await;
-        let last = format!("{}.DISP", self.prog.motors.last().unwrap());
+        let (r, hold) = self.start_held_on_the_way().await;
+        // Not the last: kohzu_soft stands at that one.
+        let [refuses, _] = self.sent_last_two().map(|i| self.prog.motors[i]);
+        let disabled = format!("{refuses}.DISP");
         let speeds = r.speeds();
         for kinds in left(orders) {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
-            self.sent_by(&r, true).await;
-            r.put(&last, 1.0).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
+            r.put(&disabled, 1.0).await;
             for (pv, v) in typed {
                 r.put(pv, v).await;
             }
+            self.goes_on(&r, go).await;
             r.until("the refusal shown", |r| {
                 r.s(r.prog.msg1) == "A motor refused the move"
             })
             .await;
             // Until then the program goes on giving the motor its speed.
-            r.put(&last, 0.0).await;
+            r.put(&disabled, 0.0).await;
             self.refused(&r, 10.6).await;
             self.stays(&r).await;
             self.shows(&r, &shown);
@@ -4488,7 +4550,7 @@ impl Scene {
     /// limit's own energy and wavelength are refused too: they are what the last
     /// one is drawn in to.
     async fn the_last_typed_is_beyond_a_limit(self, orders: &[&str], mode: f64) {
-        let (r, _) = self.start().await;
+        let (r, hold) = self.start_held_on_the_way().await;
         let limit = self.a_limit(&r, 12.0, |back| {
             back.by_wavelength.is_ge() && back.by_energy.is_ge()
         });
@@ -4501,9 +4563,10 @@ impl Scene {
         for kinds in orders {
             let first = self.typed(&r, kinds)[0];
             let last = self.one_for(&r, kinds.chars().last().unwrap(), 14.0);
-            self.sent_by(&r, true).await;
+            let go = self.sent_and_held(&r, &hold, true, 11.0).await;
             r.put(first.0, first.1).await;
             r.put(last.0, last.1).await;
+            self.goes_on(&r, go).await;
             r.until(&format!("the last of {kinds} refused"), |r| {
                 r.f(r.prog.alert) == 1.0
             })

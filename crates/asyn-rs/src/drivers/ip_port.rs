@@ -3809,7 +3809,9 @@ mod tests {
     /// re-arms a fresh `now + poll` and neither the wait nor the send ever
     /// blocks — so before C's `haveStartTime` retry bound was carried across,
     /// this call did not return at all, on any timeout the caller gave it.
-    struct WritableButRefusing;
+    struct WritableButRefusing {
+        since: std::time::Instant,
+    }
 
     impl WaitWritable for WritableButRefusing {
         fn wait_writable(&self, _deadline: Option<std::time::Instant>) -> std::io::Result<bool> {
@@ -3819,15 +3821,20 @@ mod tests {
 
     impl SendWithoutParking for WritableButRefusing {
         fn send_without_parking(&self, _buf: &[u8]) -> std::io::Result<usize> {
+            assert!(
+                self.since.elapsed() < fact_budget::FACT_BUDGET,
+                "the retry bound did not hold"
+            );
             Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
         }
     }
 
     #[test]
     fn a_writable_socket_that_keeps_refusing_bytes_expires_on_the_retry_bound() {
-        let started = std::time::Instant::now();
         let err = write_with_retry(
-            &WritableButRefusing,
+            &WritableButRefusing {
+                since: std::time::Instant::now(),
+            },
             b"abcdef",
             Some(Duration::from_millis(50)),
         )
@@ -3838,13 +3845,6 @@ mod tests {
         };
         assert_eq!(err.status(), AsynStatus::Timeout);
         assert_eq!(err.partial_write(), Some(0));
-        // The bound is cumulative from the first refusal, so it expires once
-        // rather than once per pass.
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the retry bound did not hold: {:?}",
-            started.elapsed()
-        );
     }
 
     /// A driver may fill `AsynUser::timeout` with `Duration::MAX`: its poll

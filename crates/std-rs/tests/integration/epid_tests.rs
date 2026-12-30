@@ -1963,3 +1963,56 @@ fn test_maxmin_bumpless_edge_output_uses_readback_oval() {
         "MaxMin bumpless edge output must be the OUTL read-back value"
     );
 }
+
+/// C goes on from its locals. No put reaches OVAL, P, D, ERR or CVAL
+/// (`SPC_NOMOD`), so the test itself changes them behind the read.
+#[test]
+fn a_failed_outl_read_goes_on_from_the_values_of_before_it() {
+    for (fmod, after) in [
+        (0, [6.0, 2.0, 4.0, 0.0, 2.0, 1.0]),
+        (1, [3.0, 5.0, 4.0, 1.0, 0.0, 1.0]),
+    ] {
+        let mut rec = EpidRecord::default();
+        (rec.inp, rec.outl) = ("SENSOR".into(), "DAC:REC.VAL".into());
+        (rec.fmod, rec.fbon, rec.mdt, rec.odel) = (fmod, 1, 0.0, 10.0);
+        (rec.drvh, rec.drvl) = (100.0, -100.0);
+        (rec.val, rec.cval, rec.kp, rec.ki) = (3.0, 1.0, 1.0, 1.0);
+        (rec.oval, rec.p, rec.i, rec.d, rec.err) = (3.0, 5.0, 4.0, 1.0, 7.0);
+        assert!(!pre_process(&mut rec, "Soft Channel").is_empty());
+        (rec.oval, rec.p, rec.i, rec.d, rec.err) = (50.0, 50.0, 50.0, 50.0, 50.0);
+        rec.cval = 50.0;
+        rec.link_read_result("OUTL", LinkRead::Failed);
+        rec.process().unwrap();
+        assert_eq!(
+            [rec.oval, rec.p, rec.i, rec.d, rec.err, rec.cval],
+            after,
+            "FMOD {fmod}"
+        );
+    }
+}
+
+/// The values taken ahead of the OUTL read serve their own pass or none: here
+/// a pass ends without its PID, and the next one's PID runs without the hook.
+#[test]
+fn a_pid_takes_no_values_of_an_earlier_pass() {
+    let begun = || {
+        let mut rec = EpidRecord::default();
+        (rec.inp, rec.outl) = ("SENSOR".into(), "DAC:REC.VAL".into());
+        (rec.fbon, rec.mdt, rec.val, rec.cval) = (1, 0.0, 3.0, 1.0);
+        assert!(!pre_process(&mut rec, "Soft Channel").is_empty());
+        rec
+    };
+
+    let mut rec = begun();
+    rec.val = 10.0;
+    pre_input(&mut rec, &mut Dpvt::Null, &[]);
+    EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert_eq!(rec.err, 9.0, "after a pass that did not come to process()");
+
+    let mut rec = begun();
+    rec.val = 10.0;
+    rec.set_device_did_compute(true);
+    rec.process().unwrap();
+    EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert_eq!(rec.err, 9.0, "after a pass whose device computed");
+}

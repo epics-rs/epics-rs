@@ -3254,8 +3254,8 @@ mod tests {
     /// A GET, a PUT, an RPC and a put on a held session that reach a channel
     /// a reload moved, ahead of the reload's own close: the channel ends
     /// instead of running them with the old PV's type, so the client's next
-    /// channel gives the GET and the PUT the new PV's, once, and the RPC and
-    /// the held put, sent already, run nowhere.
+    /// channel gives the GET, the PUT and the RPC the new PV's, once, and the
+    /// held put, sent already, runs nowhere.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream() {

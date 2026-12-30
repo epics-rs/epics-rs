@@ -5241,7 +5241,9 @@ async fn first_rpc_channel_destroyer(upstream: SocketAddr) -> SocketAddr {
 }
 
 /// An RPC whose upstream channel is lost between the INIT's answer and the
-/// argument is opened anew, and runs once.
+/// argument is opened anew, and runs once. This holds the client alone, as the
+/// proxy ends the channel: that a server asks its source at the INIT is held by
+/// `an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream`.
 // One thread: the client reads the answer and the loss before the RPC goes on.
 #[tokio::test]
 async fn an_rpc_whose_channel_is_lost_before_its_argument_is_opened_anew() {

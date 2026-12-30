@@ -12136,19 +12136,13 @@ async fn handle_op(
     let op = ch.ops().get(&ioid).cloned();
     let (intro, mask, init_pv_request, put_sink) = match op {
         Some(o) => {
-            // data/control frames must match the operation
-            // kind bound at INIT. pvxs `serverget.cpp:421-436`
-            // resets the connection when a GET/PUT/RPC IOID is hit
-            // by the wrong operation class, and `servermon.cpp:
-            // 611-632` does the same for MONITOR. Pre-fix Rust
-            // looked up only descriptor+mask and proceeded into the
-            // current command's branch — a client could INIT a GET
-            // and later run MONITOR start/ack against the same IOID,
-            // spawning a subscriber task or sending a stray response
-            // the original operation never negotiated.
+            // An op takes no command but its INIT's. pvxs resets the circuit too
+            // where one of the two is a MONITOR (`serverget.cpp:429`,
+            // `servermon.cpp:621`) or the op is an RPC (`serverget.cpp:437`);
+            // any other mix it runs and never answers (CBUG-AP289).
             if o.kind != kind {
                 return Err(PvaError::Decode(format!(
-                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid} (pvxs serverget.cpp:421-436 protocol error)",
+                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid}",
                     kind, o.kind
                 )));
             }

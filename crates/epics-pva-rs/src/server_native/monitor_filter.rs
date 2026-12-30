@@ -44,6 +44,9 @@ const METADATA: [&str; 5] = [
     "value.choices",
 ];
 
+/// The class of an event that marks a field with none of its own.
+const VALUE: EventMask = EventMask::from_bits(EventMask::VALUE.bits() | EventMask::LOG.bits());
+
 /// The chain of one MONITOR op, and what its filters need of the updates
 /// before.
 pub(super) struct MonitorFilter {
@@ -58,6 +61,8 @@ pub(super) struct MonitorFilter {
     value_marks: BitSet,
     time_marks: BitSet,
     metadata_marks: BitSet,
+    /// Per bit, the class of an event that marks it.
+    classes: Vec<EventMask>,
     /// The last alarm a source marked, so that an update marking the same one
     /// again is no alarm event.
     alarm: Option<PvField>,
@@ -95,6 +100,19 @@ impl MonitorFilter {
             let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
             marked_wire_changed_bitset(intro, &paths, request)
         };
+        let mut classes = vec![VALUE; intro.total_bits()];
+        // The root bit marks nothing.
+        classes[0] = EventMask::NONE;
+        let mut class = |path, mask| {
+            if let Some((start, end)) = intro.bit_span_for_path(path) {
+                classes[start..end].fill(mask);
+            }
+        };
+        for path in METADATA {
+            class(path, EventMask::PROPERTY);
+        }
+        class("alarm", EventMask::ALARM);
+        class("timeStamp", EventMask::NONE);
         Some(Self {
             pre,
             post,
@@ -102,6 +120,7 @@ impl MonitorFilter {
             value_marks: marks(&["value"]),
             time_marks: marks(&["timeStamp"]),
             metadata_marks: marks(&METADATA),
+            classes,
             alarm: None,
             given: 0,
             sent: 0,
@@ -215,21 +234,11 @@ impl MonitorFilter {
     /// an alarm event only when it differs from the last one, and metadata
     /// marked along with either is part of that event.
     fn event_mask(&mut self, update: &MonitorUpdate) -> EventMask {
-        const VALUE: EventMask =
-            EventMask::from_bits(EventMask::VALUE.bits() | EventMask::LOG.bits());
-        let marked = match update.marked.as_deref() {
+        let marked = match &update.marked {
             None => VALUE | EventMask::ALARM,
-            Some(paths) => paths
-                .iter()
-                .map(|path| match path.split('.').next().unwrap_or_default() {
-                    top if METADATA.contains(&top) || path == "value.choices" => {
-                        EventMask::PROPERTY
-                    }
-                    "alarm" => EventMask::ALARM,
-                    "timeStamp" => EventMask::NONE,
-                    _ => VALUE,
-                })
-                .fold(EventMask::NONE, |all, one| all | one),
+            Some(marks) => (marks.bits_in(&self.intro).iter())
+                .filter_map(|bit| self.classes.get(bit))
+                .fold(EventMask::NONE, |all, one| all | *one),
         };
         let mut alarm_changed = false;
         if marked.intersects(EventMask::ALARM)
@@ -500,6 +509,54 @@ mod tests {
     fn an_empty_chain_makes_no_filter() {
         let intro = Arc::new(FieldDesc::Scalar(ScalarType::Double));
         assert!(MonitorFilter::new(&FilterChain::new(), &intro, &BitSet::new()).is_none());
+    }
+
+    /// By the member a mark is of, whichever way it is given: a member that
+    /// only begins as `display` does is a value.
+    #[test]
+    fn an_event_is_of_the_class_of_the_members_marked() {
+        const ALARM: EventMask = EventMask::ALARM;
+        let int = PvField::Scalar(ScalarValue::Int(1));
+        let choices = structure(
+            "enum_t",
+            vec![("index", int.clone()), ("choices", int.clone())],
+        );
+        let mut value = nt(choices, 1, 1);
+        if let PvField::Structure(s) = &mut value {
+            let units = structure("", vec![("units", int.clone())]);
+            s.fields
+                .extend([("display".into(), units), ("display.x".into(), int)]);
+        }
+        let desc = Arc::new(value.descriptor());
+        let chain = parse_filter_chain(r#"{"dec":{"n":2}}"#);
+        for (paths, class) in [
+            (&["value.index"][..], VALUE),
+            (&["value.choices"], EventMask::PROPERTY),
+            (&["value"], VALUE),
+            (&["alarm.severity"], ALARM),
+            (&["alarm"], ALARM),
+            (&["value.index", "alarm"], VALUE | ALARM),
+            (&["display.units"], EventMask::PROPERTY),
+            (&["display", "alarm.severity"], ALARM),
+            (&["display.x"], VALUE),
+            (&["timeStamp"], VALUE),
+            (&["alarm", "timeStamp"], ALARM),
+        ] {
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            let bits = Arc::new(crate::pvdata::encode::marked_changed_bitset(&desc, &paths));
+            let desc = desc.clone();
+            for marks in [Marks::Owned(paths), Marks::Bits { desc, bits }] {
+                let mut update = MonitorUpdate::from(value.clone());
+                update.marked = Some(marks.clone());
+                let mut filter =
+                    MonitorFilter::new(&chain, &value.descriptor().into(), &BitSet::new());
+                assert_eq!(
+                    filter.as_mut().unwrap().event_mask(&update),
+                    class,
+                    "{marks:?}"
+                );
+            }
+        }
     }
 
     #[test]

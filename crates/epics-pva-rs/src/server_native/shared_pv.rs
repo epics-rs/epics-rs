@@ -35,7 +35,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use super::update_queue::{Posted, QueueBudget, UpdateQueue, held_bytes};
 use crate::proto::BitSet;
-use crate::pvdata::{FieldDesc, PvField, RpcReply, Value};
+use crate::pvdata::{FieldDesc, PvField, Renumber, RpcReply, Value};
 use crate::server_native::source::{ChannelControl, OpError};
 
 /// User-provided put handler, installed with [`SharedPV::on_put`]. Mirrors
@@ -638,7 +638,7 @@ enum PvState {
     /// frame (`sharedpv.cpp:209-212`, `:286`). Wire bit numbering of
     /// `desc`; the root bit means every field.
     Open {
-        desc: FieldDesc,
+        desc: Arc<FieldDesc>,
         /// Shared with every post of it that a monitor still holds.
         value: Arc<PvField>,
         marks: BitSet,
@@ -646,28 +646,24 @@ enum PvState {
     },
 }
 
-/// The last [`SharedPV::post_delta`]'s marks and the set it handed its
-/// monitors. A post that repeats them hands over that same set, so each
-/// monitor's changed-bitset, keyed on the set's identity ([`Marks`]), is
-/// resolved once for the run of posts instead of once per post.
+/// The marks the last post handed its monitors. A post that repeats them
+/// hands over that same set, not a copy.
 #[derive(Default)]
-struct PostedMarks(Option<(BitSet, Arc<[String]>)>);
+struct PostedMarks(Option<Marks>);
 
 impl PostedMarks {
     /// `marks` as the set a monitor gets: `None` for every field.
-    fn marks(&mut self, desc: &FieldDesc, marks: &BitSet) -> Option<Marks> {
+    fn marks(&mut self, desc: &Arc<FieldDesc>, marks: &BitSet) -> Option<&Marks> {
         if marks.get(0) {
             return None;
         }
-        if let Some((bits, set)) = &self.0
-            // `==` tells apart equal sets whose storage differs in length.
-            && (bits == marks || bits.iter().eq(marks.iter()))
-        {
-            return Some(Marks::Shared(Arc::clone(set)));
+        if !matches!(&self.0, Some(Marks::Bits { bits, .. }) if **bits == *marks) {
+            self.0 = Some(Marks::Bits {
+                desc: desc.clone(),
+                bits: marks.clone().into(),
+            });
         }
-        let set: Arc<[String]> = crate::pvdata::encode::changed_bitset_paths(desc, marks).into();
-        self.0 = Some((marks.clone(), Arc::clone(&set)));
-        Some(Marks::Shared(set))
+        self.0.as_ref()
     }
 }
 
@@ -697,11 +693,6 @@ fn mark_subtrees(desc: &FieldDesc, marks: &BitSet) -> BitSet {
     let mut out = BitSet::new();
     walk(desc, 0, marks, &mut out);
     out
-}
-
-/// `marks` as the server frames them: `None` for every field.
-fn marked_paths(desc: &FieldDesc, marks: &BitSet) -> Option<Vec<String>> {
-    (!marks.get(0)).then(|| crate::pvdata::encode::changed_bitset_paths(desc, marks))
 }
 
 /// A monitor subscriber, in the form it subscribed for.
@@ -763,9 +754,9 @@ impl Subscribers {
     /// Queue a post of `value`, which assigned `marked` (`None`: all of it),
     /// on every subscriber. A full queue squashes its tail (pvxs
     /// `servermon.cpp:283-286`).
-    fn deliver(&self, value: &Arc<PvField>, marked: Option<Marks>) {
+    fn deliver(&self, value: &Arc<PvField>, marked: Option<&Marks>) {
         for (_, subscriber) in &self.live {
-            subscriber.post(value, marked.as_ref());
+            subscriber.post(value, marked);
         }
     }
 }
@@ -1005,7 +996,7 @@ impl SharedPV {
             )));
         }
         g.state = PvState::Open {
-            desc,
+            desc: Arc::new(desc),
             value: Arc::new(initial),
             marks,
             posted: PostedMarks::default(),
@@ -1069,7 +1060,7 @@ impl SharedPV {
     /// Type descriptor (None while closed).
     pub fn introspection(&self) -> Option<FieldDesc> {
         match &self.inner.lock().state {
-            PvState::Open { desc, .. } => Some(desc.clone()),
+            PvState::Open { desc, .. } => Some(FieldDesc::clone(desc)),
             PvState::Closed => None,
         }
     }
@@ -1188,7 +1179,7 @@ impl SharedPV {
                 "SharedPV not open".to_string(),
             ));
         };
-        if of_type.is_some_and(|t| t != desc) {
+        if of_type.is_some_and(|t| *t != **desc) {
             return Err(crate::error::PvaError::InvalidValue(
                 "SharedPV::post_value: not the opened type".to_string(),
             ));
@@ -1285,7 +1276,10 @@ impl SharedPV {
         };
         Some(SourceRead {
             value: PvField::clone(value),
-            marked: marked_paths(desc, marks).map(ReadMarks::Paths),
+            marked: (!marks.get(0)).then(|| ReadMarks::Bits {
+                desc: desc.clone(),
+                bits: marks.clone(),
+            }),
         })
     }
 
@@ -1388,7 +1382,7 @@ impl SharedPV {
                         desc: opened,
                         value: prior,
                         marks,
-                        ..
+                        posted: last,
                     } = &mut inner.state
                     else {
                         return Err("SharedPV not open".into());
@@ -1417,7 +1411,8 @@ impl SharedPV {
                     // close-race fix. pvxs servermon.cpp:283-286:
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
-                    let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
+                    let posted = Renumber::between(desc, opened).apply(&posted);
+                    let marked = last.marks(opened, &posted);
                     let merged = Arc::new(merged);
                     inner.subscribers.deliver(&merged, marked);
                     *prior = merged;
@@ -3950,7 +3945,7 @@ mod tests {
     }
 
     fn update_marks(u: MonitorUpdate) -> Option<Vec<String>> {
-        u.marked.map(|m| m.to_vec())
+        u.marked.map(Marks::into_vec)
     }
 
     /// pvxs `current` keeps the marks of `open()` and of every post since
@@ -3999,6 +3994,46 @@ mod tests {
         assert_eq!(
             whole.read().unwrap().marked.map(ReadMarks::into_paths),
             None
+        );
+    }
+
+    /// A put of a type with the members in another order marks the members it
+    /// names, not those at its bits.
+    #[test]
+    fn a_mailbox_put_of_another_member_order_marks_its_own_members() {
+        let of = |names: [&str; 2], value: i32| {
+            let int = FieldDesc::Scalar(ScalarType::Int);
+            let mut held = crate::pvdata::PvStructure::new("");
+            for name in names {
+                let value = ScalarValue::Int(value);
+                (held.fields).push((name.into(), PvField::Scalar(value)));
+            }
+            let fields = names.map(|name| (name.into(), int.clone()));
+            let fields = fields.into_iter().collect();
+            let struct_id = String::new();
+            (
+                FieldDesc::Structure { struct_id, fields },
+                PvField::Structure(held),
+            )
+        };
+        let (desc, value) = of(["left", "right"], 0);
+        let pv = SharedPV::build_mailbox();
+        pv.open_value(crate::pvdata::Value::create_from(desc))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(4).unwrap();
+        let (turned, delta) = of(["right", "left"], 7);
+        pv.put_delta(&turned, &bits(&[1]), delta).unwrap();
+
+        assert_eq!(update_marks(rx.try_recv().unwrap()), paths(&["right"]));
+        let read = pv.read().unwrap();
+        assert_eq!(read.marked.map(ReadMarks::into_paths), paths(&["right"]));
+        let (PvField::Structure(now), PvField::Structure(was)) = (read.value, value) else {
+            panic!("structures");
+        };
+        assert_eq!(now.get_field("left"), was.get_field("left"));
+        assert_eq!(
+            now.get_field("right"),
+            Some(&PvField::Scalar(ScalarValue::Int(7)))
         );
     }
 
@@ -4069,8 +4104,9 @@ mod tests {
             .collect();
         assert!(sets[0].same_set(&sets[1]));
         assert!(!sets[1].same_set(&sets[2]));
-        assert_eq!(sets[1], vec!["value".to_string()]);
-        assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
+        let shown: Vec<_> = sets.into_iter().map(Marks::into_vec).collect();
+        assert_eq!(shown[1], ["value"]);
+        assert_eq!(shown[2], ["timeStamp.secondsPastEpoch"]);
     }
 
     /// Marks are the same when the same bits are set, whatever was set and
@@ -4222,8 +4258,8 @@ mod tests {
             false,
             Box::new(|u: &MonitorUpdate| {
                 u.marked
-                    .as_ref()
-                    .is_none_or(|m| m.iter().any(|p| p == "value"))
+                    .clone()
+                    .is_none_or(|m| m.into_vec().iter().any(|p| p == "value"))
             }),
         );
         value(5, 1);

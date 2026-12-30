@@ -47,9 +47,10 @@ use crate::proto::{
 use crate::pv_request::PvRequest;
 use crate::pvdata::encode::{
     EncodeTypeCache, TypeCache, decode_pv_field_with_bitset_into, encode_pv_field,
-    encode_type_desc, encode_type_desc_cached,
+    encode_type_desc, encode_type_desc_cached, marked_bits_wire_changed_bitset,
+    marked_wire_changed_bitset,
 };
-use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
+use crate::pvdata::{FieldDesc, NoConvert, PvField, Renumber, RpcReply};
 
 use super::accepted::TxLimit;
 use super::config::PvaServerConfig;
@@ -4625,6 +4626,9 @@ struct RequestMask {
     /// source fixed at subscribe is resolved against `(intro, mask)` once.
     /// Holding the set keeps its address from being reused by another.
     shared_changed: Vec<(crate::server_native::Marks, Arc<BitSet>)>,
+    /// The type the last bit marks were made under and its walk against
+    /// `intro`, made once for the posts of that type.
+    renumber: Option<(Arc<FieldDesc>, Renumber)>,
 }
 
 /// More distinct shared mark sets than one subscription's event classes;
@@ -4641,6 +4645,7 @@ impl RequestMask {
             mask,
             unmarked_changed,
             shared_changed: Vec::new(),
+            renumber: None,
         }
     }
 
@@ -4682,20 +4687,26 @@ impl RequestMask {
             None => return Arc::clone(&self.unmarked_changed),
             Some(marks) => marks,
         };
-        let resolve = |paths: &[String]| {
-            Arc::new(crate::pvdata::encode::marked_wire_changed_bitset(
-                &self.intro,
-                paths,
-                &self.mask,
-            ))
-        };
-        if let Marks::Owned(paths) = marks {
-            return resolve(paths);
-        }
-        if let Some((_, bits)) = self.shared_changed.iter().find(|(m, _)| m.same_set(marks)) {
+        let comes_again = !matches!(marks, Marks::Owned(_));
+        if comes_again
+            && let Some((_, bits)) = self.shared_changed.iter().find(|(m, _)| m.same_set(marks))
+        {
             return Arc::clone(bits);
         }
-        let bits = resolve(marks);
+        let bits = Arc::new(match marks {
+            Marks::Owned(paths) => marked_wire_changed_bitset(&self.intro, paths, &self.mask),
+            Marks::Shared(paths) => marked_wire_changed_bitset(&self.intro, paths, &self.mask),
+            Marks::Bits { desc, bits } => {
+                let known = self.renumber.take().filter(|(of, _)| Arc::ptr_eq(of, desc));
+                let (_, renumber) = self.renumber.insert(
+                    known.unwrap_or_else(|| (desc.clone(), Renumber::between(desc, &self.intro))),
+                );
+                marked_bits_wire_changed_bitset(&self.intro, &renumber.apply(bits), &self.mask)
+            }
+        });
+        if !comes_again {
+            return bits;
+        }
         if self.shared_changed.len() == SHARED_CHANGED_CAP {
             self.shared_changed.remove(0);
         }
@@ -12911,9 +12922,7 @@ fn message_frames(
 ///
 /// `MonitorQueue::push` gates on this same computation, so an admitted post
 /// can never frame an empty changed-bitset.
-/// [`read_changed_bitset`] for a [`crate::server_native::ReadMarks`]. Bits
-/// numbered against this channel's descriptor are framed as they are; bits
-/// numbered against another descriptor are resolved through field names.
+/// [`read_changed_bitset`] for a [`crate::server_native::ReadMarks`].
 fn source_read_changed_bitset(
     intro: &FieldDesc,
     mask: &BitSet,
@@ -12921,14 +12930,9 @@ fn source_read_changed_bitset(
 ) -> BitSet {
     use crate::server_native::ReadMarks;
     match marked {
-        Some(ReadMarks::Bits { desc, bits })
-            if std::ptr::eq(&**desc, intro) || **desc == *intro =>
-        {
-            crate::pvdata::encode::marked_bits_wire_changed_bitset(intro, bits, mask)
-        }
         Some(ReadMarks::Bits { desc, bits }) => {
-            let paths = crate::pvdata::encode::changed_bitset_paths(desc, bits);
-            read_changed_bitset(intro, mask, Some(&paths))
+            let bits = Renumber::between(desc, intro).apply(bits);
+            marked_bits_wire_changed_bitset(intro, &bits, mask)
         }
         Some(ReadMarks::Paths(paths)) => read_changed_bitset(intro, mask, Some(paths)),
         None => read_changed_bitset(intro, mask, None),
@@ -13933,6 +13937,45 @@ mod tests {
             let h = PvaHeader::decode(&mut std::io::Cursor::new(&second[..])).expect("a header");
             assert_eq!(h.payload_length as usize, second.len() - PvaHeader::SIZE);
         }
+    }
+
+    /// Bits of one type and set are resolved once per op, also where the op
+    /// serves another type; a set of the same bits of another type is not them.
+    #[test]
+    fn a_shared_bit_set_is_resolved_once_per_op() {
+        use crate::server_native::Marks;
+        let int = FieldDesc::Scalar(ScalarType::Int);
+        let of = |names: [&str; 2]| {
+            Arc::new(FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: names.map(|n| (n.to_string(), int.clone())).to_vec().into(),
+            })
+        };
+        let (intro, turned) = (of(["a", "b"]), of(["b", "a"]));
+        let mut one = BitSet::new();
+        one.set(1);
+        let (one, again) = (Arc::new(one.clone()), Arc::new(one));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(intro.clone(), Arc::new(BitSet::all_set(3))),
+            OpQueue::new(8, None, Arc::default()),
+        );
+        let posts = [&intro, &intro, &turned, &turned, &intro];
+        let framed: Vec<_> = (posts.iter().zip([&one, &again, &one, &again, &one]))
+            .map(|(&desc, bits)| {
+                let mut update =
+                    crate::server_native::MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(0)));
+                update.marked = Some(Marks::Bits {
+                    desc: desc.clone(),
+                    bits: bits.clone(),
+                });
+                assert!(q.push(update));
+                q.pop().expect("taken").changed
+            })
+            .collect();
+        let bits: Vec<Vec<usize>> = framed.iter().map(|f| f.iter().collect()).collect();
+        assert_eq!(bits, [[1], [1], [2], [2], [1]]);
+        assert!(Arc::ptr_eq(&framed[0], &framed[1]) && Arc::ptr_eq(&framed[0], &framed[4]));
+        assert!(Arc::ptr_eq(&framed[2], &framed[3]));
     }
 
     /// A mark set a source shares across posts is resolved against the

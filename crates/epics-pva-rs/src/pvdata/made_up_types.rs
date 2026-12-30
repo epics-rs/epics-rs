@@ -104,7 +104,7 @@ mod tests {
     use super::*;
     use crate::proto::BitSet;
     use crate::pv_request::request_to_mask;
-    use crate::pvdata::Value;
+    use crate::pvdata::{Renumber, Value};
 
     /// What `bit_span_for_path` was before a name could hold dots.
     fn as_before(desc: &FieldDesc, path: &str) -> Option<(usize, usize)> {
@@ -119,6 +119,60 @@ mod tests {
             desc = &fields[at].1;
         }
         Some((bit, bit + desc.total_bits()))
+    }
+
+    /// For each bit the names down to its member.
+    fn names(desc: &FieldDesc) -> Vec<Vec<&str>> {
+        let mut all = vec![Vec::new()];
+        if let FieldDesc::Structure { fields, .. } = desc {
+            for (name, child) in fields {
+                let below = names(child).into_iter();
+                all.extend(below.map(|names| [&[name.as_str()][..], &names].concat()));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_mark_is_of_the_member_of_the_same_names_in_another_type() {
+        let (mut found, mut none) = (0, 0);
+        for pair in types().windows(2) {
+            let (here, there) = (names(&pair[0]), names(&pair[1]));
+            let map = Renumber::between(&pair[0], &pair[1]);
+            for (bit, at) in here.iter().enumerate() {
+                let want = there.iter().position(|names| names == at);
+                let mut mark = BitSet::new();
+                mark.set(bit);
+                let marks: Vec<_> = map.apply(&mark).iter().collect();
+                assert_eq!(
+                    marks,
+                    Vec::from_iter(want),
+                    "{at:?}: {} in {}",
+                    pair[0],
+                    pair[1]
+                );
+                *want.map_or(&mut none, |_| &mut found) += 1;
+            }
+        }
+        assert!(found > 3000 && none > 3000, "{found} {none}");
+    }
+
+    /// The first `v` of a type is the first `v` of the other.
+    #[test]
+    fn a_mark_of_a_repeated_name_keeps_its_turn() {
+        let of = |names: [&str; 3]| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: names
+                .map(|n| (n.to_string(), FieldDesc::Scalar(ScalarType::Int)))
+                .to_vec()
+                .into(),
+        };
+        let map = Renumber::between(&of(["v", "v", "w"]), &of(["w", "v", "v"]));
+        for (bit, want) in [(1, 2), (2, 3), (3, 1)] {
+            let mut mark = BitSet::new();
+            mark.set(bit);
+            assert_eq!(map.apply(&mark).iter().collect::<Vec<_>>(), [want]);
+        }
     }
 
     #[test]

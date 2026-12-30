@@ -116,3 +116,16 @@ async fn a_post_of_it_reaches_a_client() {
         assert_eq!(seen, [rows(1, 2, k), rows(7, 2, k)], "{request:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_beside_its_other_spelling_gives_the_one_posted() {
+    let a = desc([("b", INT)]);
+    let both = desc([("a.b", INT), ("a", a), ("c", INT)]);
+    let value = |dotted, nested| {
+        let a = val([("b", int(nested))]);
+        val([("a.b", int(dotted)), ("a", a), ("c", int(0))])
+    };
+    let posts = [(1, value(7, 0)), (3, value(0, 8))];
+    let seen = through_the_gateway((both, value(1, 2)), None, posts).await;
+    assert_eq!(seen, [value(1, 2), value(7, 2), value(7, 8)]);
+}

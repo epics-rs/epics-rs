@@ -11,7 +11,7 @@ use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask, PutLeaf};
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
-use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, Value};
 use epics_pva_rs::server_native::{SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
 
@@ -64,6 +64,10 @@ struct Scene {
 fn serve(driver: Driver, desc: &FieldDesc, start: &PvField) -> Scene {
     let pv = SharedPV::build_mailbox();
     pv.open(desc.clone(), start.clone()).expect("open");
+    serve_pv(driver, pv)
+}
+
+fn serve_pv(driver: Driver, pv: SharedPV) -> Scene {
     let source = SharedSource::new();
     source.add(PV, pv.clone());
     let server = driver.serve_source(Arc::new(source));
@@ -227,6 +231,28 @@ async fn a_put_beside_its_other_spelling_writes_the_one_meant() {
             let put = op.expect("INIT").commit(&sent, &bits(&[bit])).await;
             put.expect("bits");
             assert_eq!(scene.holds(), held);
+        }
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_post_beside_its_other_spelling_marks_the_one_posted() {
+    for &driver in Driver::ALL {
+        for (desc, [dotted, nested], value) in both_spellings() {
+            let scene = serve(driver, &desc, &value(1, 2));
+            let seen = monitored(&scene, [(dotted, value(7, 0)), (nested, value(0, 8))]);
+            let all = [value(1, 2), value(7, 2), value(7, 8)];
+            assert_eq!(seen.await, all, "{driver:?}");
+
+            for bit in [dotted, nested] {
+                let pv = SharedPV::build_mailbox();
+                pv.open_value(Value::create_from(desc.clone()))
+                    .expect("open");
+                pv.post_delta(&bits(&[bit]), &value(7, 8)).expect("post");
+                let scene = serve_pv(driver, pv);
+                let read = scene.client.pvget_marked(PV).await.expect("GET");
+                assert_eq!(read.marked, Some(bits(&[bit])), "{driver:?}");
+            }
         }
     }
 }

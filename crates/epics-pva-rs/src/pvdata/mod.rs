@@ -40,5 +40,5 @@ pub use value::{FromScalarValue, IntoScalarValue, Value, ValueError};
 pub(crate) use value::{ScalarCopy, coerce_scalar, holds_cast, is_empty_array};
 #[cfg(feature = "client")]
 pub(crate) use value_check::copy_marked;
-pub(crate) use value_check::{Pairing, value_goes_as};
+pub(crate) use value_check::{Pairing, Renumber, value_goes_as};
 pub use value_check::{ValueDescMismatch, apply_marked_delta, value_matches_descriptor};

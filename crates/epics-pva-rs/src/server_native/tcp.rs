@@ -4792,7 +4792,7 @@ impl MonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.len() == 0 && self.back.is_none()
     }
 
     fn len(&self) -> usize {
@@ -4900,7 +4900,7 @@ impl RawMonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.len() == 0 && self.back.is_none()
     }
 
     fn len(&self) -> usize {
@@ -5426,9 +5426,10 @@ async fn raw_monitor(
                 RawMonitorFrame::Forward(p) => Ok(p),
                 RawMonitorFrame::Terminate { frame, reason } => Err((frame, reason)),
             };
-            let payload = match tx.tx.encode_in_turn(stayed_back, encode).await {
+            let payload = match tx.tx.encode_in_turn(stayed_back, encode) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
+                    tx.tx.stay_back().await;
                     pending.back = Some(RawUpdate::Event(ev));
                     continue;
                 }
@@ -5625,9 +5626,10 @@ async fn decoded_monitor(
         let now = exec.get();
         let replies = now.replies_after(held.is_some() || !source_open);
         let sends = replies && room;
-        let owes = held == Some(true) || !pending.is_empty() || !source_open;
+        let empty = pending.is_empty();
+        let owes = held == Some(true) || !empty || !source_open;
         if sends && owes {
-            let refused = !drains && pending.is_empty() && held == Some(true);
+            let refused = !drains && empty && held == Some(true);
             let behind = match drains {
                 true => pending.front_behind(),
                 false if refused => rx.front_behind(),
@@ -5639,7 +5641,7 @@ async fn decoded_monitor(
             }
         }
         if sends {
-            if pending.is_empty() {
+            if empty {
                 if !source_open {
                     break;
                 }
@@ -5693,9 +5695,10 @@ async fn decoded_monitor(
                     build_monitor_payload(ioid, intro, &value, &changed, order, &mut frame_size)
                         .map(TxFrame::from)
                 };
-                let payload = match tx.tx.encode_in_turn(stayed_back, encode).await {
+                let payload = match tx.tx.encode_in_turn(stayed_back, encode) {
                     Ok(Some(payload)) => payload,
                     Ok(None) => {
+                        tx.tx.stay_back().await;
                         pending.back = Some(QueuedUpdate::of(value, changed));
                         continue;
                     }
@@ -5735,10 +5738,7 @@ async fn decoded_monitor(
             continue;
         }
         if let Some(held) = held {
-            exec.settle(
-                held || !pending.is_empty() || !source_open,
-                replies && !sends,
-            );
+            exec.settle(held || !empty || !source_open, replies && !sends);
         }
         exec.nudged().await;
     }
@@ -6737,24 +6737,31 @@ impl SrvTx {
         .await
     }
 
-    /// The frame of the update whose turn it is. A large one that stays back
-    /// ([`ReplyLine`]) is dropped, and `None` returned once it may go: its producer
-    /// judges the update again and encodes it for the second time. One that
-    /// `stayed_back` waits ahead of that.
-    async fn encode_in_turn<E>(
+    /// The frame of the update whose turn it is, or `None` for a large one that
+    /// stays back ([`ReplyLine`]): its producer waits ([`Self::stay_back`]), judges
+    /// the update again and encodes it for the second time. One that
+    /// `stayed_back` is not encoded before large ones may go.
+    fn encode_in_turn<E>(
         &self,
         stayed_back: bool,
         encode: impl FnOnce() -> Result<TxFrame, E>,
     ) -> Result<Option<TxFrame>, E> {
-        let TxSink::Hosted(end) = &self.sink else {
-            return encode().map(Some);
-        };
-        if !stayed_back || !self.host.bars_large() {
-            let frame = encode()?;
-            if !is_large(frame.len()) || !self.host.bars_large() {
-                return Ok(Some(frame));
-            }
+        if stayed_back && self.bars_large() {
+            return Ok(None);
         }
+        let frame = encode()?;
+        Ok((!is_large(frame.len()) || !self.bars_large()).then_some(frame))
+    }
+
+    fn bars_large(&self) -> bool {
+        matches!(self.sink, TxSink::Hosted(_)) && self.host.bars_large()
+    }
+
+    /// Wait until large updates may go.
+    async fn stay_back(&self) {
+        let TxSink::Hosted(end) = &self.sink else {
+            return;
+        };
         let mut waited = false;
         std::future::poll_fn(|_| {
             if std::mem::replace(&mut waited, true) {
@@ -6765,8 +6772,7 @@ impl SrvTx {
             end.owes.store(1, Ordering::Relaxed);
             std::task::Poll::Pending
         })
-        .await;
-        Ok(None)
+        .await
     }
 
     /// The updates of this hosted producer have their places `from_the_post` on,
@@ -7559,7 +7565,9 @@ impl Seats {
     /// Poll the subscriber of `seat`, if it is still here.
     fn poll(&mut self, seat: &Seat, ended: bool, mut seen: Option<&mut Seen>) -> Option<Polled> {
         let mut asked = |due: bool| {
-            let first = due && seat.unasked.swap(false, Ordering::Relaxed);
+            let first = due
+                && seat.unasked.load(Ordering::Relaxed)
+                && seat.unasked.swap(false, Ordering::Relaxed);
             if let Some(seen) = seen.as_mut().filter(|_| first) {
                 seen.unasked -= 1;
             }
@@ -27701,9 +27709,10 @@ mod reply_order_tests {
                                 }
                                 Ok::<_, ()>(frame.clone().into())
                             });
-                            if let Some(encoded) = encoded.await.unwrap() {
+                            if let Some(encoded) = encoded.unwrap() {
                                 break encoded;
                             }
+                            tx.stay_back().await;
                             stayed_back = true;
                         };
                         let _ = tx.send(encoded).await;

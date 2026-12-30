@@ -181,10 +181,11 @@ impl<T> UpdateQueue<T> {
 
     /// [`Self::pop_front`], unless a reply it was posted behind still waits.
     pub(crate) fn pop_due(&mut self) -> Option<T> {
-        if self.front_waits() {
-            return None;
+        let behind = self.slots.front()?.behind;
+        match &self.budget {
+            Some(budget) if !budget.replies.is_due(behind) => None,
+            _ => self.pop_front(),
         }
-        self.pop_front()
     }
 
     /// Whether a post finds no slot at `limit`: that many updates may go out,

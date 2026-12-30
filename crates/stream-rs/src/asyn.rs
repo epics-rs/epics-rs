@@ -2318,12 +2318,14 @@ impl Inner {
             // The read that found the connection gone, no empty line.
             return;
         }
+        let cut_off = value.eom_reason.contains(EomReason::EOS);
         let last = LastInput::now();
         let (came, silent) = (last.came, Arc::clone(&last.silent));
         let silence = {
             let mut state = self.state.lock();
             let silence = state.last_input.is_none();
-            if !data.is_empty() {
+            // the terminator alone ends the line begun
+            if cut_off || !data.is_empty() {
                 state.last_input = Some(last);
             }
             // a piece of nothing puts the question off, as C's timer
@@ -2342,7 +2344,6 @@ impl Inner {
             awaited: None,
             _landing: landing,
         };
-        let cut_off = value.eom_reason.contains(EomReason::EOS);
         if cut_off || !data.is_empty() {
             let port = &self.bound.get().expect("a live interface is bound").port;
             let user = self.user_on_port();

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::test_block_on;
 
+use asyn_rs::interpose::EomReason;
+use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::port::PortFlags;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
@@ -14,7 +16,7 @@ use stream_rs::core::{StartMode, StreamCoreLock};
 
 use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{
-    Ioc, PORT, event, ioc, ioc_on, reconnect, wait_until,
+    Ioc, PORT, event, ioc, ioc_on, octet, reconnect, wait_until,
 };
 use super::a_reconnect_owes_an_init::{piece, sent, wire};
 use crate::common::TestHooks;
@@ -1395,6 +1397,28 @@ fn hands_over_no_line_that_broke_off_behind_a_run() {
         breaks_off(ioc, "4");
     };
     hands_over(LINES_POLLED, "", comes, "7\n", ("2", "17"));
+}
+
+/// The port cuts the terminator off, which comes behind the line's text.
+#[test]
+fn hands_over_a_line_whose_end_came_alone() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| {
+        ioc.driver(|port| {
+            let eos = b"\n".into();
+            port.submit_blocking(RequestOp::SetInputEos { eos }, AsynUser::new(0))
+                .unwrap();
+            port.interrupts().notify(octet("4"));
+            port.interrupts().notify(InterruptValue {
+                eom_reason: EomReason::EOS,
+                ..octet("")
+            });
+        });
+        std::thread::sleep(3 * BREAK); // not-a-wait: the silence behind it
+    };
+    hands_over(LINES_POLLED, "wait 50;", comes, "7\n", ("2", "47"));
 }
 
 /// The silence began before the loss and is over behind it.

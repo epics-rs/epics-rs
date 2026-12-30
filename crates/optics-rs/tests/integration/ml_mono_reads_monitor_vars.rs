@@ -401,25 +401,44 @@ async fn a_y_offset_post_during_the_enter_leaves_the_readback() {
     let tid = seq(&ml_monoCtl, MACROS, 0, &ioc).expect("ml_monoCtl starts");
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
-    reaches(tid, "waitForCmnd").await;
-    // OperAck reads 0 again once the pass has put opAck = 0, after yOffset.
-    // A write with no event leaves the program's opAck at 0.
-    ioc.get_record("M:ml_monoOperAck")
-        .unwrap()
-        .write()
-        .record
-        .put_field("VAL", EpicsValue::Enum(1))
-        .unwrap();
-    {
+    let theta_reads = |rbv: f64| {
         let rec = ioc.get_record("M:th").unwrap();
         let mut inst = rec.write();
         inst.record
-            .put_field("RBV", EpicsValue::Double(0.0))
+            .put_field("RBV", EpicsValue::Double(rbv))
             .unwrap();
         inst.notify_field("RBV", EventMask::VALUE | EventMask::LOG);
+    };
+    let entered = || seq_current_state(tid) == Some("waitForCmndEnter");
+    let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+    // The enter lasts 0.1 s: one that is over before the post is in is made again.
+    loop {
+        reaches(tid, "waitForCmnd").await;
+        // OperAck reads 0 again once the pass has put opAck = 0, after yOffset.
+        // A write with no event leaves the program's opAck at 0.
+        ioc.get_record("M:ml_monoOperAck")
+            .unwrap()
+            .write()
+            .record
+            .put_field("VAL", EpicsValue::Enum(1))
+            .unwrap();
+        theta_reads(0.0);
+        while !entered()
+            && f64_of(&ioc, "M:ml_monoOperAck").await != 0.0
+            && task::Instant::now() < deadline
+        {
+            task::sleep(Duration::from_millis(5)).await;
+        }
+        if entered() {
+            post(&ioc, "M:ml_mono_yOffset", EpicsValue::Double(50.0));
+            if entered() {
+                break;
+            }
+        }
+        assert!(task::Instant::now() < deadline, "no post during an enter");
+        theta_reads(10.0);
+        wait_near(&ioc, "M:ml_monoThetaRdbkEcho", 10.0).await;
     }
-    reaches(tid, "waitForCmndEnter").await;
-    post(&ioc, "M:ml_mono_yOffset", EpicsValue::Double(50.0));
     wait_near(&ioc, "M:ml_monoOperAck", 0.0).await;
     assert_eq!(f64_of(&ioc, "M:ml_mono_yOffset").await, 35.0);
 }

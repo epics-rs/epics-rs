@@ -930,10 +930,7 @@ mod tests {
         slow.store(true, Ordering::SeqCst);
         let t0 = std::time::Instant::now();
         while !connecting.load(Ordering::SeqCst) {
-            assert!(
-                t0.elapsed() < std::time::Duration::from_secs(3),
-                "no timer connect"
-            );
+            assert!(t0.elapsed() < fact_budget::FACT_BUDGET, "no timer connect");
             std::thread::yield_now();
         }
 

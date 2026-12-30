@@ -7,19 +7,25 @@
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::EpicsValue;
 use epics_pva_rs::server::PvaServer;
-use named_port::{tcp_port_is_held, udp_port_is_held};
+use named_port::{HeldPort, tcp_port_is_held, udp_port_is_held};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aborted_run_task_releases_both_ports() {
-    if own_process::rerun_with_env(&[
-        ("EPICS_PVAS_SERVER_PORT", "0"),
-        ("EPICS_PVAS_BROADCAST_PORT", "0"),
-    ]) {
+    // Leased: a number port 0 gives on 127.0.0.1 may be another program's on
+    // another address, and reads held below for as long as that runs.
+    let Some([tcp, udp]) =
+        named_port::rerun_holding_ports([HeldPort::tcp, HeldPort::udp], |[tcp, udp]| {
+            vec![
+                ("EPICS_PVAS_SERVER_PORT", tcp.to_string()),
+                ("EPICS_PVAS_BROADCAST_PORT", udp.to_string()),
+            ]
+        })
+    else {
         return;
-    }
+    };
     let db = Arc::new(PvDatabase::new());
     db.add_pv("LIFE:X", EpicsValue::Double(1.0)).await.unwrap();
     let server = PvaServer::from_parts(db, None, None, None);
@@ -31,7 +37,7 @@ async fn an_aborted_run_task_releases_both_ports() {
         }
         rx.changed().await.expect("server reports its ports");
     };
-    let (tcp, udp) = (report.tcp_port, report.udp_port);
+    assert_eq!((report.tcp_port, report.udp_port), (tcp, udp));
     assert!(tcp_port_is_held(tcp), "listener not bound");
     assert!(udp_port_is_held(udp), "responder not bound");
 

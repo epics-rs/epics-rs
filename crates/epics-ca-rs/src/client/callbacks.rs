@@ -65,8 +65,9 @@ fn call(job: impl FnOnce()) {
 /// channels' IO ([`Backlog::hold`]).
 pub(crate) struct LaneQueue {
     id: u64,
-    /// The exceptions raised on it, each a barrier among the deliveries of
-    /// the circuit's channels ([`ChannelLane`]).
+    /// The exceptions raised on it, the replies its circuit read and its
+    /// failure points, each a barrier among the deliveries of the circuit's
+    /// channels ([`ChannelLane`]).
     barriers: AtomicU64,
     /// Jobs queued here and not yet returned.
     queued: AtomicUsize,
@@ -142,6 +143,11 @@ impl LaneQueue {
         })
     }
 
+    /// Let no update to come take the place of one queued before.
+    pub(crate) fn bar(&self) {
+        self.barriers.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Its own among all of the process's.
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -176,7 +182,7 @@ impl After {
     }
 }
 
-/// Channel turns of one exception barrier of a queue, run as one job of it
+/// Channel turns between two barriers of a queue, run as one job of it
 /// in the order they joined. A turn joins a batch while it is the queue's
 /// newest job and has not started, if it waits for as much as the turn
 /// must, so the channels of a circuit add the lane one job per run of their
@@ -268,7 +274,11 @@ impl Staff {
             .turns
             .binary_search_by_key(&self.key, |(key, _, _)| *key)
             .ok()?;
-        roster.turns.remove(i).map(|(_, _, turn)| turn)
+        let turn = roster.turns.remove(i).map(|(_, _, turn)| turn);
+        if roster.turns.is_empty() {
+            roster.turns = VecDeque::new();
+        }
+        turn
     }
 }
 
@@ -654,7 +664,6 @@ impl CallbackLane {
     /// none read after it runs before it, as libca raises it inline before
     /// the next response (`cac.cpp:1082-1119`).
     pub(crate) fn raise_on(&self, queue: &Arc<LaneQueue>, job: impl FnOnce() + Send + 'static) {
-        queue.barriers.fetch_add(1, Ordering::SeqCst);
         let (number, tail) = self.enqueue(queue.clone(), Box::new(job), Kind::Other);
         // Before the circuit's channels are disconnected, so before any of
         // them reconnects and reads it.
@@ -694,7 +703,7 @@ impl CallbackLane {
         point
     }
 
-    /// Queue channel turn `turn` on `queue` among the turns of its exception
+    /// Queue channel turn `turn` on `queue` among the turns of its
     /// `barrier`, after `after` has returned: in the queue's newest job if
     /// that is a batch it may join, else in a new one queued last, so it
     /// runs after every job queued before it but the held ones
@@ -741,8 +750,12 @@ impl CallbackLane {
 
     /// Queue `job`, returning its number on `queue`. A job the ended lane
     /// refuses goes to its tail, which runs in the order queued, so what a
-    /// batch waits for has returned by then.
+    /// batch waits for has returned by then. An exception is a barrier, as a
+    /// failure point is by its fence.
     fn enqueue(&self, queue: Arc<LaneQueue>, job: Job, kind: Kind) -> (u64, TailDue) {
+        if matches!(kind, Kind::Other) {
+            queue.bar();
+        }
         queue.queued.fetch_add(1, Ordering::SeqCst);
         let order = queue.clone();
         let sending = order.sending.lock();
@@ -859,25 +872,31 @@ impl CallbackLane {
 /// place takes items while its turn has not started and its batch is the
 /// newest job of its queue, so an item read after another job was queued
 /// there — an exception the circuit raised ([`CallbackLane::raise_on`]) or a
-/// reply's release — runs after that job, but a release held for a channel
-/// still waiting for another circuit ([`Turns::next`]), as libca runs them
-/// all in wire order and raises an exception inline before the next
-/// response (`cac.cpp:1082-1119`). INVARIANT: an item no started turn will run has a
-/// turn at its place that has not started. A dropped epoch's turns leave
-/// their batches, so the lane holds a channel's turns only for the epochs
-/// it keeps.
+/// reply's release — runs after that job, unless it merges into an item
+/// queued before, but a release held for a channel still waiting for another
+/// circuit ([`Turns::next`]), as libca runs them all in wire order and raises
+/// an exception inline before the next response (`cac.cpp:1082-1119`).
+/// INVARIANT: an item no started turn will run has a turn at its place that
+/// has not started. A turn leaves its batch when the last item at its place
+/// is dropped, so the lane holds a channel's turns only for the items it
+/// keeps.
 ///
 /// # Bound
 ///
 /// An update queues as a [`super::subscription::MonitorQueue`] queues it
 /// (I2): in order up to its subscription's capacity, then into a slot the
-/// latest replaces. A rights change queues in place while fewer than
-/// `capacity` items are queued, and past that merges into the newest
-/// connection item. Neither merges across an answer, a connection item
-/// queued in place or an exception, so none runs ahead of one it followed.
-/// A connect past `capacity` drops every epoch none of whose items has run
-/// and that holds no answer; the connection item it queues counts their
-/// outages. The answers are the gets the user issued.
+/// latest replaces, whatever the circuit queued since for other channels or
+/// to release a delivery. A rights change queues in place while fewer than
+/// `capacity` items are queued, and past that the latest replaces the newest
+/// one queued. An update takes the place of the one it replaces unless an
+/// exception or a reply on the circuit or a connection item it followed
+/// stands behind that, a rights change unless any item of the channel does;
+/// else it queues last and the item is dropped. So an update may run ahead
+/// of another subscription's update or another channel's connection item it
+/// followed, and of nothing else. A connect past `capacity` drops every
+/// epoch none of whose items has run and that holds no answer; the
+/// connection item it queues counts their outages. The answers are the gets
+/// the user issued.
 pub(crate) struct ChannelLane {
     id: u64,
     pending: StdMutex<Pending>,
@@ -916,10 +935,14 @@ struct Pending {
     circuit: Arc<LaneQueue>,
     /// The place of the newest arrival.
     place: Place,
-    /// No arrival merges into an item at or before it.
+    /// The items at or before it came ahead of the epoch, of a barrier of its
+    /// circuit or of the newest connect or disconnect, so no arrival merges
+    /// into them in their place.
     cut: u64,
-    /// The connection item a rights change past `capacity` merges into.
-    mark: Option<u64>,
+    /// The newest rights change queued behind the newest connect or
+    /// disconnect, 0 for none: no update merges into an item before it, and
+    /// a rights change past `capacity` takes its place or drops it.
+    mark: u64,
     /// The places with a turn queued that has not started.
     staffed: HashMap<Place, Staff>,
     laps: u64,
@@ -957,7 +980,7 @@ struct Place {
 
 struct Entry {
     seq: u64,
-    lap: u64,
+    place: Place,
     item: Item,
 }
 
@@ -1006,13 +1029,14 @@ impl Pending {
     }
 
     /// The place an item read now takes: the last one while it takes items,
-    /// else a new one, and then nothing merges into an item before.
+    /// else a new one. Only past a barrier or in a new epoch does nothing
+    /// merge into an item before.
     fn arrive(&mut self) -> Place {
         let epoch = self.current();
         let id = epoch.id;
         let barrier = epoch.queue.barriers.load(Ordering::SeqCst);
-        let open = self.place.epoch == id
-            && self.place.barrier == barrier
+        let cut = self.place.epoch != id || self.place.barrier != barrier;
+        let open = !cut
             && self
                 .staffed
                 .get(&self.place)
@@ -1024,8 +1048,9 @@ impl Pending {
                 barrier,
                 lap: self.laps,
             };
+        }
+        if cut {
             self.cut = self.next_seq;
-            self.mark = None;
         }
         self.place
     }
@@ -1033,12 +1058,12 @@ impl Pending {
     fn push(&mut self, item: Item) -> u64 {
         self.next_seq += 1;
         let seq = self.next_seq;
-        let lap = self.place.lap;
+        let place = self.place;
         self.epochs
             .back_mut()
             .expect("a current epoch")
             .items
-            .push_back(Entry { seq, lap, item });
+            .push_back(Entry { seq, place, item });
         self.len += 1;
         seq
     }
@@ -1050,20 +1075,43 @@ impl Pending {
         items.get_mut(i)
     }
 
+    /// Drop the current epoch's item `seq`, if still queued, and with the
+    /// last one at its place the turn there.
+    fn drop_item(&mut self, seq: u64) {
+        let items = &mut self.epochs.back_mut().expect("a current epoch").items;
+        let Ok(i) = items.binary_search_by_key(&seq, |e| e.seq) else {
+            return;
+        };
+        let Some(Entry { place, item, .. }) = items.remove(i) else {
+            return;
+        };
+        self.len -= 1;
+        if let Item::Update { sub, .. } = item {
+            taken(&mut self.subs, sub, seq);
+        }
+        let left = items.binary_search_by_key(&place.lap, |e| e.place.lap);
+        if left.is_err()
+            && let Some(staff) = self.staffed.get(&place)
+            && staff.recall().is_some()
+        {
+            self.staffed.remove(&place);
+        }
+    }
+
     /// Drop `sub`'s updates queued after `seq`, all of the current epoch.
     fn drop_since(&mut self, sub: u64, seq: u64) {
-        let Self {
-            epochs, subs, len, ..
-        } = self;
-        let items = &mut epochs.back_mut().expect("a current epoch").items;
-        items.retain(|e| match e.item {
-            Item::Update { sub: of, .. } if of == sub && e.seq > seq => {
-                taken(subs, sub, e.seq);
-                *len -= 1;
-                false
-            }
-            _ => true,
-        });
+        let of =
+            |e: &&Entry| e.seq > seq && matches!(e.item, Item::Update { sub: of, .. } if of == sub);
+        let since: Vec<u64> = self
+            .current()
+            .items
+            .iter()
+            .filter(of)
+            .map(|e| e.seq)
+            .collect();
+        for seq in since {
+            self.drop_item(seq);
+        }
     }
 
     /// End the current epoch and begin one on `circuit`, whose turns wait,
@@ -1135,7 +1183,7 @@ impl Pending {
     fn take(&mut self, place: Place) -> Option<Option<Turn>> {
         let epoch = self.epochs.front_mut()?;
         let front = epoch.items.front()?;
-        if epoch.id != place.epoch || front.lap != place.lap {
+        if front.place != place {
             return None;
         }
         let Entry { seq, item, .. } = epoch.items.pop_front()?;
@@ -1202,7 +1250,7 @@ impl ChannelLane {
                 circuit: client,
                 place,
                 cut: 0,
-                mark: None,
+                mark: 0,
                 staffed: HashMap::new(),
                 laps: 0,
                 next_seq: 0,
@@ -1311,7 +1359,7 @@ impl ChannelLane {
     ) -> MonitorDeliveryOutcome {
         let mut pending = self.lock();
         pending.arrive();
-        let cut = pending.cut;
+        let cut = pending.cut.max(pending.mark);
         let Some(sub) = pending.subs.get_mut(&key) else {
             return MonitorDeliveryOutcome::ConsumerGone;
         };
@@ -1320,6 +1368,7 @@ impl ChannelLane {
         }
         let disconnect = matches!(msg, Err(CaError::Disconnected));
         let merging = sub.merging || sub.queued >= sub.capacity;
+        let full = sub.queued > sub.capacity;
         if disconnect {
             if let Some(standing) = sub.disconnect.filter(|d| *d > cut) {
                 let since = |e: &Entry| {
@@ -1330,17 +1379,19 @@ impl ChannelLane {
                     return MonitorDeliveryOutcome::Slotted;
                 }
             }
-        } else if merging
-            && let Some(slot) = sub
-                .slot
-                .filter(|slot| *slot > cut)
-                .and_then(|slot| pending.find(slot))
-        {
-            slot.item = Item::Update {
-                sub: key,
-                msg: Box::new(msg),
-            };
-            return MonitorDeliveryOutcome::Slotted;
+        } else if merging && let Some(slot) = sub.slot {
+            if slot > cut
+                && let Some(slot) = pending.find(slot)
+            {
+                slot.item = Item::Update {
+                    sub: key,
+                    msg: Box::new(msg),
+                };
+                return MonitorDeliveryOutcome::Slotted;
+            }
+            if full {
+                pending.drop_item(slot);
+            }
         }
         let seq = pending.push(Item::Update {
             sub: key,
@@ -1367,9 +1418,8 @@ impl ChannelLane {
     pub(crate) fn answer(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
         let mut pending = self.lock();
         pending.arrive();
-        let seq = pending.push(Item::Answer(Box::new(job)));
-        pending.cut = seq;
-        pending.mark = None;
+        pending.push(Item::Answer(Box::new(job)));
+        pending.current().queue.bar();
         self.queue(pending, true);
     }
 
@@ -1402,16 +1452,24 @@ impl ChannelLane {
         }
         pending.arrive();
         let conn = Item::Conn { target, generation };
-        if !edge
-            && pending.len >= self.capacity
-            && let Some(mark) = pending.mark.and_then(|seq| pending.find(seq))
-        {
-            mark.item = conn;
-            return Some(target);
+        let mark = pending.mark;
+        if !edge && pending.len >= self.capacity {
+            if mark > pending.cut
+                && mark == pending.next_seq
+                && let Some(mark) = pending.find(mark)
+            {
+                mark.item = conn;
+                return Some(target);
+            }
+            pending.drop_item(mark);
         }
         let seq = pending.push(conn);
-        pending.cut = seq;
-        pending.mark = Some(seq);
+        if edge {
+            pending.cut = seq;
+            pending.mark = 0;
+        } else {
+            pending.mark = seq;
+        }
         self.queue(pending, false);
         Some(target)
     }
@@ -1698,7 +1756,7 @@ mod tests {
             let (_thread, lane, open) = held_lane().await;
             let (channel, rx) = ChannelLane::new(16, 8, lane.clone());
             let log = Log::default();
-            let sub = channel.add_sub(logging_rights(&log, rx), Arc::default(), 1);
+            let sub = channel.add_sub(logging_rights(&log, rx), Arc::default(), 8);
             connect(&channel);
             channel.update(sub, long(1));
             channel.update(sub, long(2));
@@ -1712,8 +1770,64 @@ mod tests {
             );
         }
 
+        /// Past its capacity a subscription's newest value does not merge
+        /// ahead of a disconnect it followed.
+        #[epics_macros_rs::epics_test]
+        async fn a_value_at_capacity_stays_behind_a_disconnect() {
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, mut rx) = ChannelLane::new(16, 2, lane.clone());
+            let log = Log::default();
+            let mut value = logging(&log);
+            let lost = log.clone();
+            let callback = Box::new(move |msg| {
+                while let Ok(evt) = rx.try_recv() {
+                    if matches!(evt, ConnectionEvent::Disconnected) {
+                        lost.lock().unwrap().push("lost".into());
+                    }
+                }
+                value(msg)
+            });
+            let sub = channel.add_sub(callback, Arc::default(), 2);
+            connect(&channel);
+            for v in 0..4 {
+                channel.update(sub, long(v));
+            }
+            channel.announce(|s| s.after(Announce::Disconnected));
+            channel.update(sub, long(4));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["Long(0)", "Long(1)", "lost", "Long(4)"]
+            );
+        }
+
+        /// A rights change of a disconnect at the capacity takes none away
+        /// that was told ahead of the disconnect.
+        #[epics_macros_rs::epics_test]
+        async fn a_rights_change_at_capacity_is_told_ahead_of_a_disconnect() {
+            const CAPACITY: usize = 2;
+            let (_thread, lane, open) = held_lane().await;
+            let (channel, rx) = ChannelLane::new(16, CAPACITY, lane.clone());
+            let log = Log::default();
+            let sub = channel.add_sub(logging_rights(&log, rx), Arc::default(), CAPACITY);
+            connect(&channel);
+            channel.update(sub, long(0));
+            channel.update(sub, long(1));
+            let unreadable = AccessRights { read: false, ..ALL };
+            channel.announce(|s| s.after(Announce::Rights(unreadable)));
+            outage(&channel, sub);
+            channel.announce(|s| s.after(Announce::Rights(ALL)));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained()).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().concat(),
+                "read=trueLong(0)Long(1)read=falseDisconnected"
+            );
+        }
+
         /// A read right that goes and comes back at the capacity is sent as
-        /// gone and back from the item both merge into.
+        /// gone and back from one item, in the place of both.
         #[epics_macros_rs::epics_test]
         async fn a_read_right_lost_and_back_at_capacity_is_sent() {
             const CAPACITY: usize = 4;
@@ -1733,7 +1847,7 @@ mod tests {
             let log = log.lock().unwrap();
             assert_eq!(
                 log.concat(),
-                "read=trueread=falseread=trueLong(0)Long(1)Long(2)Long(3)Long(4)"
+                "read=trueLong(0)Long(1)Long(2)Long(3)read=falseread=trueLong(4)"
             );
         }
 
@@ -1786,18 +1900,16 @@ mod tests {
             assert!(!moves("its return by a connect", &|| connect(&channel)));
         }
 
-        /// At its capacity a channel merges a rights change into its newest
-        /// connection item, so rights that flap among updates while the
-        /// callbacks are held stop growing the queue: it holds the capacity
-        /// and the slot the update after the last rights change kept in
-        /// place opened behind it. The last rights are still the ones sent.
+        /// Rights that flap among updates while the callbacks are held stop
+        /// growing the queue at the capacity: it holds the connect, as many
+        /// updates as fit and the newest, and the last rights.
         #[epics_macros_rs::epics_test]
         async fn a_rights_change_at_capacity_merges_and_the_queue_stays_bounded() {
             const CAPACITY: usize = 4;
             let (_thread, lane, open) = held_lane().await;
             let (channel, _rx) = ChannelLane::new(16, CAPACITY, lane.clone());
             let log = Log::default();
-            let sub = channel.add_sub(logging(&log), Arc::default(), 1);
+            let sub = channel.add_sub(logging(&log), Arc::default(), CAPACITY);
             connect(&channel);
             let mut most = 0;
             for v in 0..1000 {
@@ -1806,10 +1918,13 @@ mod tests {
                 channel.announce(|s| s.after(Announce::Rights(rights)));
                 most = most.max(channel.lock().len);
             }
-            assert_eq!(most, CAPACITY + 1, "items queued at the most");
+            assert_eq!(most, CAPACITY + 3, "items queued at the most");
             open.send(()).unwrap();
             timeout(FACT_BUDGET, lane.drained()).await.unwrap();
-            assert_eq!(*log.lock().unwrap(), ["Long(0)", "Long(1)", "Long(999)"]);
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["Long(0)", "Long(1)", "Long(2)", "Long(3)", "Long(999)"]
+            );
             let fold = channel.fold();
             assert!(fold.connected && !fold.read && !fold.write);
         }
@@ -1878,9 +1993,9 @@ mod tests {
             assert_eq!(channel.lock().waiters.len(), 1);
         }
 
-        /// An update read after an ordered get's answer is not merged into a
-        /// slot ahead of it, so the answer runs before it, as it did on the
-        /// wire; the update after that merges behind the answer.
+        /// An update read after an ordered get's answer runs behind it, as it
+        /// did on the wire, past the capacity in the place of the one queued
+        /// ahead of the answer; the update after that merges behind it.
         #[epics_macros_rs::epics_test]
         async fn an_update_never_runs_ahead_of_an_answer_it_followed() {
             let (_thread, lane, open) = held_lane().await;
@@ -1897,10 +2012,7 @@ mod tests {
             channel.update(sub, long(3));
             open.send(()).unwrap();
             timeout(FACT_BUDGET, lane.drained()).await.unwrap();
-            assert_eq!(
-                *log.lock().unwrap(),
-                ["Long(0)", "Long(1)", "answer", "Long(3)"]
-            );
+            assert_eq!(*log.lock().unwrap(), ["Long(0)", "answer", "Long(3)"]);
         }
 
         /// An answer queued off the coordinator runs before an update the
@@ -2079,9 +2191,10 @@ mod tests {
             );
         }
 
-        /// An update read after its circuit's exception does not merge into
-        /// a slot queued before it: the handler runs between them, as libca
-        /// raises it before the next response (`cac.cpp:1082-1119`).
+        /// An update read after its circuit's exception runs behind the
+        /// handler, as libca raises it before the next response
+        /// (`cac.cpp:1082-1119`); past the capacity it does so in the place
+        /// of the one queued before it.
         #[epics_macros_rs::epics_test]
         async fn an_update_after_an_exception_stays_behind_its_handler() {
             let (_thread, lane, open) = held_lane().await;
@@ -2102,10 +2215,90 @@ mod tests {
             timeout(FACT_BUDGET, lane.drained_on(&circuit))
                 .await
                 .unwrap();
+            assert_eq!(*log.lock().unwrap(), ["Long(1)", "exception", "Long(3)"]);
+        }
+
+        /// A value keeps its place ahead of an exception while its
+        /// subscription has room for the one read after it.
+        #[epics_macros_rs::epics_test]
+        async fn a_value_ahead_of_an_exception_is_kept_while_there_is_room() {
+            let (_thread, lane, open) = held_lane().await;
+            let circuit = LaneQueue::new();
+            let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
+            channel.on(circuit.clone());
+            connect(&channel);
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 2);
+            channel.update(sub, long(1));
+            let (answer, answered) = oneshot::channel();
+            channel.answer({
+                let (channel, lane) = (channel.clone(), lane.clone());
+                let (circuit, log) = (circuit.clone(), log.clone());
+                move || {
+                    lane.raise_on(&circuit, move || {
+                        log.lock().unwrap().push("exception".into())
+                    });
+                    channel.update(sub, long(4));
+                    let _ = answer.send(());
+                }
+            });
+            channel.update(sub, long(2));
+            channel.update(sub, long(3));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, answered).await.unwrap().unwrap();
+            timeout(FACT_BUDGET, lane.drained_on(&circuit))
+                .await
+                .unwrap();
             assert_eq!(
                 *log.lock().unwrap(),
-                ["Long(1)", "Long(2)", "exception", "Long(3)"]
+                ["Long(1)", "Long(2)", "Long(3)", "exception", "Long(4)"]
             );
+        }
+
+        /// A value moved behind an exception past its subscription's
+        /// capacity takes its turn with it: the lane holds no more of a
+        /// channel's turns than the channel has items.
+        #[epics_macros_rs::epics_test]
+        async fn a_value_moved_behind_an_exception_leaves_no_turn() {
+            let (_thread, lane, open) = held_lane().await;
+            let circuit = LaneQueue::new();
+            let (channel, _rx) = ChannelLane::new(16, 256, lane.clone());
+            channel.on(circuit.clone());
+            connect(&channel);
+            let log = Log::default();
+            let sub = channel.add_sub(logging(&log), Arc::default(), 1);
+            for v in 1..=50 {
+                channel.update(sub, long(v));
+                lane.raise_on(&circuit, || {});
+            }
+            let held = Arc::strong_count(&channel) - 1;
+            assert!(held <= 3, "the lane holds {held} turns of the channel");
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained_on(&circuit))
+                .await
+                .unwrap();
+            assert_eq!(*log.lock().unwrap(), ["Long(1)", "Long(50)"]);
+        }
+
+        /// Past its capacity a rights change read after an exception does
+        /// not take the place of the one read before it.
+        #[epics_macros_rs::epics_test]
+        async fn a_rights_change_at_capacity_stays_behind_an_exception() {
+            let (_thread, lane, open) = held_lane().await;
+            let circuit = LaneQueue::new();
+            let (channel, rx) = ChannelLane::new(16, 1, lane.clone());
+            channel.on(circuit.clone());
+            connect(&channel);
+            channel.announce(|s| s.after(Announce::Rights(NONE)));
+            let log = Log::default();
+            let mut told = logging_rights(&log, rx);
+            lane.raise_on(&circuit, move || told(Err(CaError::Timeout)));
+            channel.announce(|s| s.after(Announce::Rights(ALL)));
+            open.send(()).unwrap();
+            timeout(FACT_BUDGET, lane.drained_on(&circuit))
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().concat(), "read=trueTimeout");
         }
 
         /// Past its capacity a rights change read after an ordered get's

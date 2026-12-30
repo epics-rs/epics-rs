@@ -3022,6 +3022,7 @@ name = "own-process"
 version = "0.38.2"
 dependencies = [
  "ctor",
+ "fastrand",
  "libc",
  "serde_json",
  "tempfile",

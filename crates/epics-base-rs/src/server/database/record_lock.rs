@@ -385,6 +385,7 @@ use crate::runtime::sync::{
 };
 
 use super::PvDatabase;
+use super::link_put_queue::{LinkPutQueue, TargetsMove};
 use crate::types::RecordName;
 
 /// C's `lockSet` (`dbLockPvt.h:29-44`): the one mutex every member record
@@ -545,6 +546,12 @@ impl LockRecord {
         })
     }
 
+    /// Of a record with a lock set of its own.
+    #[cfg(test)]
+    pub(super) fn alone() -> Arc<Self> {
+        Self::new(new_set(0))
+    }
+
     /// Hint the lock set this record names and what its next cycle reads.
     #[inline(always)]
     pub(crate) fn prefetch_targets(&self) {
@@ -669,8 +676,14 @@ impl LockRecord {
         unsafe { &*p }
     }
 
-    fn store(&self, set: Set) {
+    fn store(&self, set: Set, _: &TargetsMove<'_>) {
         self.plock_set.store(Self::as_ptr(set), Ordering::Release);
+    }
+
+    /// Whether the two are in one set. Stable for one that holds off
+    /// [`TargetsMove`].
+    pub(super) fn shares_set_with(&self, other: &Self) -> bool {
+        std::ptr::eq(self.set(), other.set())
     }
 }
 
@@ -1714,6 +1727,7 @@ struct Registry {
     /// move records out of, and re-reads it under the registry lock: equal
     /// means the sets it holds are the sets those records are still behind.
     revision: u64,
+    link_puts: Arc<LinkPutQueue>,
 }
 
 /// How a database's records are spread over sets. Before
@@ -1756,6 +1770,7 @@ impl Default for Registry {
             link_added: HashMap::new(),
             links_added: 0,
             revision: 0,
+            link_puts: Arc::default(),
         }
     }
 }
@@ -1871,7 +1886,7 @@ impl Registry {
         if Arc::ptr_eq(&existing, lr) {
             return;
         }
-        lr.store(existing.set());
+        lr.store(existing.set(), &self.link_puts.targets_move());
         self.of_record.insert(RecordName::from(name), lr.clone());
         self.revision += 1;
     }
@@ -1894,11 +1909,12 @@ impl Registry {
     /// [`PvDatabase::gather_lock_sets`] holds the one record's it moves.
     fn place(&mut self, names: impl IntoIterator<Item = RecordName>, set: Set) {
         self.revision += 1;
+        let moving = self.link_puts.targets_move();
         for name in names {
             match self.of_record.get(&name) {
                 Some(lr) => {
                     let old = lr.set();
-                    lr.store(set);
+                    lr.store(set, &moving);
                     if !std::ptr::eq(old, set) {
                         old.forward_owed(lr, set);
                     }
@@ -2339,6 +2355,17 @@ pub(crate) struct RecordLockRegistry {
 }
 
 impl RecordLockRegistry {
+    /// For the database whose external puts are `link_puts`.
+    pub(super) fn beside(link_puts: Arc<LinkPutQueue>) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(Registry {
+                link_puts,
+                ..Registry::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.inner
             .lock()
@@ -2400,6 +2427,7 @@ impl PvDatabase {
         }
         let mut next = Registry {
             partition: Partition::Built,
+            link_puts: self.inner.link_puts.clone(),
             ..Registry::default()
         };
         // C's `forEachRecord` order, which is both the order sets are minted
@@ -2433,15 +2461,17 @@ impl PvDatabase {
                 next.merge(&record, &partner);
             }
         }
+        let moving = self.inner.link_puts.targets_move();
         for (name, lr) in registry.of_record.drain() {
             // A name that is no record keeps no cell; its locker re-checks.
             if let Some(cell) = next.of_record.get_mut(&name) {
                 let set = cell.set();
-                lr.store(set);
+                lr.store(set, &moving);
                 unbuilt.forward_owed(&lr, set);
                 *cell = lr;
             }
         }
+        drop(moving);
         *registry = next;
     }
 
@@ -3164,6 +3194,7 @@ impl MembershipHold<'_> {
         // must not reach its cell, which stays behind that set. A handle made
         // later would need the map to still answer the name.
         let left = self.left.take();
+        let moved = self.seed.is_some();
         if self.rebind && (self.built || left.is_some()) {
             // The sweep takes sets one at a time, so out of id order unless
             // all of them are held.
@@ -3189,6 +3220,9 @@ impl MembershipHold<'_> {
                 .record_locks
                 .lock()
                 .repartition(&seed, &adjacency, &self.region);
+        }
+        if moved {
+            self.db.link_targets_moved();
         }
     }
 }

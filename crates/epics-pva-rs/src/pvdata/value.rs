@@ -1466,7 +1466,35 @@ fn cast_elems(elems: &[ScalarValue], t: ScalarType) -> Option<PvField> {
         .map(PvField::ScalarArray)
 }
 
-fn is_empty_array(f: &PvField) -> bool {
+/// Whether scalar array `held` has the elements [`cast_elems`] makes of those
+/// of `src`, found without making them; `None` for what it does not cast.
+#[cfg(feature = "client")]
+pub(crate) fn holds_cast(src: &PvField, t: ScalarType, held: &PvField) -> Option<bool> {
+    let len = |of: &PvField| match of {
+        PvField::ScalarArray(v) => Some(v.len()),
+        PvField::ScalarArrayTyped(a) => Some(a.len()),
+        _ => None,
+    };
+    let at = |of: &PvField, i| match of {
+        PvField::ScalarArray(v) => v.get(i).cloned(),
+        PvField::ScalarArrayTyped(a) => a.get(i),
+        _ => None,
+    };
+    if matches!(src, PvField::ScalarArrayTyped(a) if a.scalar_type() == t) {
+        return None;
+    }
+    let (n, held_n) = (len(src)?, len(held)?);
+    Some(
+        n == held_n
+            && (0..n).all(|i| {
+                let made = at(src, i).and_then(|e| coerce_scalar(&e, t, ScalarCopy::Array));
+                (made.zip(at(held, i)))
+                    .is_some_and(|(made, held)| crate::pvdata::structure::same_scalar(&made, &held))
+            }),
+    )
+}
+
+pub(crate) fn is_empty_array(f: &PvField) -> bool {
     match f {
         PvField::ScalarArray(v) => v.is_empty(),
         PvField::ScalarArrayTyped(a) => a.is_empty(),
@@ -1769,6 +1797,63 @@ mod copy_in_model;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn an_array_is_held_where_it_equals_the_cast_one() {
+        use ScalarType as T;
+        let types = [
+            (T::Boolean, vec!["true", "false"]),
+            (T::Byte, vec!["-128", "7"]),
+            (T::Short, vec!["-32768", "7"]),
+            (T::Int, vec!["-2147483648", "7"]),
+            (T::Long, vec!["-9007199254740993", "7"]),
+            (T::UByte, vec!["255", "7"]),
+            (T::UShort, vec!["65535", "7"]),
+            (T::UInt, vec!["4294967295", "7"]),
+            (T::ULong, vec!["18446744073709551615", "7"]),
+            (T::Float, vec!["nan", "-1e30", "0.1", "7"]),
+            (T::Double, vec!["nan", "1e300", "-0.1", "7"]),
+            (T::String, vec!["7", "1", "0"]),
+            (T::String, vec!["7", "no number"]),
+        ];
+        let number = |v, t| coerce_scalar(&ScalarValue::Int(v), t, ScalarCopy::In).unwrap();
+        let typed = |v: &[ScalarValue], t| {
+            PvField::ScalarArrayTyped(
+                crate::pvdata::TypedScalarArray::from_scalar_values(v, t).unwrap(),
+            )
+        };
+        let (mut same, mut other) = (0, 0);
+        for (from, texts) in &types {
+            let values: Vec<ScalarValue> = (texts.iter())
+                .map(|text| ScalarValue::String((*text).into()))
+                .map(|text| coerce_scalar(&text, *from, ScalarCopy::In).unwrap())
+                .collect();
+            for src in [PvField::ScalarArray(values.clone()), typed(&values, *from)] {
+                for (to, _) in &types {
+                    let desc = FieldDesc::ScalarArray(*to);
+                    let made = field_copy::copy_in_field(&desc, None, None, &src);
+                    let cast = match &made {
+                        Some(PvField::ScalarArray(v)) => v.clone(),
+                        Some(PvField::ScalarArrayTyped(a)) => a.to_scalar_values(),
+                        _ => vec![number(7, *to); values.len()],
+                    };
+                    let mut last = cast.clone();
+                    *last.last_mut().unwrap() = number(1, *to);
+                    for held in [&cast[..], &cast[1..], &last, &[]] {
+                        for held in [PvField::ScalarArray(held.to_vec()), typed(held, *to)] {
+                            let want = made.as_ref().is_some_and(|made| made.same_value(&held));
+                            let own = matches!(src, PvField::ScalarArrayTyped(_)) && from == to;
+                            let found = holds_cast(&src, *to, &held);
+                            assert_eq!(found, (!own).then_some(want), "{src:?} in {held:?}");
+                            *if want { &mut same } else { &mut other } += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(same > 300 && other > 900, "{same} and {other}");
+    }
 
     /// A real stored into a string field is `SB()<<double` (`data.cpp:602`).
     #[test]

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -658,6 +659,9 @@ pub(crate) struct ChannelSnapshotPublic {
     pub server_addr: SocketAddr,
     pub access_rights: AccessRights,
     pub state: ChannelState,
+    /// Which of the channel's connects it is of, given by
+    /// `ChannelInner::announce_connected` alone.
+    pub connection: Option<NonZeroU64>,
     /// The circuit the channel was created on, which carries every request
     /// framed from this snapshot: a later circuit under the same key never
     /// sees this connection's sid.
@@ -1410,12 +1414,13 @@ impl DeliveryFence {
     }
 
     /// The position of a reply the read loop reads now: behind every update
-    /// it has forwarded.
+    /// it has forwarded, and no update to come takes the place of one of them.
     pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
         let at = self.forwarded.load(Ordering::Relaxed);
         if self.delivered.load(Ordering::Acquire) >= at {
             return FencePoint(None);
         }
+        self.queue.bar();
         FencePoint(Some((self.clone(), at)))
     }
 }

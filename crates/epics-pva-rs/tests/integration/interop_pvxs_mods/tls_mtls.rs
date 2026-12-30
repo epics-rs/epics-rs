@@ -134,8 +134,11 @@ async fn interop_tls_mtls_pvxget_with_client_cert_to_rust_server() {
     let src = SharedSource::new();
     src.add("MTLS:PV", pv);
 
+    // pvxget binds the number on the wildcard for beacons.
+    let search = named_port::HeldPort::udp();
     let cfg = PvaServerConfig {
         tcp_port: 0,
+        udp_port: search.port,
         tls: Some(Arc::new(tls_cfg)),
         ..PvaServerConfig::isolated()
     };

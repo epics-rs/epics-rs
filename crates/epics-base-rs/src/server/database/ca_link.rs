@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -532,19 +533,24 @@ impl LinkSet for CaLinks {
     /// (`dbCa.c:529-532`); a local channel has every right
     /// (`cacChannel::accessRights`).
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
+        self.admit_put(link).0
+    }
+
+    /// A local channel is one for good.
+    fn admit_put(&self, link: LinkRef<'_>) -> (PutAdmission, Option<NonZeroU64>) {
         if !self.ca_run.has_run() {
-            return PutAdmission::Refused;
+            return (PutAdmission::Refused, None);
         }
         match self.routes.read().get(&link.serial()) {
             Some((_, Route::Local(local))) if local.is_connected() => {
-                return PutAdmission::Connected;
+                return (PutAdmission::Connected, None);
             }
-            Some((_, Route::Local(_))) => return PutAdmission::Refused,
+            Some((_, Route::Local(_))) => return (PutAdmission::Refused, None),
             _ => {}
         }
         match self.network.read().as_deref() {
-            Some(net) => net.put_admission(link),
-            None => PutAdmission::Refused,
+            Some(net) => net.admit_put(link),
+            None => (PutAdmission::Refused, None),
         }
     }
 
@@ -800,7 +806,12 @@ impl LocalLink {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
             store: link.latch().events().clone(),
-            process: ExternalCpProcess::awaiting_first_event(link),
+            process: ExternalCpProcess::awaiting_first_event(link).with_source(
+                match &channel.chan.target {
+                    ChannelTarget::RecordField { record, .. } => Some(record),
+                    ChannelTarget::SimplePv(_) => None,
+                },
+            ),
             taken: AtomicU64::new(0),
             string: ArcSwapOption::empty(),
             input_string: AtomicBool::new(false),
@@ -2387,6 +2398,116 @@ record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
         assert!(!overtaken, "B's put passed A's");
         db.inner.link_puts.sync().await;
         assert!(t2_is_put(&db));
+    }
+
+    /// Two passes of `S`, its value 1 and then 2, while another thread has
+    /// `T`, whose put from the first pass is in its turn.
+    async fn two_passes_while_t_is_held(source: &str) -> Arc<PvDatabase> {
+        written_while_t_is_held(source, &[("S", 1.0), ("S", 2.0)]).await
+    }
+
+    async fn written_while_t_is_held(source: &str, writes: &[(&str, f64)]) -> Arc<PvDatabase> {
+        let target = r#"record(calc, "T") { field(CALC, "A") field(INPA, "T.LOPR") }"#;
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(&format!("{target}\n{source}"), &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        db.ca_sync().await;
+        let (passed, held) = std::sync::mpsc::channel::<()>();
+        let (locked, lock) = crate::runtime::sync::oneshot::channel();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _t = db.lock_record("T");
+                locked.send(()).unwrap();
+                held.recv().unwrap();
+            }
+        });
+        lock.await.unwrap();
+        for (record, value) in writes {
+            db.put_pv(record, EpicsValue::Double(*value)).await.unwrap();
+            db.process_record(record).await.unwrap();
+            while !db.inner.link_puts.is_in_flight() {
+                crate::runtime::task::yield_now().await;
+            }
+        }
+        passed.send(()).unwrap();
+        holder.join().unwrap();
+        db.sync_external_link_puts().await;
+        db
+    }
+
+    /// `T.LOPR` processes nothing, `T.PROC` does: `T` ends processed with the
+    /// value of the last pass.
+    #[cfg_attr(
+        tokio_backend,
+        tokio::test(flavor = "multi_thread", worker_threads = 4)
+    )]
+    #[cfg_attr(exec_backend, epics_macros_rs::epics_test)]
+    async fn a_held_up_target_is_forwarded_to_behind_its_last_value() {
+        for source in [
+            r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "T.PROC CA") }"#,
+            r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "T.PROC{} CA") }"#,
+            r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "F") }
+               record(fanout, "F") { field(LNK1, "T.PROC CA") }"#,
+            r#"record(ao, "S") { field(FLNK, "D") }
+               record(dfanout, "D") { field(OMSL, "closed_loop") field(DOL, "S")
+                   field(OUTA, "T.LOPR CA") field(OUTB, "T.PROC CA") }"#,
+        ] {
+            let db = two_passes_while_t_is_held(source).await;
+            for t in ["T.LOPR", "T"] {
+                assert_eq!(
+                    db.get_pv(t).unwrap(),
+                    EpicsValue::Double(2.0),
+                    "{t}: {source}"
+                );
+            }
+        }
+    }
+
+    /// `A` and `C` of `W` process it, `LOPR` does not. A link staged again
+    /// keeps its place, so the last value of `A` goes out before the `C`
+    /// staged between two of its puts, and `LOPR` between the two.
+    #[cfg_attr(
+        tokio_backend,
+        tokio::test(flavor = "multi_thread", worker_threads = 4)
+    )]
+    #[cfg_attr(exec_backend, epics_macros_rs::epics_test)]
+    async fn a_waiting_put_that_processes_its_target_keeps_its_place() {
+        let source = r#"
+record(ao, "S") { field(OUT, "T CA") }
+record(ao, "A") { field(OUT, "W.A CA") }
+record(ao, "V") { field(OUT, "W.LOPR CA") }
+record(ao, "C") { field(OUT, "W.C CA") }
+record(calc, "W") { field(INPB, "W.LOPR") field(CALC, "A*100+B*10+C") field(FLNK, "L") }
+record(compress, "L") { field(INP, "W") field(ALG, "Circular Buffer") field(NSAM, "9") }
+"#;
+        let twice = [
+            ("A", 1.0),
+            ("V", 1.0),
+            ("C", 1.0),
+            ("A", 2.0),
+            ("V", 2.0),
+            ("C", 2.0),
+        ];
+        let thrice = [("A", 1.0), ("A", 2.0), ("C", 2.0), ("A", 3.0)];
+        for (writes, processed) in [(&twice[..], [200.0, 222.0]), (&thrice[..], [300.0, 302.0])] {
+            let writes = [&[("S", 1.0)], writes].concat();
+            let db = written_while_t_is_held(source, &writes).await;
+            let log = db.get_pv("L").unwrap();
+            assert_eq!(
+                log,
+                EpicsValue::DoubleArray(processed.to_vec().into()),
+                "{writes:?}"
+            );
+        }
     }
 
     /// `dbChannel_put` returns from its target's `dbProcess`

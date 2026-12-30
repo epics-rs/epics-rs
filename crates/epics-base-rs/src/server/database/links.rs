@@ -9,11 +9,15 @@ use crate::server::record::{
 use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::filters::ChannelName;
+use super::link_put_queue::{Serves, TargetAt};
 use super::link_set::LinkDbfType;
 use super::link_set::QueuedValue;
 use super::processing::ProcStack;
 use super::record_lock::InFrame;
-use super::{PvDatabase, SelmKind, SelmResult, select_link_indices_ex};
+use super::{
+    ChainPuts, PutTarget, Putting, PvDatabase, PvEntry, SelmKind, SelmResult,
+    select_link_indices_ex,
+};
 
 /// The `record[.FIELD]` name a link target is addressed by in the local
 /// database — the name with the channel filter already removed.
@@ -4326,6 +4330,9 @@ impl PvDatabase {
         // `notifyCallback`'s `recGblFwdLink`, is active to its targets too.
         let claimed = src.rec.filter(|src| visited.claim(src));
         let status = self.process_admitted_target(src, target_rec, gate, held, visited);
+        if let Some(src) = src.rec {
+            visited.comes_to(src);
+        }
         if let Some(src) = claimed {
             visited.release(src);
         }
@@ -4410,6 +4417,7 @@ impl PvDatabase {
                     ));
                 }
                 tg.common.rpro = 1;
+                visited.comes_to(target_rec);
                 tg.common.putf = false;
             } else if let Some(src) = traced {
                 super::processing::trace_dbprocess(format_args!(
@@ -4461,6 +4469,7 @@ impl PvDatabase {
         db: &crate::server::record::DbLink,
         src: super::field_io::PutSrc<'_>,
         src_out: &OutLinkSrc<'_>,
+        chain: &mut Putting<'_>,
     ) -> DbLinkWrite {
         let external = db.external();
         // C's CA link is opened before any put reaches it (`dbCaAddLink`,
@@ -4471,6 +4480,7 @@ impl PvDatabase {
             external,
             src,
             src_out.external_done(),
+            chain,
         );
         DbLinkWrite::untargeted(put.is_err())
     }
@@ -4514,7 +4524,10 @@ impl PvDatabase {
                 DbLinkAnswer::SimplePv { pv, .. } => (None, Some(pv)),
                 DbLinkAnswer::Absent { .. } => (None, None),
                 DbLinkAnswer::External => {
-                    return self.write_db_external(frame, db, src, src_out);
+                    let rec = frame.map(|frame| frame.unframed());
+                    return out.visited.stage(rec, |chain| {
+                        self.write_db_external(frame, db, src, src_out, chain)
+                    });
                 }
             },
         };
@@ -4568,6 +4581,7 @@ impl PvDatabase {
     ) -> DbLinkWrite {
         let ls_str = src.ls_string(|| takes_chars(held, to.rec, to.at, to.field));
         let mut tail = super::field_io::PutTail::default();
+        out.visited.comes_to(to.rec);
         let put = self.db_put_at(
             held,
             to,
@@ -4835,8 +4849,9 @@ impl PvDatabase {
         // record alarms in this cycle. `put_admission` is answered from cached
         // state — this is the only lset call left inside the record's advisory
         // write gate, and it does no I/O.
-        let admission = find_lset(&self.inner, scheme, |lset| Some(lset.put_admission(lref)))
-            .unwrap_or(PutAdmission::Refused);
+        let (admission, connection) =
+            find_lset(&self.inner, scheme, |lset| Some(lset.admit_put(lref)))
+                .unwrap_or((PutAdmission::Refused, None));
         let connected = match admission {
             PutAdmission::Connected => true,
             PutAdmission::Opening => false,
@@ -4846,6 +4861,7 @@ impl PvDatabase {
             scheme,
             lref,
             connected,
+            connection,
         })
     }
 
@@ -4898,11 +4914,12 @@ impl PvDatabase {
         external: crate::server::record::ExternalRef<'_>,
         src: super::field_io::PutSrc<'_>,
         done: ExternalDone<'_>,
+        chain: &mut Putting<'_>,
     ) -> Result<bool, ()> {
         let Some(value) = self.external_put_value(external, src) else {
             return Ok(false);
         };
-        match self.write_external_pv(link, external, value, done) {
+        match self.write_external_pv(link, external, value, done, chain) {
             Ok(()) => Ok(true),
             Err(ExternalPutRefusal::NoPut) => Ok(false),
             Err(refusal) => {
@@ -4976,6 +4993,7 @@ impl PvDatabase {
         external: crate::server::record::ExternalRef<'_>,
         value: QueuedValue,
         done: ExternalDone<'_>,
+        chain: &mut Putting<'_>,
     ) -> Result<(), ExternalPutRefusal> {
         use super::link_put_queue::{Channel, LinkKey, PutWaiter};
 
@@ -4984,6 +5002,7 @@ impl PvDatabase {
             scheme,
             lref,
             connected,
+            connection,
         } = (self.external_put_gate(external)).map_err(|refusal| {
             if put_untyped {
                 refusal
@@ -5022,6 +5041,7 @@ impl PvDatabase {
             value => value,
         };
 
+        (external.open).put_target(|| self.link_put_target(lref.name));
         let key = LinkKey {
             link,
             channel: Channel::new(scheme, lref.name, external.open),
@@ -5042,7 +5062,7 @@ impl PvDatabase {
                 PutWaiter::Record(done, band)
             }
         };
-        match self.inner.link_puts.stage_put(key, value, waiter) {
+        match (self.inner.link_puts).stage_put(key, value, waiter, connection, chain) {
             // `dbCaPutLink`: staged, signalled, returned (`dbCa.c:593-595`);
             // `dbCaPutAsync` the same, with the record's callback stored.
             None if connected => Ok(()),
@@ -5115,11 +5135,12 @@ impl PvDatabase {
     /// `dbCaPutLink` of 1 when `pvlOptFWD` is set, nothing otherwise, and its
     /// status is dropped, so it never alarms. A `pva` link's is staged for
     /// the handle its lset opened it with ([`Self::bind_external_forward`]),
-    /// behind the values staged before it.
+    /// behind the `pva` values staged before it and the `ca` puts of `chain`.
     pub(crate) fn scan_forward_external_pv(
         &self,
         link: super::LinkId,
         target: crate::server::record::ExternalForward<'_>,
+        chain: &mut Putting<'_>,
     ) -> Result<(), super::LinkForwardRefused> {
         use super::link_set::PutAdmission;
         use crate::server::record::ExternalForward;
@@ -5134,6 +5155,7 @@ impl PvDatabase {
                         external,
                         EpicsValue::Short(1).into(),
                         ExternalDone::None,
+                        chain,
                     );
                 }
                 Ok(())
@@ -5146,7 +5168,7 @@ impl PvDatabase {
                 if admission == PutAdmission::Refused || queue.network().is_none() {
                     return Err(super::LinkForwardRefused);
                 }
-                queue.stage_forward(slot);
+                queue.stage_forward(slot, chain);
                 match admission {
                     PutAdmission::Connected => Ok(()),
                     _ => Err(super::LinkForwardRefused),
@@ -5475,7 +5497,9 @@ impl PvDatabase {
             };
             if waits {
                 let mut instance = rec.write();
-                match self.put_link_async(rec, &mut instance, link_field, &parsed, val) {
+                match visited.stage(Some(rec.unframed()), |chain| {
+                    self.put_link_async(rec, &mut instance, link_field, &parsed, val, chain)
+                }) {
                     AsyncPutStatus::Taken => {
                         instance.enter_pact_for_output();
                         return true;
@@ -5567,7 +5591,10 @@ impl PvDatabase {
                     return Err(DbStatus::NO_LSET);
                 };
                 let link_id = src.link_id(Some(src_rec));
-                match self.put_external(link_id, external, value, src.external_done()) {
+                let done = src.external_done();
+                match visited.stage(Some(src_rec.unframed()), |chain| {
+                    self.put_external(link_id, external, value, done, chain)
+                }) {
                     Ok(_) => Ok(()),
                     // `dbCaPutLinkCallback`'s and pvalink's `-1`.
                     Err(()) => Err(DbStatus::FAILED),
@@ -5632,12 +5659,13 @@ impl PvDatabase {
         &self,
         rec: InFrame<'_>,
         instance: &mut crate::server::record::RecordInstance,
+        chain: &mut Putting<'_>,
     ) -> AsyncPutStatus {
         let link = Arc::clone(instance.parsed_out.shared());
         let Some(src) = super::field_io::PutSrc::of_output_held(instance, true) else {
             return AsyncPutStatus::Done;
         };
-        self.put_link_async(rec, instance, "OUT", &link, src)
+        self.put_link_async(rec, instance, "OUT", &link, src, chain)
     }
 
     /// The put of `link_field` whose callback completes the record: C
@@ -5652,6 +5680,7 @@ impl PvDatabase {
         link_field: &'static str,
         link: &crate::server::record::ParsedLink,
         src: super::field_io::PutSrc<'_>,
+        chain: &mut Putting<'_>,
     ) -> AsyncPutStatus {
         let Some(external) = self.external_view(link) else {
             return AsyncPutStatus::NoLset;
@@ -5664,7 +5693,8 @@ impl PvDatabase {
             rec: rec.unframed().index(),
             field: link_field,
         };
-        match self.put_external(link_id, external, src, ExternalDone::Record(&done)) {
+        let done = ExternalDone::Record(&done);
+        match self.put_external(link_id, external, src, done, chain) {
             Ok(true) => AsyncPutStatus::Taken,
             Ok(false) => AsyncPutStatus::Done,
             Err(()) => {
@@ -6185,8 +6215,13 @@ impl PvDatabase {
                         }
                         // An external link goes to its lset's `scanForward`
                         // (`dbLink.c:473-479`), the FLNK's own owner.
-                        None => self
-                            .scan_forward_external(rec, super::processing::ForwardLink::Row(idx)),
+                        None => visited.stage(Some(rec.unframed()), |chain| {
+                            self.scan_forward_external(
+                                rec,
+                                super::processing::ForwardLink::Row(idx),
+                                chain,
+                            )
+                        }),
                     }
                 }
             }
@@ -6322,7 +6357,9 @@ impl PvDatabase {
                             visited.claim(&rec);
                             let next = groups.get(index + 1);
                             delay = db.with_frame(&rec, |frame| {
+                                visited.begin_run(frame, true);
                                 db.seq_group_step(frame, idx, &mut visited);
+                                visited.end_run(frame);
                                 if let Some(&next) = next {
                                     // `processNextLink` reads the DLYn under
                                     // the lock of the group before it.
@@ -6478,11 +6515,11 @@ impl PvDatabase {
     /// `SCAN="Event"` records whose `EVNT` resolves to that name.
     /// No-op for any other record type, or when `VAL` is empty /
     /// resolves to event 0 (`eventNameToHandle` returns NULL).
-    pub(crate) fn dispatch_event_record(&self, rec: InFrame<'_>) {
+    pub(crate) fn dispatch_event_record(&self, rec: InFrame<'_>, puts: &ChainPuts) {
         let Some(event) = rec.read().record.software_event().cloned() else {
             return;
         };
-        self.request_event_post(event.into_name());
+        self.request_event_post(event.into_name(), puts);
     }
 
     fn canonical_name(&self, name: impl AsRef<[u8]>) -> RecordName {
@@ -6608,6 +6645,45 @@ impl PvDatabase {
             .map(crate::server::database::filters::ChannelCreateError::Filter)
     }
 
+    /// The target of the puts of an external link named `name`.
+    fn link_put_target(&self, name: &[u8]) -> PutTarget {
+        let puts = &self.inner.link_puts;
+        puts.put_target(name, |channel| self.link_target_at(channel))
+    }
+
+    fn link_target_at(&self, channel: &[u8]) -> Option<Serves> {
+        let Some((entry, _)) = self.channel_entry_no_resolve(channel) else {
+            let groups = self.inner.served_groups.lock();
+            return groups.get(channel).map(|group| Serves {
+                name: group.clone(),
+                at: TargetAt::Pv,
+            });
+        };
+        Some(match entry {
+            PvEntry::Simple(pv) => Serves {
+                name: pv.name.clone(),
+                at: TargetAt::Pv,
+            },
+            PvEntry::Record(rec) => Serves {
+                name: rec.name().clone(),
+                at: TargetAt::Record(rec.lock_record().clone()),
+            },
+        })
+    }
+
+    /// The groups that a PVA server serves over the records of this database,
+    /// all of them each time one comes or goes. A put to one is ordered as one
+    /// to a target here, whose members nothing here knows.
+    pub fn set_served_groups<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        *self.inner.served_groups.lock() = names.into_iter().map(RecordName::from).collect();
+        self.link_targets_moved();
+    }
+
+    /// A record, alias, simple PV or group has come or gone.
+    pub(super) fn link_targets_moved(&self) {
+        (self.inner.link_puts).targets_moved(|channel| self.link_target_at(channel));
+    }
+
     /// The lset's `scanForward` handle stored in an external forward link, so
     /// a dispatch only runs it. The one writer of a
     /// [`ForwardSlot`](crate::server::record::ForwardSlot), called only for a
@@ -6626,7 +6702,10 @@ impl PvDatabase {
         };
         let open = external.open;
         if let Some(lset) = self.inner.link_sets.load().get(scheme) {
-            slot.bind(|| lset.forward_handle(super::LinkRef::new(key.as_bytes(), open)));
+            let key = key.as_bytes();
+            slot.bind(self.link_put_target(key), || {
+                lset.forward_handle(super::LinkRef::new(key, open))
+            });
         }
     }
 
@@ -7486,8 +7565,12 @@ mod nonlocal_db_link_write_tests {
             rec: None,
             field: "FLNK",
         };
-        db.scan_forward_external_pv(flnk, link.external_forward().unwrap())
-            .expect("a connected forward must succeed");
+        db.scan_forward_external_pv(
+            flnk,
+            link.external_forward().unwrap(),
+            &mut super::Putting::new(&mut super::ChainPuts::default(), None),
+        )
+        .expect("a connected forward must succeed");
         db.sync_external_link_puts().await;
 
         let captured = forwards.lock().unwrap();
@@ -8934,6 +9017,8 @@ struct ExternalPutGate<'a> {
     lref: super::LinkRef<'a>,
     /// Not so for a link still opening: its write is staged, its status `-1`.
     connected: bool,
+    /// [`LinkSet::admit_put`](super::LinkSet::admit_put)'s.
+    connection: Option<std::num::NonZeroU64>,
 }
 
 /// Why [`PvDatabase::write_external_pv`] failed. Only a link still opening

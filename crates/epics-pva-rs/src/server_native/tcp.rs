@@ -28367,6 +28367,65 @@ mod reply_order_tests {
         assert_eq!(wire.written(2).await, [2, 3]);
     }
 
+    /// Posted ahead of the read, though the monitor puts its first ahead of it
+    /// only at its first poll.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_what_a_shared_value_posted_before_it() {
+        use crate::pvdata::{PvStructure, ScalarType};
+        use crate::server_native::{SharedPV, SharedSource};
+        let intro = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("a".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        };
+        let value = |a: i32| {
+            let mut value = PvStructure::new("");
+            value.fields.push(("a".into(), PvField::Scalar(a.into())));
+            PvField::Structure(value)
+        };
+        let pv = SharedPV::new();
+        pv.open(intro.clone(), value(0)).unwrap();
+        let source = SharedSource::new();
+        source.add("dut", pv.clone());
+        let mut mask = BitSet::new();
+        mask.set(1);
+        let mut wire = Wire::new(8);
+        wire.tx.tx.host.lock().share = 0;
+        let args = MonitorSubscriberArgs {
+            sid: 1,
+            ioid: 1,
+            pv_name: "dut".into(),
+            intro: Arc::new(intro),
+            mask,
+            tx: wire.tx.clone(),
+            src: Arc::new(source),
+            mon_ctx: crate::server_native::source::ChannelContext {
+                peer: TEST_PEER,
+                creds: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+                pv_request: None,
+                log: Default::default(),
+            },
+            window: None,
+            filters: Default::default(),
+            monitor_options: Default::default(),
+            wm_seq: Default::default(),
+            monitor_op_id: 1,
+            mon_fin_tx: mpsc::unbounded_channel().0,
+            out_order: Default::default(),
+        };
+        let opened = opened_monitor(&args).await;
+        let hosted = wire.tx.send_hosting(1, frame(1), |tx| {
+            monitor_subscriber(MonitorSubscriberArgs { tx, ..args }, opened)
+        });
+        let (_monitor, start) = hosted.await;
+        assert_eq!(wire.written_now().await, [1]);
+        start.set(true);
+        pv.try_post(value(1));
+        let _end = wire.get(3);
+        assert_eq!(wire.waiting(), 1, "it waits");
+        wire.tx.tx.host.lock().share = 1;
+        assert_eq!(wire.written(3).await, [1, 1, 3]);
+    }
+
     /// The read looks while the monitor has its turn, and nothing is queued yet.
     /// What takes its value at its turn is newer than the read. Once so much is
     /// written, none is waited for.

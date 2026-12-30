@@ -1144,23 +1144,31 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         })
     }
 
-    /// One step of `driver`, see its `take_step`. The silence before it
-    /// ends a line, in an entry of its own: the run may be over with that, or
-    /// suspended.
+    /// One step of `driver`, see its `take_step`, and the silence before and
+    /// behind it.
     fn step(&self, driver: &mut bus::DriverCallback) -> Option<bool> {
-        if std::mem::take(&mut driver.silence) {
-            self.lock().silence_ends();
-            if self.lock().is_parted() {
-                let end = ReadInput::Bytes(&[]);
-                self.enter(Entry::Read(StreamIoStatus::StreamIoTimeout, end));
-                if self.lock().suspended() {
-                    return Some(true);
-                }
-            }
+        if std::mem::take(&mut driver.silence) && self.silence_parts(false) {
+            return Some(true);
         }
         let left = driver.take_step();
         self.lock().cut_over.set(false);
+        let silent = |silent: &Arc<AtomicBool>| silent.load(Ordering::Acquire);
+        if left == Some(false) && driver.silent.as_ref().is_some_and(silent) {
+            self.silence_parts(driver.paused);
+        }
         left
+    }
+
+    /// A silence ends a line, in an entry of its own: the run may be over with
+    /// that, or suspended, which is the answer.
+    fn silence_parts(&self, paused: bool) -> bool {
+        self.lock().silence_ends(paused);
+        if !self.lock().is_parted() {
+            return false;
+        }
+        let end = ReadInput::Bytes(&[]);
+        self.enter(Entry::Read(StreamIoStatus::StreamIoTimeout, end));
+        self.lock().suspended()
     }
 
     /// `MutexLock lock(this)`
@@ -3631,23 +3639,27 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// one begun too, but what the `@init` has not taken may be its answer yet:
     /// that is parted there as it is left to the record. Its `in` ends no line
     /// begun, with its own read or a look.
-    fn silence_ends(&self) {
-        let mut cut = self.timeout_ends_input() && self.cut_line.take().is_some();
+    fn silence_ends(&self, paused: bool) {
+        let is_timed = || paused || self.is_timed();
+        let mut cut = self.cut_over.get();
+        cut |= self.timeout_ends_input() && self.cut_line.take().is_some();
         if self.aside.borrow().is_some() {
             if self.timeout_ends_input() {
                 cut |= self.is_all_aside() && self.silence_ends_aside();
             } else if self.active_command.get() != IN {
                 if self.is_all_aside() {
-                    if self.at_aside(|| self.is_timed()) {
+                    if self.at_aside(is_timed) {
                         self.silence_ends_aside();
                     }
-                } else if self.is_timed() {
+                } else if is_timed() {
                     self.at_last_input(|| {
                         let size = self.input_buffer.borrow().length();
                         self.ages.borrow_mut().silent_behind(size);
                     });
                 }
             }
+        } else if !self.running() && !self.timeout_ends_input() && is_timed() {
+            self.at_last_input(|| self.drop_begun_line());
         }
         self.cut_over.set(cut);
     }

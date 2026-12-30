@@ -1266,3 +1266,160 @@ fn holds_no_line_of_a_record_without_one() {
         assert!(took_long.contains(&false), "each line was held");
     });
 }
+
+/// `text` breaks off: the port has nothing behind it as the `@init` asks.
+fn breaks_off(ioc: &Ioc, text: &'static str) {
+    piece(ioc, text);
+    std::thread::sleep(3 * BREAK); // not-a-wait: the silence it breaks off in
+}
+
+fn is_handed_over(ioc: &Ioc) {
+    wait_until("the hand-over", || {
+        wire(ioc).matches('I').count() >= 3 && ioc.report("REC", "active command=in ")
+    });
+}
+
+/// `comes` in the pause and `then` in the time of the `in` behind it, which
+/// takes no silence of the pause for its own. Each of the `values` is a digit
+/// of `shown`.
+fn hands_over(
+    line: &str,
+    init: &str,
+    comes: fn(&Ioc),
+    then: &'static str,
+    (values, shown): (&str, &str),
+) {
+    let protocol = format!(
+        "{line} OutTerminator = LF; ReadTimeout = 100; p {{ in \"%s\"; @init {{ out \"I\"; {init} }} }}"
+    );
+    test_block_on(async {
+        let ioc = &ioc(&protocol, &[LISTENS, SHOWN].concat(), true, |_| {}).await;
+        let begun = is_put_off(ioc);
+        comes(ioc);
+        in_the_pause(begun, LONG);
+        is_handed_over(ioc);
+        piece(ioc, then);
+        ioc.until("N", values).await;
+        ioc.until("SHOWN", shown).await;
+    });
+}
+
+const BREAK: Duration = Duration::from_millis(100);
+const LINES_POLLED: &str = "Terminator = LF; PollPeriod = 100000;";
+
+#[test]
+fn hands_over_no_line_that_broke_off() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| breaks_off(ioc, "4");
+    hands_over(LINES_POLLED, "wait 50;", comes, "7\n", ("1", "7"));
+}
+
+#[test]
+fn hands_over_no_line_that_broke_off_at_its_output() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| breaks_off(ioc, "4");
+    hands_over(LINES_POLLED, "", comes, "7\n", ("1", "7"));
+}
+
+#[test]
+fn hands_over_no_line_that_broke_off_where_no_poll_is() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let line = "Terminator = LF; PollPeriod = 0;";
+    let comes = |ioc: &Ioc| breaks_off(ioc, "4");
+    hands_over(line, "wait 50;", comes, "7\n", ("1", "7"));
+}
+
+/// The silence is over behind `4` only: `7` goes on.
+#[test]
+fn hands_over_the_line_begun_behind_one_that_broke_off() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let times = "PollPeriod = 100000; ReadTimeout = 100;";
+    let protocol = "in \"%s\"; @init { out \"I\"; }";
+    with_ioc(&[LISTENS, SHOWN].concat(), times, protocol, async |ioc| {
+        let begun = is_put_off(ioc);
+        breaks_off(ioc, "4");
+        let end = LONG - Duration::from_millis(40);
+        // not-a-wait: `7` comes as the pause ends
+        std::thread::sleep(end.saturating_sub(begun.elapsed()));
+        let came = Instant::now();
+        piece(ioc, "7");
+        in_the_pause(begun, LONG);
+        is_handed_over(ioc);
+        piece(ioc, "8\n");
+        if came.elapsed() >= BREAK {
+            panic!("the line broke off: {}", crate::common::TOO_LATE);
+        }
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC"), "78");
+    });
+}
+
+/// C's record listens in the pause: its `in` takes `1` and gives up `2`.
+#[test]
+fn hands_over_no_line_that_broke_off_behind_another() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| breaks_off(ioc, "1\n2");
+    hands_over(LINES_POLLED, "wait 50;", comes, "7\n", ("2", "17"));
+}
+
+#[test]
+fn parts_a_line_that_broke_off_behind_another() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| {
+        breaks_off(ioc, "1\n2");
+        piece(ioc, "3\n");
+    };
+    hands_over(LINES_POLLED, "wait 50;", comes, "7\n", ("3", "137"));
+}
+
+/// `1` is taken and the next run still to begin as the `4` is handed over.
+#[test]
+fn hands_over_no_line_that_broke_off_behind_a_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| {
+        piece(ioc, "1\n");
+        breaks_off(ioc, "4");
+    };
+    hands_over(LINES_POLLED, "", comes, "7\n", ("2", "17"));
+}
+
+/// The silence began before the loss and is over behind it.
+#[test]
+fn hands_over_the_lines_of_a_device_that_was_away() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| {
+        let part = Duration::from_millis(60);
+        piece(ioc, "4");
+        std::thread::sleep(part); // not-a-wait: less than ReadTimeout
+        ioc.driver(reconnect);
+        std::thread::sleep(part); // not-a-wait: with the other more than it
+        piece(ioc, "5\n");
+    };
+    hands_over(LINES_POLLED, "wait 50;", comes, "7\n", ("2", "57"));
+}
+
+/// A silence ends the message, once.
+#[test]
+fn hands_over_a_message_that_a_silence_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let comes = |ioc: &Ioc| breaks_off(ioc, "4");
+    hands_over("PollPeriod = 100000;", "wait 50;", comes, "7", ("2", "47"));
+}

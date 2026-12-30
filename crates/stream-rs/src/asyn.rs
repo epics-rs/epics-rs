@@ -280,9 +280,25 @@ struct State {
     lost: bool,
     /// When the port last gave input, until a silence behind that is proven or
     /// the port has ended the message itself.
-    last_input: Option<Instant>,
+    last_input: Option<LastInput>,
     /// How long that is to be: for ever until the protocol is known.
     silence: Duration,
+}
+
+struct LastInput {
+    came: Instant,
+    /// Told that a silence behind it is proven: see
+    /// [`DriverCallback::silent`].
+    silent: Arc<AtomicBool>,
+}
+
+impl LastInput {
+    fn now() -> Self {
+        Self {
+            came: Instant::now(),
+            silent: Arc::default(),
+        }
+    }
 }
 
 impl State {
@@ -390,8 +406,10 @@ impl State {
     /// The port, `asked` then, had nothing: that may prove the silence.
     fn finds_nothing(&mut self, asked: Instant) {
         let silence = self.silence;
-        let behind = |last: &mut Instant| asked.saturating_duration_since(*last) >= silence;
-        self.last_input.take_if(behind);
+        let behind = |last: &mut LastInput| asked.saturating_duration_since(last.came) >= silence;
+        if let Some(last) = self.last_input.take_if(behind) {
+            last.silent.store(true, Ordering::Release);
+        }
     }
 
     /// What `read`, for which the port was `asked` until then, tells of the
@@ -404,7 +422,7 @@ impl State {
         if answers && empty && !read.took_input() {
             self.finds_nothing(asked);
         } else if !empty && !(called_back && read.status().is_ok()) {
-            self.last_input = Some(Instant::now());
+            self.last_input = Some(LastInput::now());
         }
         answers
     }
@@ -2272,13 +2290,15 @@ impl Inner {
         if !client.interrupt_accept() {
             return; // too early to process records
         }
-        let (io_action, landing, unsent) = {
+        let (io_action, landing, paused, unsent) = {
             let mut state = self.state.lock();
             state.lost &= data.is_empty();
+            let paused = state.holds_input();
             (
                 state.io_action,
                 state.landing.clone(),
-                state.unsent || state.holds_input(),
+                paused,
+                state.unsent || paused,
             )
         };
         debug!(
@@ -2298,12 +2318,13 @@ impl Inner {
             // The read that found the connection gone, no empty line.
             return;
         }
-        let came = Instant::now();
+        let last = LastInput::now();
+        let (came, silent) = (last.came, Arc::clone(&last.silent));
         let silence = {
             let mut state = self.state.lock();
             let silence = state.last_input.is_none();
             if !data.is_empty() {
-                state.last_input = Some(came);
+                state.last_input = Some(last);
             }
             // a piece of nothing puts the question off, as C's timer
             if state.last_input.is_some() {
@@ -2352,13 +2373,13 @@ impl Inner {
         }
         if input.end {
             let mut state = self.state.lock();
-            state.last_input.take_if(|last| *last <= came);
+            state.last_input.take_if(|last| last.came <= came);
         }
         let input = DriverCallback::input(
             self.unless_released(move |me, client| me.asyn_read_handler(client, &mut input)),
         );
-        let input = input.holding(data.len()).unsent(unsent);
-        client.driver_callback(input.silence(silence));
+        let input = input.holding(data.len()).unsent(unsent).paused(paused);
+        client.driver_callback(input.silence(silence, silent));
     }
 
     /// `call` with the interface and its client, nothing once either is gone
@@ -2698,8 +2719,8 @@ impl Inner {
     /// poll that a held record does not make.
     fn ask_later(&self, state: &State) {
         let silence = state.silence;
-        match state.last_input {
-            Some(last) => self.ask_in(silence.saturating_sub(last.elapsed())),
+        match &state.last_input {
+            Some(last) => self.ask_in(silence.saturating_sub(last.came.elapsed())),
             None if state.polls() => self.ask_in(silence.saturating_add(state.period())),
             None => {}
         }
@@ -2720,8 +2741,8 @@ impl Inner {
             return;
         }
         let mut state = self.state.lock();
-        let early = |last: Instant| asked.saturating_duration_since(last) < state.silence;
-        if state.last_input.map_or(!state.polls(), early) {
+        let early = |last: &LastInput| asked.saturating_duration_since(last.came) < state.silence;
+        if state.last_input.as_ref().map_or(!state.polls(), early) {
             return self.ask_later(&state);
         }
         let line = match (state.io_action, state.wait) {

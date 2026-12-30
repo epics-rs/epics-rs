@@ -386,6 +386,12 @@ scenes! {
         [Hold, Comes("12\n3"), Silence(450), Release, Taken("12", 0), Pause(50), Comes("45\n"),
         Within(800)]
         => ("345", "1545", 0), "77\n";
+    a_line_begun_behind_a_run_held: LINES, Some(""),
+        [Hold, Comes("12\n"), Comes("3"), Silence(300), Comes("45\n"), Release]
+        => ("45", "1245", 0), "77\n";
+    a_line_begun_behind_a_run_held_and_released: LINES, Some(""),
+        [Hold, Comes("12\n"), Comes("3"), Silence(300), Release, Comes("45\n")]
+        => ("45", "1245", 0), "77\n";
     begun_as_the_run_ends: IN, Some("\n"),
         [Hold, Comes("9"), Silence(300), Comes("12"), Release, Taken("9", 0), Hold,
         Silence(300), Comes("34"), Release] => ("34", "91234", 0), "77";

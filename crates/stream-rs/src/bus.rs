@@ -20,6 +20,7 @@
 //! bytes the client expects: 0 when it is done, a positive count, or -1 for
 //! "unknown, keep reading".
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -140,6 +141,10 @@ pub struct DriverCallback {
     pub(crate) unsent: bool,
     /// The port was asked behind the input before, and had nothing.
     pub(crate) silence: bool,
+    /// So it is behind this input, once that is proven.
+    pub(crate) silent: Option<Arc<AtomicBool>>,
+    /// It came while an owed `@init` kept the record from its input.
+    pub(crate) paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,8 +177,14 @@ impl DriverCallback {
         self
     }
 
-    pub(crate) fn silence(mut self, silence: bool) -> Self {
-        self.silence = silence;
+    pub(crate) fn paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
+        self
+    }
+
+    pub(crate) fn silence(mut self, before: bool, behind: Arc<AtomicBool>) -> Self {
+        self.silence = before;
+        self.silent = Some(behind);
         self
     }
 
@@ -209,6 +220,8 @@ impl DriverCallback {
             called: None,
             unsent: false,
             silence: false,
+            silent: None,
+            paused: false,
         }
     }
 

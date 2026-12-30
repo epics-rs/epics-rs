@@ -10286,7 +10286,7 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
         "last leg",
     ];
     // The end still to come answers the target put again too.
-    let ends_short = ["dwell short, RTRY 0", "status asked for in the motion"];
+    let ends_short = ["dwell short, RTRY 0"];
     for (name, ends, state) in states {
         for field in ["VAL", "DVAL", "RVAL"] {
             // The last is the number under the axis, which goes on past it.

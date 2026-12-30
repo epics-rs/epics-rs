@@ -2975,8 +2975,8 @@ impl MotorRecord {
                 // already ran via process_motor_info (poll-time NTM
                 // lives in check_completion's still-moving path, which
                 // C also runs: the gate only covers the stopped case),
-                // and the next poll evaluates completion. The answer to a
-                // load or to a delay's own GET_INFO is that poll.
+                // and the next poll evaluates completion. An awaited answer
+                // is that poll.
                 let ended = self.end_answered();
                 let answered = self.internal.stup_ack && self.stat.movn == 0 && !awaited;
                 if ended || answered {

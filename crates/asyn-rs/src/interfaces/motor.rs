@@ -289,6 +289,9 @@ impl Readback {
 pub struct Readbacks {
     values: [f64; 3],
     set: [bool; 3],
+    /// The poll that left this status failed and raised nothing: `done` is not
+    /// to be relied on.
+    pub bailed: bool,
 }
 
 impl Readbacks {

@@ -3248,47 +3248,64 @@ fn test_closed_loop_button_put_fires_implicit_get_info() {
 }
 
 #[test]
-fn test_stup_busy_ack_callback_skips_completion() {
+fn test_stup_busy_ack_ends_a_motion_its_poll_finds_over() {
     use asyn_rs::interfaces::motor::MotorStatus;
-    // C 1345: the data callback that acknowledges a BUSY STUP takes
-    // neither the moving nor the motor-stopped branch — the GET_INFO
-    // response must not complete an in-flight motion; the next poll
-    // does.
-    let mut rec = MotorRecord::new();
-    rec.conv.mres = 1.0;
-    rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
-    rec.plan_motion(CommandSource::Val);
-    assert!(rec.stat.mip.contains(MipFlags::MOVE));
-    assert!(rec.stat.dmov == 0);
+    // Real C, VAL, at rest before any poll, then STUP: DMOV 1, MIP 0.
+    let rows = [
+        ("no command waits", InFlight::Nothing, false, false, true),
+        (
+            "read ahead of the motion",
+            InFlight::Motion,
+            false,
+            false,
+            false,
+        ),
+        (
+            "a poll that failed quietly",
+            InFlight::Nothing,
+            true,
+            false,
+            false,
+        ),
+        ("the controller away", InFlight::Nothing, false, true, false),
+    ];
+    for (case, in_flight, bailed, away, ends) in rows {
+        let mut rec = MotorRecord::new();
+        rec.conv.mres = 1.0;
+        rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
+        rec.plan_motion(CommandSource::Val);
+        assert!(rec.stat.mip.contains(MipFlags::MOVE));
+        assert!(rec.stat.dmov == 0);
 
-    let done = MotorStatus {
-        done: true,
-        ..MotorStatus::default()
-            .with_position(10.0)
-            .with_encoder_position(10.0)
-    };
-    // The ack pass, as determine_event marks it.
-    rec.internal.stup_ack = true;
-    rec.set_event(MotorEvent::DeviceUpdate(done.clone()));
-    rec.do_process();
-    let _ = rec.after_outputs();
-    assert!(
-        rec.stat.mip.contains(MipFlags::MOVE),
-        "ack callback does not complete the motion"
-    );
-    assert!(rec.stat.dmov == 0);
+        let done = MotorStatus {
+            done: true,
+            ..MotorStatus::default()
+                .with_position(10.0)
+                .with_encoder_position(10.0)
+        };
+        let mut answer = done.clone();
+        answer.readbacks.bailed = bailed;
+        (answer.comms_error, answer.problem) = (away, away);
+        rec.internal.in_flight = in_flight;
+        // The ack pass, as determine_event marks it.
+        rec.internal.stup_ack = true;
+        rec.set_event(MotorEvent::DeviceUpdate(answer));
+        rec.do_process();
+        let _ = rec.after_outputs();
+        assert_eq!(rec.stat.mip.contains(MipFlags::MOVE), !ends, "{case}");
+        assert_eq!(rec.stat.dmov != 0, ends, "{case}");
 
-    // The next ordinary poll completes it.
-    rec.set_event(MotorEvent::DeviceUpdate(done));
-    rec.do_process();
-    assert!(rec.stat.dmov != 0);
+        // The next ordinary poll finds it complete, or completes it.
+        rec.set_event(MotorEvent::DeviceUpdate(done));
+        rec.do_process();
+        assert!(rec.stat.dmov != 0, "{case}");
+    }
 }
 
 #[test]
-fn test_stup_busy_ack_does_not_complete_an_external_move() {
-    // C 1345 holds whatever the record is doing: an external move seen
-    // from rest (MIP_EXTERNAL, 1316-1321) is still in flight after the
-    // callback that acknowledges a BUSY STUP; the next poll ends it.
+fn test_stup_busy_ack_ends_an_external_move() {
+    // C has two callbacks here: the poll's own, as the status changed, which
+    // finds STUP BUSY (1345), and motorUpdateStatus_'s, which ends the move.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     let state = live_axis(&mut rec);
@@ -3301,10 +3318,6 @@ fn test_stup_busy_ack_does_not_complete_an_external_move() {
     assert_eq!(rec.stat.stup, 2);
     live_pass(&mut rec, &state, Some(status_at(5.0, false)));
     assert_eq!(rec.stat.stup, 0);
-    assert!(rec.stat.dmov == 0, "the ack callback does not end the move");
-    assert!(rec.stat.mip.contains(MipFlags::EXTERNAL));
-
-    live_pass(&mut rec, &state, Some(status_at(5.0, false)));
     assert!(rec.stat.dmov != 0);
     assert_eq!(rec.pos.val, 5.0);
 }

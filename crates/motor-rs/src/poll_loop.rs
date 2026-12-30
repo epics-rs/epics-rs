@@ -538,8 +538,9 @@ impl Place {
         self.take_in_commands();
         let mut status = self.records().status();
         self.0.requests.set_posts_on(self, &mut status);
-        // A poll's sets are its own.
+        // A poll's sets are its own, and so is its failure.
         status.readbacks.take_sets();
+        status.readbacks.bailed = false;
         status
     }
 
@@ -1520,8 +1521,8 @@ impl Axis {
     }
 
     /// The status the poller last set, what its polls write into. An
-    /// autonomous poll posts only a status that differs from it, unless
-    /// `status_changed` ([`Self::notify`]).
+    /// autonomous poll posts only a status that differs from it, but for what
+    /// [`Self::notify`] says.
     fn last_status(&self) -> MotorStatus {
         let mut status = self.places[0].records().status();
         // A poll's sets are its own.
@@ -1839,10 +1840,9 @@ impl Axis {
                         // another record's held move with no callback, which
                         // leaves that record's DMOV 0 for good.
                         if let Some((at, record)) = replaced {
-                            let done = MotorStatus {
-                                done: true,
-                                ..self.last_status()
-                            };
+                            // The loop's own word, whatever its last poll left.
+                            let mut done = self.last_status();
+                            (done.done, done.readbacks.bailed) = (true, false);
                             let pulses = self.places[at].records().post_to(record, done);
                             self.pulses.extend(pulses);
                         }
@@ -2079,6 +2079,7 @@ impl Axis {
         // status_ changes only if the two together differ from the last.
         let mut left = failed.status();
         self.take_readbacks(&mut left);
+        left.readbacks.bailed = !failed.bits.raises();
         let last = self.last_status();
         if last != left {
             self.stage(&left);
@@ -2318,9 +2319,12 @@ impl Axis {
     }
 
     /// C `asynMotorAxis::callParamCallbacks` with `status` set: posted to
-    /// the records when `force`d or when it changed the last one.
+    /// the records when `force`d or when it changed the last one, or is the
+    /// first one after a failed poll's that raised nothing: a record does not
+    /// take the end of a motion from that.
     fn notify(&mut self, status: MotorStatus, force: bool) {
         let last = self.last_status();
+        let force = force || last.readbacks.bailed;
         if !force && !self.status_changed && !changes_status(&last, &status) {
             // Autonomous idle poll, status unchanged → no record pass (C posts
             // nothing when statusChanged_ stays 0). A *repeated* comms failure
@@ -7068,6 +7072,29 @@ mod tests {
         let posted = poll_loop.axes[0].last_status();
         assert!(posted.home, "{posted:?}");
         assert!(posted.comms_error && posted.problem && posted.done);
+    }
+
+    /// The end is the loop's own word: the record takes it from no poll.
+    #[test]
+    fn a_replaced_model1_move_ends_after_a_poll_that_failed_quietly() {
+        let mut poll_loop = model1_task_on(Arc::new(Mutex::new(Failing {
+            polls: [Err((PollFailure::NONE, Some(at(1.0))))].into(),
+            failure: PollFailure::NONE,
+        })));
+        let (record, _, reads) = bind_accepting(&poll_loop, &Arc::default());
+        send_move(&mut poll_loop);
+        let Driver::Task {
+            held: Some(held), ..
+        } = &mut poll_loop.axes[0].driver
+        else {
+            unreachable!()
+        };
+        held.sender = Some((0, record));
+        now(poll_loop.timed_pass());
+        assert!(poll_loop.axes[0].last_status().readbacks.bailed);
+        send_move(&mut poll_loop);
+        let end = reads.take().pop().flatten().unwrap();
+        assert_eq!((end.done, end.readbacks.bailed), (true, false));
     }
 
     fn send_move(poll_loop: &mut MotorPollLoop) {

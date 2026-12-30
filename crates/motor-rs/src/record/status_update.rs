@@ -10,7 +10,8 @@ fn is_load(command: &MotorCommand) -> bool {
 pub(super) enum Taken {
     Nothing,
     Put(CommandSource),
-    /// `awaited`: a load's answer, or that of a delay's own GET_INFO.
+    /// `awaited`: a load's answer, that of a delay's own GET_INFO, or for a
+    /// motion that is not over a poll that reached the controller.
     Status {
         awaited: bool,
     },
@@ -74,7 +75,10 @@ impl MotorRecord {
     ) -> Taken {
         let awaited = self.internal.in_flight == InFlight::Load
             || self.stat.mip.contains(MipFlags::DELAY_ACK);
+        let owed = self.owes_motion();
         self.store_status(status);
+        let read = !self.internal.away && !status.readbacks.bailed;
+        let awaited = awaited || owed && read;
         Taken::Status { awaited }
     }
 

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
-use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure};
+use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure, StatusWrite};
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::sync::mpsc::Sender;
@@ -36,6 +36,13 @@ struct Stage {
     /// How far a poll takes it to its target by itself.
     stride: f64,
     away: bool,
+    /// A poll says done and fails, raising nothing.
+    fails: bool,
+    /// Every poll fails and raises this, its status right.
+    broken: Option<PollFailure>,
+    /// It takes CNEN, and sets its position by it.
+    gains: bool,
+    writes: Vec<StatusWrite>,
     /// Each poll while it is away finds another place.
     drifts: bool,
     polls: u32,
@@ -71,7 +78,7 @@ impl Axis {
 
 impl AsynMotor for Axis {
     fn poll_failure(&self) -> PollFailure {
-        PollFailure::NONE
+        self.stage().broken.unwrap_or(PollFailure::NONE)
     }
     fn move_absolute(&mut self, _: &AsynUser, to: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
         self.run(&format!("move {to}"), Some(to))
@@ -88,6 +95,16 @@ impl AsynMotor for Axis {
     }
     fn set_position(&mut self, _: &AsynUser, to: f64) -> AsynResult<()> {
         self.run(&format!("load {to}"), None)
+    }
+    fn set_closed_loop(&mut self, _: &AsynUser, _: bool) -> AsynResult<()> {
+        let mut stage = self.stage();
+        stage.position += 1.0;
+        let write = StatusWrite::Position(stage.position);
+        stage.writes.push(write);
+        Ok(())
+    }
+    fn take_status_writes(&mut self) -> Vec<StatusWrite> {
+        std::mem::take(&mut self.stage().writes)
     }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         let mut stage = self.stage();
@@ -109,12 +126,20 @@ impl AsynMotor for Axis {
         status.moving = stage.target.is_some() && !stage.away;
         status.comms_error = stage.away;
         status.problem = stage.away;
+        status.gain_support = stage.gains;
         status.set_position(stage.position);
         status.set_encoder_position(stage.changes.into());
         if *status != stage.last {
             stage.changes += 1;
             status.set_encoder_position(stage.changes.into());
             stage.last = status.clone();
+        }
+        if stage.fails || stage.broken.is_some() {
+            status.done |= stage.fails;
+            return Err(AsynError::Status {
+                status: AsynStatus::Timeout,
+                message: "half an answer".into(),
+            });
         }
         Ok(())
     }
@@ -248,6 +273,14 @@ impl Rig {
             }
             self.is_read().await;
         }
+    }
+
+    /// One pass of the poller by itself, which posts a change only.
+    async fn wakes(&self) {
+        let from = self.axis.stage().polls;
+        self.asks.send(PollCommand::Wakeup).await.unwrap();
+        let polled = || self.axis.stage().polls > from;
+        assert!(wait_until(polled).await, "no poll");
     }
 
     async fn is_read(&self) {
@@ -667,10 +700,11 @@ async fn passes_during_a_poll_share_the_next_one() {
     assert_eq!(polls.await, 2);
 }
 
-/// By a new target, and by the same one.
+/// By a new target, by the same one, and by a status update: C has that one
+/// alone (its second callback, asynMotorController.cpp:246), and main none.
 #[epics_base_rs::epics_test]
 async fn a_move_owed_on_demand_is_driven_once_after_the_return() {
-    for (at, to) in [25.0, 20.0].into_iter().enumerate() {
+    for (at, to) in [Some(25.0), Some(20.0), None].into_iter().enumerate() {
         let case = format!("{to:?}");
         let rig = Rig::lost(&format!("AWOWED{at}"), 10).await;
         rig.axis.stage().sent.clear();
@@ -680,14 +714,57 @@ async fn a_move_owed_on_demand_is_driven_once_after_the_return() {
         assert_eq!(rig.short("DMOV"), 0, "{case}: over while away");
         rig.returns(None).await;
         for _ in 0..2 {
-            rig.val(to).await;
+            match to {
+                Some(to) => rig.val(to).await,
+                None => rig.stup().await,
+            }
             rig.pass().await;
         }
-        rig.goes(&case, to).await;
+        rig.goes(&case, to.unwrap_or(20.0)).await;
         rig.stup().await;
         rig.val(30.0).await;
         rig.goes(&case, 30.0).await;
     }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_status_update_after_a_put_at_the_return_leaves_the_axis_free() {
+    for (at, before) in [false, true].into_iter().enumerate() {
+        for retries in [0, 10] {
+            let case = format!("RTRY {retries}, put before the return: {before}");
+            let rig = Rig::lost(&format!("AWFREE{at}R{retries}"), retries).await;
+            rig.axis.stage().stride = 10.0;
+            if before {
+                rig.val(25.0).await;
+                rig.pass().await;
+            }
+            rig.returns(None).await;
+            if !before {
+                rig.val(25.0).await;
+                rig.pass().await;
+            }
+            rig.hands(&[Stup, Stup]).await;
+            rig.val(30.0).await;
+            rig.ends(&case, 30.0).await;
+        }
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_status_update_with_no_motion_owed_starts_and_ends_none() {
+    let rig = Rig::on_demand("AWREST", "").await;
+    for _ in 0..3 {
+        assert_eq!(rig.polls_of(rig.stup()).await, 1);
+        rig.stands("at rest", false);
+    }
+    rig.val(20.0).await;
+    rig.pass().await;
+    for _ in 0..2 {
+        rig.stup().await;
+        rig.pass().await;
+        assert_eq!(rig.short("DMOV"), 0);
+    }
+    rig.goes("in motion", 20.0).await;
 }
 
 const MIP_STOP: i16 = 0x200;
@@ -786,6 +863,293 @@ async fn a_record_ends_with_the_motion_a_status_update_has_found() {
         rig.val(30.0).await;
         rig.goes("STUP", 30.0).await;
     }
+}
+
+/// The status after it changes nothing, and is not posted.
+#[epics_base_rs::epics_test]
+async fn a_status_update_that_is_first_to_find_a_motion_over_ends_it() {
+    let long = Duration::from_secs(3600);
+    for idle in [Duration::ZERO, PERIOD] {
+        for (at, put) in [&[][..], &[20.0], &[20.0, 30.0]].into_iter().enumerate() {
+            let case = format!("idle {idle:?}, {put:?}");
+            let port = format!("AWOVER{}I{at}", idle.as_millis());
+            let rig = Rig::polled(&port, "", long, idle).await;
+            rig.pass().await;
+            if put.is_empty() {
+                rig.axis.stage().target = Some(20.0);
+                rig.stup().await;
+            }
+            for to in put {
+                rig.val(*to).await;
+            }
+            rig.pass().await;
+            assert_eq!(rig.short("DMOV"), 0, "{case}");
+            {
+                let mut stage = rig.axis.stage();
+                (stage.target, stage.position) = (None, 20.0);
+                stage.sent.clear();
+            }
+            rig.stup().await;
+            if put.len() > 1 {
+                rig.pass().await;
+                rig.sent(&case, &["move 30"]);
+            } else {
+                assert!(wait_until(|| ended(&rig)).await, "{case}: DMOV, MIP");
+                rig.stands(&case, false);
+            }
+        }
+    }
+}
+
+/// Asked for at any moment of a motion, also before its first poll and by a
+/// poll that fails.
+#[epics_base_rs::epics_test]
+async fn a_status_update_during_a_motion_ends_no_leg_and_sends_none_twice() {
+    const MOVE: i16 = 1 << 5;
+    const MOVE_BL: i16 = 1 << 8;
+    const RETRY: i16 = 1 << 6;
+    let legs = [
+        ("", &[("move 20", MOVE, 20.0)][..]),
+        (
+            r#"field(BDST, "5")"#,
+            &[("move 15", MOVE, 15.0), ("move 20", MOVE_BL, 20.0)],
+        ),
+        (
+            r#"field(RTRY, "10")"#,
+            &[("move 20", MOVE, 15.0), ("move 20", MOVE | RETRY, 20.0)],
+        ),
+    ];
+    let periods = [Duration::from_millis(100), Duration::from_secs(3600)];
+    for (at, moving) in periods.into_iter().enumerate() {
+        for idle in [Duration::ZERO, PERIOD] {
+            for (of, (fields, legs)) in legs.iter().enumerate() {
+                let case = format!("{fields}, moving {moving:?}, idle {idle:?}");
+                let port = format!("AWLEGS{at}{of}I{}", idle.as_millis());
+                let rig = Rig::polled(&port, fields, moving, idle).await;
+                rig.pass().await;
+                rig.brings(3, rig.val(20.0)).await;
+                for (leg, (command, mip, rests)) in legs.iter().enumerate() {
+                    let case = format!("{case}, leg {leg}");
+                    for fails in [false, true, false] {
+                        rig.axis.stage().fails = fails;
+                        rig.brings(2, rig.stup()).await;
+                        rig.sent(&case, &[command]);
+                        assert_eq!(rig.short("DMOV"), 0, "{case}, poll fails: {fails}");
+                        assert_eq!(rig.short("MIP"), *mip, "{case}, poll fails: {fails}");
+                        rig.axis.stage().position += 1.0;
+                    }
+                    {
+                        let mut stage = rig.axis.stage();
+                        (stage.target, stage.position) = (None, *rests);
+                        stage.sent.clear();
+                    }
+                    let passes = if leg + 1 < legs.len() { 4 } else { 2 };
+                    rig.brings(passes, rig.stup()).await;
+                    rig.brings(2, rig.stup()).await;
+                }
+                rig.sent(&case, &[]);
+                rig.stands(&case, false);
+            }
+        }
+    }
+}
+
+/// The status it leaves ends nothing, and the next good poll finds the same.
+#[epics_base_rs::epics_test]
+async fn a_motion_whose_end_a_failed_poll_has_posted_ends_with_the_next_good_one() {
+    let twice = [("move 20", 15.0), ("move 20", 16.0)];
+    let rows = [
+        ("", &[("move 20", 20.0)][..]),
+        (
+            r#"field(BDST, "5")"#,
+            &[("move 15", 15.0), ("move 20", 20.0)],
+        ),
+        (r#"field(RTRY, "1")"#, &twice),
+    ];
+    for (at, (fields, legs)) in rows.into_iter().enumerate() {
+        for (from, found) in [false, true].into_iter().enumerate() {
+            let port = format!("AWLATE{at}F{from}");
+            let long = Duration::from_secs(3600);
+            let rig = Rig::polled(&port, fields, long, Duration::ZERO).await;
+            rig.pass().await;
+            for (leg, (command, rests)) in legs.iter().enumerate() {
+                let case = format!("{fields}, leg {leg}, found by a poll before: {found}");
+                if leg == 0 {
+                    rig.brings(3, rig.val(20.0)).await;
+                } else {
+                    rig.brings(3, rig.wakes()).await;
+                }
+                rig.sent(&case, &[command]);
+                {
+                    let mut stage = rig.axis.stage();
+                    (stage.target, stage.position) = (None, *rests);
+                    stage.fails = true;
+                    stage.sent.clear();
+                }
+                if found {
+                    rig.wakes().await;
+                }
+                rig.brings(2, rig.stup()).await;
+                rig.sent(&case, &[]);
+                assert_eq!(rig.short("DMOV"), 0, "{case}");
+                rig.axis.stage().fails = false;
+            }
+            rig.wakes().await;
+            assert!(wait_until(|| ended(&rig)).await, "{fields}: DMOV, MIP");
+            rig.pass().await;
+            rig.sent(fields, &[]);
+            assert_eq!(rig.polls_of(rig.wakes()).await, 1, "{fields}");
+        }
+    }
+}
+
+/// A write posts the done which that poll left, on its way to the answer.
+#[epics_base_rs::epics_test]
+async fn a_write_after_a_failed_poll_does_not_end_the_motion_for_a_status_update() {
+    let long = Duration::from_secs(3600);
+    let rig = Rig::polled("AWWRITE", "", long, Duration::ZERO).await;
+    rig.axis.stage().gains = true;
+    rig.pass().await;
+    rig.brings(3, rig.val(20.0)).await;
+    {
+        let mut stage = rig.axis.stage();
+        (stage.position, stage.fails) = (3.0, true);
+    }
+    rig.brings(2, rig.stup()).await;
+    let (free, hang) = channel();
+    let (answer, late) = channel::<()>();
+    rig.beside.stage().hang = Some(hang);
+    let from = rig.beside.stage().polls;
+    rig.asks.send(PollCommand::ForcePoll(None)).await.unwrap();
+    let held = || rig.beside.stage().polls > from;
+    assert!(wait_until(held).await, "no poll");
+    {
+        let mut stage = rig.axis.stage();
+        (stage.fails, stage.hang) = (false, Some(late));
+    }
+    rig.put("CNEN", EpicsValue::Short(1)).await;
+    rig.put("STUP", EpicsValue::Short(1)).await;
+    free.send(()).unwrap();
+    let read = || rig.get("RBV") == EpicsValue::Double(4.0);
+    assert!(wait_until(read).await, "the write is not read");
+    rig.pass_ended();
+    assert_eq!((rig.short("STUP"), rig.short("DMOV")), (0, 0));
+    drop(answer);
+    rig.pass().await;
+    rig.sent("on its way", &["move 20"]);
+    assert_eq!(rig.short("DMOV"), 0);
+    {
+        let mut stage = rig.axis.stage();
+        (stage.target, stage.position) = (None, 20.0);
+    }
+    rig.stup().await;
+    rig.pass().await;
+    rig.stands("there", false);
+}
+
+/// What a move to 20 sends when every poll of it raises PROBLEM.
+const PROBLEM_LEGS: [(&str, &[&str]); 3] = [
+    (r#"field(RTRY, "0")"#, &["move 20"]),
+    (
+        r#"field(RTRY, "0") field(BDST, "5")"#,
+        &["move 15", "move 20"],
+    ),
+    (r#"field(RTRY, "2")"#, &["move 20"; 3]),
+];
+
+/// As in C, and as the poller's own poll that raises it.
+#[epics_base_rs::epics_test]
+async fn a_status_update_that_is_first_to_find_a_problem_ends_the_motion() {
+    let long = Duration::from_secs(3600);
+    for (by, asked) in ["a poll", "STUP"].into_iter().enumerate() {
+        for idle in [Duration::ZERO, PERIOD] {
+            for (at, (fields, legs)) in PROBLEM_LEGS.into_iter().enumerate() {
+                for (state, (target, position)) in
+                    [(None, 15.0), (Some(20.0), 3.0)].into_iter().enumerate()
+                {
+                    let case = format!("{asked}, idle {idle:?}, {fields}, at {position}");
+                    let port = format!("AWPROB{by}{at}{state}I{}", idle.as_millis());
+                    let rig = Rig::polled(&port, fields, long, idle).await;
+                    rig.pass().await;
+                    rig.val(20.0).await;
+                    rig.pass().await;
+                    rig.sent(&case, &legs[..1]);
+                    {
+                        let mut stage = rig.axis.stage();
+                        (stage.target, stage.position) = (target, position);
+                        stage.broken = Some(PollFailure::PROBLEM);
+                    }
+                    if asked == "STUP" {
+                        rig.stup().await;
+                    } else {
+                        rig.wakes().await;
+                    }
+                    let over = || rig.axis.stage().sent == legs && ended(&rig);
+                    assert!(
+                        wait_until(over).await,
+                        "{case}: {:?}",
+                        rig.axis.stage().sent
+                    );
+                    rig.pass().await;
+                    rig.sent(&case, legs);
+                }
+            }
+        }
+    }
+}
+
+/// As in C: PROBLEM ends every leg at its first poll, and a poll that raises
+/// nothing posts nothing, so that only STUP shows the place.
+#[epics_base_rs::epics_test]
+async fn a_driver_whose_every_poll_fails_is_sent_nothing_by_a_status_update() {
+    for idle in [Duration::ZERO, PERIOD] {
+        for (at, (fields, legs)) in PROBLEM_LEGS.into_iter().enumerate() {
+            for (raises, sent, over) in [
+                (PollFailure::PROBLEM, legs, 1),
+                (PollFailure::NONE, &legs[..1], 0),
+            ] {
+                let case = format!("{fields}, idle {idle:?}, {raises:?}");
+                let port = format!("AWFAIL{over}{at}I{}", idle.as_millis());
+                let rig = Rig::polled(&port, fields, PERIOD, idle).await;
+                rig.pass().await;
+                rig.axis.stage().broken = Some(raises);
+                rig.brings(2, rig.stup()).await;
+                rig.axis.stage().sent.clear();
+                rig.val(20.0).await;
+                let out = || rig.axis.stage().sent == sent && rig.short("DMOV") == over;
+                assert!(wait_until(out).await, "{case}: DMOV, commands");
+                for (target, position) in [(Some(20.0), 3.0), (None, 20.0)] {
+                    {
+                        let mut stage = rig.axis.stage();
+                        (stage.target, stage.position) = (target, position);
+                    }
+                    rig.brings(2, rig.stup()).await;
+                    let read = || rig.get("RBV") == EpicsValue::Double(position);
+                    assert!(wait_until(read).await, "{case}: RBV");
+                    rig.pass_ended();
+                    rig.sent(&case, sent);
+                    assert_eq!(rig.short("DMOV"), over, "{case}, at {position}");
+                }
+            }
+        }
+    }
+}
+
+/// The delay is not over with it, as in C.
+#[epics_base_rs::epics_test]
+async fn a_status_update_in_the_settle_delay_does_not_cut_it_short() {
+    let rig = Rig::polled("AWDWELL", r#"field(DLY, "3600")"#, PERIOD, PERIOD).await;
+    rig.read().await;
+    rig.val(20.0).await;
+    rig.read().await;
+    rig.rests(20.0).await;
+    let waits = rig.short("MIP");
+    for _ in 0..2 {
+        rig.stup().await;
+        rig.read().await;
+        assert_eq!((rig.short("DMOV"), rig.short("MIP")), (0, waits));
+    }
+    rig.sent("DLY", &["move 20"]);
 }
 
 fn ended(rig: &Rig) -> bool {

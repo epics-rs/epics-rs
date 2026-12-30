@@ -2867,6 +2867,7 @@ async fn a_set_point_waits_for_the_fine_axis() {
         command(&a.f, sp).await;
         a.owes(SHORT).await;
         put(&a.fine.ioc, "X:fm", 3.0).await;
+        reaches(&a.fine.ioc, "X:fm.RBV", 3.0).await;
         a.fine.back();
         a.arrives(sp).await;
         assert_eq!(a.coarse_to(), 0.0, "mode {mode}");

@@ -60,7 +60,7 @@ impl CallbackBody for Holder {
 }
 
 impl LowBand {
-    fn queue() -> Self {
+    pub(super) fn queue() -> Self {
         let (runs, running) = channel();
         let (release, released) = channel();
         let holder = CallbackCell::new(Holder(Mutex::new(Some((runs, released)))));
@@ -70,7 +70,7 @@ impl LowBand {
             _release: release,
         }
     }
-    fn wait(self) -> Self {
+    pub(super) fn wait(self) -> Self {
         self.runs.recv_timeout(FACT_BUDGET).unwrap();
         self
     }

@@ -3590,9 +3590,14 @@ mod tests {
             }
         }
         let port_idle = || {
-            // refused, but behind the read
-            let last = AsynUser::new(0).with_priority(QueuePriority::Low);
-            let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+            // refused, but behind the read, once that has its connection
+            let last = || AsynUser::new(0).with_priority(QueuePriority::Low);
+            while handle
+                .submit_blocking(RequestOp::GetInputEos, last())
+                .is_err_and(|e| e.status() == AsynStatus::Disconnected)
+            {
+                std::thread::yield_now();
+            }
         };
         assert!(inner.read_request(1_000_000, 1_000, 0, IoAction::Read, |_| ()));
         port_idle();

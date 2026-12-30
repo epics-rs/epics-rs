@@ -229,9 +229,21 @@ fn a_loss_found_while_the_next_run_asks() {
     if crate::common::ran_in_own_process() {
         return;
     }
+    found_while_the_next_run_asks("SHUT");
+}
+
+#[test]
+fn an_error_that_closes_the_port_while_the_next_run_asks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    found_while_the_next_run_asks("BREAK");
+}
+
+fn found_while_the_next_run_asks(loss: &str) {
     let protocol = format!("PollPeriod = 1; ReplyTimeout = 100000; {READ}");
     with_protocol(&protocol, true, async |ioc| {
-        let loss = poll_until_the_loss(ioc);
+        let loss = poll_until(ioc, loss);
         ioc.driver(|port| line(port, "1\n"));
         shows(ioc, "1", OK, 1).await;
         asks(ioc);
@@ -271,9 +283,23 @@ fn a_loss_found_by_the_write_of_the_run_before() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let protocol = "PollPeriod = 1; Terminator = LF; ReadTimeout = 100000;
-        WriteTimeout = 100000; p { in \"%s\"; out \"LOST\"; }";
-    with_protocol(protocol, true, async |ioc| {
+    found_by_the_write_of_the_run_before("LOST");
+}
+
+#[test]
+fn an_error_that_closes_the_port_in_the_write_of_the_run_before() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    found_by_the_write_of_the_run_before("BREAK");
+}
+
+fn found_by_the_write_of_the_run_before(output: &str) {
+    let protocol = format!(
+        "PollPeriod = 1; Terminator = LF; ReadTimeout = 100000;
+        WriteTimeout = 100000; p {{ in \"%s\"; out \"{output}\"; }}"
+    );
+    with_protocol(&protocol, true, async |ioc| {
         wait_until("the run", || polls(ioc));
         let (loss, wait) = channel();
         *ioc.go.lock().unwrap() = Some(wait);
@@ -553,5 +579,57 @@ fn a_loss_another_client_s_read_finds() {
             let _ = port.submit_octet_read_blocking(read, AsynUser::new(0));
         });
         closed(ioc);
+    });
+}
+
+/// The event runs out behind all a scene does during its wait.
+const TIMED: &str = "PollPeriod = 1; Terminator = LF; ReadTimeout = 100000;
+    p { event(4) 10000; in \"%s\"; }";
+
+/// The timer the loss set off early goes on for the event's own timeout.
+#[test]
+fn a_timed_event_behind_a_loss_that_is_over() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_protocol(TIMED, true, async |ioc| {
+        wait_until("the event", || waits_for_the_event(ioc));
+        ioc.driver(comes);
+        wait_until("the read", || polls(ioc));
+        a_loss_that_is_over(ioc, waits_for_the_event).await;
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC.STAT"), "10");
+    });
+}
+
+/// The timer went off for the loss, and the device is back before the run is told.
+#[test]
+fn a_timed_event_told_behind_the_reconnect() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_protocol(TIMED, true, async |ioc| {
+        wait_until("the event", || waits_for_the_event(ioc));
+        ioc.driver(comes);
+        wait_until("the read", || polls(ioc));
+        let loss = poll_until_the_loss(ioc);
+        let low = LowBand::all(1);
+        ioc.while_held("REC", || {
+            ioc.driver(|port| line(port, "1\n"));
+            drop(loss);
+            closed(ioc);
+        });
+        shows(ioc, "1", OK, 1).await;
+        wait_until("the next run", || waits_for_the_event(ioc));
+        ioc.while_held("REC", || {
+            drop(low);
+            // absence-window: the timer's worker waits for the record by then
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            connect(ioc);
+        });
+        assert!(waits_for_the_event(ioc));
+        assert_eq!(ioc.get("N"), "1");
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC.STAT"), "10");
     });
 }

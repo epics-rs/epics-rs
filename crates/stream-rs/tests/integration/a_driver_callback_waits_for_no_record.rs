@@ -56,7 +56,8 @@ pub(super) const LONG: usize = 96 << 20;
 /// each, with time or none, in two pieces, `ENDLESS` before an `x` at each,
 /// `SHUT` before what drvAsynIPPort's reads bring from a peer that closed: the
 /// first the end, the others that there is no connection, nor is one made until
-/// [`Ioc::shut`] is false; `NOTHING` a success without a byte, as a UDP server port's, and the last one
+/// [`Ioc::shut`] is false; `BREAK` an error that closes the port as `SHUT` does;
+/// `NOTHING` a success without a byte, as a UDP server port's, and the last one
 /// at each read from then on; the next comes behind `HEARD` when `REC` has
 /// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
@@ -122,11 +123,14 @@ impl PortDriver for Dev {
         if data.ends_with(b"F\n") && first {
             self.base.interrupts.notify(event(4));
         }
-        if data == b"LOST\n" && first {
+        if matches!(data, b"LOST\n" | b"BREAK\n") && first {
             drop(writes);
             self.wait_to_go();
             self.base.set_connected(false);
-            return Err(gone(AsynStatus::Disconnected));
+            return Err(gone(match data {
+                b"LOST\n" => AsynStatus::Disconnected,
+                _ => AsynStatus::Error,
+            }));
         }
         if data == b"DROP\n" {
             self.base.set_connected(false);
@@ -200,6 +204,16 @@ impl PortDriver for Dev {
             self.shut.store(true, Ordering::Relaxed);
             self.base.set_connected(false);
             return OctetReadResult::ok(0, EomReason::END);
+        }
+        if self
+            .pieces
+            .pop_front_if(|piece| piece == b"BREAK")
+            .is_some()
+        {
+            self.wait_to_go();
+            self.shut.store(true, Ordering::Relaxed);
+            self.base.set_connected(false);
+            return OctetReadResult::failed(gone(AsynStatus::Error));
         }
         if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
             if self.pieces.len() > 1 {
@@ -1969,18 +1983,18 @@ fn a_poll_queued_while_its_input_runs_is_not_lost() {
         let protocol = "Terminator = LF; PollPeriod = 2; ReadTimeout = 100; p { in \"A%s\"; }";
         let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
         polls_go_on(&ioc, "init");
-        let n = 1500;
-        for i in 0..n {
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            write_pieces(&ioc, b"PB\n");
-            ioc.in_a_read();
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        write_pieces(&ioc, b"PB\n");
+        ioc.in_a_read();
+        let own_line = || {
             ioc.while_held("REC", || {
                 go.send(()).unwrap();
                 ioc.driver(Ioc::port_idle);
             });
-            polls_go_on(&ioc, &format!("own line {i}"));
-        }
+        };
+        ioc.overtaken(own_line, || {});
+        polls_go_on(&ioc, "its own line");
     });
 }
 
@@ -2512,11 +2526,11 @@ impl Write for Asks {
 }
 
 impl Ioc {
-    /// `text` called back, the port done with the read the record then asks
-    /// for before the record is done with `text`. The port has nothing of
-    /// `REC`'s to do until `before`, or it might take `text` itself and wait
-    /// for its own end.
-    fn overtaken(&self, text: &'static str, before: impl FnOnce() + Send + 'static) {
+    /// `input` given, the port done with the read the record then asks for
+    /// before the record is done with it. The port has nothing of `REC`'s to do
+    /// until `before`, or it might take the input itself and wait for its own
+    /// end.
+    fn overtaken(&self, input: impl FnOnce(), before: impl FnOnce() + Send + 'static) {
         let port = self.port.clone();
         let (done, asked) = channel();
         let ahead = move || {
@@ -2529,8 +2543,12 @@ impl Ioc {
         };
         stream_rs::error::set_stream_debug_file(Some(Box::new(Asks(Some(Box::new(ahead))))));
         stream_rs::error::set_stream_debug(1);
-        self.driver(move |port| port.interrupts().notify(octet(text)));
+        input();
         asked.recv_timeout(FACT_BUDGET).expect("no read asked for");
+    }
+
+    fn called_back(&self, text: &'static str) {
+        self.driver(move |port| port.interrupts().notify(octet(text)));
     }
 }
 
@@ -2545,7 +2563,7 @@ fn a_poll_ahead_of_its_records_input_is_not_lost() {
         let polls = |n| ioc.reads.load(Ordering::Relaxed) == n;
         wait_until("the first poll", || polls(1));
         Ioc::port_idle(&ioc.port);
-        ioc.overtaken("B\n", || {});
+        ioc.overtaken(|| ioc.called_back("B\n"), || {});
         wait_until("the poll behind input", || polls(2));
     });
 }
@@ -2561,7 +2579,7 @@ fn a_read_ahead_of_its_records_input_is_not_lost() {
         let (ioc, go) = hearing(commands, b"PTIMEOUT|7\n").await;
         ioc.put("REC", "PROC", "1");
         ioc.in_a_read();
-        ioc.overtaken("HELLO\n", move || go.send(()).unwrap());
+        ioc.overtaken(|| ioc.called_back("HELLO\n"), move || go.send(()).unwrap());
         ioc.until("N", "2").await;
         assert_eq!(
             (ioc.get("REC"), ioc.get("REC.SEVR")),

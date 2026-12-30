@@ -1,7 +1,7 @@
 //! Modbus IOC — demonstrates the modbus-rs driver with Channel Access.
 //!
 //! Usage:
-//!   cargo run --release -p modbus-ioc --bin modbus_ioc --features ioc -- ioc/st.cmd
+//!   cargo run --release -p modbus-ioc --bin modbus-ioc --features ioc -- ioc/st.cmd
 //!
 //! The startup script creates an IP octet port, a Modbus driver port, and
 //! loads `db/modbus.db`. A Modbus/TCP server (a real PLC or a simulator such

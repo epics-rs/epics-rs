@@ -98,7 +98,11 @@ impl Type {
             members.push((names.clone(), desc.clone()));
             if let FieldDesc::Structure { fields, .. } = desc {
                 for (name, desc) in fields.iter() {
-                    walk(desc, [&names[..], &[name.clone()]].concat(), members);
+                    walk(
+                        desc,
+                        [&names[..], std::slice::from_ref(name)].concat(),
+                        members,
+                    );
                 }
             }
         }

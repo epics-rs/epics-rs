@@ -10,12 +10,14 @@ use epics_base_rs::runtime::task::test_block_on;
 use asyn_rs::port::PortFlags;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
+use stream_rs::core::{StartMode, StreamCoreLock};
 
 use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{
-    Ioc, event, ioc, ioc_on, reconnect, wait_until,
+    Ioc, PORT, event, ioc, ioc_on, reconnect, wait_until,
 };
 use super::a_reconnect_owes_an_init::{piece, sent, wire};
+use crate::common::TestHooks;
 
 /// `N` counts the cycles of `REC`.
 const LISTENS: &str = r#"
@@ -539,6 +541,31 @@ fn begins_anew_at_its_disconnect() {
     }
     let init = "wait 500; disconnect; connect 100000; out \"J\";";
     begins_anew(init, "I J J", |_| {});
+}
+
+/// Nothing keeps what the driver calls back for a core with no gate for it.
+#[test]
+fn keeps_no_event_from_a_core_without_a_gate() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "event(4) 100000; @init { wait 1; }";
+    with_ioc(OUTPUT, SELDOM, protocol, async |ioc| {
+        let core = StreamCoreLock::new("bare", |_| TestHooks::default());
+        assert!(core.attach_bus(PORT, 0, "").0);
+        assert!(crate::common::parse(&core, "p.proto", b"p"));
+        let runs = || core.lock().running();
+        assert!(core.start_protocol(StartMode::StartInit));
+        crate::common::timer_callback(&core);
+        assert!(!runs());
+        ioc.driver(reconnect);
+        wait_until("the @init", runs);
+        crate::common::timer_callback(&core);
+        wait_until("its end", || !runs());
+        assert!(core.start_protocol(StartMode::StartNormal));
+        notifies(ioc, 4);
+        wait_until("the event", || !runs());
+    });
 }
 
 /// The line came on the connection whose `@init` is held.

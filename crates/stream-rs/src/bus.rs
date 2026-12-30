@@ -241,6 +241,11 @@ pub trait Client: Send + Sync {
     fn init_waits(&self) -> bool {
         false
     }
+    /// Whether a [`Self::driver_callback`] that is not done keeps the ones
+    /// behind it waiting.
+    fn keeps_input(&self) -> bool {
+        false
+    }
     /// The bus's timer expired: `expire`, run behind the gate the other
     /// callbacks pass, holding what [`Self::hold`] holds. The default runs
     /// it at once.

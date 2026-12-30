@@ -1264,6 +1264,10 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
         core.owes_init() && !core.running()
     }
 
+    fn keeps_input(&self) -> bool {
+        self.driver_gate.is_some()
+    }
+
     fn hold(&self, f: &mut dyn FnMut()) {
         let _core = self.lock();
         f()

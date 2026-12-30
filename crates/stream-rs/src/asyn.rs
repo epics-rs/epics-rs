@@ -266,7 +266,8 @@ struct State {
     news_of: u64,
     /// What waits in front of the client's input is to look again.
     wake: bool,
-    /// The client sends an `@init` at a new connection.
+    /// The client sends an `@init` at a new connection and keeps its input
+    /// behind it.
     inits: bool,
     /// The events that came before the first output of an `@init`: the next run's.
     early_event: u64,
@@ -2437,8 +2438,9 @@ impl Inner {
     /// The client starts an `@init`: what waits for it looks again once its
     /// first command stands.
     fn init_started(self: &Arc<Self>) {
+        let keeps = self.client().is_some_and(|client| client.keeps_input());
         let mut state = self.state.lock();
-        state.inits = true;
+        state.inits = keeps;
         state.wake |= state.news == News::Told;
         self.wind(&state);
     }

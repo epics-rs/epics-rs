@@ -3,6 +3,7 @@ use std::any::Any;
 use std::time::Instant;
 
 use super::dbd_generated;
+use crate::device_support::epid_soft::{EpidSoftDeviceSupport, PidStart};
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::{Dpvt, SoftDtyp};
 use epics_base_rs::server::recgbl::{self, EventMask, alarm_status};
@@ -246,15 +247,6 @@ pub struct EpidRecord {
     /// raises CALC/INVALID.
     #[state]
     pub(crate) calc_failed: bool,
-    /// OUTL's value on the feedback-on edge, C's `i` / `oval` local
-    /// (`devEpidSoft.c:155,181`); `None` if this pass read none, or a NaN.
-    #[state]
-    pub(crate) outl_seed: Option<f64>,
-    /// `do_pid`'s `epicsTimeGetCurrent(&ct)` (`devEpidSoft.c:122`), when this
-    /// pass took it ahead of the OUTL read: the read and the PID stand on one
-    /// answer to `dt < mdt`.
-    #[state]
-    pub(crate) pid_now: Option<Instant>,
     /// The soft dset the record runs: `devEpidSoftCallback` for `Async` (the
     /// one that drives TRIG), `devEpidSoft` for the rest, `None` for a device
     /// of its own (`devEpidFast`). Taken from the dset bound at init through
@@ -289,7 +281,7 @@ enum Trigger {
 
 /// Where this cycle's `process()` goes, in the order C's `process()` and
 /// `devEpidSoftCallback.c::do_pid` decide it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Course {
     /// `udf == TRUE` (`epidRecord.c:195-202`): no `do_pid`, no tail.
     Shut,
@@ -306,6 +298,10 @@ pub(crate) enum Course {
     /// The INP read failed (`devEpidSoft.c:113-116`,
     /// `devEpidSoftCallback.c:149-152`): `do_pid` returns 0 before the PID.
     InpFailed,
+    /// `do_pid` is past its last return and waits for OUTL.
+    Begun(PidStart),
+    /// `do_pid` has returned.
+    Returned,
 }
 
 impl Default for EpidRecord {
@@ -376,8 +372,6 @@ impl Default for EpidRecord {
             course: None,
             link_failed: false,
             calc_failed: false,
-            outl_seed: None,
-            pid_now: None,
             udf_cleared: false,
             trigger: Trigger::None,
         }
@@ -588,30 +582,28 @@ impl Record for EpidRecord {
 
     /// The feedback-on edge (`FBOP==0 && FBON!=0`) reads OUTL to start from:
     /// into `I` for PID (`devEpidSoft.c:155`), into `OVAL` for Max/Min
-    /// (`:181`). `do_pid` takes it from `outl_seed`.
+    /// (`:181`).
     ///
     /// The read processes a `PP` target and inherits its `MS` severity, so it
     /// is asked for only on a pass that comes to C's line: past the UDF gate
     /// (`epidRecord.c:195`), the TRIG and INP returns (`devEpidSoft.c:110-116`)
     /// and `dt < mdt` (`:125`). `devEpidFast.c` has no such line.
     fn pre_process_actions(&mut self) -> ProcessActions {
-        self.outl_seed = None;
-        self.pid_now = None;
-        let edge = self.fbon != 0 && self.fbop == 0 && matches!(self.fmod, 0 | 1);
-        if !edge
-            || self.soft.is_none()
-            || self.course != Some(Course::Run)
-            || parse_link_v2(&self.inp).is_constant_type()
-            || parse_output_link_v2(&self.outl).is_constant_type()
+        if self.soft.is_none()
+            || matches!(self.course, None | Some(Course::Shut | Course::Triggered))
         {
             return ProcessActions::new();
         }
-        let now = Instant::now();
-        self.pid_now = Some(now);
-        if self.dt_at(now).is_none() {
-            return ProcessActions::new();
+        EpidSoftDeviceSupport::begin(self, Instant::now());
+        match &self.course {
+            Some(Course::Begun(start))
+                if start.starts_from_outl()
+                    && !parse_output_link_v2(&self.outl).is_constant_type() =>
+            {
+                ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }])
+            }
+            _ => ProcessActions::new(),
         }
-        ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }])
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
@@ -670,7 +662,7 @@ impl Record for EpidRecord {
 
         if !self.device_did_compute {
             self.course = Some(course);
-            crate::device_support::epid_soft::EpidSoftDeviceSupport::do_pid(self);
+            EpidSoftDeviceSupport::do_pid(self);
         }
         self.device_did_compute = false; // Reset for next cycle
         let status = std::mem::replace(&mut self.pid_status, Ok(()));
@@ -988,8 +980,10 @@ impl Record for EpidRecord {
 
     /// The OUTL readback `pre_process_actions` asked for.
     fn link_read_result(&mut self, link_field: &'static str, read: LinkRead) -> ProcessActions {
-        if let ("OUTL", LinkRead::Value(v)) = (link_field, read) {
-            self.outl_seed = v.to_f64().filter(|v| !v.is_nan());
+        if let ("OUTL", LinkRead::Value(v), Some(Course::Begun(start))) =
+            (link_field, read, &mut self.course)
+        {
+            start.outl_read(v.to_f64());
         }
         ProcessActions::new()
     }
@@ -1038,7 +1032,7 @@ impl Record for EpidRecord {
         &self,
         _selector: Option<u16>,
     ) -> Option<&'static [(&'static str, &'static str)]> {
-        matches!(self.course, Some(c) if c != Course::Run).then_some(&[])
+        matches!(&self.course, Some(c) if *c != Course::Run).then_some(&[])
     }
 
     fn input_fetch_policy(&self) -> InputFetchPolicy {

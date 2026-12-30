@@ -1753,9 +1753,9 @@ enum ExecState {
 /// task, or `None` to IGNORE this EXEC — either the op is already
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
 /// in-flight task), the op no longer exists, or the source ended the channel:
-/// the client sends the EXEC again on its next one. An op whose answers fill
-/// the line counts as still `Executing` ([`ReplyLine::make_room`]). The
-/// returned `op_id`
+/// on its next one a pvxs client sends the EXEC again, this crate's only a
+/// GET's. An op whose answers fill the line counts as still `Executing`
+/// ([`ReplyLine::make_room`]). The returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32, replies: &ReplyLine) -> Option<u64> {
@@ -5952,14 +5952,14 @@ async fn settle_identity<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 }
 
 /// Process a single CONNECTION_VALIDATION frame: parse the client's auth
-/// payload, commit the resulting credential into `cred`, reply
-/// CONNECTION_VALIDATED, and fire the `auth_complete` hook.
+/// payload, reply CONNECTION_VALIDATED, commit the resulting credential with
+/// its roles into `cred`, and fire the `auth_complete` hook.
 ///
 /// pvxs routes CONNECTION_VALIDATION through one `handle_CONNECTION_VALIDATION`
 /// path on every dispatch — both the initial handshake and any later
 /// re-auth ("Client begins (restarts?) Auth handshake",
-/// serverconn.cpp:196-251). Running the full parse → commit →
-/// validated-reply sequence on each frame is what lets a post-handshake
+/// serverconn.cpp:196-251). Running the full parse → validated-reply →
+/// commit sequence on each frame is what lets a post-handshake
 /// re-auth update the connection identity and emit a fresh
 /// CONNECTION_VALIDATED, so this helper is the single owner of that
 /// transition and is invoked from both the pre-handshake branch and the
@@ -6059,10 +6059,6 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
             claimed = candidate;
         }
     }
-    settle_identity(cred, claimed, tx, unread).await?;
-    debug!(?peer, method = %cred.method, account = %cred.account,
-        authority = %cred.authority, roles = ?cred.roles,
-        "PVA client credentials");
     // pvxs `serverconn.cpp:238-241` parity: when the client picks an auth
     // method we never advertised, reply CONNECTION_VALIDATED with
     // Status::Error so the client knows its elevated identity claim was
@@ -6071,7 +6067,7 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
     // forced downgrade to anonymous. Matches "No practical
     // way to handle auth failure. So we accept all credentials, but may not
     // grant rights." `advertised` was decided above from the effective method
-    // (mTLS x509 is always advertised) and `*cred` was committed only on the
+    // (mTLS x509 is always advertised) and `claimed` is set only on the
     // advertised path, so there is nothing to revert here.
     let validated_status = if advertised {
         Status::ok()
@@ -6089,23 +6085,21 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
     let mut buf = Vec::new();
     h.write_into(&mut buf);
     buf.extend_from_slice(&payload);
-    // Commit the validated credential BEFORE the
-    // CONNECTION_VALIDATED frame leaves. pvxs finalises
-    // `cred` (serverconn.cpp:234) before `auth_complete()`
-    // enqueues CONNECTION_VALIDATED (serverconn.cpp:191), so
-    // any observer that has seen VALIDATED must already see
-    // the committed identity. Record it for the per-peer
-    // report and fire the user-installed `auth_complete`
-    // hook (pvxs serverconn.cpp:181 parity — peer addr +
-    // credentials snapshot; ACF integration goes here)
-    // first, then send. Sending first left a window where a
-    // client that observed VALIDATED could race ahead of the
-    // hook (the cause of the flaky auth-hook regression).
-    peer_entry.set_credentials(&cred.account, &cred.method);
+    // The client is told once its claim is judged, as by pvxs
+    // (serverconn.cpp:191), not once its roles are found: that may take
+    // seconds, and a pvxs client over a name server searches only in the first
+    // 200 ms and then not for 7 s. What it sends meanwhile waits for them in
+    // `settle_identity`.
+    let accepted = claimed.as_ref().unwrap_or(cred);
+    peer_entry.set_credentials(&accepted.account, &accepted.method);
+    let _ = tx.send(buf).await;
+    settle_identity(cred, claimed, tx, unread).await?;
+    debug!(?peer, method = %cred.method, account = %cred.account,
+        authority = %cred.authority, roles = ?cred.roles,
+        "PVA client credentials");
     if let Some(hook) = config.auth_complete.as_ref() {
         hook(peer, cred);
     }
-    let _ = tx.send(buf).await;
     Ok(())
 }
 
@@ -6269,6 +6263,76 @@ const WRITER_PASS_FRAMES: usize = 64;
 /// next: to a client that reads as fast, the socket is always ready, and the
 /// writer kept the read loop off its thread for 128 such writes, tokio's bound.
 const WRITER_YIELD_BYTES: usize = 1 << 20;
+
+/// The bytes of a [`WriterTurn`]. With several workers, 8 MB replies go out a
+/// quarter slower where each ends a turn.
+const WRITER_TURN_BYTES: usize = 16 << 20;
+
+/// What the writer has written since it last gave its worker back or had to
+/// wait. An IOC's runtime has one worker: there every other connection waits for
+/// the writer, which to a client that reads as fast never has to wait itself.
+#[derive(Default)]
+struct WriterTurn {
+    frames: usize,
+    bytes: usize,
+    /// Whether the last write had to wait.
+    waited: bool,
+}
+
+impl WriterTurn {
+    /// Do `write`, after which [`Self::wrote`] is due.
+    fn through<T>(
+        &mut self,
+        mut write: std::pin::Pin<&mut impl Future<Output = T>>,
+    ) -> impl Future<Output = T> {
+        std::future::poll_fn(move |cx| {
+            let polled = write.as_mut().poll(cx);
+            if polled.is_pending() {
+                *self = Self {
+                    waited: true,
+                    ..Self::default()
+                };
+            }
+            polled
+        })
+    }
+
+    /// After a write of `frames` in `bytes`: whether to [`Self::give_back`].
+    /// One that waited ended in a turn of its own, where the socket had room
+    /// for a MiB or so, whatever the length of the whole.
+    #[inline]
+    fn wrote(&mut self, frames: usize, bytes: usize) -> bool {
+        let (frames, bytes) = match std::mem::take(&mut self.waited) {
+            true => (0, bytes.min(WRITER_YIELD_BYTES)),
+            false => (frames, bytes),
+        };
+        let before = self.bytes / WRITER_YIELD_BYTES;
+        self.frames += frames;
+        self.bytes += bytes;
+        self.frames >= WRITER_PASS_FRAMES || self.bytes / WRITER_YIELD_BYTES > before
+    }
+
+    /// Only `yield_now` has a worker of tokio's look at its sockets and timers:
+    /// a task that wakes itself is work, and with work it looks every 61st poll.
+    async fn give_back(&mut self) {
+        if self.frames >= WRITER_PASS_FRAMES || self.bytes >= WRITER_TURN_BYTES {
+            *self = Self::default();
+            epics_base_rs::runtime::task::yield_now().await;
+        } else {
+            let_others_run().await;
+        }
+    }
+
+    /// Never ready. As the last arm of the writer's `select!` it is polled only
+    /// where the writer has to wait, so a lone update never pays for a turn.
+    #[inline]
+    fn over(&mut self) -> impl Future<Output = std::convert::Infallible> {
+        std::future::poll_fn(|_| {
+            *self = Self::default();
+            std::task::Poll::Pending
+        })
+    }
+}
 
 /// To the end of the queue of tasks. tokio's `yield_now` returns only once its worker
 /// has nothing else to do, so behind every large reply being encoded there.
@@ -8599,7 +8663,8 @@ impl ChannelTx {
     ///
     /// There is no permit for an error the client is to ask again for
     /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
-    /// there is: the client would run the PUT or RPC again.
+    /// there is: without it a pvxs client would run the PUT or RPC again, and
+    /// this crate's would not know that it ran.
     async fn reserve_reply<E>(
         &self,
         reply: UnsentReply<E>,
@@ -9041,6 +9106,7 @@ pub(super) async fn handle_connection_io(
         // fail instead of waiting on a writer that no longer exists.
         let _budget_guard = TxBudgetCloseGuard(writer_budget);
         let mut batch = WriteBatch::new(frame_bufs);
+        let mut turn = WriterTurn::default();
         // Only asks the read loop, which alone knows whether it listened
         // all the while ([`LastRx::expired`]).
         //
@@ -9078,6 +9144,7 @@ pub(super) async fn handle_connection_io(
                     idle_deadline.set(writer_clock.sleep(owed));
                     continue;
                 }
+                never = turn.over() => match never {},
             };
             // Every queue is emptied before the next `select!`, which only
             // wakes for `rx`, the subscribers and the answers.
@@ -9086,12 +9153,14 @@ pub(super) async fn handle_connection_io(
                 if batch.lens.is_empty() {
                     break;
                 }
-                match batch.write_to(&mut writer_raw, stall_after).await {
+                let frames = batch.lens.len();
+                let write = std::pin::pin!(batch.write_to(&mut writer_raw, stall_after));
+                match turn.through(write).await {
                     Ok(Ok(sent)) => {
                         // bytes_out counter for PvaServer::report().
                         peer_entry_writer.touch_tx(sent);
-                        if sent >= WRITER_YIELD_BYTES {
-                            let_others_run().await;
+                        if turn.wrote(frames, sent) {
+                            turn.give_back().await;
                         }
                     }
                     Ok(Err(e)) => {
@@ -10747,7 +10816,8 @@ fn apart(
     send: impl Future<Output = ()> + Send + 'static,
 ) {
     let mut send = Box::pin(send);
-    if futures_util::FutureExt::now_or_never(send.as_mut()).is_none() {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    if poll_unbudgeted(&mut cx, |cx| send.as_mut().poll(cx)).is_pending() {
         reactor.spawn(send);
     }
 }
@@ -11920,6 +11990,19 @@ async fn open_op(
         };
     }
 
+    // The source may end the channel here, before the client hands it a
+    // command: one that arrives on an ended channel is dropped, and its client
+    // cannot know that it never ran.
+    if kind == OpKind::Rpc {
+        let ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: None,
+            log: crate::server_native::source::RemoteLog::unread(),
+        };
+        source.notify_channel_operation(ch.name.as_bytes(), &ctx, &ch.control);
+    }
+
     // Attribute the op INIT reply to the channel (pvxs
     // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
     if let Some(buf) = accept_init(&mut ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
@@ -12149,19 +12232,13 @@ async fn handle_op(
     let op = ch.ops().get(&ioid).cloned();
     let (intro, mask, init_pv_request, put_sink) = match op {
         Some(o) => {
-            // data/control frames must match the operation
-            // kind bound at INIT. pvxs `serverget.cpp:421-436`
-            // resets the connection when a GET/PUT/RPC IOID is hit
-            // by the wrong operation class, and `servermon.cpp:
-            // 611-632` does the same for MONITOR. Pre-fix Rust
-            // looked up only descriptor+mask and proceeded into the
-            // current command's branch — a client could INIT a GET
-            // and later run MONITOR start/ack against the same IOID,
-            // spawning a subscriber task or sending a stray response
-            // the original operation never negotiated.
+            // An op takes no command but its INIT's. pvxs resets the circuit too
+            // where one of the two is a MONITOR (`serverget.cpp:429`,
+            // `servermon.cpp:621`) or the op is an RPC (`serverget.cpp:437`);
+            // any other mix it runs and never answers (CBUG-AP289).
             if o.kind != kind {
                 return Err(PvaError::Decode(format!(
-                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid} (pvxs serverget.cpp:421-436 protocol error)",
+                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid}",
                     kind, o.kind
                 )));
             }
@@ -32574,6 +32651,22 @@ mod tx_byte_budget_tests {
             .expect("releasing the oversized frame frees the whole budget");
     }
 
+    /// An ECHO may be the last frame of the read loop's turn: the room for its
+    /// answer is not asked of a budget that is spent.
+    #[epics_macros_rs::epics_test]
+    async fn an_echo_is_answered_at_once_in_a_spent_turn() {
+        let (tx, mut rx, _budget, _subscribers) = SrvTx::channel(8, 1024);
+        let waits = Arc::new(AtomicBool::new(false));
+        for _ in 0..turn::UNITS {
+            turn::take();
+        }
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
+        for n in 0..2u8 {
+            answer_echo(&reactor, &tx, &waits, || vec![n]);
+            assert!(rx.try_recv().is_ok(), "answer {n} waits for a task");
+        }
+    }
+
     /// A producer cancelled after it took its bytes and while it waits for
     /// a queue slot gives the bytes back.
     #[epics_macros_rs::epics_test]
@@ -34117,6 +34210,47 @@ mod hosted_subscriber_tests {
         let len = super::WRITER_COALESCE_BYTES / 8;
         let (_ends, mut subscribers) = hosted(len, &[32]).await;
         assert_eq!(next_pass(&mut subscribers).await.len(), 8);
+    }
+
+    /// Counted over the writes, until the turn has ended or the writer has had
+    /// to wait.
+    #[test]
+    fn the_writer_gives_its_worker_back_at_every_limit() {
+        use super::{WRITER_PASS_FRAMES, WRITER_TURN_BYTES, WRITER_YIELD_BYTES, WriterTurn};
+        use futures_util::FutureExt;
+
+        let mut turn = WriterTurn::default();
+        for (frames, bytes, first, ends) in [
+            (1, 100, WRITER_PASS_FRAMES, WRITER_PASS_FRAMES),
+            (WRITER_PASS_FRAMES, 1, 1, 1),
+            (1, WRITER_YIELD_BYTES / 4, 4, WRITER_PASS_FRAMES),
+            (1, WRITER_TURN_BYTES / 8, 1, 8),
+        ] {
+            let mut given_back = Vec::new();
+            for write in 1..=ends {
+                if turn.wrote(frames, bytes) {
+                    assert!(turn.give_back().now_or_never().is_none());
+                    given_back.push(write);
+                }
+            }
+            let every = (first..=ends).step_by(first).collect::<Vec<_>>();
+            assert_eq!(given_back, every, "{frames} frames in {bytes} bytes");
+            assert_eq!((turn.frames, turn.bytes), (0, 0));
+        }
+        for _ in 0..2 {
+            assert!(!turn.wrote(WRITER_PASS_FRAMES - 1, WRITER_YIELD_BYTES - 1));
+            assert!(turn.over().now_or_never().is_none());
+        }
+        for _ in 0..2 {
+            assert!(!turn.wrote(WRITER_PASS_FRAMES - 1, WRITER_YIELD_BYTES - 1));
+            let mut others = Box::pin(super::let_others_run());
+            let mut write = turn.through(others.as_mut());
+            assert!((&mut write).now_or_never().is_none());
+            assert!(write.now_or_never().is_some());
+            assert!(turn.wrote(WRITER_PASS_FRAMES, 4 * WRITER_TURN_BYTES));
+            assert_eq!((turn.frames, turn.bytes), (0, WRITER_YIELD_BYTES));
+            assert!(turn.over().now_or_never().is_none());
+        }
     }
 
     /// `dut` as an NTScalarArray of doubles, whose one subscription the test

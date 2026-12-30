@@ -1055,11 +1055,12 @@ string  hsc_response;
 ** one waits to be sent. One beside the target of a move can be of before the
 ** move, or the move is over (command lost, killed at the front panel): it goes
 ** on until the next answer says. One beside a target that was asked again since
-** it was void has it sent again, with the puts that wait. */
+** it was void, or since the last answer, has it sent again, with the puts that
+** wait. */
 #define TARGETS_READ(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)            \
 {                                                                   \
     if ((AXIS##_state == TARGET_SENT                                \
-         || (AXIS##_state == TARGET_STALE && AXIS##_again))         \
+         || (ANSWER_DUE(AXIS) && AXIS##_again))                     \
     &&  !arrived)                                                   \
         ENTER(AXIS,TARGET_BESIDE,LOW,HIGH,CENTER,GAP)               \
     else if (AXIS##_state != TARGET_UNSENT)                         \
@@ -1830,7 +1831,7 @@ ss xiahsc {
         h_silent = 0;
         h_killed = 0;
         if (h_state != TARGET_LOST) {
-          if (h_state == TARGET_STALE) TAKE_ALL(h, l, r, h0, width);
+          if (ANSWER_DUE(h)) TAKE_ALL(h, l, r, h0, width);
           pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
           pos_bg = RAW_TO_DIAL(pos_b, hOrigin);
           if (hOrient == ORIENT_LEFT_RIGHT) { 
@@ -1857,7 +1858,7 @@ ss xiahsc {
         v_silent = 0;
         v_killed = 0;
         if (v_state != TARGET_LOST) {
-          if (v_state == TARGET_STALE) TAKE_ALL(v, b, t, v0, height);
+          if (ANSWER_DUE(v)) TAKE_ALL(v, b, t, v0, height);
           pos_ag = RAW_TO_DIAL(pos_a, vOrigin);
           pos_bg = RAW_TO_DIAL(pos_b, vOrigin);
           if (vOrient == ORIENT_TOP_BOTTOM) { 

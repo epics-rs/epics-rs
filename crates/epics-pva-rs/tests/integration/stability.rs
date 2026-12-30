@@ -2190,7 +2190,6 @@ async fn auth_method_unadvertised_returns_status_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
     use std::io::Write;
-    use std::sync::Mutex as StdMutex;
 
     use epics_pva_rs::codec::CMD_CONNECTION_VALIDATED;
     use epics_pva_rs::proto::encode_string_into;
@@ -2201,8 +2200,7 @@ async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
     use epics_pva_rs::server_native::PvaServerConfig;
 
     // Capture what the auth_complete hook observed.
-    let captured: Arc<StdMutex<Option<(String, String)>>> = Arc::new(StdMutex::new(None));
-    let captured_hook = captured.clone();
+    let (hook, captured) = std::sync::mpsc::channel();
 
     let source = Arc::new(MemSource::new());
     source.add_pv("AUTH:EXR7", 0.0).await;
@@ -2214,7 +2212,7 @@ async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
         max_connections: 16,
         monitor_queue_depth: 8,
         auth_complete: Some(Arc::new(move |_peer, cred| {
-            *captured_hook.lock().unwrap() = Some((cred.method.clone(), cred.account.to_string()));
+            let _ = hook.send((cred.method.clone(), cred.account.to_string()));
         })),
         ..PvaServerConfig::isolated()
     };
@@ -2277,7 +2275,7 @@ async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
 
     // The auth_complete hook must have seen ANONYMOUS credentials —
     // not the rejected `x509`/`alice` claim.
-    let observed = captured.lock().unwrap().clone();
+    let observed = captured.recv_timeout(FACT_BUDGET);
     let (method, account) = observed.expect("auth_complete hook must have fired");
     assert_eq!(
         method, "anonymous",
@@ -2301,7 +2299,6 @@ async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r70_anonymous_method_yields_account_anonymous() {
     use std::io::Write;
-    use std::sync::Mutex as StdMutex;
 
     use epics_pva_rs::codec::CMD_CONNECTION_VALIDATED;
     use epics_pva_rs::proto::encode_string_into;
@@ -2310,8 +2307,7 @@ async fn r70_anonymous_method_yields_account_anonymous() {
     use epics_pva_rs::server_native::PvaServer;
     use epics_pva_rs::server_native::PvaServerConfig;
 
-    let captured: Arc<StdMutex<Option<(String, String)>>> = Arc::new(StdMutex::new(None));
-    let captured_hook = captured.clone();
+    let (hook, captured) = std::sync::mpsc::channel();
 
     let source = Arc::new(MemSource::new());
     let cfg = PvaServerConfig {
@@ -2321,7 +2317,7 @@ async fn r70_anonymous_method_yields_account_anonymous() {
         max_connections: 16,
         monitor_queue_depth: 8,
         auth_complete: Some(Arc::new(move |_peer, cred| {
-            *captured_hook.lock().unwrap() = Some((cred.method.clone(), cred.account.to_string()));
+            let _ = hook.send((cred.method.clone(), cred.account.to_string()));
         })),
         ..PvaServerConfig::isolated()
     };
@@ -2367,7 +2363,7 @@ async fn r70_anonymous_method_yields_account_anonymous() {
         "anonymous method must succeed: {status:?}"
     );
 
-    let observed = captured.lock().unwrap().clone();
+    let observed = captured.recv_timeout(FACT_BUDGET);
     let (method, account) = observed.expect("auth_complete hook must have fired");
     assert_eq!(method, "anonymous", "method");
     assert_eq!(
@@ -2386,7 +2382,6 @@ async fn r70_anonymous_method_yields_account_anonymous() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r70_ca_without_user_falls_back_to_anonymous() {
     use std::io::Write;
-    use std::sync::Mutex as StdMutex;
 
     use epics_pva_rs::codec::CMD_CONNECTION_VALIDATED;
     use epics_pva_rs::proto::encode_string_into;
@@ -2396,8 +2391,7 @@ async fn r70_ca_without_user_falls_back_to_anonymous() {
     use epics_pva_rs::server_native::PvaServer;
     use epics_pva_rs::server_native::PvaServerConfig;
 
-    let captured: Arc<StdMutex<Option<(String, String)>>> = Arc::new(StdMutex::new(None));
-    let captured_hook = captured.clone();
+    let (hook, captured) = std::sync::mpsc::channel();
 
     let source = Arc::new(MemSource::new());
     let cfg = PvaServerConfig {
@@ -2407,7 +2401,7 @@ async fn r70_ca_without_user_falls_back_to_anonymous() {
         max_connections: 16,
         monitor_queue_depth: 8,
         auth_complete: Some(Arc::new(move |_peer, cred| {
-            *captured_hook.lock().unwrap() = Some((cred.method.clone(), cred.account.to_string()));
+            let _ = hook.send((cred.method.clone(), cred.account.to_string()));
         })),
         ..PvaServerConfig::isolated()
     };
@@ -2466,7 +2460,7 @@ async fn r70_ca_without_user_falls_back_to_anonymous() {
         "ca-without-user is not an error (accepted but downgraded): {status:?}"
     );
 
-    let observed = captured.lock().unwrap().clone();
+    let observed = captured.recv_timeout(FACT_BUDGET);
     let (method, account) = observed.expect("auth_complete hook must have fired");
     assert_eq!(
         method, "anonymous",

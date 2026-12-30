@@ -202,6 +202,7 @@ impl Puts {
     const DRAINED: Range<usize> = 4000..15_000;
 
     fn make(&self, put: impl Fn() -> PvStat) -> PvStat {
+        fix_socket_buffers();
         loop {
             let status = put();
             let made = 1 + self.made.fetch_add(1, Ordering::SeqCst);
@@ -240,9 +241,10 @@ impl Puts {
     }
 
     /// The one that waited with `before` made ahead of it does still, or went
-    /// on with the room its circuit made and another waits: a kernel may
-    /// enlarge its buffers at any time, for a peer that reads nothing too. A
-    /// wait that anything else ends lets one put go.
+    /// on with the room its circuit made and another waits: a kernel that
+    /// [`fix_socket_buffers`] leaves alone may enlarge its buffers at any
+    /// time, for a peer that reads nothing too. A wait that anything else ends
+    /// lets one put go.
     fn still_waiting(&self, before: usize, done: &Receiver<PvStat>) {
         let more = self.waiting() - before;
         let drained = more == 0 || Self::DRAINED.contains(&more);
@@ -257,6 +259,26 @@ impl Puts {
         end();
         self.ends.store(true, Ordering::SeqCst);
         done.recv_timeout(FACT_BUDGET).expect("the put still waits")
+    }
+}
+
+/// Gives this process's sockets buffers of a fixed size, which Linux doubles:
+/// too small for the 6 times 16 KiB that let a waiting put go. The ones it
+/// sizes itself it may enlarge as it probes a peer that reads nothing: 1 MB
+/// more went out after a second's standstill.
+fn fix_socket_buffers() {
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc/self/fd").expect("list our descriptors") {
+        let name = entry.expect("a descriptor").file_name();
+        let fd = name.to_str().unwrap().parse().unwrap();
+        let fixed: libc::c_int = 32 * 1024;
+        let len = size_of_val(&fixed) as libc::socklen_t;
+        for buffer in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            let value = (&raw const fixed).cast();
+            // SAFETY: it reads `fixed` alone; a descriptor that is no socket,
+            // or closed by now, refuses it.
+            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, buffer, value, len) };
+        }
     }
 }
 

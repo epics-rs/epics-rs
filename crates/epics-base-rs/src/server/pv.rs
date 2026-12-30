@@ -11,6 +11,7 @@ use crate::server::event_queue::{
 use crate::server::record::{AlarmAck, ProcessCompletion};
 use crate::server::snapshot::{
     ControlInfo, DisplayInfo, EnumInfo, PropertySupport, PutShape, Snapshot, put_converted,
+    retyped, told_type,
 };
 use crate::types::{DbFieldType, EpicsValue, RecordName, WallTime};
 
@@ -1240,7 +1241,8 @@ impl MonitorEvent {
     /// value.
     pub fn write_log_over(&self, base: &mut Snapshot) {
         if let Some(v) = self.value().as_value() {
-            base.properties = base.properties.narrowed_to_field(v.db_field_type(), false);
+            let told = told_type(v, base.typed_by_ca);
+            base.properties = base.properties.narrowed_to_field(told, false);
             base.value = v.clone();
             base.place = self.log.place;
         }
@@ -1625,8 +1627,8 @@ pub struct ProcessVariable {
     /// lock work with no reactor dependency — the sans-io READ path. Its
     /// hold also orders `posted_meta` and the monitor posts: a writer keeps
     /// it over all three, a reader over the value and the alarm it pairs.
-    /// Its type and shape are the PV's from the first value on
-    /// ([`Self::fitted`]).
+    /// Its type, or CA's of it ([`Self::typed_by_ca`]), and its shape are the
+    /// PV's from the first value on ([`Self::fitted`]).
     value: parking_lot::RwLock<EpicsValue>,
     /// Monitor fan-out list, C's `mlis` for this PV — every monitor under
     /// field 0. The post path walks a loaded map and takes no lock; only
@@ -1700,6 +1702,9 @@ pub struct ProcessVariable {
     /// The PV was built with a count of its own, [`Self::with_no_elements`] or
     /// [`Self::announcing`].
     either_shape: bool,
+    /// `Some` on a PV [`Self::typed_by_ca`], and in it whether
+    /// [`Self::serves_held_type`] has logged the PV.
+    typed_by_ca: Option<std::sync::atomic::AtomicBool>,
 }
 
 /// What [`ProcessVariable::forward_write`] does with a write, decided under
@@ -1811,6 +1816,7 @@ impl ProcessVariable {
             whole_name: false,
             relay: false,
             either_shape: false,
+            typed_by_ca: None,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
@@ -1862,6 +1868,28 @@ impl ProcessVariable {
         self
     }
 
+    /// This PV having the CA type of its first value, not that value's own: a
+    /// binding's PV of a value its program gave no type. CA clients are told
+    /// DOUBLE of an `Int64`, so 4.7 after a 4 stays 4.7, and a value of
+    /// another CA type becomes one of this. PVA does not serve such a PV.
+    pub fn typed_by_ca(mut self) -> Self {
+        self.typed_by_ca = Some(std::sync::atomic::AtomicBool::new(false));
+        self
+    }
+
+    /// Whether `view`, which tells its clients the type of the value held, can
+    /// serve this PV. It cannot one that is [`Self::typed_by_ca`], whose value
+    /// may be of another type next; the first `view` told so is logged.
+    pub fn serves_held_type(&self, view: &str) -> bool {
+        let Some(logged) = &self.typed_by_ca else {
+            return true;
+        };
+        if !logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(pv = %self.name, "{view} does not serve a PV typed by CA");
+        }
+        false
+    }
+
     /// This PV answering to its own name only, spelled whole: a proxy's PV for
     /// the upstream channel `X.VAL$`, whose `$` or filter the upstream has
     /// applied. None is applied to it here, and the PV `X.VAL` answers no
@@ -1907,9 +1935,14 @@ impl ProcessVariable {
         self.value.read().count() as u32
     }
 
-    /// The type of the value it holds now.
+    /// The type its clients were told: that of its value, or CA's of it
+    /// ([`Self::typed_by_ca`]).
     pub fn db_field_type(&self) -> crate::types::DbFieldType {
-        self.value.read().db_field_type()
+        self.told(&self.value.read())
+    }
+
+    fn told(&self, value: &EpicsValue) -> DbFieldType {
+        told_type(value, self.typed_by_ca.is_some())
     }
 
     /// This PV with no value to serve yet: a GET parks and a monitor gets its
@@ -2195,7 +2228,8 @@ impl ProcessVariable {
             control_double: snap.control.is_some(),
             enum_strs: snap.enums.is_some(),
         }
-        .narrowed_to_field(snap.value.db_field_type(), false);
+        .narrowed_to_field(self.told(&snap.value), false);
+        snap.typed_by_ca = self.typed_by_ca.is_some();
     }
 
     /// Install an access hook. Replaces any previously
@@ -2585,13 +2619,13 @@ impl ProcessVariable {
     /// The type and shape [`Self::fitted`] converts `value` to, `None` when it
     /// has them.
     fn conversion(&self, held: &EpicsValue, value: &EpicsValue) -> Option<(DbFieldType, PutShape)> {
-        let to = held.db_field_type();
+        let retyped = retyped(held, value, self.typed_by_ca.is_some());
         let shape = match self.either_shape {
             true => PutShape::Either,
             false => PutShape::of(held),
         };
         let fits = shape == PutShape::Either || shape == PutShape::of(value);
-        (!fits || value.db_field_type() != to).then_some((to, shape))
+        (!fits || retyped.is_some()).then(|| (retyped.unwrap_or(value.db_field_type()), shape))
     }
 
     /// The owner's write: store `new_value` in the type and shape the PV has
@@ -3555,10 +3589,14 @@ mod mask_gate_tests {
         assert!(alarms.try_recv().is_ok(), "the put cleared the alarm");
     }
 
-    /// Every write of the owner stores and posts in the type and shape the PV
-    /// has, or is refused with nothing stored and nothing posted.
-    #[test]
-    fn an_owners_write_fits_the_pvs_type_or_changes_nothing() {
+    /// By every write of the owner, `value` on a PV of `new` is stored and
+    /// posted as `fitted`, or with `None` refused with nothing stored and
+    /// nothing posted.
+    fn every_write_leaves(
+        new: &dyn Fn() -> ProcessVariable,
+        value: EpicsValue,
+        fitted: Option<EpicsValue>,
+    ) {
         use crate::server::recgbl::EventMask;
         const DBE_PROPERTY: u16 = 8;
         type Write = fn(&ProcessVariable, EpicsValue) -> DbResult;
@@ -3567,7 +3605,7 @@ mod mask_gate_tests {
             snapshot.value = value;
             snapshot
         }
-        let writes: [(&str, bool, Write); 8] = [
+        let writes: [(&str, bool, Write); 9] = [
             ("set", true, |pv, v| pv.set(v)),
             ("set_with_origin", true, |pv, v| pv.set_with_origin(v, 3)),
             ("put", true, |pv, v| pv.put(v)),
@@ -3581,6 +3619,9 @@ mod mask_gate_tests {
                     Ok(())
                 })
             }),
+            ("put_value", true, |pv, v| {
+                pv.update_snapshot(|held| held.put_value(v))
+            }),
             ("post_snapshot", false, |pv, v| {
                 pv.post_snapshot(with(pv, v), EventMask::VALUE)
             }),
@@ -3589,7 +3630,40 @@ mod mask_gate_tests {
                     .expect("no reactor is needed")
             }),
         ];
+        // As text, in which one NaN is another.
+        let shown = |v: &EpicsValue| format!("{v:?}");
+        for (how, stores, write) in writes {
+            let pv = Arc::new(new());
+            // A snapshot has one shape, also where its PV takes either.
+            if how == "put_value" && pv.either_shape {
+                continue;
+            }
+            let held = pv.get();
+            let what = format!("{how} of {value:?} on {held:?}");
+            let mut sub = pv
+                .add_subscriber(1, held.db_field_type(), DBE_VALUE | DBE_PROPERTY)
+                .expect("subscriber added");
+            while sub.try_recv().is_ok() {}
+            let result = write(&pv, value.clone());
+            assert_eq!(result.is_ok(), fitted.is_some(), "{what}");
+            let now = fitted.clone().filter(|_| stores).unwrap_or(held);
+            assert_eq!(shown(&pv.get()), shown(&now), "{what}");
+            let posted = sub.try_recv().ok();
+            assert_eq!(posted.is_some(), fitted.is_some(), "{what}");
+            // An array's event is read from the PV at delivery.
+            if let Some(value) = posted
+                .as_ref()
+                .map(MonitorEvent::value)
+                .as_ref()
+                .and_then(LogValue::as_value)
+            {
+                assert_eq!(Some(shown(value)), fitted.as_ref().map(shown), "{what}");
+            }
+        }
+    }
 
+    #[test]
+    fn an_owners_write_fits_the_pvs_type_or_changes_nothing() {
         let text = |s: &str| EpicsValue::String(s.into());
         let double = EpicsValue::Double;
         let doubles = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
@@ -3625,30 +3699,111 @@ mod mask_gate_tests {
             (&switch, text("MAYBE"), None),
         ];
         for (new, value, fitted) in cases {
-            for (how, stores, write) in writes {
-                let pv = Arc::new(new());
-                let held = pv.get();
-                let what = format!("{how} of {value:?} on {held:?}");
-                let mut sub = pv
-                    .add_subscriber(1, held.db_field_type(), DBE_VALUE | DBE_PROPERTY)
-                    .expect("subscriber added");
-                while sub.try_recv().is_ok() {}
-                let result = write(&pv, value.clone());
-                assert_eq!(result.is_ok(), fitted.is_some(), "{what}");
-                let now = fitted.clone().filter(|_| stores).unwrap_or(held);
-                assert_eq!(pv.get(), now, "{what}");
-                let posted = sub.try_recv().ok();
-                assert_eq!(posted.is_some(), fitted.is_some(), "{what}");
-                // An array's event is read from the PV at delivery.
-                if let Some(value) = posted
-                    .as_ref()
-                    .map(MonitorEvent::value)
-                    .as_ref()
-                    .and_then(LogValue::as_value)
-                {
-                    assert_eq!(Some(value), fitted.as_ref(), "{what}");
-                }
+            every_write_leaves(new, value, fitted);
+        }
+    }
+
+    /// A PV typed by CA keeps each value its CA type carries, whichever Rust
+    /// type held the one before, makes that type of any other, and refuses what
+    /// a PV of one type refuses.
+    #[test]
+    fn a_pv_typed_by_ca_keeps_what_its_ca_type_carries() {
+        use DbFieldType::{Int64, UInt64, ULong, UShort};
+        let text = |s: &str| EpicsValue::String(s.into());
+        let double = EpicsValue::Double;
+        let doubles = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+        let long = EpicsValue::Long;
+        let longs = |v: &[i32]| EpicsValue::LongArray(v.to_vec().into());
+        let one = |of| long(1).get_convert(of).expect("1 is of every type");
+        let ones = |of| longs(&[1, 1]).get_convert(of).expect("1 is of every type");
+        let check = |held: EpicsValue, value: EpicsValue, fitted: Option<EpicsValue>| {
+            let new = || ProcessVariable::new("D:ca", held.clone()).typed_by_ca();
+            every_write_leaves(&new, value, fitted);
+        };
+        for of in [Int64, UInt64, ULong] {
+            for v in [4.7, -3.2, f64::NAN, f64::INFINITY, 1e300] {
+                check(one(of), double(v), Some(double(v)));
+                check(ones(of), doubles(&[v, 8.5]), Some(doubles(&[v, 8.5])));
+                check(ones(of), double(v), Some(doubles(&[v])));
             }
+            check(one(of), text("1e3"), Some(double(1e3)));
+            check(one(of), text("4.7"), Some(double(4.7)));
+            check(one(of), long(6), Some(double(6.0)));
+            check(one(of), doubles(&[5.5, 6.5]), Some(double(5.5)));
+            check(one(of), one(of), Some(one(of)));
+            check(one(of), ones(of), Some(one(of)));
+            check(ones(of), ones(of), Some(ones(of)));
+            check(one(of), text("abc"), None);
+            check(one(of), doubles(&[]), None);
+            check(ones(of), text("abc"), None);
+        }
+        check(double(1.0), one(Int64), Some(one(Int64)));
+        for v in [70_000, -5] {
+            check(one(UShort), long(v), Some(long(v)));
+            check(ones(UShort), longs(&[v, 2]), Some(longs(&[v, 2])));
+            check(one(UShort), text(&v.to_string()), Some(long(v)));
+        }
+        check(one(UShort), one(UShort), Some(one(UShort)));
+        check(one(UShort), double(4.7), Some(long(4)));
+        check(ones(UShort), doubles(&[4.7, 5.9]), Some(longs(&[4, 5])));
+        check(one(UShort), text("abc"), None);
+        let bytes = EpicsValue::UCharArray(vec![1, 200].into());
+        check(
+            bytes.clone(),
+            longs(&[7, 201]),
+            Some(EpicsValue::UCharArray(vec![7, 201].into())),
+        );
+        check(bytes.clone(), bytes.clone(), Some(bytes));
+        check(text("a"), double(4.5), Some(text("4.500000")));
+    }
+
+    /// The precision goes with the type its clients were told, in a read and
+    /// in an update of either number type.
+    #[test]
+    fn a_pv_typed_by_ca_gives_its_precision_with_every_number() {
+        let int = || ProcessVariable::new("D:prec", EpicsValue::Int64(1));
+        for (pv, held, told) in [
+            (int(), None, DbFieldType::Int64),
+            (int().typed_by_ca(), Some(3), DbFieldType::Double),
+        ] {
+            let pv = Arc::new(pv);
+            pv.set_metadata(PvMetadata {
+                display: Some(DisplayInfo {
+                    precision: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let mut sub = pv
+                .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
+                .expect("subscriber added");
+            while sub.try_recv().is_ok() {}
+            let mut before = pv.snapshot();
+            for value in [EpicsValue::Int64(4), EpicsValue::Double(4.0)] {
+                pv.set(value).expect("a number");
+                assert_eq!(pv.db_field_type(), told);
+                assert_eq!(pv.snapshot().precision(), held);
+                let event = sub.try_recv().expect("an update");
+                for mut read in [before, pv.snapshot()] {
+                    event.write_log_over(&mut read);
+                    assert_eq!(read.precision(), held);
+                }
+                before = pv.snapshot();
+            }
+        }
+    }
+
+    /// A reopened PV has the type its new one brings, not the old one's.
+    #[test]
+    fn a_reopened_pv_is_typed_as_the_new_one() {
+        let int = || ProcessVariable::new("D:re", EpicsValue::Int64(1));
+        for (old, new, kept) in [
+            (int().typed_by_ca(), int(), EpicsValue::Int64(4)),
+            (int(), int().typed_by_ca(), EpicsValue::Double(4.7)),
+        ] {
+            let pv = old.respawn(new);
+            pv.set(EpicsValue::Double(4.7)).expect("a number");
+            assert_eq!(pv.get(), kept);
         }
     }
 

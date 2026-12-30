@@ -578,6 +578,7 @@ Command lines
 - snc-rs: `snc::build::Build` gives a module's own macros and include directories (`USR_CPPFLAGS`, `USR_INCLUDES`) to `compile_dir` and `compile`.
 - seq: `Null`, C's `NULL`, which a companion's function can take; `c::InitList` and what belongs to it, for generated code.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- Database: `ProcessVariable::typed_by_ca` makes a PV of the CA type of its first value: one made of an `Int64`, DOUBLE to CA clients, keeps a 4.7. PVA does not serve such a PV.
 - Database: `AsyncDbHandle::db_get_addr` and its `DbGetAddr`, which reads the value of one name again and again, without its metadata.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
 - Device support: `DeviceSupport::put_off_readback_callback`, called when a breakpoint puts off the pass of a driver's callback. By default the pass counts as given up.

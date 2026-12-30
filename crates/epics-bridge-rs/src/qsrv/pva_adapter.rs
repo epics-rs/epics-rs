@@ -1478,6 +1478,61 @@ mod tests {
         assert!(!store.searchable(b"AI.NOSUCH$").await);
     }
 
+    /// A PV typed by CA is on no source of the server, and a group that names
+    /// it is refused, as one that names any PV without a record. It hides no
+    /// group of its name.
+    #[epics_base_rs::epics_test]
+    async fn a_pv_typed_by_ca_is_on_no_source() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::pv::ProcessVariable;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::server_native::ChannelSource;
+        let db = Arc::new(PvDatabase::new());
+        let int = |name| ProcessVariable::new(name, EpicsValue::Int64(1));
+        db.add_simple_pv(int("CA").typed_by_ca()).unwrap();
+        db.add_simple_pv(int("BOTH")).unwrap();
+        db.add_simple_pv(int("G:own").typed_by_ca()).unwrap();
+        db.add_simple_pv(int("G:hid")).unwrap();
+        db.add_record("AI", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(
+                r#"{"G:ca": {"ai": {"+channel": "AI.VAL"}, "ca": {"+channel": "CA"}},
+                    "G:own": {"ai": {"+channel": "AI.VAL"}},
+                    "G:hid": {"ai": {"+channel": "AI.VAL"}},
+                    "G:ai": {"ai": {"+channel": "AI.VAL"}}}"#,
+            )
+            .unwrap();
+        provider.process_groups().await;
+        assert!(!provider.channel_find_from(b"CA", None).await);
+        let store = qsrv_composite(provider);
+        store
+            .add_source(
+                "simple",
+                Arc::new(epics_pva_rs::server::PvDatabaseSource::new(db)),
+                2,
+            )
+            .unwrap();
+        for (name, there) in [("CA", false), ("BOTH", true), ("AI", true)] {
+            assert_eq!(store.searchable(name.as_bytes()).await, there, "{name}");
+            assert_eq!(store.has_pv(name.as_bytes()).await, there, "{name}");
+        }
+        assert!(store.get_value(b"G:ca").await.is_none());
+        assert!(store.get_value(b"G:ai").await.is_some());
+        let group = async |name: &[u8]| match store.get_value(name).await {
+            Some(epics_pva_rs::pvdata::PvField::Structure(s)) => s.get_field("ai").is_some(),
+            other => panic!("{other:?}"),
+        };
+        assert!(group(b"G:own").await, "no PV of PVA hides this group");
+        assert!(!group(b"G:hid").await);
+        let names = store.list_pvs();
+        assert!(!names.iter().any(|name| name.as_bytes() == b"CA"));
+        assert!(names.iter().any(|name| name.as_bytes() == b"BOTH"));
+    }
+
     /// pvxs installs no `onRPC` for QSRV records (singlesource.cpp:427-460);
     /// an RPC EXEC replies "RPC Not Implemented" (serverget.cpp:482-486).
     /// QsrvPvStore must inherit the default "RPC Not Implemented": RPC must

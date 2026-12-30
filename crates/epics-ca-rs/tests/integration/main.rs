@@ -49,6 +49,7 @@ mod a_put_handler_drops_its_server;
 mod a_put_stores_its_number_or_fails;
 mod a_put_the_task_cannot_send_is_dropped;
 mod a_put_to_an_unopened_remote_link_is_refused;
+mod a_pv_typed_by_ca_keeps_its_channels;
 mod a_ready_put_callback_reply_is_not_held_behind_a_slow_put;
 mod a_reconnected_ca_link_serves_no_old_attributes;
 mod a_rejected_caput_raises_its_exception;

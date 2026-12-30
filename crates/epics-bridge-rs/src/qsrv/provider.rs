@@ -1237,7 +1237,7 @@ impl BridgeProvider {
         self.groups.read().contains_key(name)
     }
 
-    /// True iff a backing record, alias, or simple PV named `name`
+    /// True iff a backing record, alias, or simple PV PVA serves named `name`
     /// exists locally — the resolver-free existence test used to
     /// detect group/record name collisions. Mirrors pvxs
     /// `dbChannelTest(name)` (ioc/groupconfigprocessor.cpp:177):
@@ -1247,7 +1247,11 @@ impl BridgeProvider {
     /// only conflicts when it is *locally* a record, exactly as
     /// `dbChannelTest` tests the local database.
     fn record_exists(&self, name: &[u8]) -> bool {
-        self.db.get_record(name).is_some() || self.db.find_pv(name).is_some()
+        self.db.get_record(name).is_some()
+            || self
+                .db
+                .find_pv(name)
+                .is_some_and(|pv| pv.serves_held_type("PVA"))
     }
 
     /// What `name` is on the serve path, as pvxs's `groupMap` sees it.
@@ -1454,7 +1458,7 @@ impl BridgeProvider {
         } else {
             parsed.record_path.as_slice()
         };
-        self.db.has_name_from(core, peer).await
+        self.db.has_name_from(core, peer).await && self.db.serves_held_type(core, "PVA")
     }
 
     /// pvxs `GroupSource::onSearch`: `name` is a group this provider claims,

@@ -71,12 +71,12 @@ fn with_settings(protocol: &str) -> String {
 }
 
 /// What the device has got.
-fn wire(ioc: &Ioc) -> String {
+pub(super) fn wire(ioc: &Ioc) -> String {
     let writes = ioc.writes.lock().unwrap().concat();
     String::from_utf8(writes).unwrap().replace('\n', " ")
 }
 
-fn sent(ioc: &Ioc, what: &str) {
+pub(super) fn sent(ioc: &Ioc, what: &str) {
     let what = format!("{what} ");
     wait_until(&what, || {
         let now = wire(ioc);
@@ -85,7 +85,7 @@ fn sent(ioc: &Ioc, what: &str) {
     });
 }
 
-fn piece(ioc: &Ioc, text: &'static str) {
+pub(super) fn piece(ioc: &Ioc, text: &'static str) {
     ioc.driver(move |port| port.interrupts().notify(octet(text)));
 }
 

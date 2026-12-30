@@ -3984,6 +3984,60 @@ fn a_poll_that_failed_brings_its_device_back() {
     }
 }
 
+/// The pause between two connections told of is each device's own.
+#[test]
+fn a_connection_told_of_holds_none_of_another_device() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const PAUSE: Duration = Duration::from_secs(1);
+    let flags = PortFlags {
+        multi_device: true,
+        can_block: true,
+        ..PortFlags::default()
+    };
+    let octets = InterfaceMask::OCTET;
+    let base = PortDriverBase::new("TWO", 2, flags, octets, octets);
+    let port = Listening::to("TWO", base, |base, reads, fails| Always {
+        base,
+        posts: VecDeque::new(),
+        reads,
+        fails,
+    });
+    let (other, _, others) = rec_connects("other");
+    let _bus = bus::find(&other, "TWO", 1, "").unwrap();
+    let ask = |op, addr| {
+        port.handle
+            .submit_blocking(op, AsynUser::new(0).with_addr(addr))
+    };
+    let end = epics_libcom_rs::runtime::time::deadline_from_now(WAIT);
+    while Instant::now() < end {
+        // Fails where the device was never connected.
+        let _ = ask(RequestOp::DisconnectAddr, 0);
+        let _ = ask(RequestOp::DisconnectAddr, 1);
+        ask(RequestOp::ConnectAddr, 0).unwrap();
+        assert_eq!(port.calls.connects.recv_timeout(WAIT), Ok(Success));
+        let told = Instant::now();
+        ask(RequestOp::DisconnectAddr, 0).unwrap();
+        ask(RequestOp::ConnectAddr, 0).unwrap();
+        ask(RequestOp::ConnectAddr, 1).unwrap();
+        assert_eq!(others.recv_timeout(WAIT), Ok(Success));
+        let again = port.calls.connects.try_recv();
+        if told.elapsed() < PAUSE / 2 {
+            assert!(again.is_err(), "told at once of the second connection");
+            assert_eq!(port.calls.connects.recv_timeout(WAIT), Ok(Success));
+            assert!(told.elapsed() >= PAUSE / 2);
+            return;
+        }
+        if again.is_err() {
+            assert_eq!(port.calls.connects.recv_timeout(WAIT), Ok(Success));
+        }
+        // The next round begins behind the pause of this one.
+        std::thread::sleep(PAUSE);
+    }
+    panic!("no round was quick enough");
+}
+
 /// A device that answers no read and goes down at its first; `up` lets it
 /// come back.
 struct Comes {

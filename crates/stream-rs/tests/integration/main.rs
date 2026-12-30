@@ -28,6 +28,7 @@ mod a_run_ends_once;
 mod a_separator_matches_only_input;
 mod a_wait_on_a_udp_server_port;
 mod an_event_crossing_its_timeout;
+mod an_init_waits_for_the_next_poll;
 mod an_input_without_end;
 mod an_owed_cycle_comes_first;
 mod array_buffer_after_a_short_put;

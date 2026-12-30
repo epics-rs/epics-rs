@@ -22,7 +22,9 @@ use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp,
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
-use epics_base_rs::runtime::time::{deadline_from_now, duration_from_secs, thread_sleep_quantum};
+use epics_base_rs::runtime::time::{
+    deadline_after, deadline_from_now, duration_from_secs, thread_sleep_quantum,
+};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::exit;
 use parking_lot::{Mutex, MutexGuard};
@@ -61,10 +63,12 @@ impl IoAction {
     /// The run waits for what the device sends of itself, with no request
     /// that would find it gone.
     fn listens(self) -> bool {
-        matches!(
-            self,
-            IoAction::AsyncRead | IoAction::AsyncReadMore | IoAction::ReceiveEvent
-        )
+        self.polls() || self == IoAction::ReceiveEvent
+    }
+
+    /// The run waits for input alone.
+    fn polls(self) -> bool {
+        matches!(self, IoAction::AsyncRead | IoAction::AsyncReadMore)
     }
 
     fn to_str(self) -> &'static str {
@@ -89,6 +93,9 @@ fn status_str(status: AsynStatus) -> &'static str {
 
 /// `ASYN_REASON_SIGNAL` (asynDriver.h:113), C's -1 as asyn-rs's reason.
 const ASYN_REASON_SIGNAL: usize = -1i32 as usize;
+
+/// The longest time in which a client that waits is told of one connection.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 /// How long an output waits for the end of a line that a device without a
 /// pause is sending.
@@ -236,6 +243,8 @@ struct State {
     /// The connection is one the client is to be told of: the run under way
     /// as it came up did not make it.
     news: bool,
+    /// When the client was last told of one.
+    told: Option<Instant>,
     writing: Writing,
     /// A request of the record's found the device gone and no run was told yet:
     /// C ends whichever it finds then, and there always is one. Over once the
@@ -285,9 +294,32 @@ impl State {
         lost
     }
 
-    /// Whether there is a connection to tell the client of.
+    /// When the client is to be told of a connection. A device that closes
+    /// each for what the `@init` sends would have that at the pace asyn
+    /// connects, so a record that asks it for nothing but input is told of one
+    /// in the time of a poll.
+    fn news_due(&self) -> Option<Instant> {
+        if !(self.news && self.connected) {
+            return None;
+        }
+        let pause = match self.reply_timeout_ms {
+            0 => LONGEST_PAUSE,
+            poll_ms => Duration::from_millis(poll_ms).min(LONGEST_PAUSE),
+        };
+        let waits = self.io_action == IoAction::None || self.io_action.polls();
+        let told = self.told.filter(|_| waits);
+        Some(told.map_or_else(Instant::now, |told| deadline_after(told, pause)))
+    }
+
+    /// Whether the client is to be told of a connection now.
+    fn news_is_due(&self) -> bool {
+        self.news_due().is_some_and(|due| due <= Instant::now())
+    }
+
     fn take_news(&mut self) -> bool {
-        self.connected && std::mem::take(&mut self.news)
+        let due = self.news_is_due();
+        self.news &= !due;
+        due
     }
 
     /// The run waits for the answer to `action`: the number of the wait.
@@ -486,6 +518,7 @@ impl Inner {
                 closed_by: None,
                 connection: 0,
                 news: false,
+                told: None,
                 writing: Writing::No,
                 lost: false,
             }),
@@ -760,6 +793,13 @@ impl Inner {
     ) -> Result<(), AsynError> {
         let bound = self.bound.get().expect("a live interface is bound");
         let mut state = self.state.lock();
+        if state.news && !action.polls() {
+            // before the port has the request: the `@init` goes first
+            state.told = None;
+            MutexGuard::unlocked(&mut state, || {
+                self.behind_input(|me, client| me.tell_news(client))
+            });
+        }
         let failed = state.look == Look::Failed && action == IoAction::AsyncRead && !state.gpib;
         let wait = state.open(action);
         with(&mut state);
@@ -999,16 +1039,18 @@ impl Inner {
             "AsynDriverInterface::finish({}) start\n",
             self.client_name
         ));
-        let run = {
+        let (run, news) = {
             let mut state = self.state.lock();
             state.io_action = IoAction::None;
             state.wait = Wait::Closed;
             state.unsent = false;
             state.run += 1;
-            state.run
+            (state.run, state.news)
         };
         // the client finishes holding what it holds for `cancel_timer`
-        self.timer.cancel();
+        if !news {
+            self.timer.cancel();
+        }
         let bound = self.bound.get().expect("a live interface is bound");
         let mut requests = bound.requests.lock();
         requests.retired.retain(|cell| !cell.give_up());
@@ -1345,18 +1387,21 @@ impl Inner {
         self.wind(state);
     }
 
-    /// Sets the timer for the wait it is the clock of. A loss makes it go off at
-    /// once: a run that begins to listen is still in its own request, where it
-    /// can not be told.
+    /// Sets the timer for the wait it is the clock of, or for news that is due
+    /// before. A loss makes it go off at once: a run that begins to listen is
+    /// still in its own request, where it can not be told.
     fn wind(&self, state: &State) {
-        let delay = match state.wait {
-            Wait::Closed => return,
-            _ if state.lost => Duration::ZERO,
-            Wait::Open(_) => return,
-            Wait::Timed(due) | Wait::Unread(due) => due.saturating_duration_since(Instant::now()),
+        let wait = match state.wait {
+            Wait::Closed => None,
+            _ if state.lost => Some(Instant::now()),
+            Wait::Open(_) => None,
+            Wait::Timed(due) | Wait::Unread(due) => Some(due),
         };
-        background_arm();
-        start_cell_background(CallbackPriority::Low, delay, &self.timer);
+        if let Some(due) = wait.into_iter().chain(state.news_due()).min() {
+            let delay = due.saturating_duration_since(Instant::now());
+            background_arm();
+            start_cell_background(CallbackPriority::Low, delay, &self.timer);
+        }
     }
 
     /// The rest of a line is to come within `ReadTimeout`, whatever the port
@@ -2278,14 +2323,21 @@ impl Inner {
                 drop(state);
                 return self.tell_loss(None);
             }
-            if matches!(state.wait, Wait::Timed(due) | Wait::Unread(due) if due > Instant::now()) {
-                // it went off for a loss that is over
+            if state.news_is_due() {
+                drop(state);
+                return self.behind_input(|me, client| me.tell_news(client));
+            }
+            if !matches!(state.wait, Wait::Timed(due) | Wait::Unread(due) if due <= Instant::now())
+            {
+                // It went off for what is over, or timeout of async poll
+                // crossed with parasitic input
                 return self.wind(&state);
             }
             if let Wait::Unread(due) = state.wait
                 && state.connected
             {
                 state.wait = Wait::Open(Some(due));
+                self.wind(&state);
                 let queue_timeout = Duration::from_millis(state.read_timeout_ms.max(1));
                 drop(state);
                 if self
@@ -2294,10 +2346,6 @@ impl Inner {
                 {
                     self.poll_later(&mut self.state.lock());
                 }
-                return;
-            }
-            if !matches!(state.wait, Wait::Timed(_) | Wait::Unread(_)) {
-                // Timeout of async poll crossed with parasitic input
                 return;
             }
             let io_action = state.io_action;
@@ -2309,6 +2357,7 @@ impl Inner {
                 IoAction::AsyncReadMore => state.wait = Wait::Closed,
                 _ => state.wait = Wait::Open(None),
             }
+            self.wind(&state);
             (io_action, state.look == Look::Failed)
         };
         match io_action {
@@ -2389,14 +2438,14 @@ impl Inner {
             return;
         }
         // the request is the clock again, unless the timer was first; the end
-        // of a line begun is always the timer's, and so is a loss to tell
+        // of a line begun is always the timer's, and so is what is to be told
         self.cancel_timer(|| {
             self.waiting(wait, |state| {
                 let clock = state.io_action != IoAction::AsyncReadMore;
                 if clock {
                     state.wait = Wait::Open(None);
                 }
-                clock && !state.lost
+                clock && !state.lost && !state.news
             }) == Some(true)
         });
         debug2!(format!(
@@ -2592,6 +2641,18 @@ impl Inner {
         self.tell_connection(connected, own);
     }
 
+    /// Tells the client of a connection, now or as the timer goes off.
+    fn tell_news(&self, client: &dyn Client) {
+        let mut state = self.state.lock();
+        if state.take_news() {
+            state.told = Some(Instant::now());
+            MutexGuard::unlocked(&mut state, || {
+                client.async_connect_callback(StreamIoStatus::StreamIoSuccess)
+            });
+        }
+        self.wind(&state);
+    }
+
     /// The client's part of [`Self::exception_handler`], whose connection
     /// changed to `connected` as its `own` run asked or not.
     fn tell_connection(self: &Arc<Self>, connected: bool, own: bool) {
@@ -2603,9 +2664,7 @@ impl Inner {
                     let _landing = &landing;
                     if connected {
                         me.input_ends(client);
-                        if me.state.lock().take_news() {
-                            client.async_connect_callback(StreamIoStatus::StreamIoSuccess);
-                        }
+                        me.tell_news(client);
                     } else if !own && !me.state.lock().connected {
                         client.async_disconnect_callback();
                     }

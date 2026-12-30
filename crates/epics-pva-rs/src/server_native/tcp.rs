@@ -6269,6 +6269,76 @@ const WRITER_PASS_FRAMES: usize = 64;
 /// writer kept the read loop off its thread for 128 such writes, tokio's bound.
 const WRITER_YIELD_BYTES: usize = 1 << 20;
 
+/// The bytes of a [`WriterTurn`]. With several workers, 8 MB replies go out a
+/// quarter slower where each ends a turn.
+const WRITER_TURN_BYTES: usize = 16 << 20;
+
+/// What the writer has written since it last gave its worker back or had to
+/// wait. An IOC's runtime has one worker: there every other connection waits for
+/// the writer, which to a client that reads as fast never has to wait itself.
+#[derive(Default)]
+struct WriterTurn {
+    frames: usize,
+    bytes: usize,
+    /// Whether the last write had to wait.
+    waited: bool,
+}
+
+impl WriterTurn {
+    /// Do `write`, after which [`Self::wrote`] is due.
+    fn through<T>(
+        &mut self,
+        mut write: std::pin::Pin<&mut impl Future<Output = T>>,
+    ) -> impl Future<Output = T> {
+        std::future::poll_fn(move |cx| {
+            let polled = write.as_mut().poll(cx);
+            if polled.is_pending() {
+                *self = Self {
+                    waited: true,
+                    ..Self::default()
+                };
+            }
+            polled
+        })
+    }
+
+    /// After a write of `frames` in `bytes`: whether to [`Self::give_back`].
+    /// One that waited ended in a turn of its own, where the socket had room
+    /// for a MiB or so, whatever the length of the whole.
+    #[inline]
+    fn wrote(&mut self, frames: usize, bytes: usize) -> bool {
+        let (frames, bytes) = match std::mem::take(&mut self.waited) {
+            true => (0, bytes.min(WRITER_YIELD_BYTES)),
+            false => (frames, bytes),
+        };
+        let before = self.bytes / WRITER_YIELD_BYTES;
+        self.frames += frames;
+        self.bytes += bytes;
+        self.frames >= WRITER_PASS_FRAMES || self.bytes / WRITER_YIELD_BYTES > before
+    }
+
+    /// Only `yield_now` has a worker of tokio's look at its sockets and timers:
+    /// a task that wakes itself is work, and with work it looks every 61st poll.
+    async fn give_back(&mut self) {
+        if self.frames >= WRITER_PASS_FRAMES || self.bytes >= WRITER_TURN_BYTES {
+            *self = Self::default();
+            epics_base_rs::runtime::task::yield_now().await;
+        } else {
+            let_others_run().await;
+        }
+    }
+
+    /// Never ready. As the last arm of the writer's `select!` it is polled only
+    /// where the writer has to wait, so a lone update never pays for a turn.
+    #[inline]
+    fn over(&mut self) -> impl Future<Output = std::convert::Infallible> {
+        std::future::poll_fn(|_| {
+            *self = Self::default();
+            std::task::Poll::Pending
+        })
+    }
+}
+
 /// To the end of the queue of tasks. tokio's `yield_now` returns only once its worker
 /// has nothing else to do, so behind every large reply being encoded there.
 async fn let_others_run() {
@@ -9036,6 +9106,7 @@ pub(super) async fn handle_connection_io(
         // fail instead of waiting on a writer that no longer exists.
         let _budget_guard = TxBudgetCloseGuard(writer_budget);
         let mut batch = WriteBatch::new(frame_bufs);
+        let mut turn = WriterTurn::default();
         // Only asks the read loop, which alone knows whether it listened
         // all the while ([`LastRx::expired`]).
         //
@@ -9073,6 +9144,7 @@ pub(super) async fn handle_connection_io(
                     idle_deadline.set(writer_clock.sleep(owed));
                     continue;
                 }
+                never = turn.over() => match never {},
             };
             // Every queue is emptied before the next `select!`, which only
             // wakes for `rx`, the subscribers and the answers.
@@ -9081,12 +9153,14 @@ pub(super) async fn handle_connection_io(
                 if batch.lens.is_empty() {
                     break;
                 }
-                match batch.write_to(&mut writer_raw, stall_after).await {
+                let frames = batch.lens.len();
+                let write = std::pin::pin!(batch.write_to(&mut writer_raw, stall_after));
+                match turn.through(write).await {
                     Ok(Ok(sent)) => {
                         // bytes_out counter for PvaServer::report().
                         peer_entry_writer.touch_tx(sent);
-                        if sent >= WRITER_YIELD_BYTES {
-                            let_others_run().await;
+                        if turn.wrote(frames, sent) {
+                            turn.give_back().await;
                         }
                     }
                     Ok(Err(e)) => {
@@ -33912,6 +33986,47 @@ mod hosted_subscriber_tests {
         let len = super::WRITER_COALESCE_BYTES / 8;
         let (_ends, mut subscribers) = hosted(len, &[32]).await;
         assert_eq!(next_pass(&mut subscribers).await.len(), 8);
+    }
+
+    /// Counted over the writes, until the turn has ended or the writer has had
+    /// to wait.
+    #[test]
+    fn the_writer_gives_its_worker_back_at_every_limit() {
+        use super::{WRITER_PASS_FRAMES, WRITER_TURN_BYTES, WRITER_YIELD_BYTES, WriterTurn};
+        use futures_util::FutureExt;
+
+        let mut turn = WriterTurn::default();
+        for (frames, bytes, first, ends) in [
+            (1, 100, WRITER_PASS_FRAMES, WRITER_PASS_FRAMES),
+            (WRITER_PASS_FRAMES, 1, 1, 1),
+            (1, WRITER_YIELD_BYTES / 4, 4, WRITER_PASS_FRAMES),
+            (1, WRITER_TURN_BYTES / 8, 1, 8),
+        ] {
+            let mut given_back = Vec::new();
+            for write in 1..=ends {
+                if turn.wrote(frames, bytes) {
+                    assert!(turn.give_back().now_or_never().is_none());
+                    given_back.push(write);
+                }
+            }
+            let every = (first..=ends).step_by(first).collect::<Vec<_>>();
+            assert_eq!(given_back, every, "{frames} frames in {bytes} bytes");
+            assert_eq!((turn.frames, turn.bytes), (0, 0));
+        }
+        for _ in 0..2 {
+            assert!(!turn.wrote(WRITER_PASS_FRAMES - 1, WRITER_YIELD_BYTES - 1));
+            assert!(turn.over().now_or_never().is_none());
+        }
+        for _ in 0..2 {
+            assert!(!turn.wrote(WRITER_PASS_FRAMES - 1, WRITER_YIELD_BYTES - 1));
+            let mut others = Box::pin(super::let_others_run());
+            let mut write = turn.through(others.as_mut());
+            assert!((&mut write).now_or_never().is_none());
+            assert!(write.now_or_never().is_some());
+            assert!(turn.wrote(WRITER_PASS_FRAMES, 4 * WRITER_TURN_BYTES));
+            assert_eq!((turn.frames, turn.bytes), (0, WRITER_YIELD_BYTES));
+            assert!(turn.over().now_or_never().is_none());
+        }
     }
 
     /// `dut` as an NTScalarArray of doubles, whose one subscription the test

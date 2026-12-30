@@ -26,16 +26,15 @@ use crate::server_native::accepted::TxLimit;
 use crate::server_native::peers::PeerEntry;
 use crate::server_native::{SharedPV, SharedSource};
 
-const LARGE: usize = 2 << 20;
 /// The events of a run, and the one the GET is sent at.
-const EVENTS: u8 = 40;
-const ASKED_AT: u8 = 10;
+const EVENTS: u32 = 400;
+const ASKED_AT: u32 = 10;
 
-/// A value of [`LARGE`] bytes, each of them `n`.
-fn image(n: u8) -> PvField {
+/// A value of `len` elements, each of them `n`.
+fn image(n: u32, len: usize) -> PvField {
     let mut s = PvStructure::new("image_t");
-    let bytes = PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![n; LARGE].into()));
-    s.fields.push(("value".into(), bytes));
+    let value = PvField::ScalarArrayTyped(TypedScalarArray::UInt(vec![n; len].into()));
+    s.fields.push(("value".into(), value));
     PvField::Structure(s)
 }
 
@@ -43,10 +42,12 @@ fn image(n: u8) -> PvField {
 /// is followed by the next post, so the writer always finds one more.
 struct Ready {
     pv: SharedPV,
+    len: usize,
+    events: u32,
     sid: u32,
     requests: mpsc::UnboundedSender<Vec<u8>>,
     unread: Vec<u8>,
-    seen: mpsc::UnboundedSender<(Command, u8)>,
+    seen: mpsc::UnboundedSender<(Command, u32)>,
 }
 
 impl Ready {
@@ -65,10 +66,11 @@ impl Ready {
             Command::Monitor if op_reply(body).1 == 0x08 => send(codec.build_monitor_start(sid, 2)),
             Command::Get if op_reply(body).1 == 0x08 => {}
             Command::Get | Command::Monitor => {
-                // An event ends in one byte more, its empty overrun set.
-                let n = body[body.len() - 2];
-                if command == Command::Monitor && n < EVENTS {
-                    self.pv.try_post(image(n + 1));
+                // An event ends in its empty overrun set, one byte.
+                let end = body.len() - usize::from(command == Command::Monitor);
+                let n = u32::from_le_bytes(body[end - 4..end].try_into().expect("an element"));
+                if command == Command::Monitor && n < self.events {
+                    self.pv.try_post(image(n + 1, self.len));
                 }
                 if command == Command::Monitor && n == ASKED_AT {
                     send(codec.build_get(sid, 1));
@@ -128,16 +130,16 @@ impl AsyncRead for Requests {
     }
 }
 
-/// On one thread, the GET is read only where the writer lets others run.
-#[tokio::test]
-async fn a_request_is_read_between_large_writes() {
+/// How many events of `len` elements the client reads between its GET and the
+/// answer. On one thread, the GET is read only where the writer lets others run.
+async fn events_ahead_of_the_answer(len: usize, events: u32) -> u32 {
     let pv = SharedPV::new();
-    let fields = vec![("value".into(), FieldDesc::ScalarArray(ScalarType::UByte))];
+    let fields = vec![("value".into(), FieldDesc::ScalarArray(ScalarType::UInt))];
     let desc = FieldDesc::Structure {
         struct_id: "image_t".into(),
         fields: fields.into(),
     };
-    pv.open(desc, image(1)).expect("open");
+    pv.open(desc, image(1, len)).expect("open");
     let shared = SharedSource::new();
     shared.add("dut", pv.clone());
     let source: DynSource = Arc::new(shared);
@@ -147,6 +149,8 @@ async fn a_request_is_read_between_large_writes() {
     requests.send(create).expect("the connection reads");
     let client = Ready {
         pv,
+        len,
+        events,
         sid: 0,
         requests,
         unread: Vec::new(),
@@ -170,21 +174,36 @@ async fn a_request_is_read_between_large_writes() {
             claims: Arc::new(Claims::new(source)),
         },
     ));
-    let mut events = Vec::new();
+    let mut told = Vec::new();
     let mut answer = None;
-    while answer.is_none() || events.len() < usize::from(EVENTS) {
+    while answer.is_none() || told.len() < events as usize {
         let next = tokio::time::timeout(FACT_BUDGET, read.recv()).await;
         match next.expect("the run never ended").expect("the client") {
-            (Command::Get, value) => answer = Some((events.len() as u8, value)),
-            (_, value) => events.push(value),
+            (Command::Get, value) => answer = Some((told.len() as u32, value)),
+            (_, value) => told.push(value),
         }
     }
     conn.abort();
-    assert_eq!(events, (1..=EVENTS).collect::<Vec<_>>());
+    assert_eq!(told, (1..=events).collect::<Vec<_>>());
     let (behind, value) = answer.expect("the GET's answer");
-    assert!(
-        behind <= ASKED_AT + 5,
-        "asked at event {ASKED_AT}, answered behind event {behind}"
-    );
     assert_eq!(value, behind, "the GET's value and the events ahead of it");
+    behind - ASKED_AT
+}
+
+#[tokio::test]
+async fn a_request_is_read_between_writes_of_2_mib() {
+    let ahead = events_ahead_of_the_answer(2 << 18, 40).await;
+    assert!(ahead <= 5, "answered {ahead} events after it was sent");
+}
+
+#[tokio::test]
+async fn a_request_is_read_between_writes_of_100_kb() {
+    let ahead = events_ahead_of_the_answer(25_000, EVENTS).await;
+    assert!(ahead <= 15, "answered {ahead} events after it was sent");
+}
+
+#[tokio::test]
+async fn a_request_is_read_between_writes_of_one_element() {
+    let ahead = events_ahead_of_the_answer(1, EVENTS).await;
+    assert!(ahead <= 68, "answered {ahead} events after it was sent");
 }

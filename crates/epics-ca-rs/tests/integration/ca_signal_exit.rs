@@ -2443,6 +2443,13 @@ mod once_the_run_has_gone {
         }
     }
 
+    /// Whether `server` takes a new client, as it does until it drains.
+    async fn greets_a_client(server: &CaServer) -> bool {
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+        let client = TcpStream::connect(("127.0.0.1", server.tcp_port()));
+        client.await.unwrap().read_u8().await.is_ok()
+    }
+
     /// Returns once this process catches both signals.
     pub(super) async fn caught() {
         once(|| BOTH.iter().all(|&sig| catches("self", sig))).await;
@@ -2728,13 +2735,11 @@ mod once_the_run_has_gone {
                 let server = server().await;
                 let draining = async {
                     once(|| received().is_some()).await;
-                    let looks = std::cell::Cell::new(0);
-                    once(|| looks.replace(looks.get() + 1) == 20).await;
+                    while greets_a_client(&server).await {}
                 };
                 tokio::select! {
                     biased;
                     ended = server.run() => panic!("{ended:?}"),
-                    // Its caller's turn is over.
                     () = draining => {}
                 }
                 println!("{GONE}");

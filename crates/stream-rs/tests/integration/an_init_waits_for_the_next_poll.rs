@@ -117,28 +117,43 @@ fn of_a_record_that_listens_to_a_busy_device() {
 
 /// The record has the `@init` of one connection, and the one of a second is
 /// still to come.
-fn is_put_off(ioc: &Ioc) {
+///
+/// The pause has not begun before the time returned.
+fn is_put_off(ioc: &Ioc) -> Instant {
     sent(ioc, "I");
+    let begun = Instant::now();
     ioc.driver(reconnect);
     sent(ioc, "I I");
     ioc.driver(reconnect);
+    begun
+}
+
+/// What the scene did by now it did in a pause of a second.
+fn in_the_pause(begun: Instant) {
+    // not-a-wait: the pause goes by the clock
+    if begun.elapsed() >= LONG {
+        panic!("the pause is over: {}", crate::common::TOO_LATE);
+    }
 }
 
 /// It is sent once, whatever came meanwhile.
 fn is_sent_at_the_next(records: &str, times: &str, pause: Duration, meanwhile: fn(&Ioc)) {
-    let begun = Instant::now();
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(records, times, protocol, async |ioc| {
-        is_put_off(ioc);
+        let begun = is_put_off(ioc);
         meanwhile(ioc);
-        sent(ioc, "I I I");
-        assert!(begun.elapsed() >= pause, "after {:?}", begun.elapsed());
-        ioc.db_put("REC", "SCAN", "I/O Intr");
-        wait_until("the poll", || ioc.report("REC", "AsyncMode"));
-        piece(ioc, "last\n");
-        ioc.until("REC", "last").await;
-        sent(ioc, "I I I");
+        is_sent_once(ioc, begun, pause).await;
     });
+}
+
+async fn is_sent_once(ioc: &Ioc, begun: Instant, pause: Duration) {
+    sent(ioc, "I I I");
+    assert!(begun.elapsed() >= pause, "after {:?}", begun.elapsed());
+    ioc.db_put("REC", "SCAN", "I/O Intr");
+    wait_until("the poll", || ioc.report("REC", "AsyncMode"));
+    piece(ioc, "last\n");
+    ioc.until("REC", "last").await;
+    sent(ioc, "I I I");
 }
 
 #[test]
@@ -293,9 +308,13 @@ fn is_sent_between_lines_without_a_pause() {
 
 /// The line has the timer first, and the `@init` its own time behind it.
 fn is_sent_behind_a_break(times: &str) {
-    is_sent_at_the_next(LISTENS, times, LONG, |ioc| {
+    let protocol = "in \"%s\"; @init { out \"I\"; }";
+    with_ioc(LISTENS, times, protocol, async |ioc| {
+        let begun = is_put_off(ioc);
         piece(ioc, "4");
         std::thread::sleep(Duration::from_millis(200)); // not-a-wait: the silence the line breaks off in
+        in_the_pause(begun);
+        is_sent_once(ioc, begun, LONG).await;
     });
 }
 
@@ -666,7 +685,10 @@ fn polls_at_its_pace_meanwhile() {
         ioc.until("REC", "6").await;
         let reads = ioc.reads.load(Ordering::Relaxed) - before;
         let polls = (begun.elapsed().as_millis() / POLL.as_millis()) as usize + 1;
-        assert!(reads <= 3 + 2 * polls, "{reads} reads in {polls} polls");
+        // a poll ends with a read of nothing and the look at the silence; the
+        // `@init` reads before its output, and its end begins a poll
+        let most = 3 + 2 * polls + 2;
+        assert!(reads <= most, "{reads} reads in {polls} polls");
     });
 }
 
@@ -981,7 +1003,7 @@ fn takes_a_line_of_its_own_that_came_before_it() {
         sent(ioc, "I PPAUSE|HELLO J J");
         piece(ioc, "5\n");
         ioc.until("REC", "5").await;
-        assert_eq!(ioc.get("REC.SEVR"), "0");
+        ioc.until("REC.SEVR", "0").await;
     });
 }
 
@@ -1030,12 +1052,14 @@ fn is_sent_behind_a_read_in_its_pause_that_finds_no_device() {
     }
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(PASSIVE, SELDOM, protocol, async |ioc| {
-        is_put_off(ioc);
+        let begun = is_put_off(ioc);
         let data = b"QGONE".to_vec();
         asks(ioc, RequestOp::OctetWrite { data });
         ioc.db_put("REC", "SCAN", "I/O Intr");
         ioc.until("REC.SEVR", "3").await;
-        assert_eq!(wire(ioc), "I I QGONE");
+        let seen = wire(ioc);
+        in_the_pause(begun);
+        assert_eq!(seen, "I I QGONE");
         sent(ioc, "I I QGONEI");
         piece(ioc, "4\n");
         ioc.until("REC", "4").await;

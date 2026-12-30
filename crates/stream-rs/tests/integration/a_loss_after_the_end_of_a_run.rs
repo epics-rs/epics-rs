@@ -322,7 +322,9 @@ fn a_loss_before_the_init_handlers_output() {
             });
         });
         wait_until("the second @init", || written() == 2);
-        ioc.until("REC.SEVR", "3").await;
+        // what comes before all that was kept is read is lost too
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.SEVR"), "3");
         takes(&ioc, "8").await;
         takes(&ioc, "9").await;
     });

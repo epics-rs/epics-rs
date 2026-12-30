@@ -942,8 +942,8 @@ impl Inner {
     ) -> Result<(), AsynError> {
         let bound = self.bound.get().expect("a live interface is bound");
         let mut state = self.state.lock();
-        if !action.polls() {
-            self.tell_first(&mut state);
+        if !action.polls() && self.tell_first(&mut state).is_none() {
+            return Ok(());
         }
         let failed = state.look == Look::Failed && action == IoAction::AsyncRead && !state.gpib;
         let wait = state.open(action);
@@ -976,8 +976,10 @@ impl Inner {
     }
 
     /// Before the port has a request of the client's own: the `@init` of a
-    /// connection still held goes first. Whether one was.
-    fn tell_first(self: &Arc<Self>, state: &mut MutexGuard<'_, State>) -> bool {
+    /// connection still held goes first. Whether one was; `None` when that
+    /// ended the run that asks.
+    fn tell_first(self: &Arc<Self>, state: &mut MutexGuard<'_, State>) -> Option<bool> {
+        let run = state.run;
         let held = state.holds_input() && state.news != News::Told;
         if matches!(state.news, News::Come | News::Held) {
             state.told = None;
@@ -987,7 +989,7 @@ impl Inner {
                 })
             });
         }
-        held
+        (state.run == run).then_some(held)
     }
 
     /// `pasynManager->queueRequest(pasynUser, priority, timeout)`; a zero
@@ -2445,7 +2447,9 @@ impl Inner {
         {
             let mut state = self.state.lock();
             // what came before the `@init` is no answer to a run it goes before
-            let held = self.tell_first(&mut state);
+            let Some(held) = self.tell_first(&mut state) else {
+                return true;
+            };
             if held || state.received_event & mask == 0 {
                 state.event_mask = mask;
                 state.open(IoAction::ReceiveEvent);

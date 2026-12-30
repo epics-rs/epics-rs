@@ -465,6 +465,58 @@ fn goes_before_an_output_behind_an_early_event() {
     });
 }
 
+/// `init` meets a second connection behind its `wait` and begins anew, for
+/// which `comes` is; the device has had `all` then.
+fn begins_anew(init: &str, all: &str, comes: fn(&Ioc)) {
+    let protocol = "in \"%s\"; @init { out \"I\"; }";
+    with_ioc(LISTENS, SELDOM, protocol, async |ioc| {
+        sent(ioc, "I");
+        let waits = || ioc.report("REC", "active command=wait ");
+        let next = format!("Terminator = LF; {SELDOM} p {{ in \"%s\"; @init {{ {init} }} }}");
+        let reload = ioc.reload("REC", &next, "active command=wait ");
+        // not-a-wait: the first of them is no part of the scene
+        std::thread::sleep(Duration::from_millis(600));
+        comes(ioc);
+        reload.output();
+        wait_until("its end", || ioc.report("REC", "active command=in "));
+        let debug = Debug::on();
+        stream_rs::error::set_stream_debug(2);
+        let begun = || debug.count("startMode=StartInit");
+        // the device is back before the record hears of the loss
+        let connects = || ioc.while_held("REC", || ioc.driver(reconnect));
+        let before = Instant::now();
+        connects();
+        wait_until("its wait", || begun() == 1 && waits());
+        connects();
+        let late = before.elapsed() >= Duration::from_millis(500);
+        assert!(!late, "{}", crate::common::TOO_LATE);
+        wait_until("the next", || begun() == 2);
+        // not-a-wait: the one that was lost goes on until its request
+        std::thread::sleep(Duration::from_millis(100));
+        comes(ioc);
+        sent(ioc, all);
+        assert_eq!(begun(), 2);
+    });
+}
+
+#[test]
+fn begins_anew_at_its_event() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "wait 500; event(4) 100000; out \"J\";";
+    begins_anew(init, "I J J", |ioc| notifies(ioc, 4));
+}
+
+#[test]
+fn begins_anew_at_its_disconnect() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "wait 500; disconnect; connect 100000; out \"J\";";
+    begins_anew(init, "I J J", |_| {});
+}
+
 /// The line came on the connection whose `@init` is held.
 #[test]
 fn goes_before_an_output_behind_a_line() {

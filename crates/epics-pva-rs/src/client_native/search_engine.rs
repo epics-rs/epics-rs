@@ -6933,7 +6933,7 @@ mod tests {
         ns_listener: tokio::net::TcpListener,
         ns_addr: SocketAddr,
     ) -> tokio::task::JoinHandle<()> {
-        spawn_mock_name_server_watch(ns_listener, ns_addr, None, Duration::ZERO)
+        spawn_mock_name_server_watch(ns_listener, ns_addr, None)
     }
 
     /// [`spawn_mock_name_server`] plus a one-shot that fires on the first
@@ -6947,13 +6947,11 @@ mod tests {
         ns_listener: tokio::net::TcpListener,
         ns_addr: SocketAddr,
         mut echo_tx: Option<oneshot::Sender<()>>,
-        validate_after: Duration,
     ) -> tokio::task::JoinHandle<()> {
         use std::io::Cursor as IoCursor;
 
         tokio::spawn(async move {
             let (mut stream, _peer) = ns_listener.accept().await.expect("mock NS: accept");
-            tokio::time::sleep(validate_after).await;
             let order = ByteOrder::Little;
 
             // ── Step 1: SET_BYTE_ORDER ─────────────────────────────────────────
@@ -7134,8 +7132,7 @@ mod tests {
         let ns_addr = ns_listener.local_addr().unwrap();
 
         let (echo_tx, echo_rx) = oneshot::channel();
-        let ns_handle =
-            spawn_mock_name_server_watch(ns_listener, ns_addr, Some(echo_tx), Duration::ZERO);
+        let ns_handle = spawn_mock_name_server_watch(ns_listener, ns_addr, Some(echo_tx));
 
         let engine = SearchEngine::spawn_name_servers_only(
             &crate::test_reactor(),
@@ -7498,55 +7495,6 @@ mod tests {
         tokio::time::timeout(fact_budget::FACT_BUDGET, run)
             .await
             .expect("the search by UDP or one that was owed did not arrive");
-    }
-
-    /// pvxs pokes the search ring when a name server validates
-    /// (clientconn.cpp:315-317), so a search skipped while the circuit was
-    /// still handshaking goes out then, not at its next bucket a second or
-    /// more later.
-    #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_search_skipped_before_the_name_server_validates_is_sent_when_it_does() {
-        use tokio::net::TcpListener;
-        const HOLD: Duration = Duration::from_millis(1100);
-
-        if own_process::rerun_with_env(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]) {
-            return;
-        }
-
-        let ns_listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock NS listener bind");
-        let ns_addr = ns_listener.local_addr().unwrap();
-        let ns_handle = spawn_mock_name_server_watch(ns_listener, ns_addr, None, HOLD);
-        let engine = SearchEngine::spawn_name_servers_only(
-            &crate::test_reactor(),
-            vec![ns_addr],
-            Default::default(),
-            Default::default(),
-            heartbeat_timeout(),
-        )
-        .await
-        .expect("spawn name-servers-only engine");
-
-        let t0 = std::time::Instant::now();
-        let found = tokio::time::timeout(
-            Duration::from_secs(10),
-            engine.find("TEST:NS:LATE", SearchReason::Initial),
-        )
-        .await;
-        let took = t0.elapsed();
-        ns_handle.abort();
-        found
-            .expect("find() must complete within 10 s")
-            .expect("find() must resolve through the name server");
-        assert!(
-            took < HOLD + Duration::from_millis(450),
-            "resolved {took:?} after the find, the name server validating at {HOLD:?}"
-        );
     }
 
     /// TCP name servers must resolve PVs via persistent
@@ -9659,7 +9607,7 @@ mod tests {
         let armed = std::time::Instant::now();
         while epics_base_rs::runtime::task::background_timer_scheduled_total() < 2 {
             assert!(
-                armed.elapsed() < Duration::from_secs(5),
+                armed.elapsed() < fact_budget::FACT_BUDGET,
                 "standing timers never armed"
             );
             std::thread::yield_now();

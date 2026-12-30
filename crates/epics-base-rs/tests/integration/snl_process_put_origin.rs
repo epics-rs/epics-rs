@@ -14,6 +14,8 @@
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::{DbChannel, DbSubscription};
 use epics_base_rs::server::records::ao::AoRecord;
+use epics_base_rs::server::records::stringout::StringoutRecord;
+use epics_base_rs::types::EpicsValue;
 
 const WRITER: u64 = 4242;
 
@@ -84,4 +86,33 @@ async fn originless_process_put_reaches_a_filtered_subscription() {
         .try_recv_event()
         .expect("an origin-0 put must not be filtered");
     assert_eq!(ev.value().as_value().cloned().unwrap().to_f64(), Some(1.5));
+}
+
+/// A string's posts share one waiting entry. The writer's own subscription
+/// skips it only where every post it holds is the writer's.
+#[epics_macros_rs::epics_test]
+async fn a_waiting_string_event_with_another_writers_put_is_seen() {
+    let db = PvDatabase::new();
+    db.add_record("TEXT", Box::new(StringoutRecord::new("")))
+        .await
+        .unwrap();
+    let mut own = DbSubscription::subscribe_filtered(&db, "TEXT.VAL", WRITER)
+        .await
+        .expect("VAL is a served field");
+    let mine = DbChannel::with_origin(&db, "TEXT.VAL", WRITER);
+    let theirs = DbChannel::with_origin(&db, "TEXT.VAL", WRITER + 1);
+
+    for (n, writers) in [[&mine, &theirs], [&theirs, &mine]].iter().enumerate() {
+        for (at, writer) in writers.iter().enumerate() {
+            let text = format!("{n} {at}");
+            writer.put_string_process(&text).await.unwrap();
+        }
+        let seen = own.try_recv_snapshot().expect("the other writer's put");
+        let last = EpicsValue::String(format!("{n} 1").into());
+        assert_eq!(seen.unwrap().value, last);
+    }
+    for text in ["a", "b"] {
+        mine.put_string_process(text).await.unwrap();
+    }
+    assert!(own.try_recv_event().is_err(), "both puts are its own");
 }

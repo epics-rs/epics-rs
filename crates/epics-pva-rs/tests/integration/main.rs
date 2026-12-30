@@ -61,6 +61,7 @@ mod a_typed_value_put_leaves_absent_members_alone;
 mod a_unicast_search_is_answered_while_a_client_holds_the_port;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
 mod a_value_off_its_type_ends_only_its_op;
+mod a_value_sync_held_goes_out_as_it_was_posted;
 mod a_waiting_source_holds_only_its_own_channel;
 mod an_any_is_sent_as_its_declared_type;
 mod an_earlier_puts_reply_is_awaited_first;

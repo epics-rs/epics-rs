@@ -105,7 +105,7 @@ impl SscanRecord {
             if o == ACQM || o == ACQT || pv_field {
                 return false;
             }
-            if self.faze > faze::BEFORE_SCAN_WAIT && self.faze < faze::AFTER_SCAN_DO {
+            if self.takes_points() {
                 return match o {
                     // C reads CMND before the put lands: the value it tests
                     // is the previous command.
@@ -156,6 +156,7 @@ impl SscanRecord {
                 if self.paus != self.lpau {
                     if self.paus == 0 {
                         self.set_smsg("Scan pause rescinded");
+                        self.refusals_begin();
                         self.ask_refused(INPUTS);
                         self.say_refused();
                         if !self.any_callbacks() {
@@ -237,6 +238,7 @@ impl SscanRecord {
     /// The `EXSC` case of `special`.
     fn exsc_written(&mut self, own: OwnFrame<'_>) -> bool {
         if self.exsc == 0 {
+            self.losses = None;
             if self.xsc != 0 {
                 self.xsc = 0;
                 self.post(XSC);
@@ -309,6 +311,7 @@ impl SscanRecord {
         }
         self.xsc = 1;
         self.post(XSC);
+        self.watch_links();
         self.check_connections();
         let connecting = self.bad_output || self.bad_input;
         if connecting || self.awaited_position().is_some() {
@@ -827,7 +830,7 @@ impl SscanRecord {
 
     /// Positioner `i`'s drive value at point `j` (`checkScanLimits`,
     /// `previewScan`).
-    fn planned_position(&self, i: usize, j: usize) -> Option<f64> {
+    pub(super) fn planned_position(&self, i: usize, j: usize) -> Option<f64> {
         let q = &self.pos[i];
         match q.sm {
             SM_LINEAR => {

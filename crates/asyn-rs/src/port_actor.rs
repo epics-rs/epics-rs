@@ -6216,7 +6216,7 @@ mod tests {
             .collect();
         let start = Instant::now();
         while connect_calls.load(Ordering::SeqCst) == registered {
-            assert!(start.elapsed() < Duration::from_secs(5), "no attempt");
+            assert!(start.elapsed() < fact_budget::FACT_BUDGET, "no attempt");
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -7938,7 +7938,7 @@ mod tests {
         let started = Instant::now();
         while RETRY_TIMERS_ARMED.load(Ordering::SeqCst) == 0 {
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < fact_budget::FACT_BUDGET,
                 "the retry timer never armed"
             );
             std::thread::yield_now();
@@ -7974,7 +7974,7 @@ mod tests {
         let started = Instant::now();
         while calls.load(Ordering::SeqCst) < 4 {
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < fact_budget::FACT_BUDGET,
                 "the retry timer stopped"
             );
             std::thread::sleep(Duration::from_millis(1));
@@ -8005,7 +8005,7 @@ mod tests {
         let started = Instant::now();
         while !up.load(Ordering::SeqCst) {
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < fact_budget::FACT_BUDGET,
                 "the retry never connected"
             );
             std::thread::sleep(Duration::from_millis(1));

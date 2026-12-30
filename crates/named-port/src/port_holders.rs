@@ -283,8 +283,9 @@ mod tests {
     /// inode; a closed one is gone.
     #[test]
     fn a_port_lists_its_own_sockets_once() {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = a.local_addr().unwrap().port();
+        let lease = crate::HeldPort::udp();
+        let port = lease.port;
+        let a = UdpSocket::bind(("127.0.0.1", port)).unwrap();
         let b = UdpSocket::bind(("127.0.0.2", port)).unwrap();
         let inodes = [inode_of(&a), inode_of(&b)];
         let got = own(&udp_holders(port).unwrap(), &inodes);
@@ -316,8 +317,9 @@ mod tests {
     /// once each, every time.
     #[test]
     fn a_held_pair_reads_as_two_under_socket_churn() {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = a.local_addr().unwrap().port();
+        let lease = crate::HeldPort::udp();
+        let port = lease.port;
+        let a = UdpSocket::bind(("127.0.0.1", port)).unwrap();
         let b = UdpSocket::bind(("127.0.0.2", port)).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let churn: Vec<_> = (0..4)

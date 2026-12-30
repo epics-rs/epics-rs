@@ -170,14 +170,21 @@ impl Client {
 
     /// The next message, as its command and its body.
     pub(super) fn next(&mut self) -> (u8, Vec<u8>) {
+        self.next_with(|_| ())
+    }
+
+    /// [`Self::next`], told ahead of each read how many bytes it takes.
+    pub(super) fn next_with(&mut self, reads: impl Fn(usize)) -> (u8, Vec<u8>) {
         loop {
             let mut head = [0u8; PvaHeader::SIZE];
+            reads(head.len());
             self.stream.read_exact(&mut head).expect("a reply's header");
             let head = PvaHeader::decode(&mut Cursor::new(&head[..])).expect("header");
             if head.flags.is_control() {
                 continue;
             }
             let mut body = vec![0u8; head.payload_length as usize];
+            reads(body.len());
             self.stream.read_exact(&mut body).expect("a reply's body");
             return (head.command, body);
         }

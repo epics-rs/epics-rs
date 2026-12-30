@@ -220,3 +220,37 @@ async fn a_db_subscription_reads_a_queued_reference_live() {
     assert_eq!(got.value, EpicsValue::String(STRINGS[2].into()));
     assert!(sub.try_recv_snapshot().is_err(), "and only one");
 }
+
+/// The one entry a slow reader finds has the alarm, the message and the time
+/// of the record's last post beside its last value: a MAJOR that is over is
+/// not shown, one that has come is.
+#[epics_macros_rs::epics_test]
+async fn a_waiting_reference_has_the_alarm_of_its_value() {
+    const DB: &str = r#"
+        record(ai, "SRC") { field(HIHI, "8") field(HHSV, "MAJOR") }
+        record(stringin, "TEXT") { field(INP, "SRC NPP MSS") }
+        record(waveform, "WAVE") { field(INP, "SRC NPP MSS") field(FTVL, "DOUBLE") field(NELM, "4") }
+    "#;
+    let builder = epics_base_rs::server::ioc_builder::IocBuilder::new();
+    let builder = builder.db_string(DB, &Default::default()).unwrap();
+    let (db, _) = builder.build().await.unwrap();
+    for rec in ["TEXT", "WAVE"] {
+        let mut sub = DbSubscription::subscribe(&db, rec).await.unwrap();
+        for posts in [[9.0, 2.0], [3.0, 10.0], [11.0, 12.0]] {
+            for value in posts {
+                db.put_pv("SRC", EpicsValue::Double(value)).await.unwrap();
+                process(&db, "SRC").await;
+                process(&db, rec).await;
+            }
+            let got = sub.try_recv_snapshot().expect("one entry queued").unwrap();
+            assert!(sub.try_recv_snapshot().is_err(), "and only one");
+            let of_now = db.get_record(rec).unwrap();
+            let of_now = of_now.read().snapshot_for_field("VAL").unwrap();
+            assert_eq!(got.value, of_now.value, "{rec} {posts:?}");
+            assert_eq!(got.alarm.severity, if posts[1] > 8.0 { 2 } else { 0 });
+            assert_eq!(got.alarm.severity, of_now.alarm.severity, "{rec} {posts:?}");
+            assert_eq!(got.alarm.status, of_now.alarm.status, "{rec} {posts:?}");
+            assert_eq!(got.timestamp, of_now.timestamp, "{rec} {posts:?}");
+        }
+    }
+}

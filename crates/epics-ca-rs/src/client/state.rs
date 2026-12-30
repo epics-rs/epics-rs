@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -204,6 +205,8 @@ pub(crate) struct ChannelInner {
     pub access_rights: AccessRights,
     /// Connection event broadcaster
     pub conn_tx: ConnEvents,
+    /// How many connects it has announced.
+    pub connections: u64,
     /// When the last successful connection was established
     pub last_connected_at: Option<Instant>,
 }
@@ -241,7 +244,9 @@ impl ChannelInner {
         snapshots: &ChannelSnapshots,
         fresh: Option<ChannelSnapshotPublic>,
     ) {
-        if let Some(snap) = fresh {
+        self.connections += 1;
+        if let Some(mut snap) = fresh {
+            snap.connection = NonZeroU64::new(self.connections);
             snapshots.insert(self.cid, snap);
         }
         self.publish(snapshots, Some(self.access_rights));
@@ -256,6 +261,7 @@ impl ChannelInner {
         if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
                 snap.state = self.state();
+                snap.connection = NonZeroU64::new(self.connections);
                 if let Some(rights) = rights {
                     snap.access_rights = rights;
                 }
@@ -380,6 +386,9 @@ pub(crate) struct ConnState {
     count: u32,
     /// The rights the last connect was announced with.
     connected_with: (bool, bool),
+    /// How often the read right went since that connect, and the write right
+    /// the last time left.
+    read_lost: (u32, bool),
 }
 
 impl ConnState {
@@ -388,6 +397,7 @@ impl ConnState {
         native: None,
         count: 0,
         connected_with: (true, true),
+        read_lost: (0, false),
     };
 
     /// The native type and element count of the connection this state
@@ -414,6 +424,9 @@ impl ConnState {
             }
             Announce::Disconnected => {}
             Announce::Rights(AccessRights { read, write }) => {
+                if self.fold.connected && self.fold.read && !read {
+                    self.read_lost = (self.read_lost.0.wrapping_add(1), write);
+                }
                 self.fold = self
                     .fold
                     .after(&ConnectionEvent::AccessRightsChanged { read, write });
@@ -432,6 +445,7 @@ impl ConnState {
         self.fold.write = rights.write;
         self.fold.connected = true;
         self.connected_with = (rights.read, rights.write);
+        self.read_lost = Self::INITIAL.read_lost;
         self.native = native;
         self.count = count;
         self
@@ -440,8 +454,11 @@ impl ConnState {
     /// The fewest events that take a receiver from this state to `target`,
     /// every outage between them once: a connection that came and went in
     /// between is sent as a connect with the rights and type of the last
-    /// one announced. A disconnect announced while not connected changes
-    /// nothing and sends nothing.
+    /// one announced. A read right that went and came back is sent as gone
+    /// and back, however often it did: `read_lost` moved with it
+    /// ([`super::callbacks::ChannelLane::read_lost`]), and what waits for the
+    /// return hears of it here alone. A disconnect announced while not
+    /// connected changes nothing and sends nothing.
     pub(crate) fn events_to(self, target: Self) -> Vec<ConnectionEvent> {
         let mut path = Path {
             at: self,
@@ -461,6 +478,10 @@ impl ConnState {
             path.connect(target);
         }
         let (read, write) = (target.fold.read, target.fold.write);
+        if path.at.fold.read && read && path.at.read_lost != target.read_lost {
+            let (_, write) = target.read_lost;
+            path.send(ConnectionEvent::AccessRightsChanged { read: false, write });
+        }
         if (path.at.fold.read, path.at.fold.write) != (read, write) {
             path.send(ConnectionEvent::AccessRightsChanged { read, write });
         }
@@ -483,6 +504,7 @@ impl Path {
     /// decoders on (`nciu.cpp:145-158`).
     fn connect(&mut self, target: ConnState) {
         let (read, write) = target.connected_with;
+        self.at.read_lost = ConnState::INITIAL.read_lost;
         self.send(ConnectionEvent::AccessRightsChanged { read, write });
         self.send(ConnectionEvent::Connected);
         if let (Some(previous), Some(current)) = (self.at.native, target.native)
@@ -616,6 +638,10 @@ mod conn_fold_tests {
         read: false,
         write: false,
     };
+    const READ: AccessRights = AccessRights {
+        read: true,
+        write: false,
+    };
     const ALL: AccessRights = AccessRights {
         read: true,
         write: true,
@@ -740,7 +766,57 @@ mod conn_fold_tests {
         assert_eq!(down.after(Announce::Rights(NONE)), down);
     }
 
-    /// A disconnect announced while not connected, and anything that
+    /// A read right lost and back since the last events is sent as one loss
+    /// and one return, however often it went: what the channel read behind a
+    /// loss has its place there, and a receiver is told of both.
+    #[test]
+    fn a_read_right_lost_and_back_is_sent() {
+        let rights = |read, write| ConnectionEvent::AccessRightsChanged { read, write };
+        let turns = |state: ConnState, turns| {
+            (0..turns).fold(state, |state, _| {
+                state
+                    .after(Announce::Rights(NONE))
+                    .after(Announce::Rights(ALL))
+            })
+        };
+        let native = Some(DbFieldType::Double);
+        let connected = ConnState::INITIAL.connected(ALL, native, 1);
+        let lost = connected.after(Announce::Rights(NONE));
+        let told = [rights(false, false), rights(true, true)];
+        assert_eq!(connected.events_to(turns(connected, 1)), told);
+        assert_eq!(connected.events_to(turns(connected, 3)), told);
+        assert_eq!(lost.events_to(turns(lost, 3)), told[1..]);
+        assert_eq!(
+            connected.events_to(turns(connected, 1).after(Announce::Rights(NONE))),
+            [rights(false, false)]
+        );
+
+        let again = connected
+            .after(Announce::Disconnected)
+            .connected(ALL, native, 1);
+        let outage = connected.events_to(again);
+        assert_eq!(
+            connected.events_to(
+                turns(connected, 1)
+                    .after(Announce::Disconnected)
+                    .connected(ALL, native, 1)
+            ),
+            outage
+        );
+        assert_eq!(
+            connected.events_to(turns(again, 2)),
+            [outage.as_slice(), &told].concat()
+        );
+        let unreadable = connected
+            .after(Announce::Disconnected)
+            .connected(NONE, native, 1);
+        assert_eq!(
+            connected.events_to(turns(unreadable, 2)),
+            [connected.events_to(unreadable).as_slice(), &told[1..]].concat()
+        );
+    }
+
+    /// A disconnect announced while not connected, and anything else that
     /// returns to the state a receiver holds, sends nothing.
     #[test]
     fn a_state_already_held_sends_nothing() {
@@ -752,7 +828,7 @@ mod conn_fold_tests {
         );
         let connected = initial.connected(ALL, Some(DbFieldType::Double), 1);
         let back = connected
-            .after(Announce::Rights(NONE))
+            .after(Announce::Rights(READ))
             .after(Announce::Rights(ALL));
         assert!(connected.events_to(back).is_empty());
     }
@@ -784,7 +860,25 @@ mod announce_tests {
             server_addr: Some("127.0.0.1:5064".parse().unwrap()),
             access_rights,
             conn_tx,
+            connections: 0,
             last_connected_at: None,
+        }
+    }
+
+    fn snapshot_of(ch: &ChannelInner, state: ChannelState) -> ChannelSnapshotPublic {
+        ChannelSnapshotPublic {
+            sid: ch.sid,
+            native_type: DbFieldType::Double,
+            element_count: 1,
+            server_addr: ch.server_addr.unwrap(),
+            access_rights: GRANTED,
+            state,
+            connection: None,
+            writer: crate::client::types::DirectServerWriter::new(
+                epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+                crate::client::types::CircuitIo::new(),
+            ),
+            server_minor: 13,
         }
     }
 
@@ -806,22 +900,7 @@ mod announce_tests {
         announce: impl FnOnce(&mut ChannelInner, &ChannelSnapshots) + Send + 'static,
     ) -> Seen {
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
-        snapshots.insert(
-            ch.cid,
-            ChannelSnapshotPublic {
-                sid: ch.sid,
-                native_type: DbFieldType::Double,
-                element_count: 1,
-                server_addr: ch.server_addr.unwrap(),
-                access_rights: GRANTED,
-                state: held_state,
-                writer: crate::client::types::DirectServerWriter::new(
-                    epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
-                    crate::client::types::CircuitIo::new(),
-                ),
-                server_minor: 13,
-            },
-        );
+        snapshots.insert(ch.cid, snapshot_of(&ch, held_state));
         let cid = ch.cid;
         let mut rx = ch.conn_tx.view().subscribe();
         let (reply, mut woke) = epics_base_rs::runtime::sync::oneshot::channel();
@@ -931,6 +1010,43 @@ mod announce_tests {
         assert_eq!(seen.after, None);
     }
 
+    /// A connect, also of a circuit that only stopped answering, and also one
+    /// nothing looked at before the next, publishes a number of its own; a
+    /// change of the rights keeps it.
+    #[test]
+    fn each_connect_is_a_connection_of_its_own() {
+        let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        let mut ch = channel(Link::Disconnected, GRANTED);
+        let mut seen = Vec::new();
+        for connects in [vec![false], vec![false, true], vec![true, false, false]] {
+            for recovers in connects {
+                let circuit = CircuitIo::new();
+                ch.link = Link::Unresponsive(Installed::new(DbFieldType::Double, circuit.clone()));
+                let fresh = (!recovers).then(|| {
+                    ch.link = Link::Disconnected;
+                    ch.announce(&snapshots, Announce::Disconnected);
+                    snapshot_of(&ch, ChannelState::Connected)
+                });
+                if recovers {
+                    ch.announce(&snapshots, Announce::Disconnected);
+                }
+                ch.link = Link::connected(DbFieldType::Double, circuit);
+                ch.announce_connected(&snapshots, fresh);
+            }
+            let connection = |snapshots: &ChannelSnapshots| snapshots.get(&1).unwrap().connection;
+            let now = connection(&snapshots);
+            assert!(now.is_some() && !seen.contains(&now), "{now:?} again");
+            let rights = AccessRights {
+                read: true,
+                write: false,
+            };
+            ch.announce(&snapshots, Announce::Rights(rights));
+            assert_eq!(connection(&snapshots), now, "a change of the rights");
+            seen.push(now);
+        }
+        assert_eq!(seen, [1, 3, 6].map(NonZeroU64::new));
+    }
+
     /// Recovery from an unresponsive circuit: a `wait_connected` caller is
     /// woken like any receiver, so it must not return while the snapshot
     /// still reads Unresponsive (and `access_rights()` none).
@@ -980,6 +1096,7 @@ mod announce_tests {
                 server_addr: ch.server_addr.unwrap(),
                 access_rights: AccessRights::from_u32(0),
                 state: ChannelState::Unresponsive,
+                connection: NonZeroU64::new(1),
                 writer: crate::client::types::DirectServerWriter::new(
                     epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
                     crate::client::types::CircuitIo::new(),

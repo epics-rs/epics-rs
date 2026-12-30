@@ -9,11 +9,13 @@
 //!
 //! The scan logic is split as C's file is: `scan` (process and the scan
 //! state machine), `special` (field-write handling and the linear-scan
-//! parameter algebra) and `links` (the `recDynLink` callbacks).
+//! parameter algebra) and `links` (the `recDynLink` callbacks). `losses` is
+//! the port's own: what a running scan does about a lost link.
 
 #[cfg(test)]
 mod delay_tests;
 mod links;
+mod losses;
 mod scan;
 mod special;
 
@@ -37,6 +39,7 @@ use super::dbd_generated::{
     MENU_SSCAN_DSTATE, MENU_SSCAN_FAZE, MENU_SSCAN_PASM, SSCAN_DBADDR, SSCAN_FIELDS, SSCAN_NOACCESS,
 };
 use crate::rec_dyn_link::{Metadata, RecDynLink};
+use losses::{Loss, Step};
 
 /// C `#define VERSION 5.53`, stored into VERS by `init_record` pass 0.
 const VERSION: f64 = 5.53;
@@ -163,6 +166,8 @@ pub(crate) enum After {
 /// What the scan's one timer runs for.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Timer {
+    /// The end of the wait for a lost link.
+    Link,
     /// The end of the wait for a positioner's value.
     Position,
     /// `RDLY`, after a pause.
@@ -531,6 +536,9 @@ pub(crate) struct LinkPvt {
     /// C's `PV_OK` of the PV by this index, which a right taken away leaves
     /// standing: see [`SscanRecord::in_use`].
     pub in_use: bool,
+    /// Its gets were refused for as long as a scan waits, and none has been
+    /// answered since.
+    pub given_up: bool,
     /// When the search callback last found the link, since that connected.
     pub announced_at: Option<Instant>,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
@@ -555,6 +563,7 @@ pub(crate) enum UserGet {
     Refused {
         n: usize,
         asked: bool,
+        since: Instant,
     },
     Answered(usize),
 }
@@ -743,6 +752,12 @@ pub struct SscanRecord {
     pub(crate) settling: Option<After>,
     /// Set while `dly` is armed or its expiry is on its way.
     pub(crate) timer: Option<Timer>,
+    /// The links the scan has lost; `None` while none would be waited for.
+    pub(crate) losses: Option<Vec<Loss>>,
+    /// The step last taken anew, with its point, and how often.
+    pub(crate) retaken: Option<((Option<Step>, i32), u8)>,
+    /// What `SMSG` says once a scan that a lost link ended is over.
+    pub(crate) ended: Option<String>,
     pub(crate) num_pos_cb: i16,
     pub(crate) num_trig_cb: i16,
     pub(crate) num_aread_cb: i16,
@@ -863,6 +878,9 @@ impl Default for SscanRecord {
             puts_due: false,
             settling: None,
             timer: None,
+            losses: None,
+            retaken: None,
+            ended: None,
             num_pos_cb: 0,
             num_trig_cb: 0,
             num_aread_cb: 0,

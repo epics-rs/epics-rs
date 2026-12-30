@@ -199,6 +199,12 @@ filter = """
 """
 success-output = 'immediate'
 
+# macOS once refused an option on this one's connection, as after a reset; how
+# the connection ended, a passing test shows nowhere else.
+[[profile.ci.overrides]]
+filter = 'package(epics-libcom-rs) and test(=runtime::log_client::tests::a_closed_stderr_neither_poisons_the_client_nor_aborts_the_exit)'
+success-output = 'immediate'
+
 # Test groups — cap per-group parallelism to match the resource the
 # group contends on (network ports, env vars, tempfiles).
 #

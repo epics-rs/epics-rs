@@ -4,9 +4,10 @@
 //! The tests of every lib, bin and test target start on [`LOOPBACK`]: a
 //! `#[ctor::ctor]` in its root calls [`install_loopback_env`] before `main`,
 //! so no test reads the shell's EPICS network settings or broadcasts to the
-//! LAN by default. Doctests have no hook, since rustdoc builds them without
-//! `cfg(test)`. A test that needs other values gets them in a process of its
-//! own, as follows.
+//! LAN by default. The hook also gives each test program a folder of its own
+//! for its temporary files. Doctests have no hook, since rustdoc builds them
+//! without `cfg(test)`. A test that needs other values gets them in a process
+//! of its own, as follows.
 //!
 //! C reads `EPICS_CAS_*` once per IOC process (`rsrv/caservertask.c:491-535`),
 //! and the server here reads them from the process environment too. A test
@@ -53,6 +54,7 @@ use std::thread;
 mod fd;
 #[cfg(unix)]
 pub use fd::{FdCapture, FdRedirect, NoFdLeft};
+mod temp;
 
 /// Set on the child to the name of the one test it runs.
 const CHILD: &str = "OWN_PROCESS_TEST";
@@ -150,12 +152,15 @@ impl Child {
         } else {
             "--nocapture"
         });
+        let temp = temp::Folder::new().expect("a folder for the child's temporary files");
+        self.cmd.env(temp::GIVEN, temp.path());
         let process = between_spawns(|| self.cmd.spawn())
             .unwrap_or_else(|e| panic!("spawn the child for {}: {e}", self.name));
         Running {
             name: self.name,
             process: Some(process),
             marks: self.marks,
+            _temp: temp,
         }
     }
 }
@@ -168,6 +173,7 @@ pub struct Running {
     name: String,
     process: Option<std::process::Child>,
     marks: tempfile::NamedTempFile,
+    _temp: temp::Folder,
 }
 
 impl Running {
@@ -553,13 +559,16 @@ pub const KEPT: [&str; 10] = [
 const INSTALLED: &str = "OWN_PROCESS_LOOPBACK_ENV";
 
 /// Replaces this process's `EPICS_*` variables but [`KEPT`] with
-/// [`LOOPBACK`], unless the process that started it already did.
+/// [`LOOPBACK`], unless the process that started it already did, and has
+/// `tempfile` make this process's files in a folder of its own.
 ///
 /// # Safety
 ///
 /// No other thread may exist: call it from a `#[ctor::ctor]`, which runs
 /// before `main`.
 pub unsafe fn install_loopback_env() {
+    // SAFETY: the caller's.
+    unsafe { temp::draw_in_own_dir() };
     if std::env::var_os(INSTALLED).is_some() {
         return;
     }

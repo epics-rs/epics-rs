@@ -617,9 +617,8 @@ impl Putter {
 /// (two that put on each other stop in C as well), and two clients on all,
 /// each with a param of its own that must follow its puts one by one. Files
 /// are opened in the order they were named.
-#[test]
-fn random_trees_of_file_ports_come_to_rest() {
-    for seed in 0..100 {
+fn come_to_rest(seeds: std::ops::Range<u64>) {
+    for seed in seeds {
         let mut dice = Dice(seed);
         let count = 3 + dice.below(3);
         let ports: Vec<_> = (0..count)
@@ -706,5 +705,36 @@ fn random_trees_of_file_ports_come_to_rest() {
                 "seed {seed}, port {i}: {opened:?}"
             );
         }
+    }
+}
+
+/// In parts: a loaded machine takes over a second for a tree, and nextest
+/// ends a test at 120 s.
+mod random_trees_of_file_ports_come_to_rest {
+    use super::come_to_rest;
+
+    #[test]
+    fn seeds_from_0() {
+        come_to_rest(0..20);
+    }
+
+    #[test]
+    fn seeds_from_20() {
+        come_to_rest(20..40);
+    }
+
+    #[test]
+    fn seeds_from_40() {
+        come_to_rest(40..60);
+    }
+
+    #[test]
+    fn seeds_from_60() {
+        come_to_rest(60..80);
+    }
+
+    #[test]
+    fn seeds_from_80() {
+        come_to_rest(80..100);
     }
 }

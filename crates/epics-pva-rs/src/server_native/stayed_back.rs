@@ -17,7 +17,8 @@ use tokio::sync::mpsc;
 use super::blocking::tests::isolated_config;
 use super::crossed_exec::op;
 use super::generated_orders::any_of;
-use super::read_race::{Client, driven_with_buffers, op_reply};
+use super::held_write::Hold;
+use super::read_race::{Client, driven_with, op_reply};
 use crate::codec::PvaCodec;
 use crate::proto::{BitSet, ByteOrder, Command};
 use crate::pv_request::{PvRequestBuilder, build_pv_request_fields, build_pv_request_pipeline};
@@ -37,7 +38,7 @@ use crate::test_alloc::large;
 
 const LE: ByteOrder = ByteOrder::Little;
 /// The PVs of one large update and of `TICKS` small ones, which together may go
-/// ahead of an answer and are more than one write and the sockets take.
+/// ahead of an answer.
 const FRAME: &str = "frame";
 const TICK: &str = "tick";
 const TICKS: u32 = 10;
@@ -47,12 +48,17 @@ const IMAGES: [&str; 4] = ["ring", "raw ring", "stream", "raw stream"];
 const QUEUE: usize = 4;
 /// Those of them whose updates the server encodes.
 const DECODED: [&str; 2] = ["ring", "stream"];
-/// The ioids: of the monitors of `FRAME`, the image and `TICK`, and of the RPC.
-const IOIDS: [u32; 4] = [1, 2, 3, 4];
+/// The ioids: of the monitors of `FRAME`, the image and `TICK`, and of the RPCs.
+/// An op with an answer in the line may run no other.
+const IOIDS: [u32; 3] = [1, 2, 3];
 const IMAGE: u32 = IOIDS[1];
-const CALL: u32 = IOIDS[3];
-/// The rounds of a test in which the image stayed back.
-const STAYS: usize = 3;
+const FILLS: [u32; 2] = [4, 5];
+const CALL: u32 = 6;
+const LATER: u32 = 7;
+/// The bytes of an answer: enough for a pass of the writer, which else encodes
+/// the image with it.
+const ANSWER: usize = 256 << 10;
+const ROUNDS: u32 = 3;
 
 fn desc() -> FieldDesc {
     let fields = vec![
@@ -165,7 +171,7 @@ impl ChannelSource for Images {
         _: ChannelContext,
     ) -> Result<RpcReply, OpError> {
         let _ = self.served.send(());
-        Ok(RpcReply::Value(desc(), image(8, 0.0)))
+        Ok(RpcReply::Value(desc(), image(ANSWER, 0.0)))
     }
 }
 
@@ -253,10 +259,11 @@ enum Got {
     Answer,
 }
 
-/// A client that takes few bytes it has not read, with a monitor of `FRAME`, one
-/// of an image and one of `TICK`, each past its first value.
+/// A client whose server writes what it reads and no more, with a monitor of
+/// `FRAME`, one of an image and one of `TICK`, each past its first value.
 struct Viewer {
     client: Client,
+    hold: Option<Hold>,
     image: &'static str,
     sids: [u32; 3],
     types: TypeCache,
@@ -264,7 +271,7 @@ struct Viewer {
 
 impl Viewer {
     fn open(addr: SocketAddr, image: &'static str, asks: Asks) -> Self {
-        let (mut client, codec) = (Client::connect_small(addr), PvaCodec::new());
+        let (mut client, codec) = (Client::connect(addr), PvaCodec::new());
         let sids = [(2, FRAME), (3, image), (4, TICK)].map(|(cid, pv)| client.create(cid, pv));
         let fields = ["value", "any", "still"];
         let req = build_pv_request_fields(&fields, false);
@@ -286,13 +293,16 @@ impl Viewer {
             let init = op_reply(&client.reply(Command::Monitor));
             assert_eq!(init, (ioid, 0x08, true));
         }
-        client.send(&op(Command::Rpc, client.sid, CALL, 0x08, &[&req]));
-        assert_eq!(op_reply(&client.reply(Command::Rpc)), (CALL, 0x08, true));
+        for call in FILLS.into_iter().chain([CALL, LATER]) {
+            client.send(&op(Command::Rpc, client.sid, call, 0x08, &[&req]));
+            assert_eq!(op_reply(&client.reply(Command::Rpc)), (call, 0x08, true));
+        }
         for (ioid, sid) in IOIDS.into_iter().zip(sids) {
             client.send(&codec.build_monitor_start(sid, ioid));
         }
         let mut viewer = Viewer {
             client,
+            hold: None,
             image,
             sids,
             types: TypeCache::default(),
@@ -303,16 +313,23 @@ impl Viewer {
             _ => 0,
         });
         assert_eq!(firsts, [1, 2, 3].map(|ioid| Got::Update(ioid, 0.0)));
+        let addr = viewer.client.stream.local_addr().expect("local addr");
+        viewer.hold = Some(Hold::new(addr));
         viewer
     }
 
-    /// The next message, and its body.
+    /// The next message but an answer of `FILLS`, and its body.
     fn next(&mut self) -> (Got, Vec<u8>) {
-        let (command, body) = self.client.next();
+        let hold = self.hold.as_ref();
+        let let_go = |bytes| hold.into_iter().for_each(|hold| hold.let_go(bytes));
+        let (command, body) = self.client.next_with(let_go);
         let (ioid, subcmd, ok) = op_reply(&body);
         if command == Command::Rpc.code() {
-            assert_eq!((ioid, subcmd, ok), (CALL, 0, true));
-            return (Got::Answer, body);
+            assert_eq!((subcmd, ok), (0, true));
+            return match FILLS.contains(&ioid) {
+                true => self.next(),
+                false => (Got::Answer, body),
+            };
         }
         if command == Command::DestroyChannel.code() {
             return (Got::Closed, body);
@@ -341,16 +358,21 @@ impl Viewer {
         (Got::Update(ioid, post), body)
     }
 
-    fn call(&mut self) {
+    /// Wait until the server's writer stands behind what has been read.
+    fn wait_for_writer(&self) {
+        self.hold.as_ref().expect("a hold").wait_for_writer();
+    }
+
+    fn call(&mut self, call: u32) {
         let request = build_pv_request_fields(&["value"], false);
         let sid = self.client.sid;
         self.client
-            .send(&op(Command::Rpc, sid, CALL, 0x00, &[&request]));
+            .send(&op(Command::Rpc, sid, call, 0x00, &[&request]));
     }
 
     /// Up to the answer of one more RPC.
     fn rest(&mut self) -> Vec<Got> {
-        self.call();
+        self.call(CALL);
         let mut got = Vec::new();
         while got.last() != Some(&Got::Answer) {
             got.push(self.next().0);
@@ -364,13 +386,10 @@ struct Scene<S> {
     addr: SocketAddr,
     source: Arc<Images>,
     served: std::sync::mpsc::Receiver<()>,
-    deadline: Instant,
 }
 
 impl<S> Scene<S> {
-    fn start(
-        serve: &impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-    ) -> Self {
+    fn start(serve: &impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) -> Self {
         let (tx, served) = std::sync::mpsc::channel();
         let source = Arc::new(Images {
             monitors: Mutex::default(),
@@ -378,21 +397,27 @@ impl<S> Scene<S> {
             gate: AccessGate::open(),
             denies_images: AtomicBool::new(false),
         });
-        // Little is unwritten before a small client is held up.
-        let (server, addr) = serve(source.clone(), isolated_config(), Some(4096));
+        let (server, addr) = serve(source.clone(), isolated_config());
         Scene {
             _server: server,
             addr,
             source,
             served,
-            deadline: deadline_from_now(FACT_BUDGET),
         }
     }
 
+    /// An RPC that has run.
+    fn call(&self, viewer: &mut Viewer, call: u32) {
+        viewer.call(call);
+        self.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+    }
+
     /// An update of `FRAME`, those of the image and the ones of `TICK`, then an RPC
-    /// that has run. The client has read none of them.
+    /// whose answer has them ahead of it. An answer that is being written keeps
+    /// them all in the line.
     fn ask(&self, viewer: &mut Viewer, round: u32, images: &[f64]) {
-        assert!(Instant::now() < self.deadline, "the image never stays back");
+        self.call(viewer, FILLS[0]);
+        viewer.wait_for_writer();
         self.source.post(FRAME, round.into());
         images
             .iter()
@@ -400,15 +425,17 @@ impl<S> Scene<S> {
         for tick in 1..=TICKS {
             self.source.post(TICK, (round * TICKS + tick).into());
         }
-        viewer.call();
-        self.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+        self.call(viewer, CALL);
+        // The answer is in the line once the next request has been read.
+        self.call(viewer, FILLS[1]);
     }
 
     /// The same with `image` alone, up to where the client has read `FRAME` and
-    /// the image has had its turn, while those of `TICK` hold the line up.
+    /// the image has had its turn, while the answers hold the line up.
     fn ask_and_take(&self, viewer: &mut Viewer, round: u32, image: f64) {
         self.ask(viewer, round, &[image]);
         assert_eq!(viewer.next().0, Got::Update(IOIDS[0], round.into()));
+        viewer.wait_for_writer();
         self.source.taken(viewer.image);
     }
 }
@@ -429,21 +456,18 @@ fn images(got: &[Got]) -> (Vec<f64>, bool) {
 }
 
 /// Byte for byte what a client without RPCs gets.
-fn it_is_what_it_was<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
+fn it_is_what_it_was<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     for image in IMAGES {
         let scene = Scene::start(&serve);
         let [mut viewer, mut other] = [0; 2].map(|_| Viewer::open(scene.addr, image, Asks::Every));
-        let (mut round, mut stays) = (0, 0);
-        while stays < STAYS {
-            round += 1;
+        other.hold = None;
+        for round in 1..=ROUNDS {
             scene.ask(&mut viewer, round, &[round.into()]);
             let count = 3 + TICKS as usize;
             let (got, bodies): (Vec<_>, Vec<_>) = (0..count).map(|_| viewer.next()).unzip();
             let (shown, stayed) = images(&got);
             assert_eq!(shown, [f64::from(round)], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            assert!(stayed, "{image}: {got:?}");
             for _ in 1..count {
                 let (update, body) = other.next();
                 let same = got.iter().position(|got| *got == update).expect("the same");
@@ -454,22 +478,18 @@ fn it_is_what_it_was<S>(
 }
 
 /// One use of the window an update, and none beyond it.
-fn it_uses_its_window_once<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
+fn it_uses_its_window_once<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     for image in IMAGES {
         let scene = Scene::start(&serve);
         let mut viewer = Viewer::open(scene.addr, image, Asks::Window(3));
-        let (mut round, mut stays) = (0, 0);
-        while stays < STAYS {
-            round += 1;
+        for round in 1..=ROUNDS {
             let posts = [2, 1, 0].map(|before| f64::from(3 * round - before));
             scene.ask(&mut viewer, round, &posts);
             let count = 4 + TICKS as usize;
             let got: Vec<_> = (0..count).map(|_| viewer.next().0).collect();
             let (shown, stayed) = images(&got);
             assert_eq!(shown, posts[..2], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            assert!(stayed, "{image}: {got:?}");
             assert_eq!(viewer.rest(), [Got::Answer], "{image}");
             scene.served.recv_timeout(FACT_BUDGET).expect("it has run");
             let ack = PvaCodec::new().build_monitor_ack(viewer.sids[1], IMAGE, 3);
@@ -481,16 +501,12 @@ fn it_uses_its_window_once<S>(
 
 /// Those posted while it stays back queue up behind it, and the last of them
 /// takes the place of what the queue has no room for.
-fn newer_ones_queue_behind_it<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
+fn newer_ones_queue_behind_it<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     const NEWER: u32 = QUEUE as u32 + 2;
     for image in IMAGES {
         let scene = Scene::start(&serve);
         let mut viewer = Viewer::open(scene.addr, image, Asks::Every);
-        let (mut round, mut stays) = (0, 0);
-        while stays < STAYS {
-            round += 1;
+        for round in 1..=ROUNDS {
             let first = 100 * round;
             scene.ask_and_take(&mut viewer, round, first.into());
             for newer in 1..=NEWER {
@@ -504,12 +520,9 @@ fn newer_ones_queue_behind_it<S>(
                 got.push(viewer.next().0);
             }
             let (shown, stayed) = images(&got);
-            assert!(shown.is_sorted(), "{image}: {shown:?}");
-            if stayed {
-                stays += 1;
-                let queued = (first..first + QUEUE as u32).map(f64::from);
-                assert_eq!(shown, queued.chain([last]).collect::<Vec<_>>(), "{image}");
-            }
+            let queued = (first..first + QUEUE as u32).map(f64::from);
+            assert_eq!(shown, queued.chain([last]).collect::<Vec<_>>(), "{image}");
+            assert!(stayed, "{image}: {got:?}");
         }
     }
 }
@@ -524,85 +537,71 @@ enum End {
 
 /// Whatever ends the monitor meanwhile, nothing of the update is left, and the
 /// connection goes on.
-fn it_goes_with_its_monitor<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
+fn it_goes_with_its_monitor<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     let ends = [End::Monitor, End::Channel, End::Source, End::Client];
     for (image, end) in IMAGES
         .iter()
         .flat_map(|image| ends.map(|end| (*image, end)))
     {
         let scene = Scene::start(&serve);
-        let mut stayed = false;
-        while !stayed {
-            let (mut viewer, codec) = (
-                Viewer::open(scene.addr, image, Asks::Every),
-                PvaCodec::new(),
-            );
-            scene.ask_and_take(&mut viewer, 1, 1.0);
-            let [_, sid, _] = viewer.sids;
-            let mut awaited = vec![Got::Answer];
-            match end {
-                End::Monitor => viewer.client.send(&codec.build_destroy_request(sid, IMAGE)),
-                End::Channel => {
-                    viewer.client.send(&codec.build_destroy_channel(sid, 3));
-                    awaited.push(Got::Closed);
-                }
-                End::Source => {
-                    scene.source.end(image);
-                    awaited.push(Got::End(IMAGE));
-                }
-                End::Client => {
-                    drop(viewer);
-                    large::wait_for_none();
-                    break;
-                }
+        let codec = PvaCodec::new();
+        let mut viewer = Viewer::open(scene.addr, image, Asks::Every);
+        scene.ask_and_take(&mut viewer, 1, 1.0);
+        let [_, sid, _] = viewer.sids;
+        let mut awaited = None;
+        match end {
+            End::Monitor => viewer.client.send(&codec.build_destroy_request(sid, IMAGE)),
+            End::Channel => {
+                viewer.client.send(&codec.build_destroy_channel(sid, 3));
+                awaited = Some(Got::Closed);
             }
-            let mut got = Vec::new();
-            while !awaited.iter().all(|awaited| got.contains(awaited)) {
-                got.push(viewer.next().0);
+            End::Source => {
+                scene.source.end(image);
+                awaited = Some(Got::End(IMAGE));
             }
-            let closed = got.iter().position(|got| *got == Got::Closed);
-            // Behind this answer the server has read the end.
-            got.extend(viewer.rest());
-            let update = |got: &Got| matches!(got, Got::Update(IMAGE, _));
-            assert!(!got[closed.unwrap_or(got.len())..].iter().any(update));
-            let shown;
-            (shown, stayed) = images(&got);
-            if end == End::Source {
-                assert_eq!(shown, [1.0], "{image}: {got:?}");
-            } else {
-                stayed = shown.is_empty();
+            End::Client => {
+                drop(viewer);
+                large::wait_for_none();
+                continue;
             }
-            assert_eq!(viewer.rest(), [Got::Answer], "{image}, {end:?}");
-            large::wait_for_none();
-            for name in [FRAME, image, TICK] {
-                scene.source.end(name);
-            }
-            while scene.served.try_recv().is_ok() {}
         }
+        // It runs once the server has read the end.
+        scene.call(&mut viewer, LATER);
+        let mut got = Vec::new();
+        while got.iter().filter(|got| **got == Got::Answer).count() < 2
+            || awaited.is_some_and(|awaited| !got.contains(&awaited))
+        {
+            got.push(viewer.next().0);
+        }
+        let closed = got.iter().position(|got| *got == Got::Closed);
+        got.extend(viewer.rest());
+        let update = |got: &Got| matches!(got, Got::Update(IMAGE, _));
+        assert!(!got[closed.unwrap_or(got.len())..].iter().any(update));
+        let (shown, stayed) = images(&got);
+        let left: &[f64] = if end == End::Source { &[1.0] } else { &[] };
+        assert_eq!(shown, left, "{image}, {end:?}: {got:?}");
+        assert!(stayed, "{image}, {end:?}: {got:?}");
+        assert_eq!(viewer.rest(), [Got::Answer], "{image}, {end:?}");
+        large::wait_for_none();
     }
 }
 
 /// Its reply was due before a STOP, so it still goes, once and with no newer one
 /// until the START.
 fn a_stop_holds_none_but_newer_ones<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+    serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr),
 ) {
     for image in IMAGES {
         let scene = Scene::start(&serve);
         let codec = PvaCodec::new();
         let mut viewer = Viewer::open(scene.addr, image, Asks::Every);
         let sid = viewer.sids[1];
-        let (mut round, mut stays) = (0, 0);
-        while stays < STAYS {
-            round += 1;
+        for round in 1..=ROUNDS {
             let [due, newer] = [2 * round - 1, 2 * round].map(f64::from);
             scene.ask_and_take(&mut viewer, round, due);
             viewer.client.send(&codec.build_monitor_pause(sid, IMAGE));
             // It runs once the server has read the STOP.
-            viewer.call();
-            scene.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+            scene.call(&mut viewer, LATER);
             scene.source.post(image, newer);
             let mut got = Vec::new();
             while got.iter().filter(|got| **got == Got::Answer).count() < 2 {
@@ -614,7 +613,7 @@ fn a_stop_holds_none_but_newer_ones<S>(
             }
             let (shown, stayed) = images(&got);
             assert_eq!(shown, [due], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            assert!(stayed, "{image}: {got:?}");
             viewer.client.send(&codec.build_monitor_resume(sid, IMAGE));
             assert_eq!(viewer.next().0, Got::Update(IMAGE, newer), "{image}");
         }
@@ -622,19 +621,14 @@ fn a_stop_holds_none_but_newer_ones<S>(
 }
 
 /// It keeps its place ahead of an answer begun after it, whatever is posted then.
-fn it_keeps_its_place<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
+fn it_keeps_its_place<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     for image in IMAGES {
         let scene = Scene::start(&serve);
         let mut viewer = Viewer::open(scene.addr, image, Asks::Every);
-        let (mut round, mut stays) = (0, 0);
-        while stays < STAYS {
-            round += 1;
+        for round in 1..=ROUNDS {
             let [older, newer] = [2 * round - 1, 2 * round].map(f64::from);
             scene.ask_and_take(&mut viewer, round, older);
-            viewer.call();
-            scene.served.recv_timeout(FACT_BUDGET).expect("an RPC runs");
+            scene.call(&mut viewer, LATER);
             scene.source.post(image, newer);
             let mut got = Vec::new();
             while got.iter().filter(|got| **got == Got::Answer).count() < 2 {
@@ -650,61 +644,42 @@ fn it_keeps_its_place<S>(
             let answers = got[..later.expect("it is shown")].iter();
             let answers = answers.filter(|got| **got == Got::Answer).count();
             assert!(answers <= 1, "{image}: {got:?}");
-            stays += usize::from(stayed);
+            assert!(stayed, "{image}: {got:?}");
         }
     }
 }
 
 /// Who may not read any more is not told what was posted before.
-fn it_is_not_told_once_denied<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
-    for image in IMAGES {
+fn it_is_not_told_once_denied<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
+    for image in IMAGES.repeat(ROUNDS as usize) {
         let scene = Scene::start(&serve);
-        let mut stays = 0;
-        while stays < STAYS {
-            let mut viewer = Viewer::open(scene.addr, image, Asks::Every);
-            scene.ask_and_take(&mut viewer, 1, 1.0);
-            scene.source.deny_images(true);
-            let mut got = Vec::new();
-            while ![Got::Answer, Got::End(IMAGE)]
-                .iter()
-                .all(|awaited| got.contains(awaited))
-            {
-                got.push(viewer.next().0);
-                // What went before the denial is followed by no other.
-                if got.contains(&Got::Answer) && images(&got) == (vec![1.0], false) {
-                    break;
-                }
-            }
-            let (shown, stayed) = images(&got);
-            assert!(!stayed || shown.is_empty(), "{image}: {got:?}");
-            stays += usize::from(stayed);
-            scene.source.deny_images(false);
-            for name in [FRAME, image, TICK] {
-                scene.source.end(name);
-            }
+        let mut viewer = Viewer::open(scene.addr, image, Asks::Every);
+        scene.ask_and_take(&mut viewer, 1, 1.0);
+        scene.source.deny_images(true);
+        let mut got = Vec::new();
+        while ![Got::Answer, Got::End(IMAGE)]
+            .iter()
+            .all(|awaited| got.contains(awaited))
+        {
+            got.push(viewer.next().0);
         }
+        assert!(images(&got).0.is_empty(), "{image}: {got:?}");
     }
 }
 
 /// Its filter has judged it already.
-fn it_passes_its_filter_once<S>(
-    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
-) {
+fn it_passes_its_filter_once<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
     for image in DECODED {
         let scene = Scene::start(&serve);
         let mut viewer = Viewer::open(scene.addr, image, Asks::Filtered);
-        let (mut round, mut stays) = (0, 0);
-        while stays < STAYS {
-            round += 1;
+        for round in 1..=ROUNDS {
             let [dropped, passed] = [2 * round - 1, 2 * round].map(f64::from);
             scene.ask(&mut viewer, round, &[dropped, passed]);
             let count = 3 + TICKS as usize;
             let got: Vec<_> = (0..count).map(|_| viewer.next().0).collect();
             let (shown, stayed) = images(&got);
             assert_eq!(shown, [passed], "{image}: {got:?}");
-            stays += usize::from(stayed);
+            assert!(stayed, "{image}: {got:?}");
         }
     }
 }
@@ -760,9 +735,9 @@ macro_rules! over {
 }
 
 over! {
-    blocking: driven_with_buffers(DriverKind::Blocking);
+    blocking: driven_with(DriverKind::Blocking);
     #[cfg(unix)]
-    reactor: driven_with_buffers(DriverKind::Reactor);
+    reactor: driven_with(DriverKind::Reactor);
     #[cfg(tokio_backend)]
-    tokio_driver: super::super::read_race::driven_by_tokio_with_buffers;
+    tokio_driver: super::super::read_race::driven_by_tokio_with;
 }

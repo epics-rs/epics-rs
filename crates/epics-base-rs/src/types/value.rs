@@ -301,6 +301,53 @@ impl Scalar {
     }
 }
 
+/// The numbers a whole-number type holds: `min` to `max`, and of the real ones,
+/// whose fraction is cut, those between `above` and `below`.
+struct Room {
+    min: i64,
+    max: u64,
+    above: f64,
+    below: f64,
+}
+
+impl Room {
+    /// `None` for a type that is no whole number, `DBF_ENUM` among them.
+    fn of(t: DbFieldType) -> Option<Self> {
+        let (min, max) = match t {
+            DbFieldType::Char => (i8::MIN as i64, i8::MAX as u64),
+            DbFieldType::UChar => (0, u8::MAX as u64),
+            DbFieldType::Short => (i16::MIN as i64, i16::MAX as u64),
+            DbFieldType::UShort => (0, u16::MAX as u64),
+            DbFieldType::Long => (i32::MIN as i64, i32::MAX as u64),
+            DbFieldType::ULong => (0, u32::MAX as u64),
+            DbFieldType::Int64 => (i64::MIN, i64::MAX as u64),
+            DbFieldType::UInt64 => (0, u64::MAX),
+            DbFieldType::Enum | DbFieldType::String | DbFieldType::Float | DbFieldType::Double => {
+                return None;
+            }
+        };
+        let least = min as f64;
+        Some(Self {
+            min,
+            max,
+            // An `i64::MIN - 1.0` is `i64::MIN` again.
+            above: (least - 1.0).min(least.next_down()),
+            below: max as f64 + 1.0,
+        })
+    }
+
+    /// Whether `n`, its fraction cut, is one of them.
+    #[inline]
+    fn holds(&self, n: Scalar) -> bool {
+        match n {
+            Scalar::Int(i) => i >= self.min && (i < 0 || i as u64 <= self.max),
+            Scalar::U64(u) => u <= self.max,
+            Scalar::F32(x) => self.above < x as f64 && (x as f64) < self.below,
+            Scalar::Float(x) => self.above < x && x < self.below,
+        }
+    }
+}
+
 impl EpicsValue {
     /// The `dbrType` C passes `dbPut` for this value: the DBR code of its own
     /// storage type, numbered as `DBF_*` (`dbFldTypes.h`), not as the older
@@ -1307,6 +1354,34 @@ impl EpicsValue {
             });
         }
         Ok(self.convert_to(target))
+    }
+
+    /// The first element a whole-number type `to` has no room for: one that is
+    /// NaN, infinite or outside its range once its fraction is cut, for which
+    /// [`Self::get_convert`] gives another number. `None` for any other type,
+    /// and for a text, whose number is the one C's parse reads.
+    pub fn first_without_room(&self, to: DbFieldType) -> Option<usize> {
+        let room = Room::of(to)?;
+        macro_rules! first {
+            ($a:expr, $v:ident => $n:expr) => {
+                $a.iter().position(|&$v| !room.holds($n))
+            };
+        }
+        match self {
+            Self::DoubleArray(a) => first!(a, v => Scalar::Float(v)),
+            Self::FloatArray(a) => first!(a, v => Scalar::F32(v)),
+            Self::UInt64Array(a) => first!(a, v => Scalar::U64(v)),
+            Self::Int64Array(a) => first!(a, v => Scalar::Int(v)),
+            Self::LongArray(a) => first!(a, v => Scalar::Int(v as i64)),
+            Self::ULongArray(a) => first!(a, v => Scalar::Int(v as i64)),
+            Self::ShortArray(a) => first!(a, v => Scalar::Int(v as i64)),
+            Self::EnumArray(a) | Self::UShortArray(a) => first!(a, v => Scalar::Int(v as i64)),
+            Self::CharArray(a) => first!(a, v => Scalar::Int(v as i8 as i64)),
+            Self::UCharArray(a) => first!(a, v => Scalar::Int(v as i64)),
+            Self::EnumWithChoices { index, .. } => first!([*index], v => Scalar::Int(v as i64)),
+            Self::String(_) | Self::StringArray(_) => None,
+            scalar => scalar.num().filter(|&n| !room.holds(n)).map(|_| 0),
+        }
     }
 
     /// The `f64` a link read produces — the `DBR_DOUBLE` row of
@@ -2638,6 +2713,95 @@ mod scalar_row_tests {
         assert_eq!(Scalar::Int(70000).to_u16(), 4464);
         assert_eq!(Scalar::Int((1 << 40) + 5).to_i32(), 5);
         assert_eq!(row(Scalar::Float(1.9), T::Enum), EpicsValue::Enum(1));
+    }
+
+    /// (type, the least with room, one without below it, the greatest with
+    /// room, one without above it).
+    #[rustfmt::skip]
+    const EDGES: [(DbFieldType, f64, f64, f64, f64); 8] = [
+        (T::Char, -128.9, -129.0, 127.9, 128.0),
+        (T::UChar, -0.9, -1.0, 255.9, 256.0),
+        (T::Short, -32768.9, -32769.0, 32767.9, 32768.0),
+        (T::UShort, -0.9, -1.0, 65535.9, 65536.0),
+        (T::Long, -2147483648.9, -2147483649.0, 2147483647.9, 2147483648.0),
+        (T::ULong, -0.9, -1.0, 4294967295.9, 4294967296.0),
+        (T::Int64, -9223372036854775808.0, -9223372036854777856.0, 9223372036854774784.0, 9223372036854775808.0),
+        (T::UInt64, -0.9, -1.0, 18446744073709549568.0, 18446744073709551616.0),
+    ];
+
+    /// A whole-number type has room for a value exactly where
+    /// [`EpicsValue::get_convert`] gives that value, its fraction cut.
+    #[test]
+    fn a_type_has_room_for_what_its_conversion_keeps() {
+        for (to, least, below, greatest, above) in EDGES {
+            for (v, without) in [
+                (least, None),
+                (below, Some(0)),
+                (greatest, None),
+                (above, Some(0)),
+                (f64::NAN, Some(0)),
+                (f64::INFINITY, Some(0)),
+                (f64::NEG_INFINITY, Some(0)),
+            ] {
+                let first = EpicsValue::Double(v).first_without_room(to);
+                assert_eq!(first, without, "{v} in {to:?}");
+            }
+        }
+
+        let whole = |v: &EpicsValue| match v.num().expect("a number") {
+            Scalar::Int(i) => Some(i as i128),
+            Scalar::U64(u) => Some(u as i128),
+            n => Some(n.to_f64())
+                .filter(|f| f.is_finite())
+                .map(|f| f as i128),
+        };
+        let mut sources = Vec::new();
+        for v in EDGES.iter().flat_map(|e| [e.1, e.2, e.3, e.4]).chain([
+            0.0,
+            4.7,
+            -2.5,
+            1e19,
+            1e300,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]) {
+            sources.push([vec![v], vec![1.0, v]].map(|v| EpicsValue::DoubleArray(v.into())));
+        }
+        for v in [i64::MIN, -129, -1, 200, 70000, 1 << 40, i64::MAX] {
+            sources.push([vec![v], vec![1, v]].map(|v| EpicsValue::Int64Array(v.into())));
+        }
+        for v in [TWO63 - 1, TWO63, u64::MAX] {
+            sources.push([vec![v], vec![1, v]].map(|v| EpicsValue::UInt64Array(v.into())));
+        }
+        for (from, [one, two]) in NUMERIC
+            .iter()
+            .flat_map(|t| sources.iter().map(move |s| (*t, s)))
+        {
+            let one = one.get_convert(from).expect("a number of a number");
+            let one = one.first_element().expect("one element");
+            let two = two.get_convert(from).expect("numbers of numbers");
+            for to in NUMERIC {
+                let asked = !matches!(to, T::Double | T::Float | T::Enum);
+                let kept = whole(&one).is_some_and(|n| {
+                    Some(n) == whole(&one.get_convert(to).expect("a number of a number"))
+                });
+                let without = asked && !kept;
+                let what = format!("{two:?} in {to:?}");
+                assert_eq!(one.first_without_room(to), without.then_some(0), "{what}");
+                assert_eq!(two.first_without_room(to), without.then_some(1), "{what}");
+            }
+            assert_eq!(two.first_without_room(T::String), None);
+        }
+
+        let state = EpicsValue::EnumWithChoices {
+            index: 200,
+            choices: vec![],
+        };
+        assert_eq!(state.first_without_room(T::Char), Some(0));
+        assert_eq!(state.first_without_room(T::UChar), None);
+        let text = EpicsValue::String("-1".into());
+        assert_eq!(text.first_without_room(T::ULong), None);
     }
 
     fn sources() -> Vec<Scalar> {

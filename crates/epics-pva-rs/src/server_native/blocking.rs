@@ -2505,6 +2505,7 @@ pub(super) mod tests {
             PeerEntry::new(false),
         );
         h.client.read_until(Command::ConnectionValidation);
+        eventually("the writer arms its deadline", || !clock.armed().is_empty());
         let order = ByteOrder::Little;
         let create = create_channel_payload(1, "G", order);
         let create = app_frame(Command::CreateChannel, order, create);

@@ -1113,15 +1113,7 @@ impl ExecReply {
         ioid: u32,
         order: ByteOrder,
     ) -> Self {
-        let mut head = Vec::new();
-        for message in message_frames(log, ioid, order) {
-            head.extend_from_slice(&message);
-        }
-        if !head.is_empty() {
-            // In place: a copy would hold a large reply twice.
-            self.frame.reserve_exact(head.len());
-            self.frame.splice(0..0, head);
-        }
+        log_ahead(&mut self.frame, log, ioid, order);
         self
     }
 }
@@ -2030,7 +2022,9 @@ impl std::task::Wake for PutWatch {
 /// one never waits, since a callback thread does it. A read's reply is left there
 /// too while the line holds less than `limit` bytes, its share of the connection's
 /// send budget ([`ChannelTx::lay_reply`]): a task that waited for its turn would
-/// have to be woken for each. Any other reply
+/// have to be woken for each. A reply of the read loop is left there whenever its
+/// turn has not come, so the loop waits for no turn, only for the room of
+/// [`LOOP_REPLIES_BYTES`]. Any other reply
 /// waits with its producer ([`ReplyTurn`]), which queues it for `rx` once it is
 /// the first and only then gives its place up.
 ///
@@ -2137,7 +2131,7 @@ struct WaitingReplies {
     /// The answers of PUTs and RPCs in the order they were given, ...
     answers: VecDeque<WaitingAnswer>,
     /// ... and by their numbers, once they have one. With them, at its turn's
-    /// number, what reads left here ([`Left::Answer`]).
+    /// number, what was left here ([`Left::Answer`]).
     numbered: VecDeque<NumberedAnswer>,
     /// What has left the line for the writer, each with `queued` of then: the
     /// replies ahead of it in `rx`.
@@ -2149,7 +2143,7 @@ struct WaitingReplies {
     /// may use the ioid again.
     ended: Vec<u32>,
     last: u64,
-    /// The replies that have left the line for `rx`.
+    /// The replies given to `rx`.
     queued: u64,
     /// Some monitor is [`SeatList::Barred`]: the writer looks at every change
     /// here.
@@ -2179,7 +2173,7 @@ struct NumberedAnswer {
     number: u64,
     /// [`WaitingTurn::reads`].
     reads: Option<Since>,
-    answer: HeldAnswer,
+    answer: Laid,
 }
 
 struct WaitingAnswer {
@@ -2193,6 +2187,33 @@ struct WaitingAnswer {
 struct HeldAnswer {
     answer: Answer,
     bytes: LineBytes,
+}
+
+/// What the writer finds in the line at a number.
+enum Laid {
+    Held(HeldAnswer),
+    /// A reply of the read loop, with the subscriber that a MONITOR INIT's opens.
+    Reply(Box<(Queued, Option<HostedSubscriber>)>),
+}
+
+impl Laid {
+    fn reply(reply: Queued, opens: Option<HostedSubscriber>) -> Self {
+        Self::Reply(Box::new((reply, opens)))
+    }
+
+    fn answer(&self) -> Option<&Answer> {
+        match self {
+            Self::Held(held) => Some(&held.answer),
+            Self::Reply(_) => None,
+        }
+    }
+
+    fn into_entry(self) -> (Queued, Option<HostedSubscriber>) {
+        match self {
+            Self::Held(held) => (held.encode(), None),
+            Self::Reply(entry) => *entry,
+        }
+    }
 }
 
 /// Bytes of [`ReplyLine::held`], from the moment an answer is given to the line
@@ -2361,21 +2382,21 @@ impl AnswersOf {
 enum Due {
     /// This many frames of [`SubscriberSet::ready`].
     Events(usize),
-    Answer(HeldAnswer),
+    Answer(Laid),
 }
 
 impl Due {
     fn answer(&self) -> Option<&Answer> {
         match self {
-            Self::Answer(held) => Some(&held.answer),
+            Self::Answer(laid) => laid.answer(),
             Self::Events(_) => None,
         }
     }
 
     fn answer_mut(&mut self) -> Option<&mut Answer> {
         match self {
-            Self::Answer(held) => Some(&mut held.answer),
-            Self::Events(_) => None,
+            Self::Answer(Laid::Held(held)) => Some(&mut held.answer),
+            _ => None,
         }
     }
 }
@@ -2390,6 +2411,19 @@ fn take_out<T>(queue: &mut VecDeque<T>, mut of: impl FnMut(&T) -> bool) -> VecDe
 }
 
 impl WaitingReplies {
+    /// Send the reply that goes next in the line. The bytes of one that comes back
+    /// wake whoever waits for room, who may take the line where it is woken.
+    fn send_next(
+        mut line: parking_lot::MutexGuard<'_, Self>,
+        slot: mpsc::Permit<'_, Outbound>,
+        reply: Queued,
+    ) {
+        line.queued += 1;
+        let refused = slot.send(Outbound::Reply(reply, None));
+        drop(line);
+        drop(refused);
+    }
+
     fn number(&mut self) -> u64 {
         self.last += 1;
         self.last
@@ -2465,7 +2499,7 @@ impl WaitingReplies {
         self.lay(NumberedAnswer {
             number: waiting.key,
             reads: None,
-            answer: waiting.answer,
+            answer: Laid::Held(waiting.answer),
         });
     }
 
@@ -2479,7 +2513,7 @@ impl WaitingReplies {
     fn free_laid(&mut self, of: AnswersOf) -> bool {
         let mut any = false;
         let laid = self.numbered.iter_mut().filter(|next| next.reads.is_some());
-        for next in laid.filter(|next| of.has(&next.answer.answer)) {
+        for next in laid.filter(|next| next.answer.answer().is_some_and(|a| of.has(a))) {
             next.reads = None;
             any = true;
         }
@@ -2540,7 +2574,7 @@ impl ReplyLine {
             due.answer().is_some_and(|answer| answer.op.is_none())
         });
         let due = line.due.iter().filter_map(|(_, due)| due.answer());
-        let numbered = line.numbered.iter().map(|next| &next.answer.answer);
+        let numbered = line.numbered.iter().filter_map(|next| next.answer.answer());
         let answers = line.answers.iter().map(|waiting| &waiting.answer.answer);
         let mut all = due.chain(numbered).chain(answers);
         let has_one = all.any(|answer| answer.op == Some(op));
@@ -2596,7 +2630,9 @@ impl HostQueue {
         let has = |answer: &Answer| answer.op == Some(op);
         let mut line = self.replies.waiting.lock();
         let answers = take_out(&mut line.answers, |waiting| has(&waiting.answer.answer));
-        let numbered = take_out(&mut line.numbered, |next| has(&next.answer.answer));
+        let numbered = take_out(&mut line.numbered, |next| {
+            next.answer.answer().is_some_and(has)
+        });
         let due = line.due.iter_mut().filter_map(|(_, due)| due.answer_mut());
         due.filter(|answer| has(answer))
             .for_each(|answer| answer.op = None);
@@ -2661,6 +2697,7 @@ impl HostQueue {
     }
 
     fn close(&self) {
+        self.from_loop.sem.close();
         let mut line = self.replies.waiting.lock();
         line.closed = true;
         let line_of = &mut *line;
@@ -2689,9 +2726,9 @@ enum Left {
     Nothing,
     /// Given up already, to a reply in `rx` ([`ReplyTurn::into_rx`]).
     Gone,
-    /// The reply of a read, laid in the line at this place: the writer takes it
-    /// when its turn comes, and no task has to run for it.
-    Answer(HeldAnswer),
+    /// Laid in the line at this place: the writer takes it when its turn comes,
+    /// and no task has to run for it.
+    Answer(Laid),
 }
 
 impl ReplyTurn {
@@ -2769,8 +2806,8 @@ impl ReplyTurn {
     }
 
     /// Wait to be the next to go.
-    async fn come(&self) {
-        std::future::poll_fn(|cx| {
+    async fn come(&mut self) {
+        std::future::poll_fn(move |cx| {
             let mut line = self.host.replies.waiting.lock();
             if self.is_next(&line) {
                 return std::task::Poll::Ready(());
@@ -6305,6 +6342,16 @@ async fn let_others_run() {
     .await
 }
 
+/// The replies that the read loop gives itself, as to an INIT or a SEARCH, may
+/// take so many bytes until they are written; past them the loop waits. So a
+/// client that asks and reads nothing holds no more than this and one reply. The
+/// blocking driver has written what its pump took: up to two batches more.
+pub(super) const LOOP_REPLIES_BYTES: usize = 256 * 1024;
+
+/// What one of them takes there beside its frame: its entry, its place in the
+/// line, whose buffer doubles, and what the allocator adds.
+pub(super) const LOOP_REPLY_COST: usize = 384;
+
 /// The small updates that go ahead of an answer before it waits for no more
 /// ([`HostQueue::may_go`]): to a client slower than its updates, those posted
 /// before it go on for as long as their monitors' queues last. A longer update
@@ -6398,6 +6445,15 @@ impl TxBudget {
 /// them anywhere, a cancelled producer included, returns them once.
 struct TxBytes(tokio::sync::OwnedSemaphorePermit);
 
+impl TxBytes {
+    fn join(self, held: &mut Option<Self>) {
+        match held {
+            Some(held) => held.0.merge(self.0),
+            None => *held = Some(self),
+        }
+    }
+}
+
 /// A frame for the writer: `head`, encoded for this connection, then `body`,
 /// bytes shared with every other holder (a raw MONITOR body goes to each
 /// downstream subscriber as the one allocation it was read into).
@@ -6433,6 +6489,8 @@ struct Queued(TxFrame, FrameHold);
 
 enum FrameHold {
     Rx(TxBytes),
+    /// Of [`HostQueue::from_loop`].
+    Loop(TxBytes),
     Line(LineBytes),
     /// A hosted subscriber's, which [`HostedTurns::unwritten`] counts.
     Hosted,
@@ -6671,9 +6729,8 @@ impl SrvTx {
     {
         let (subscriber, ret) = self.hosted(ioid, make);
         let end = OpEnd(subscriber.hosted.end.0.clone());
-        if let Some(permit) = self.reserve_in_turn(AnswersOf::Op(ioid), frame).await {
-            permit.send(Some(subscriber));
-        }
+        let opens = Some(subscriber);
+        self.reply_in_turn(AnswersOf::Op(ioid), frame, opens).await;
         (end, ret)
     }
 
@@ -6837,13 +6894,56 @@ impl SrvTx {
         Ok(RxSlot { bytes, permit })
     }
 
-    /// [`Self::reserve_rx`] behind the reply of every read begun before this and
-    /// behind the `answers`.
-    async fn reserve_in_turn(&self, answers: AnswersOf, frame: Vec<u8>) -> Option<ReplyPermit<'_>> {
-        let turn = ReplyTurn::take(&self.host, answers);
-        turn.come().await;
-        let slot = self.reserve_rx(frame.len()).await.ok()?;
-        Some(ReplyPermit { slot, frame, turn })
+    /// `frame` with its room of [`LOOP_REPLIES_BYTES`], all that a reply of the read
+    /// loop waits for; `None` once the writer is gone.
+    async fn room_from_loop(&self, frame: Vec<u8>) -> Option<Queued> {
+        let cost = frame.capacity() + LOOP_REPLY_COST;
+        let bytes = self.host.from_loop.acquire(cost).await.ok()?;
+        Some(Queued(frame.into(), FrameHold::Loop(bytes)))
+    }
+
+    fn rx_slot_now(&self) -> Option<mpsc::Permit<'_, Outbound>> {
+        self.rx_sender()?.try_reserve().ok()
+    }
+
+    /// Give the writer `frame`, a reply of the read loop, behind the reply of every
+    /// read begun before this and behind the `answers`.
+    async fn reply_in_turn(
+        &self,
+        answers: AnswersOf,
+        frame: Vec<u8>,
+        opens: Option<HostedSubscriber>,
+    ) {
+        // Ahead of the place: one that waits for room holds none.
+        let Some(reply) = self.room_from_loop(frame).await else {
+            return;
+        };
+        let mut turn = ReplyTurn::take(&self.host, answers);
+        match turn.has_come().then(|| self.rx_slot_now()).flatten() {
+            Some(slot) => ReplyPermit { slot, reply, turn }.send(opens),
+            None => turn.left = Left::Answer(Laid::reply(reply, opens)),
+        }
+    }
+
+    async fn send_in_turn(&self, answers: AnswersOf, frame: Vec<u8>) {
+        self.reply_in_turn(answers, frame, None).await;
+    }
+
+    /// Give the writer `frame`, a reply of the read loop that is behind no read.
+    /// What takes its place later leaves after it.
+    async fn reply_out_of_turn(&self, frame: Vec<u8>) {
+        let Some(reply) = self.room_from_loop(frame).await else {
+            return;
+        };
+        let mut line = self.host.replies.waiting.lock();
+        if let Some(slot) = self.rx_slot_now() {
+            WaitingReplies::send_next(line, slot, reply);
+        } else if !line.closed {
+            let at = line.queued;
+            line.due
+                .push_back((at, Due::Answer(Laid::reply(reply, None))));
+            self.host.settle(line);
+        }
     }
 
     /// May a reply be encoded now, for `rx` or else for the line? Every reply asks,
@@ -6863,7 +6963,7 @@ impl SrvTx {
 
     /// Wait for room in the line, or at the `turn` in `rx` too: what is laid in the
     /// line behind a reply whose turn has come leaves after it.
-    async fn may_encode(&self, turn: &ReplyTurn) -> MayEncode<'_> {
+    async fn may_encode(&self, turn: &mut ReplyTurn) -> MayEncode<'_> {
         if let Some(may) = self.may_encode_now(false) {
             return may;
         }
@@ -6913,7 +7013,10 @@ impl SrvTx {
             _ => None,
         };
         match (slot, body) {
-            (Some(slot), AnswerBody::Encoded(reply)) => slot.send_next(line, reply.frame.into()),
+            (Some(RxSlot { bytes, permit }), AnswerBody::Encoded(reply)) => {
+                let reply = Queued(reply.frame.into(), FrameHold::Rx(bytes));
+                WaitingReplies::send_next(line, permit, reply);
+            }
             (_, body) => {
                 let answer = Answer {
                     sid,
@@ -6923,12 +7026,6 @@ impl SrvTx {
                 };
                 self.host.join_line(line, answer, true);
             }
-        }
-    }
-
-    async fn send_in_turn(&self, answers: AnswersOf, frame: Vec<u8>) {
-        if let Some(permit) = self.reserve_in_turn(answers, frame).await {
-            permit.send(None);
         }
     }
 
@@ -7043,6 +7140,8 @@ struct HostQueue {
     /// between the turn that queues one and its count.
     large_written: std::sync::atomic::AtomicU64,
     replies: ReplyLine,
+    /// The room for the replies of the read loop ([`LOOP_REPLIES_BYTES`]).
+    from_loop: TxBudget,
 }
 
 /// A hosted subscriber's place in [`Seats`]; `adoption` is never reused, so a
@@ -7427,6 +7526,7 @@ impl HostQueue {
                     room: Default::default(),
                 }),
             },
+            from_loop: TxBudget::new(LOOP_REPLIES_BYTES),
         }
     }
 
@@ -8070,7 +8170,11 @@ impl SubscriberSet {
                         self.host.give_room((frames.len(), lens.sum()));
                         frames
                     }
-                    Some((_, Due::Answer(answer))) => vec![answer.encode()],
+                    Some((_, Due::Answer(answer))) => {
+                        let (frame, opens) = answer.into_entry();
+                        opens.into_iter().for_each(|opened| self.adopt(opened));
+                        vec![frame]
+                    }
                     None if self.owes_turn(false) => Vec::new(),
                     None => break,
                 };
@@ -8186,7 +8290,7 @@ impl WriterQueues {
             }
             let (frame, subscriber) = if due.is_some() {
                 match self.subscribers.due.pop_front() {
-                    Some((_, Due::Answer(answer))) => (answer.encode(), None),
+                    Some((_, Due::Answer(answer))) => answer.into_entry(),
                     Some((_, Due::Events(frames))) => {
                         let (host, mut small) = (&self.answers.host, 0);
                         for frame in self.subscribers.take_leaving(frames) {
@@ -8246,7 +8350,7 @@ struct WriteBatch {
     /// written up to there: an answer given before waits for no other one.
     late: Option<(Arc<HostQueue>, usize)>,
     /// Last, so that a batch dropped unwritten frees its frames first too.
-    held: (Option<TxBytes>, Option<LineBytes>),
+    held: (Option<TxBytes>, Option<TxBytes>, Option<LineBytes>),
 }
 
 #[cfg(test)]
@@ -8264,7 +8368,7 @@ impl WriteBatch {
             spent: Vec::new(),
             bufs,
             late: None,
-            held: (None, None),
+            held: (None, None, None),
         }
     }
 
@@ -8275,7 +8379,7 @@ impl WriteBatch {
         self.bufs
             .give(std::iter::once(run).chain(self.spent.drain(..)));
         self.lens.clear();
-        self.held = (None, None);
+        self.held = (None, None, None);
     }
 
     fn len(&self) -> usize {
@@ -8317,12 +8421,13 @@ impl WriteBatch {
     }
 
     fn push(&mut self, Queued(frame, hold): Queued) {
-        match (&mut self.held, hold) {
-            ((Some(held), _), FrameHold::Rx(bytes)) => held.0.merge(bytes.0),
-            ((held, _), FrameHold::Rx(bytes)) => *held = Some(bytes),
-            ((_, Some(held)), FrameHold::Line(bytes)) => held.merge(bytes),
-            ((_, held), FrameHold::Line(bytes)) => *held = Some(bytes),
-            (_, FrameHold::Hosted) => {}
+        let (rx, from_loop, line) = &mut self.held;
+        match (hold, line) {
+            (FrameHold::Rx(bytes), _) => bytes.join(rx),
+            (FrameHold::Loop(bytes), _) => bytes.join(from_loop),
+            (FrameHold::Line(bytes), Some(held)) => held.merge(bytes),
+            (FrameHold::Line(bytes), held) => *held = Some(bytes),
+            (FrameHold::Hosted, _) => {}
         }
         self.lens.push(frame.len());
         self.spent.extend(self.wire.push(frame.head, frame.body));
@@ -8481,15 +8586,6 @@ impl RxSlot<'_> {
         self.permit
             .send(entry(Queued(frame, FrameHold::Rx(self.bytes))))
     }
-
-    /// Send the reply that goes next in `line`. The bytes of one that comes back
-    /// wake whoever waits for room, who may take the line where it is woken.
-    fn send_next(self, mut line: parking_lot::MutexGuard<'_, WaitingReplies>, frame: TxFrame) {
-        line.queued += 1;
-        let refused = self.send(frame, |queued| Outbound::Reply(queued, None));
-        drop(line);
-        drop(refused);
-    }
 }
 
 /// Both writer bounds held for `frame`, which has not been pushed yet
@@ -8520,15 +8616,15 @@ impl TxPermit<'_> {
 /// [`TxPermit`] for a reply, whose place none behind it may have before it is
 /// queued: a `slot` is room and no place.
 struct ReplyPermit<'a> {
-    slot: RxSlot<'a>,
-    frame: Vec<u8>,
+    slot: mpsc::Permit<'a, Outbound>,
+    reply: Queued,
     turn: ReplyTurn,
 }
 
 impl ReplyPermit<'_> {
     fn send(self, opens: Option<HostedSubscriber>) {
-        let Self { slot, frame, turn } = self;
-        let _ = turn.into_rx(|| slot.send(frame.into(), |queued| Outbound::Reply(queued, opens)));
+        let Self { slot, reply, turn } = self;
+        let _ = turn.into_rx(|| slot.send(Outbound::Reply(reply, opens)));
     }
 }
 
@@ -8596,9 +8692,7 @@ impl ChannelTx {
         }
     }
 
-    /// Emit a per-channel frame, charging its length to the channel's
-    /// `statTx` first so the report stays exact even if the send races
-    /// a writer-task shutdown.
+    #[cfg(test)]
     async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
@@ -8612,8 +8706,14 @@ impl ChannelTx {
         self.tx.send_in_turn(AnswersOf::Op(ioid), buf).await;
     }
 
+    async fn reply_out_of_turn(&self, buf: Vec<u8>) {
+        self.stat.add_tx(buf.len());
+        self.tx.reply_out_of_turn(buf).await;
+    }
+
     /// [`SrvTx::reserve`] for a per-channel frame, charged to the channel's
-    /// `statTx` as [`Self::send`] charges it.
+    /// `statTx` first so the report stays exact even if the send races
+    /// a writer-task shutdown.
     async fn reserve(&self, buf: impl Into<TxFrame>) -> Result<TxPermit<'_>, TxFrame> {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
@@ -8663,7 +8763,7 @@ impl ChannelTx {
             op: Some(of.op),
             body: AnswerBody::Encoded(reply),
         };
-        turn.left = Left::Answer(self.tx.host.replies.hold(answer));
+        turn.left = Left::Answer(Laid::Held(self.tx.host.replies.hold(answer)));
         (ok, Some(turn))
     }
 
@@ -8698,9 +8798,13 @@ impl ChannelTx {
             },
         };
         let permit = match slot {
-            Some(slot) if ok || self.channel.tells_error(ran) => {
+            Some(RxSlot { bytes, permit }) if ok || self.channel.tells_error(ran) => {
                 self.stat.add_tx(frame.len());
-                Some(ExecPermit::Rx(ReplyPermit { slot, frame, turn }))
+                Some(ExecPermit::Rx(ReplyPermit {
+                    slot: permit,
+                    reply: Queued(frame.into(), FrameHold::Rx(bytes)),
+                    turn,
+                }))
             }
             // Freed before the turn and the slot are given up to the next.
             _ => {
@@ -8716,14 +8820,14 @@ impl ChannelTx {
     async fn reply_in_turn<E>(
         &self,
         reply: UnsentReply<E>,
-        turn: ReplyTurn,
+        mut turn: ReplyTurn,
         of: AnswerKey,
     ) -> Result<(ExecReply, Option<RxSlot<'_>>, ReplyTurn), (bool, Option<ReplyTurn>)>
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
         let reply = match reply {
-            UnsentReply::Waiting(encode) => match self.tx.may_encode(&turn).await {
+            UnsentReply::Waiting(encode) => match self.tx.may_encode(&mut turn).await {
                 MayEncode::InLine(encoding) => {
                     return Err(self.lay_reply(encode, turn, of, encoding));
                 }
@@ -8737,7 +8841,7 @@ impl ChannelTx {
     }
 
     /// [`SrvTx::send_hosting`] for a subscriber emitting on this channel;
-    /// `frame` counts against the channel as [`Self::send`]'s does.
+    /// `frame` counts against the channel as [`Self::reserve`]'s does.
     async fn send_hosting<F, R>(
         &self,
         ioid: u32,
@@ -9688,7 +9792,7 @@ pub(super) async fn handle_connection_io(
                     if let Some(stat) = &reply_stat {
                         stat.add_tx(buf.len());
                     }
-                    let _ = tx.send(buf).await;
+                    tx.reply_out_of_turn(buf).await;
                     continue;
                 }
                 LoopWake::Finished(fin) => {
@@ -11235,15 +11339,13 @@ async fn handle_tcp_search(
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.
     if !matched.is_empty() || req.must_reply {
-        let _ = tx.send(response(&matched)).await;
+        tx.reply_out_of_turn(response(&matched)).await;
     }
     if let Some(waiting) = waiting {
         let tx = tx.clone();
         reactor.spawn(waiting.answered(move |cids| {
             let (tx, response) = (tx.clone(), response(&cids));
-            async move {
-                let _ = tx.send(response).await;
-            }
+            async move { tx.reply_out_of_turn(response).await }
         }));
     }
     Ok(())
@@ -11404,30 +11506,20 @@ async fn answer_put_open(
     opened: PutOpen,
     mut enc: ReplyEncoding<'_>,
 ) -> PvaResult<()> {
-    flush_remote_log(&opened.log, ioid, enc.order, chan_tx).await;
-    match opened.opened {
-        Err(e) => {
-            refuse_init(
-                ch,
-                chan_tx,
-                OpKind::Put,
-                ioid,
-                subcmd,
-                e.wire_status(),
-                enc.order,
-            )
-            .await
-        }
+    let reply = match opened.opened {
+        Err(e) => refusal(ch, OpKind::Put, ioid, subcmd, e.wire_status(), enc.order),
         Ok(OpenedPut { sink, intro, mask }) => {
             op.intro = intro;
             op.mask = mask;
             op.put_sink = sink.map(OpPutSink::new);
-            if let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
-                chan_tx.send_in_turn(ioid, buf).await;
-            }
-            Ok(())
+            accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc)
         }
+    };
+    if let Some(mut buf) = reply {
+        log_ahead(&mut buf, &opened.log, ioid, enc.order);
+        chan_tx.send_in_turn(ioid, buf).await;
     }
+    Ok(())
 }
 
 /// The op parked behind its source's open, taken out of the park for the
@@ -11506,29 +11598,26 @@ async fn answer_monitor_open(
     mut enc: ReplyEncoding<'_>,
 ) -> PvaResult<()> {
     let (chan_tx, ioid) = (args.tx.clone(), args.ioid);
-    flush_remote_log(&outcome.log, ioid, enc.order, &chan_tx).await;
+    let (log, order) = (outcome.log, enc.order);
     let opened = match outcome.opened {
         Ok(opened) => opened,
         Err(e) => {
-            return refuse_init(
-                ch,
-                &chan_tx,
-                OpKind::Monitor,
-                ioid,
-                subcmd,
-                e.wire_status(),
-                enc.order,
-            )
-            .await;
+            let status = e.wire_status();
+            if let Some(mut buf) = refusal(ch, OpKind::Monitor, ioid, subcmd, status, order) {
+                log_ahead(&mut buf, &log, ioid, order);
+                chan_tx.send_in_turn(ioid, buf).await;
+            }
+            return Ok(());
         }
     };
     let op = OpState {
         monitor_wm: opened.wm_levels,
         ..op
     };
-    let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
+    let Some(mut buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
         return Ok(());
     };
+    log_ahead(&mut buf, &log, ioid, order);
     // The subscriber rides `rx` behind its INIT reply. Install the end guard
     // + start-control in the same synchronous step as the hand-off (teardown
     // invariant: task-hosted <=> end-installed), so a DESTROY-before-START
@@ -11772,18 +11861,17 @@ async fn open_op(
     }
     // pvxs `servermon.cpp:529/542/567/572` — emit `ServerConn::logRemote()`
     // diagnostics for PRESENT-but-invalid monitor options as IOID-tagged
-    // CMD_MESSAGE frames before continuing the INIT. MONITOR-only (GET/PUT/
+    // CMD_MESSAGE frames ahead of the INIT's reply. MONITOR-only (GET/PUT/
     // RPC never negotiate these options), and after the Reject early-return
     // so a rejected pipeline INIT carries only its op-error (matching pvxs
     // `ctrl->error()`, which emits no logRemote). Borrowed before the move
     // below consumes `pipeline_req`.
+    let log = crate::server_native::source::RemoteLog::default();
     if kind == OpKind::Monitor
         && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
     {
         for diag in &o.diagnostics {
-            let frame =
-                build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
-            let _ = chan_tx.send(frame).await;
+            log.push(diag.level, diag.message.clone());
         }
     }
     let pipeline_opt = match pipeline_req {
@@ -11833,16 +11921,11 @@ async fn open_op(
                 match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
                     Ok(chain) => Arc::new(chain),
                     Err(e) => {
-                        refuse_init(
-                            &ch,
-                            chan_tx,
-                            kind,
-                            ioid,
-                            subcmd,
-                            Status::error(format!("invalid channel filter: {e}")),
-                            order,
-                        )
-                        .await?;
+                        let status = Status::error(format!("invalid channel filter: {e}"));
+                        if let Some(mut buf) = refusal(&ch, kind, ioid, subcmd, status, order) {
+                            log_ahead(&mut buf, &log, ioid, order);
+                            chan_tx.send_in_turn(ioid, buf).await;
+                        }
                         return Ok(());
                     }
                 }
@@ -11974,7 +12057,8 @@ async fn open_op(
             mon_fin_tx,
             out_order,
         };
-        let args = host.subscriber_args(&ch, &op, ioid);
+        let mut args = host.subscriber_args(&ch, &op, ioid);
+        args.mon_ctx.log = log;
         let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
         let deliver = move |outcome: Option<SubscribeOutcome>| {
             let _ = ready_tx.send(ParkReady::MonitorOpen(Box::new(MonitorOpened {
@@ -12903,7 +12987,7 @@ async fn reply_get_field(
         }
     }
     let buf = payload.seal(true, order, Command::GetField.code());
-    let _ = chan_tx.send(buf).await;
+    chan_tx.reply_out_of_turn(buf).await;
 }
 
 /// Refuse an INIT on `ch`; [`accept_init`] is the other answer one can get.
@@ -12922,11 +13006,22 @@ async fn refuse_init(
     status: Status,
     order: ByteOrder,
 ) -> PvaResult<()> {
-    if !ch.control.is_closed() {
-        let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
+    if let Some(buf) = refusal(ch, kind, ioid, subcmd, status, order) {
         chan_tx.send_in_turn(ioid, buf).await;
     }
     Ok(())
+}
+
+/// What [`refuse_init`] sends.
+fn refusal(
+    ch: &ChannelState,
+    kind: OpKind,
+    ioid: u32,
+    subcmd: u8,
+    status: Status,
+    order: ByteOrder,
+) -> Option<Vec<u8>> {
+    (!ch.control.is_closed()).then(|| build_op_error_frame(kind, ioid, subcmd, status, order))
 }
 
 /// Encode a single op error reply frame (`kind` command, `ioid`,
@@ -12956,9 +13051,7 @@ fn build_op_error_frame(
 /// sends operation diagnostics this way. The payload layout mirrors the
 /// client decoder `client_native::server_conn` (and is
 /// `ioid:u32 + mtype:u8 + message:string`); the client logs `Warning`
-/// (1) at `warn!` and `Fatal` (3) at `error!`. Used by the MONITOR INIT
-/// owner to surface [`MonitorOptionDiag`] negotiation diagnostics, and
-/// by [`flush_remote_log`] to surface source-layer ones.
+/// (1) at `warn!` and `Fatal` (3) at `error!`.
 fn build_message_frame(
     mut payload: FrameBuf,
     ioid: u32,
@@ -12972,28 +13065,28 @@ fn build_message_frame(
     payload.seal(true, order, Command::Message.code())
 }
 
-/// Drain a source's per-operation [`RemoteLog`](crate::server_native::source::RemoteLog) onto the wire as
-/// IOID-tagged `CMD_MESSAGE` frames — the Rust half of pvxs
-/// `RemoteLogger::logRemote()` (`serverconn.cpp:146-160`), which the
-/// pvxs IOC source layer uses for "present but unusable option"
-/// diagnostics (`ioc/groupsource.cpp:560`, `ioc/singlesource.cpp:129`,
-/// `ioc/iocsource.cpp:447`).
-///
-/// Called immediately after every `ChannelSource` INIT call and before that
-/// INIT's reply is enqueued, so a diagnostic always precedes the reply it
-/// qualifies — the order pvxs produces, where `logRemote` runs inside the
-/// source callback and the reply is sent when it returns. An EXEC's
-/// diagnostics are part of its reply ([`ExecReply::after`]).
-async fn flush_remote_log(
+/// Drain an op's [`RemoteLog`](crate::server_native::source::RemoteLog) into
+/// `reply` as IOID-tagged `CMD_MESSAGE` frames ahead of it: the Rust half of pvxs
+/// `RemoteLogger::logRemote()` (`serverconn.cpp:146-160`), which the pvxs IOC
+/// source layer uses for "present but unusable option" diagnostics
+/// (`ioc/groupsource.cpp:560`, `ioc/singlesource.cpp:129`,
+/// `ioc/iocsource.cpp:447`). pvxs logs inside the source callback and replies
+/// when it returns; in the reply's own entry nothing comes between them, and
+/// no diagnostic leaves without its reply.
+fn log_ahead(
+    reply: &mut Vec<u8>,
     log: &crate::server_native::source::RemoteLog,
     ioid: u32,
     order: ByteOrder,
-    tx: &ChannelTx,
 ) {
-    for frame in message_frames(log, ioid, order) {
-        if tx.send(frame).await.is_err() {
-            return;
-        }
+    let mut head = Vec::new();
+    for message in message_frames(log, ioid, order) {
+        head.extend_from_slice(&message);
+    }
+    if !head.is_empty() {
+        // In place: a copy would hold a large reply twice.
+        reply.reserve_exact(head.len());
+        reply.splice(0..0, head);
     }
 }
 
@@ -15907,10 +16000,11 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
 
-        // The FIRST frame on the wire is the diagnostic CMD_MESSAGE,
-        // emitted before the INIT reply (pvxs `logRemote` precedes the
-        // subscribe/reply).
-        let frame = rx.recv().await.expect("a diagnostic CMD_MESSAGE frame");
+        // The FIRST frame on the wire is the diagnostic CMD_MESSAGE, in one entry
+        // with the INIT reply (pvxs `logRemote` precedes the subscribe/reply).
+        let entry = rx.recv().await.expect("the INIT's entry");
+        let message = PvaHeader::decode(&mut std::io::Cursor::new(&entry[..])).unwrap();
+        let (frame, reply) = entry.split_at(PvaHeader::SIZE + message.payload_length as usize);
         assert_eq!(
             frame[3],
             Command::Message.code(),
@@ -15929,8 +16023,6 @@ mod tests {
             frame.windows(needle.len()).any(|w| w == needle),
             "message names the pipeline option"
         );
-        // The INIT reply follows the diagnostic.
-        let reply = rx.recv().await.expect("INIT reply");
         assert_eq!(
             reply[3],
             Command::Monitor.code(),
@@ -20166,7 +20258,7 @@ mod tests {
         let searches = CircuitSearches::new(claims, "127.0.0.1:34567".parse().unwrap());
         let config = PvaServerConfig::default();
         let reactor = crate::test_reactor();
-        let (tx, _rx) = test_srv_tx(1);
+        let (tx, mut rx) = test_srv_tx(1);
         let search = |names| {
             let body = build_search_body(ByteOrder::Little, 3, 0x00, &["tcp"], names);
             synth_frame(Command::Search, ByteOrder::Little, body)
@@ -20176,6 +20268,12 @@ mod tests {
         let first = handle_tcp_search(&searches, &frame, &tx, &config, 5075, &reactor);
         first.await.unwrap();
         assert_eq!(searches.kept.len(), 1);
+        rx.try_recv().expect("the answer for A");
+        let _room = tx
+            .host
+            .from_loop
+            .acquire_now(usize::MAX)
+            .expect("no reply waits");
 
         source.looked_up(&["LATER:NOT_HERE"], false);
         let frame = search(&[(1, "A"), (2, "LATER:NOT_HERE")]);
@@ -27581,7 +27679,7 @@ mod put_answer_line_tests {
     fn next(line: &ReplyLine) -> Option<u8> {
         let (_, due) = line.waiting.lock().due.pop_front()?;
         match due {
-            Due::Answer(held) => Some(held.answer.ioid as u8),
+            Due::Answer(laid) => laid.answer().map(|answer| answer.ioid as u8),
             Due::Events(_) => None,
         }
     }
@@ -27792,6 +27890,13 @@ mod reply_order_tests {
 
     fn body(id: u16) -> AnswerBody {
         AnswerBody::Encoded(ExecReply::done(frame(id)))
+    }
+
+    /// Answer `id` in a frame of `len` bytes.
+    fn long(id: u16, len: usize) -> Vec<u8> {
+        let mut long = vec![0; len];
+        long[PvaHeader::SIZE..][..2].copy_from_slice(&frame(id));
+        long
     }
 
     struct Wire {
@@ -28344,7 +28449,7 @@ mod reply_order_tests {
             for _ in 0..turns_before_the_read {
                 wire.queues.subscribers.take_turns().await;
             }
-            let read = wire.read();
+            let mut read = wire.read();
             {
                 let mut come = std::pin::pin!(read.come());
                 let polled = come.as_mut().poll(&mut Context::from_waker(&waker));
@@ -28934,10 +29039,8 @@ mod reply_order_tests {
         // Of a last request, it goes ahead of the INIT reply of the next.
         let (before, tx) = (wire.read(), wire.tx.tx.clone());
         reply(&wire, 3, 13);
-        let mut opened = Box::pin(tx.send_in_turn(AnswersOf::Op(7), frame(20)));
-        assert!(polled(opened.as_mut()).is_pending());
+        tx.send_in_turn(AnswersOf::Op(7), frame(20)).await;
         drop(before);
-        opened.await;
         reply(&wire, 4, 14);
         assert_eq!(wire.written_now().await, [13, 20, 14]);
         assert_eq!(wire.held(), 0);
@@ -29217,7 +29320,7 @@ mod reply_order_tests {
         let mut wire = Wire::new(8);
         let budget = wire.tx.tx.budget.clone();
         let batch = WriteBatch {
-            held: (budget.acquire_now(usize::MAX), Some(wire.fill_line())),
+            held: (budget.acquire_now(usize::MAX), None, Some(wire.fill_line())),
             ..Default::default()
         };
         let encoded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -29344,13 +29447,14 @@ mod reply_order_tests {
 
         let mut wire = Wire::new(8);
         let tx = wire.tx.tx.clone();
-        let slot = tx.reserve_rx_now(usize::MAX).expect("an empty queue");
+        let RxSlot { bytes, permit } = tx.reserve_rx_now(usize::MAX).expect("an empty queue");
         wire.queues = Wire::new(1).queues;
         let (reply, seen) = watch(&wire);
         let mut room = std::pin::pin!(tx.budget.acquire(1));
         let mut cx = Context::from_waker(&reply);
         assert!(room.as_mut().poll(&mut cx).is_pending());
-        slot.send_next(tx.host.replies.waiting.lock(), frame(1).into());
+        let reply = Queued(frame(1).into(), FrameHold::Rx(bytes));
+        WaitingReplies::send_next(tx.host.replies.waiting.lock(), permit, reply);
         assert_eq!(seen(), [true, true], "a reply that finds the writer gone");
 
         // The writer's end wakes two that wait for a slot, one after the other,
@@ -29362,19 +29466,23 @@ mod reply_order_tests {
                 "next in line",
                 |ReplyPermit {
                      slot,
-                     frame,
+                     reply,
                      turn: _,
                  },
                  tx| {
-                    slot.send_next(tx.host.replies.waiting.lock(), frame.into())
+                    WaitingReplies::send_next(tx.host.replies.waiting.lock(), slot, reply)
                 },
             ),
         ];
         for (way, goes) in ways {
             let mut wire = Wire::new(1);
             let tx: &SrvTx = Box::leak(Box::new(wire.tx.tx.clone()));
-            let last = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
-            let last = parking_lot::Mutex::new(Some(last.expect("an empty queue")));
+            let reply = tx.room_from_loop(frame(1)).await;
+            let last = parking_lot::Mutex::new(Some(ReplyPermit {
+                slot: tx.rx_slot_now().expect("an empty queue"),
+                reply: reply.expect("room for the reply"),
+                turn: ReplyTurn::take(&tx.host, AnswersOf::Op(1)),
+            }));
             let first = Waker::from(Arc::new(Meanwhile(move || {
                 let last = last.lock().take();
                 last.into_iter().for_each(|last| goes(last, tx));
@@ -29505,9 +29613,9 @@ mod reply_order_tests {
         let full = dice.one_in(3).then(|| wire.fill_line());
         let monitors = [wire.monitor(0).await, wire.monitor(1).await];
         let (mut sources, mut ops, mut owed) = (Vec::new(), Vec::new(), Vec::new());
-        let mut got = Vec::new();
+        let (mut opened, mut got) = (Vec::new(), Vec::new());
         for id in 2..150 {
-            match dice.below(10) {
+            match dice.below(12) {
                 0 | 1 => {
                     let (source, value) = tokio::sync::oneshot::channel::<()>();
                     sources.push(source);
@@ -29533,8 +29641,27 @@ mod reply_order_tests {
                     ops.push((id, wire.get(id)));
                     owed.push(id);
                 }
+                9 => {
+                    let answers = match dice.one_in(3) {
+                        true => AnswersOf::Channel(1),
+                        false => AnswersOf::Op(id.into()),
+                    };
+                    let reply = wire.tx.tx.send_in_turn(answers, frame(id));
+                    assert!(polled(std::pin::pin!(reply)).is_ready(), "{id}");
+                    owed.push(id);
+                }
+                10 => {
+                    let std::task::Poll::Ready(monitor) = polled(std::pin::pin!(wire.unseated(id)))
+                    else {
+                        panic!("the read loop waits with INIT {id}");
+                    };
+                    opened.push(monitor);
+                    owed.push(id);
+                }
                 _ => {
-                    let (_, post) = &monitors[dice.below(2) as usize];
+                    let all = monitors.iter().chain(&opened);
+                    let at = dice.below((monitors.len() + opened.len()) as u64) as usize;
+                    let (_, post) = all.into_iter().nth(at).expect("a monitor");
                     let large = UPDATES_AHEAD_BYTES as usize + 1;
                     post.send_large(id, [16, large][usize::from(dice.one_in(3))]);
                     owed.push(id);
@@ -29552,7 +29679,7 @@ mod reply_order_tests {
         }
         let once: std::collections::HashSet<_> = got.iter().collect();
         assert_eq!(once.len(), got.len(), "{got:?}");
-        drop(monitors);
+        drop((monitors, opened));
         wire.written_now().await;
         assert_eq!((wire.waiting(), wire.held()), (0, 0));
         assert_ages(&wire.tx.tx.host.lock());
@@ -30155,17 +30282,13 @@ mod reply_order_tests {
             assert_eq!(wire.one().await, [1]);
             let _get = wire.get(9);
             let tx = wire.tx.tx.clone();
-            let opens = tx.send_hosting(10, frame(10), |_| (std::future::pending(), ()));
-            let mut opens = std::pin::pin!(opens);
-            assert!(polled(opens.as_mut()).is_pending());
-            assert_eq!(wire.written_now().await, [3, 9]);
-            assert!(polled(opens.as_mut()).is_ready());
-            assert_eq!(wire.written_now().await, [10, 8, 2, 4][..2 + stays]);
+            tx.send_hosting(10, frame(10), |_| (std::future::pending(), ()))
+                .await;
+            assert_eq!(wire.written_now().await, [3, 9, 10, 8, 2, 4][..4 + stays]);
         }
     }
 
-    /// Its INIT reply waits for a read that is owed more than the answer. This one
-    /// goes a write later than without it.
+    /// Its INIT reply stands behind a read that is owed more than the answer.
     #[epics_macros_rs::epics_test]
     async fn a_monitor_being_opened_holds_no_answer_past_the_bound() {
         let half = UPDATES_AHEAD_BYTES as usize / 2;
@@ -30177,12 +30300,10 @@ mod reply_order_tests {
             assert_eq!(wire.one().await, [1]);
             let read = wire.read();
             let tx = wire.tx.tx.clone();
-            let opens = tx.send_hosting(10, frame(10), |_| (std::future::pending(), ()));
-            let mut opens = std::pin::pin!(opens);
-            assert!(polled(opens.as_mut()).is_pending());
+            tx.send_hosting(10, frame(10), |_| (std::future::pending(), ()))
+                .await;
             assert_eq!(wire.written_now().await, [2, 3, 8, 4, 5]);
             drop(read);
-            assert!(polled(opens.as_mut()).is_ready());
             assert_eq!(wire.written_now().await, [10]);
         }
     }
@@ -30923,11 +31044,10 @@ mod reply_order_tests {
         let tx = wire.tx.tx.clone();
         let writer = Arc::new(Writer(tx.host.clone(), Default::default()));
         let waker = Waker::from(writer.clone());
-        let reply = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
         let mut queued = std::pin::pin!(wire.queues.rx.recv());
         let taken = queued.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(taken.is_pending());
-        reply.expect("an open queue").send(None);
+        tx.send_in_turn(AnswersOf::Op(1), frame(1)).await;
         assert_eq!(*writer.1.lock(), [true]);
     }
 
@@ -30937,7 +31057,16 @@ mod reply_order_tests {
         let mut wire = Wire::new(8);
         let (_monitor, post) = wire.monitor(0).await;
         let tx = wire.tx.tx.clone();
-        let reply = tx.reserve_in_turn(AnswersOf::Op(1), frame(1)).await;
+        let read = wire.read();
+        let of = AnswerKey {
+            sid: 1,
+            ioid: 1,
+            op: 1,
+        };
+        let of_read = wire.tx.clone();
+        let encode = |_: &SrvTx| ExecReply::done(frame(1));
+        let (_, reply) = of_read.reserve_reply(encode, read, of).await;
+        assert!(matches!(reply, Some(ExecPermit::Rx(_))));
         post.send(2).unwrap();
         assert_eq!(wire.written_now().await, [0; 0]);
         drop(reply);
@@ -30998,6 +31127,290 @@ mod reply_order_tests {
         assert_eq!(written(&mut batch).await, [0]);
         post.send(1).unwrap();
         assert_eq!(wire.written(1).await, [1]);
+    }
+
+    /// An INIT, a MONITOR's with its subscriber, and the end of a channel.
+    #[epics_macros_rs::epics_test]
+    async fn the_read_loop_does_not_wait_for_a_read() {
+        let mut wire = Wire::new(8);
+        let read = wire.read();
+        let std::task::Poll::Ready((_monitor, post)) = polled(std::pin::pin!(wire.unseated(2)))
+        else {
+            panic!("it waits with a MONITOR's INIT");
+        };
+        post.send(3).unwrap();
+        for (answers, id) in [(AnswersOf::Op(4), 4), (AnswersOf::Channel(1), 5)] {
+            let reply = wire.tx.tx.send_in_turn(answers, frame(id));
+            assert!(polled(std::pin::pin!(reply)).is_ready(), "{id}");
+        }
+        assert_eq!(wire.written_now().await, [0u16; 0]);
+        let _end = wire.reply(read, 1);
+        let got = wire.written(5).await;
+        let replies = got.iter().copied().filter(|id| *id != 3);
+        assert_eq!(replies.collect::<Vec<_>>(), [1, 2, 4, 5]);
+        let at = |id| got.iter().position(|got| *got == id);
+        assert!(at(2) < at(3), "{got:?}");
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
+    }
+
+    /// Of those no op waits for, a full line drops the answers and keeps the
+    /// replies of the read loop.
+    #[epics_macros_rs::epics_test]
+    async fn a_full_line_keeps_the_replies_of_the_read_loop() {
+        let mut wire = Wire::full().await;
+        for id in [2, 3] {
+            let answer = AnswerBody::Encoded(ExecReply::done(long(id, 1 << 20)));
+            wire.answer(id).here(answer);
+        }
+        assert_eq!(wire.batch(None).await, [2]);
+        let _put = wire.put(1);
+        for (answers, id) in [(AnswersOf::Op(4), 4), (AnswersOf::Channel(1), 5)] {
+            let reply = wire.tx.tx.send_in_turn(answers, frame(id));
+            assert!(polled(std::pin::pin!(reply)).is_ready(), "{id}");
+        }
+        let monitor = polled(std::pin::pin!(wire.unseated(6)));
+        assert!(monitor.is_ready());
+        let host = wire.tx.tx.host.clone();
+        for op in [1, 4, 5, 6] {
+            host.take_back(op);
+        }
+        let full = wire.fill_line();
+        assert!(host.replies.make_room(9));
+        drop(full);
+        assert_eq!(wire.written(5).await, [3, 4, 5, 6, 0]);
+    }
+
+    /// It takes the line's lock as it is dropped.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_in_the_line_ends_with_its_op_or_the_writer() {
+        for writer_ends in [false, true] {
+            let mut wire = Wire::new(8);
+            let ahead = wire.read();
+            let subscription = Arc::new(());
+            let held = subscription.clone();
+            let opened = wire.tx.tx.send_hosting(1, frame(1), |tx| {
+                let task = async move {
+                    let _held = (tx, held);
+                    std::future::pending::<()>().await
+                };
+                (task, ())
+            });
+            let std::task::Poll::Ready((end, ())) = polled(std::pin::pin!(opened)) else {
+                panic!("the read loop waits");
+            };
+            if writer_ends {
+                let Wire { tx, queues, .. } = wire;
+                drop(queues);
+                assert_eq!(Arc::strong_count(&subscription), 1);
+                drop((ahead, end, tx));
+            } else {
+                drop((end, ahead));
+                assert_eq!(wire.written_now().await, [1]);
+                assert_eq!(Arc::strong_count(&subscription), 1);
+            }
+        }
+    }
+
+    /// The writer goes while the read loop has the place of an INIT's reply.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_whose_writer_is_gone_ends_with_its_place() {
+        let Wire { tx, queues, .. } = Wire::new(8);
+        let subscription = Arc::new(());
+        let held = subscription.clone();
+        let (subscriber, ()) = tx.tx.hosted(1, |tx| {
+            let task = async move {
+                let _held = (tx, held);
+                std::future::pending::<()>().await
+            };
+            (task, ())
+        });
+        let reply = tx.tx.room_from_loop(frame(1)).await.expect("a writer");
+        let mut turn = ReplyTurn::take(&tx.tx.host, AnswersOf::Op(1));
+        drop(queues);
+        turn.left = Left::Answer(Laid::reply(reply, Some(subscriber)));
+        drop(turn);
+        assert_eq!(Arc::strong_count(&subscription), 1);
+    }
+
+    /// `reply` sent until one waits, and how many did not.
+    async fn sent_until_one_waits<F: Future<Output = ()>>(
+        most: u16,
+        reply: impl Fn(u16) -> F,
+    ) -> (u16, std::pin::Pin<Box<F>>) {
+        for sent in 0..=most {
+            // tokio lets a task take 128 permits in one go.
+            let_others_run().await;
+            let mut next = Box::pin(reply(sent));
+            if polled(next.as_mut()).is_pending() {
+                return (sent, next);
+            }
+        }
+        panic!("{most} replies and one more, and none waits");
+    }
+
+    const _: () = assert!(
+        size_of::<(Queued, Option<HostedSubscriber>)>() + 2 * size_of::<NumberedAnswer>() + 32
+            <= LOOP_REPLY_COST
+    );
+
+    /// Eight replies of this length take all room.
+    const EIGHTH: usize = LOOP_REPLIES_BYTES / 8 - LOOP_REPLY_COST;
+    const SMALLEST: usize = PvaHeader::SIZE + 2;
+
+    #[epics_macros_rs::epics_test]
+    async fn the_read_loop_waits_for_room_for_its_replies() {
+        for numbered in [false, true] {
+            for (len, fit) in [
+                (EIGHTH, 8),
+                (EIGHTH + 1, 7),
+                (LOOP_REPLIES_BYTES / 2, 1),
+                (LOOP_REPLIES_BYTES * 2, 1),
+                (SMALLEST, LOOP_REPLIES_BYTES / (SMALLEST + LOOP_REPLY_COST)),
+            ] {
+                let fit = fit as u16;
+                let mut wire = Wire::new(64);
+                let ahead = wire.read();
+                let tx = wire.tx.tx.clone();
+                let reply = |at: u16| {
+                    let (tx, reply) = (tx.clone(), long(1 + at, len));
+                    async move {
+                        if numbered {
+                            tx.send_in_turn(AnswersOf::Op(at.into()), reply).await;
+                        } else {
+                            tx.reply_out_of_turn(reply).await;
+                        }
+                    }
+                };
+                let (sent, last) = sent_until_one_waits(fit, reply).await;
+                assert_eq!(sent, fit, "{len} bytes, numbered {numbered}");
+                drop(ahead);
+                let all = usize::from(sent) + 1;
+                let (got, ()) = tokio::join!(wire.written(all), last);
+                assert_eq!(got, (1..=sent + 1).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// What the read loop answers behind no read keeps its place ahead of what
+    /// it answers later: a client may not hear of a channel's end before it
+    /// hears of the channel.
+    #[epics_macros_rs::epics_test]
+    async fn the_end_of_a_channel_does_not_pass_its_create() {
+        for (slots, reads) in [(1, 1), (8, 1), (1, 0), (8, 0)] {
+            let mut wire = Wire::new(slots);
+            let ahead: Vec<_> = (0..reads).map(|_| wire.read()).collect();
+            let tx = wire.tx.tx.clone();
+            for id in [1, 2] {
+                let create = tx.reply_out_of_turn(frame(id));
+                assert!(polled(std::pin::pin!(create)).is_ready(), "{id}");
+            }
+            let end = tx.send_behind(Vec::new(), 2, frame(3));
+            assert!(polled(std::pin::pin!(end)).is_ready());
+            drop(ahead);
+            let got = wire.written(3).await;
+            assert_eq!(got, [1, 2, 3], "{slots} slots, {reads} reads");
+        }
+    }
+
+    /// One that found no room in the writer's queue is not passed by a later one
+    /// that does, also if the writer is in the middle of a batch.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_behind_no_read_does_not_pass_one_that_waits() {
+        for (numbered, in_batch) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("numbered {numbered}, in a batch {in_batch}");
+            let mut wire = Wire::new(1);
+            let tx = wire.tx.tx.clone();
+            for id in [1, 2] {
+                let reply = tx.reply_out_of_turn(frame(id));
+                assert!(polled(std::pin::pin!(reply)).is_ready(), "{case}: {id}");
+            }
+            wire.queues.first = wire.queues.rx.try_recv().ok();
+            let laid = if numbered {
+                polled(std::pin::pin!(tx.send_in_turn(AnswersOf::Op(3), frame(3))))
+            } else {
+                polled(std::pin::pin!(tx.reply_out_of_turn(frame(3))))
+            };
+            assert!(laid.is_ready(), "{case}");
+            assert_eq!(wire.queues.rx.len(), 1, "{case}");
+            let mut batch = WriteBatch::default();
+            if in_batch {
+                wire.queues.take_due(&mut batch, &mut (0, 0));
+            } else {
+                wire.queues.fill(None, &mut batch).await;
+            }
+            assert_eq!(written(&mut batch).await, [1, 2, 3], "{case}");
+        }
+    }
+
+    /// The answer to a SEARCH whose name is found later comes from a task beside
+    /// the read loop, and no reply given after it passes it.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_does_not_pass_the_answer_for_a_name_found_later() {
+        let source = Arc::new(crate::server_native::search::held::HeldSource::default());
+        let claims = Arc::new(Claims::new(source.clone()));
+        let searches = CircuitSearches::new(claims.clone(), "127.0.0.1:34567".parse().unwrap());
+        let mut config = PvaServerConfig::default();
+        config.guid[..2].copy_from_slice(&frame(2));
+        let mut wire = Wire::new(1);
+        let tx = wire.tx.tx.clone();
+        let search = crate::codec::PvaCodec::new().build_search(1, 7, "LATER:X", [0; 4], 0, false);
+        let (search, _) = crate::decode::try_parse_frame(&search).unwrap().unwrap();
+        handle_tcp_search(
+            &searches,
+            &search,
+            &tx,
+            &config,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .unwrap();
+        tx.reply_out_of_turn(frame(1)).await;
+        wire.queues.first = wire.queues.rx.try_recv().ok();
+        source.looked_up(&["LATER:X"], true);
+        claims.room.is_whole().await;
+        tx.reply_out_of_turn(frame(3)).await;
+        let mut batch = WriteBatch::default();
+        wire.queues.fill(None, &mut batch).await;
+        assert_eq!(written(&mut batch).await, [1, 2, 3]);
+    }
+
+    /// The end of a channel waits for room in a task of its own. INITs read
+    /// after it take the room that comes, and may not stand behind it.
+    #[epics_macros_rs::epics_test]
+    async fn a_channel_ends_among_inits_that_take_all_room() {
+        let mut wire = Wire::new(64);
+        let ahead = wire.read();
+        let tx = wire.tx.tx.clone();
+        let init = |at: u16| {
+            let (tx, reply) = (tx.clone(), long(1 + at, EIGHTH));
+            async move { tx.send_in_turn(AnswersOf::Op(at.into()), reply).await }
+        };
+        for at in 0..8 {
+            assert!(polled(std::pin::pin!(init(at))).is_ready());
+        }
+        let mut end = std::pin::pin!(tx.send_behind(Vec::new(), 1, long(99, EIGHTH)));
+        assert!(polled(end.as_mut()).is_pending());
+        drop(ahead);
+        let mut got = wire.written(8).await;
+        let mut waits = Vec::new();
+        for at in 8..17 {
+            let mut init = Box::pin(init(at));
+            if polled(init.as_mut()).is_pending() {
+                waits.push(init);
+            }
+        }
+        let inits = async {
+            for init in waits {
+                init.await;
+            }
+        };
+        let all = async { tokio::join!(wire.written(10), end, inits).0 };
+        let rest = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, all).await;
+        got.extend(rest.expect("a standstill"));
+        assert_eq!(got.iter().filter(|id| **id == 99).count(), 1);
+        got.retain(|id| *id != 99);
+        assert_eq!(got, (1..=17).collect::<Vec<_>>());
     }
 }
 
@@ -33228,9 +33641,9 @@ mod tx_byte_budget_tests {
     /// written it, as an `rx` frame does.
     #[epics_macros_rs::epics_test]
     async fn a_hosted_frame_holds_its_bytes_until_written() {
-        let (tx, rx, budget, subscribers) = SrvTx::channel(4, 1024);
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(4, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let free = budget.sem.available_permits();
+        let free = |tx: &SrvTx| tx.host.from_loop.sem.available_permits();
         let (_abort, ()) = tx
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let task = async move {
@@ -33248,7 +33661,7 @@ mod tx_byte_budget_tests {
             2,
             "the INIT reply and the hosted frame"
         );
-        assert_eq!(budget.sem.available_permits(), free - 1);
+        assert_eq!(free(&tx), LOOP_REPLIES_BYTES - LOOP_REPLY_COST - 1);
         assert_eq!(queues.subscribers.host.lock().unwritten, (1, 10));
     }
 
@@ -33469,7 +33882,9 @@ mod tx_byte_budget_tests {
         use tokio::io::AsyncReadExt;
         let (tx, rx, budget, subscribers) = SrvTx::channel(8, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let free = budget.sem.available_permits();
+        let host = tx.host.clone();
+        let free = || [&budget, &host.from_loop].map(|room| room.sem.available_permits());
+        let [all, _] = free();
         let (_abort, ()) = tx
             .send_hosting(1, vec![1u8; 30], |tx| {
                 let task = async move {
@@ -33481,15 +33896,15 @@ mod tx_byte_budget_tests {
             })
             .await;
         tx.send(vec![4u8; 40]).await.expect("an rx frame");
-        let replies = 30 + 40;
-        let sent = replies + 50 + 70;
+        let held = [all - 40, LOOP_REPLIES_BYTES - LOOP_REPLY_COST - 30];
+        let sent = 30 + 40 + 50 + 70;
         let unwritten = |queues: &WriterQueues| queues.subscribers.host.lock().unwritten;
 
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
         assert_eq!(batch.frames().len(), 4);
-        assert_eq!(budget.sem.available_permits(), free - replies);
+        assert_eq!(free(), held);
         assert_eq!(unwritten(&queues), (2, 50 + 70));
 
         // A socket that takes 16 bytes until the peer reads.
@@ -33501,12 +33916,12 @@ mod tx_byte_budget_tests {
                 .is_none(),
             "the write must wait on the full socket"
         );
-        assert_eq!(budget.sem.available_permits(), free - replies);
+        assert_eq!(free(), held);
         let mut wire = vec![0u8; sent];
         let (done, read) = tokio::join!(write, peer.read_exact(&mut wire));
         assert!(matches!(done, Ok(Ok(_))));
         read.expect("the peer reads every frame");
-        assert_eq!(budget.sem.available_permits(), free);
+        assert_eq!(free(), [all, LOOP_REPLIES_BYTES]);
         queues.fill(None, &mut WriteBatch::default()).await;
         assert_eq!(unwritten(&queues), (0, 0));
     }
@@ -34549,10 +34964,11 @@ mod hosted_subscriber_tests {
         assert_eq!(longest_rx_run(frame).await, 8);
     }
 
+    /// The writer ends between the INIT reply's room in `rx` and its frame there:
+    /// the subscriber that comes back takes the line as it is dropped.
     #[epics_macros_rs::epics_test]
     async fn a_reply_refused_with_its_subscriber_leaves_the_line_free() {
-        use super::{AnswersOf, SrvTx, WriterQueues};
-
+        use super::{AnswersOf, ReplyPermit, ReplyTurn, SrvTx, WriterQueues};
         let (tx, rx, _budget, subscribers) = SrvTx::channel(1, 4096);
         let writer = WriterQueues::new(rx, subscribers);
         let subscription = Arc::new(());
@@ -34564,10 +34980,12 @@ mod hosted_subscriber_tests {
             };
             (task, ())
         });
-        let reply = tx.reserve_in_turn(AnswersOf::Op(0), vec![0; 8]).await;
+        let reply = tx.room_from_loop(vec![0; 8]).await;
         let reply = reply.expect("room for the INIT reply");
+        let turn = ReplyTurn::take(&tx.host, AnswersOf::Op(0));
+        let slot = tx.rx_slot_now().expect("an empty queue");
         drop(writer);
-        reply.send(Some(subscriber));
+        ReplyPermit { slot, reply, turn }.send(Some(subscriber));
         assert_eq!(Arc::strong_count(&subscription), 1);
     }
 
@@ -35639,6 +36057,88 @@ mod hosted_subscriber_tests {
             );
             drop(channels);
             drop(unfinished);
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
+        }
+
+        /// A DESTROY_CHANNEL waits until the channel's ops have left their
+        /// source, and not for the writer's room: an answer that waits for it
+        /// is dropped, and the DESTROY_CHANNEL reply takes its place in line.
+        #[epics_macros_rs::epics_test]
+        async fn a_destroy_waits_for_an_op_to_leave_its_source_and_not_for_room() {
+            use std::collections::HashMap;
+            use std::net::SocketAddr;
+
+            use futures_util::FutureExt;
+
+            use crate::server_native::peers::ChannelStat;
+            use crate::server_native::tcp::{
+                BitSet, ChannelOpen, ChannelState, ChannelTable, ChannelTeardownCtx, ChannelTx,
+                ClientCredentials, Command, ConnChannels, DestroyCause, OpEnd, OpKind, SrvTx,
+                TestRx, UntilEnd, finalize_channel_destroy, non_monitor_op_state,
+            };
+
+            const ROOM: usize = 4;
+            let (sid, ioid) = (3, 88);
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(8, ROOM);
+            let mut rx = TestRx::new(rx, subscribers, &tx);
+            let answers = ChannelTx::new(tx.clone(), ChannelStat::new(String::new()));
+            answers.send(vec![0u8; ROOM]).await.expect("it fits");
+
+            let (end, state) = OpEnd::new();
+            let mut answer = Box::pin(UntilEnd::new(
+                Box::pin(async move {
+                    let _ = answers.send(vec![1u8]).await;
+                }),
+                state,
+            ));
+            assert!(answer.as_mut().now_or_never().is_none(), "no room");
+
+            let intro = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+            let source = Arc::new(LoopDut::default());
+            let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+            let mut op = non_monitor_op_state(intro.clone(), OpKind::Get, BitSet::new());
+            op.data_task_end = Some(Arc::new(end));
+            let mut table = ChannelTable::new();
+            table.insert(
+                sid,
+                ChannelState::detached(ChannelOpen {
+                    name: "dut".into(),
+                    cid: 1,
+                    sid,
+                    introspection: Some(intro),
+                    source: source.clone(),
+                    stat: ChannelStat::new(String::new()),
+                    open_cred: Arc::new(ClientCredentials::anonymous(peer)),
+                })
+                .with_ops(HashMap::from([(ioid, op)])),
+            );
+            let mut channels = ConnChannels { table, peer };
+            let peer_entry = crate::server_native::peers::PeerEntry::new(false);
+            let ctx = ChannelTeardownCtx {
+                reactor: &crate::test_reactor(),
+                tx: &tx,
+                order: ByteOrder::Little,
+                peer,
+                peer_entry: &peer_entry,
+            };
+            let mut destroy = Box::pin(finalize_channel_destroy(
+                sid,
+                1,
+                DestroyCause::ClientInitiated,
+                &mut channels,
+                &ctx,
+            ));
+            assert!(
+                destroy.as_mut().now_or_never().is_none(),
+                "the op has not had its last poll"
+            );
+            assert_eq!(answer.now_or_never(), Some(()), "dropped");
+            assert_eq!(destroy.now_or_never(), Some(true));
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
+            assert_eq!(rx.recv().await.unwrap(), [0u8; ROOM]);
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply[3], Command::DestroyChannel.code());
+            drop(channels);
             assert_eq!(source.1.load(Ordering::SeqCst), 1);
         }
 

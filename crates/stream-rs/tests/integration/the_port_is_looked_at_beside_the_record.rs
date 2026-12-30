@@ -158,6 +158,40 @@ fn hears_of_the_loss(ioc: &Ioc, low: Vec<LowBand>, cycles: &str) {
     assert_eq!(ioc.get("REC"), "2");
 }
 
+/// `REC` has taken `1`; its next run has found `2` begun behind that, and the
+/// port with no more.
+fn with_a_line_found(poll_period: u32, test: impl FnOnce(&Ioc)) {
+    let protocol = format!(
+        "Terminator = LF; PollPeriod = {poll_period}; ReadTimeout = 2000; p {{ in \"%s\"; }}"
+    );
+    with(&protocol, |ioc| {
+        let before = reads(ioc);
+        piece(ioc, "1\n2");
+        wait_until("the next run", || {
+            ioc.get("N") == "1" && polls(ioc) && reads(ioc) > before
+        });
+        idle(ioc);
+        test(ioc);
+    });
+}
+
+fn a_line_found_is_asked_for_once(poll_period: u32) {
+    with_a_line_found(poll_period, |ioc| {
+        let before = reads(ioc);
+        ioc.while_held("REC", || {
+            wait_until("the look", || reads(ioc) > before);
+            pause(Duration::from_millis(2200));
+            assert_eq!(reads(ioc) - before, 1);
+        });
+        pause(LOOK);
+        // and the next run's first
+        assert_eq!(reads(ioc) - before, 2);
+        piece(ioc, "3\n");
+        wait_until("the next line", || ioc.get("N") == "2");
+        assert_eq!(ioc.get("REC"), "3");
+    });
+}
+
 macro_rules! tests {
     ($($(#[$doc:meta])* $name:ident $test:block)*) => {$(
         $(#[$doc])*
@@ -199,6 +233,22 @@ tests! {
                 pause(LOOK);
                 assert_eq!(reads(ioc) - before, 1);
             });
+        });
+    }
+    the_rest_of_a_line_found_is_asked_for_once_for_a_held_record {
+        a_line_found_is_asked_for_once(100_000);
+    }
+    the_rest_of_a_line_found_is_asked_for_once_where_no_poll_is {
+        a_line_found_is_asked_for_once(0);
+    }
+    a_line_found_goes_on_with_what_the_looks_read {
+        with_a_line_found(100_000, |ioc| {
+            write(ioc, b"P3|4\n");
+            ioc.while_held("REC", || {
+                wait_until("the rest", || ioc.left.load(Ordering::Relaxed) == 0);
+            });
+            wait_until("the line", || ioc.get("N") == "2");
+            assert_eq!(ioc.get("REC"), "234");
         });
     }
     /// A question of the line's own could wait for the port no longer than

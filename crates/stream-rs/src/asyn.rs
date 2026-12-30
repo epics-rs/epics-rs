@@ -2597,8 +2597,8 @@ impl Inner {
     fn look_on(&self, port: &mut dyn PortCalls) {
         let (asked, user) = (Instant::now(), self.user_timed(Duration::ZERO));
         let reads = port.calls_back_octets();
-        let refuses = || self.client().is_none_or(|client| !client.accepts_input());
-        if self.released.load(Ordering::Relaxed) || reads && refuses() {
+        let accepts = self.client().is_some_and(|client| client.accepts_input());
+        if self.released.load(Ordering::Relaxed) || reads && !accepts {
             return;
         }
         let mut state = self.state.lock();
@@ -2608,6 +2608,8 @@ impl Inner {
         }
         let line = match (state.io_action, state.wait) {
             (IoAction::AsyncReadMore, Wait::Unread(due)) => Some(due),
+            // an answer the run asked for owes no proof
+            (IoAction::AsyncReadMore, Wait::Timed(due)) if accepts => Some(due),
             // the timer has ended the line
             (IoAction::AsyncReadMore, Wait::Closed) => None,
             (IoAction::None | IoAction::AsyncRead | IoAction::ReceiveEvent, _) => None,
@@ -3546,6 +3548,39 @@ mod tests {
         drop(state);
         connects.join().unwrap();
         assert_eq!(asked, Ok(()));
+    }
+
+    /// The end of an answer is its own time's and owes no proof, whatever the
+    /// driver called back that still waits for the record.
+    #[test]
+    fn a_look_leaves_an_answer_its_end() {
+        let port = "ASKED_FOR";
+        let handle = connected_port(port, |base| Replies(base, b""));
+        let (reads, _ended) = Reads::new();
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
+        });
+        assert!(inner.connect_to_bus(port, 0));
+        inner.intr_callback_octet(&InterruptValue {
+            value: ParamValue::Octet(b"4".as_slice().into()),
+            ..Default::default()
+        });
+        let begun = |state: &mut State| inner.line_begun(state, Wait::Timed);
+        assert!(inner.read_request(1_000_000, 1_000_000, 0, IoAction::AsyncReadMore, begun));
+        let ends = {
+            let mut state = inner.state.lock();
+            state.silence = Duration::ZERO;
+            state.wait
+        };
+        let look = &inner.bound.get().unwrap().look;
+        inner
+            .queue(look, QueuePriority::Low, Duration::ZERO)
+            .unwrap();
+        // refused, but behind the look
+        let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+        let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+        assert!(inner.state.lock().wait == ends);
     }
 
     /// A read waits in the queue of `port` while `other` is called back for

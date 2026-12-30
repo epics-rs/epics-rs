@@ -246,7 +246,10 @@ fn taken(
                 let read = *ioc.read_at.lock().unwrap();
                 in_time = read.saturating_duration_since(came) >= READ_TIMEOUT;
             }
-            Taken(seen, alarms) => sees(ioc, seen, alarms),
+            Taken(seen, alarms) => {
+                sees(ioc, seen, alarms);
+                run_out(ioc);
+            }
             Hold => hold = Some(held("REC")),
             HoldLink => hold = Some(held("LINK")),
             Release => drop(hold.take()),
@@ -378,6 +381,23 @@ scenes! {
         [Hold, Comes("12\n3"), Silence(450), Release, Taken("12", 0), Pause(50), Comes("45\n"),
         Within(800)]
         => ("345", "1545", 0), "77\n";
+    begun_as_the_run_ends: IN, Some("\n"),
+        [Hold, Comes("9"), Silence(300), Comes("12"), Release, Taken("9", 0), Hold,
+        Silence(300), Comes("34"), Release] => ("34", "91234", 0), "77";
+    begun_as_the_run_ends_without_polls:
+        "PollPeriod = 0; ReadTimeout = 100; p { in '%d'; }", Some("\n"),
+        [Hold, Comes("9"), Silence(300), Comes("12"), Release, Taken("9", 0), Hold,
+        Silence(300), Comes("34"), Release] => ("34", "91234", 0), "77";
+    broken_off_and_begun_as_the_run_ends: LINES, Some(""),
+        [Hold, Comes("9\n1"), Release, Taken("9", 0), Hold, Comes("2"), Within(90), Silence(300),
+        Comes("34\n"), Release] => ("34", "934", 0), "77\n";
+    begun_as_the_run_ends_and_nothing: LINES, Some(""),
+        [Hold, Comes("9\n12"), Release, Taken("9", 0), Hold, Comes(""), Within(90), Silence(300),
+        Comes("34\n"), Release] => ("1234", "2134", 0), "77\n";
+    begun_as_the_run_ends_and_in_its_time:
+        "InTerminator = LF; ReadTimeout = 400; p { in '%d'; }", Some(""),
+        [Hold, Comes("9\n1"), Release, Taken("9", 0), Hold, Pause(200), Comes("2"), Within(390),
+        Pause(250), Comes("34\n"), Within(600), Release] => ("1234", "2134", 0), "77\n";
     whole_lines_of_the_port_held: IN, Some("\n"),
         [Hold, Comes("12\n"), Silence(300), Comes("34\n"), Release] => ("34", "1234", 0), "77";
     an_empty_piece_between_held: IN, Some("\n"),

@@ -834,7 +834,7 @@ async fn a_put_that_makes_no_request_holds_a_thousand_others_once() {
         }
         let mut results = Vec::new();
         for mut put in held {
-            put.run().await;
+            put.ask().await;
             results.push(put.let_go());
         }
         match why {

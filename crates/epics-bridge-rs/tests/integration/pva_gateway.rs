@@ -53,7 +53,7 @@ use epics_pva_rs::pvdata::{
 };
 use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{
-    ChannelSource, PvaServer, PvaServerConfig, SearchContext, SharedPV, SharedSource,
+    ChannelSource, PvaServer, PvaServerConfig, SearchContext, ServerReport, SharedPV, SharedSource,
 };
 use fact_budget::FACT_BUDGET;
 
@@ -103,6 +103,17 @@ fn serve_upstream_pv(
     (server, bound, pv)
 }
 
+/// A client of the gateway server of `report`, for a name it serves. Its limit
+/// is shorter than the 40 s after which a client gives up a silent connection
+/// and asks again, so a reply the gateway loses still fails the test. A name
+/// the gateway denies is asked with `client_config`: the wait for it runs out.
+fn client_of(report: ServerReport) -> PvaClient {
+    PvaClient::builder()
+        .server_addr(([127, 0, 0, 1], report.tcp_port).into())
+        .timeout(FACT_BUDGET / 2)
+        .build()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_get_forwards_upstream_value() {
     let (_us_server, us_addr, us_pv) = spawn_upstream("GW:GET:PV", 42.5);
@@ -135,7 +146,7 @@ async fn gateway_get_forwards_upstream_value() {
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
     // Downstream client pinned at the gateway.
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
     let result = ds.pvget_full("GW:GET:PV").await.expect("downstream get");
     match result.value {
         PvField::Scalar(ScalarValue::Double(v)) => assert_eq!(v, 42.5),
@@ -435,7 +446,7 @@ async fn gateway_control_prefix_cache_size() {
     };
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
 
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
 
     // Initial cache is empty.
     let snap = ds.pvget_full("gw:cacheSize").await.expect("cacheSize get");
@@ -533,7 +544,10 @@ async fn multi_tenant_gateway_routes_to_correct_upstream() {
 
     // Build a downstream client pointed at the "merged" server.
     let server = gw.downstream("merged").expect("merged server present");
-    let ds = server.client_config();
+    let ds = PvaClient::builder()
+        .server_addr(server.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
 
     let snap = ds.pvget_full("A:VAL").await.expect("A:VAL via gateway");
     let v = match snap.value {
@@ -631,7 +645,7 @@ async fn multi_tenant_get_holdoff_combines_gets_upstream() {
             .connect_timeout(FACT_BUDGET)
             .start(&test_reactor())
             .expect("multi-tenant start");
-        let ds = gw.downstream("D").expect("downstream").client_config();
+        let ds = client_of(gw.downstream("D").expect("downstream").report());
 
         let (a, b, c) = tokio::join!(ds.pvget_full(PV), ds.pvget_full(PV), ds.pvget_full(PV));
         let mut values: Vec<f64> = [a, b, c]
@@ -689,7 +703,7 @@ async fn multi_tenant_get_holdoff_is_shared_by_aliases_of_one_upstream_pv() {
         .connect_timeout(FACT_BUDGET)
         .start(&test_reactor())
         .expect("multi-tenant start");
-    let ds = gw.downstream("D").expect("downstream").client_config();
+    let ds = client_of(gw.downstream("D").expect("downstream").report());
 
     let (one, two) = tokio::join!(ds.pvget_full("GW:ONE"), ds.pvget_full("GW:TWO"));
     let one = scalar_double(&one.expect("GET GW:ONE").value);
@@ -746,7 +760,10 @@ async fn multi_tenant_downstream_acl_denies_pv() {
     let server = gw
         .downstream("restricted")
         .expect("restricted server present");
-    let ds = server.client_config();
+    let ds = PvaClient::builder()
+        .server_addr(server.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
 
     // Denied: the ACL short-circuits before reaching upstream S.
     // absence-window: the denied name must not resolve.
@@ -797,7 +814,7 @@ async fn multi_tenant_downstream_read_only_rejects_put() {
         .expect("multi-tenant start");
 
     let server = gw.downstream("ro").expect("ro server present");
-    let ds = server.client_config();
+    let ds = client_of(server.report());
     let err = ds
         .pvput("MT:RO:PV", "99")
         .await
@@ -857,7 +874,7 @@ async fn critical1_read_only_gateway_rejects_put() {
     cfg.read_only = true;
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("read-only gateway start");
 
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
     let err = ds
         .pvput("GW:RO:PV", "99")
         .await
@@ -1866,7 +1883,7 @@ async fn critical1_audit_layer_records_put() {
     })));
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("audit gateway start");
 
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
     // PUT is rejected by the inner ReadOnly layer; the outer Audit
     // layer must still record it.
     let _ = ds.pvput("GW:AUDIT:PV", "12").await;
@@ -3024,8 +3041,7 @@ async fn gateway_get_frames_upstream_marks_not_a_full_mask() {
         "upstream must frame only the leaf it assigned"
     );
 
-    let down = gw
-        .client_config()
+    let down = client_of(gw.report())
         .pvget_marked(pv)
         .await
         .expect("downstream get must succeed");
@@ -3138,7 +3154,7 @@ async fn r18_28_gateway_monitor_seed_declares_whole_structure() {
         Period::new(Duration::from_secs(60)).unwrap(),
     );
     let entry = cache
-        .lookup(pv, Duration::from_secs(5))
+        .lookup(pv, FACT_BUDGET)
         .await
         .expect("the upstream monitor opens");
     tokio::time::timeout(FACT_BUDGET, async {
@@ -3226,7 +3242,7 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
     let (up, down) = (tx.clone(), tx);
     let _watch = client
@@ -3479,7 +3495,7 @@ async fn a_put_lost_after_its_data_went_out_is_not_retried() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let mut session = client
         .pvput_open(SwallowingUpstream::PV, None)
         .await
@@ -3557,7 +3573,7 @@ fn long_ids_gateway(pv_name: &str, held: usize) -> (PvaServer, SharedPV, PvaGate
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
     let (_us, _pv, gw) = long_ids_gateway("GW:LONG:PV", PAST_A_SERVERS_CEILING);
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let read = client.pvget("GW:LONG:PV").await.expect("GET");
     assert_eq!(elements(&read), Some(PAST_A_SERVERS_CEILING));
 
@@ -3583,7 +3599,7 @@ async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_downstream_put_past_the_servers_ceiling_is_refused() {
     let (_us, pv, gw) = long_ids_gateway("GW:LONG:PUT", 1);
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     for (sent, held) in [(PAST_A_SERVERS_CEILING, 1), (2, 2)] {
         let mut session = client
             .pvput_open("GW:LONG:PUT", None)
@@ -3707,7 +3723,7 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let request = epics_pva_rs::pv_request::PvRequestExpr::parse("field(value)")
         .unwrap()
         .to_pv_field();
@@ -3839,7 +3855,7 @@ async fn a_union_in_a_request_reaches_the_upstream() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
     let mut monitors = Vec::new();
     let mut asked = async || {
         let request = tokio::time::timeout(FACT_BUDGET, seen.recv()).await;
@@ -4125,7 +4141,7 @@ async fn r18_27_gateway_forwards_the_upstream_status_verbatim() {
     );
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
-    let client = gw.client_config();
+    let client = client_of(gw.report());
 
     let err = client
         .pvput_pv_field(RefusingUpstream::PV, &nt_double_value(7.0))
@@ -4162,8 +4178,7 @@ async fn the_gateway_forwards_the_upstream_get_refusal() {
     let gw =
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
 
-    let err = gw
-        .client_config()
+    let err = client_of(gw.report())
         .pvget_full(RefusingUpstream::PV)
         .await
         .expect_err("the upstream refuses this read, so the gateway GET must fail");
@@ -4323,13 +4338,18 @@ async fn a_pvlist_deny_refuses_the_name_and_allow_forwards_it() {
         9.0
     );
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nUS:SECRET.* DENY\n").await;
-    let ds = gw.client_config();
 
     assert_eq!(
-        get_double(ds.pvget_full("US:OPEN").await.expect("allowed get")),
+        get_double(
+            client_of(gw.report())
+                .pvget_full("US:OPEN")
+                .await
+                .expect("allowed get")
+        ),
         4.5
     );
-    ds.pvget_full("US:SECRET")
+    gw.client_config()
+        .pvget_full("US:SECRET")
         .await
         .expect_err("a DENYed name must not be served");
     let cached: Vec<String> = gw
@@ -4376,7 +4396,7 @@ async fn a_pvlist_deny_from_refuses_the_named_peer() {
 async fn a_pvlist_alias_routes_to_the_upstream_name() {
     let (_us, us_addr, _pv) = spawn_upstream("US:REAL", 12.25);
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\nGW:(.*) ALIAS US:\\1\n").await;
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
 
     assert_eq!(
         get_double(ds.pvget_full("GW:REAL").await.expect("alias get")),
@@ -4502,7 +4522,7 @@ async fn a_reload_allowing_a_name_serves_it() {
     reload_pvlist(&gw, ".* ALLOW\n");
     assert_eq!(
         get_double(
-            gw.client_config()
+            client_of(gw.report())
                 .pvget_full("US:LATER")
                 .await
                 .expect("served after the reload")
@@ -4615,7 +4635,7 @@ async fn the_acf_inputs_are_read_through_the_upstream_client() {
     .await
     .expect("ACF loads");
     let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
-    let ds = gw.client_config();
+    let ds = client_of(gw.report());
 
     assert_eq!(
         get_double(

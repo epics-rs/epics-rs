@@ -38,8 +38,9 @@ async fn main() -> epics_base_rs::error::CaResult<()> {
 }
 ```
 
-`st.cmd`, for two filters moved by the `bo` records `BL1:out1` and `BL1:out2`,
-whose states are named `Out` and `In`:
+`st.cmd`, with your own records: `BL1:energy`, the photon energy in keV, and
+`BL1:out1` and `BL1:out2`, the `bo` records that move the two filters, whose
+states are named `Out` and `In`:
 
 ```
 dbLoadRecords("$(OPTICS)/db/filterDrive.db", "P=BL1:,R=filter:,DESC=filters,KEV=BL1:energy")
@@ -80,7 +81,11 @@ program by name from Rust.
   `motor` from motor-rs, `epid` from std-rs, `asyn` from asyn-rs.
 - `drivers::hsc` and `drivers::qxbpm` hold a simulated HSC-1 and beam position
   monitor, with the st.cmd commands `simHscCreate(port, [pollMs=100])` and
-  `simQxbpmCreate(port, [x=0], [y=0], [pollMs=100])`.
+  `simQxbpmCreate(port, [x=0], [y=0], [pollMs=100])`. The IOC registers them,
+  `HscHolder::sim_hsc_create_command()` and
+  `QxbpmHolder::sim_qxbpm_create_command()`, with `register_startup_command`, and
+  calls each holder's `start_all_polling()` in `register_after_init`: until then
+  no readback changes.
 - `ui/` has the PyDM screens.
 
 ## Links

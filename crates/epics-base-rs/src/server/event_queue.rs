@@ -37,6 +37,9 @@
 //!   each of them has one entry. The append branch of [`EventSink::post`] sets
 //!   the mark with a first entry that gives way to the next like it, and clears
 //!   it with a second entry; `QueInner::release` clears it with the last.
+//! * MUST: `n_sharers` is the number of attached subscriptions that are
+//!   `sharer`, which attach fixes. It moves where `quota` moves, so a cancelled
+//!   one counts until its entries drain.
 //! * MUST: the ring is C's `evque`: `used` entries from `getix`, each a
 //!   [`PostLog`] and the slot it was posted to, made once at queue creation;
 //!   `used == Σ npend` and a post writes into it, never allocates.
@@ -511,6 +514,9 @@ struct SubQ {
     last: usize,
     /// Counted in [`QueInner::n_one_place`].
     one_place: bool,
+    /// Counted in [`QueInner::n_sharers`]: a monitor by value, and not of
+    /// DBE_PROPERTY alone.
+    sharer: bool,
     /// C `nreplace` — posts that overwrote `*pLastLog`.
     nreplace: u64,
     /// Posts absorbed by C's early-drop, which keeps no counter of its own.
@@ -545,7 +551,14 @@ impl SubQ {
         self.gone & Self::READER_GONE != 0
     }
 
-    fn new(id: AttachId, sid: u32, kind: LogKind, context: DeliveryContext) -> Self {
+    fn new(
+        id: AttachId,
+        sid: u32,
+        kind: LogKind,
+        mask: EventMask,
+        context: DeliveryContext,
+    ) -> Self {
+        let updates = EventMask::VALUE | EventMask::LOG | EventMask::ALARM;
         Self {
             id,
             sid,
@@ -553,6 +566,7 @@ impl SubQ {
             npend: 0,
             last: 0,
             one_place: false,
+            sharer: kind == LogKind::Val && mask.intersects(updates),
             nreplace: 0,
             ncollapse: 0,
             gone: 0,
@@ -656,6 +670,9 @@ struct QueInner {
     /// Monitors whose one entry gives way to their next post, as that of an
     /// array does ([`LogData::latest_only`]).
     n_one_place: usize,
+    /// Monitors that can come to need several places: a share is held back for
+    /// one of them that has nothing waiting, for no other.
+    n_sharers: usize,
     /// C `event_read`'s drain loop is in flight in a monitor's own reader: it
     /// does not re-consult `flowCtrlMode` per entry, and ends with the queue
     /// empty.
@@ -711,18 +728,18 @@ impl QueInner {
     }
 
     /// The entries each monitor may have while the user is behind: the places
-    /// below `replace_from`, for the monitors that have an entry and for one
-    /// more, so that the next to be posted to twice finds room for both. Never
-    /// under `EVENT_ENTRIES - 1`, what every monitor of a full queue has.
+    /// below `replace_from`, for the monitors that have an entry and, while there
+    /// are more than those in `n_sharers`, for one more, so that the next to be
+    /// posted to twice finds room for both. Never under `EVENT_ENTRIES - 1`, what
+    /// every monitor of a full queue has.
     ///
     /// One of `n_one_place` has its place and no share. A queue sets no limit while
     /// no monitor that can have several entries waits on it; that of the post, which
     /// has its entry by now, counts.
     fn limit(&self) -> Option<usize> {
         let waiting = self.used - self.n_duplicates - self.n_one_place;
-        let monitors = self.quota / EVENT_ENTRIES - self.n_one_place;
         let places = self.replace_from - self.n_one_place;
-        (waiting > 0).then(|| places / (waiting + 1).min(monitors))
+        (waiting > 0).then(|| places / (waiting + usize::from(self.n_sharers > waiting)))
     }
 
     /// C `event_remove`'s accounting for one entry of `id` leaving the ring
@@ -788,9 +805,9 @@ impl QueInner {
 
     /// Detach `id`'s subscription, which its reader's end has emptied.
     fn free_slot(&mut self, id: AttachId) {
-        let sub = self.subs[usize::from(id.slot())].take();
-        if sub.is_some_and(|s| s.producer_gone() && !s.end_reported) {
-            self.unreported_ends -= 1;
+        if let Some(sub) = self.subs[usize::from(id.slot())].take() {
+            self.n_sharers -= usize::from(sub.sharer);
+            self.unreported_ends -= usize::from(sub.producer_gone() && !sub.end_reported);
         }
         self.free.push(id.slot());
         self.quota -= EVENT_ENTRIES;
@@ -929,6 +946,7 @@ impl QueInner {
         generation: u64,
         sid: u32,
         kind: LogKind,
+        mask: EventMask,
         context: &DeliveryContext,
     ) -> Option<AttachId> {
         if self.quota >= self.size - EVENT_ENTRIES {
@@ -940,7 +958,9 @@ impl QueInner {
             .pop()
             .expect("the quota caps monitors at the slab's size");
         let id = AttachId::new(generation, slot);
-        self.subs[usize::from(slot)] = Some(SubQ::new(id, sid, kind, context.clone()));
+        let sub = SubQ::new(id, sid, kind, mask, context.clone());
+        self.n_sharers += usize::from(sub.sharer);
+        self.subs[usize::from(slot)] = Some(sub);
         Some(id)
     }
 
@@ -986,6 +1006,7 @@ impl EvQue {
                 used: 0,
                 n_duplicates: 0,
                 n_one_place: 0,
+                n_sharers: 0,
                 draining: false,
                 in_burst: false,
                 listed: false,
@@ -1548,20 +1569,21 @@ impl EventUser {
         &self,
         sid: u32,
         kind: LogKind,
+        mask: EventMask,
         context: &DeliveryContext,
     ) -> (Pin<Arc<EvQue>>, AttachId) {
         let mut chain = self.ques.lock();
         let ques = &mut chain.ques;
         let generation = AttachId::next_generation();
         for que in ques.iter() {
-            if let Some(id) = que.lock().try_attach(generation, sid, kind, context) {
+            if let Some(id) = que.lock().try_attach(generation, sid, kind, mask, context) {
                 return (que.clone(), id);
             }
         }
         let que = EvQue::new(self.flow.clone(), ques.len(), events_per_que());
         let id = que
             .lock()
-            .try_attach(generation, sid, kind, context)
+            .try_attach(generation, sid, kind, mask, context)
             .expect("a fresh queue must admit its first monitor");
         // No wake: `ppendsem` is one slot for the whole chain, so a consumer
         // parked before this queue existed is woken by its first post, and C's
@@ -1997,10 +2019,10 @@ impl Drop for EventSink {
     }
 }
 
-/// [`attach_with`] for a monitor read through its own [`EventReader`], which
-/// needs no delivery context.
+/// [`attach_with`] for a monitor of DBE_VALUE read through its own
+/// [`EventReader`], which needs no delivery context.
 pub fn attach(user: &EventUser, sid: u32, kind: LogKind) -> (EventSink, EventReader) {
-    attach_with(user, sid, kind, no_context())
+    attach_with(user, sid, kind, EventMask::VALUE, no_context())
 }
 
 /// The context of a monitor nobody delivers through [`EventUser::poll_next`].
@@ -2009,17 +2031,19 @@ pub fn no_context() -> &'static DeliveryContext {
     &NONE
 }
 
-/// C `db_add_event`: attach client monitor `sid` to `user`'s queue chain in a
-/// fresh slot of `kind` that carries `context` to the circuit consumer, and
-/// hand back the producer and consumer halves. The slot is deliverable at
-/// once, as a C `evSubscrip` is to `event_read` before `db_event_enable`.
+/// C `db_add_event`: attach client monitor `sid` of the events `mask` to
+/// `user`'s queue chain in a fresh slot of `kind` that carries `context` to the
+/// circuit consumer, and hand back the producer and consumer halves. The slot is
+/// deliverable at once, as a C `evSubscrip` is to `event_read` before
+/// `db_event_enable`.
 pub fn attach_with(
     user: &EventUser,
     sid: u32,
     kind: LogKind,
+    mask: EventMask,
     context: &DeliveryContext,
 ) -> (EventSink, EventReader) {
-    let (que, id) = user.attach_que(sid, kind, context);
+    let (que, id) = user.attach_que(sid, kind, mask, context);
     (
         EventSink {
             que: que.clone(),
@@ -4174,14 +4198,14 @@ mod tests {
         let user = EventUser::new();
         let ctx: DeliveryContext = Arc::new(7u32);
         // Its slot stays for the drain of its last entry.
-        let (a, ra) = attach_with(&user, 1, LogKind::Val, &ctx);
+        let (a, ra) = attach_with(&user, 1, LogKind::Val, EventMask::VALUE, &ctx);
         a.post(ev(10));
         drop(ra);
         drop(a);
         assert_eq!(Arc::strong_count(&ctx), 1, "a kept slot kept its context");
         assert!(circuit_now(&user).is_pending());
         // Freed by its reader's drop with nothing queued.
-        let (b, rb) = attach_with(&user, 2, LogKind::Val, &ctx);
+        let (b, rb) = attach_with(&user, 2, LogKind::Val, EventMask::VALUE, &ctx);
         drop(rb);
         drop(b);
         assert_eq!(
@@ -4404,6 +4428,7 @@ mod tests {
             &user,
             9,
             LogKind::Val,
+            EventMask::VALUE,
             &(Arc::new("old") as DeliveryContext),
         );
         old.post(ev(1));
@@ -4413,6 +4438,7 @@ mod tests {
             &user,
             9,
             LogKind::Val,
+            EventMask::VALUE,
             &(Arc::new("new") as DeliveryContext),
         );
         assert_ne!(new.post(ev(2)), PostOutcome::Closed);
@@ -4440,6 +4466,7 @@ mod tests {
             &user,
             5,
             LogKind::Val,
+            EventMask::VALUE,
             &(Arc::new("old") as DeliveryContext),
         );
         old.post(ev(1));
@@ -4448,6 +4475,7 @@ mod tests {
             &user,
             5,
             LogKind::Val,
+            EventMask::VALUE,
             &(Arc::new("new") as DeliveryContext),
         );
         new.post(ev(2));
@@ -4889,11 +4917,13 @@ mod tests {
     fn the_monitors_of_a_user_that_is_behind_have_equal_shares() {
         const BACKLOG: usize = 100;
         let room = event_que_size() - events_per_que();
-        for monitors in [8, 35, 36, 50, 70, 80] {
+        let scenes = [8, 35, 36, 50, 70, 80].map(|monitors| (monitors, EventMask::VALUE));
+        let properties = [8, 35, 50].map(|monitors| (monitors, EventMask::PROPERTY));
+        for (monitors, mask) in scenes.into_iter().chain(properties) {
             for filled_by in [None, Some(0), Some(monitors as usize - 1)] {
                 let user = EventUser::new();
                 let held: Vec<_> = (0..monitors)
-                    .map(|sid| attach(&user, sid, LogKind::Val))
+                    .map(|sid| attach_with(&user, sid, LogKind::Val, mask, no_context()))
                     .collect();
                 if let Some(one) = filled_by {
                     overrun(&held[one..=one]);
@@ -4912,7 +4942,7 @@ mod tests {
                 let (least, most) = (taken.iter().min(), taken.iter().max());
                 assert!(
                     most.unwrap() - least.unwrap() <= room / held.len().min(35),
-                    "{monitors} monitors, filled by {filled_by:?}: {taken:?}"
+                    "{monitors} monitors of {mask:?}, filled by {filled_by:?}: {taken:?}"
                 );
             }
         }
@@ -5029,6 +5059,70 @@ mod tests {
         overrun(&held);
         circuit_event(&user);
         assert_eq!(appended(&held[0].0, 1..=2), [1]);
+    }
+
+    /// A string, an array and the half of a PVA monitor that is of DBE_PROPERTY
+    /// alone: no share is held back for one of them. A property update that waits
+    /// is counted as any other.
+    #[test]
+    fn an_idle_monitor_that_needs_one_place_takes_none() {
+        for (kind, mask) in [
+            (LogKind::Ref, EventMask::VALUE),
+            (LogKind::Ref, EventMask::PROPERTY),
+            (LogKind::Val, EventMask::PROPERTY),
+        ] {
+            let user = EventUser::new();
+            let (idle, _reader) = attach_with(&user, 2, kind, mask, no_context());
+            let held = [attach(&user, 1, LogKind::Val)];
+            overrun(&held);
+            circuit_event(&user);
+            assert_eq!(appended(&held[0].0, 1..=2), [1], "{kind:?} {mask:?}");
+            if kind == LogKind::Val {
+                idle.post(ev(0));
+                for _ in 0..108 {
+                    circuit_event(&user);
+                }
+                assert_eq!(appended(&held[0].0, 1..=60).len(), 54);
+            }
+        }
+    }
+
+    /// Both halves of a PVA monitor of an array wait, on a queue of their own and
+    /// on that of a number.
+    #[test]
+    fn the_halves_of_an_array_take_a_place_each() {
+        for (places, number_at) in [(3, 1), (events_per_que(), 0)] {
+            let user = EventUser::new();
+            user.ques.lock().ques[0] = EvQue::new(user.flow.clone(), 0, places);
+            let halves = [EventMask::VALUE, EventMask::PROPERTY]
+                .map(|mask| attach_with(&user, 1, LogKind::Ref, mask, no_context()));
+            let number = [attach(&user, 2, LogKind::Val)];
+            assert_eq!(number[0].1.queue().at, number_at);
+            overrun(&number);
+            for (half, _) in &halves {
+                half.post(wide_ref());
+            }
+            for _ in 0..108 {
+                assert_eq!(circuit_event(&user).0, 2);
+            }
+            let left = [106, 108][number_at];
+            assert_eq!(appended(&number[0].0, 1..=109).len(), left);
+        }
+    }
+
+    /// Those that wait share all the places: none is held back for the others.
+    #[test]
+    fn monitors_of_properties_alone_have_equal_parts_of_a_queue() {
+        for (flooding, limit) in [(1, 108), (2, 54), (8, 13), (35, 3)] {
+            let user = EventUser::new();
+            let held: Vec<_> = (0..35)
+                .map(|sid| attach_with(&user, sid, LogKind::Val, EventMask::PROPERTY, no_context()))
+                .collect();
+            let (other, reader) = attach(&user, 35, LogKind::Val);
+            assert_eq!(reader.queue().at, 1);
+            overrun(&held[..flooding]);
+            assert_eq!(appended(&other, 1..=109).len(), limit, "{flooding} flood");
+        }
     }
 
     /// The monitors of the first queue that filled it have the places of it by
@@ -5204,7 +5298,7 @@ mod tests {
         for reference_first in [false, true] {
             let user = EventUser::new();
             let (copies, _reader) = attach(&user, 1, LogKind::Ref);
-            let _idle = attach(&user, 3, LogKind::Val);
+            let _idle = [3, 4].map(|sid| attach(&user, sid, LogKind::Val));
             let flood = [attach(&user, 2, LogKind::Val)];
             overrun(&flood);
             for _ in 0..60 {
@@ -5312,6 +5406,7 @@ mod tests {
             assert_eq!(q.n_duplicates, duplicates);
             assert_eq!(q.n_one_place, subs().filter(|s| s.one_place).count());
             assert!(subs().all(|s| !s.one_place || s.npend == 1));
+            assert_eq!(q.n_sharers, subs().filter(|s| s.sharer).count());
         }
         let user = EventUser::new();
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -5329,6 +5424,8 @@ mod tests {
         let mut limits = [const { std::collections::BTreeSet::new() }; 2];
         // The monitors whose one entry came as a reference.
         let mut one_place = std::collections::BTreeSet::new();
+        // Those by value that are posted to for more than a property.
+        let mut sharers = std::collections::BTreeSet::new();
         for step in 0..60_000 {
             if let Some((_, _, reader)) = held.get(below(held.len().max(1))) {
                 counts_hold(&reader.queue());
@@ -5336,7 +5433,12 @@ mod tests {
             match below(20) {
                 0 if held.len() < 120 => {
                     let kind = [LogKind::Val, LogKind::Ref][below(2)];
-                    let (sink, reader) = attach(&user, step, kind);
+                    let property = EventMask::PROPERTY;
+                    let mask = [EventMask::VALUE, property, EventMask::ALARM | property][below(3)];
+                    if kind == LogKind::Val && mask != property {
+                        sharers.insert(step);
+                    }
+                    let (sink, reader) = attach_with(&user, step, kind, mask, no_context());
                     held.push((step, sink, reader));
                 }
                 1 if held.len() > 90 => {
@@ -5383,14 +5485,15 @@ mod tests {
                             sids.push(*sid);
                             sids.sort_unstable();
                             sids.dedup();
-                            let with_entry = sids.len();
                             let ones = sids.iter().filter(|sid| one_place.contains(sid)).count();
+                            let waits = sids.len() - ones;
                             sids.extend(held.iter().filter(|m| m.2.que.at == que).map(|m| m.0));
                             sids.sort_unstable();
                             sids.dedup();
-                            let share = (with_entry - ones + 1).min(sids.len() - ones);
-                            if with_entry > ones && (room - ones) / share < limit {
-                                limit = (room - ones) / share;
+                            let sharers = sids.iter().filter(|sid| sharers.contains(sid)).count();
+                            let shares = if sharers > waits { waits + 1 } else { waits };
+                            if waits > 0 && (room - ones) / shares < limit {
+                                limit = (room - ones) / shares;
                                 limits[usize::from(at_mark)].insert(limit);
                             }
                         }
@@ -5838,7 +5941,7 @@ mod tests {
         let que = || EvQue::new(FlowCtrl::new(), 0, events_per_que());
         let attach_at = |q: &EvQue, generation: u64| {
             q.lock()
-                .try_attach(generation, 1, LogKind::Val, no_context())
+                .try_attach(generation, 1, LogKind::Val, EventMask::VALUE, no_context())
                 .expect("a fresh queue admits a monitor")
         };
         let a = attach_at(&que(), (1 << 48) - 1);
@@ -5921,7 +6024,7 @@ mod tests {
         let ctx: DeliveryContext = Arc::new(7u32);
         let held = Arc::new(EpicsValue::DoubleArray(vec![1.5; 8000].into()));
         let (a, ra) = attach(&user, 1, LogKind::Val);
-        let (b, rb) = attach_with(&user, 2, LogKind::Val, &ctx);
+        let (b, rb) = attach_with(&user, 2, LogKind::Val, EventMask::VALUE, &ctx);
         let (que, id) = (rb.queue(), rb.id());
         a.post(ev(1));
         b.post(ev(10));

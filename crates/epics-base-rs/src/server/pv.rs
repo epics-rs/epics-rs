@@ -3076,7 +3076,9 @@ impl ProcessVariable {
         let cap = user.subscriber_cap();
         // Recursive: a caller attaches under its own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
-        let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
+        let mask = crate::server::recgbl::EventMask::from_bits(opening.mask);
+        let (sink, reader) =
+            crate::server::event_queue::attach_with(user, sid, kind, mask, context);
         let mut sub = Subscriber::new(sid, opening.data_type, opening.mask, sink);
         sub.shows_metadata = opening.shows_metadata;
         sub.set_filters(filters);

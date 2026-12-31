@@ -833,6 +833,59 @@ mod tests {
         assert!(seen.iter().all(|v| *v == Some(2.0)), "{seen:?}");
     }
 
+    /// The queue is told what a monitor of a PV or of a record's field is posted
+    /// to for: beside one of DBE_PROPERTY alone, with nothing waiting, a number
+    /// has every place of the queue.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_of_properties_alone_has_no_share_held_back() {
+        use crate::server::event_queue::{event_que_size, events_per_que, no_context};
+        use std::task::{Context, Waker};
+        let db = PvDatabase::new();
+        db.add_record(
+            "X",
+            Box::new(crate::server::records::ai::AiRecord::new(1.0)),
+        )
+        .await
+        .unwrap();
+        db.add_pv("P", EpicsValue::Double(0.0)).await.unwrap();
+        let record = db.get_record("X").unwrap();
+        let pv = db.find_pv("P").unwrap();
+        let field = ChannelTarget::RecordField {
+            record: record.clone(),
+            field: "VAL".into(),
+        };
+        let post_field = || record.write().notify_field("VAL", EventMask::VALUE);
+        let post_pv = || pv.set(EpicsValue::Double(1.0)).unwrap();
+        let scenes: [(ChannelTarget, &dyn Fn()); 2] = [
+            (field, &post_field),
+            (ChannelTarget::SimplePv(pv.clone()), &post_pv),
+        ];
+        for (at, (target, post)) in scenes.iter().enumerate() {
+            let user = EventUser::new();
+            let open = |sid, mask: EventMask| {
+                let filters = FilterChain::default();
+                let native = DbFieldType::Double;
+                let mask = mask.bits();
+                add_event(&db, target, &user, sid, native, mask, no_context(), filters).unwrap()
+            };
+            let taken = || {
+                user.poll_next(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            };
+            let _properties = open(1, EventMask::PROPERTY);
+            let values = open(2, EventMask::VALUE);
+            while taken() {}
+            let places = event_que_size() - events_per_que();
+            for _ in 0..=places {
+                post();
+            }
+            assert!(taken());
+            post();
+            let waiting = values.queue().report(values.id()).npend;
+            assert_eq!(waiting, places, "scene {at}");
+        }
+    }
+
     /// A channel puts to the record it was opened on: once that record is
     /// deleted, no arm of the put writes the record created under its name
     /// since.

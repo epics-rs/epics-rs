@@ -13418,7 +13418,9 @@ impl RecordInstance {
         let desc = self.field_desc(field);
         let kind =
             crate::server::event_queue::LogKind::of_field(desc, || self.resolve_field(field));
-        let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
+        let events = crate::server::recgbl::EventMask::from_bits(mask);
+        let (sink, reader) =
+            crate::server::event_queue::attach_with(user, sid, kind, events, context);
         let subscriber = Subscriber::new(sid, data_type, mask, sink);
         let declared = declared_desc(desc, field);
         let ix = FieldIx::of(self.record.as_ref(), declared.or(desc));

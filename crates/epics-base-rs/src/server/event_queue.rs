@@ -62,7 +62,8 @@
 //!
 //! * **Append or replace** — [`EventSink::post`], C `db_queue_event_log`
 //!   (`dbEvent.c:812-852`): with an entry already queued for this monitor AND
-//!   (`flowCtrlMode` OR the ring within `EVENTSPERQUE` of full), overwrite
+//!   (`flowCtrlMode` OR the ring within `EVENTSPERQUE` of full OR the user
+//!   behind with `BEHIND_ENTRIES` queued for this monitor), overwrite
 //!   `*pLastLog` in place; otherwise append and grow the ring.
 //! * **Drain or suspend** — [`EventReader::recv`] / [`EventReader::try_recv`],
 //!   C `event_read` (`dbEvent.c:932-1014`): suspend only while `flowCtrlMode &&
@@ -106,13 +107,18 @@
 //!   others waiting for good. Here the queues of one `event_user` are read as one
 //!   ring. What EVENTS_OFF withholds therefore begins with the first post after
 //!   the pass began, not with the queue's next emptiness.
+//! * C asks at each post whether the ring has room. A place freed in a full ring
+//!   goes to whoever posts next, and a ring with few monitors is never full: the
+//!   first posters and the last ring take what the others lose. Here one full
+//!   ring makes its `event_user` behind until its reader finds nothing to take,
+//!   and no monitor of a user that is behind gets a fourth entry.
 
 use crate::runtime::sync::{
     CMutex, PinnedPriorityInheritanceMutex, PriorityInheritanceMutex as Mutex,
     PriorityInheritanceMutexGuard, UnlistedPriorityInheritanceMutex,
 };
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::runtime::sync::Arc;
 use crate::runtime::turn;
@@ -125,6 +131,23 @@ use crate::types::EpicsValue;
 /// C `EVENTENTRIES` (`dbEvent.c:62`) — ring entries reserved per attached
 /// subscription.
 pub const EVENT_ENTRIES: usize = 4;
+
+/// The queued entries from which a monitor of a user that is behind has its last
+/// one replaced. With as many for each, the monitors of a ring stay below
+/// [`replace_from`]: past it a freed place goes to whoever posts next.
+const BEHIND_ENTRIES: usize = EVENT_ENTRIES - 1;
+
+/// Both sides grow evenly with the length, so its two ends stand for the rest.
+const _: () = assert!(
+    BEHIND_ENTRIES * (EVENT_ENTRIES - 1) < replace_from(EVENT_ENTRIES)
+        && BEHIND_ENTRIES * (MAX_EVENTS_PER_QUE - 1) < replace_from(MAX_EVENTS_PER_QUE)
+);
+
+/// The entries from which a ring of `EVENT_ENTRIES * per_que` places, which
+/// takes `per_que - 1` monitors, has no room for a monitor's second one.
+const fn replace_from(per_que: usize) -> usize {
+    EVENT_ENTRIES * per_que - per_que
+}
 
 /// C `EVENTSPERQUE` (`dbEvent.c:61`) — the ring-space threshold at or below
 /// which a post replaces the monitor's last entry instead of appending, sized
@@ -192,9 +215,9 @@ pub fn event_que_size() -> usize {
 /// back-pointer to the [`EventUser`] that owns the chain.
 #[derive(Debug)]
 struct FlowCtrl {
-    /// Changed only under the chain lock: a pass begins with it on, or with
-    /// everything listed again that it withheld.
-    on: AtomicBool,
+    /// [`Self::EVENTS_OFF`] and [`Self::BEHIND`], in one word for the one load
+    /// of a post.
+    mode: AtomicU8,
     /// The last number given, to an entry of any of the queues or to a mark
     /// behind all of them.
     numbered: AtomicU64,
@@ -260,16 +283,38 @@ impl Pend {
 }
 
 impl FlowCtrl {
+    /// Changed only under the chain lock: a pass begins with it on, or with
+    /// everything listed again that it withheld.
+    const EVENTS_OFF: u8 = 1;
+
+    /// From the post that finds a queue with no room for its monitor's second
+    /// entry until a reader finds nothing to take. That reader has seen the
+    /// queue without the entry, under the lock the post held.
+    const BEHIND: u8 = 2;
+
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            on: AtomicBool::new(false),
+            mode: AtomicU8::new(0),
             numbered: AtomicU64::new(0),
             ppendsem: UnlistedPriorityInheritanceMutex::new(Pend::default()),
         })
     }
 
     fn is_on(&self) -> bool {
-        self.on.load(Ordering::Acquire)
+        self.mode.load(Ordering::Acquire) & Self::EVENTS_OFF != 0
+    }
+
+    /// Whether a post in `mode` replaces the last of its monitor's `npend`
+    /// entries, whatever room the queue has.
+    fn replaces(mode: u8, npend: usize) -> bool {
+        mode != 0 && (mode != Self::BEHIND || npend >= BEHIND_ENTRIES)
+    }
+
+    /// A reader found nothing to take.
+    fn caught_up(&self) {
+        if self.mode.load(Ordering::Relaxed) & Self::BEHIND != 0 {
+            self.mode.fetch_and(!Self::BEHIND, Ordering::Relaxed);
+        }
     }
 
     /// The number of a post, taken under its queue's lock and before the queue
@@ -906,7 +951,7 @@ impl EvQue {
                 free: (0..slots).rev().collect(),
                 quota: 0,
                 size,
-                replace_from: size - threshold,
+                replace_from: replace_from(threshold),
                 unreported_ends: 0,
             }),
         });
@@ -956,7 +1001,7 @@ impl EvQue {
         mut log: impl LogSource,
     ) -> PostOutcome {
         let mut guard = self.lock();
-        let flow_on = self.flow.is_on();
+        let mode = self.flow.mode.load(Ordering::Acquire);
         let q = &mut *guard;
         let used = q.used;
         let mut chain = false;
@@ -986,9 +1031,12 @@ impl EvQue {
             // ring does not grow and the earlier distinct entries stay put.
             Some(last)
                 if (log.value().latest_only() && last.log.value.latest_only())
-                    || flow_on
+                    || FlowCtrl::replaces(mode, npend)
                     || used >= q.replace_from =>
             {
+                if mode & FlowCtrl::BEHIND == 0 && used >= q.replace_from {
+                    self.flow.mode.fetch_or(FlowCtrl::BEHIND, Ordering::Relaxed);
+                }
                 last.log = log.into_log_or(last.log.mask());
                 sub.nreplace += 1;
                 PostOutcome::Replaced
@@ -1071,6 +1119,7 @@ impl EvQue {
         } else if producer_gone {
             return Poll::Ready(None);
         }
+        self.flow.caught_up();
         let displaced = self.flow.ppendsem().park(cx);
         drop(q);
         drop(displaced);
@@ -1116,14 +1165,15 @@ impl EvQue {
             return Err(TryRecvError::Disconnected);
         };
         if sub.npend == 0 {
-            return Err(if sub.producer_gone() {
-                TryRecvError::Disconnected
-            } else {
-                TryRecvError::Empty
-            });
+            if sub.producer_gone() {
+                return Err(TryRecvError::Disconnected);
+            }
+            self.flow.caught_up();
+            return Err(TryRecvError::Empty);
         }
         if !q.may_drain(flow_on) {
             // Suspended by EVENTS_OFF — nothing is deliverable to this monitor.
+            self.flow.caught_up();
             return Err(TryRecvError::Empty);
         }
         q.draining = true;
@@ -1548,6 +1598,7 @@ impl EventUser {
                 }
             };
             if !chain.begin_pass(&self.flow, &pend) {
+                self.flow.caught_up();
                 break pend.park(cx);
             }
         };
@@ -1671,14 +1722,18 @@ impl EventUser {
     /// queue holds no duplicates.
     pub fn flow_ctrl_on(&self) {
         let _chain = self.ques.lock();
-        self.flow.on.store(true, Ordering::Release);
+        self.flow
+            .mode
+            .fetch_or(FlowCtrl::EVENTS_OFF, Ordering::Release);
     }
 
     /// C `db_event_flow_ctrl_mode_off` — EVENTS_ON. Releases every suspended
     /// reader on this circuit; C posts `ppendsem` for the same reason.
     pub fn flow_ctrl_off(&self) {
         let mut chain = self.ques.lock();
-        self.flow.on.store(false, Ordering::Release);
+        self.flow
+            .mode
+            .fetch_and(!FlowCtrl::EVENTS_OFF, Ordering::Release);
         // What was withheld is older than the rest of the pass.
         chain.pass.clear();
         chain.mark = 0;
@@ -4740,11 +4795,189 @@ mod tests {
         }
     }
 
+    /// Post to `sink` until its queue has no room for a second entry of a
+    /// monitor.
+    fn overrun(sink: &EventSink) {
+        while sink.post(ev(0)) != PostOutcome::Replaced {}
+    }
+
+    /// Which of the posts of `values` to `sink` had an entry of its own.
+    fn appended(sink: &EventSink, values: std::ops::RangeInclusive<i32>) -> Vec<i32> {
+        values
+            .filter(|&v| matches!(sink.post(ev(v)), PostOutcome::Appended { .. }))
+            .collect()
+    }
+
+    /// Everything the circuit consumer has to take of monitor `sid`.
+    fn rest_of(user: &EventUser, sid: u32) -> Vec<i32> {
+        std::iter::from_fn(|| match circuit_now(user) {
+            std::task::Poll::Ready(CircuitEvent::Event { sid, event, .. }) => {
+                Some((sid, val(&event)))
+            }
+            std::task::Poll::Ready(_) => panic!("no entry"),
+            std::task::Poll::Pending => None,
+        })
+        .filter(|taken| taken.0 == sid)
+        .map(|taken| taken.1)
+        .collect()
+    }
+
+    /// Monitors posted to in one order, four times as fast as they are read:
+    /// each is delivered as often as the others, whichever queue it is on, how
+    /// many share that queue and whoever filled it.
+    #[test]
+    fn the_monitors_of_a_user_that_is_behind_have_equal_shares() {
+        const BACKLOG: usize = 100;
+        for monitors in [8, 35, 36, 50, 70, 80] {
+            for filled_by_one in [false, true] {
+                let user = EventUser::new();
+                let held: Vec<_> = (0..monitors)
+                    .map(|sid| attach(&user, sid, LogKind::Val))
+                    .collect();
+                if filled_by_one {
+                    overrun(&held[0].0);
+                }
+                let mut taken = vec![0; held.len()];
+                for round in 0..BACKLOG + 300 {
+                    for (at, (sink, _)) in held.iter().enumerate() {
+                        sink.post(ev(1));
+                        sink.post(ev(2));
+                        if at % 2 == 0 {
+                            let sid = circuit_event(&user).0 as usize;
+                            taken[sid] += usize::from(round >= BACKLOG);
+                        }
+                    }
+                }
+                let (least, most) = (taken.iter().min(), taken.iter().max());
+                assert!(
+                    most.unwrap() - least.unwrap() < EVENT_ENTRIES,
+                    "{monitors} monitors, filled by one {filled_by_one}: {taken:?}"
+                );
+            }
+        }
+    }
+
+    /// Beside monitors posted to faster than they are read, one that is posted
+    /// to twice now and then: both values arrive, on their queue as on another.
+    #[test]
+    fn a_quiet_monitor_beside_a_flood_loses_no_value() {
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let (flooded, quiet) = held.split_at(cap as usize - 1);
+        let mut taken = [vec![], vec![]];
+        let mut take = || {
+            let (sid, v) = circuit_event(&user);
+            if sid > cap - 2 {
+                taken[(sid + 1 - cap) as usize].push(v);
+            }
+        };
+        let mut pulses = (0..20).step_by(2);
+        for round in 0..400 {
+            for (at, (sink, _)) in flooded.iter().enumerate() {
+                sink.post(ev(-1));
+                sink.post(ev(-2));
+                if at % 2 == 0 {
+                    take();
+                }
+            }
+            if round >= 100
+                && round % 20 == 0
+                && let Some(v) = pulses.next()
+            {
+                for (sink, _) in quiet {
+                    sink.post(ev(v));
+                    sink.post(ev(v + 1));
+                }
+            }
+        }
+        let all: Vec<i32> = (0..20).collect();
+        assert_eq!(taken, [all.clone(), all]);
+    }
+
+    /// The first queue has no room left: until everything is taken, a monitor
+    /// of any queue has three entries at most, and the last of them takes the
+    /// later posts.
+    #[test]
+    fn one_full_queue_bounds_the_entries_of_every_monitor_of_the_user() {
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let (busy, other) = (&held[0].0, &held[cap as usize].0);
+        assert_eq!(appended(other, 1..=10).len(), 10);
+        overrun(busy);
+        assert_eq!(rest_of(&user, cap).len(), 10);
+        overrun(busy);
+        assert_eq!(appended(other, 1..=6), [1, 2, 3]);
+        assert_eq!(rest_of(&user, cap), [1, 2, 6]);
+    }
+
+    /// EVENTS_OFF replaces from the first entry of a monitor, whether its user
+    /// is behind or not, and EVENTS_ON leaves the user behind.
+    #[test]
+    fn events_off_keeps_one_entry_of_a_monitor_of_a_user_that_is_behind() {
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let (busy, other) = (&held[0].0, &held[cap as usize].0);
+        overrun(busy);
+        user.flow_ctrl_on();
+        assert_eq!(appended(other, 1..=3), [1]);
+        user.flow_ctrl_off();
+        assert_eq!(appended(other, 4..=7), [4, 5]);
+        assert_eq!(rest_of(&user, cap), [3, 4, 7]);
+    }
+
+    /// `take` finds nothing left of the monitor's full queue, or nothing but what
+    /// EVENTS_OFF withholds: the next burst is kept as the first was.
+    fn a_burst_is_kept_after_the_last_take(
+        user: &EventUser,
+        sink: &EventSink,
+        mut take: impl FnMut() -> bool,
+    ) {
+        let room = event_que_size() - events_per_que();
+        for withheld in 0..=1 {
+            overrun(sink);
+            for _ in 0..room {
+                assert!(take());
+            }
+            if withheld == 1 {
+                user.flow_ctrl_on();
+                sink.post(ev(0));
+            }
+            assert!(!take());
+            user.flow_ctrl_off();
+            assert_eq!(appended(sink, 1..=room as i32).len(), room - withheld);
+        }
+    }
+
+    #[test]
+    fn a_circuit_that_took_everything_is_behind_no_more() {
+        let user = EventUser::new();
+        let (sink, _reader) = attach(&user, 1, LogKind::Val);
+        a_burst_is_kept_after_the_last_take(&user, &sink, || circuit_now(&user).is_ready());
+    }
+
+    #[test]
+    fn a_reader_that_parks_is_behind_no_more() {
+        let user = EventUser::new();
+        let (sink, mut reader) = attach(&user, 1, LogKind::Val);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        a_burst_is_kept_after_the_last_take(&user, &sink, || reader.poll_recv(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn a_reader_told_there_is_nothing_is_behind_no_more() {
+        let user = EventUser::new();
+        let (sink, mut reader) = attach(&user, 1, LogKind::Val);
+        a_burst_is_kept_after_the_last_take(&user, &sink, || reader.try_recv().is_ok());
+    }
+
     /// Posts, replies, attaches, cancels and EVENTS_OFF between any two reads,
     /// with rings filled until a post replaces its monitor's queued entry,
     /// against the rule written down as one list: it stands in the order of the
     /// posts, a replacement in the place of the entry it replaced. A pass marks
     /// what it may take where it begins, and what leaves is the first it marked.
+    /// Which post replaces follows from the monitor's entries, the room on its
+    /// queue, EVENTS_OFF, and whether a queue has been full since the consumer
+    /// last found nothing.
     #[test]
     fn what_leaves_is_the_oldest_a_pass_may_take() {
         #[derive(Debug, PartialEq)]
@@ -4767,6 +5000,7 @@ mod tests {
         let mut held: Vec<(u32, EventSink, EventReader)> = Vec::new();
         let mut waiting: Vec<Waiting> = Vec::new();
         let (mut replaced, mut last_queue, mut withheld) = (0, 0, 0);
+        let (mut behind, mut fourths) = (false, 0);
         for step in 0..60_000 {
             match below(20) {
                 0 if held.len() < 120 => {
@@ -4785,7 +5019,22 @@ mod tests {
                         let (sid, sink, reader) = &held[below(held.len())];
                         let (que, v) = (reader.queue().at, step as i32 * 200 + v);
                         last_queue = last_queue.max(que);
-                        if sink.post(ev(v)) == PostOutcome::Replaced {
+                        let queued = sink.report();
+                        let full = queued.ring_space <= events_per_que();
+                        let from = match (full || user.is_flow_ctrl_on(), behind) {
+                            (true, _) => 1,
+                            (false, true) => 3,
+                            (false, false) => usize::MAX,
+                        };
+                        behind |= full && queued.npend > 0;
+                        fourths += usize::from(from == 3 && queued.npend >= from);
+                        let outcome = sink.post(ev(v));
+                        assert_eq!(
+                            outcome == PostOutcome::Replaced,
+                            queued.npend >= from,
+                            "step {step}: {queued:?}, from {from}"
+                        );
+                        if outcome == PostOutcome::Replaced {
                             let old = waiting.iter_mut().rfind(|old| old.sid == *sid);
                             old.expect("replaced while it waits").v = v;
                             replaced += 1;
@@ -4859,12 +5108,22 @@ mod tests {
                         at += 1;
                         !entry.marked || at > end + 1
                     });
+                    let idle = user.is_flow_ctrl_on() || !waiting.iter().any(|e| e.live);
+                    match taken {
+                        None => behind = false,
+                        // Taken where nothing else was found, or ahead of that.
+                        Some((u32::MAX, _)) if idle => {
+                            let mode = user.flow.mode.load(Ordering::Relaxed);
+                            behind &= mode & FlowCtrl::BEHIND != 0;
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
         assert!(
-            replaced > 0 && last_queue > 2 && withheld > 0,
-            "{replaced} {last_queue} {withheld}"
+            replaced > 0 && last_queue > 2 && withheld > 0 && fourths > 0,
+            "{replaced} {last_queue} {withheld} {fourths}"
         );
     }
 

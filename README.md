@@ -154,6 +154,12 @@ Final responsibility for correctness of the port remains with the maintainers.
 
 ## License
 
-[EPICS Open License](LICENSE), except `epics-stream-rs` (LGPL-3.0-or-later) and
-`stream-pcre-sys` (BSD-3-Clause). Bundled and ported upstream material:
+[EPICS Open License](LICENSE), except:
+
+- `epics-seq-rs` and `sscan-rs`: the synApps license
+  ([epics-seq-rs](crates/epics-seq-rs/LICENSE), [sscan-rs](crates/sscan-rs/LICENSE))
+- `epics-stream-rs`: LGPL-3.0-or-later
+- `stream-pcre-sys`: BSD-3-Clause
+
+Bundled and ported upstream material:
 [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES).

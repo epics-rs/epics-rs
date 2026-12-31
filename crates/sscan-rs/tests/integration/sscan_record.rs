@@ -107,6 +107,18 @@ async fn finished(db: &PvDatabase, scan: &str) {
     wait_until(&busy, || f64_of(db, &busy) == 0.0).await;
 }
 
+/// [`finished`] for a scan of many points, with the budget for each of them: a
+/// slow machine takes minutes for them all, a deadlock ends them at one.
+async fn finished_point_by_point(db: &PvDatabase, scan: &str) {
+    let [exsc, cpt] = ["EXSC", "CPT"].map(|field| format!("{scan}.{field}"));
+    while f64_of(db, &exsc) != 0.0 {
+        let at = f64_of(db, &cpt);
+        let next = || f64_of(db, &cpt) != at || f64_of(db, &exsc) == 0.0;
+        wait_until(&format!("{cpt} past {at}"), next).await;
+    }
+    finished(db, scan).await;
+}
+
 /// Every value `sub` has queued, oldest first.
 fn drain(sub: &mut DbSubscription) -> Vec<f64> {
     let mut out = Vec::new();
@@ -326,7 +338,7 @@ async fn a_linear_scan_goes_no_further_than_its_end() {
             wait_until(&cv, || f64_of(&db, &cv) == at).await;
         }
         start(&db, "S").await;
-        finished(&db, "S").await;
+        finished_point_by_point(&db, "S").await;
         for (i, (sp, ep)) in (1..).zip(ranges) {
             let reference = if stand.is_none() { from[i - 1] } else { 0.0 };
             let si = f64_of(&db, &format!("S.P{i}SI"));
@@ -1455,7 +1467,7 @@ record(sscan, "S") {
         .expect("the hammer never began a PROC")
         .unwrap();
     start(&db, "S").await;
-    finished(&db, "S").await;
+    finished_point_by_point(&db, "S").await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     hammer.join().unwrap();
     assert!(f64_of(&db, "DET") > 0.0);
@@ -1490,8 +1502,8 @@ record(sscan, "S2") {
     connected(&db, "S2", &["P1NV", "D01NV", "D02NV"]).await;
     start(&db, "S1").await;
     start(&db, "S2").await;
-    finished(&db, "S1").await;
-    finished(&db, "S2").await;
+    finished_point_by_point(&db, "S1").await;
+    finished_point_by_point(&db, "S2").await;
     for scan in ["S1", "S2"] {
         let mpts = arr(&db, &format!("{scan}.D02DA"), 2000);
         assert!(mpts.iter().all(|v| *v == 2000.0), "{scan}.D02DA");

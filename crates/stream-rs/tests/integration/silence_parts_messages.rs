@@ -5,13 +5,15 @@
 //! behind such a pause, the record held or not.
 
 use std::cell::Cell;
-use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asyn_rs::interpose::EomReason;
 use asyn_rs::interrupt::{InterruptFilter, InterruptValue};
+use asyn_rs::param::ParamValue;
 use asyn_rs::port::QueuePriority;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
@@ -20,6 +22,7 @@ use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{CallbackPriority, start_cell_background, test_block_on};
 use epics_base_rs::types::EpicsValue;
+use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
 use stream_rs::error::capture_process_stderr;
 
@@ -27,6 +30,7 @@ use super::a_driver_callback_waits_for_no_record::{
     Ioc, NO_EOS, in_the_cycle, ioc, octet, reconnect, wait_until,
 };
 use super::a_piece_of_many_lines::{RECORDS, piece};
+use super::an_init_waits_for_the_next_poll::in_the_pause;
 use super::an_owed_cycle_comes_first::LowBand;
 use super::the_end_of_init_brings_io_intr_back::{WAITS, event, input, polls};
 use super::the_port_is_looked_at_beside_the_record::busy;
@@ -105,14 +109,31 @@ fn one_by_one(
     test_block_on(async {
         let ioc = &started(&format!("PollPeriod = 100000; {protocol}"), eos).await;
         for steps in scenes {
-            wait_until("a run of the scene in time", || {
-                let in_time = taken(ioc, steps, left, behind);
+            in_time(|| {
+                let taken = taken(ioc, steps, left, behind);
                 run_out(ioc);
                 cleared(ioc);
-                in_time
+                taken
             });
         }
     });
+}
+
+/// Runs `round` again until it was in time, which [`FACT_BUDGET`] is for; it
+/// says itself what was late.
+fn in_time(mut round: impl FnMut() -> Result<(), String>) {
+    let deadline = deadline_from_now(FACT_BUDGET);
+    while let Err(late) = round() {
+        println!("again: {late}");
+        assert!(Instant::now() < deadline, "never in time, the last: {late}");
+    }
+}
+
+fn within(what: &str, time: Duration, limit: Duration) -> Result<(), String> {
+    if time < limit {
+        return Ok(());
+    }
+    Err(format!("{what} took {time:?}, the limit is {limit:?}"))
 }
 
 fn cleared(ioc: &Ioc) {
@@ -154,11 +175,15 @@ async fn started_beside(protocol: &str, eos: Option<&'static str>, others: &str)
 /// The last value of `seen` has come; each run has its event.
 fn sees(ioc: &Ioc, seen: &str, alarms: u32) {
     let last = &seen[seen.len().saturating_sub(2)..];
-    wait_until(last, || {
+    has_seen(ioc, last, alarms, |all| all.ends_with(last));
+}
+
+fn has_seen(ioc: &Ioc, what: &str, alarms: u32, met: impl Fn(&str) -> bool) {
+    wait_until(what, || {
         if ioc.report("REC", WAITS) {
             ioc.driver(event);
         }
-        ioc.get("SEEN").ends_with(last) && ioc.get("AL") == alarms.to_string()
+        met(&ioc.get("SEEN")) && ioc.get("AL") == alarms.to_string()
     });
 }
 
@@ -219,6 +244,8 @@ fn out_of_the_way(ioc: &Ioc, behind: &'static str) {
             .get()
             .is_none_or(|sent| sent.elapsed() > Duration::from_secs(5))
         {
+            // none can be seen behind a value below 0
+            cleared(ioc);
             piece(ioc, behind);
             sent.set(Some(Instant::now()));
         }
@@ -227,18 +254,18 @@ fn out_of_the_way(ioc: &Ioc, behind: &'static str) {
     });
 }
 
-/// False when this machine was too slow for the times of the scene.
+/// What this machine was too slow for, of the times of the scene.
 fn taken(
     ioc: &Ioc,
     steps: &[Step],
     (last, seen, alarms): (&str, &str, u32),
     behind: &'static str,
-) -> bool {
-    let (begun, mut hold, mut in_time) = (Instant::now(), None, true);
+) -> Result<(), String> {
+    let (begun, mut hold, mut in_time) = (Instant::now(), None, Ok(()));
     let (mut before, mut came): (Option<Instant>, Instant) = (None, begun);
     let held = |record| ioc.db.lock_for_put(record, "PROC", &EpicsValue::Char(1));
     for step in steps {
-        if !in_time {
+        if in_time.is_err() {
             break;
         }
         match *step {
@@ -248,7 +275,8 @@ fn taken(
                     came = at;
                 }
                 piece(ioc, text);
-                in_time = before.is_none_or(|before| before.elapsed() < READ_TIMEOUT);
+                let took = before.map_or(Duration::ZERO, |before| before.elapsed());
+                in_time = within("a piece", took, READ_TIMEOUT);
                 before = Some(at);
                 continue;
             }
@@ -258,10 +286,14 @@ fn taken(
             Silence(ms) => {
                 pause(ms);
                 let read = *ioc.read_at.lock().unwrap();
-                in_time = read.saturating_duration_since(came) >= READ_TIMEOUT;
+                let silent = read.saturating_duration_since(came);
+                if silent < READ_TIMEOUT {
+                    in_time = Err(format!("the last read is {silent:?} behind the piece"));
+                }
             }
             Taken(seen, alarms) => {
-                sees(ioc, seen, alarms);
+                // it may have read on by now
+                has_seen(ioc, seen, alarms, |all| all.starts_with(seen));
                 run_out(ioc);
             }
             Hold => hold = Some(held("REC")),
@@ -278,26 +310,28 @@ fn taken(
                 ioc.driver(move |port| {
                     (0..times).for_each(|_| input(port, &"0".repeat(1 << 20)));
                 });
-                in_time = before.is_none_or(|before| before.elapsed() < READ_TIMEOUT);
+                in_time = within("a flood", before.unwrap_or(came).elapsed(), READ_TIMEOUT);
             }
-            Within(ms) => in_time = begun.elapsed() <= Duration::from_millis(ms),
+            Within(ms) => {
+                in_time = within("what came", begun.elapsed(), Duration::from_millis(ms));
+            }
         }
         before = None;
     }
     drop(hold);
-    if !in_time {
+    if in_time.is_err() {
         out_of_the_way(ioc, behind);
-        return false;
+        return in_time;
     }
     sees(ioc, seen, alarms);
-    in_time &= begun.elapsed() < OLD;
+    let in_time = within("the scene", begun.elapsed(), OLD);
     let got = ["REC", "SEEN", "AL"].map(|pv| ioc.get(pv));
     run_out(ioc);
     pause(250);
     piece(ioc, behind);
     let all = format!("{seen}{}", value(behind));
     sees(ioc, &all, alarms);
-    if in_time {
+    if in_time.is_ok() {
         assert_eq!(got, [last, seen, &alarms.to_string()]);
         assert_eq!(ioc.get("SEEN"), all);
         assert_eq!(ioc.get("AL"), alarms.to_string());
@@ -545,25 +579,29 @@ fn polled(eos: Option<&'static str>, taken: bool, behind: u64) {
         // whether the port was asked behind the silence
         let silent = |(at, took): (Instant, Duration)| {
             pause(400);
-            took < Duration::from_millis(behind + 20)
-                && read_at().duration_since(at) >= Duration::from_millis(behind + 200)
+            within("the read", took, Duration::from_millis(behind + 20))?;
+            let next = read_at().duration_since(at);
+            if next < Duration::from_millis(behind + 200) {
+                return Err(format!("the last read is {next:?} behind the one before"));
+            }
+            Ok(())
         };
-        wait_until("a run of the scene in time", || {
+        in_time(|| {
             let begun = Instant::now();
             let came = taken.then(comes);
             if taken {
                 drop(LowBand::all(1));
             }
-            let mut asked = false;
+            let mut asked = Ok(());
             ioc.while_held("REC", || {
                 asked = silent(came.unwrap_or_else(comes));
                 socket(ioc, b"<34");
             });
             wait_until("the first", || ioc.get("SEEN") != "0");
-            let in_time = asked && begun.elapsed() < OLD;
+            let in_time = asked.and_then(|()| within("the scene", begun.elapsed(), OLD));
             wait_until("34", || ioc.get("SEEN").ends_with("34"));
             let got = ["REC", "SEEN", "AL"].map(|pv| ioc.get(pv));
-            if in_time {
+            if in_time.is_ok() {
                 assert_eq!(got, ["34", "1234", "0"]);
             }
             run_out(ioc);
@@ -655,9 +693,13 @@ fn halves(from: From, second: bool, held: bool, between: Between) {
                     },
                 );
             } else {
+                let begun = Instant::now();
                 piece(ioc, "12");
                 pause(if between == Between::Above { 1200 } else { 50 });
                 piece(ioc, "34");
+                if between == Between::Below {
+                    in_the_pause(begun, Duration::from_millis(read_timeout));
+                }
             }
             // long enough for all that is done for a held record
             pause(if held {
@@ -725,6 +767,11 @@ halves! {
     apart_called_back_to_two_one_held: Driver, true, true, Above;
 }
 
+/// `ms` have gone since `begun`.
+fn until(begun: Instant, ms: u64) {
+    pause_at_most(Duration::from_millis(ms).saturating_sub(begun.elapsed()));
+}
+
 /// `34` comes while the port is another's, from before it can be asked whether
 /// the device is silent until after that: nobody has seen a silence, however
 /// long the pause was. The poll of a free record has the port until it has.
@@ -739,23 +786,30 @@ fn beside_another(from: From, second: bool, held: bool, between: Between) {
         let ioc = &started_beside(&protocol, None, if second { SECOND } else { "" }).await;
         let comes = if between == Between::Below { 500 } else { 1200 };
         let come = || {
-            if from == From::Driver {
+            let begun = if from == From::Driver {
+                let begun = Instant::now();
                 piece(ioc, "12");
+                begun
             } else {
                 socket(ioc, format!("P12|AFTER{comes} 34"));
                 wait_until("the poll", || ioc.left.load(Ordering::Relaxed) == 1);
-            }
+                *ioc.read_at.lock().unwrap()
+            };
             let (go, goes) = channel();
             *ioc.go.lock().unwrap() = Some(goes);
             let port = ioc.port.clone();
             let write = std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
-            pause(comes);
+            wait_until("the other's write", || ioc.go.lock().unwrap().is_none());
+            in_the_pause(begun, Duration::from_millis(1000));
+            until(begun, comes);
             if from == From::Driver {
                 piece(ioc, "34");
             }
-            pause(1400 - comes);
+            until(begun, 1400);
             drop(go);
             write.join().unwrap().unwrap();
+            // the look waits as long again for the port
+            in_the_pause(begun, Duration::from_millis(2000));
             // the port is asked before the record is free
             pause(if held { 300 } else { 0 });
         };
@@ -826,19 +880,21 @@ beside_another! {
     unseen_called_back_to_two_one_held: Driver, true, true, Above;
 }
 
-/// `ODD` counts the values of `REC` that begin or end within a message of six
-/// digits, the first of the scene for sure, and `HALVES` how many came.
+/// `PARTED` has a digit behind which `n` others are for each message `1n2n`
+/// of which `1n` ended a value: how often. `HALVES` counts the halves.
 const HALVES: &str = r#"
 record(ai, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
-    field(SCAN, "I/O Intr") field(FLNK, "ODD") }
-record(calc, "ODD") { field(INPA, "REC") field(CALC, "VAL+(FLOOR(LOG(A))%6#5)") field(FLNK, "HALVES") }
-record(calc, "HALVES") { field(INPA, "REC") field(CALC, "VAL+(FLOOR(LOG(A))+1)/3") }
+    field(SCAN, "I/O Intr") field(FLNK, "PARTED") }
+record(calc, "PARTED") { field(INPA, "REC") field(FLNK, "HALVES")
+    field(CALC, "VAL+(FLOOR(A/10)-10*FLOOR(A/100)=1?10**(A-10*FLOOR(A/10)):0)") }
+record(calc, "HALVES") { field(INPA, "REC") field(CALC, "VAL+(FLOOR(LOG(A))+1)/2") }
 "#;
 const HALVES_OF_B: &str = r#"
 record(ai, "B") { field(DTYP, "stream") field(INP, "@p.proto b DEV 0")
-    field(SCAN, "I/O Intr") field(FLNK, "BODD") }
-record(calc, "BODD") { field(INPA, "B") field(CALC, "VAL+(FLOOR(LOG(A))%6#5)") field(FLNK, "BHALVES") }
-record(calc, "BHALVES") { field(INPA, "B") field(CALC, "VAL+(FLOOR(LOG(A))+1)/3") }
+    field(SCAN, "I/O Intr") field(FLNK, "BPARTED") }
+record(calc, "BPARTED") { field(INPA, "B") field(FLNK, "BHALVES")
+    field(CALC, "VAL+(FLOOR(A/10)-10*FLOOR(A/100)=1?10**(A-10*FLOOR(A/10)):0)") }
+record(calc, "BHALVES") { field(INPA, "B") field(CALC, "VAL+(FLOOR(LOG(A))+1)/2") }
 "#;
 const MESSAGES: u64 = 8;
 
@@ -853,9 +909,13 @@ fn dice(seed: &Mutex<u64>, from: u64, to: u64) -> u64 {
 
 /// Messages of two halves, less than ReadTimeout between these on the wire:
 /// whenever the port is read, by whom, and whatever the records do, none is
-/// two values.
+/// two values. One whose second half was with the records ReadTimeout after the
+/// first was read, as this machine was late, comes again in the next round.
 fn at_random(from: From, second: bool, held: bool, seed: u64) {
     const TIMEOUT: u64 = 300;
+    // A line that waits for a second is skipped, and one may wait for its end
+    // before the hold.
+    const MAY_BE_HELD: Duration = Duration::from_millis(1000 - TIMEOUT);
     test_block_on(async {
         println!("seed {seed}");
         let seed = &Mutex::new(seed);
@@ -874,25 +934,75 @@ fn at_random(from: From, second: bool, held: bool, seed: u64) {
         NO_EOS.store(true, Ordering::Relaxed);
         let ioc = &ioc(&protocol, &records, true, |_| {}).await;
         first_poll_over(ioc);
-        let mut comes = 50;
-        let halves: Vec<[(u64, String); 2]> = (1..=MESSAGES)
+        // a driver's halves go by this machine's steps, not by the device's clock
+        let most = TIMEOUT - if from == From::Driver { 50 } else { 0 };
+        // the times before a message and between its halves
+        let mut messages: Vec<(u64, [u64; 2])> = (1..=MESSAGES)
             .map(|n| {
-                let first = comes + dice(seed, TIMEOUT, 3 * TIMEOUT);
-                comes = first + dice(seed, 1, TIMEOUT);
-                [(first, format!("1{n:02}")), (comes, format!("2{n:02}"))]
+                let before = dice(seed, TIMEOUT, 3 * TIMEOUT);
+                (n, [before, dice(seed, 1, most)])
             })
             .collect();
-        let sums = &["ODD", "HALVES", "BODD", "BHALVES"][..if second { 4 } else { 2 }];
-        let came = (2 * MESSAGES).to_string();
-        wait_until("the halves in time", || {
-            sums.iter().for_each(|sum| ioc.db_put(sum, "VAL", "0"));
+        let [parted, halves] = [["PARTED", "BPARTED"], ["HALVES", "BHALVES"]];
+        let [parted, halves] = [&parted, &halves].map(|sums| &sums[..1 + second as usize]);
+        let sum_of = |sum: &str| ioc.db.get_pv(sum).unwrap().to_f64().unwrap();
+        let late = Arc::new(Mutex::new(BTreeMap::new()));
+        let interrupts = ioc.port.interrupts();
+        let _hears = interrupts.register_sync_callback(InterruptFilter::default(), {
+            let (gave, late) = (ioc.gave.clone(), late.clone());
+            let (read_time, longest_hold) = (ioc.read_time.clone(), ioc.longest_hold.clone());
+            let firsts = Mutex::new(BTreeMap::new());
+            move |input| {
+                let ParamValue::Octet(input) = &input.value else {
+                    return;
+                };
+                let mut firsts = firsts.lock().unwrap();
+                for half in input.chunks(2) {
+                    let n = u64::from(half[1] - b'0');
+                    if half[0] == b'1' {
+                        firsts.insert(n, *gave.lock().unwrap());
+                        *longest_hold.lock().unwrap() = Duration::ZERO;
+                        continue;
+                    }
+                    let waits = from == From::Driver || !read_time.lock().unwrap().is_zero();
+                    // only a port held so long lets a line end without a look at it
+                    let time = if waits {
+                        firsts[&n].elapsed()
+                    } else {
+                        *longest_hold.lock().unwrap()
+                    };
+                    let limit = Duration::from_millis(TIMEOUT);
+                    if let Err(why) = within("both halves", time, limit) {
+                        late.lock().unwrap().insert(n, why);
+                    }
+                }
+            }
+        });
+        in_time(|| {
+            for sum in [parted, halves].concat() {
+                ioc.db_put(sum, "VAL", "0");
+            }
             let begun = Instant::now();
+            let mut comes = 50;
+            let wire: Vec<String> = messages
+                .iter()
+                .flat_map(|(n, times)| [(1, times[0], n), (2, times[1], n)])
+                .map(|(half, time, n)| {
+                    comes += time;
+                    format!("AT{comes} {half}{n}")
+                })
+                .collect();
             let over = || begun.elapsed() > Duration::from_millis(comes + 2 * TIMEOUT);
-            let mut in_time = true;
+            let held_too_long = AtomicBool::new(false);
             std::thread::scope(|threads| {
                 threads.spawn(|| {
                     while held && !over() {
-                        ioc.while_held("REC", || pause(dice(seed, 1, 3 * TIMEOUT)));
+                        ioc.while_held("REC", || {
+                            let held = Instant::now();
+                            pause_at_most(Duration::from_millis(dice(seed, 1, 2 * TIMEOUT)));
+                            let too_long = held.elapsed() >= MAY_BE_HELD;
+                            held_too_long.fetch_or(too_long, Ordering::Relaxed);
+                        });
                         pause(dice(seed, 1, TIMEOUT));
                     }
                 });
@@ -903,40 +1013,60 @@ fn at_random(from: From, second: bool, held: bool, seed: u64) {
                         *ioc.go.lock().unwrap() = Some(goes);
                         let port = ioc.port.clone();
                         let write = std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
-                        pause(dice(seed, 1, TIMEOUT / 3));
+                        pause_at_most(Duration::from_millis(dice(seed, 1, TIMEOUT / 3)));
                         drop(go);
                         write.join().unwrap().unwrap();
                     }
                 });
                 if from != From::Driver {
-                    let wire = halves
-                        .iter()
-                        .flatten()
-                        .map(|(at, text)| format!("AT{at} {text}"));
-                    socket(ioc, format!("P{}", wire.collect::<Vec<_>>().join("|")));
+                    socket(ioc, format!("P{}", wire.join("|")));
                     return;
                 }
-                for halves in &halves {
-                    let mut first = None;
-                    for (at, text) in halves {
-                        let left = Duration::from_millis(*at).saturating_sub(begun.elapsed());
-                        pause(left.as_millis() as u64);
-                        let first = *first.get_or_insert_with(Instant::now);
-                        let text = text.clone();
-                        ioc.driver(move |port| input(port, &text));
-                        in_time &= first.elapsed() < Duration::from_millis(TIMEOUT);
-                    }
+                pause(50);
+                for (n, [before, between]) in &messages {
+                    let half = |half: String| {
+                        let gave = ioc.gave.clone();
+                        ioc.driver(move |port| {
+                            *gave.lock().unwrap() = Instant::now();
+                            input(port, &half);
+                        });
+                    };
+                    pause_at_most(Duration::from_millis(*before));
+                    let first = Instant::now();
+                    half(format!("1{n}"));
+                    let between = Duration::from_millis(*between);
+                    pause_at_most(between.saturating_sub(first.elapsed()));
+                    half(format!("2{n}"));
                 }
             });
-            for halves in sums.iter().skip(1).step_by(2) {
-                wait_until("all halves", || ioc.get(halves) == came);
+            let came = 2.0 * messages.len() as f64;
+            let last = 20.0 + messages.last().unwrap().0 as f64;
+            wait_until("all halves", || {
+                let at_the_last = sum_of("REC") % 100.0 == last;
+                let all = sum_of("HALVES") == came;
+                if held_too_long.load(Ordering::Relaxed) && at_the_last && !all {
+                    ioc.has_skipped("a half");
+                }
+                all
+            });
+            if second {
+                wait_until("all halves of B", || sum_of("BHALVES") == came);
             }
-            if in_time {
-                for odd in sums.iter().step_by(2) {
-                    assert_eq!(ioc.get(odd), "0", "{odd}");
+            // the records hear a half before `_hears` does
+            ioc.driver(port_idle);
+            let late = std::mem::take(&mut *late.lock().unwrap());
+            for sum in parted {
+                let parted = sum_of(sum) as u64;
+                for (n, _) in messages.iter().filter(|(n, _)| !late.contains_key(n)) {
+                    let times = parted / 10u64.pow(*n as u32) % 10;
+                    assert_eq!(times, 0, "{sum}: message {n} of {parted}");
                 }
             }
-            in_time
+            messages.retain(|(n, _)| late.contains_key(n));
+            if late.is_empty() {
+                return Ok(());
+            }
+            Err(format!("by message: {late:?}"))
         });
     });
 }
@@ -975,6 +1105,7 @@ fn the_rest_of_a_cut_line(rest: &'static str, alarms: u32) {
         let (go, goes) = channel();
         let mut write = None;
         ioc.while_held("REC", || {
+            let begun = Instant::now();
             socket(ioc, rest);
             piece(ioc, "12");
             ioc.driver(|port| (0..2).for_each(|_| input(port, &"0".repeat(1 << 20))));
@@ -983,6 +1114,8 @@ fn the_rest_of_a_cut_line(rest: &'static str, alarms: u32) {
             write = Some(std::thread::spawn(move || {
                 port.write_int32_blocking(0, 0, 3)
             }));
+            wait_until("another at the port", || ioc.go.lock().unwrap().is_none());
+            in_the_pause(begun, Duration::from_millis(600));
         });
         sees(ioc, "", 1);
         pause(1500);
@@ -1022,7 +1155,7 @@ record(calc, "AL") { field(FLNK, "SLOW") }
 record(sub, "SLOW") { field(SNAM, "driver") }
 "#;
         let ioc = &started_beside(IN, None, slow).await;
-        wait_until("a cycle with both pauses", || {
+        in_time(|| {
             cleared(ioc);
             in_the_cycle(|port| {
                 input(port, "34");
@@ -1032,8 +1165,8 @@ record(sub, "SLOW") { field(SNAM, "driver") }
             let begun = Instant::now();
             piece(ioc, "12");
             sees(ioc, "123456", 0);
-            let in_time = begun.elapsed() < OLD;
-            assert!(!in_time || ioc.get("SEEN") == "123456");
+            let in_time = within("the cycle", begun.elapsed(), OLD);
+            assert!(in_time.is_err() || ioc.get("SEEN") == "123456");
             in_time
         });
     });
@@ -1049,9 +1182,11 @@ fn a_half_called_back_and_the_other_polled() {
     test_block_on(async {
         let ioc = &started("PollPeriod = 20; ReadTimeout = 1000; p { in '%d'; }", None).await;
         ioc.while_held("REC", || {
+            let begun = Instant::now();
             piece(ioc, "12");
             pause(60);
             socket(ioc, b"P34");
+            in_the_pause(begun, Duration::from_millis(1000));
             pause(1300);
         });
         ioc.until("SEEN", "1234").await;
@@ -1066,7 +1201,7 @@ fn a_rest_asked_for(held: bool) {
         let protocol = "PollPeriod = 100000; ReadTimeout = 300; p { in '%d'; }";
         let ioc = &started(protocol, None).await;
         let reads = || ioc.reads.load(Ordering::Relaxed);
-        wait_until("a hold before the question", || {
+        in_time(|| {
             cleared(ioc);
             first_poll_over(ioc);
             socket(ioc, "P34");
@@ -1074,9 +1209,11 @@ fn a_rest_asked_for(held: bool) {
             piece(ioc, "12");
             // the record has taken it
             drop(LowBand::all(1));
-            let mut in_time = true;
+            let mut in_time = Ok(());
             let mut asked = || {
-                in_time = !held || reads() == 0;
+                if held && reads() > 0 {
+                    in_time = Err("the question came before the hold".into());
+                }
                 wait_until("the question", || reads() > 0);
                 ioc.driver(|port| drop(port.is_connected_blocking(0)));
             };
@@ -1114,7 +1251,7 @@ fn a_half_read(second: &'static [u8], [last, seen]: [&str; 2]) {
     test_block_on(async {
         let protocol = "ReadTimeout = 1000; p { PollPeriod = 300; in '%d'; }";
         let ioc = &started(protocol, None).await;
-        wait_until("a run of the scene in time", || {
+        in_time(|| {
             socket(ioc, second);
             let busy = busy(ioc);
             pause(400);
@@ -1123,19 +1260,19 @@ fn a_half_read(second: &'static [u8], [last, seen]: [&str; 2]) {
             piece(ioc, "1");
             pause(600);
             let read = Instant::now();
-            let mut in_time = read.duration_since(first) < OLD;
             drop(busy);
             wait_until("the second half read", || {
                 ioc.reads.load(Ordering::Relaxed) > sent
             });
-            in_time &= first.elapsed() < OLD;
+            let [second, mut third] = [first.elapsed(), Duration::ZERO];
             ioc.while_held("REC", || {
                 look_over(ioc, Duration::from_millis(700));
                 piece(ioc, "3");
-                in_time &= read.elapsed() < OLD;
+                third = read.elapsed();
             });
             wait_until("3", || ioc.get("SEEN").ends_with('3'));
-            if in_time {
+            let in_time = within("the second", second, OLD).and(within("the third", third, OLD));
+            if in_time.is_ok() {
                 assert_eq!(["REC", "SEEN"].map(|pv| ioc.get(pv)), [last, seen]);
             }
             run_out(ioc);
@@ -1176,6 +1313,7 @@ fn a_record_taken_behind_the_end_of_its_line() {
     test_block_on(async {
         let protocol = "PollPeriod = 100000; ReadTimeout = 1000; p { in '%d'; }";
         let ioc = &started(protocol, Some("\n")).await;
+        let begun = Instant::now();
         piece(ioc, "12");
         pause(600);
         let (go, wait) = std::sync::mpsc::channel();
@@ -1183,13 +1321,18 @@ fn a_record_taken_behind_the_end_of_its_line() {
         let port = ioc.port.clone();
         std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
         ioc.in_a_read();
+        in_the_pause(begun, Duration::from_millis(1000));
         // the question is asked at 1000 and waits for the port until 2000
         pause(700);
         ioc.while_held("REC", || {
             let before = ioc.reads.load(Ordering::Relaxed);
             drop(go);
             wait_until("the question", || {
-                ioc.reads.load(Ordering::Relaxed) > before
+                let asked = ioc.reads.load(Ordering::Relaxed) > before;
+                if !asked {
+                    in_the_pause(begun, Duration::from_millis(2000));
+                }
+                asked
             });
             pause(50);
             piece(ioc, "34");
@@ -1492,8 +1635,10 @@ fn two_in_a_wait() {
 
 fn cut_line(ioc: &Ioc) {
     ioc.while_held("REC", || {
+        let begun = Instant::now();
         piece(ioc, "12");
         ioc.driver(|port| (0..2).for_each(|_| input(port, &"0".repeat(1 << 20))));
+        in_the_pause(begun, READ_TIMEOUT);
     });
 }
 
@@ -1553,22 +1698,33 @@ fn asks_no_more(period: u64, eos: Option<&'static str>, message: fn(&PortHandle,
         let ioc = &started(&protocol, eos).await;
         let reads = || ioc.reads.load(Ordering::Relaxed);
         let before = reads();
+        // a run without a period polls each second
+        let polled = |begun, times| {
+            let reads = reads() - before;
+            in_the_pause(begun, Duration::from_secs(1));
+            assert_eq!(reads, times);
+        };
+        let mut begun = Instant::now();
         ioc.while_held("REC", || {
             // the first asks for a look
             ioc.driver(move |port| {
                 port.interrupts().notify(octet("1"));
                 message(port, "2");
             });
+            in_the_pause(begun, READ_TIMEOUT);
             pause(400);
-            assert_eq!(reads() - before, 1);
+            polled(begun, 1);
+            begun = Instant::now();
         });
         sees(ioc, "12", 0);
         pause(400);
-        assert_eq!(reads() - before, 2, "the first poll of the next run");
+        polled(begun, 2);
         ioc.driver(move |port| message(port, "34"));
+        in_the_pause(begun, Duration::from_secs(1));
+        begun = Instant::now();
         sees(ioc, "1234", 0);
         pause(400);
-        assert_eq!(reads() - before, 3);
+        polled(begun, 3);
     });
 }
 

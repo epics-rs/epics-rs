@@ -29,6 +29,7 @@ use super::a_driver_callback_waits_for_no_record::{
     wait_until,
 };
 use super::a_loss_of_input_waits_its_turn::too_much;
+use super::an_init_waits_for_the_next_poll::in_the_pause;
 use super::an_owed_cycle_comes_first::LowBand;
 
 /// Records of protocol `p`; `N` counts the cycles of `REC`.
@@ -1243,11 +1244,13 @@ fn a_pause_behind_a_line_the_init_refuses() {
         let data = b"QTIMEOUT|HELLO\n".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         ioc.driver(reconnect);
+        let begun = Instant::now();
         piece(ioc, "3");
         go_on(ioc);
         ioc.until("N", "1").await;
         at_the_init(ioc);
         pieces(ioc, &["4", "5"]);
+        in_the_pause(begun, Duration::from_millis(100));
         go_on(ioc);
         sent(ioc, "QHELLO S QTIMEOUT|HELLO S");
         polls(ioc);
@@ -3228,6 +3231,8 @@ fn answered(ends: Ends, run: &str, init: &str, pieces: &str, go: impl AsyncFnOnc
         go_on(ioc);
         ioc.until("N", "1").await;
         at_the_init(ioc);
+        // the look for what came before would take a piece ahead of the `in`
+        silence(ioc);
         let data = format!("P{pieces}").into_bytes();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         go_on(ioc);
@@ -4070,9 +4075,11 @@ fn a_line_behind_a_line_begun_and_silence(ends: Ends) {
 fn the_rest_of_a_line_that_waits_in_the_port(ends: Ends) {
     let init = "out \"F\"; event(4) 100000; out \"QHELLO\"; in \"HELLO\";";
     at_an_owed_init_with(ends, SHORT, init, async |ioc| {
+        let begun = Instant::now();
         piece(ioc, "3\n4");
         let data = b"P5\n".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
+        in_the_pause(begun, Duration::from_millis(100));
         silence(ioc);
         go_on(ioc);
         sent(ioc, "QHELLO F QHELLO P5 F");
@@ -4186,11 +4193,13 @@ fn an_end_and_silence_and_an_answer() {
 fn a_line_with_silence_in_its_rest(ends: Ends) {
     let init = "out \"F\"; event(4) 100000;";
     at_an_owed_init_with(ends, SHORT, init, async |ioc| {
+        let begun = Instant::now();
         piece(ioc, "3\n4");
         go_on(ioc);
         sent(ioc, "QHELLO F F");
         at_the_init(ioc);
         piece(ioc, "5");
+        in_the_pause(begun, Duration::from_millis(100));
         silence_of(Duration::from_millis(100));
         piece(ioc, "6\n");
         go_on(ioc);
@@ -4386,7 +4395,9 @@ fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
         ioc.driver(Ioc::port_idle);
         let data = b"UNOTHING".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
+        let begun = Instant::now();
         ioc.driver(reconnect);
+        in_the_pause(begun, Duration::from_millis(500));
         ioc.until("N", "1").await;
         assert_eq!(ioc.get("REC.STAT"), TIMEOUT);
         piece(ioc, "1\n");
@@ -4488,6 +4499,7 @@ fn hears_in_a_read_without_end(
         reload.output();
         listens(ioc);
         ioc.driver(Ioc::port_idle);
+        silence(ioc);
         let data = b"UNOTHING".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         let before = ioc.reads.load(Ordering::Relaxed);

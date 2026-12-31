@@ -72,13 +72,14 @@ pub(super) const LONG: usize = 96 << 20;
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
+    longest_hold: Arc<Mutex<Duration>>,
     asked: bool,
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
     /// How many `pieces` are left, and when the last was read.
     left: Arc<AtomicUsize>,
-    gave: Instant,
+    gave: Arc<Mutex<Instant>>,
     sent: Instant,
     long: Arc<AtomicUsize>,
     owes: Option<Vec<u8>>,
@@ -326,7 +327,7 @@ impl PortDriver for Dev {
             if !rest.is_empty() {
                 self.pieces.push_front(rest.to_vec());
             }
-            self.gave = Instant::now();
+            *self.gave.lock().unwrap() = Instant::now();
             self.left.store(self.pieces.len(), Ordering::Relaxed);
             if let Some(owed) = &mut self.owes {
                 owed.extend_from_slice(read);
@@ -394,14 +395,14 @@ impl Dev {
             let edge = if !time.is_zero() {
                 Some(time + Duration::from_millis(5))
             } else {
-                (self.gave.elapsed() > Duration::from_secs(1)).then_some(time)
+                (self.gave.lock().unwrap().elapsed() > Duration::from_secs(1)).then_some(time)
             };
             (edge, text.to_vec())
         } else {
             let after = std::str::from_utf8(piece.strip_prefix(b"AFTER")?).unwrap();
             let (ms, text) = after.split_once(' ').unwrap();
             let comes = Duration::from_millis(ms.parse().unwrap());
-            let left = comes.saturating_sub(self.gave.elapsed());
+            let left = comes.saturating_sub(self.gave.lock().unwrap().elapsed());
             ((left <= time).then_some(left), text.as_bytes().to_vec())
         };
         let (_quiet, input) = channel::<()>();
@@ -440,7 +441,10 @@ impl Dev {
     fn wait_to_go(&self) {
         let go = self.go.lock().unwrap().take();
         if let Some(go) = go {
+            let since = Instant::now();
             let _ = go.recv();
+            let mut longest = self.longest_hold.lock().unwrap();
+            *longest = since.elapsed().max(*longest);
         }
     }
 }
@@ -462,6 +466,10 @@ pub(super) struct Ioc {
     pub(super) db: Arc<PvDatabase>,
     pub(super) port: PortHandle,
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
+    /// How long the driver has waited for `go` at most.
+    pub(super) longest_hold: Arc<Mutex<Duration>>,
+    /// When the last read that brought something ended.
+    pub(super) gave: Arc<Mutex<Instant>>,
     /// What the last read had.
     pub(super) read_time: Arc<Mutex<Duration>>,
     /// When the last read began.
@@ -527,6 +535,8 @@ pub(super) async fn ioc_on(
     }
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
+    let longest_hold = Arc::new(Mutex::new(Duration::ZERO));
+    let gave = Arc::new(Mutex::new(Instant::now()));
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
     let read_at = Arc::new(Mutex::new(Instant::now()));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -536,12 +546,13 @@ pub(super) async fn ioc_on(
     let dev = Dev {
         db: db.clone(),
         go: go.clone(),
+        longest_hold: longest_hold.clone(),
         asked: false,
         base,
         called_back: false,
         pieces: VecDeque::new(),
         left: left.clone(),
-        gave: Instant::now(),
+        gave: gave.clone(),
         sent: Instant::now(),
         long: long.clone(),
         owes: None,
@@ -589,6 +600,8 @@ pub(super) async fn ioc_on(
         db,
         port,
         go,
+        longest_hold,
+        gave,
         read_time,
         read_at,
         reads,

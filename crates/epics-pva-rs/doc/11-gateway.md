@@ -73,9 +73,14 @@ monitors with the same pvRequest never start two upstream monitor tasks.
 
 ### Get (`read_checked`)
 
-1. `GatewayChannelSource::read_checked` forwards every GET to the upstream
+1. `GatewayChannelSource::read_checked` forwards a GET to the upstream
    server, on the upstream channel the cache holds.
 2. The cached monitor snapshot never answers a GET, as in p2pApp.
+3. The servers of a `pva-gateway-rs` JSON config make one upstream GET per
+   PV at a time, as p4p: a GET made while one is under way gets that one's
+   answer. With `getholdoff` (seconds, default 0) in the `servers` entry, a
+   GET made less than that after the last upstream GET waits `getholdoff`,
+   and one upstream GET then answers all that wait.
 
 ### Monitor (`subscribe_seeded`)
 

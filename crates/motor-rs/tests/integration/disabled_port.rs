@@ -1328,6 +1328,33 @@ async fn a_put_from_behind_rlnk_does_not_take_a_refusal_for_a_dead_controller() 
     a_refusal_ahead_of_the_link("DPRLNK", link, ("VAL", EpicsValue::Double(20.0))).await;
 }
 
+#[epics_base_rs::epics_test]
+async fn a_dol_value_refused_by_the_queue_is_no_order_again() {
+    let records = r#"field(OMSL, "closed_loop") field(DOL, "DP:to") }
+        record(ao, "DP:to") { field(VAL, "0")"#;
+    let rig = Rig::new("DPAGAIN", records).await;
+    rig.port.set_enable(-1, false).unwrap();
+    rig.db
+        .put_record_field_from_ca_no_notify("DP:to", "VAL", EpicsValue::Double(20.0))
+        .await
+        .unwrap();
+    let refused_by_a_pass = async || {
+        let from = rig.refusals("port DPAGAIN disabled");
+        rig.put_during(0, "PROC", EpicsValue::Char(1)).await;
+        rig.ended_refused(0);
+        rig.refusals("port DPAGAIN disabled") - from
+    };
+    // A line for each message: a move has several, a status request one.
+    assert!(refused_by_a_pass().await > 1);
+    for _ in 0..4 {
+        assert_eq!(refused_by_a_pass().await, 1);
+    }
+    rig.port.set_enable(-1, true).unwrap();
+    rig.put_during(0, "PROC", EpicsValue::Char(1)).await;
+    rig.polled().await;
+    rig.sent(0, &[]).await;
+}
+
 /// The COMM_ALARM that is the controller's own: build_trans queues nothing (devMotorAsyn.c:530-532).
 #[epics_base_rs::epics_test]
 async fn a_move_for_a_dead_controller_is_not_sent() {

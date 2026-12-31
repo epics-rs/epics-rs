@@ -3144,6 +3144,24 @@ fn a_stop_keeps_the_last_dol_value_even_if_the_limits_refused_it_once() {
     assert_eq!(axis.pass(), []);
 }
 
+/// Not the value but the stop is what the port has refused.
+#[test]
+fn a_stop_refused_in_a_comm_alarm_gives_the_dol_value_up_too() {
+    let mut axis = Axis::led_to_five();
+    let (port, _sent) = crate::device_support::CommandPort::capture();
+    axis.rec.set_command_port(port);
+    axis.rec.internal.comm_alarm = true;
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), []);
+    axis.rec.internal.comm_alarm = false;
+    assert_eq!(axis.stopped(3.0), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(
+        (axis.rec.stat.dmov, axis.rec.stat.mip),
+        (1, MipFlags::empty())
+    );
+}
+
 #[test]
 fn a_dval_put_behind_a_stop_is_no_last_target_beside_a_refused_dol_value() {
     let mut axis = Axis::led_to_five();
@@ -4074,6 +4092,49 @@ fn a_home_after_a_stop_during_a_retry_waits_for_the_axis() {
 
         assert_eq!(axis.stopped(4.3), [Home], "{home}");
         assert_eq!(axis.rec.stat.dmov, 0, "{home}");
+    }
+}
+
+/// A status request the port refuses in a COMM alarm leaves a closed loop no
+/// order but the retry its move still had.
+#[test]
+fn a_status_request_refused_in_a_comm_alarm_starts_no_move_dol_has_had() {
+    for (case, at, retries, then) in [
+        ("on its way", None, 0, None),
+        ("on its way", None, 1, None),
+        ("short", Some(4.0), 0, None),
+        ("short", Some(4.0), 10, Some(Move(5.0))),
+        ("there", Some(5.0), 0, None),
+        ("there", Some(5.0), 10, None),
+    ] {
+        let case = format!("{case}, RTRY {retries}");
+        let mut axis = Axis::led_to_five();
+        axis.set("RTRY", retries);
+        let (port, _sent) = crate::device_support::CommandPort::capture();
+        axis.rec.set_command_port(port);
+        if let Some(at) = at {
+            axis.write("DLY", 1.0);
+            assert_eq!(axis.stopped(at), [], "{case}");
+            let expired = axis.rec.next_delay_id.wrapping_sub(1);
+            axis.state.lock().unwrap().expired_delay_id = Some(expired);
+        } else {
+            axis.set("STUP", 1);
+        }
+        axis.rec.internal.comm_alarm = true;
+        assert_eq!(axis.pass(), [], "{case}");
+        axis.rec.internal.comm_alarm = false;
+        assert_eq!(axis.rec.stat.dmov, i16::from(at.is_some()), "{case}");
+        if at.is_none() {
+            for _ in 0..retries {
+                assert_eq!(axis.stopped(3.0), [Move(5.0)], "{case}");
+            }
+        }
+        if at != Some(4.0) {
+            assert_eq!(axis.stopped(3.0), [], "{case}");
+        }
+        axis.source(5.0);
+        assert_eq!(axis.pass(), Vec::from_iter(then), "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
     }
 }
 
@@ -10225,7 +10286,7 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
         "last leg",
     ];
     // The end still to come answers the target put again too.
-    let ends_short = ["dwell short, RTRY 0", "status asked for in the motion"];
+    let ends_short = ["dwell short, RTRY 0"];
     for (name, ends, state) in states {
         for field in ["VAL", "DVAL", "RVAL"] {
             // The last is the number under the axis, which goes on past it.

@@ -1001,6 +1001,12 @@ impl Record for MotorRecord {
                 ds.hand_over(actions, settling);
                 self.settling_told = settling;
             }
+            // Nothing else reads the return on a port that polls on demand.
+            // Never from a poll's own pass, or a poll would ask for the next.
+            let looks = self.internal.away && !self.internal.polled && self.owes_motion();
+            if let Some(port) = self.port.as_ref().filter(|_| looks) {
+                port.look();
+            }
         }
 
         // Every pass, the move-start one included, ends in C process_exit

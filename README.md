@@ -126,9 +126,11 @@ cargo nextest run --profile ci --workspace --exclude epics-oracle-rs
 
 Without `--profile ci`, tests that read the C sources run too. They look for
 checkouts in `EPICS_BASE`, `EPICS_MODULES` and `PVXS_HOME` or beside this
-repository, and fail without them. [`epics-oracle-rs`](crates/epics-oracle-rs)
-compares an IOC with a built C `softIoc`. See
-[`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md).
+repository, and fail without them.
+
+[`epics-oracle-rs`](crates/epics-oracle-rs) compares an IOC with a built C
+`softIoc`. Run it before you send a change to record, CA or PVA behaviour.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Related projects
 

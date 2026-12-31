@@ -133,7 +133,7 @@ fn is_put_off(ioc: &Ioc) -> Instant {
 }
 
 /// What the scene did by now it did in the pause.
-fn in_the_pause(begun: Instant, pause: Duration) {
+pub(super) fn in_the_pause(begun: Instant, pause: Duration) {
     // not-a-wait: the pause goes by the clock
     if begun.elapsed() >= pause {
         panic!("the pause is over: {}", crate::common::TOO_LATE);
@@ -862,15 +862,21 @@ fn hears_in_its_wait(line: &str, init: &str, begun: &[&'static str], seen: &str)
         asks(ioc, eos);
         let stands = |command: &str| ioc.report("REC", &format!("active command={command} "));
         wait_until("the I/O Intr run", || wire(ioc) == "I " && stands("in"));
+        let (since, pause) = (Instant::now(), Duration::from_secs(1));
         ioc.driver(reconnect);
-        wait_until("the wait of the @init", || stands("wait"));
+        wait_until("the wait of the @init", || {
+            stands("wait") || since.elapsed() >= pause
+        });
         let silence = Duration::from_millis(300);
         for part in begun {
             piece(ioc, part);
         }
         std::thread::sleep(silence); // not-a-wait: the device's own
         piece(ioc, ends[0]);
-        assert!(stands("wait"), "the @init is over");
+        if !stands("wait") {
+            in_the_pause(since, pause);
+            panic!("the @init is over");
+        }
         wait_until("the next run", || wire(ioc) == "I I " && stands("in"));
         std::thread::sleep(silence); // not-a-wait: the device's own
         assert_eq!(ioc.get("REC"), seen);

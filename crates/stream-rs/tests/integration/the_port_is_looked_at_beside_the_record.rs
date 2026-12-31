@@ -16,6 +16,7 @@ use epics_base_rs::runtime::task::test_block_on;
 use super::a_driver_callback_waits_for_no_record::{
     Ioc, NO_EOS, event, ioc, ioc_on, octet, reconnect, wait_until,
 };
+use super::an_init_waits_for_the_next_poll::in_the_pause;
 use super::an_owed_cycle_comes_first::LowBand;
 use super::the_end_of_init_brings_io_intr_back::{WAITS, polls};
 
@@ -417,13 +418,20 @@ tests! {
     a_run_that_asks_for_its_input {
         let own = "ReadTimeout = 300; p { in \"%s\"; wait 1500; in \"%s\"; }";
         with(&format!("Terminator = LF; PollPeriod = 100000; {own}"), |ioc| {
+            let (begun, wait) = (Instant::now(), Duration::from_millis(1500));
             write(ioc, b"P1\n");
             ioc.db_put("REC", "SCAN", "Passive");
-            wait_until("the wait", || ioc.report("REC", "active command=wait "));
+            wait_until("the wait", || {
+                ioc.report("REC", "active command=wait ") || begun.elapsed() >= wait
+            });
             write(ioc, b"P2\n");
             let before = reads(ioc);
             pause(LOOK);
-            assert_eq!(reads(ioc), before);
+            let read = reads(ioc) - before;
+            if read > 0 {
+                in_the_pause(begun, wait);
+            }
+            assert_eq!(read, 0);
             wait_until("the cycle", || ioc.get("N") == "1");
             assert_eq!(["REC", "REC.SEVR"].map(|pv| ioc.get(pv)), ["2", "0"]);
         });

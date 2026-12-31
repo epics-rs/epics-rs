@@ -81,7 +81,7 @@ impl Ioc {
     }
 
     /// The port in an asynInt32 write until the sender's end or a send.
-    fn busy(&self) -> Sender<()> {
+    pub(super) fn busy(&self) -> Sender<()> {
         let (go, wait) = channel();
         *self.go.lock().unwrap() = Some(wait);
         let port = self.port.clone();

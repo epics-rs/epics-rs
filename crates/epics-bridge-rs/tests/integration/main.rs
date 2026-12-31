@@ -40,6 +40,7 @@ mod gw_upstream_unresponsive_window;
 mod pva_gateway;
 mod pva_gateway_hold_downstream;
 mod pva_gateway_status;
+mod pva_ioc_worker_count;
 mod pva_link_empty_name_processes_invalid;
 mod pva_link_forward_to_a_group_of_its_ioc;
 mod pva_link_parse_warnings;

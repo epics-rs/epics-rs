@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::offload::OffloadPool;
-use epics_base_rs::runtime::task::ThreadPriority;
+use epics_base_rs::runtime::task::HELPER_BAND;
 use epics_base_rs::runtime::time::deadline_from_now;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -144,7 +144,7 @@ impl HagNames {
     pub(crate) const fn new(look_up: fn(&str) -> Vec<Ipv4Addr>) -> Self {
         Self {
             look_up,
-            pool: OffloadPool::with_max_workers("pvaGwHags", ThreadPriority::Low, 64),
+            pool: OffloadPool::with_max_workers("pvaGwHags", HELPER_BAND, 64),
             asked: Mutex::new(BTreeMap::new()),
         }
     }
@@ -333,6 +333,22 @@ mod hag_tests {
         assert_eq!(lookups(), 3);
     }
 
+    /// A client that has the gateway load its ACF waits for the hosts in it.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[test]
+    fn a_lookup_runs_above_the_workers() {
+        use epics_base_rs::runtime::task::{current_thread_id, ioc_runtime_builder, thread_by_id};
+        fn band() -> u32 {
+            let row = thread_by_id(current_thread_id());
+            row.expect("the thread is listed").epics_priority()
+        }
+        static OF: HagNames = HagNames::new(|_| vec![band().into()]);
+        let rt = ioc_runtime_builder().worker_threads(1).build().unwrap();
+        let workers = rt.block_on(rt.spawn(async { band() })).unwrap();
+        let lookup = u32::from(OF.look_up(vec!["h".into()], FACT_BUDGET)["h"][0]);
+        assert!(lookup > workers, "at {lookup}, the workers at {workers}");
+    }
+
     /// The resolver itself: a host has its IPv4 addresses, each once, also
     /// where /etc/hosts names it on two lines, and what is no host has none.
     #[test]
@@ -354,7 +370,7 @@ mod names {
 
     use epics_base_rs::runtime::background::facility::contain;
     use epics_base_rs::runtime::offload::{MAX_OFFLOAD_WORKERS, OffloadPool};
-    use epics_base_rs::runtime::task::ThreadPriority;
+    use epics_base_rs::runtime::task::HELPER_BAND;
     use parking_lot::Mutex;
     use tokio::sync::watch;
 
@@ -387,7 +403,7 @@ mod names {
         pub(crate) const fn new(lookup: fn(&str) -> Answer) -> Self {
             Self {
                 lookup,
-                pool: OffloadPool::new("pvaGwNames", ThreadPriority::Low),
+                pool: OffloadPool::new("pvaGwNames", HELPER_BAND),
                 lane: Lane::new("name lookups", CALLERS, MAX_OFFLOAD_WORKERS),
                 asked: Mutex::new(BTreeMap::new()),
             }
@@ -614,6 +630,25 @@ mod names {
                 assert_eq!(OF.address_of("h1").await, failed);
             }
             nothing_is_left(&OF);
+        }
+
+        /// A client that asks for the status waits for its host name.
+        #[cfg(all(tokio_backend, target_os = "linux"))]
+        #[test]
+        fn a_lookup_runs_above_the_workers() {
+            use epics_base_rs::runtime::task::{
+                current_thread_id, ioc_runtime_builder, thread_by_id,
+            };
+            fn band() -> u32 {
+                let row = thread_by_id(current_thread_id());
+                row.expect("the thread is listed").epics_priority()
+            }
+            static OF: Lookups = Lookups::new(|_| Err(band().to_string()));
+            let rt = ioc_runtime_builder().worker_threads(1).build().unwrap();
+            let asked = rt.spawn(async { (band(), OF.address_of("h1").await) });
+            let (workers, lookup) = rt.block_on(asked).unwrap();
+            let lookup: u32 = lookup.unwrap_err().parse().unwrap();
+            assert!(lookup > workers, "at {lookup}, the workers at {workers}");
         }
     }
 }

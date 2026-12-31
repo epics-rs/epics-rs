@@ -91,6 +91,9 @@ fn read_eom(remaining: usize, maxchars: usize, eos_set: bool) -> EomReason {
     if remaining >= maxchars {
         eom |= EomReason::CNT;
     }
+    if remaining == 0 {
+        eom |= EomReason::TOOK_EMPTY;
+    }
     eom
 }
 
@@ -1683,6 +1686,11 @@ mod tests {
         let e = read_eom(8, 8, true);
         assert!(e.contains(EomReason::EOS));
         assert!(e.contains(EomReason::CNT));
+        // An empty line and an empty message were taken all the same.
+        for (eos_set, end) in [(true, EomReason::EOS), (false, EomReason::END)] {
+            assert_eq!(read_eom(0, 8, eos_set), end | EomReason::TOOK_EMPTY);
+            assert!(!read_eom(1, 8, eos_set).contains(EomReason::TOOK_EMPTY));
+        }
     }
 
     /// DRV-47: serving a staged `read_carry` remainder through

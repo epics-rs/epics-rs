@@ -280,6 +280,7 @@ use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::runtime::background::facility::run_isolated;
 use crate::runtime::interrupt_accept::OutstandingClaim;
 use crate::server::device_support::{DeviceSlot, LentTo};
+use crate::server::record::record_instance::PassKind;
 use crate::server::record::record_instance::{
     ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, PactWait, ScanAdd, ScanMove,
 };
@@ -4535,46 +4536,78 @@ impl PvDatabase {
     }
 
     /// A cycle that comes while the record's device is lent. C's dset would
-    /// run here; ours is on the stack of the call that has it. The request
-    /// fails and leaves nothing behind, PACT least of all: the record is
-    /// whole again once the device is back. What a cycle under way holds is
-    /// that cycle's: a request from inside it touches none of it, and a pass
-    /// that resumes it ends it as C's callback does.
+    /// run here; ours is on the stack of the call that has it. A pass asked
+    /// for during the init is owed, and answered as C answers one of a record
+    /// with PACT; any other request fails. Neither leaves anything behind,
+    /// PACT least of all: the record is whole again once the device is back.
+    /// What a cycle under way holds is that cycle's: a request from inside it
+    /// touches none of it, and a pass that resumes it ends it as C's callback
+    /// does.
     #[cold]
     fn refuse_lent(
         &self,
         name: &[u8],
         to: LentTo,
-        resumed: bool,
+        asked: Option<PassKind>,
         cycle_end: &mut CycleEndGuard<'_>,
         guard: &mut DataGuard<'_>,
         visited: &mut ProcStack,
     ) -> CaResult<()> {
         guard.release();
-        crate::server::recgbl::rec_gbl_record_error(
-            &to.refusal().to_string(),
-            &String::from_utf8_lossy(name),
-            match to {
-                LentTo::Init => "dbProcess: device support is in its init",
-                LentTo::Call => "dbProcess: device support is in its own call",
-            },
-        );
-        if cycle_end.in_process.nested() {
+        let nested = cycle_end.in_process.nested();
+        let owed = asked.filter(|_| to == LentTo::Init && !nested);
+        if owed.is_none() {
+            crate::server::recgbl::rec_gbl_record_error(
+                &to.refusal().to_string(),
+                &String::from_utf8_lossy(name),
+                match to {
+                    LentTo::Init => "dbProcess: device support is in its init",
+                    LentTo::Call => "dbProcess: device support is in its own call",
+                },
+            );
+        }
+        if nested {
             cycle_end.owes = Owes::Nothing;
-        } else if resumed {
-            let rest = self.run_forward_link_tail(name, guard.rec, visited);
-            let exit = cycle_end.take_in(guard);
-            self.end_process_cycle(name, guard, exit, rest);
-        } else {
+        } else if asked.is_some() {
             cycle_end.owes = Owes::Nothing;
             let instance = guard.hold();
+            if let Some(kind) = owed {
+                instance.owe_pass(kind);
+            }
             instance.common.rpro = 0;
             instance.common.putf = false;
             let exit = instance.leave_notify();
             guard.release();
             self.apply_pact_exit(name, exit);
+        } else {
+            let rest = self.run_forward_link_tail(name, guard.rec, visited);
+            let exit = cycle_end.take_in(guard);
+            self.end_process_cycle(name, guard, exit, rest);
         }
-        Err(CaError::ProcessStatus(to.refusal()))
+        match owed {
+            Some(_) => Ok(()),
+            None => Err(CaError::ProcessStatus(to.refusal())),
+        }
+    }
+
+    /// The passes of `rec` its init owes, now that it is over: under one hold
+    /// of its lock set, so that no put-notify is restarted between two.
+    pub(super) fn run_owed_passes(&self, rec: &Arc<RecordCell>) {
+        let _set = self.lock_instance(rec);
+        let owed = rec.write().take_owed_passes();
+        for kind in owed {
+            // A cycle begun since is not this callback's to end.
+            if kind == PassKind::Callback && rec.read().holds_pact() {
+                continue;
+            }
+            let _ = self.run_process_frame(
+                ProcessTarget::Resolved(rec.name(), rec),
+                &mut ProcStack::new(),
+                false,
+                kind == PassKind::Callback,
+                kind == PassKind::Readback,
+            );
+        }
     }
 
     /// An output's callback-readback read, in its OUT stage: the device sets
@@ -7869,7 +7902,8 @@ impl PvDatabase {
                 match instance.device {
                     DeviceSlot::Here(_) => None,
                     DeviceSlot::Lent(to, _) => {
-                        return self.refuse_lent(name, to, resumed, cycle_end, guard, visited);
+                        let asked = PassKind::asked(resumed, is_continuation, device_callback);
+                        return self.refuse_lent(name, to, asked, cycle_end, guard, visited);
                     }
                     DeviceSlot::Empty
                         if !plan.dset_can_refuse || instance.common.dtyp.is_soft() =>
@@ -14154,6 +14188,67 @@ impl Drop for LoanEnd<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.unwound();
+        }
+    }
+}
+
+/// Held by what runs a record's init, until the whole of it is over: however
+/// it ends, the passes refused while its device had the record are made then,
+/// on the `scanOnce` thread, and behind them the put-notifies that wait for it
+/// are restarted.
+#[must_use]
+pub(crate) struct InitEnd {
+    db: PvDatabase,
+    rec: Arc<RecordCell>,
+}
+
+impl InitEnd {
+    pub(crate) fn new(db: &PvDatabase, rec: &Arc<RecordCell>) -> Self {
+        Self {
+            db: db.clone(),
+            rec: rec.clone(),
+        }
+    }
+
+    pub(super) fn rec(&self) -> &Arc<RecordCell> {
+        &self.rec
+    }
+}
+
+impl Drop for InitEnd {
+    fn drop(&mut self) {
+        let owes = {
+            let instance = self.rec.read();
+            instance.owes_passes() || instance.has_notify_restart()
+        };
+        if !owes {
+            return;
+        }
+        let (db, rec) = (self.db.clone(), self.rec.clone());
+        let mut unpaid = InitDebt(Some(rec.clone()));
+        self.db.scan_control().admit_once(|| {
+            Some(Box::new(move || {
+                db.run_owed_passes(&rec);
+                let low = crate::runtime::task::CallbackPriority::Low;
+                db.clone().spawn_callback(low, async move {
+                    db.restart_next_notify_put(rec.name()).await;
+                    unpaid.0.take();
+                });
+            }))
+        });
+    }
+}
+
+/// What a record's init owes, until it is paid. The IOC's exit drops it
+/// unpaid, and no end of a cycle would answer the put-notifies that wait.
+struct InitDebt(Option<Arc<RecordCell>>);
+
+impl Drop for InitDebt {
+    fn drop(&mut self) {
+        if let Some(rec) = &self.0 {
+            let mut instance = rec.write();
+            drop(instance.take_owed_passes());
+            instance.drop_queued_notifies();
         }
     }
 }

@@ -457,7 +457,8 @@ consumer once no monitor has more than one entry left; on EVENTS_ON the client r
 the last entry per monitor carrying the newest value. Under
 producer overload the same replace-last rule bounds the ring once its
 free space falls to `EVENTSPERQUE`, so a slow client always converges
-on the current value. `07-flow-control.md` gives both rules.
+on the current value. `07-flow-control.md` gives both rules, and the
+share each monitor has of the ring while its client is behind.
 
 ## Per-client DoS guards
 

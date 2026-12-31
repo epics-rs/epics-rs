@@ -249,11 +249,14 @@ values once an access change grants read.
 If the producer (record processing) outpaces the consumer (TCP write),
 the circuit's event ring fills. Each monitor reserves `EVENT_ENTRIES`
 slots, and once free space falls to `EVENTSPERQUE` a post replaces
-the monitor's last queued entry instead of appending:
+the monitor's last queued entry instead of appending. Until the
+consumer has caught up, so does a post to a monitor that has its share
+of the ring queued (`07-flow-control.md`, Layer 2):
 
 ```
 producer notify_subscribers → EventSink::post:
-    if monitor has an entry queued && (flow control on || space <= EVENTSPERQUE):
+    if monitor has an entry queued && (flow control on || space <= EVENTSPERQUE
+                                       || circuit behind && monitor at its share):
         replace that entry in place
     else:
         append

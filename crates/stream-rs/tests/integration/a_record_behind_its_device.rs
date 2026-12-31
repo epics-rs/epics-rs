@@ -4,7 +4,7 @@
 //! for it joins what comes during a run and drops that when it matches as
 //! nothing.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -457,13 +457,15 @@ fn counts_on_behind_a_line_that_time_ends() {
             waits(ioc);
             let begun = Instant::now();
             piece(ioc, "E12\nE13\nE14");
+            let came = Instant::now();
             wait_until("a while", || begun.elapsed() >= OLD * 6 / 10);
+            let asked = Instant::now();
             ioc.driver(event);
             ioc.until("SEEN", "11").await;
             waits(ioc);
             let in_time = begun.elapsed() < OLD;
-            let taken = Instant::now();
-            wait_until("a while", || taken.elapsed() >= OLD * 6 / 10);
+            let old = OLD * 11 / 10 + asked.elapsed(); // its `in` waited in this time
+            wait_until("more than a second", || came.elapsed() >= old);
             caught_up(ioc);
             if in_time {
                 takes(ioc, "111214");
@@ -659,6 +661,128 @@ record(calc, "CYCLES") { field(CALC, "VAL+1") }
         ioc.until("R", "2000").await;
         let cycles: u32 = ioc.get("CYCLES").parse().unwrap();
         assert!((2..100).contains(&cycles), "{cycles} cycles");
+    });
+}
+
+/// `PollPeriod = 0` polls once a second, also where the port has no connection
+/// yet and where its first poll finds nothing.
+#[test]
+fn reads_a_new_connection_without_a_poll_period() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (send, sends) = channel::<&str>();
+        std::thread::spawn(move || {
+            while let Ok((mut device, _)) = listener.accept() {
+                let Ok(line) = sends.recv() else { return };
+                // not-a-wait: the first poll comes before the line
+                std::thread::sleep(Duration::from_millis(300));
+                device.write_all(line.as_bytes()).unwrap();
+                let Ok(_) = sends.recv() else { return };
+            }
+        });
+        let records = r#"
+record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
+    field(SCAN, "I/O Intr") }
+"#;
+        let protocol = "ReadTimeout = 100000; PollPeriod = 0; r { in 'E%d'; } p { in 'E%d'; }";
+        let ioc = ioc(protocol, &format!("{RECORDS}{records}"), true, |_| {
+            let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+            let port = ip_port("TCP", &addr);
+            port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+        })
+        .await;
+        for (line, value) in [("E1\n", "1"), ("E2\n", "2"), ("E3\n", "3")] {
+            send.send(line).unwrap();
+            ioc.until("R", value).await;
+            send.send("close").unwrap();
+        }
+    });
+}
+
+/// Each loss is shown, also that of a connection whose `@init` went out.
+#[test]
+fn shows_the_loss_of_each_connection() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for n in 1..=10 {
+                let (mut device, _) = listener.accept().unwrap();
+                let mut init = [0; 2];
+                device.read_exact(&mut init).unwrap();
+                assert_eq!(&init, b"I\n");
+                device.write_all(format!("{n}\n").as_bytes()).unwrap();
+                // not-a-wait: the device closes between two polls of the record
+                std::thread::sleep(Duration::from_millis(5));
+                if n == 10 {
+                    std::thread::park();
+                }
+            }
+        });
+        let records = r#"
+record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
+    field(SCAN, "I/O Intr") field(FLNK, "LOSSES") }
+record(calc, "LOSSES") { field(INPA, "R.SEVR") field(CALC, "VAL+(A=3)") }
+"#;
+        let protocol = "PollPeriod = 100; Terminator = LF; r { in '%d'; @init { out 'I'; } } \
+                        p { in 'E%d'; }";
+        let ioc = ioc(protocol, &format!("{RECORDS}{records}"), true, |_| {
+            ip_port("TCP", &addr);
+        })
+        .await;
+        ioc.until("R", "10").await;
+        ioc.until("LOSSES", "9").await;
+    });
+}
+
+/// The first poll behind the `@init` of a reconnect finds a port that the
+/// `@init` has just read empty.
+#[test]
+fn listens_on_behind_an_init_without_a_poll_period() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (close, closes) = channel::<()>();
+        std::thread::spawn(move || {
+            for n in 1.. {
+                let (mut device, _) = listener.accept().unwrap();
+                let mut init = [0; 2];
+                device.read_exact(&mut init).unwrap();
+                assert_eq!(&init, b"I\n");
+                // not-a-wait: the first poll comes before the line
+                std::thread::sleep(Duration::from_millis(50));
+                device.write_all(format!("E{n}\n").as_bytes()).unwrap();
+                if closes.recv().is_err() {
+                    std::thread::park();
+                }
+            }
+        });
+        let records = r#"
+record(longin, "R") { field(DTYP, "stream") field(INP, "@p.proto r TCP 0")
+    field(SCAN, "I/O Intr") }
+"#;
+        let protocol = "ReadTimeout = 2000; PollPeriod = 0; OutTerminator = LF; \
+                        r { in 'E%d'; @init { out 'I'; } } p { in 'E%d'; }";
+        let ioc = ioc(protocol, &format!("{RECORDS}{records}"), true, |_| {
+            let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+            let port = ip_port("TCP", &addr);
+            port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+        })
+        .await;
+        for value in ["1", "2", "3"] {
+            ioc.until("R", value).await;
+            close.send(()).unwrap();
+        }
     });
 }
 

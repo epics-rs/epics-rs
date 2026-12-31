@@ -69,7 +69,7 @@ pub use processing::{
     ProcStack, ProcessCallback, RecordBand, TokenWatch, hop_floor,
 };
 pub(crate) use processing::{
-    DelayedCallbackTimers, NotifiedRead, ReadPolicy, seed_record_constants,
+    DelayedCallbackTimers, InitEnd, NotifiedRead, ReadPolicy, seed_record_constants,
 };
 pub use queued_subscription::{QueuedSubscription, SubscriptionQueue};
 #[cfg(feature = "test-hooks")]
@@ -3280,6 +3280,7 @@ impl PvDatabase {
                 }
             }
         };
+        let _once = crate::server::scan::OnceHold::of(self);
         // C `iocBuild` calls `dbCaLinkInit()` between its two halves
         // (`iocInit.c:216`), before the record init passes of `iocBuild_2`;
         // every `IocBuilder` build path does so there. The `ca_link_init`
@@ -3924,6 +3925,8 @@ impl PvDatabase {
         let index = self.inner.record_table.reserve();
         let rec_arc = RecordCell::new(instance, seq, true, Some(index));
         self.inner.record_table.publish(index, rec_arc.clone());
+        // Dropped behind `_opening`: its passes find the record open.
+        let _init_ends;
         let _opening = Opening::new(self, &name, &rec_arc);
         let hold = loop {
             let mut hold = self.hold_membership(&name, Membership::Joins, "add_loaded_record");
@@ -3976,9 +3979,10 @@ impl PvDatabase {
         // `iocInit`; the init that follows overwrites what it wrote, as there.
         // Unlike C, the CA server is already up during that window.
         let own = hold.keep(&rec_arc);
-        self.init_owed_records(vec![(name.clone(), rec_arc.clone(), Some(own))], &|line| {
-            crate::stderr_println!("{line}")
-        });
+        _init_ends = self
+            .init_owed_records(vec![(name.clone(), rec_arc.clone(), Some(own))], &|line| {
+                crate::stderr_println!("{line}")
+            });
         // A record added after `iocInit` opens its own links; one added
         // before is swept by the barrier.
         if self.ioc_is_running() {
@@ -4032,7 +4036,8 @@ impl PvDatabase {
         }
         self.build_lock_sets();
         let owed = records.iter().cloned();
-        self.init_owed_records(owed.map(|(name, rec)| (name, rec, None)).collect(), err);
+        let _init_ends =
+            self.init_owed_records(owed.map(|(name, rec)| (name, rec, None)).collect(), err);
         for (_, rec_arc) in &records {
             self.open_record_links(rec_arc);
         }
@@ -4040,17 +4045,19 @@ impl PvDatabase {
 
     /// [`Self::drain_deferred_record_inits`] over `records`: the debt of each
     /// one this call claims is paid in C's three walks. A hold of a record's
-    /// set that comes with it lasts until pass 0 has the record.
+    /// set that comes with it lasts until pass 0 has the record. The caller
+    /// keeps the ends for as long as there is more to these inits.
     fn init_owed_records(
         &self,
         records: Vec<(RecordName, Arc<RecordCell>, Option<record_lock::SetGuard>)>,
         err: &dyn Fn(&str),
-    ) {
+    ) -> Vec<InitEnd> {
         let resolver = self.inner.device_support_resolver.load();
         let owed: Vec<_> = records
             .into_iter()
             .filter(|(_, rec_arc, _)| rec_arc.claim_owed_init())
             .map(|(name, rec_arc, held)| {
+                let init = InitEnd::new(self, &rec_arc);
                 let mut guard = rec_arc.write();
                 drop(held);
                 let instance = &mut *guard;
@@ -4061,12 +4068,12 @@ impl PvDatabase {
                 );
                 instance.arm_init_subroutines(self.inner.subroutine_registry.load_full());
                 let (reached, owed) = instance.run_init_pass0(&name.to_str_lossy());
-                let guard = self.pay_device_init(&rec_arc, guard, owed, &name.to_str_lossy(), err);
+                let guard = self.pay_device_init(&init, guard, owed, &name.to_str_lossy(), err);
                 // The load has moved the type selectors since the cell was
                 // built, and an `add_record` below may ask this record's `$`.
                 rec_arc.settle_addr_facts(&guard);
                 drop(guard);
-                (name, rec_arc, reached)
+                (name, init, reached)
             })
             .collect();
         // A record created before any load opens its links at the barrier
@@ -4075,7 +4082,8 @@ impl PvDatabase {
             *self.inner.init_phase.lock().unwrap(),
             DbInitPhase::Unloaded
         );
-        for (name, rec_arc, reached) in &owed {
+        for (name, init, reached) in &owed {
+            let rec_arc = init.rec();
             if *reached {
                 let add_record_input =
                     crate::server::builtin_devices::soft_callback::add_record_input_of(
@@ -4089,9 +4097,10 @@ impl PvDatabase {
                 self.open_record_links(rec_arc);
             }
         }
-        for (name, rec_arc, reached) in &owed {
-            self.init_deferred_record(name, rec_arc, *reached, err);
+        for (name, init, reached) in &owed {
+            self.init_deferred_record(name, init, *reached, err);
         }
+        owed.into_iter().map(|(_, init, _)| init).collect()
     }
 
     /// Is `name` still awaiting its deferred init — created during the LOAD
@@ -4124,13 +4133,14 @@ impl PvDatabase {
     fn init_deferred_record(
         &self,
         name: &RecordName,
-        rec_arc: &Arc<RecordCell>,
+        init: &InitEnd,
         reached: bool,
         err: &dyn Fn(&str),
     ) {
+        let rec_arc = init.rec();
         let (scan, phas, record_type, event) = {
             let mut guard = if reached {
-                self.run_init_pass1(rec_arc, &name.to_str_lossy(), err)
+                self.run_init_pass1(init, &name.to_str_lossy(), err)
             } else {
                 rec_arc.write()
             };
@@ -4164,10 +4174,11 @@ impl PvDatabase {
     /// Run the dset init an init pass left owed with `guard`'s borrow let go
     /// and the record lent through an [`InitHold`], as a cycle lends it
     /// around `read_begin`, then the rest of that pass; hand the borrow back.
-    /// With nothing owed, `guard` is returned as it is.
+    /// With nothing owed, `guard` is returned as it is. A pass refused
+    /// meanwhile is owed until `init` goes.
     pub(crate) fn pay_device_init<'r>(
         &self,
-        rec: &'r Arc<RecordCell>,
+        init: &'r InitEnd,
         guard: crate::server::record::RecordMut<'r>,
         owed: Option<crate::server::device_support::OwedDeviceInit>,
         name: &str,
@@ -4177,6 +4188,7 @@ impl PvDatabase {
             return guard;
         };
         drop(guard);
+        let rec = init.rec();
         {
             let _loan = processing::LoanEnd::new(rec, crate::server::device_support::LentTo::Init);
             let _init = InitPass::enter();
@@ -4197,10 +4209,11 @@ impl PvDatabase {
     /// Hands the record back held.
     pub(crate) fn run_init_pass1<'r>(
         &self,
-        rec: &'r Arc<RecordCell>,
+        init: &'r InitEnd,
         name: &str,
         err: &dyn Fn(&str),
     ) -> crate::server::record::RecordMut<'r> {
+        let rec = init.rec();
         let mut guard = rec.write();
         let mut answer = None;
         while let Some((field, read_as)) = guard.init_pass1_step(name, answer.take()) {
@@ -4211,7 +4224,7 @@ impl PvDatabase {
             answer = Some(read.land(&mut guard.common, field));
         }
         let owed = guard.init_pass1_tail(name, err);
-        self.pay_device_init(rec, guard, owed, name, err)
+        self.pay_device_init(init, guard, owed, name, err)
     }
 
     /// Verify that `name` is not currently registered in any of the

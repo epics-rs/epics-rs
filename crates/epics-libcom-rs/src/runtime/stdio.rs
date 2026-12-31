@@ -11,8 +11,7 @@ use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
 use crate::runtime::log::{
-    Dropped, LogStream, StagedLine, StagedStderr, left_to_the_worker, queued_lines_first,
-    write_whole,
+    Dropped, LogStream, StagedLine, StagedStderr, left_to_the_worker, write_whole,
 };
 
 thread_local! {
@@ -72,8 +71,7 @@ pub fn with_stdout<R>(f: impl FnOnce(&mut dyn Write) -> R) -> R {
         .unwrap_or_else(|f| f(&mut ProcessStdout))
 }
 
-/// The process's stdout, for a shell: what a thread that may block writes to
-/// it follows the log lines raised before, which errlog's worker writes.
+/// The process's stdout. Once the exit has begun, errlog's worker writes it.
 pub struct ProcessStdout;
 
 impl Write for ProcessStdout {
@@ -85,7 +83,6 @@ impl Write for ProcessStdout {
         if left_to_the_worker(LogStream::Stdout, buf) {
             return Ok(());
         }
-        queued_lines_first();
         std::io::stdout().write_all(buf)
     }
 

@@ -174,16 +174,14 @@ fn without_a_terminator() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_ioc(
-        "Terminator = \"\"; ReadTimeout = 100; p { in \"%d\"; }",
-        async |ioc| {
-            waits_in(ioc, "AsyncMode");
-            held(ioc, |port| too_much(port, "1", "2"));
-            shows(ioc, "03");
-            give(ioc, "9");
-            shows(ioc, "03 90");
-        },
-    );
+    let protocol = "Terminator = \"\"; ReadTimeout = 2000; p { in \"%d\"; }";
+    with_ioc(protocol, async |ioc| {
+        waits_in(ioc, "AsyncMode");
+        held(ioc, |port| too_much(port, "1", "2"));
+        shows(ioc, "03");
+        give(ioc, "9");
+        shows(ioc, "03 90");
+    });
 }
 
 /// No run pairs a line before a loss with one behind it.

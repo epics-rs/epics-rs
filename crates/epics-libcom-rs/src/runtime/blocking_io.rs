@@ -2558,6 +2558,7 @@ mod tests {
             DEPTH,
         );
         fill_the_queue(&mut writer).await;
+        let ours = Arc::clone(&writer._guard.sock);
         let (block, blocks) = std::sync::mpsc::sync_channel::<()>(0);
         let peer = thread::spawn(move || {
             let mut got = Vec::new();
@@ -2582,15 +2583,22 @@ mod tests {
                 break in_budget("the shutdown", shutdown).await;
             }
         };
+        let after = (&*ours).write(b"x");
         drop(block);
         let got = peer.join().expect("peer").expect("read to our close");
         ended.expect("drained");
-        assert!(waited > 1, "ended with the peer {waited} blocks in");
+        // How often it waits is the kernel's: one block read can make room for
+        // the whole rest.
+        assert!(
+            matches!(&after, Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
+            "our half as the shutdown ended: {after:?}"
+        );
         assert!(
             is_the_whole_queue(&got, held),
             "{} bytes arrived",
             got.len()
         );
+        assert!(waited > 0, "ended with the peer yet to read");
     }
 
     /// Whoever owns the stall, and however often it is asked.

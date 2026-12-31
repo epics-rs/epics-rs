@@ -1126,10 +1126,10 @@ impl Failure {
     }
 }
 
-// One worker, reactor-style: the default per-CPU pool migrates the
-// mostly-serial serving work across idle workers, costing ~35 µs of
-// extra CPU per put on a 96-core host. Multi-thread flavor is kept so
-// `block_on_sync` works from runtime tasks.
+// One worker unless TOKIO_WORKER_THREADS says otherwise. More workers serve
+// many busy clients faster for more CPU an operation; measured over PVA only,
+// see epics-bridge-rs's qsrv_rs.rs. Multi-thread flavor even so: current_thread
+// would refuse `block_on_sync` from runtime tasks.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_main(worker_threads = 1)]
 async fn main() -> std::process::ExitCode {

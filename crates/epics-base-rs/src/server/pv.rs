@@ -2853,8 +2853,8 @@ impl ProcessVariable {
             // The channel-filter chain may suppress this event (e.g.
             // `dbnd` deadband not crossed); the event's mask tells value
             // filters whether to pass through (446e0d4a). The queue appends,
-            // or replaces this monitor's last entry in place when it is in
-            // flow control or nearly full.
+            // or replaces this monitor's last entry in place, as the
+            // `event_queue` module docs say.
             // The snapshot may be one read from another record or PV.
             let head = head.get_or_insert_with(|| LogHead {
                 place: self.next_place(),
@@ -3076,7 +3076,9 @@ impl ProcessVariable {
         let cap = user.subscriber_cap();
         // Recursive: a caller attaches under its own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
-        let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
+        let mask = crate::server::recgbl::EventMask::from_bits(opening.mask);
+        let (sink, reader) =
+            crate::server::event_queue::attach_with(user, sid, kind, mask, context);
         let mut sub = Subscriber::new(sid, opening.data_type, opening.mask, sink);
         sub.shows_metadata = opening.shows_metadata;
         sub.set_filters(filters);

@@ -476,7 +476,7 @@ fn octet_connect(mgr: &PortManager, ctx: &CommandContext, args: &[ArgValue]) -> 
 
 /// C's success print for a read (:420-422, :494-496).
 fn print_octet_read(ctx: &CommandContext, eom: crate::interpose::EomReason, data: &[u8]) {
-    ctx.println(&format!("eomReason {:#x}", eom.bits()));
+    ctx.println(&format!("eomReason {:#x}", eom.c_reason()));
     ctx.println(&print_escaped(data));
 }
 

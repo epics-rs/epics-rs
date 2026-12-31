@@ -7,10 +7,10 @@
 //! capture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use asyn_rs::interfaces::InterfaceMask;
 use asyn_rs::manager::{PortManager, claim_port_driver};
@@ -23,7 +23,7 @@ use epics_libcom_rs::runtime::task::{
     CallbackPriority, spawn_background, spawn_background_after, test_block_on,
 };
 use epics_libcom_rs::runtime::time::{duration_from_secs, thread_sleep_quantum};
-use stream_rs::bus::{self, Client, OwnedReadInput, ReadInput, StreamIoStatus};
+use stream_rs::bus::{self, Client, DriverCallback, OwnedReadInput, ReadInput, StreamIoStatus};
 use stream_rs::error::{
     capture_process_stderr, capture_stderr, set_stream_debug, set_stream_msg_time_stamped,
     take_captured,
@@ -44,7 +44,11 @@ struct Rec {
     /// The input of the read in progress.
     input: Mutex<Vec<u8>>,
     accept: Arc<AtomicBool>,
+    behind: Behind,
 }
+
+/// What waits for a busy record, `None` while it is not.
+type Behind = Arc<Mutex<Option<Vec<DriverCallback>>>>;
 
 /// The callbacks a [`Rec`] got, one receiver per callback.
 struct Calls {
@@ -59,9 +63,41 @@ struct Calls {
     read_more: Arc<Mutex<VecDeque<isize>>>,
     /// The IOC's interruptAccept, set from the start.
     accept: Arc<AtomicBool>,
+    behind: Behind,
+}
+
+impl Calls {
+    /// What waits for the busy record, which stays so.
+    fn kept(&self) -> Vec<DriverCallback> {
+        std::mem::take(self.behind.lock().unwrap().as_mut().unwrap())
+    }
+    /// The record is busy no longer.
+    fn go_on(&self) {
+        let behind = self.behind.lock().unwrap().take();
+        for mut callback in behind.unwrap() {
+            while callback.run() {}
+        }
+    }
 }
 
 impl Client for Rec {
+    fn driver_callback(&self, mut callback: DriverCallback) {
+        if let Some(behind) = &mut *self.behind.lock().unwrap() {
+            return behind.push(callback);
+        }
+        while callback.run() {}
+    }
+    fn timer_expired(&self, expire: &bus::Expiry) {
+        let expire = expire.clone();
+        self.driver_callback(DriverCallback::event(move || expire.run()));
+    }
+    fn in_entry(&self) -> bool {
+        self.behind.lock().unwrap().is_none()
+    }
+    /// A busy record is one in its `in`.
+    fn accepts_input(&self) -> bool {
+        self.behind.lock().unwrap().is_some()
+    }
     fn lock_callback(&self, status: StreamIoStatus) {
         let _ = self.locks.lock().unwrap().send(status);
     }
@@ -166,6 +202,7 @@ fn rec_terminated(
     let (events, evented) = channel();
     let read_more = Arc::new(Mutex::new(VecDeque::new()));
     let accept = Arc::new(AtomicBool::new(true));
+    let behind = Behind::default();
     let client: Arc<dyn Client> = Arc::new(Rec {
         name,
         in_terminator: in_terminator.map(<[u8]>::to_vec),
@@ -179,6 +216,7 @@ fn rec_terminated(
         read_more: read_more.clone(),
         input: Mutex::new(Vec::new()),
         accept: accept.clone(),
+        behind: behind.clone(),
     });
     let calls = Calls {
         locks: locked,
@@ -189,6 +227,7 @@ fn rec_terminated(
         events: evented,
         read_more,
         accept,
+        behind,
     };
     (client, calls)
 }
@@ -373,6 +412,9 @@ fn attach(client: &Arc<dyn Client>, portname: &str) -> (Option<bus::BusInterface
     capture_stderr();
     set_stream_debug(1);
     let found = bus::find(client, portname, 0, "");
+    if let Some(bus) = &found {
+        bus.bus().set_silence(100);
+    }
     set_stream_debug(0);
     (found, bus_lines(&take_captured()))
 }
@@ -1296,7 +1338,10 @@ fn scripted_write(
     (lines, ended, book)
 }
 
-use asyn_rs::error::AsynStatus::{Disabled, Disconnected, Error as AsynErr, Overflow, Timeout};
+use asyn_rs::error::AsynError;
+use asyn_rs::error::AsynStatus::{
+    self, Disabled, Disconnected, Error as AsynErr, Overflow, Timeout,
+};
 use asyn_rs::interpose::eos::EosInterpose;
 use asyn_rs::interpose::{EomReason, OctetReadResult};
 
@@ -1377,7 +1422,8 @@ fn a_write_reads_away_an_empty_line_and_what_is_behind_it() {
         return;
     }
     let line = |text: &'static [u8]| Ok((text, EomReason::EOS));
-    let reads = [line(b""), line(b"5"), line(b""), line(b""), line(b"6")];
+    let empty = Ok((&b""[..], EomReason::EOS | EomReason::TOOK_EMPTY));
+    let reads = [empty, line(b"5"), empty, empty, line(b"6")];
     assert_eq!(left_at_a_write("WB", &reads), 0);
 }
 
@@ -1965,6 +2011,73 @@ fn an_async_read_polls_until_the_interface_goes() {
     let polls = book.lock().unwrap().read_sizes.len();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(book.lock().unwrap().read_sizes.len(), polls);
+}
+
+/// A poll timer that has gone off by the time its interface is released
+/// asks the port nothing, whoever still keeps the interface.
+#[test]
+fn a_released_interface_polls_no_more() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const REPLY_MS: u64 = 20;
+    stream_rs::asyn::register();
+    let (handle, book) = script("RQ");
+    let (bus, _calls, _client) = locked("RQ", None);
+    assert!(bus.bus().unlock());
+    let polls = || {
+        let reads = &book.lock().unwrap().read_sizes;
+        reads.iter().filter(|&&n| n == 63).count()
+    };
+    let (release, held) = channel::<()>();
+    let (busy, is_busy) = channel();
+    let hold = spawn_background(CallbackPriority::Low, async move {
+        busy.send(()).unwrap();
+        let _ = held.recv_timeout(WAIT);
+    });
+    is_busy.recv_timeout(WAIT).unwrap();
+    assert!(bus.bus().read_request(REPLY_MS, 100, 0, true));
+    idle(&handle);
+    let due = Duration::from_millis(REPLY_MS) + duration_from_secs(thread_sleep_quantum());
+    test_block_on(spawn_background_after(CallbackPriority::High, due, async {})).unwrap();
+    drop(bus.bus().release());
+    release.send(()).unwrap();
+    test_block_on(hold).unwrap();
+    // behind the timer's end on the band's one worker
+    test_block_on(spawn_background(CallbackPriority::Low, async {})).unwrap();
+    idle(&handle);
+    assert_eq!(polls(), 1);
+}
+
+/// The look is due after the release, and the record still has the input.
+#[test]
+fn a_released_interface_looks_no_more() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const READ_MS: u64 = 300;
+    stream_rs::asyn::register();
+    let (handle, book, bus, calls, _client) =
+        intr_rec_on(script_with("RL", true, false), "RL", Some(b"\r"));
+    let reads = || book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(100_000, READ_MS, 0, true));
+    until("no poll", || reads() == 1);
+    *calls.behind.lock().unwrap() = Some(Vec::new());
+    input(&handle, &book, b"1", EomReason::empty());
+    drop(bus.bus().release());
+    idle(&handle);
+    let before = reads();
+    let past = Duration::from_millis(READ_MS + 100);
+    test_block_on(spawn_background_after(
+        CallbackPriority::High,
+        past,
+        async {},
+    ))
+    .unwrap();
+    test_block_on(spawn_background(CallbackPriority::Low, async {})).unwrap();
+    idle(&handle);
+    // `idle`'s own
+    assert_eq!(reads(), before + 1);
 }
 
 /// What an async poll reads is not handed on, asynReadHandler has had it
@@ -2776,6 +2889,84 @@ fn a_refused_device_terminator_leaves_the_input_as_read() {
     );
 }
 
+/// So it does where the port is asked for the rest while the callback that
+/// began the line is still to return.
+#[test]
+fn input_wanting_more_times_out_behind_a_slow_callback() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let (handle, book, bus, calls, _client) =
+        intr_rec_on(script_with("IS", true, false), "IS", Some(b"\r"));
+    let reads = || book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(100_000, 300, 0, true));
+    until("no poll", || reads() == 1);
+    *calls.behind.lock().unwrap() = Some(Vec::new());
+    input(&handle, &book, b"12", EomReason::empty());
+    let mut callback = calls.kept().remove(0);
+    while callback.run() {}
+    until("the port not asked", || reads() == 3);
+    idle(&handle);
+    drop(callback);
+    calls.go_on();
+    assert_eq!(
+        reads_then_timeout(&calls),
+        (
+            vec![(Success, OwnedReadInput::Bytes(b"12".to_vec()), -1)],
+            (IoTimeout, OwnedReadInput::Bytes(Vec::new()), 0)
+        )
+    );
+}
+
+/// Input in time that a busy record has still to take is the rest of the line,
+/// also where the end of the line's time is told first.
+#[test]
+fn input_wanting_more_has_what_waits_for_the_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let (handle, book, bus, calls, _client) =
+        intr_rec_on(script_with("IW", true, false), "IW", Some(b"\r"));
+    let reads = || book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(100_000, 300, 0, true));
+    until("no poll", || reads() == 1);
+    input(&handle, &book, b"1", EomReason::empty());
+    *calls.behind.lock().unwrap() = Some(Vec::new());
+    input(&handle, &book, b"2", EomReason::empty());
+    until("the port not asked", || reads() == 4);
+    idle(&handle);
+    until("no end of the time", || {
+        calls.behind.lock().unwrap().as_ref().unwrap().len() > 1
+    });
+    let mut kept = calls.kept();
+    for mut end in kept.split_off(1) {
+        while end.run() {}
+    }
+    idle(&handle);
+    while kept[0].run() {}
+    drop(kept);
+    calls.go_on();
+    assert_eq!(
+        reads_then_timeout(&calls),
+        (
+            [b"1", b"2"]
+                .map(|piece| (Success, OwnedReadInput::Bytes(piece.to_vec()), -1))
+                .to_vec(),
+            (IoTimeout, OwnedReadInput::Bytes(Vec::new()), 0)
+        )
+    );
+}
+
+/// What was asked of `handle`'s port before has been done.
+fn idle(handle: &asyn_rs::port_handle::PortHandle) {
+    let _ = handle.submit_octet_read_blocking(
+        OctetReadOp::Read { buf_size: 1 },
+        AsynUser::new(0).with_priority(asyn_rs::port::QueuePriority::Low),
+    );
+}
+
 /// Input that wants more waits the read timeout for it, then times out
 /// (:1204-1209, :1302-1306).
 #[test]
@@ -3190,4 +3381,994 @@ fn a_release_under_the_lock_a_connect_callback_waits_for_returns() {
             }
         },
     );
+}
+
+/// asynPortDriver's octetCallback serves the interrupt users of the
+/// parameter it posts (asynPortDriver.cpp:808), and StreamDevice's user
+/// stands on the first one. The reason `event` needs is not the input's.
+#[test]
+fn a_parameter_port_gives_the_first_parameter_only() {
+    use asyn_rs::param::{ParamType, ParamValue};
+    use asyn_rs::request::ParamSetValue;
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    for (name, event) in [("PP0", false), ("PP1", true)] {
+        let owner = asyn_rs::registry::open_owner();
+        let interfaces = InterfaceMask::OCTET | InterfaceMask::INT32;
+        let flags = PortFlags {
+            multi_device: true,
+            ..PortFlags::default()
+        };
+        let mut base = PortDriverBase::new(name, 2, flags, interfaces, interfaces);
+        let first = base.create_param("FIRST", ParamType::Octet).unwrap();
+        let second = base.create_param("SECOND", ParamType::Octet).unwrap();
+        let manager = PortManager::new();
+        manager
+            .register_port(claim_port_driver(name).unwrap(), Dev { base }, &owner)
+            .unwrap();
+        let handle = manager.find_port_handle(name).unwrap();
+        let records = [("rec", 0), ("other", 1)].map(|(record, addr)| {
+            let (client, calls) = rec_calls(record, None);
+            let bus = bus::find(&client, name, addr, "").unwrap();
+            if event {
+                assert!(bus.bus().supports_event());
+            }
+            assert!(bus.bus().supports_async_read());
+            (client, bus, calls)
+        });
+        let posts = [
+            (0, second, b"b0"),
+            (1, second, b"b1"),
+            (1, first, b"a1"),
+            (0, first, b"a0"),
+        ];
+        for (addr, reason, text) in posts {
+            let value = ParamValue::Octet(text.as_slice().into());
+            let set = ParamSetValue::Value {
+                reason,
+                addr,
+                value,
+            };
+            handle
+                .set_params_and_notify_blocking(addr, vec![set])
+                .unwrap();
+        }
+        for ((_, _, calls), text) in records.iter().zip([b"a0", b"a1"]) {
+            let line = OwnedReadInput::Bytes(text.to_vec());
+            assert_eq!(calls.reads.recv_timeout(WAIT), Ok((End, line, 0)));
+        }
+    }
+}
+
+/// A driver may walk the interrupt users and give each what stands at its own
+/// address, as Modbus does (drvModbusAsyn.cpp:1906).
+#[test]
+fn a_port_that_asks_each_user_for_its_address_is_told_it() {
+    use asyn_rs::param::ParamValue;
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let owner = asyn_rs::registry::open_owner();
+    let flags = PortFlags {
+        multi_device: true,
+        ..PortFlags::default()
+    };
+    let octet = InterfaceMask::OCTET;
+    let base = PortDriverBase::new("ASKS", 8, flags, octet, octet);
+    let manager = PortManager::new();
+    manager
+        .register_port(claim_port_driver("ASKS").unwrap(), Dev { base }, &owner)
+        .unwrap();
+    let handle = manager.find_port_handle("ASKS").unwrap();
+    let (client, calls) = rec_calls("rec", None);
+    let bus = bus::find(&client, "ASKS", 5, "").unwrap();
+    assert!(bus.bus().supports_async_read());
+    for user in handle.interrupts().subscribed_clients() {
+        let text = format!("{:?}", user.filter.user_addr);
+        let value = InterruptValue {
+            value: ParamValue::Octet(text.into_bytes().into()),
+            ..InterruptValue::default()
+        };
+        handle.interrupts().notify_client(user.id, value);
+    }
+    let input = calls.reads.recv_timeout(WAIT).map(|(_, input, _)| input);
+    assert_eq!(input, Ok(OwnedReadInput::Bytes(b"Some(5)".to_vec())));
+}
+
+/// A port that always has something to read, as a parameter has its value,
+/// and calls none of its reads back: `posts` its driver posts itself, each in
+/// the read that takes it.
+struct Always {
+    base: PortDriverBase,
+    posts: VecDeque<&'static [u8]>,
+    reads: Arc<AtomicUsize>,
+    fails: Fails,
+}
+
+/// How many reads fail once all posts are made, with what, and whether the
+/// device goes down with each.
+type Fails = Arc<Mutex<(usize, AsynStatus, bool)>>;
+
+impl PortDriver for Always {
+    fn base(&self) -> &PortDriverBase {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut PortDriverBase {
+        &mut self.base
+    }
+    fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let post = self.posts.pop_front();
+        if let Some(text) = post {
+            self.base.interrupts.notify(octet(text));
+        } else {
+            let mut fails = self.fails.lock().unwrap();
+            if fails.0 > 0 {
+                fails.0 -= 1;
+                if fails.2 {
+                    self.base.set_addr_connected(user.addr, false);
+                }
+                return OctetReadResult::failed(no_answer(fails.1));
+            }
+        }
+        given(buf, post.unwrap_or(b"old"), VALUE)
+    }
+    fn io_write_octet(
+        &mut self,
+        _user: &mut AsynUser,
+        data: &[u8],
+    ) -> asyn_rs::error::AsynResult<usize> {
+        Ok(data.len())
+    }
+}
+
+/// What a read says that gives the value of a parameter.
+const VALUE: EomReason = EomReason::END.union(EomReason::LEFT_IN_PORT);
+
+fn given(buf: &mut [u8], text: &[u8], eom: EomReason) -> OctetReadResult {
+    let n = text.len().min(buf.len());
+    buf[..n].copy_from_slice(&text[..n]);
+    OctetReadResult::ok(n, eom)
+}
+
+fn no_answer(status: AsynStatus) -> AsynError {
+    AsynError::Status {
+        status,
+        message: "no answer".into(),
+    }
+}
+
+fn no_input() -> OctetReadResult {
+    OctetReadResult::failed(no_answer(Timeout))
+}
+
+/// A port that answers each read by its number.
+struct Answers<F>(PortDriverBase, Arc<AtomicUsize>, F);
+
+impl<F> PortDriver for Answers<F>
+where
+    F: Fn(usize, &mut [u8]) -> OctetReadResult + Send + Sync + 'static,
+{
+    fn base(&self) -> &PortDriverBase {
+        &self.0
+    }
+    fn base_mut(&mut self) -> &mut PortDriverBase {
+        &mut self.0
+    }
+    fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+        (self.2)(self.1.fetch_add(1, Ordering::Relaxed), buf)
+    }
+    fn io_write_octet(
+        &mut self,
+        _user: &mut AsynUser,
+        data: &[u8],
+    ) -> asyn_rs::error::AsynResult<usize> {
+        Ok(data.len())
+    }
+}
+
+fn octet(text: &[u8]) -> InterruptValue {
+    InterruptValue {
+        value: ParamValue::Octet(text.into()),
+        ..InterruptValue::default()
+    }
+}
+
+/// A port with "rec" on it.
+struct Listening {
+    handle: asyn_rs::port_handle::PortHandle,
+    reads: Arc<AtomicUsize>,
+    fails: Fails,
+    bus: Arc<bus::BusInterface>,
+    calls: Calls,
+    _client: Arc<dyn Client>,
+}
+
+impl Listening {
+    fn on(name: &str, can_block: bool, posts: &[&'static [u8]]) -> Self {
+        Self::of(InterfaceMask::OCTET, false, name, can_block, posts)
+    }
+
+    fn of(
+        interfaces: InterfaceMask,
+        calls_back: bool,
+        name: &str,
+        can_block: bool,
+        posts: &[&'static [u8]],
+    ) -> Self {
+        let posts = posts.iter().copied().collect();
+        let base = Self::base(interfaces, calls_back, name, can_block);
+        Self::to(name, base, |base, reads, fails| Always {
+            base,
+            posts,
+            reads,
+            fails,
+        })
+    }
+
+    fn answering<F>(name: &str, calls_back: bool, answer: F) -> Self
+    where
+        F: Fn(usize, &mut [u8]) -> OctetReadResult + Send + Sync + 'static,
+    {
+        let base = Self::base(InterfaceMask::OCTET, calls_back, name, true);
+        Self::to(name, base, |base, reads, _| Answers(base, reads, answer))
+    }
+
+    fn base(
+        interfaces: InterfaceMask,
+        calls_back: bool,
+        name: &str,
+        can_block: bool,
+    ) -> PortDriverBase {
+        let flags = PortFlags {
+            can_block,
+            ..PortFlags::default()
+        };
+        let mut base = PortDriverBase::new(name, 1, flags, interfaces, interfaces);
+        base.octet_interrupt_process = calls_back;
+        base
+    }
+
+    fn to<D: PortDriver>(
+        name: &str,
+        base: PortDriverBase,
+        driver: impl FnOnce(PortDriverBase, Arc<AtomicUsize>, Fails) -> D,
+    ) -> Self {
+        stream_rs::asyn::register();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let fails = Fails::new(Mutex::new((0, AsynStatus::Error, false)));
+        let driver = driver(base, reads.clone(), fails.clone());
+        let owner = asyn_rs::registry::open_owner();
+        let manager = PortManager::new();
+        manager
+            .register_port(claim_port_driver(name).unwrap(), driver, &owner)
+            .unwrap();
+        let handle = manager.find_port_handle(name).unwrap();
+        // The port's thread connects it, and a request before that is refused.
+        until("the port to connect", || {
+            handle.is_connected_blocking(-1).unwrap_or(false)
+        });
+        let (client, calls) = rec_terminated("rec", Some(b"\r"), None);
+        let bus = bus::find(&client, name, 0, "").unwrap();
+        assert!(bus.bus().supports_async_read());
+        Self {
+            handle,
+            reads,
+            fails,
+            bus: Arc::new(bus),
+            calls,
+            _client: client,
+        }
+    }
+
+    fn lock(&self) {
+        assert!(self.bus.bus().lock_request(WAIT.as_millis() as u64));
+        assert_eq!(self.calls.locks.recv_timeout(WAIT), Ok(Success));
+    }
+
+    /// Writes under the lock, for `ms` at most.
+    fn write(&self, ms: u64) {
+        self.lock();
+        assert!(self.bus.bus().write_request(b"X", ms));
+        assert_eq!(self.calls.writes.recv_timeout(WAIT), Ok(Success));
+    }
+
+    /// Waits under the lock for input, for `ms` at most.
+    fn await_input(&self, ms: u64) {
+        self.lock();
+        assert!(self.bus.bus().read_request(ms, 100, 0, false));
+    }
+
+    /// Listens, and returns once the port has served who asked it behind the poll.
+    fn listen(&self, reply_ms: u64, read_ms: u64) {
+        let (bus, handle) = (self.bus.clone(), self.handle.clone());
+        let (served, turn) = channel();
+        std::thread::spawn(move || {
+            assert!(bus.bus().read_request(reply_ms, read_ms, 0, true));
+            let _ = served.send(handle.submit_blocking(
+                RequestOp::Flush,
+                AsynUser::new(0).with_priority(asyn_rs::port::QueuePriority::Low),
+            ));
+        });
+        assert!(turn.recv_timeout(WAIT).is_ok(), "no turn for another user");
+    }
+
+    fn read(&self) -> (StreamIoStatus, OwnedReadInput) {
+        let (status, input, _) = self.calls.reads.recv_timeout(WAIT).unwrap();
+        (status, input)
+    }
+}
+
+/// A `ReplyTimeout` or `ReadTimeout` that never comes.
+const NEVER_MS: u64 = 3_600_000;
+
+type Answer = fn(usize, &mut [u8]) -> OctetReadResult;
+
+/// Reads that leave their port as it was: the next would give the same.
+const LEFT: [(&str, Answer); 5] = [
+    ("AL1", |_, buf| given(buf, b"old", VALUE)),
+    ("AL2", |_, buf| {
+        OctetReadResult::ok(buf.len(), EomReason::CNT | EomReason::LEFT_IN_PORT)
+    }),
+    // a command channel without a reply
+    ("AL3", |_, buf| given(buf, b"", EomReason::EOS)),
+    ("AL4", |_, buf| given(buf, b"", EomReason::END)),
+    ("AL5", |_, buf| given(buf, b"", VALUE)),
+];
+
+/// Reads that took what they gave.
+const TAKEN: [(&str, Answer); 4] = [
+    ("AM1", |_, buf| given(buf, b"1\r", EomReason::END)),
+    ("AM2", |_, buf| given(buf, b"1\r", EomReason::empty())),
+    ("AM3", |_, buf| {
+        OctetReadResult::ok(buf.len(), EomReason::CNT)
+    }),
+    ("AM4", |_, buf| {
+        given(buf, b"", EomReason::EOS | EomReason::TOOK_EMPTY)
+    }),
+];
+
+/// `times` such reads, and one that fails, on ports that call their reads back
+/// or do not.
+fn queued(times: usize) -> impl Iterator<Item = (String, Listening)> {
+    TAKEN.into_iter().flat_map(move |(name, answer)| {
+        [false, true].map(|calls_back| {
+            let name = format!("{name}{calls_back}");
+            let port = Listening::answering(&name, calls_back, move |at, buf| {
+                if at < times {
+                    answer(at, buf)
+                } else {
+                    no_input()
+                }
+            });
+            (name, port)
+        })
+    })
+}
+
+/// The port of a string parameter.
+struct Parameter(PortDriverBase, Arc<AtomicUsize>);
+
+impl PortDriver for Parameter {
+    fn base(&self) -> &PortDriverBase {
+        &self.0
+    }
+    fn base_mut(&mut self) -> &mut PortDriverBase {
+        &mut self.0
+    }
+    fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.read_octet(user, buf)
+    }
+}
+
+fn parameter(name: &str, can_block: bool) -> Listening {
+    let mut base = Listening::base(InterfaceMask::OCTET, false, name, can_block);
+    let octet = asyn_rs::param::ParamType::Octet;
+    let value = AsynUser::new(base.create_param("VAL", octet).unwrap());
+    let port = Listening::to(name, base, |base, reads, _| Parameter(base, reads));
+    // The port posts what is written to it, and that may come late.
+    let old = RequestOp::OctetWrite {
+        data: b"old".to_vec(),
+    };
+    port.handle.submit_blocking(old, value).unwrap();
+    assert_eq!(port.read(), read(End, b"old"), "{name}");
+    port
+}
+
+/// C's poll reads on until a read brings nothing (AsynDriverInterface.cc:896).
+/// The read of a value brings it for ever, so there the poll ends as well.
+#[test]
+fn a_poll_ends_with_a_read_that_left_the_port_as_it_was() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let ports = LEFT.map(|(name, answer)| (name, Listening::answering(name, false, answer)));
+    let own = [
+        ("AL0", Listening::on("AL0", false, &[])),
+        ("ALV", parameter("ALV", true)),
+        ("ALW", parameter("ALW", false)),
+    ];
+    for (name, port) in ports.into_iter().chain(own) {
+        port.listen(NEVER_MS, NEVER_MS);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 1, "{name}");
+        port.handle.interrupts().notify(octet(b"1\r"));
+        assert_eq!(port.read(), read(Success, b"1\r"), "{name}");
+        port.listen(20, NEVER_MS);
+        until("the polls to come", || {
+            port.reads.load(Ordering::Relaxed) >= 4
+        });
+        port.handle.interrupts().notify(octet(b"2\r"));
+        assert_eq!(port.read(), read(Success, b"2\r"), "{name}");
+    }
+}
+
+/// What a read took is gone, so there may be more behind it.
+#[test]
+fn a_poll_reads_all_that_a_port_queues() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, port) in queued(300) {
+        port.listen(NEVER_MS, NEVER_MS);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 301, "{name}");
+    }
+}
+
+/// Where reads are called back the poll is C's: each may be a line of the record.
+#[test]
+fn a_poll_is_read_on_to_a_failed_read_where_reads_are_called_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, answer) in LEFT {
+        let port = Listening::answering(name, true, move |at, buf| {
+            if at < 5 { answer(at, buf) } else { no_input() }
+        });
+        port.listen(NEVER_MS, NEVER_MS);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 6, "{name}");
+    }
+}
+
+/// Such a read ends the poll also where the driver posts a text in it.
+#[test]
+fn a_text_posted_in_the_read_of_a_value_is_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::on("AM0", true, &[b"1\r", b"2\r"]);
+    for (reads, message) in [b"1\r", b"2\r"].into_iter().enumerate() {
+        port.listen(NEVER_MS, NEVER_MS);
+        assert_eq!(port.reads.load(Ordering::Relaxed), reads + 1);
+        assert_eq!(port.read(), read(Success, message));
+    }
+}
+
+/// An output reads all away that was there before it (:620-634): a rest would
+/// be taken for its answer.
+#[test]
+fn a_write_reads_away_all_that_a_port_queues() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, port) in queued(300) {
+        // StreamCore asks for no more of what comes during an output
+        port.calls.read_more.lock().unwrap().extend([0; 300]);
+        port.write(WAIT.as_millis() as u64);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 301, "{name}");
+    }
+
+    // also where that takes longer than the write may
+    let port = Listening::answering("AWT", false, |at, buf| {
+        if at == 60 {
+            return no_input();
+        }
+        let (_answers, pause) = channel::<()>();
+        // not-a-wait: the pace of the device
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+        given(buf, b"old", EomReason::END)
+    });
+    port.write(1000);
+    assert_eq!(port.reads.load(Ordering::Relaxed), 61);
+}
+
+/// The EOS layer gives a line end that comes alone as an empty line.
+#[test]
+fn a_write_reads_away_all_the_lines_of_the_eos_layer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let mut base = Listening::base(InterfaceMask::OCTET, false, "AWL", true);
+    base.install_octet_interpose(Box::new(EosInterpose::default()));
+    let port = Listening::to("AWL", base, |base, reads, _| {
+        Answers(base, reads, |at, buf: &mut [u8]| match at {
+            0 => given(buf, &[b'\n'; 300], EomReason::empty()),
+            1 => given(buf, b"5\n", EomReason::empty()),
+            _ => no_input(),
+        })
+    });
+    let eos = port.handle.set_input_eos_blocking(AsynUser::new(0), b"\n");
+    eos.unwrap();
+    port.write(WAIT.as_millis() as u64);
+    // the layer asks its port again only behind the last line it holds
+    assert_eq!(port.reads.load(Ordering::Relaxed), 3);
+}
+
+/// Nothing of that is there to be read away.
+#[test]
+fn a_write_goes_out_behind_a_read_that_left_the_port_as_it_was() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let ports = LEFT.map(|(name, answer)| (name, Listening::answering(name, false, answer)));
+    for (name, port) in ports.into_iter().chain([("ALV", parameter("ALV", true))]) {
+        port.write(WAIT.as_millis() as u64);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 1, "{name}");
+    }
+}
+
+/// The rest of a line begun is read for at once, not a `ReplyTimeout` later.
+#[test]
+fn a_line_begun_is_read_on_where_no_read_is_called_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::on("ALB", true, &[b"a", b"b", b"c\r"]);
+    port.listen(NEVER_MS, NEVER_MS);
+    for piece in [b"a".as_slice(), b"b", b"c\r"] {
+        assert_eq!(port.read(), read(Success, piece));
+    }
+    assert_eq!(port.reads.load(Ordering::Relaxed), 3);
+}
+
+/// So it is where the record is busy as the line begins.
+#[test]
+fn a_line_begun_on_a_busy_record_is_read_on() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::on("ALD", true, &[b"a", b"b\r"]);
+    *port.calls.behind.lock().unwrap() = Some(Vec::new());
+    port.listen(NEVER_MS, NEVER_MS);
+    let behind = port.calls.behind.lock().unwrap().take();
+    for mut callback in behind.unwrap() {
+        while callback.run() {}
+    }
+    assert_eq!(port.read(), read(Success, b"a"));
+    assert_eq!(port.read(), read(Success, b"b\r"));
+}
+
+/// The time a line begun has for its rest bounds that, too.
+#[test]
+fn a_line_begun_is_read_on_no_longer_than_its_time() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::on("ALT", true, &[b"a"]);
+    port.listen(NEVER_MS, 50);
+    assert_eq!(port.read(), read(Success, b"a"));
+    assert_eq!(port.read(), read(IoTimeout, b""));
+    // Begun by a post outside of a read, whose rest is read for behind its time.
+    let port = Listening::on("ALU", true, &[]);
+    port.listen(NEVER_MS, 50);
+    port.handle.interrupts().notify(octet(b"a"));
+    assert_eq!(port.read(), read(Success, b"a"));
+    assert_eq!(port.read(), read(IoTimeout, b""));
+}
+
+/// An `in` that waits takes what a read gives, whatever that leaves in the port.
+#[test]
+fn an_awaited_line_is_read_on_behind_a_value() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::answering("AWV", false, |at, buf| {
+        let text: &[u8] = if at == 0 { b"1" } else { b"2\r" };
+        given(buf, text, EomReason::CNT | EomReason::LEFT_IN_PORT)
+    });
+    port.await_input(NEVER_MS);
+    assert_eq!(port.read(), read(Success, b"1"));
+    assert_eq!(port.read(), read(Success, b"2\r"));
+}
+
+/// A read that says no more than that it gave nothing is no input.
+#[test]
+fn an_awaited_input_is_not_a_read_that_brings_nothing() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::answering("AWN", false, |_, _| {
+        OctetReadResult::ok(0, EomReason::LEFT_IN_PORT)
+    });
+    port.await_input(50);
+    assert_eq!(port.read(), read(NoReply, b""));
+}
+
+/// A poll whose read ends well but leaves the port down is the last one: a poll
+/// timer lets a port that is down be, so nothing else would tell the record.
+#[test]
+fn a_poll_that_loses_its_port_tells_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    /// Its first read closes the connection, and only `back` makes a new one.
+    struct Closes {
+        base: PortDriverBase,
+        reads: Arc<AtomicUsize>,
+        last: &'static [u8],
+        back: Arc<AtomicBool>,
+    }
+    impl PortDriver for Closes {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn connect(&mut self, _user: &AsynUser) -> asyn_rs::error::AsynResult<()> {
+            if !self.back.load(Ordering::Relaxed) {
+                return Err(no_answer(AsynStatus::Error));
+            }
+            self.base.set_connected(true);
+            Ok(())
+        }
+        fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+            if !self.base.is_connected() {
+                return OctetReadResult::failed(no_answer(AsynStatus::Disconnected));
+            }
+            if self.reads.fetch_add(1, Ordering::Relaxed) > 0 {
+                return no_input();
+            }
+            if !self.last.is_empty() {
+                self.base.interrupts.notify(octet(self.last));
+            }
+            self.base.set_connected(false);
+            self.back.store(false, Ordering::Relaxed);
+            given(buf, self.last, VALUE)
+        }
+    }
+    for (name, can_block, last) in [
+        ("AP0", false, &b""[..]),
+        ("AP1", true, b""),
+        ("AP2", false, b"last\r"),
+        ("AP3", true, b"last\r"),
+    ] {
+        let back = Arc::new(AtomicBool::new(true));
+        let base = Listening::base(InterfaceMask::OCTET, false, name, can_block);
+        let port = Listening::to(name, base, |base, reads, _| Closes {
+            base,
+            reads,
+            last,
+            back: back.clone(),
+        });
+        let bus = port.bus.clone();
+        assert!(bus.bus().read_request(20, NEVER_MS, 0, true));
+        assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+        // The text of that read is there before the loss.
+        let landed = port.calls.reads.try_recv().ok();
+        let landed = landed.map(|(status, input, _)| (status, input));
+        assert_eq!(landed, (!last.is_empty()).then(|| read(Success, last)));
+        assert!(!port.handle.is_connected_blocking(-1).unwrap());
+        // Neither the record's next wait nor the connection tells it again.
+        assert!(bus.bus().read_request(20, NEVER_MS, 0, true));
+        back.store(true, Ordering::Relaxed);
+        let connect = AsynUser::new(0).queue_even_if_not_connected();
+        let _ = port.handle.submit_blocking(RequestOp::Connect, connect);
+        until("a poll of the new connection", || {
+            port.reads.load(Ordering::Relaxed) > 1
+        });
+        port.handle.interrupts().notify(octet(b"new\r"));
+        assert_eq!(port.read(), read(Success, b"new\r"));
+        assert!(port.calls.disconnects.try_recv().is_err());
+    }
+}
+
+/// A record that listens starts anew at once when its poll fails. Where no
+/// read is called back, as at a parameter without a value, the next poll is the
+/// timer's, and what comes meanwhile is heard.
+#[test]
+fn a_poll_that_failed_is_made_again_a_reply_timeout_later() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, can_block, status, lost) in [
+        ("AF0", false, AsynStatus::Error, false),
+        ("AF1", true, AsynStatus::Error, false),
+        ("AF2", true, AsynStatus::Disabled, false),
+        ("AF3", true, AsynStatus::Disconnected, true),
+        ("AF4", true, AsynStatus::Overflow, false),
+        ("AF5", true, AsynStatus::Disconnected, false),
+        ("AF6", false, AsynStatus::Disconnected, false),
+    ] {
+        let port = Listening::on(name, can_block, &[]);
+        let fails = |times, down| *port.fails.lock().unwrap() = (times, status, down);
+        let ends = || {
+            if status == AsynStatus::Disconnected {
+                assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+            } else {
+                assert_eq!(port.read(), read(Fault, b""));
+            }
+        };
+        // As a Modbus port without its PLC, which stays up itself.
+        fails(1, false);
+        port.listen(NEVER_MS, NEVER_MS);
+        ends();
+        port.listen(NEVER_MS, NEVER_MS);
+        assert_eq!(port.reads.load(Ordering::Relaxed), 1);
+        port.handle.interrupts().notify(octet(b"1\r"));
+        assert_eq!(port.read(), read(Success, b"1\r"));
+        // The next is due 20 ms after each, and the last of them succeeds.
+        fails(3, lost);
+        let start = Instant::now();
+        for _ in 0..3 {
+            port.listen(20, NEVER_MS);
+            ends();
+        }
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        port.listen(20, NEVER_MS);
+        until("the polls to go on", || {
+            port.reads.load(Ordering::Relaxed) >= 6
+        });
+        port.handle.interrupts().notify(octet(b"2\r"));
+        assert_eq!(port.read(), read(Success, b"2\r"));
+        // PollPeriod 0 makes it again a second later.
+        fails(1, lost);
+        let (made, start) = (port.reads.load(Ordering::Relaxed), Instant::now());
+        port.listen(0, NEVER_MS);
+        ends();
+        port.listen(0, NEVER_MS);
+        until("a poll without a time", || {
+            port.reads.load(Ordering::Relaxed) > made + 1
+        });
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        port.handle.interrupts().notify(octet(b"3\r"));
+        assert_eq!(port.read(), read(Success, b"3\r"));
+    }
+    // The poll behind it brings the line, and the next is made at once again.
+    let posts = Arc::new(OnceLock::<asyn_rs::port_handle::PortHandle>::new());
+    let port = Listening::answering("AF7", false, {
+        let posts = posts.clone();
+        move |at, buf| {
+            if at == 0 {
+                return OctetReadResult::failed(no_answer(AsynStatus::Error));
+            }
+            if at == 1 {
+                posts.get().unwrap().interrupts().notify(octet(b"1\r"));
+            }
+            given(buf, b"old", VALUE)
+        }
+    });
+    let _ = posts.set(port.handle.clone());
+    port.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(port.read(), read(Fault, b""));
+    port.listen(20, NEVER_MS);
+    assert_eq!(port.read(), read(Success, b"1\r"));
+    port.listen(NEVER_MS, NEVER_MS);
+    until("a poll at once", || port.reads.load(Ordering::Relaxed) > 2);
+}
+
+/// At a port that calls no read back, too, `PollPeriod = 0` polls on, but does
+/// not spin.
+#[test]
+fn a_poll_without_a_period_is_made_once_a_second() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let port = Listening::answering("AZ", false, |_, buf| given(buf, b"1", VALUE));
+    let start = Instant::now();
+    port.listen(0, NEVER_MS);
+    until("three polls", || port.reads.load(Ordering::Relaxed) >= 3);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
+/// One device of a port comes back only for a request of its own, which the
+/// next poll has to be, as in C.
+#[test]
+fn a_poll_that_failed_brings_its_device_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    for (name, can_block) in [("AD0", false), ("AD1", true)] {
+        let flags = PortFlags {
+            multi_device: true,
+            can_block,
+            ..PortFlags::default()
+        };
+        let octets = InterfaceMask::OCTET;
+        let base = PortDriverBase::new(name, 2, flags, octets, octets);
+        let port = Listening::to(name, base, |base, reads, fails| Always {
+            base,
+            posts: VecDeque::new(),
+            reads,
+            fails,
+        });
+        *port.fails.lock().unwrap() = (1, AsynStatus::Disconnected, true);
+        port.listen(20, NEVER_MS);
+        assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+        port.listen(20, NEVER_MS);
+        until("the device to be read again", || {
+            port.reads.load(Ordering::Relaxed) >= 2
+        });
+    }
+}
+
+/// The pause between two connections told of is each device's own.
+#[test]
+fn a_connection_told_of_holds_none_of_another_device() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const PAUSE: Duration = Duration::from_secs(1);
+    let flags = PortFlags {
+        multi_device: true,
+        can_block: true,
+        ..PortFlags::default()
+    };
+    let octets = InterfaceMask::OCTET;
+    let base = PortDriverBase::new("TWO", 2, flags, octets, octets);
+    let port = Listening::to("TWO", base, |base, reads, fails| Always {
+        base,
+        posts: VecDeque::new(),
+        reads,
+        fails,
+    });
+    let (other, _, others) = rec_connects("other");
+    let _bus = bus::find(&other, "TWO", 1, "").unwrap();
+    let ask = |op, addr| {
+        port.handle
+            .submit_blocking(op, AsynUser::new(0).with_addr(addr))
+    };
+    let end = epics_libcom_rs::runtime::time::deadline_from_now(WAIT);
+    while Instant::now() < end {
+        // Fails where the device was never connected.
+        let _ = ask(RequestOp::DisconnectAddr, 0);
+        let _ = ask(RequestOp::DisconnectAddr, 1);
+        ask(RequestOp::ConnectAddr, 0).unwrap();
+        assert_eq!(port.calls.connects.recv_timeout(WAIT), Ok(Success));
+        let told = Instant::now();
+        ask(RequestOp::DisconnectAddr, 0).unwrap();
+        ask(RequestOp::ConnectAddr, 0).unwrap();
+        ask(RequestOp::ConnectAddr, 1).unwrap();
+        assert_eq!(others.recv_timeout(WAIT), Ok(Success));
+        let again = port.calls.connects.try_recv();
+        if told.elapsed() < PAUSE / 2 {
+            assert!(again.is_err(), "told at once of the second connection");
+            assert_eq!(port.calls.connects.recv_timeout(WAIT), Ok(Success));
+            assert!(told.elapsed() >= PAUSE / 2);
+            return;
+        }
+        if again.is_err() {
+            assert_eq!(port.calls.connects.recv_timeout(WAIT), Ok(Success));
+        }
+        // The next round begins behind the pause of this one.
+        std::thread::sleep(PAUSE);
+    }
+    panic!("no round was quick enough");
+}
+
+/// A device that answers no read and goes down at its first; `up` lets it
+/// come back.
+struct Comes {
+    base: PortDriverBase,
+    up: Arc<AtomicBool>,
+    polls: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl PortDriver for Comes {
+    fn base(&self) -> &PortDriverBase {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut PortDriverBase {
+        &mut self.base
+    }
+    fn connect(&mut self, _user: &AsynUser) -> asyn_rs::error::AsynResult<()> {
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(no_answer(Disconnected));
+        }
+        self.base.set_connected(true);
+        Ok(())
+    }
+    fn io_read_octet(&mut self, _user: &AsynUser, _buf: &mut [u8]) -> OctetReadResult {
+        let mut polls = self.polls.lock().unwrap();
+        polls.push(Instant::now());
+        if polls.len() > 1 {
+            return OctetReadResult::failed(no_answer(AsynErr));
+        }
+        self.up.store(false, Ordering::SeqCst);
+        self.base.set_connected(false);
+        OctetReadResult::failed(no_answer(Disconnected))
+    }
+}
+
+/// The poll that waits for its port and the timer's are one: also where the
+/// record starts anew at the connection, each comes a `ReplyTimeout` after the
+/// one before.
+#[test]
+fn a_poll_that_failed_is_made_once_as_its_port_comes_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    const REPLY_MS: u64 = 50;
+    for (name, can_block, anew) in [
+        ("AC0", false, false),
+        ("AC1", true, false),
+        ("AC2", false, true),
+        ("AC3", true, true),
+    ] {
+        let up = Arc::new(AtomicBool::new(true));
+        let polls = Arc::new(Mutex::new(Vec::new()));
+        let base = Listening::base(InterfaceMask::OCTET, false, name, can_block);
+        let port = Listening::to(name, base, |base, _, _| Comes {
+            base,
+            up: up.clone(),
+            polls: polls.clone(),
+        });
+        let listen = || assert!(port.bus.bus().read_request(REPLY_MS, NEVER_MS, 0, true));
+        listen();
+        assert_eq!(port.calls.disconnects.recv_timeout(WAIT), Ok(Success));
+        listen();
+        // absence-window: a poll of the port that is gone, over several timeouts.
+        std::thread::sleep(Duration::from_millis(4 * REPLY_MS));
+        assert_eq!(polls.lock().unwrap().len(), 1);
+        up.store(true, Ordering::SeqCst);
+        port.handle
+            .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+            .unwrap();
+        if anew {
+            listen();
+        }
+        for _ in 0..5 {
+            assert_eq!(port.read(), read(Fault, b""));
+            listen();
+        }
+        for polls in polls.lock().unwrap().windows(2) {
+            let apart = polls[1] - polls[0];
+            assert!(
+                apart >= Duration::from_millis(REPLY_MS),
+                "{name}: {apart:?}"
+            );
+        }
+    }
+}
+
+/// Only there and then: a port that calls its reads back and a GPIB one are
+/// read at once, and so is any behind the rest of a line or a command.
+#[test]
+fn a_read_that_failed_is_made_again_at_once_elsewhere() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let octets = InterfaceMask::OCTET;
+    for (name, interfaces, calls_back) in [
+        ("AG0", octets, true),
+        ("AGG", octets | InterfaceMask::GPIB, false),
+    ] {
+        let port = Listening::of(interfaces, calls_back, name, true, &[]);
+        port.fails.lock().unwrap().0 = 2;
+        for _ in 0..2 {
+            port.listen(NEVER_MS, NEVER_MS);
+            assert_eq!(port.read(), read(Fault, b""));
+        }
+    }
+
+    let begun = Listening::on("AG1", true, &[b"a"]);
+    begun.fails.lock().unwrap().0 = 1;
+    begun.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(begun.read(), read(Success, b"a"));
+    assert_eq!(begun.read(), read(Fault, b""));
+    begun.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(begun.reads.load(Ordering::Relaxed), 3);
+
+    let commanded = Listening::on("AG2", true, &[]);
+    commanded.fails.lock().unwrap().0 = 1;
+    commanded.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(commanded.read(), read(Fault, b""));
+    assert!(commanded.bus.bus().lock_request(WAIT.as_millis() as u64));
+    assert_eq!(commanded.calls.locks.recv_timeout(WAIT), Ok(Success));
+    assert!(commanded.bus.bus().unlock());
+    commanded.listen(NEVER_MS, NEVER_MS);
+    assert_eq!(commanded.reads.load(Ordering::Relaxed), 2);
 }

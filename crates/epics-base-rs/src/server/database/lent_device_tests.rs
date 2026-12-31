@@ -5,18 +5,20 @@ use std::collections::HashMap;
 use std::sync::{Arc, Barrier, Mutex};
 
 use super::processing::{DeviceDone, DeviceDoneSource, HeldInstance, InitHold};
-use super::{ProcStack, PvDatabase};
+use super::{ProcStack, PvDatabase, RecordLoad};
 use crate::error::{CaError, CaResult};
 use crate::runtime::sync::mpsc;
 use crate::runtime::task::block_on_sync;
+use crate::server::DeviceSupportFactory;
 use crate::server::device_support::{
     DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, DeviceUdf, IoIntrCmd, LentTo, ReadStart,
     wire_device_to_record,
 };
-use crate::server::ioc_app::DeviceSupportContext;
+use crate::server::ioc_app::{DeviceFactories, DeviceSupportContext, device_support_resolver};
 use crate::server::ioc_builder::IocBuilder;
 use crate::server::record::{
-    CommonFields, DbLinkType, DevSup, Dset, ProcessAction, ProcessCompletion, Record, ScanType,
+    CommonFields, DbLinkType, DevSup, Dset, FieldDesc, ProcessAction, ProcessCompletion,
+    ProcessOutcome, Record, ScanType, register_device_object_menu,
 };
 use crate::types::EpicsValue;
 
@@ -178,6 +180,7 @@ record(calc, "N") { field(CALC, "VAL+1") }
         assert_eq!(get(&db, field), 0.0, "{field}");
     }
     assert_eq!(get(&db, "N"), 1.0, "FLNK ran");
+    assert!(!rec.read().owes_passes(), "that cycle is over");
     rec.write().device.give_back(dev);
     drop(hold);
 
@@ -234,6 +237,8 @@ async fn an_init_that_panics_with_the_record_held_elsewhere_ends_its_loan() {
     let init = std::thread::spawn(move || wire_device_to_record(&of, &its, dev));
     step.wait();
     let hold = rec.lock_record().acquire();
+    let asked = db.process_record_with_links_already_locked("A", &mut ProcStack::new());
+    assert!(asked.is_ok() && !rec.read().holds_pact());
     step.wait();
     // absence-window: the init must not end in it
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -241,6 +246,39 @@ async fn an_init_that_panics_with_the_record_held_elsewhere_ends_its_loan() {
     drop(hold);
     assert!(init.join().is_err());
     assert!(!early && rec.read().device.is_empty());
+    // C `aiRecord.c:143-147`: no device, PACT for good.
+    let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !rec.read().holds_pact() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pass it owes was lost"
+        );
+        crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// It would end that cycle for the device that has still to complete it.
+#[epics_macros_rs::epics_test]
+async fn an_owed_callback_leaves_a_cycle_begun_since_alone() {
+    let (db, shared) = ioc(r#"
+record(ai, "A") { field(DTYP, "dev") field(INP, "@queue") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+"#)
+    .await;
+    let rec = db.get_record("A").unwrap();
+    let callback = db.async_handle().process_callback("A");
+    let dev = rec.write().device.lend(LentTo::Init).unwrap();
+    callback.process_now();
+    rec.write().device.give_back(dev);
+    db.put_record_field_from_ca_no_notify("A", "PROC", EpicsValue::Long(1))
+        .await
+        .unwrap();
+    db.run_owed_passes(&rec);
+    assert_eq!((get(&db, "A.PACT"), get(&db, "N")), (1.0, 0.0));
+
+    let done = shared.queued.lock().unwrap().pop().unwrap();
+    done.reprocess_now();
+    assert_eq!((get(&db, "A.PACT"), get(&db, "N")), (0.0, 1.0));
 }
 
 /// `recGblCheckSimm` swaps SCAN and SSCN, and a move across I/O Intr asks the
@@ -312,4 +350,225 @@ record(ai, "IS") { field(DTYP, "dev") field(INP, "@x") field(EGUL, "3") field(LI
         assert_eq!(get(&db, &pv), now, "{pv}");
     }
     assert_eq!(get(&db, "TO.EOFF"), 3.0);
+}
+
+/// The init of `A` asks for a process of its own record.
+struct AsksForItself {
+    name: String,
+    db: PvDatabase,
+    ready: bool,
+    /// The records whose device was read before its init.
+    early: Arc<Mutex<Vec<String>>>,
+}
+
+impl DeviceSupport for AsksForItself {
+    fn set_record_info(&mut self, name: &str, _: ScanType) {
+        self.name = name.to_owned();
+    }
+    fn lends_held(&self) -> bool {
+        true
+    }
+    fn init_held(&mut self, _: &mut InitHold<'_>) -> CaResult<DeviceInitOutcome> {
+        if self.name == "A" {
+            let db = self.db.clone();
+            let asked = std::thread::spawn(move || {
+                block_on_sync(db.put_record_field_from_ca_no_notify(
+                    "A",
+                    "PROC",
+                    EpicsValue::Long(1),
+                ))
+                .expect("a plain thread")
+            });
+            asked.join().unwrap().unwrap();
+        } else {
+            // absence-window: no process is made in it
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.ready = true;
+        Ok(DeviceInitOutcome::ok())
+    }
+    fn read(&mut self, _: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
+        if !self.ready {
+            self.early.lock().unwrap().push(self.name.clone());
+        }
+        Ok(DeviceReadOutcome::computed(DeviceUdf::Defined))
+    }
+    fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
+        Ok(())
+    }
+    fn dtyp(&self) -> &str {
+        "dev"
+    }
+}
+
+/// A database whose `dev` devices are [`AsksForItself`], and what they put
+/// into `early`.
+fn asks_for_itself() -> (PvDatabase, Arc<Mutex<Vec<String>>>) {
+    let db = PvDatabase::new();
+    let early = Arc::<Mutex<Vec<String>>>::default();
+    let of = (db.clone(), early.clone());
+    let make: DeviceSupportFactory = Box::new(move || {
+        Box::new(AsksForItself {
+            name: String::new(),
+            db: of.0.clone(),
+            ready: false,
+            early: of.1.clone(),
+        })
+    });
+    register_device_object_menu("ai", &ROWS);
+    let factories = DeviceFactories::from([("ai".into(), HashMap::from([("dev", make)]))]);
+    db.install_device_support_resolver(device_support_resolver(factories, None));
+    (db, early)
+}
+
+async fn add_dev(db: &PvDatabase, name: &str, flnk: &str) {
+    let fields = [("DTYP", "dev"), ("INP", "@x"), ("FLNK", flnk)];
+    let fields = fields.map(|(f, v)| (f.to_string(), EpicsValue::String(v.into())));
+    let ai = Box::new(crate::server::records::ai::AiRecord::new(0.0));
+    db.add_loaded_record(name, ai, RecordLoad::from_common_fields(fields.into()))
+        .await
+        .unwrap();
+}
+
+async fn add_count(db: &PvDatabase) {
+    let calc = Box::new(crate::server::records::calc::CalcRecord::new("VAL+1"));
+    db.add_record("N", calc).await.unwrap();
+}
+
+/// Also with no build around the walk.
+#[epics_macros_rs::epics_test]
+async fn an_owed_pass_waits_for_the_devices_of_the_whole_load() {
+    let (db, early) = asks_for_itself();
+    db.begin_load().unwrap();
+    for (name, flnk) in [("A", "C"), ("B", ""), ("C", "N")] {
+        add_dev(&db, name, flnk).await;
+    }
+    add_count(&db).await;
+    db.ioc_init().await;
+
+    let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while get(&db, "N") == 0.0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "PACT of A, C: {:?}",
+            ["A.PACT", "C.PACT"].map(|pv| get(&db, pv))
+        );
+        crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(*early.lock().unwrap(), [""; 0]);
+    assert_eq!(get(&db, "N"), 1.0);
+}
+
+/// Of a record added to a running IOC: its links are opened, and what its
+/// `init_record` left to run is run, behind its device's init.
+#[epics_macros_rs::epics_test]
+async fn an_owed_pass_waits_for_the_rest_of_its_record_s_init() {
+    let (db, _) = asks_for_itself();
+    db.begin_load().unwrap();
+    add_count(&db).await;
+    db.ioc_init().await;
+
+    let passes = Arc::new(Mutex::new(None));
+    let seen = (db.clone(), passes.clone());
+    db.schedule_record_init(b"A", async move {
+        // absence-window: no pass is made in it
+        crate::runtime::task::sleep(std::time::Duration::from_millis(100)).await;
+        *seen.1.lock().unwrap() = Some(get(&seen.0, "N"));
+    });
+    add_dev(&db, "A", "N").await;
+    assert_eq!(*passes.lock().unwrap(), Some(0.0));
+
+    let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while get(&db, "N") == 0.0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            get(&db, "A.PACT")
+        );
+        crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(get(&db, "N"), 1.0);
+}
+
+/// An `ai` that logs the last step of a load's init and its processes.
+struct Logs(Arc<Mutex<Vec<&'static str>>>);
+
+impl Record for Logs {
+    fn record_type(&self) -> &'static str {
+        "ai"
+    }
+    fn init_links(&mut self, _: &CommonFields) {
+        // absence-window: no process is made in it
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        self.0.lock().unwrap().push("links");
+    }
+    fn process(&mut self) -> CaResult<ProcessOutcome> {
+        self.0.lock().unwrap().push("process");
+        Ok(ProcessOutcome::complete())
+    }
+    fn get_field(&self, _: &str) -> Option<EpicsValue> {
+        None
+    }
+    fn put_field(&mut self, _: &str, _: EpicsValue) -> CaResult<()> {
+        Ok(())
+    }
+    fn declared_fields(&self) -> &'static [FieldDesc] {
+        &[]
+    }
+}
+
+/// Of a record a load finds there already: that load initialises it again.
+#[epics_macros_rs::epics_test]
+async fn a_pass_refused_in_an_init_in_place_is_made_behind_it() {
+    let (db, _) = asks_for_itself();
+    let log = Arc::<Mutex<Vec<&'static str>>>::default();
+    let init_and_pass = async || {
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while log.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            ["links", "process"]
+        );
+    };
+    let fields = [("DTYP", "dev"), ("INP", "@x")];
+    let fields = fields.map(|(f, v)| (f.to_string(), EpicsValue::String(v.into())));
+    let load = RecordLoad::from_common_fields(fields.into());
+    db.add_loaded_record("A", Box::new(Logs(log.clone())), load)
+        .await
+        .unwrap();
+    init_and_pass().await;
+
+    let again = r#"record(ai, "A") { field(DESC, "again") }"#;
+    IocBuilder::new()
+        .with_database(Arc::new(db))
+        .db_string(again, &HashMap::new())
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    init_and_pass().await;
+}
+
+/// An `ai` whose read is answered later: the process owed beside the callback
+/// begins a cycle, in which the callback would find nothing to end.
+#[epics_macros_rs::epics_test]
+async fn an_owed_callback_runs_before_an_owed_process() {
+    let (db, shared) = ioc(r#"
+record(ai, "A") { field(DTYP, "dev") field(INP, "@queue") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+"#)
+    .await;
+    let rec = db.get_record("A").unwrap();
+    let callback = db.async_handle().process_callback("A");
+    let dev = rec.write().device.lend(LentTo::Init).unwrap();
+    let put = db.put_record_field_from_ca_no_notify("A", "PROC", EpicsValue::Long(1));
+    put.await.unwrap();
+    callback.process_now();
+    rec.write().device.give_back(dev);
+    db.run_owed_passes(&rec);
+    let ended = shared.queued.lock().unwrap().len();
+    assert_eq!((get(&db, "A.PACT"), get(&db, "N"), ended), (1.0, 1.0, 1));
 }

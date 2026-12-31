@@ -51,15 +51,24 @@ pub(super) const LONG: usize = 96 << 20;
 /// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
 /// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
 /// finding the connection closed, `AGAIN` before one a new connection made as it
-/// is read, `LATE` before one that is there for a read which has time, `PAUSE`
+/// is read, `LATE` before one that is there for a read which has time, `OVER`
+/// before one a read brings that is over by its time, `PAUSE`
 /// before those there for a read which has 10 s, `TALK` before a line that comes
 /// at each read from then on, `COUNT1` before the lines 1, 2, … that come at
 /// each, with time or none, in two pieces, `ENDLESS` before an `x` at each,
+/// `SHUT` before what drvAsynIPPort's reads bring from a peer that closed: the
+/// first the end, the others that there is no connection, nor is one made until
+/// [`Ioc::shut`] is false; `BREAK` an error that closes the port as `SHUT` does;
 /// `NOTHING` a success without a byte, as a UDP server port's, and the last one
 /// at each read from then on; the next comes behind `HEARD` when `REC` has
 /// taken what was called back. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
-/// `LONG` bytes of `x`, as much as each read takes.
+/// `LONG` bytes of `x`, as much as each read takes. A write of `<34` puts `34`
+/// behind what is not read yet, as a socket does. `AFTER<ms> ` before a piece
+/// lets it come so long after the one before it was read, `EDGE` as the time of
+/// the read that waits for it is over, a second later if none does. `AT<ms> ` sets when it comes from the
+/// write of the pieces on, whenever it is read: one read takes all that have
+/// come.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -67,11 +76,17 @@ struct Dev {
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
+    /// How many `pieces` are left, and when the last was read.
+    left: Arc<AtomicUsize>,
+    gave: Instant,
+    sent: Instant,
     long: Arc<AtomicUsize>,
     owes: Option<Vec<u8>>,
     read_time: Arc<Mutex<Duration>>,
+    read_at: Arc<Mutex<Instant>>,
     reads: Arc<AtomicUsize>,
     refuses: bool,
+    shut: Arc<AtomicBool>,
     reply: &'static [u8],
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
@@ -94,9 +109,10 @@ impl PortDriver for Dev {
         self.base.octet_interrupt_process || self.owes.is_some()
     }
     fn connect(&mut self, user: &AsynUser) -> AsynResult<()> {
-        if std::mem::take(&mut self.refuses) {
+        if std::mem::take(&mut self.refuses) || self.shut.load(Ordering::Relaxed) {
             return Err(gone(AsynStatus::Error));
         }
+        self.pieces.pop_front_if(|piece| piece == b"SHUT");
         let anew = !self.base.is_connected();
         self.base.set_addr_connected(user.addr, true);
         if anew {
@@ -123,8 +139,18 @@ impl PortDriver for Dev {
         if data.ends_with(b"F\n") && first {
             self.base.interrupts.notify(event(4));
         }
-        if data == b"LOST\n" && first {
+        if matches!(data, b"LOST\n" | b"BREAK\n") && first {
+            drop(writes);
+            self.wait_to_go();
             self.base.set_connected(false);
+            return Err(gone(match data {
+                b"LOST\n" => AsynStatus::Disconnected,
+                _ => AsynStatus::Error,
+            }));
+        }
+        if data == b"GONE\n" && first {
+            drop(writes);
+            self.wait_to_go();
             return Err(gone(AsynStatus::Disconnected));
         }
         if data == b"DROP\n" {
@@ -139,6 +165,17 @@ impl PortDriver for Dev {
             self.base.octet_interrupt_process = *first == b'P';
             self.owes = (*first == b'U').then(Vec::new);
             self.pieces = pieces.split(|c| *c == b'|').map(<[u8]>::to_vec).collect();
+            self.left.store(self.pieces.len(), Ordering::Relaxed);
+            self.sent = Instant::now();
+        }
+        if let [b'<', more @ ..] = data {
+            self.base.octet_interrupt_process = true;
+            self.reads.store(0, Ordering::Relaxed);
+            match self.pieces.front_mut() {
+                Some(unread) if unread != b"TIMEOUT" => unread.extend_from_slice(more),
+                Some(word) => *word = more.to_vec(),
+                None => self.pieces.push_back(more.to_vec()),
+            }
         }
         if data == b"A;" {
             self.reply = b"DONE;";
@@ -153,6 +190,7 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let time = user.timeout.unwrap_or_default();
         *self.read_time.lock().unwrap() = time;
+        *self.read_at.lock().unwrap() = Instant::now();
         if let Some(owed @ [_, ..]) = self.owes.as_deref() {
             let owed = octet(std::str::from_utf8(owed).unwrap());
             self.owes = Some(Vec::new());
@@ -191,14 +229,24 @@ impl PortDriver for Dev {
             // not-a-wait: the pace of the device
             let _ = pause.recv_timeout(Duration::from_millis(1));
         }
-        if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
-            if self.pieces.len() > 1 {
-                self.pieces.pop_front();
+        if self.pieces.front().is_some_and(|piece| piece == b"SHUT") {
+            self.wait_to_go();
+            if !self.base.is_connected() {
+                return OctetReadResult::failed(gone(AsynStatus::Disconnected));
             }
-            let (_empty, pause) = channel::<()>();
-            // not-a-wait: the pace of the device
-            let _ = pause.recv_timeout(Duration::from_millis(1));
-            return OctetReadResult::ok(0, EomReason::empty());
+            self.shut.store(true, Ordering::Relaxed);
+            self.base.set_connected(false);
+            return OctetReadResult::ok(0, EomReason::END);
+        }
+        if self
+            .pieces
+            .pop_front_if(|piece| piece == b"BREAK")
+            .is_some()
+        {
+            self.wait_to_go();
+            self.shut.store(true, Ordering::Relaxed);
+            self.base.set_connected(false);
+            return OctetReadResult::failed(gone(AsynStatus::Error));
         }
         if self.pieces.front().is_some_and(|piece| piece == b"ENDLESS") {
             self.pieces.push_front(b"x".to_vec());
@@ -217,6 +265,21 @@ impl PortDriver for Dev {
                 self.pieces.push_front(b"TIMEOUT".to_vec());
             }
         }
+        if let Some(status) = self
+            .waits_for_the_next(time)
+            .or_else(|| self.waits_for_the_due(time))
+        {
+            return OctetReadResult::failed(gone(status));
+        }
+        if self.pieces.front().is_some_and(|piece| piece == b"NOTHING") {
+            if self.pieces.len() > 1 {
+                self.pieces.pop_front();
+            }
+            let (_empty, pause) = channel::<()>();
+            // not-a-wait: the pace of the device
+            let _ = pause.recv_timeout(Duration::from_millis(1));
+            return OctetReadResult::ok(0, EomReason::empty());
+        }
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
             if let Some(last) = piece.strip_suffix(b"EOF") {
@@ -234,6 +297,13 @@ impl PortDriver for Dev {
                 Some(late) => late,
                 None => piece,
             };
+            if let Some(late) = piece.strip_prefix(b"OVER") {
+                buf[..late.len()].copy_from_slice(late);
+                return OctetReadResult {
+                    status: Err(gone(AsynStatus::Timeout)),
+                    ..OctetReadResult::ok(late.len(), EomReason::empty())
+                };
+            }
             let status = match piece {
                 b"SILENCE" => {
                     let (_quiet, input) = channel::<()>();
@@ -256,6 +326,8 @@ impl PortDriver for Dev {
             if !rest.is_empty() {
                 self.pieces.push_front(rest.to_vec());
             }
+            self.gave = Instant::now();
+            self.left.store(self.pieces.len(), Ordering::Relaxed);
             if let Some(owed) = &mut self.owes {
                 owed.extend_from_slice(read);
             }
@@ -314,6 +386,57 @@ impl PortDriver for Dev {
 }
 
 impl Dev {
+    /// A read of `time` waits for a piece of `AFTER` or `EDGE`, and with what
+    /// status when it does not get it.
+    fn waits_for_the_next(&mut self, time: Duration) -> Option<AsynStatus> {
+        let piece = self.pieces.front()?;
+        let (comes, text) = if let Some(text) = piece.strip_prefix(b"EDGE") {
+            let edge = if !time.is_zero() {
+                Some(time + Duration::from_millis(5))
+            } else {
+                (self.gave.elapsed() > Duration::from_secs(1)).then_some(time)
+            };
+            (edge, text.to_vec())
+        } else {
+            let after = std::str::from_utf8(piece.strip_prefix(b"AFTER")?).unwrap();
+            let (ms, text) = after.split_once(' ').unwrap();
+            let comes = Duration::from_millis(ms.parse().unwrap());
+            let left = comes.saturating_sub(self.gave.elapsed());
+            ((left <= time).then_some(left), text.as_bytes().to_vec())
+        };
+        let (_quiet, input) = channel::<()>();
+        let _ = input.recv_timeout(comes.unwrap_or(time));
+        if comes.is_none() {
+            return Some(AsynStatus::Timeout);
+        }
+        self.pieces[0] = text;
+        None
+    }
+    /// The same for `AT`.
+    fn waits_for_the_due(&mut self, time: Duration) -> Option<AsynStatus> {
+        let due = |piece: &Vec<u8>| {
+            let at = std::str::from_utf8(piece.strip_prefix(b"AT")?).unwrap();
+            let (ms, text) = at.split_once(' ').unwrap();
+            Some((Duration::from_millis(ms.parse().unwrap()), text.to_owned()))
+        };
+        let (at, mut come) = due(self.pieces.front()?)?;
+        let left = at.saturating_sub(self.sent.elapsed());
+        let (_quiet, input) = channel::<()>();
+        let _ = input.recv_timeout(left.min(time));
+        if left > time {
+            return Some(AsynStatus::Timeout);
+        }
+        let now = self.sent.elapsed().max(at);
+        self.pieces.pop_front();
+        while let Some((at, text)) = self.pieces.front().and_then(due)
+            && at <= now
+        {
+            come += &text;
+            self.pieces.pop_front();
+        }
+        self.pieces.push_front(come.into_bytes());
+        None
+    }
     fn wait_to_go(&self) {
         let go = self.go.lock().unwrap().take();
         if let Some(go) = go {
@@ -341,9 +464,16 @@ pub(super) struct Ioc {
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
     /// What the last read had.
     pub(super) read_time: Arc<Mutex<Duration>>,
+    /// When the last read began.
+    pub(super) read_at: Arc<Mutex<Instant>>,
+    /// Since the last write of `<` or in all.
     pub(super) reads: Arc<AtomicUsize>,
+    /// How many pieces are not read yet.
+    pub(super) left: Arc<AtomicUsize>,
     /// How much of `LONG` has been read.
     pub(super) long: Arc<AtomicUsize>,
+    /// `SHUT` closed the port, for as long as this is true.
+    pub(super) shut: Arc<AtomicBool>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
     begun: Instant,
 }
@@ -398,8 +528,11 @@ pub(super) async fn ioc_on(
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
+    let read_at = Arc::new(Mutex::new(Instant::now()));
     let reads = Arc::new(AtomicUsize::new(0));
+    let left = Arc::new(AtomicUsize::new(0));
     let long = Arc::new(AtomicUsize::new(0));
+    let shut = Arc::new(AtomicBool::new(false));
     let dev = Dev {
         db: db.clone(),
         go: go.clone(),
@@ -407,11 +540,16 @@ pub(super) async fn ioc_on(
         base,
         called_back: false,
         pieces: VecDeque::new(),
+        left: left.clone(),
+        gave: Instant::now(),
+        sent: Instant::now(),
         long: long.clone(),
         owes: None,
         read_time: read_time.clone(),
+        read_at: read_at.clone(),
         reads: reads.clone(),
         refuses: false,
+        shut: shut.clone(),
         reply: b"",
         writes: writes.clone(),
     };
@@ -452,8 +590,11 @@ pub(super) async fn ioc_on(
         port,
         go,
         read_time,
+        read_at,
         reads,
+        left,
         long,
+        shut,
         writes,
         begun: Instant::now(),
     }
@@ -942,7 +1083,8 @@ fn low_band_taken() {
 }
 
 /// [`input_during_a_link_put`], the poll timers of `records` expired before
-/// the input: their expiries, always on the `Low` band, wait for the record.
+/// the input: their expiries, always on the `Low` band, wait for the record, as
+/// those of a port that cannot block do.
 fn a_link_put_behind_expiries(records: &[&str], prio: &str) {
     set_parallel_threads(records.len(), Some(CallbackPriority::Low));
     test_block_on(async {
@@ -955,7 +1097,7 @@ fn a_link_put_behind_expiries(records: &[&str], prio: &str) {
             );
         }
         let protocol = "Terminator = LF; PollPeriod = 20; p { in \"%(T.FLNK)s\"; in \"%s\"; }";
-        let ioc = ioc(protocol, &db, true, |_| {}).await;
+        let ioc = ioc(protocol, &db, false, |_| {}).await;
         ioc.while_held(records[0], || {
             low_band_taken();
             ioc.driver(|port| {
@@ -1588,10 +1730,16 @@ async fn hearing_with(records: &str, commands: &str, pieces: &[u8]) -> (Ioc, Sen
 }
 
 impl Ioc {
-    /// The port's queue is empty.
+    /// The port's queue is empty. A closed port, which takes no such request,
+    /// opens by itself.
     pub(super) fn port_idle(port: &PortHandle) {
-        let last = AsynUser::new(0).with_priority(QueuePriority::Low);
-        port.submit_blocking(RequestOp::GetInputEos, last).unwrap();
+        wait_until("the port's connection", || {
+            let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+            match port.submit_blocking(RequestOp::GetInputEos, last) {
+                Err(e) if e.status() == AsynStatus::Disconnected => false,
+                done => done.is_ok() || panic!("{done:?}"),
+            }
+        });
     }
 
     /// `REC` processed while the port is in a read of another client.
@@ -2534,11 +2682,11 @@ impl Write for Asks {
 }
 
 impl Ioc {
-    /// `text` called back, the port done with the read the record then asks
-    /// for before the record is done with `text`. The port has nothing of
-    /// `REC`'s to do until `before`, or it might take `text` itself and wait
-    /// for its own end.
-    fn overtaken(&self, text: &'static str, before: impl FnOnce() + Send + 'static) {
+    /// `input` given, the port done with the read the record then asks for
+    /// before the record is done with it. The port has nothing of `REC`'s to do
+    /// until `before`, or it might take the input itself and wait for its own
+    /// end.
+    fn overtaken(&self, input: impl FnOnce(), before: impl FnOnce() + Send + 'static) {
         let port = self.port.clone();
         let (done, asked) = channel();
         let ahead = move || {
@@ -2551,8 +2699,12 @@ impl Ioc {
         };
         stream_rs::error::set_stream_debug_file(Some(Box::new(Asks(Some(Box::new(ahead))))));
         stream_rs::error::set_stream_debug(1);
-        self.driver(move |port| port.interrupts().notify(octet(text)));
+        input();
         asked.recv_timeout(FACT_BUDGET).expect("no read asked for");
+    }
+
+    fn called_back(&self, text: &'static str) {
+        self.driver(move |port| port.interrupts().notify(octet(text)));
     }
 }
 
@@ -2567,7 +2719,7 @@ fn a_poll_ahead_of_its_records_input_is_not_lost() {
         let polls = |n| ioc.reads.load(Ordering::Relaxed) == n;
         wait_until("the first poll", || polls(1));
         Ioc::port_idle(&ioc.port);
-        ioc.overtaken("B\n", || {});
+        ioc.overtaken(|| ioc.called_back("B\n"), || {});
         wait_until("the poll behind input", || polls(2));
     });
 }
@@ -2583,7 +2735,7 @@ fn a_read_ahead_of_its_records_input_is_not_lost() {
         let (ioc, go) = hearing(commands, b"PTIMEOUT|7\n").await;
         ioc.put("REC", "PROC", "1");
         ioc.in_a_read();
-        ioc.overtaken("HELLO\n", move || go.send(()).unwrap());
+        ioc.overtaken(|| ioc.called_back("HELLO\n"), move || go.send(()).unwrap());
         ioc.until("N", "2").await;
         assert_eq!(
             (ioc.get("REC"), ioc.get("REC.SEVR")),

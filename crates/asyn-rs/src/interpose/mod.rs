@@ -33,6 +33,18 @@ bitflags! {
         const EOS = 0x02;
         /// Transfer completed because END indicator (e.g. EOI) was asserted.
         const END = 0x04;
+        /// Not C's: what this read gave stays in the port, as a value does.
+        const LEFT_IN_PORT = 0x08;
+        /// Not C's: this read gave no byte, but took something out of the port:
+        /// a line end, an empty message or an empty datagram.
+        const TOOK_EMPTY = 0x10;
+    }
+}
+
+impl EomReason {
+    /// C's `eomReason`: the flags that asyn.h has.
+    pub fn c_reason(self) -> u32 {
+        (self & (Self::CNT | Self::EOS | Self::END)).bits()
     }
 }
 
@@ -983,5 +995,15 @@ mod tests {
                 .expect_ok();
             assert_eq!((r.nbytes_transferred, r.taken_back), (0, 1));
         }
+    }
+
+    #[test]
+    fn c_is_shown_only_its_own_reasons() {
+        let c = EomReason::CNT | EomReason::EOS | EomReason::END;
+        assert_eq!(c.c_reason(), 7);
+        assert_eq!(EomReason::all().c_reason(), 7);
+        let own = EomReason::LEFT_IN_PORT | EomReason::TOOK_EMPTY;
+        assert_eq!(own.c_reason(), 0);
+        assert_eq!((own | EomReason::END).c_reason(), 4);
     }
 }

@@ -16,7 +16,7 @@ use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
-use super::a_reconnect_owes_an_init::{go_on, piece, polls, sent};
+use super::a_reconnect_owes_an_init::{piece, polls, sent};
 
 /// The device answers what is behind `Q`: `S` to the record, whose `in` takes
 /// what begins with 5, and `I` to its `@init`.
@@ -215,9 +215,8 @@ fn a_cycle_begun_in_it() {
         let init = "@init { out \"Q%(I)s\"; in \"%s\"; event(4) 100000; }";
         let protocol = with_settings(&format!("{run} {init}"));
         let reload = ioc.reload("REC", &protocol, "active command=event ");
-        ioc.put("REC", "PROC", "1");
         assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("N")), ("3", "1"));
-        go_on(ioc);
+        ioc.put("REC", "PROC", "1");
         reload.output();
         ioc.until("N", "2").await;
         sent(ioc, "Q9 Q7 Q57");

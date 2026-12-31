@@ -30,8 +30,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `pva` | `pva` | pvAccess client and server |
 | `bridge` | `bridge` | Records over pvAccess (QSRV), gateways; implies `pva` |
 | `asyn` | `asyn` | asyn port drivers |
-| `motor` | `motor` | Motor record; implies `asyn` |
-| `ad` | `ad_core`, `ad_plugins` | areaDetector; implies `asyn` |
+| `motor` | `motor` | Motor record; add `asyn` to write a driver |
+| `ad` | `ad_core`, `ad_plugins` | areaDetector; add `asyn` to write a driver |
 | `ioc` | | areaDetector iocsh commands; implies `ad` |
 | `std` | `std_mod` | epid, throttle and timestamp records |
 | `caputlog` | `caputlog` | caPutLog |

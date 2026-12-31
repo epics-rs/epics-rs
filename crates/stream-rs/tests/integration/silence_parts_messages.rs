@@ -52,6 +52,8 @@ enum Step {
     Comes(&'static str),
     Ends(&'static str),
     Pause(u64),
+    /// A pause until so long behind the scene's begin.
+    Until(u64),
     /// A pause the port is asked at the end of `READ_TIMEOUT` in, or the scene
     /// is taken again.
     Silence(u64),
@@ -178,6 +180,12 @@ fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// A pause that what comes behind it is not to be late for.
+fn pause_at_most(time: Duration) {
+    // not-a-wait: the device's own pause
+    crate::common::sleep(time);
+}
+
 struct Due(Mutex<Sender<()>>);
 
 impl CallbackBody for Due {
@@ -194,7 +202,7 @@ fn silence(ioc: &Ioc) {
 
 /// A look due within `time` is over: a timer due behind it has run, and the
 /// port's queue is empty.
-fn look_over(ioc: &Ioc, time: Duration) {
+pub(super) fn look_over(ioc: &Ioc, time: Duration) {
     let (due, is_due) = channel();
     let timer = CallbackCell::new(Due(Mutex::new(due)));
     start_cell_background(CallbackPriority::High, time, &timer);
@@ -245,7 +253,8 @@ fn taken(
                 continue;
             }
             Ends(text) => ioc.driver(move |port| ended(port, text)),
-            Pause(ms) => pause(ms),
+            Pause(ms) => pause_at_most(Duration::from_millis(ms)),
+            Until(ms) => pause_at_most(Duration::from_millis(ms).saturating_sub(begun.elapsed())),
             Silence(ms) => {
                 pause(ms);
                 let read = *ioc.read_at.lock().unwrap();
@@ -409,8 +418,8 @@ scenes! {
         Comes("34\n"), Release] => ("1234", "2134", 0), "77\n";
     begun_as_the_run_ends_and_in_its_time:
         "InTerminator = LF; ReadTimeout = 400; p { in '%d'; }", Some(""),
-        [Hold, Comes("9\n1"), Release, Taken("9", 0), Hold, Pause(200), Comes("2"), Within(390),
-        Pause(250), Comes("34\n"), Within(600), Release] => ("1234", "2134", 0), "77\n";
+        [Hold, Comes("9\n1"), Release, Taken("9", 0), Hold, Until(200), Comes("2"), Within(390),
+        Until(450), Comes("34\n"), Within(600), Release] => ("1234", "2134", 0), "77\n";
     whole_lines_of_the_port_held: IN, Some("\n"),
         [Hold, Comes("12\n"), Silence(300), Comes("34\n"), Release] => ("34", "1234", 0), "77";
     an_empty_piece_between_held: IN, Some("\n"),
@@ -521,8 +530,9 @@ fn polled(eos: Option<&'static str>, taken: bool, behind: u64) {
         let protocol = "PollPeriod = 20; ReadTimeout = 200; p { in '%d'; }";
         let ioc = &started(protocol, eos).await;
         let interrupts = ioc.port.interrupts();
-        let _behind =
-            interrupts.register_sync_callback(InterruptFilter::default(), move |_| pause(behind));
+        let _behind = interrupts.register_sync_callback(InterruptFilter::default(), move |_| {
+            pause_at_most(Duration::from_millis(behind))
+        });
         let read_at = || *ioc.read_at.lock().unwrap();
         // the read that brings `12`, and how long it took
         let comes = || {

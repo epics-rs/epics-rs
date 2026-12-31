@@ -3,7 +3,9 @@
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once, Weak};
+use std::time::{Duration, Instant};
 
 use epics_libcom_rs::runtime::background::facility::{contain, resume};
 use parking_lot::Mutex;
@@ -50,6 +52,25 @@ const TRIES: usize = 20;
 
 /// Why a scene tells nothing about the program.
 pub const TOO_LATE: &str = "its lines may have waited for a second";
+
+/// Sleeps `time`. On a machine whose sleeps end late only the first is late:
+/// those behind it are awake at their end for as long as one was late so far.
+pub fn sleep(time: Duration) {
+    static LATE_US: AtomicU64 = AtomicU64::new(0);
+    const LATEST_US: u64 = 200_000;
+    let begun = Instant::now();
+    let late = LATE_US.load(Ordering::Relaxed).min(LATEST_US);
+    let asleep = time.saturating_sub(Duration::from_micros(late));
+    if !asleep.is_zero() {
+        // not-a-wait: the caller's own pause
+        std::thread::sleep(asleep);
+        let late = begun.elapsed().saturating_sub(asleep).as_micros();
+        LATE_US.fetch_max(late as u64, Ordering::Relaxed);
+    }
+    while begun.elapsed() < time {
+        std::thread::yield_now();
+    }
+}
 
 /// How the [`MockBus`] answers, set by a test before it attaches.
 pub struct MockConfig {

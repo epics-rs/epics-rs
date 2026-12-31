@@ -1,169 +1,75 @@
 # scaler-rs
 
-Pure Rust port of the EPICS [scaler](https://github.com/epics-modules/scaler) module (scaler 4.1) — multi-channel counter/timer record with preset and auto-count support.
-
-No C dependencies. Just `cargo build`.
-
-**Repository:** <https://github.com/epics-rs/epics-rs>
-
-## Overview
-
-The scaler record represents a multi-channel counter (typically a VME or PCI scaler card) with up to 64 input channels. Each channel counts pulses, with one channel often dedicated to a time-base that gates the others. The record supports two modes:
-
-- **OneShot** — count for a configurable time then stop
-- **AutoCount** — periodically count with display refresh, often used while idle
-
-scaler-rs is a faithful Rust port of the C++ scalerRecord, including the full state machine, preset/gate/direction/name per-channel configuration, periodic display update during counting, and device support over a
-`ScalerDriver` trait.
-
-## Features
-
-### scaler Record
-- **64-channel 32-bit counters** — `S1`–`S64` (counts), `PR1`–`PR64` (presets), `G1`–`G64` (gates), `D1`–`D64` (directions), `NM1`–`NM64` (names)
-- **Time base** — channel 1 typically scales TP (time preset) for fixed-time counting
-- **Two count modes** — OneShot (CNT=1 → count then stop) and AutoCount (continuous with rate-limited display)
-- **Delayed start** — DLY (OneShot delay) and DLY1 (AutoCount delay) for synchronizing with external events
-- **Display rate** — RATE/RAT1 control how often counts are read while counting
-- **Output links** — COUT ("CNT Output") and COUTP ("CNT Output Prompt") write CNT out when counting starts or stops
-- **Per-channel naming** — NMx fields populate display labels in OPI screens
-- **Status fields** — CNT (count enable), CONT (OneShot/AutoCount select), T and VAL (elapsed time)
-
-### Device Support
-- **Device support** (`scaler_asyn.rs`) — bridges the scaler record to a `ScalerDriver` trait with `reset`, `read`, `write_preset`, `arm` operations and a `SCALER_DONE` interrupt registration (`DoneInterrupt`, with `DoneParam` for an `asynPortDriver`-style driver and its boot replay), and exports the seven asyn `drvInfo` strings (`SCALER_RESET`, `SCALER_READ`, …) a port driver would match on. It implements `epics_base_rs`'s `DeviceSupport` directly; the crate does not depend on `asyn-rs`
-- **Software scaler** (`scaler_soft.rs`) — `SoftScalerDriver`, C `drvScalerSoft.c` over a `CountSource`: the input PVs, or an in-process array (`SharedCounts`) a test writes
-- **Soft scaler ports** (`soft_port.rs`) — `SoftScalerPorts::configure(port, max_chans, pv_template)`, and the iocsh command `drvScalerSoftConfigure`: counters read from the database PVs the template names, served to `Asyn Scaler` device support
-- **Synchronous dset** — device support binds the driver to the record at init; `process()` calls `arm`/`reset`/`write_preset`/`read` at the points C's `scalerRecord.c` does; completion arrives as the driver's done interrupt, which processes the record (`deviceCallbackFunc`)
-
-### Database Templates (bundled)
-- `scaler.db` — base scaler record (64-channel)
-- `scaler16.db` / `scaler32.db` / `scaler16m.db` — sized variants
-- `scalerSoftCtrl.db` — software-only test scaler
-- `scaler*_settings.req` — autosave request files for the 8/16/32/64-channel
-  variants, plus the per-channel `scaler_channelN_settings.req`
-
-### PyDM Screens (bundled in `ui/`)
-- 16-channel: full, more, calc variants
-- 32-channel: full, more, calc variants
-- 64-channel: split into two halves with main + 33–64 sub-screens
-
-## Architecture
-
-```
-scaler-rs/
-├── src/
-│   ├── lib.rs                  # public API + factory
-│   ├── records/
-│   │   ├── mod.rs              # re-exports
-│   │   └── scaler.rs           # ScalerRecord (Record trait + state machine)
-│   ├── records/dbd_generated.rs # the field table generated from scalerRecord.dbd
-│   └── device_support/
-│       ├── mod.rs              # module list
-│       ├── scaler_asyn.rs      # ScalerDriver trait, DeviceSupport impl, asyn drvInfo strings
-│       ├── scaler_soft.rs      # SoftScalerDriver (drvScalerSoft.c)
-│       └── soft_port.rs        # SoftScalerPorts (drvScalerSoftConfigure)
-├── db/                         # database templates + autosave .req files
-└── ui/                         # PyDM .ui screens (16/32/64 channel)
-```
+The synApps [scaler](https://github.com/epics-modules/scaler) module (4.1) in
+Rust: the `scaler` record for up to 64 channels, its asyn device support, a
+software scaler, and the module's databases.
 
 ## Usage
 
 ```toml
 [dependencies]
-epics-rs = { version = "0.36", features = ["scaler"] }
+asyn-rs = "0.38"
+epics-base-rs = "0.38"
+epics-ca-rs = "0.38"
+scaler-rs = "0.38"   # or epics-rs with the feature `scaler`: `epics_rs::scaler`
 ```
 
-### Register the Record Type
+An IOC with a software scaler, which counts what other records hold:
 
 ```rust
-use epics_base_rs::server::ioc_app::IocApplication;
+use epics_base_rs::server::{ioc_app::IocApplication, records::transform::TransformRecord};
 use epics_ca_rs::server::run_ca_ioc_app;
-use scaler_rs::scaler_record_factory;
+use scaler_rs::device_support::{scaler_asyn::ASYN_SCALER_DEVICE, soft_port::SoftScalerPorts};
+use std::{slice, sync::Arc};
 
 #[epics_base_rs::epics_main]
 async fn main() -> epics_base_rs::error::CaResult<()> {
-    let (name, factory) = scaler_record_factory();
-
-    // `run_ca_ioc_app` runs C's `rsrvRegistrar` first, so `casr` and the
-    // `dbsr` server layer exist before `iocInit` rather than after it.
-    // The database loads through the shell, as in C: `db_file` is
-    // `IocBuilder`'s, and an `IocApplication` has no second loader.
+    let scaler_dir = scaler_rs::SCALER_DB_DIR.trim_end_matches("/db");
+    epics_base_rs::runtime::env::set_default_path("SCALER", scaler_dir);
+    let ports = Arc::new(SoftScalerPorts::default());
+    let (name, factory) = scaler_rs::scaler_record_factory();
     run_ca_ioc_app(
         IocApplication::new()
             .register_record_type(name, factory)
-            .startup_line(r#"dbLoadRecords("db/scaler16.db")"#),
+            .register_record_type("transform", || Box::new(TransformRecord::default()))
+            .register_startup_command(ports.configure_command())
+            .register_dynamic_device_support(
+                &[("scaler", slice::from_ref(&ASYN_SCALER_DEVICE))],
+                move |ctx| {
+                    let link = asyn_rs::adapter::parse_asyn_link(ctx.out).ok()?;
+                    Some(Box::new(ports.device_support(&link.port_name)?))
+                },
+            )
+            .startup_script("st.cmd"),
     )
     .await
 }
 ```
 
-### Software Driver (Simulation)
-
-```rust
-use scaler_rs::device_support::scaler_soft::SoftScalerDriver;
-
-// The channel count alone; it is clamped to MAX_SCALER_CHANNELS (64).
-// Its counts are an in-process array: `driver.shared_counts()`.
-let driver = SoftScalerDriver::new(16);
-```
-
-### Soft Scaler Port (`drvScalerSoftConfigure`)
-
-```rust
-use std::sync::Arc;
-
-use scaler_rs::device_support::scaler_asyn::ASYN_SCALER_DEVICE;
-use scaler_rs::device_support::soft_port::SoftScalerPorts;
-
-let ports = Arc::new(SoftScalerPorts::default());
-let command = ports.configure_command();
-let app = app
-    .register_dynamic_device_support(
-        &[("scaler", std::slice::from_ref(&ASYN_SCALER_DEVICE))],
-        move |ctx| {
-            let link = asyn_rs::adapter::parse_asyn_link(ctx.out).ok()?;
-            Some(Box::new(ports.device_support(&link.port_name)?))
-        },
-    )
-    .register_startup_command(command);
-```
-
-The startup script then configures a port as C's does, before `dbLoadRecords`:
+`st.cmd`, where channel 1 reads `BL1:count1`, channel 2 `BL1:count2` and so on.
+Channel 1 is the clock, here a record that counts up by 10 in a second (`FREQ`):
 
 ```
-drvScalerSoftConfigure("SCALER1", 8, "$(P)count%d")
+drvScalerSoftConfigure("SCALER1", 8, "BL1:count%d")
+dbLoadRecords("$(SCALER)/db/scaler.db", "P=BL1:,S=scaler1,OUT=@asyn(SCALER1),DTYP=Asyn Scaler,FREQ=10")
+iocInit
 ```
 
-### Operating the Scaler (CA)
+`caput BL1:scaler1.TP 2` sets the counting time to 2 s, `caput BL1:scaler1.CNT 1`
+starts a count, which first sets the counted records to 0.
 
-```bash
-# Set up
-caput SCALER:TP 1.0       # 1 second count time
-caput SCALER:PR1 1000000  # channel 1 preset (time base)
-caput SCALER:CNT 1        # start counting
+## What to know
 
-# Watch results
-camonitor SCALER:S1 SCALER:S2 SCALER:S3
-```
+- `drvScalerSoftConfigure(port, channels, template)`: `%d` in the template is the
+  channel number. Call it before `dbLoadRecords`. Record names are cut to 39
+  characters.
+- The databases (`scaler.db` for 8 channels, `scaler16.db`, `scaler16m.db`,
+  `scaler32.db`, `scalerSoftCtrl.db`) use the `transform` record, which an IOC
+  registers itself.
+- For your own hardware, implement `device_support::scaler_asyn::ScalerDriver`
+  (reset, read, preset, arm, done) and give it to `ScalerAsynDeviceSupport::new`.
+- `ui/` has the operator screens, for PyDM.
 
-## Testing
+## Links
 
-```bash
-cargo nextest run -p scaler-rs
-```
-
-Test coverage: state machine transitions (OneShot → arm → counting → done), AutoCount periodic refresh, preset writing, gate/direction handling, COUT/COUTP link firing, soft driver count generation, the device-support bridge.
-
-## Dependencies
-
-- epics-base-rs — Record trait, DeviceSupport, ProcessAction (the record's
-  `Record` impl is hand-written, not derived)
-- epics-ca-rs — the `run_ca_ioc_app` entry point the example uses
-- tokio, tracing
-
-## Requirements
-
-- Rust 1.99.1 (`rust-toolchain.toml`), edition 2024
-
-## License
-
-[EPICS Open License](../../LICENSE)
+[docs.rs](https://docs.rs/scaler-rs)

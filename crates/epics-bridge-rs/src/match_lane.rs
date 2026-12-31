@@ -4,20 +4,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use epics_base_rs::runtime::offload::OffloadPool;
-use epics_base_rs::runtime::task::ThreadPriority;
+use epics_base_rs::runtime::task::WORKER_BAND;
 
 use crate::pvlist::{PolicyHost, PvList, PvListMatch};
 
-/// The band of the runtime workers a gateway serves from
-/// (`ioc_runtime_builder`), which wait on this thread to admit a name: on a
-/// FIFO policy a thread below them runs only while every worker idles.
-const BAND: ThreadPriority = ThreadPriority::CaServerLow;
-
+// Not at `HELPER_BAND`: a long pvlist's match holds its thread for long.
 #[cfg(all(feature = "ca-gateway", tokio_backend))]
-static CA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("caGwPvlist", BAND, 1);
+static CA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("caGwPvlist", WORKER_BAND, 1);
 
 #[cfg(feature = "pva-gateway")]
-static PVA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("pvaGwPvlist", BAND, 1);
+static PVA_GATEWAY: OffloadPool = OffloadPool::with_max_workers("pvaGwPvlist", WORKER_BAND, 1);
 
 #[cfg(feature = "pva-gateway")]
 static PVA_SEARCHES: std::sync::LazyLock<parking_lot::Mutex<Backlog>> =

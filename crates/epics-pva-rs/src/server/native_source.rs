@@ -7647,6 +7647,31 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
         panic!("the drain outlived its last monitor");
     }
 
+    /// Three below the workers: a drain above them fills a monitor's queue
+    /// before the worker that empties it has the CPU.
+    #[epics_macros_rs::epics_test]
+    async fn the_drain_runs_below_the_workers() {
+        use epics_base_rs::runtime::task::{WORKER_BAND, thread_by_name};
+
+        let db = Arc::new(PvDatabase::new());
+        let record = epics_base_rs::server::records::ai::AiRecord::new(0.0);
+        db.add_record("AI:BAND", Box::new(record)).await.unwrap();
+        let source = PvDatabaseSource::new(db);
+        let _events = source.subscribe(b"AI:BAND").await.expect("subscribe");
+        // The thread lists itself once it runs.
+        let drain = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if let Some(drain) = thread_by_name("qsrvSingle") {
+                    break drain;
+                }
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the drain runs");
+        assert_eq!(drain.epics_priority(), WORKER_BAND.value() - 3);
+    }
+
     /// A subscribe whose metadata read waits behind its record's writer holds
     /// nothing the shared drain needs: both halves stay disabled until the
     /// transform is armed (`singlesource.cpp:147-180`), so the record's post

@@ -27,7 +27,7 @@ mod lookups {
 
     use epics_base_rs::runtime::background::facility::contain;
     use epics_base_rs::runtime::offload::{MAX_OFFLOAD_WORKERS, OffloadPool};
-    use epics_base_rs::runtime::task::ThreadPriority;
+    use epics_base_rs::runtime::task::HELPER_BAND;
     use epics_base_rs::types::PvString;
     use tokio::sync::{Semaphore, watch};
 
@@ -57,7 +57,7 @@ mod lookups {
         pub(super) const fn new(lookup: fn(&[u8]) -> Roles) -> Self {
             Self {
                 lookup,
-                pool: OffloadPool::new("pvaRoles", ThreadPriority::Low),
+                pool: OffloadPool::new("pvaRoles", HELPER_BAND),
                 slots: Semaphore::const_new(MAX_OFFLOAD_WORKERS),
                 asked: Mutex::new(BTreeMap::new()),
             }
@@ -286,6 +286,25 @@ mod lookups {
                 assert_eq!(OF.roles_of(b"fails").await, vec![PvString::from("fails")]);
             }
             nothing_is_left(&OF);
+        }
+
+        /// Every client that connects waits for its roles.
+        #[cfg(all(tokio_backend, target_os = "linux"))]
+        #[test]
+        fn a_lookup_runs_above_the_workers() {
+            use epics_base_rs::runtime::task::{
+                current_thread_id, ioc_runtime_builder, thread_by_id,
+            };
+            fn band() -> u32 {
+                let row = thread_by_id(current_thread_id());
+                row.expect("the thread is listed").epics_priority()
+            }
+            static OF: Lookups = Lookups::new(|_| vec![band().to_string().into()]);
+            let rt = ioc_runtime_builder().worker_threads(1).build().unwrap();
+            let asked = rt.spawn(async { (band(), OF.roles_of(b"op").await) });
+            let (workers, lookup) = rt.block_on(asked).unwrap();
+            let lookup: u32 = lookup[0].to_string().parse().unwrap();
+            assert!(lookup > workers, "at {lookup}, the workers at {workers}");
         }
     }
 }

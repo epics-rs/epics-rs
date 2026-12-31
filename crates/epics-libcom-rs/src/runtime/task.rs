@@ -1258,9 +1258,21 @@ where
     }
 }
 
+/// The band of [`ioc_runtime_builder`]'s threads: C's `CAS-client` band,
+/// `epicsThreadPriorityCAServerLow` (`caservertask.c:109`).
+pub const WORKER_BAND: ThreadPriority = ThreadPriority::CaServerLow;
+
+/// The band of a thread whose answer a client is kept waiting for. Above
+/// [`WORKER_BAND`]: on a FIFO policy a thread beside the workers runs on
+/// their CPU only when one of them waits, which none does under load.
+#[cfg(all(tokio_backend, target_os = "linux"))]
+pub const HELPER_BAND: ThreadPriority = ThreadPriority::Custom(WORKER_BAND.value() + 1);
+/// Without tokio's workers on a FIFO policy such a thread is a background one.
+#[cfg(not(all(tokio_backend, target_os = "linux")))]
+pub const HELPER_BAND: ThreadPriority = ThreadPriority::Low;
+
 /// The runtime an IOC serves from: every thread it starts enters the IOC at
-/// C's `CAS-client` band, `epicsThreadPriorityCAServerLow`
-/// (`caservertask.c:109`).
+/// [`WORKER_BAND`].
 ///
 /// The hosted CA server is not thread-per-client; its connections are tasks
 /// on these threads, so the band C gives each client's thread is theirs. Left
@@ -1271,7 +1283,7 @@ where
 pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all().on_thread_start(|| {
-        let _ = enter_ioc_thread(ThreadPriority::CaServerLow);
+        let _ = enter_ioc_thread(WORKER_BAND);
     });
     builder
 }

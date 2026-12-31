@@ -618,6 +618,7 @@ Command lines
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 - libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.
+- libcom: `runtime::task::WORKER_BAND`, the priority of `ioc_runtime_builder`'s threads, and `HELPER_BAND`, that of a thread whose answer a client is kept waiting for: one above on Linux's tokio backend, `Low` elsewhere.
 
 ### Performance
 

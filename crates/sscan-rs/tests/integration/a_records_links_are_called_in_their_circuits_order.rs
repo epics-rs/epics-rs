@@ -971,6 +971,7 @@ fn an_outage_shows_after_its_end() {
         for field in ["SW.INAV", "S.P1NV", "LAST.INAV"] {
             ioc.until(field, |v| v == PV_OK).await;
         }
+        drop(ioc.server.monitored("L").await);
         let mut input = ioc.monitor("SW.INAV").await;
         let mut positioner = ioc.monitor("S.P1NV").await;
         let held = hold_low_band();
@@ -1012,6 +1013,7 @@ fn a_restarts_first_value_scans_the_record_behind_the_connect() {
         ioc.until("SW", |v| v == 5.0).await;
         ioc.until("RUNS", |runs| runs == 2.0).await;
         ioc.until("LAST.INAV", |v| v == 0.0).await;
+        drop(ioc.server.monitored("L").await);
         for (round, waiting) in [(1.0, false), (2.0, true)] {
             let held = waiting.then(hold_low_band);
             {
@@ -1276,6 +1278,7 @@ fn a_read_back_is_checked_without_the_right_to_read_its_positioner() {
     with_ioc(RECORDS, async |ioc| {
         ioc.reads("A", 0.0).await;
         scan(ioc, &["S.P1NV", "S.R1NV"]).await;
+        drop(ioc.server.monitored("B").await);
         {
             let mut circuit = ioc.server.written("A").await;
             let put = circuit.written("A", ECA_NORMAL);
@@ -1300,6 +1303,7 @@ fn a_point_waits_for_the_right_to_read_a_read_back(at: f64) {
     with_ioc(RECORDS, async |ioc| {
         ioc.reads("A", 0.0).await;
         scan(ioc, &["S.P1NV", "S.R1NV", "S.T1NV"]).await;
+        drop(ioc.server.monitored("B").await);
         {
             let mut circuit = ioc.server.written("A").await;
             let put = circuit.written("A", ECA_NORMAL);
@@ -1663,6 +1667,7 @@ async fn hold_at_the_first_point(ioc: &Ioc) {
     const PV_NO_READ: f64 = 2.0;
     let refusals = logged_refusals();
     scan(ioc, &["S.D01NV", "S.T1NV"]).await;
+    drop(ioc.server.monitored("A").await);
     {
         let mut circuit = ioc.server.written("P").await;
         let put = circuit.written("P", ECA_NORMAL);
@@ -2403,6 +2408,7 @@ fn a_wait_record_passes_once_with_a_value_ahead_of_its_links_connect() {
         for link in ["W*.INAV", "W*.INBV", "SERVED.INAV"] {
             all(link, PV_OK).await;
         }
+        drop(ioc.server.monitored("L").await);
         ioc.brings(&missed, 5.0).await;
         ioc.brings(SCANNING, 10.0).await;
         all("W*.VAL", 15.0).await;

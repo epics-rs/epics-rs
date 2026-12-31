@@ -1,57 +1,47 @@
 # epics-rs
 
-Umbrella crate that re-exports the epics-rs sub-crates. Use feature flags to select which modules you need.
-`sscan-rs`, `epics-stream-rs`, `epics-seq-rs`, `mqtt-rs` and
-`epics-modbus-rs` are not re-exported; depend on them directly.
-
-**Repository:** <https://github.com/epics-rs/epics-rs>
-
-## Features
-
-| Feature | Description | Default |
-|---------|-------------|---------|
-| `ca` | Channel Access client & server | **yes** |
-| `pva` | pvAccess client & server | no |
-| `bridge` | Record <-> PVA bridge (QSRV equivalent); implies `pva` | no |
-| `asyn` | Async port driver framework | no |
-| `motor` | Motor record + SimMotor; implies `asyn` | no |
-| `ad` | areaDetector (core + 26 plugins); implies `asyn` | no |
-| `ioc` | the areaDetector iocsh commands; implies `ad` | no |
-| `calc` | Calc expression engine | always |
-| `autosave` | PV save/restore | always |
-| `busy` | Busy record | always |
-| `std` | Standard records (epid, throttle, timestamp) | no |
-| `caputlog` | caPutLog: trapped puts logged to log servers | no |
-| `scaler` | Scaler record (64-channel counter) | no |
-| `optics` | Beamline optics (table, monochromator, filters) | no |
-| `mca` | mca record (multichannel analyzer) | no |
-| `full` | Everything | no |
-
-`calc`, `autosave` and `busy` are rows for discoverability only — they reach
-you through `epics-base-rs`, so the features select nothing.
-
-## Usage
+[EPICS](https://epics-controls.org/) in Rust: IOCs, Channel Access and
+pvAccess, asyn, motor, areaDetector and other modules. This crate re-exports
+the workspace's library crates, one feature for each.
 
 ```toml
 [dependencies]
-epics-rs = { version = "0.36", features = ["motor", "ad"] }
+epics-rs = { version = "0.38", features = ["pva"] }
 ```
 
 ```rust
-use epics_rs::base;        // IOC runtime, records, iocsh
-use epics_rs::ca;          // Channel Access (feature = "ca")
-use epics_rs::pva;         // pvAccess client and server (feature = "pva")
-use epics_rs::bridge;      // Record <-> PVA bridge (feature = "bridge")
-use epics_rs::asyn;        // port driver framework (feature = "asyn")
-use epics_rs::motor;       // motor record (feature = "motor")
-use epics_rs::ad_core;     // areaDetector core (feature = "ad")
-use epics_rs::ad_plugins;  // areaDetector plugins (feature = "ad")
-use epics_rs::std_mod;     // std records — not `std` (feature = "std")
-use epics_rs::scaler;      // scaler record (feature = "scaler")
-use epics_rs::optics;      // beamline optics (feature = "optics")
-use epics_rs::mca;         // mca record (feature = "mca")
+use epics_rs::ca::client::CaClient;
+use epics_rs::pva::client::PvaClient;
+
+#[epics_rs::base::epics_main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (_type, value) = CaClient::new().await?.caget("TEMP").await?;
+    println!("Channel Access: {value:?}");
+    let value = PvaClient::new()?.pvget("TEMP").await?;
+    println!("pvAccess: {value}");
+    Ok(())
+}
 ```
 
-## License
+| Feature | Module | Contents |
+|---------|--------|----------|
+| always | `base`, `calc`, `autosave`, `busy` | IOC, records, database, iocsh |
+| `ca` (default) | `ca` | Channel Access client and server |
+| `pva` | `pva` | pvAccess client and server |
+| `bridge` | `bridge` | Records over pvAccess (QSRV), gateways; implies `pva` |
+| `asyn` | `asyn` | asyn port drivers |
+| `motor` | `motor` | Motor record; implies `asyn` |
+| `ad` | `ad_core`, `ad_plugins` | areaDetector; implies `asyn` |
+| `ioc` | | areaDetector iocsh commands; implies `ad` |
+| `std` | `std_mod` | epid, throttle and timestamp records |
+| `caputlog` | `caputlog` | caPutLog |
+| `scaler` | `scaler` | Scaler record |
+| `optics` | `optics` | Table record, monochromators, slits, filters |
+| `mca` | `mca` | mca record |
+| `full` | | All of these |
 
-[EPICS Open License](../../LICENSE)
+`sscan-rs`, `epics-stream-rs`, `epics-seq-rs`, `mqtt-rs` and `epics-modbus-rs`
+are not re-exported; depend on them directly.
+
+- API documentation: [docs.rs/epics-rs](https://docs.rs/epics-rs)
+- Writing an IOC, programs, examples: the [main README](https://github.com/epics-rs/epics-rs)

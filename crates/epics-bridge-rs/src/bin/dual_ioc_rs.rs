@@ -113,10 +113,8 @@ fn parse_pv(def: &str) -> CaResult<(String, EpicsValue)> {
     Ok((name, value))
 }
 
-// One worker, reactor-style — see qsrv_rs.rs: the default per-CPU pool
-// migrates the mostly-serial serving work across idle workers, costing
-// ~35 µs of extra CPU per put on a 96-core host. Multi-thread flavor is
-// kept so `block_on_sync` works from runtime tasks.
+// One worker unless TOKIO_WORKER_THREADS says otherwise, for the reasons in
+// qsrv_rs.rs.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_main(worker_threads = 1)]
 async fn main() -> ExitCode {

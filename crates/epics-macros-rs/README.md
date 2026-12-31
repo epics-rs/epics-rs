@@ -6,7 +6,7 @@ needed only for the record macros.
 
 | Macro | Use it as | For |
 |-------|-----------|-----|
-| `#[epics_main]` | `epics_base_rs::epics_main` | `async fn main`, in place of `#[tokio::main]`; takes `worker_threads = N` |
+| `#[epics_main]` | `epics_base_rs::epics_main` | `async fn main`, in place of `#[tokio::main]`; takes `worker_threads = N`, the count while `TOKIO_WORKER_THREADS` is not set |
 | `#[epics_test]` | `epics_base_rs::epics_test` | An async test, in place of `#[tokio::test]` |
 | `#[derive(NTScalar)]`, `#[derive(NTTable)]` | `epics_pva_rs::nt::derive::…` | A struct as a pvAccess normative type |
 | `#[pva_service]` | `epics_pva_rs::service::pva_service` | An `impl` block of async methods as pvAccess RPCs |

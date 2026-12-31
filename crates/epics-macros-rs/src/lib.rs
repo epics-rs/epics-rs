@@ -164,8 +164,9 @@ impl Parse for MainArgs {
 ///
 /// # Restrictions
 /// - Must be applied to `async fn main()` — no generics, no arguments.
-/// - The one attribute argument is `worker_threads = N` (N > 0); anything
-///   else, `flavor = ...` included, is a compile error.
+/// - The one attribute argument is `worker_threads = N` (N > 0), the worker
+///   count while `TOKIO_WORKER_THREADS` is not set; anything else,
+///   `flavor = ...` included, is a compile error.
 ///
 /// # Example
 /// ```ignore
@@ -207,7 +208,8 @@ pub fn epics_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     let ret = &sig.output;
     let body = &input.block;
     let base = epics_base_path();
-    let workers = worker_threads.map(|n| quote!(.worker_threads(#n)));
+    let workers = worker_threads
+        .map(|n| quote!(.worker_threads(#base::runtime::task::main_worker_threads(#n))));
 
     quote! {
         #(#attrs)*

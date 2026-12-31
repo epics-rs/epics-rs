@@ -4,6 +4,7 @@
 // exec-backend suite.
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -16,6 +17,7 @@ mod join_all;
 pub use join_all::join_all;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
+use crate::runtime::env;
 use crate::runtime::exit::EndWait;
 use crate::runtime::sync::Sleeper;
 use crate::runtime::turn;
@@ -1286,6 +1288,39 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
         let _ = enter_ioc_thread(WORKER_BAND);
     });
     builder
+}
+
+/// The variable that sets the worker count of a tokio runtime.
+pub const WORKERS_ENV: &str = "TOKIO_WORKER_THREADS";
+
+/// The worker count of a program whose own is `default`: [`WORKERS_ENV`]
+/// goes over it, and a value that is no positive integer is an error.
+pub fn worker_threads(default: NonZeroUsize) -> Result<NonZeroUsize, String> {
+    workers_from(env::get_lossy(WORKERS_ENV).as_deref(), default)
+}
+
+fn workers_from(value: Option<&str>, default: NonZeroUsize) -> Result<NonZeroUsize, String> {
+    value.map_or(Ok(default), |v| {
+        v.parse()
+            .map_err(|_| format!("{WORKERS_ENV} must be a positive integer, got '{v}'"))
+    })
+}
+
+/// [`worker_threads`] in the `main` that `#[epics_main(worker_threads = N)]`
+/// makes: an error ends the program.
+#[doc(hidden)]
+pub fn main_worker_threads(default: usize) -> usize {
+    let default = NonZeroUsize::new(default).expect("the macro refuses 0");
+    match worker_threads(default) {
+        Ok(n) => n.get(),
+        Err(e) => {
+            let program = std::env::args_os().next().unwrap_or_default();
+            let program = std::path::Path::new(&program).file_name();
+            let program = program.unwrap_or_default().to_string_lossy();
+            crate::stderr_println!("{program}: {e}");
+            std::process::exit(1)
+        }
+    }
 }
 
 /// The runtime [`spawn_blocking`] uses from a thread with none entered, never
@@ -4606,6 +4641,19 @@ fn mandatory_thread_unavailable(name: &str, err: &std::io::Error) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_worker_variable_goes_over_the_default() {
+        let two = NonZeroUsize::new(2).unwrap();
+        assert_eq!(workers_from(None, two), Ok(two));
+        assert_eq!(workers_from(Some("12"), two).map(NonZeroUsize::get), Ok(12));
+        for v in ["0", "", "-1", "four", " 4"] {
+            assert_eq!(
+                workers_from(Some(v), two).unwrap_err(),
+                format!("TOKIO_WORKER_THREADS must be a positive integer, got '{v}'")
+            );
+        }
+    }
 
     /// A future that is pending until `ready` is set, keeping the last waker
     /// it was polled with in `waker` and reporting every poll on `polled`.

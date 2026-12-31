@@ -193,7 +193,11 @@ fn child(
     std::fs::write(dir.join("st.cmd"), script).unwrap();
     let name = format!("a_stuck_call_does_not_hold_the_exit::{test}");
     let mut child = own_process::Child::new(&name);
-    child.command().env(NAME, workers).env(DIR, dir);
+    child
+        .command()
+        .env(NAME, workers)
+        .env(DIR, dir)
+        .env_remove("TOKIO_WORKER_THREADS");
     if closes {
         child.command().env(CLOSES, "");
     }

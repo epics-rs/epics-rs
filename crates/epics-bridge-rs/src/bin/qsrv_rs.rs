@@ -56,10 +56,11 @@ fn parse_macro(raw: &str) -> Result<(String, String), String> {
     Ok((k.to_string(), v.to_string()))
 }
 
-// One worker, reactor-style — the shape pvxs serves from (a single event
-// loop). With the default per-CPU pool, the mostly-serial serving work
-// migrates across idle workers, costing ~35 µs of extra CPU per put on a
-// 96-core host. Multi-thread flavor is kept: current_thread would refuse
+// One worker, the shape pvxs serves from (a single event loop), unless
+// TOKIO_WORKER_THREADS says otherwise. A single client's operation costs the
+// same with any count; ten clients back to back cost 25, 41 and 61 % more CPU
+// an operation with 2, 4 and 36 workers, for 1.55, 2.7 and 3.7 times the
+// operations. Multi-thread flavor even so: current_thread would refuse
 // `block_on_sync` from runtime tasks.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_main(worker_threads = 1)]

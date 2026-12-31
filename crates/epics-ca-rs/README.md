@@ -22,6 +22,10 @@ camonitor-rs TEMP
 | `ca-lint-rs` | checks `EPICS_CA*` variables, `.db` and `.acf` files |
 | `ca-admin-rs` | queries a server started with `EPICS_CAS_INTROSPECTION_ADDR` |
 
+`softioc-rs` serves from one worker thread. For many clients at high rates
+`TOKIO_WORKER_THREADS` raises the count; on a host with four or more CPUs leave
+one CPU free.
+
 ## Library
 
 ```toml

@@ -3044,6 +3044,40 @@ pub struct RecordCell {
     closes: [AtomicBool; 2],
 }
 
+/// How a pass of a record is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum PassKind {
+    /// C `dbProcess`.
+    Process = 1,
+    /// C `rset->process` from a callback of the record's own.
+    Callback = 2,
+    /// The I/O Intr pump's, which reads an output back.
+    Readback = 4,
+}
+
+impl PassKind {
+    /// By the arguments of its `run_process_frame`; `None` for the end of a
+    /// pass begun before.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn asked(
+        resumed: bool,
+        is_continuation: bool,
+        device_callback: bool,
+    ) -> Option<Self> {
+        if resumed {
+            None
+        } else if is_continuation {
+            Some(Self::Callback)
+        } else if device_callback {
+            Some(Self::Readback)
+        } else {
+            Some(Self::Process)
+        }
+    }
+}
+
 const _: () = assert!(std::mem::offset_of!(RecordCell, data) == 0);
 
 /// [`RecordCell::long_string_size`] of `inst`: 0 for a type with no long
@@ -5674,6 +5708,9 @@ pub struct RecordInstance {
     /// [`Self::take_next_notify_restart`], which pops only onto a record no
     /// put-notify owns.
     notify_restart_list: std::collections::VecDeque<DeferredNotify>,
+    /// The [`PassKind`]s refused while the device was lent to its init, until
+    /// the end of that init makes them.
+    owed_passes: u8,
     /// C `dbCommon::name`: bytes — see [`RecordName`](crate::types::RecordName).
     pub name: crate::types::RecordName,
     /// What this record's TYPE can reach in a process cycle, settled once at
@@ -9075,6 +9112,7 @@ impl RecordInstance {
             pact: PactCell::new(),
             notify: None,
             notify_restart_list: std::collections::VecDeque::new(),
+            owed_passes: 0,
             udf_alarm,
             monitor_plan,
             watched: false,
@@ -9799,16 +9837,43 @@ impl RecordInstance {
     /// C `processNotifyCommon`'s two defer tests (dbNotify.c:213, 225), as one
     /// question: may a NEWLY ARRIVING put-notify take this record now?
     ///
-    /// `true` for an in-flight wait-set (`precord->ppn`), for PACT, and for a
-    /// non-empty restart list — the last so a notify arriving in the window
-    /// between a completion and the restart check cannot jump the queue.
+    /// `true` for an in-flight wait-set (`precord->ppn`), for PACT or an init
+    /// that is not over, and for a non-empty restart list — the last so a notify
+    /// arriving in the window between a completion and the restart check cannot
+    /// jump the queue.
     ///
     /// A RESTARTED put is not asked this: it is already the record's owner (C
     /// `precord->ppn == ppn`, state `notifyRestartCallbackRequested`, which
     /// dbNotify.c:213 exempts by name) and only PACT can stop it — see
     /// `Self::requeue_notify_put`.
     pub fn notify_put_is_owned(&self) -> bool {
-        self.live_notify().is_some() || self.is_processing() || self.notify_restart_pending()
+        self.live_notify().is_some() || self.holds_off_notify() || self.notify_restart_pending()
+    }
+
+    /// PACT, or the device is in its init or owes passes from it: the end of
+    /// either restarts what waits.
+    fn holds_off_notify(&self) -> bool {
+        self.is_processing()
+            || self.owes_passes()
+            || self.device.lent() == Some(crate::server::device_support::LentTo::Init)
+    }
+
+    pub(crate) fn owe_pass(&mut self, kind: PassKind) {
+        self.owed_passes |= kind as u8;
+    }
+
+    pub(crate) fn owes_passes(&self) -> bool {
+        self.owed_passes != 0
+    }
+
+    /// The passes owed, each once: the callback's first, which a process of
+    /// an asynchronous record would leave nothing to do, and the readback
+    /// behind the process, whose output it reads.
+    pub(crate) fn take_owed_passes(&mut self) -> impl Iterator<Item = PassKind> + use<> {
+        let owed = std::mem::take(&mut self.owed_passes);
+        [PassKind::Callback, PassKind::Process, PassKind::Readback]
+            .into_iter()
+            .filter(move |kind| owed & *kind as u8 != 0)
     }
 
     /// C `ellSafeAdd(&precord->ppnr->restartList, &ppn->restartNode)` — the
@@ -10000,10 +10065,15 @@ impl RecordInstance {
     /// `dbNotifyCancel` took it off the list (`dbNotify.c:400-410`).
     pub(crate) fn take_next_notify_restart(&mut self) -> Option<DeferredNotify> {
         self.drop_cancelled_restarts();
-        if self.live_notify().is_some() || self.is_processing() {
+        if self.live_notify().is_some() || self.holds_off_notify() {
             return None;
         }
         self.notify_restart_list.pop_front()
+    }
+
+    /// Answer the queued put-notifies unserved: nothing will restart them.
+    pub(crate) fn drop_queued_notifies(&mut self) {
+        self.notify_restart_list.clear();
     }
 
     /// C `dbNotifyCancel`'s `notifyWaitForRestart` arm: `ellSafeDelete` from
@@ -13793,6 +13863,7 @@ mod record_cell_layout_tests {
             record,
             notify,
             notify_restart_list,
+            owed_passes,
             name,
             udf_alarm,
             cycle_plan,

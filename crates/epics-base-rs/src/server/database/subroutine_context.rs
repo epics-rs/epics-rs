@@ -130,14 +130,12 @@ impl PvDatabase {
     /// [`Self::scan_once`] by the chain with `puts` behind it.
     pub(super) fn scan_once_behind(&self, cell: &Arc<RecordCell>, puts: ChainPuts) {
         self.scan_control().admit_once(|| {
-            let Some(ticket) = cell.queue_once(puts) else {
-                return;
-            };
+            let ticket = cell.queue_once(puts)?;
             let (db, record) = (self.clone(), cell.name().clone());
-            crate::runtime::task::background_scan_once_record(Box::new(move || {
+            Some(Box::new(move || {
                 let mut visited = ProcStack::behind(ticket.start());
                 let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);
-            }));
+            }))
         });
     }
 }

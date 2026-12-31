@@ -13,8 +13,10 @@ mod redirect;
 
 mod a_bus_lock_has_one_owner;
 mod a_driver_callback_waits_for_no_record;
+mod a_later_init_clears_the_alarm;
 mod a_link_put_lands_before_the_record_completes;
 mod a_loss_after_the_end_of_a_run;
+mod a_loss_ends_the_run_it_finds;
 mod a_loss_of_input_waits_its_turn;
 mod a_lost_connection_ends_an_input;
 mod a_piece_of_many_lines;
@@ -27,6 +29,7 @@ mod a_run_ends_once;
 mod a_separator_matches_only_input;
 mod a_wait_on_a_udp_server_port;
 mod an_event_crossing_its_timeout;
+mod an_init_waits_for_the_next_poll;
 mod an_input_without_end;
 mod an_owed_cycle_comes_first;
 mod array_buffer_after_a_short_put;
@@ -80,11 +83,13 @@ mod reload_from_a_record;
 mod reload_keeps_the_record;
 mod reload_stale_reply;
 mod runtime;
+mod silence_parts_messages;
 mod std_converters;
 mod stream_init_after;
 mod stream_init_in_dev_sup_passes;
 mod stringout_posts;
 mod the_end_of_init_brings_io_intr_back;
+mod the_port_is_looked_at_beside_the_record;
 mod timestamp_converter;
 
 #[cfg(test)]

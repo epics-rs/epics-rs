@@ -4,11 +4,8 @@
 #![allow(dead_code)]
 
 use std::sync::{Arc, Once, Weak};
-use std::time::Instant;
 
 use epics_libcom_rs::runtime::background::facility::{contain, resume};
-use epics_libcom_rs::runtime::time::deadline_from_now;
-use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
 
 use stream_rs::bus::{self, StreamBusInterface};
@@ -31,23 +28,25 @@ pub fn setup() {
 /// `own_process::rerun_with_env` with no variables, for a test whose
 /// subject reads state the process has once: the test returns when this
 /// is true, its body having run in the child. A body that ends with
-/// [`TOO_LATE`] runs again.
+/// [`TOO_LATE`] runs again, at most [`TRIES`] times in all.
 #[must_use]
 pub fn ran_in_own_process() -> bool {
-    let end = deadline_from_now(FACT_BUDGET);
-    loop {
+    let mut last = String::new();
+    for _ in 0..TRIES {
         let why = match contain(|| own_process::rerun_with_env::<&str>(&[])) {
             Ok(ran) => return ran,
             Err(why) => why,
         };
-        let too_late = why
-            .downcast_ref::<String>()
-            .is_some_and(|why| why.contains(TOO_LATE));
-        if !too_late || Instant::now() >= end {
-            resume(why);
-        }
+        last = match why.downcast::<String>() {
+            Ok(late) if late.contains(TOO_LATE) => *late,
+            Ok(why) => resume(why),
+            Err(why) => resume(why),
+        };
     }
+    panic!("the scene came too late in each of {TRIES} runs, the last: {last}");
 }
+
+const TRIES: usize = 20;
 
 /// Why a scene tells nothing about the program.
 pub const TOO_LATE: &str = "its lines may have waited for a second";

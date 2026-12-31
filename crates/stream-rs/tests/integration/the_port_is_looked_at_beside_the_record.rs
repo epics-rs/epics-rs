@@ -199,13 +199,19 @@ fn with_a_line_found(poll_period: u32, test: impl FnOnce(&Ioc)) {
 fn a_line_found_is_asked_for_once(poll_period: u32) {
     with_a_line_found(poll_period, |ioc| {
         let before = reads(ioc);
+        let mut held = Instant::now();
         ioc.while_held("REC", || {
             wait_until("the look", || reads(ioc) > before);
             pause(Duration::from_millis(2200));
             assert_eq!(reads(ioc) - before, 1);
+            held = Instant::now();
         });
-        pause(LOOK);
-        // and the next run's first
+        wait_until("the next run's first", || reads(ioc) > before + 1);
+        pause(LINE_LOOK);
+        if reads(ioc) > before + 2 {
+            // `PollPeriod = 0` polls once a second
+            in_the_pause(held, Duration::from_secs(1));
+        }
         assert_eq!(reads(ioc) - before, 2);
         piece(ioc, "3\n");
         wait_until("the next line", || ioc.get("N") == "2");

@@ -29,7 +29,7 @@ None of these has a default. A missing one is an error, never a skip.
 | `EPICS_ORACLE_DBD` | the expanded `softIoc.dbd` of that program |
 | `PVXS_BIN` | PVA phases: the bin folder of pvxs 1.5.3 |
 | `EPICS_ORACLE_PVX_IOC_BIN` | PVA phases: a `softIocPVX` with the same records, linked with pvxs 1.5.3 |
-| `EPICS_ORACLE_SCALER_IOC_BIN` | the scaler test: a `softIoc` with the scaler record |
+| `EPICS_ORACLE_SCALER_IOC_BIN` | the scaler test: a `softIoc` with the scaler record, and `iocBoot/iocOracle/` with `st-scaler.cmd` and `scaler-c8.db` three folders above the program |
 
 `ORACLE_IOC_BIN` replaces the Rust IOC, and `ORACLE_PUT_LANES` sets how many
 puts run at the same time. The IOCs take ports from 20000 to 29999; on Linux the

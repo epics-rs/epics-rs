@@ -89,8 +89,10 @@ Topics have no wildcards.
 | `FLOATARRAY` | `asynFloat64ArrayIn`, `asynFloat64ArrayOut` |
 
 - `FLAT` takes the whole payload as the value; an array is `1,2,3` or `1 2 3`.
-- `JSON` reads the first key named `field` at any depth. `a.b` is one key on a
-  read, but a write publishes `{"a":{"b":value}}`.
+- `JSON` reads the key named `field` at any depth. The search goes through the
+  keys in alphabetical order, not in the message's:
+  `{"value":1,"data":{"value":2}}` gives 2 for `value`.
+- `a.b` is one key on a read, but a write publishes `{"a":{"b":value}}`.
 - A `JSON` topic with spaces stands in double quotes, escaped in the link:
   `JSON:FLOAT \"zigbee2mqtt/living room plug\" power`.
 

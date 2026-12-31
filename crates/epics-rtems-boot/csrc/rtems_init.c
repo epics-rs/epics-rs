@@ -262,7 +262,8 @@ static void start_dhcpcd(void)
  *     -DEPICS_RTEMS_STATIC_NETMASK=\"255.255.255.0\"
  *     -DEPICS_RTEMS_STATIC_GATEWAY=\"10.0.0.1\"   (optional)
  *
- * (via `CFLAGS_armv7-rtems-eabihf`; the `cc` crate forwards them) to configure
+ * (via `CFLAGS_armv7_rtems_eabihf_tls`, or `CFLAGS_armv7_rtems_eabihf` with
+ * RTEMS_USE_STOCK_SPEC=1; the `cc` crate forwards them) to configure
  * the first hardware interface statically. With the first two undefined the
  * image keeps its DHCP path, and — matching base, where a bad NVRAM config
  * returns -1 and `try_dhcp` takes over — a static setup that fails at run

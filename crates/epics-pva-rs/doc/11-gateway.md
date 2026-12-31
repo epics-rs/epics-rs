@@ -346,7 +346,7 @@ serves p4p's status PVs, each named by the prefix as it is written
 | `clients` | the upstream servers connected |
 | `cache` | the upstream PVs cached |
 | `stats` | the number of cached channels (`ccacheSize`) and monitors (`mcacheSize`) |
-| `refs` | the number of client contexts, connections and servers, and the change since the last update |
+| `refs` | client contexts, connections, channels, servers and monitors: the number and its change, only of the types whose number changed at the last update |
 | `StatsTime` | how long the last update took, in seconds |
 | `us:bypv:tx`, `us:bypv:rx`, `ds:bypv:tx`, `ds:bypv:rx` | the ten PVs with the highest byte rate, to and from the upstream servers (`us`) and the downstream clients (`ds`) |
 | `us:byhost:tx`, `us:byhost:rx`, `ds:byhost:tx`, `ds:byhost:rx` | the same by server or client |

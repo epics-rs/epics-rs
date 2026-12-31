@@ -1,42 +1,21 @@
 # c-ca-tools
 
-Test-only, never published: helpers that run the EPICS C reference tools
-(`softIoc`, `caget`, `caput`) against `epics-ca-rs` in its interop and soak
-tests. It ports no C module; it drives the installed EPICS base binaries, which
-must be on `PATH`. A missing tool fails the test, never skips it.
-
-`epics-ca-rs` takes it as a `path`-only dev-dependency, which `cargo package`
-drops from the uploaded manifest.
-
-## Usage
-
-From `epics-ca-rs/tests/integration/interop_rust_client_c_ioc.rs`:
+Test-only, not published: runs the `softIoc`, `caget` and `caput` of EPICS base
+from a test. The three must be on `PATH`; a missing tool fails the test.
 
 ```rust
-use c_ca_tools::{require_tool, spawn_softioc};
+use c_ca_tools::{require_tool, run_caget, spawn_softioc};
 
-require_tool("softIoc");
-let ioc = spawn_softioc(TEST_DB); // .db text; killed when `ioc` drops
-// point the client at it: ioc.ca_addr_list(), ioc.udp_port
+#[test]
+fn caget_reads_the_c_ioc() {
+    require_tool("softIoc");
+    require_tool("caget");
+    let ioc = spawn_softioc(r#"record(ai, "T:AI") { field(VAL, "1.5") field(PINI, "YES") }"#);
+    let out = run_caget(&ioc.ca_addr_list(), ioc.udp_port, "T:AI").expect("caget failed");
+    assert!(out.ends_with("1.5"), "{out}");
+}
 ```
 
-- `spawn_softioc`, `spawn_softioc_with_acf` (`softIoc -a`),
-  `spawn_softioc_on` and `spawn_softioc_with_acf_on` (one port the caller
-  holds) start `softIoc -S` bound to loopback and return once it reports it is
-  serving. The first two retry on a fresh port when another process took the
-  candidate (`named-port`); every other failure panics with the IOC's console.
-- `run_caget` / `run_caput` run one `caget -w 3` / `caput -w 3`.
-- `LineCollector` waits on a child's output line instead of a fixed sleep.
-
-The `interop_*`, `differential_libca` and `stress_load` suites are filtered
-out of the default nextest profile; run them with
-`cargo nextest run --profile interop`.
-
-## Not covered
-
-No `camonitor`, `cainfo` or `caRepeater` wrapper; a test that needs one spawns
-it itself.
-
-## License
-
-[EPICS Open License](../../LICENSE)
+The IOC serves on loopback and ends when `ioc` drops. `spawn_softioc_with_acf`
+adds an access security file; the `_on` forms take a port that the caller holds.
+Tests of this kind run with `cargo nextest run --profile interop`.

@@ -23,8 +23,9 @@
 //! [`ErrlogCapture`]).
 //!
 //! errlog's worker also writes the lines of [`install_console_subscriber`],
-//! [`queued_stdout`] and [`queue_stderr_line`]: no thread that logs waits for a
-//! console. No listener hears those.
+//! [`queued_stdout`] and [`queue_stderr_line`], which no listener hears. No
+//! thread that logs waits for a console but one that may block: that one
+//! writes such a line itself, as it prints.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -457,9 +458,12 @@ fn write_line(to: LogStream, line: Message<'_>) {
 }
 
 /// Queue a line for errlog's worker to write, so that the caller never waits
-/// for the stream. A thread that may block waits for its own line, as it does
-/// for an errlog message. `false` when the line is lost, which that stream is
-/// told once it takes output again: `errlog: lost N messages`.
+/// for the stream. A thread that may block writes its line itself: a full CPU
+/// can keep the worker from its turn for seconds, and the shell with it. Only
+/// a caller's stream is the worker's alone, whose panics it contains; there,
+/// and on the way out, such a thread waits as for an errlog message. `false`
+/// when the line is lost, which that stream is told once it takes output
+/// again: `errlog: lost N messages`.
 fn log_line(to: LogStream, text: String) -> bool {
     // Raised while this thread formats an errlog message or writes to a
     // caller's stream: the queue is its own, or the line would raise another.
@@ -467,8 +471,21 @@ fn log_line(to: LogStream, text: String) -> bool {
         write_line(LogStream::Stderr, Message::Bytes(&[text.as_bytes()]));
         return true;
     }
-    let errlog = errlog_pvt();
     let ok_to_block = crate::runtime::task::thread_is_ok_to_block();
+    if ok_to_block && !exit::begun() {
+        let stream = match to {
+            LogStream::Console => match console() {
+                Console::Stderr => Some(LogStream::Stderr),
+                Console::Set(_) => None,
+            },
+            LogStream::Stderr | LogStream::Stdout => Some(to),
+        };
+        if let Some(stream) = stream {
+            write_line(stream, Message::Bytes(&[text.as_bytes()]));
+            return true;
+        }
+    }
+    let errlog = errlog_pvt();
     match errlog.queue_line(to, text.into_bytes().into(), false) {
         Ok(taken) => {
             if taken && ok_to_block {
@@ -481,16 +498,17 @@ fn log_line(to: LogStream, text: String) -> bool {
 }
 
 /// A line for stderr from a thread that must not wait for it: errlog's worker
-/// writes it, whole and in order with its other lines. No listener hears it
-/// and [`eltc`] does not silence it. `false` when it is lost, which stderr is
-/// told once it takes output again: `errlog: lost N messages`.
+/// writes it, whole and in order with its other lines. A thread that may block
+/// writes it itself. No listener hears it and [`eltc`] does not silence it.
+/// `false` when it is lost, which stderr is told once it takes output again:
+/// `errlog: lost N messages`.
 pub fn queue_stderr_line(line: std::fmt::Arguments<'_>) -> bool {
     log_line(LogStream::Stderr, format!("{line}\n"))
 }
 
 /// stdout for a `tracing_subscriber::fmt` of a process that serves:
 /// `.with_writer(queued_stdout)`. errlog's worker writes the lines, so a
-/// stdout that takes no output stops only itself.
+/// stdout that takes no output stops only itself, and a thread that may block.
 pub fn queued_stdout() -> QueuedStdout {
     QueuedStdout
 }
@@ -702,9 +720,10 @@ impl tracing::Subscriber for ConsoleSubscriber {
     /// that serves every client: C's `errlogPrintf`, which these lines are in
     /// the C servers, does not write the console on the caller either
     /// (`errlog.c:790-796`). So they follow [`errlog_set_console`] and stand
-    /// in order with errlog's own. The subscriber frames the event, so the
-    /// newline is added here: C's `errlogPrintf` callers carry one in their
-    /// own format string.
+    /// in order with errlog's own, but for those of a thread that may block,
+    /// which writes them to stderr itself. The subscriber frames the event, so
+    /// the newline is added here: C's `errlogPrintf` callers carry one in
+    /// their own format string.
     ///
     /// `eltc` does not gate it, and no errlog listener hears it: `tracing` is
     /// not errlog.
@@ -3715,6 +3734,42 @@ mod tests {
             .map(|i| format!("WARN  a: {i}\nerrlog {i}\n"))
             .collect();
         assert_eq!(console.text_to("errlog 19\n"), each);
+    }
+
+    /// The worker contains a panic of a caller's stream, so not even a thread
+    /// that may block writes to one.
+    #[test]
+    fn a_set_console_is_written_by_the_worker_alone() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        type Written = Vec<(std::thread::ThreadId, String)>;
+        #[derive(Clone, Default)]
+        struct Signed(std::sync::Arc<std::sync::Mutex<Written>>);
+        impl std::io::Write for Signed {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let line = String::from_utf8_lossy(bytes).into_owned();
+                let mut written = self.0.lock().unwrap();
+                written.push((std::thread::current().id(), line));
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let console = Signed::default();
+        install_console(Console::set(console.clone(), false));
+        crate::runtime::task::set_thread_ok_to_block(true);
+        under_the_console_subscriber(
+            ErrlogSevEnum::Info,
+            || tracing::warn!(target: "a", "a line"),
+        );
+        let written = std::mem::take(&mut *console.0.lock().unwrap());
+        let [(by, line)] = &written[..] else {
+            panic!("not one line when it returns: {written:?}");
+        };
+        assert_eq!(line, "WARN  a: a line\n");
+        assert_ne!(*by, std::thread::current().id());
     }
 
     #[test]

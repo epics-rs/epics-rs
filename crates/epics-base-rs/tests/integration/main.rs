@@ -737,6 +737,7 @@ mod ioc_builder_reports_in_file_order;
 mod ioc_init_caller_waits_for_its_errlog;
 mod ioc_init_loads_the_acf_the_startup_script_named;
 mod ioc_init_starts_the_servers;
+mod ioc_init_waits_for_no_worker_to_log;
 mod ioc_log_show_stays_on_the_console;
 mod ioc_run_is_the_shutdown_owner;
 mod ioc_run_reports_the_failing_phase;

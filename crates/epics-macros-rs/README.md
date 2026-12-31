@@ -33,4 +33,13 @@ struct MotorPos {
 Each member is the field of its name in upper case, and a member that the
 `.dbd` does not have, or that has another type there, does not compile.
 
+Its arguments go into `#[record(type = "seq", crate_path = "epics_base_rs", ...)]`.
+docs.rs describes them, except these three:
+
+| Argument | What it does |
+|----------|--------------|
+| `constant_init = "SELL:SELN,DOL0:DO0"` | When the record initializes, a constant in the link field `SELL` is loaded into `SELN`, one in `DOL0` into `DO0` |
+| `metadata_override = some_fn` | `fn(&Self, &str) -> Option<FieldMetadataOverride>` gives the units, precision and limits of the named field; `None` keeps the usual ones |
+| `link_metadata_field = some_fn` | `fn(&Self, &str) -> Option<String>` names the link field whose target gives the units, precision, display and alarm limits of the named field; `None` for no link |
+
 Attributes of each macro: [docs.rs/epics-macros-rs](https://docs.rs/epics-macros-rs)

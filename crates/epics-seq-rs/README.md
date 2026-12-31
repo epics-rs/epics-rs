@@ -94,5 +94,7 @@ The [API documentation](https://docs.rs/epics-seq-rs) has the rules the
 generated code follows. std-rs, optics-rs and sscan-rs carry programs built
 this way.
 
-License: [LICENSE](LICENSE), University of Chicago and Regents of the University
-of California; not the EPICS Open License of the workspace.
+License: the EPICS Sequencer's own ([LICENSE](LICENSE)), of the Regents of the
+University of California, the University of Chicago Board of Governors, Los
+Alamos National Laboratory and Helmholtz-Zentrum Berlin; not the EPICS Open
+License of the workspace.

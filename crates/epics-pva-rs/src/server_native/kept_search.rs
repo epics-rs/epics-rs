@@ -187,8 +187,8 @@ mod tests {
     use crate::server_native::search::SearchRequest;
     use crate::server_native::search::held::HeldSource;
     use crate::server_native::search_room::PLACES;
+    use epics_base_rs::runtime::sync::mpsc;
     use fact_budget::FACT_BUDGET;
-    use tokio::sync::mpsc;
 
     fn asker(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))

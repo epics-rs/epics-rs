@@ -22,9 +22,9 @@ use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use clap::Parser;
+use epics_base_rs::runtime::sync::mpsc::UnboundedReceiver;
 use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at};
 use futures_util::future::join_all;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 use epics_pva_rs::client::PvaClient;
@@ -509,7 +509,7 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn what_came_by_the_deadline_is_read_and_nothing_after() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         (0..3000).for_each(|n| tx.send(n).expect("open"));
         let past = Instant::now() - std::time::Duration::from_secs(1);
         let mut read = 0;
@@ -522,7 +522,7 @@ mod tests {
 
     #[epics_macros_rs::epics_test]
     async fn a_queue_that_stays_empty_ends_at_the_deadline() {
-        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_tx, mut rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel::<()>();
         // not-a-wait: the deadline under test
         let soon = deadline_from_now(std::time::Duration::from_millis(20));
         assert_eq!(next_by(&mut rx, Some(soon)).await, None);

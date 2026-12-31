@@ -361,7 +361,7 @@ fn interop_tls_a_cut_client_is_back_at_a_pvxs_tls_server_by_its_next_circuit() {
                 }
             }
         });
-        let (up, mut watched) = tokio::sync::mpsc::unbounded_channel();
+        let (up, mut watched) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let down = up.clone();
         let _watch = client
             .connect("TLS:AI")

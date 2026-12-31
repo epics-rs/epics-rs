@@ -10288,7 +10288,7 @@ mod tests {
             ..PvaLinkConfig::defaults_for("DISC:PV", LinkDirection::Inp)
         };
         let link = PvaLink::open(cfg, client).await.expect("link opens");
-        let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
+        let (ran, mut runs) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let (_worker, pass) = pvxlink_pass(move || {
             let _ = ran.send(());
         });

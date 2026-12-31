@@ -1387,13 +1387,15 @@ impl PvaClient {
     pub async fn discover(
         &self,
     ) -> PvaResult<
-        tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
+        epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<
+            crate::client_native::search_engine::Discovered,
+        >,
     > {
         let mut heard = self.searching_engine().await?.discover().await?;
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("discovery is awaited on the client's executor");
         let reactor = self.inner.pool.bind(reactor)?;
-        let (events, stream) = tokio::sync::mpsc::unbounded_channel();
+        let (events, stream) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let pool = self.inner.pool.clone();
         // The engine may outlive this client, whose close ends the stream.
         reactor.spawn(async move {
@@ -3684,8 +3686,8 @@ mod tests {
 
         /// Lives in the connect's callback, so it drops with the connect.
         struct Watched {
-            called: tokio::sync::mpsc::UnboundedSender<()>,
-            gone: tokio::sync::mpsc::UnboundedSender<()>,
+            called: epics_base_rs::runtime::sync::mpsc::UnboundedSender<()>,
+            gone: epics_base_rs::runtime::sync::mpsc::UnboundedSender<()>,
         }
         impl Watched {
             fn call(&self) {
@@ -3717,8 +3719,8 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
-            let (gone, mut gone_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (called, mut calls) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
+            let (gone, mut gone_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let watched = Watched { called, gone };
             let handle = client
                 .connect(&format!("TEARDOWN:{n}"))
@@ -4130,7 +4132,7 @@ mod tests {
         source.add("PANIC:PV", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
         let client = server.client_config();
-        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, mut events) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let _handle = client
             .pvmonitor_handle(
                 "PANIC:PV",

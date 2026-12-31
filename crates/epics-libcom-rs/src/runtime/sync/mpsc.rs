@@ -253,6 +253,11 @@ impl<T> UnboundedReceiver<T> {
         self.taker.list().is_closed()
     }
 
+    /// How many senders are left.
+    pub fn sender_strong_count(&self) -> usize {
+        self.taker.list().beside.senders.load(Ordering::Acquire)
+    }
+
     /// Refuses every later send. What was accepted before is still received,
     /// then `None`.
     pub fn close(&mut self) {
@@ -639,6 +644,18 @@ mod tests {
         tx.send(2).unwrap();
         assert_eq!((first.times(), second.times()), (0, 1), "the last to wait");
         assert_eq!((rx.try_recv(), rx.try_recv()), (Ok(1), Ok(2)));
+    }
+
+    #[test]
+    fn a_closed_receiver_still_counts_its_senders() {
+        let (tx, mut rx) = unbounded_channel::<u8>();
+        let second = tx.clone();
+        rx.close();
+        assert_eq!(rx.sender_strong_count(), 2);
+        drop(tx);
+        assert_eq!(rx.sender_strong_count(), 1);
+        drop(second);
+        assert_eq!(rx.sender_strong_count(), 0);
     }
 
     #[test]

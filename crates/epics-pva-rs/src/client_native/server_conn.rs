@@ -5496,7 +5496,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             rx_c.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            Err(mpsc::error::TryRecvError::Empty)
         ));
         for ioid in [1001u32, 1002] {
             assert!(matches!(
@@ -8598,7 +8598,8 @@ pub(crate) mod tests {
         let (_, mut get_init, mut get_data) = conn.register_ioid_twoshot(1, Command::Get.code());
         let (_, mut put) = conn.register_ioid_stream(1, Command::Put.code());
         conn.close();
-        use tokio::sync::{mpsc::error::TryRecvError as Stream, oneshot::error::TryRecvError};
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError as Stream;
+        use tokio::sync::oneshot::error::TryRecvError;
         assert!(matches!(get_init.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(get_data.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(put.try_recv(), Err(Stream::Disconnected)));

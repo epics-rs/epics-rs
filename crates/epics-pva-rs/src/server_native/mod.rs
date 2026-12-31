@@ -75,7 +75,11 @@ mod closed_errors;
 mod crossed_exec;
 #[cfg(test)]
 mod generated_orders;
+#[cfg(test)]
+mod held_write;
 pub(crate) mod kept_search;
+#[cfg(test)]
+mod large_writes;
 #[cfg(test)]
 mod monitor_ends;
 #[cfg(test)]
@@ -83,10 +87,16 @@ mod put_answers;
 #[cfg(unix)]
 pub mod reactor;
 #[cfg(test)]
+mod read_on;
+#[cfg(test)]
 mod read_race;
 #[cfg(test)]
 mod reply_order;
 pub mod search;
+#[cfg(test)]
+mod slow_client;
+#[cfg(test)]
+mod stayed_back;
 #[cfg(test)]
 mod stopped_client;
 // One UDP datagram's worth of SEARCH decode on top of [`search`]: chained
@@ -95,6 +105,7 @@ mod stopped_client;
 // holds no socket either — [`udp`] is the async caller, the blocking RTEMS
 // responder is the other.
 pub mod search_engine;
+mod search_room;
 pub mod search_work;
 // The native drivers bound and served on their own threads: the one exec
 // serving path, for `realtime-pva-ioc` and the IOC runners alike.

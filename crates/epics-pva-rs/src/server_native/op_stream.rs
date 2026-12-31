@@ -5,8 +5,8 @@
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use parking_lot::Mutex;
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::peers::MonitorStat;
 use super::shared_pv::{SealQueue, SquashTail};
@@ -107,6 +107,10 @@ impl<T> OpStream<T> {
         self.with(|stream| stream.queued())
     }
 
+    pub(super) fn front_behind(&mut self) -> Option<u64> {
+        self.with(|stream| stream.front_behind())
+    }
+
     pub(super) fn poll_holds(&mut self, cx: &Context<'_>) -> bool {
         self.with(|stream| stream.poll_holds(cx))
     }
@@ -159,7 +163,7 @@ impl<T> Channel<T> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc;
+    use epics_base_rs::runtime::sync::mpsc;
 
     use super::*;
 

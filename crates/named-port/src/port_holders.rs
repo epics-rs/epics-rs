@@ -22,6 +22,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 pub struct PortHolder {
     pub local: SocketAddr,
     pub inode: u32,
+    /// What its reader has not taken: bytes of datagrams on a UDP socket,
+    /// connections on a TCP listener.
+    pub queued: u32,
 }
 
 impl PortHolder {
@@ -234,6 +237,7 @@ fn dump_once(
                     rows.push(PortHolder {
                         local: SocketAddr::new(ip, u16::from_be_bytes(m.id.sport)),
                         inode: m.inode,
+                        queued: m.rqueue,
                     });
                 }
                 _ => {}
@@ -283,8 +287,9 @@ mod tests {
     /// inode; a closed one is gone.
     #[test]
     fn a_port_lists_its_own_sockets_once() {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = a.local_addr().unwrap().port();
+        let lease = crate::HeldPort::udp();
+        let port = lease.port;
+        let a = UdpSocket::bind(("127.0.0.1", port)).unwrap();
         let b = UdpSocket::bind(("127.0.0.2", port)).unwrap();
         let inodes = [inode_of(&a), inode_of(&b)];
         let got = own(&udp_holders(port).unwrap(), &inodes);
@@ -292,10 +297,12 @@ mod tests {
             PortHolder {
                 local: a.local_addr().unwrap(),
                 inode: inode_of(&a),
+                queued: 0,
             },
             PortHolder {
                 local: b.local_addr().unwrap(),
                 inode: inode_of(&b),
+                queued: 0,
             },
         ];
         want.sort_by_key(|h| h.inode);
@@ -311,13 +318,39 @@ mod tests {
         );
     }
 
+    /// A queue reads as such until its reader has taken what is in it.
+    #[test]
+    fn a_queue_reads_empty_once_taken() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (to_udp, to_tcp) = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+        let datagrams = || own(&udp_holders(to_udp.port()).unwrap(), &[inode_of(&udp)])[0].queued;
+        let connections =
+            || own(&tcp_listeners(to_tcp.port()).unwrap(), &[inode_of(&tcp)])[0].queued;
+        assert_eq!((datagrams(), connections()), (0, 0));
+
+        udp.send_to(&[1], to_udp).unwrap();
+        udp.peek(&mut [0]).unwrap();
+        assert!(datagrams() > 0);
+        udp.recv(&mut [0]).unwrap();
+        assert_eq!(datagrams(), 0);
+
+        let _client = std::net::TcpStream::connect(to_tcp).unwrap();
+        while connections() == 0 {
+            std::thread::yield_now();
+        }
+        tcp.accept().unwrap();
+        assert_eq!(connections(), 0);
+    }
+
     /// The boundary the `/proc/net/udp` scan failed at: while other threads
     /// open and close sockets as fast as they can, two held sockets read
     /// once each, every time.
     #[test]
     fn a_held_pair_reads_as_two_under_socket_churn() {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = a.local_addr().unwrap().port();
+        let lease = crate::HeldPort::udp();
+        let port = lease.port;
+        let a = UdpSocket::bind(("127.0.0.1", port)).unwrap();
         let b = UdpSocket::bind(("127.0.0.2", port)).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let churn: Vec<_> = (0..4)

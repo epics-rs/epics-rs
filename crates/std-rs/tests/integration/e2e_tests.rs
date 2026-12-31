@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_base_rs::types::EpicsValue;
@@ -178,6 +179,13 @@ record(scaler, "SC") {
 // 3. EpidFast: tokio channel PID loop
 // ============================================================
 
+async fn next_output(outputs: &mut mpsc::UnboundedReceiver<f64>) -> f64 {
+    tokio::time::timeout(fact_budget::FACT_BUDGET, outputs.recv())
+        .await
+        .expect("the PID loop gives an output for each input")
+        .expect("the PID loop still runs")
+}
+
 #[tokio::test]
 async fn test_epid_fast_callback_loop() {
     let dev = std_rs::device_support::epid_fast::EpidFastDeviceSupport::new();
@@ -197,11 +205,10 @@ async fn test_epid_fast_callback_loop() {
     }
 
     // Create input channel and output collector
-    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel::<f64>(100);
-    let output_values: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
-    let output_clone = output_values.clone();
+    let (tx, rx) = mpsc::channel::<f64>(100);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let output_fn: Arc<Mutex<dyn FnMut(f64) + Send>> = Arc::new(Mutex::new(move |v: f64| {
-        output_clone.lock().unwrap().push(v);
+        out_tx.send(v).unwrap();
     }));
 
     // Start the PID callback loop
@@ -213,12 +220,9 @@ async fn test_epid_fast_callback_loop() {
         tx.send(cval).await.unwrap();
     }
 
-    // Small delay for processing
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Check output values were produced
-    let outputs = output_values.lock().unwrap();
-    assert!(!outputs.is_empty(), "PID loop should produce output values");
+    for _ in 0..10 {
+        next_output(&mut out_rx).await;
+    }
 
     // Verify PID state
     let pvt_arc = dev.pvt();
@@ -244,25 +248,20 @@ async fn test_epid_fast_output_clamping() {
         pvt.drvl = -50.0;
     }
 
-    let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(10);
-    let outputs: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
-    let out_clone = outputs.clone();
+    let (tx, rx) = mpsc::channel(10);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     dev.start_callback_loop(
         rx,
         Arc::new(Mutex::new(move |v| {
-            out_clone.lock().unwrap().push(v);
+            out_tx.send(v).unwrap();
         })),
     );
 
     tx.send(0.0).await.unwrap(); // Error = 100, P = 10000 → clamped to 50
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let outs = outputs.lock().unwrap();
-    assert!(!outs.is_empty());
+    let out = next_output(&mut out_rx).await;
     assert!(
-        outs[0] <= 50.0,
-        "Output should be clamped to DRVH=50, got {}",
-        outs[0]
+        out <= 50.0,
+        "Output should be clamped to DRVH=50, got {out}"
     );
 }
 

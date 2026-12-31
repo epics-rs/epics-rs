@@ -198,6 +198,8 @@ enum Sent {
     Post(PlaceRef, Post),
     /// C `wakeupPoller`.
     Wakeup,
+    /// [`AxisSender::look`].
+    Look,
 }
 
 struct Requests {
@@ -207,6 +209,7 @@ struct Requests {
     /// C `pollEventId_`, a binary event: a wakeup with no pass waiting is
     /// kept for the next wait.
     woken: bool,
+    look: bool,
 }
 
 impl Default for RequestQueue {
@@ -219,6 +222,7 @@ impl Default for RequestQueue {
                 waiting: Default::default(),
                 posts: Default::default(),
                 woken: false,
+                look: false,
             }),
         }
     }
@@ -230,6 +234,7 @@ impl Requests {
             Sent::Request(to, request) => self.waiting.push_back((to, request)),
             Sent::Post(to, post) => self.posts.push_back((to, post)),
             Sent::Wakeup => self.woken = true,
+            Sent::Look => self.look = true,
         }
     }
 
@@ -313,8 +318,8 @@ impl RequestQueue {
         self.lock().has_posts(axes)
     }
 
-    /// What the poller wakes for: the next request, or a wakeup or a post,
-    /// which stay for [`MotorPollLoop::serve`] to take.
+    /// What the poller wakes for: the next request, or a wakeup, a look or a
+    /// post, which stay for [`MotorPollLoop::serve`] to take.
     fn poll_next(&self, axes: &[Axis], cx: &mut std::task::Context<'_>) -> std::task::Poll<Wake> {
         use std::task::Poll;
         let mut requests = self.lock();
@@ -322,7 +327,7 @@ impl RequestQueue {
             if let Some((at, request)) = requests.next(axes) {
                 return Poll::Ready(Wake::Request(at, request));
             }
-            if requests.woken || requests.has_posts(axes) {
+            if requests.woken || requests.look || requests.has_posts(axes) {
                 return Poll::Ready(Wake::Look);
             }
             match requests.channel.poll_recv(cx) {
@@ -433,6 +438,14 @@ impl AxisSender {
         }
     }
 
+    /// One timed pass if none is due, which posts what has changed. A harness
+    /// makes its passes itself.
+    pub(crate) fn look(&self) {
+        if let Self::Queue(queue, _) = self {
+            let _ = queue.channel.send(Sent::Look);
+        }
+    }
+
     /// Whether a poller is there to take what is sent.
     pub(crate) fn is_open(&self) -> bool {
         match self {
@@ -525,8 +538,9 @@ impl Place {
         self.take_in_commands();
         let mut status = self.records().status();
         self.0.requests.set_posts_on(self, &mut status);
-        // A poll's sets are its own.
+        // A poll's sets are its own, and so is its failure.
         status.readbacks.take_sets();
+        status.readbacks.bailed = false;
         status
     }
 
@@ -1138,6 +1152,8 @@ pub(crate) struct Axis {
     /// [`AsynMotor::param_owned_msta_bits`]: bit params the driver owns.
     owned_bits: u32,
     power: Power,
+    /// The axis's newest poll found it moving, whoever asked for the poll.
+    in_motion: bool,
 }
 
 /// C `asynMotorAxis`'s auto-power flags, `wasMovingFlag_`, `disableFlag_`
@@ -1457,6 +1473,7 @@ impl Axis {
             readbacks,
             owned_bits: 0,
             power: Power::Idle,
+            in_motion: false,
         }
     }
 
@@ -1504,8 +1521,8 @@ impl Axis {
     }
 
     /// The status the poller last set, what its polls write into. An
-    /// autonomous poll posts only a status that differs from it, unless
-    /// `status_changed` ([`Self::notify`]).
+    /// autonomous poll posts only a status that differs from it, but for what
+    /// [`Self::notify`] says.
     fn last_status(&self) -> MotorStatus {
         let mut status = self.places[0].records().status();
         // A poll's sets are its own.
@@ -1823,10 +1840,9 @@ impl Axis {
                         // another record's held move with no callback, which
                         // leaves that record's DMOV 0 for good.
                         if let Some((at, record)) = replaced {
-                            let done = MotorStatus {
-                                done: true,
-                                ..self.last_status()
-                            };
+                            // The loop's own word, whatever its last poll left.
+                            let mut done = self.last_status();
+                            (done.done, done.readbacks.bailed) = (true, false);
                             let pulses = self.places[at].records().post_to(record, done);
                             self.pulses.extend(pulses);
                         }
@@ -2063,6 +2079,7 @@ impl Axis {
         // status_ changes only if the two together differ from the last.
         let mut left = failed.status();
         self.take_readbacks(&mut left);
+        left.readbacks.bailed = !failed.bits.raises();
         let last = self.last_status();
         if last != left {
             self.stage(&left);
@@ -2234,6 +2251,7 @@ impl Axis {
             }
             Err(failure) => self.failed_poll_status(failure),
         };
+        self.in_motion = status.moving;
         if let Driver::Task { held, .. } = &self.driver {
             status.done = held.is_none();
         }
@@ -2279,33 +2297,34 @@ impl Axis {
     /// last one delivered — the analogue of C's `statusChanged_` gate, so a
     /// settled, unchanging axis does not re-post DIFF/RDIF every idle period.
     fn poll_and_notify(&mut self, force: bool, polled: &Polled) -> bool {
-        let (status, moving) = match self.poll_result(polled) {
+        let mut quiet = false;
+        let status = match self.poll_result(polled) {
             Ok(mut status) => {
                 self.take_readbacks(&mut status);
-                let moving = status.moving;
-                (status, moving)
+                status
             }
             Err(failed) => {
                 // A driver returning before callParamCallbacks posts nothing,
                 // whatever it left set, and C's poller adds none
                 // (asynMotorController.cpp:658).
-                let quiet = !failed.bits.raises() && !force;
-                let status = self.failed_poll_status(failed);
-                let moving = status.moving;
-                if quiet {
-                    return moving;
-                }
-                (status, moving)
+                quiet = !failed.bits.raises() && !force;
+                self.failed_poll_status(failed)
             }
         };
-        self.notify(status, force);
-        moving
+        self.in_motion = status.moving;
+        if !quiet {
+            self.notify(status, force);
+        }
+        self.in_motion
     }
 
     /// C `asynMotorAxis::callParamCallbacks` with `status` set: posted to
-    /// the records when `force`d or when it changed the last one.
+    /// the records when `force`d or when it changed the last one, or is the
+    /// first one after a failed poll's that raised nothing: a record does not
+    /// take the end of a motion from that.
     fn notify(&mut self, status: MotorStatus, force: bool) {
         let last = self.last_status();
+        let force = force || last.readbacks.bailed;
         if !force && !self.status_changed && !changes_status(&last, &status) {
             // Autonomous idle poll, status unchanged → no record pass (C posts
             // nothing when statusChanged_ stays 0). A *repeated* comms failure
@@ -2415,16 +2434,14 @@ impl MotorPollLoop {
     /// the CreateAxis holds (smarActMCSMotorDriver.cpp:816-819); one that
     /// ran first leaves it unpolled an idle period, and init_controller
     /// writes an autosaved DVAL over position 0 (devMotorAsyn.c:175-176).
-    fn join(&mut self, Joining { join, joined }: Joining) -> bool {
-        let moving = join.place(&mut self.axes).is_some_and(|at| {
+    fn join(&mut self, Joining { join, joined }: Joining) {
+        if let Some(at) = join.place(&mut self.axes) {
             let polled = polled::after(&self.controller_poll);
             let axis = &mut self.axes[at];
-            let moving = axis.poller_poll(&polled, None);
+            axis.poller_poll(&polled, None);
             axis.offer_pulses();
-            moving
-        });
+        }
         let _ = joined.send(());
-        moving
     }
 
     /// The axes added before a pass took the controller lock, C's in its
@@ -2753,9 +2770,6 @@ impl MotorPollLoop {
         drop(startup);
         loop {
             self.send_pulses().await;
-            // Only a poller pass moves `due`: C's motorUpdateStatus_ and
-            // non-move writes run on the port thread, beside the poller's
-            // running event wait.
             let wait = due.map(|at| at.saturating_duration_since(Instant::now()));
             let wake = tokio::select! {
                 biased;
@@ -2792,17 +2806,11 @@ impl MotorPollLoop {
                     due = self.wakeup_pass().await;
                     let _ = joined.send(());
                 }
-                // C's pass that polled a moving axis waits the moving
-                // period next (:686-694).
-                Wake::Join(join) => {
-                    let moving = self.controller_poll.state().periods.moving;
-                    if self.join(*join) && !moving.is_zero() {
-                        let soon = deadline_from_now(moving);
-                        due = Some(due.map_or(soon, |at| at.min(soon)));
-                    }
-                }
+                Wake::Join(join) => self.join(*join),
                 Wake::Look => {}
             }
+            let look = std::mem::take(&mut self.requests.0.lock().look);
+            due = due.or(look.then(Instant::now));
             // A pass that is due runs before the next request, as C's
             // poller, a thread of its own, takes the controller lock
             // between two of the port thread's.
@@ -2811,7 +2819,19 @@ impl MotorPollLoop {
             } else if due.is_some_and(|at| at <= Instant::now()) {
                 due = self.timed_pass().await;
             }
+            due = self.due_in_motion(due);
         }
+    }
+
+    /// When the next pass is due after any poll that found an axis moving, the
+    /// poller's own or one asked for: within the moving period. C's
+    /// motorUpdateStatus_ drops what its poll finds (asynMotorController.cpp:
+    /// 217-221), and an idle period of 0 then never sees the motion end.
+    fn due_in_motion(&self, due: Option<Instant>) -> Option<Instant> {
+        let moving = self.controller_poll.state().periods.moving;
+        let motion = !self.is_motor_task() && self.axes.iter().any(|axis| axis.in_motion);
+        let soon = (motion && !moving.is_zero()).then(|| deadline_from_now(moving));
+        due.into_iter().chain(soon).min()
     }
 }
 
@@ -7052,6 +7072,29 @@ mod tests {
         let posted = poll_loop.axes[0].last_status();
         assert!(posted.home, "{posted:?}");
         assert!(posted.comms_error && posted.problem && posted.done);
+    }
+
+    /// The end is the loop's own word: the record takes it from no poll.
+    #[test]
+    fn a_replaced_model1_move_ends_after_a_poll_that_failed_quietly() {
+        let mut poll_loop = model1_task_on(Arc::new(Mutex::new(Failing {
+            polls: [Err((PollFailure::NONE, Some(at(1.0))))].into(),
+            failure: PollFailure::NONE,
+        })));
+        let (record, _, reads) = bind_accepting(&poll_loop, &Arc::default());
+        send_move(&mut poll_loop);
+        let Driver::Task {
+            held: Some(held), ..
+        } = &mut poll_loop.axes[0].driver
+        else {
+            unreachable!()
+        };
+        held.sender = Some((0, record));
+        now(poll_loop.timed_pass());
+        assert!(poll_loop.axes[0].last_status().readbacks.bailed);
+        send_move(&mut poll_loop);
+        let end = reads.take().pop().flatten().unwrap();
+        assert_eq!((end.done, end.readbacks.bailed), (true, false));
     }
 
     fn send_move(poll_loop: &mut MotorPollLoop) {

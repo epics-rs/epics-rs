@@ -7,7 +7,7 @@
 //!   connection once `tcp_timeout` passes without a byte read.
 //! - **Writer**: writes the frames the socket did not take when they were
 //!   sent. Every sender writes through the `Outbox`, and one that finds
-//!   nothing waiting writes the socket itself. Ends the connection once a
+//!   nobody writing writes the socket itself. Ends the connection once a
 //!   write makes no progress for `tcp_timeout`.
 //! - **Heartbeat**: sends an application `CMD_ECHO` every
 //!   `max(1, min(15, tcp_timeout×3/8))` s (pvxs clientconn.cpp:163-165,494).
@@ -23,6 +23,7 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(13): checked - these run and pass in the exec-backend
 // suite.
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -30,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio::io::AsyncWriteExt;
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
@@ -38,8 +39,9 @@ use tokio::io::AsyncWriteExt;
 // and rustc then suppresses every downstream error in code naming its items.
 // Both uses sit inside `cfg` blocks that the target does not compile, so they
 // name the type by full path.
-use epics_base_rs::runtime::task::timeout;
-use tokio::sync::{mpsc, oneshot};
+use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::task::{Instant, sleep_until, timeout};
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -54,9 +56,11 @@ use super::channel::Binding;
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
 };
+use super::ioid_map::IoidMap;
 use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::CircuitFault;
+use super::turns::{Number, Op, Turns};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
 
@@ -199,6 +203,9 @@ enum ReplyTo {
     Each(VecDeque<oneshot::Sender<Reply>>),
     /// A two-phase PUT's, whose requests share one IOID.
     Stream(mpsc::UnboundedSender<Reply>),
+    /// A link's two-phase PUT's, whose requests go out in their [`Turns`], with
+    /// when the last one but its exec did.
+    InTurn(mpsc::UnboundedSender<Reply>, Option<Instant>),
     /// A warm GET's: the sender of the GET in flight, armed by
     /// [`ServerConn::arm_ioid_reusable`] before each send. Like every slot,
     /// the entry is the sender's only owner, so whatever removes the op's
@@ -225,6 +232,11 @@ impl GprOp {
         } else {
             GprState::Exec
         };
+        if let ReplyTo::InTurn(_, asked) = &mut self.to
+            && self.state != GprState::Exec
+        {
+            *asked = Some(Instant::now());
+        }
     }
 
     /// Take a reply with `subcmd` and a status that is `ok`, or refuse it
@@ -260,7 +272,7 @@ impl GprOp {
     fn recipient(&mut self) -> Option<Recipient> {
         match &mut self.to {
             ReplyTo::Each(q) => q.pop_front().map(Recipient::Once),
-            ReplyTo::Stream(tx) => Some(Recipient::Stream(tx.clone())),
+            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx, _) => Some(Recipient::Stream(tx.clone())),
             ReplyTo::Armed(slot) => slot.take().map(Recipient::Once),
         }
     }
@@ -270,18 +282,20 @@ impl GprOp {
 /// handed the reply once the guard is gone, so the waiter it wakes does not
 /// find the table still locked.
 enum Recipient {
+    /// A caller that waits for this reply: woken behind the updates read
+    /// before it, so what the caller does with it comes after them.
     Once(oneshot::Sender<Reply>),
+    /// An op that takes its replies when it looks for them: there at once,
+    /// with their place, so that it finds every one that was read.
     Stream(mpsc::UnboundedSender<Reply>),
 }
 
 impl Recipient {
-    fn send(self, reply: Reply) {
+    fn send(self, frame: Frame, fence: &Arc<DeliveryFence>) {
         match self {
-            Self::Once(tx) => {
-                let _ = tx.send(reply);
-            }
+            Self::Once(tx) => fence.wake_behind(frame, tx),
             Self::Stream(tx) => {
-                let _ = tx.send(reply);
+                let _ = tx.send(Reply::new(frame, fence.point()));
             }
         }
     }
@@ -295,6 +309,10 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub(super) fn new(frame: Frame, after: FencePoint) -> Self {
+        Self { frame, after }
+    }
+
     /// The frame, ahead of what [`Self::settle`] waits for.
     pub(super) fn frame(&self) -> &Frame {
         &self.frame
@@ -305,6 +323,11 @@ impl Reply {
     pub async fn settle(self) -> Frame {
         self.after.reached().await;
         self.frame
+    }
+
+    /// The frame, and what [`Self::settle`] waits for.
+    pub(super) fn unsettled(self) -> (Frame, FencePoint) {
+        (self.frame, self.after)
     }
 }
 
@@ -338,6 +361,7 @@ pub struct ServerConn {
     /// builder via [`ServerConn::byte_order`] and by the heartbeat task.
     out_order: Arc<AtomicBool>,
     transport: Transport,
+    reactor: epics_base_rs::runtime::task::Reactor,
     /// The routing state the reader shares, and its teardown.
     circuit: Arc<Circuit>,
     last_rx_nanos: Arc<AtomicU64>,
@@ -378,6 +402,11 @@ impl ChanStat {
 
     pub(crate) fn count_tx(&self, len: u64) {
         self.tx.fetch_add(len, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn tx(&self) -> u64 {
+        self.tx.load(Ordering::Relaxed)
     }
 
     pub(crate) fn count_rx(&self, len: u64) {
@@ -429,6 +458,12 @@ impl CircuitWrite for Progress<DynWrite> {
 
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.try_write(buf)?;
+        self.written.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let n = self.inner.try_write_vectored(bufs)?;
         self.written.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -497,12 +532,15 @@ impl WriteSide {
 }
 
 /// A circuit's send side, which every sender writes through: frames reach the
-/// wire in the order their senders take the lock, and none once the circuit
-/// is closed. A sender that finds nothing waiting writes the socket itself,
-/// so a send wakes no other thread, as none wakes in pvxs, whose ops and
-/// socket share one loop (`ConnBase::enqueueTxBody`, `conn.cpp:89-101`); what
-/// the socket does not take at once waits for the writer task, and every
-/// later frame waits behind it.
+/// wire in the order [`Outgoing::append`] takes them, and none once the
+/// circuit is closed. A sender that finds the write half here writes the
+/// socket itself, so a send wakes no other thread, as none wakes in pvxs,
+/// whose ops and socket share one loop (`ConnBase::enqueueTxBody`,
+/// `conn.cpp:89-101`).
+///
+/// Whoever writes has taken the [`Half`] out and holds no lock. A frame
+/// appended meanwhile is left to them: the half comes back only under the
+/// lock that appends, and only if there is nothing to take.
 pub(super) struct Outbox {
     state: Mutex<Outgoing>,
     /// Whether the circuit is up, and whether a frame is taken: one bit, so
@@ -511,84 +549,158 @@ pub(super) struct Outbox {
     open: Arc<AtomicBool>,
     /// Ends the circuit's tasks; cancelled only by [`Self::shut`].
     ended: CancellationToken,
-    /// Wakes the writer task for frames a sender left waiting.
+    /// Wakes the writer task for a half left [`Place::Task`].
     kick: tokio::sync::Notify,
     bytes_tx: Arc<AtomicU64>,
 }
 
 struct Outgoing {
-    /// Taken only by [`Outbox::retire`], which shuts the outbox with it.
-    writer: Option<Box<dyn CircuitWrite>>,
-    queue: Queue,
-    /// Frames sent while the reader routes one read; see [`Outbox::hold`].
-    held: Option<Vec<Vec<u8>>>,
+    half: Place,
+    /// Appended, and not yet taken by who writes.
+    waiting: VecDeque<Vec<u8>>,
+    /// How many frames were taken before those.
+    taken: u64,
+    /// The [`Held`] that stand: nobody takes what waits.
+    held: usize,
 }
 
-/// What became of a frame put to an [`Outgoing`].
-enum Put {
-    /// On the wire, or waiting behind frames already waiting.
-    Sent,
-    /// The first to wait: the writer task must be woken for it.
-    Wake,
-    /// The write failed: the outbox must be shut.
-    Failed,
+/// Where the write half is.
+enum Place {
+    /// Here, and nobody writes.
+    Idle(Half),
+    /// The writer task's, which waits for the socket or is woken for it.
+    Task(Half),
+    /// With who writes, or gone with the circuit.
+    Out,
 }
 
-impl Outgoing {
-    /// Puts `frame` to an open outbox.
-    fn put(&mut self, frame: Vec<u8>, bytes_tx: &AtomicU64) -> Put {
-        if let Some(held) = &mut self.held {
-            held.push(frame);
-            return Put::Sent;
+/// The write half, and the frames taken to be written with it.
+struct Half {
+    writer: Box<dyn CircuitWrite>,
+    /// The first from byte `head`.
+    frames: VecDeque<Vec<u8>>,
+    head: usize,
+    /// How many frames were written before those.
+    written: u64,
+}
+
+impl Half {
+    /// Writes what the socket takes at once of `frames`.
+    fn try_write(&mut self, bytes_tx: &AtomicU64) -> std::io::Result<()> {
+        let n = match &self.frames {
+            one if one.len() == 1 => self.writer.try_write(&one[0][self.head..])?,
+            all => (self.writer).try_write_vectored(&front_slices(all, self.head))?,
+        };
+        if n == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        let writer = match (&mut self.queue, self.writer.as_mut()) {
-            (Queue::Draining { frames, .. }, _) => {
-                frames.push_back(frame);
-                return Put::Sent;
+        self.advance(n, bytes_tx);
+        Ok(())
+    }
+
+    /// Writes some of `frames`, or, with none left, flushes.
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        bytes_tx: &AtomicU64,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let writer = std::pin::Pin::new(&mut *self.writer);
+        if self.frames.is_empty() {
+            return writer.poll_flush(cx);
+        }
+        let slices = front_slices(&self.frames, self.head);
+        let n = std::task::ready!(writer.poll_write_vectored(cx, &slices))?;
+        if n == 0 {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+        }
+        self.advance(n, bytes_tx);
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    /// Takes the next `n` bytes, which are written, off `frames`.
+    fn advance(&mut self, mut n: usize, bytes_tx: &AtomicU64) {
+        bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
+        while let Some(front) = self.frames.front() {
+            let left = front.len() - self.head;
+            if n < left {
+                self.head += n;
+                return;
             }
-            (Queue::Idle, Some(writer)) => writer,
-            (Queue::Idle, None) => return Put::Failed,
-        };
-        let head = match writer.try_write(&frame) {
-            Ok(n) => {
-                bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
-                if n == frame.len() {
-                    return Put::Sent;
-                }
-                n
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-            Err(_) => return Put::Failed,
-        };
-        self.queue = Queue::Draining {
-            frames: VecDeque::from([frame]),
-            head,
-        };
-        Put::Wake
+            n -= left;
+            self.head = 0;
+            self.frames.pop_front();
+            self.written += 1;
+        }
+    }
+
+    /// Whether any byte of the frame `number` is written.
+    fn wrote_of(&self, number: u64) -> bool {
+        self.written + u64::from(self.head > 0) > number
     }
 }
 
-enum Queue {
-    /// Nothing waits: a sender writes itself.
-    Idle,
-    /// The writer task owns the next write: `frames`, the first from byte
-    /// `head`, and then a flush.
-    Draining {
-        frames: VecDeque<Vec<u8>>,
-        head: usize,
-    },
+impl Outgoing {
+    /// Appends `frame`, and gives its number among all of the circuit.
+    fn append(&mut self, frame: Vec<u8>) -> u64 {
+        let number = self.taken + self.waiting.len() as u64;
+        self.waiting.push_back(frame);
+        number
+    }
+
+    /// The half, if it lies here for a sender, or for the writer task.
+    fn take_half(&mut self, for_task: bool) -> Option<Half> {
+        match std::mem::replace(&mut self.half, Place::Out) {
+            Place::Idle(half) if !for_task => Some(half),
+            Place::Task(half) if for_task => Some(half),
+            other => {
+                self.half = other;
+                None
+            }
+        }
+    }
+
+    /// Moves what waits to `half`: whether that has anything to write.
+    fn take_waiting(&mut self, half: &mut Half) -> bool {
+        if self.held == 0 {
+            self.taken += self.waiting.len() as u64;
+            if half.frames.is_empty() {
+                std::mem::swap(&mut half.frames, &mut self.waiting);
+            } else {
+                half.frames.append(&mut self.waiting);
+            }
+        }
+        !half.frames.is_empty()
+    }
 }
 
 /// At most this many frames go into one vectored write.
 const DRAIN_SLICES: usize = 64;
 
+/// At most this many writes a sender makes in a row, what others left it
+/// included: then the writer task goes on.
+const SENDER_WRITES: usize = 16;
+
+/// The first of `frames`, from byte `head`, for one vectored write.
+fn front_slices(frames: &VecDeque<Vec<u8>>, head: usize) -> Vec<std::io::IoSlice<'_>> {
+    let slices = frames.iter().take(DRAIN_SLICES).enumerate();
+    slices
+        .map(|(i, f)| std::io::IoSlice::new(if i == 0 { &f[head..] } else { f }))
+        .collect()
+}
+
 impl Outbox {
     fn new(writer: Box<dyn CircuitWrite>, bytes_tx: Arc<AtomicU64>) -> Self {
         Self {
             state: Mutex::new(Outgoing {
-                writer: Some(writer),
-                queue: Queue::Idle,
-                held: None,
+                half: Place::Idle(Half {
+                    writer,
+                    frames: VecDeque::new(),
+                    head: 0,
+                    written: 0,
+                }),
+                waiting: VecDeque::new(),
+                taken: 0,
+                held: 0,
             }),
             open: Arc::new(AtomicBool::new(true)),
             ended: CancellationToken::new(),
@@ -597,137 +709,242 @@ impl Outbox {
         }
     }
 
-    /// Sends `frame` behind every frame sent before it, written here if none
-    /// waits. False once the circuit is closed.
-    fn send(&self, frame: Vec<u8>) -> bool {
-        let mut out = self.state.lock();
-        if !self.is_open() {
-            return false;
-        }
-        match out.put(frame, &self.bytes_tx) {
-            Put::Sent => true,
-            Put::Wake => {
-                drop(out);
-                self.kick.notify_one();
-                true
-            }
-            Put::Failed => {
-                self.shut(out);
-                false
-            }
-        }
-    }
-
     fn is_open(&self) -> bool {
         self.open.load(Ordering::SeqCst)
+    }
+
+    /// Writes what waits, unless somebody writes already or a read holds it.
+    /// False if the frame `number` was dropped with nothing of it on the wire;
+    /// true of one left to who writes, whatever becomes of their write.
+    fn write_out<'a>(&'a self, mut out: MutexGuard<'a, Outgoing>, number: u64) -> bool {
+        if !self.is_open() {
+            return out.taken > number;
+        }
+        if out.held > 0 || out.waiting.is_empty() {
+            return true;
+        }
+        let Some(half) = out.take_half(false) else {
+            return true;
+        };
+        let mut writing = Writing::new(self, half);
+        for _ in 0..SENDER_WRITES {
+            if !out.take_waiting(writing.half()) {
+                break;
+            }
+            drop(out);
+            let wrote = writing.half().try_write(&self.bytes_tx);
+            let full = match wrote {
+                Ok(()) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+                Err(_) => return writing.half().wrote_of(number),
+            };
+            out = self.state.lock();
+            if !self.is_open() {
+                drop(out);
+                return writing.half().wrote_of(number);
+            }
+            if full {
+                break;
+            }
+        }
+        if out.take_waiting(writing.half()) {
+            writing.put_back(out, Place::Task);
+            self.kick.notify_one();
+        } else {
+            writing.put_back(out, Place::Idle);
+        }
+        true
     }
 
     /// Holds every frame sent until [`Held::release`], so what routing one
     /// read sends goes out once the read is routed or, should routing it end
     /// the circuit, never: pvxs's output waits in the bufferevent while
-    /// `bevRead` routes, and goes with it (clientconn.cpp:183-184). Frames
-    /// held and not released go with [`Self::close`].
+    /// `bevRead` routes, and goes with it (clientconn.cpp:183-184).
     fn hold(&self) -> Held<'_> {
-        self.state.lock().held.get_or_insert_with(Vec::new);
+        self.state.lock().held += 1;
         Held(self)
     }
 
-    fn release(&self) {
-        let mut out = self.state.lock();
-        let Some(frames) = out.held.take() else {
-            return;
-        };
-        let mut wake = false;
-        for frame in frames {
-            match out.put(frame, &self.bytes_tx) {
-                Put::Sent => {}
-                Put::Wake => wake = true,
-                Put::Failed => return self.shut(out),
-            }
-        }
-        drop(out);
-        if wake {
-            self.kick.notify_one();
+    /// For frames that go out as the guard drops.
+    fn gather(&self) -> Gathered<'_> {
+        Gathered {
+            outbox: self,
+            first: Cell::new(None),
         }
     }
 
     /// Writes what waits, then flushes: ready once nothing waits, or with
     /// the error that ends the circuit.
     fn poll_drain(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        use std::task::{Poll, ready};
+        use std::task::Poll;
         let mut out = self.state.lock();
         if !self.is_open() {
             return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
-        let Outgoing { writer, queue, .. } = &mut *out;
+        let Some(half) = out.take_half(true) else {
+            return Poll::Ready(Ok(()));
+        };
+        let mut writing = Writing::new(self, half);
         loop {
-            let (Queue::Draining { frames, head }, Some(writer)) = (&mut *queue, writer.as_mut())
-            else {
-                return Poll::Ready(Ok(()));
-            };
-            if frames.is_empty() {
-                ready!(std::pin::Pin::new(&mut **writer).poll_flush(cx))?;
-                *queue = Queue::Idle;
-                return Poll::Ready(Ok(()));
+            let flushes = !out.take_waiting(writing.half());
+            drop(out);
+            let wrote = writing.half().poll_write(cx, &self.bytes_tx)?;
+            out = self.state.lock();
+            if !self.is_open() {
+                drop(out);
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
             }
-            let slices: Vec<std::io::IoSlice<'_>> = frames
-                .iter()
-                .take(DRAIN_SLICES)
-                .enumerate()
-                .map(|(i, f)| std::io::IoSlice::new(if i == 0 { &f[*head..] } else { f }))
-                .collect();
-            let mut n = ready!(std::pin::Pin::new(&mut **writer).poll_write_vectored(cx, &slices))?;
-            if n == 0 {
-                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            if wrote.is_pending() {
+                writing.put_back(out, Place::Task);
+                return Poll::Pending;
             }
-            self.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
-            while let Some(front) = frames.front() {
-                let left = front.len() - *head;
-                if n < left {
-                    *head += n;
-                    break;
-                }
-                n -= left;
-                *head = 0;
-                frames.pop_front();
+            if flushes && !out.take_waiting(writing.half()) {
+                writing.put_back(out, Place::Idle);
+                return Poll::Ready(Ok(()));
             }
         }
     }
 
-    /// Ends the circuit: what waits is dropped, nothing more goes out, and
-    /// its tasks end.
+    /// Ends the circuit: what waits is dropped, nothing more goes out but
+    /// what a write under way has in hand, and its tasks end.
     fn close(&self) {
         self.shut(self.state.lock());
     }
 
     /// [`Self::close`], handing over the write half, whose drop shuts the
-    /// socket.
-    fn retire(&self) -> Option<Box<dyn CircuitWrite>> {
+    /// socket. None if somebody writes, who drops it then.
+    fn retire(&self) -> Option<Half> {
         let mut out = self.state.lock();
-        let writer = out.writer.take();
+        let half = std::mem::replace(&mut out.half, Place::Out);
         self.shut(out);
-        writer
+        match half {
+            Place::Idle(half) | Place::Task(half) => Some(half),
+            Place::Out => None,
+        }
     }
 
     /// The one way a circuit goes down. What its channels and ops hold on it
     /// ends with its reader, in [`Circuit::end`], which a sender cannot run:
     /// it may be the reader, routing.
     fn shut(&self, mut out: MutexGuard<'_, Outgoing>) {
-        out.queue = Queue::Idle;
-        out.held = None;
+        out.waiting.clear();
         self.open.store(false, Ordering::SeqCst);
         drop(out);
         self.ended.cancel();
     }
 }
 
-/// An [`Outbox::hold`], which only its release ends.
+/// The right to write: the [`Half`], out of its [`Outbox`]. Dropped before it
+/// is put back, by a failed write, a closed circuit or a panic, it closes the
+/// circuit and shuts the socket.
+struct Writing<'a> {
+    outbox: &'a Outbox,
+    half: Option<Half>,
+}
+
+impl<'a> Writing<'a> {
+    fn new(outbox: &'a Outbox, half: Half) -> Self {
+        Self {
+            outbox,
+            half: Some(half),
+        }
+    }
+
+    fn half(&mut self) -> &mut Half {
+        self.half.as_mut().expect("it goes only with the guard")
+    }
+
+    /// Ends the writing: at [`Place::Idle`] only with nothing left to take.
+    fn put_back(mut self, mut out: MutexGuard<'_, Outgoing>, at: fn(Half) -> Place) {
+        if let Some(half) = self.half.take() {
+            out.half = at(half);
+        }
+    }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if let Some(half) = self.half.take() {
+            self.outbox.close();
+            drop(half);
+        }
+    }
+}
+
+/// An [`Outbox::hold`]. Dropped without its release it closes the circuit, so
+/// no way out of the routing leaves one that sends nothing.
 #[must_use = "held frames go out only on release"]
 struct Held<'a>(&'a Outbox);
 
 impl Held<'_> {
     fn release(self) {
-        self.0.release();
+        let mut out = self.0.state.lock();
+        out.held -= 1;
+        self.0.write_out(out, 0);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// What sends frames on a circuit: its [`Outbox`] at once, a [`Gathered`]
+/// later.
+trait Sends {
+    /// Sends `frame` behind every frame sent before it. False if nothing of
+    /// it went out, or will: the circuit is closed, or closed over it.
+    fn send(&self, frame: Vec<u8>) -> bool;
+}
+
+impl Sends for Outbox {
+    /// Written here if nobody writes.
+    fn send(&self, frame: Vec<u8>) -> bool {
+        let mut out = self.state.lock();
+        if !self.is_open() {
+            return false;
+        }
+        let number = out.append(frame);
+        self.write_out(out, number)
+    }
+}
+
+/// An [`Outbox::gather`]: what is sent through it has its place in the order
+/// at once and goes out as it drops, by whatever way out, or with a frame
+/// another sends before.
+#[must_use = "the frames go out as it drops"]
+struct Gathered<'a> {
+    outbox: &'a Outbox,
+    /// The number of the first frame sent since the last [`Self::write`].
+    first: Cell<Option<u64>>,
+}
+
+impl Sends for Gathered<'_> {
+    fn send(&self, frame: Vec<u8>) -> bool {
+        let mut out = self.outbox.state.lock();
+        if !self.outbox.is_open() {
+            return false;
+        }
+        let number = out.append(frame);
+        self.first.set(self.first.get().or(Some(number)));
+        true
+    }
+}
+
+impl Gathered<'_> {
+    /// Writes what was sent, and answers for its first frame as
+    /// [`Outbox::write_out`] does.
+    fn write(&self) -> bool {
+        (self.first.take())
+            .is_none_or(|first| self.outbox.write_out(self.outbox.state.lock(), first))
+    }
+}
+
+impl Drop for Gathered<'_> {
+    fn drop(&mut self) {
+        self.write();
     }
 }
 
@@ -1247,6 +1464,12 @@ async fn tls_over(
 }
 
 impl ServerConn {
+    /// The updates and replies of this circuit in the order they were read.
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> &Arc<DeliveryFence> {
+        &self.circuit.fence
+    }
+
     /// Open a plain TCP connection, run the handshake, and start
     /// background tasks.
     pub async fn connect(
@@ -1270,21 +1493,23 @@ impl ServerConn {
     ) -> PvaResult<Arc<Self>> {
         let dialed = dial_circuit(target, None, conn.tcp_timeout, &liveness_clock).await?;
         let login = Arc::new(Login::own(user, host));
-        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn, Arc::default()).await
     }
 
-    /// Opens the connection `tls` asks for; see [`dial_circuit`].
+    /// Opens the connection `tls` asks for, its order kept on `line`; see
+    /// [`dial_circuit`].
     pub(super) async fn connect_with(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
         tls: Option<Arc<crate::auth::TlsClientConfig>>,
         login: Arc<Login>,
         conn: ConnConfig,
+        line: Arc<Line>,
     ) -> PvaResult<Arc<Self>> {
         let clock = LivenessClock::System;
         let connected = async {
             let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
-            Self::run_handshake_and_spawn(reactor, target, dialed, login.clone(), conn).await
+            Self::run_handshake_and_spawn(reactor, target, dialed, login.clone(), conn, line).await
         };
         connected.await.map_err(|e| login.dial_error(e))
     }
@@ -1326,6 +1551,7 @@ impl ServerConn {
             Dialed::plain(reader, writer, &LivenessClock::System),
             Arc::new(Login::own(user, host)),
             conn,
+            Arc::default(),
         )
         .await
     }
@@ -1347,7 +1573,7 @@ impl ServerConn {
         let clock = LivenessClock::System;
         let dialed = dial_tls(target, server_name, &tls, conn.tcp_timeout, &clock).await?;
         let login = Arc::new(Login::own(user, host));
-        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn, Arc::default()).await
     }
 
     /// Internal: takes already-split read/write halves, runs the handshake,
@@ -1359,6 +1585,7 @@ impl ServerConn {
         dialed: Dialed,
         login: Arc<Login>,
         conn: ConnConfig,
+        line: Arc<Line>,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
             tcp_timeout,
@@ -1425,13 +1652,12 @@ impl ServerConn {
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let outbox = Arc::new(Outbox::new(writer_owned, bytes_tx.clone()));
-        let by_ioid: Arc<DashMap<u32, IoidSlot>> = Arc::new(DashMap::new());
+        let by_ioid: Arc<IoidMap<IoidSlot>> = Arc::default();
         let by_cid: Arc<DashMap<u32, CidWaiter>> = Arc::new(DashMap::new());
         let by_sid_close: Arc<DashMap<u32, CloseEntry>> = Arc::new(DashMap::new());
         let ioid_to_sid: Arc<IoidBindings> = Arc::default();
-        let ioid_to_cmd: Arc<DashMap<u32, u8>> = Arc::new(DashMap::new());
-        let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
-            Arc::new(DashMap::new());
+        let ioid_to_cmd: Arc<IoidMap<u8>> = Arc::default();
+        let op_introspection: Arc<IoidMap<crate::pvdata::FieldDesc>> = Arc::default();
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let route_gate = Arc::new(Mutex::new(()));
 
@@ -1483,9 +1709,11 @@ impl ServerConn {
             op_introspection,
             chan_stats,
             retired: Mutex::default(),
+            line,
             unreadable: OnceLock::new(),
             fence: DeliveryFence::new(),
         });
+        let _ = shared.line.circuit.set(Arc::downgrade(&shared));
         let circuit = ReaderCircuit(Arc::clone(&shared));
         let last_rx_reader = last_rx_nanos.clone();
         let reader_clock = liveness_clock.clone();
@@ -1671,6 +1899,7 @@ impl ServerConn {
             id: CircuitId::next(),
             out_order,
             transport,
+            reactor: reactor.clone(),
             circuit: shared,
             last_rx_nanos,
             liveness_clock,
@@ -1688,15 +1917,14 @@ impl ServerConn {
         self.circuit.outbox.is_open()
     }
 
-    /// What [`Self::is_alive`] reads, for a holder that must not keep the
-    /// circuit open: the last owner's drop closes it.
-    /// Why the circuit's reader could not read the reply the op on `ioid`
-    /// waited for, if it ended the circuit over it.
-    pub(super) fn unreadable_reply(&self, ioid: u32) -> Option<CircuitFault> {
-        let (of, why) = self.circuit.unreadable.get()?;
-        (*of == ioid).then(|| CircuitFault(why.clone()))
+    /// What its ops ask of its replies, for one that must neither keep the
+    /// circuit open nor, dropping it, end it.
+    pub(super) fn circuit(&self) -> &Arc<Circuit> {
+        &self.circuit
     }
 
+    /// What [`Self::is_alive`] reads, for a holder that must not keep the
+    /// circuit open: the last owner's drop closes it.
     pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
         self.circuit.outbox.open.clone()
     }
@@ -1792,11 +2020,7 @@ impl ServerConn {
     /// caller a protocol error. `requeue_on_disconnect` acts on the variant:
     /// a refused frame never left, so the operation re-searches.
     pub fn send_sync(&self, frame: Vec<u8>) -> PvaResult<()> {
-        if self.circuit.outbox.send(frame) {
-            Ok(())
-        } else {
-            Err(PvaError::Disconnected)
-        }
+        unless_refused(self.circuit.outbox.send(frame))
     }
 
     /// Async wrapper around [`Self::send_sync`] for backward compatibility.
@@ -1815,53 +2039,122 @@ impl ServerConn {
     /// is [`PvaError::Disconnected`]: its channel ended, and the op runs
     /// again on the channel's next binding.
     pub fn send_for_channel_sync(&self, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
-        self.while_sid_live(sid, |chan| {
-            let len = frame.len() as u64;
-            self.note_request(&frame);
-            self.send_sync(frame)?;
-            chan.count_tx(len);
-            Ok(())
-        })
-    }
-
-    /// Sets the state of the [`GprOp`] `frame` is a request of, before the
-    /// frame is queued, so its reply cannot be routed first.
-    fn note_request(&self, frame: &[u8]) {
-        let Some((cmd, ioid, subcmd)) = request_ioid(frame) else {
-            return;
-        };
-        let expected = self.circuit.ioid_to_cmd.get(&ioid).map(|c| *c);
-        if expected == Some(cmd)
-            && let Some(mut slot) = self.circuit.by_ioid.get_mut(&ioid)
-            && let IoidSlot::Gpr(op) = slot.value_mut()
-        {
-            op.requested(cmd, subcmd);
-        }
+        self.circuit
+            .send_for_channel(&*self.circuit.outbox, sid, frame)
     }
 
     /// [`Self::send_for_channel_sync`] for a frame about the op on `ioid`,
     /// which is not queued once the server holds no such op.
     pub(crate) fn send_for_op(&self, ioid: u32, frame: Vec<u8>) -> bool {
-        self.circuit
-            .ioid_to_sid
-            .sid_of(ioid)
-            .is_some_and(|sid| self.send_for_channel_sync(sid, frame).is_ok())
+        self.circuit.send_for_op(ioid, frame)
     }
 
-    /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
-    /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
-    /// is queued only in here or by [`shut_sid_gate`]: the entry is held
-    /// across `send`, so a frame goes out ahead of the SID's DESTROY_CHANNEL
-    /// or, that queued, not at all.
-    fn while_sid_live(
+    /// Queues `frame`, the next request of the link put on `ioid`, in its
+    /// turn: `true` while an open place holds it back, which its op sees to
+    /// until `due` ([`Self::pass_turns`]). Without `due` it goes at once, and
+    /// the place stays. An op [`Self::end_in_turn`] ended sends no more: the
+    /// server would open it again, for nobody to end.
+    pub(crate) fn send_in_turn(
         &self,
         sid: u32,
-        send: impl FnOnce(&ChanStat) -> PvaResult<()>,
-    ) -> PvaResult<()> {
-        let Some(chan) = self.circuit.chan_stats.get(&sid) else {
+        ioid: u32,
+        frame: Vec<u8>,
+        due: Option<Instant>,
+    ) -> PvaResult<bool> {
+        let mut turns = self.circuit.turns().ok_or(PvaError::Disconnected)?;
+        if !turns.has_place(ioid) && self.circuit.ioid_to_sid.sid_of(ioid) != Some(sid) {
             return Err(PvaError::Disconnected);
+        }
+        let now = match due {
+            Some(due) => turns.fill(Op { ioid, sid }, frame, due),
+            None => Some(frame),
         };
-        send(&chan)
+        let Some(frame) = now else {
+            return Ok(true);
+        };
+        let sent = self.circuit.send_for_channel(&turns.sent, sid, frame);
+        self.circuit.send_made(&mut turns);
+        let written = turns.write();
+        sent.and(written).map(|()| false)
+    }
+
+    /// Sends what waits up to the request on `ioid`, past the places still
+    /// open ahead of it. The ops of those send as they make their requests.
+    pub(crate) fn pass_turns(&self, ioid: u32) {
+        self.circuit.pass_turns(ioid);
+    }
+
+    /// Opens a place behind all others for the link put on `ioid`.
+    pub(crate) fn open_last(&self, ioid: u32) {
+        self.circuit.open_turn(ioid, None, true);
+    }
+
+    /// Gives back the open place of the link put on `ioid`.
+    pub(crate) fn leave_turn(&self, ioid: u32) {
+        if let Some(mut turns) = self.circuit.turns() {
+            self.circuit.drop_turns(&mut turns, &[ioid]);
+        }
+    }
+
+    /// Ends the link put on `ioid` by `end`, or, while its request waits its
+    /// turn, right behind that request, which the circuit then sees to.
+    pub(crate) fn end_in_turn(&self, ioid: u32, end: OpEnd) {
+        let Some(mut turns) = self.circuit.turns() else {
+            return self.end_op(ioid, end);
+        };
+        if let Some((sid, made)) = turns.waiting(ioid) {
+            if made.destroy.is_none() {
+                made.destroy = Some(self.destroy_request(sid, ioid));
+                let (circuit, due) = (Arc::clone(&self.circuit), made.due);
+                drop(turns);
+                self.reactor.spawn(async move {
+                    tokio::select! {
+                        _ = circuit.outbox.ended.cancelled() => {}
+                        () = sleep_until(due) => circuit.pass_turns(ioid),
+                    }
+                });
+            }
+            return;
+        }
+        turns.remove(ioid);
+        self.end_op_through(&turns.sent, ioid, end);
+        self.circuit.send_made(&mut turns);
+    }
+
+    /// Queues `frame`, the CREATE_CHANNEL whose place is at `number`, as
+    /// [`Self::send_in_turn`] does an op's request.
+    pub(super) fn create_in_turn(
+        &self,
+        number: Number,
+        frame: Vec<u8>,
+        due: Instant,
+    ) -> PvaResult<bool> {
+        let mut turns = self.circuit.turns().ok_or(PvaError::Disconnected)?;
+        let Some(frame) = turns.fill_at(number, frame, due) else {
+            return Ok(true);
+        };
+        let sent = unless_refused(turns.sent.send(frame));
+        self.circuit.send_made(&mut turns);
+        let written = turns.write();
+        sent.and(written).map(|()| false)
+    }
+
+    /// As [`Self::pass_turns`], for the CREATE_CHANNEL at `number`.
+    pub(super) fn pass_create(&self, number: Number) {
+        if let Some(mut turns) = self.circuit.turns() {
+            turns.pass_at(number);
+            self.circuit.send_made(&mut turns);
+        }
+    }
+
+    /// How many requests have a place in its line.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> usize {
+        self.line().places().len()
+    }
+
+    pub(super) fn line(&self) -> &Arc<Line> {
+        &self.circuit.line
     }
 
     /// Adds `frame`'s wire length to channel `sid`'s receive counter. Called
@@ -1870,9 +2163,7 @@ impl ServerConn {
     /// clientmon.cpp:608, clientintrospect.cpp:151), so one that faults the
     /// circuit never counts.
     pub(crate) fn count_chan_rx(&self, sid: u32, frame: &Frame) {
-        if let Some(s) = self.circuit.chan_stats.get(&sid) {
-            s.count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
-        }
+        self.circuit.count_chan_rx(sid, frame);
     }
 
     /// Async wrapper around [`Self::send_for_channel_sync`].
@@ -2008,6 +2299,55 @@ impl ServerConn {
         (ioid, rx)
     }
 
+    /// [`Self::register_ioid_stream`] for a link's put, the place of its
+    /// first request opened: at `number` if it has one, else behind all.
+    pub(crate) fn register_ioid_in_turn(
+        &self,
+        sid: u32,
+        expected_cmd: u8,
+        number: Option<Number>,
+    ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
+        self.circuit.open_turn(ioid, number, false);
+        (ioid, rx)
+    }
+
+    fn claim_in_turn(&self, sid: u32, expected_cmd: u8) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ioid = self.claim_ioid(
+            sid,
+            expected_cmd,
+            IoidSlot::Gpr(GprOp::new(false, ReplyTo::InTurn(tx, None))),
+        );
+        (ioid, rx)
+    }
+
+    /// [`Self::register_ioid_in_turn`] in the open place of `from`. If the
+    /// channel ended meanwhile, that stays with `from`, which gives it back.
+    pub(crate) fn register_ioid_in_place_of(
+        &self,
+        from: u32,
+        sid: u32,
+        expected_cmd: u8,
+    ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
+        self.circuit.hand_turn_over(from, ioid);
+        (ioid, rx)
+    }
+
+    /// When the INIT or readback request of the link put on `ioid` went out,
+    /// while that has no answer.
+    pub(super) fn asked(&self, ioid: u32) -> Option<Instant> {
+        match self.circuit.by_ioid.get(&ioid)?.value() {
+            IoidSlot::Gpr(GprOp {
+                state: GprState::Creating | GprState::GetOPut,
+                to: ReplyTo::InTurn(_, asked),
+                ..
+            }) => *asked,
+            _ => None,
+        }
+    }
+
     /// Register the bounded backlog for one MONITOR ioid.
     ///
     /// `limit` is the subscription's negotiated `queueSize` (pvxs's
@@ -2069,26 +2409,31 @@ impl ServerConn {
     }
 
     pub fn unregister_ioid(&self, ioid: u32) {
-        self.take_binding(ioid);
-        self.circuit.forget_ioid(ioid);
+        self.end_op(ioid, OpEnd::Forget);
     }
 
-    /// End the op on `ioid` on the server's last reply: forget it, and send
-    /// the DESTROY_REQUEST counted in its channel's tx, as pvxs
-    /// `GPROp::sendReply` does in `Done` (`clientget.cpp:331-349`).
-    pub(crate) fn finish_op(&self, ioid: u32) {
-        if let Some(sid) = self.take_binding(ioid) {
-            let _ = self.send_for_channel_sync(sid, self.destroy_request(sid, ioid));
-        }
-        self.circuit.forget_ioid(ioid);
-    }
-
-    /// End the op on `ioid` any other way: forget it, and send the
-    /// DESTROY_REQUEST left out of its channel's tx, as pvxs `_cancel` does
-    /// (`clientget.cpp:198-209`). Non-blocking, for a `Drop`.
+    /// [`OpEnd::Cancel`]. Non-blocking, for a `Drop`.
     pub(crate) fn cancel_op(&self, ioid: u32) {
-        if let Some(sid) = self.take_binding(ioid) {
-            let _ = self.while_sid_live(sid, |_| self.send_sync(self.destroy_request(sid, ioid)));
+        self.end_op(ioid, OpEnd::Cancel);
+    }
+
+    /// Ends the op on `ioid` by `end`, and forgets it.
+    pub(crate) fn end_op(&self, ioid: u32, end: OpEnd) {
+        self.end_op_through(&*self.circuit.outbox, ioid, end);
+    }
+
+    fn end_op_through(&self, to: &impl Sends, ioid: u32, end: OpEnd) {
+        let destroy_request = |sid| self.destroy_request(sid, ioid);
+        match end {
+            OpEnd::Cancel => return self.circuit.cancel_op(to, ioid, destroy_request),
+            OpEnd::Finish => {
+                if let Some(sid) = self.take_binding(ioid) {
+                    let _ = (self.circuit).send_for_channel(to, sid, destroy_request(sid));
+                }
+            }
+            OpEnd::Forget => {
+                self.take_binding(ioid);
+            }
         }
         self.circuit.forget_ioid(ioid);
     }
@@ -2129,7 +2474,7 @@ impl ServerConn {
         end_sid(
             taken,
             codec.build_destroy_channel(sid, cid),
-            |frame| self.try_send(frame),
+            |to, frame| to.send(frame),
             &self.circuit,
         );
     }
@@ -2364,10 +2709,169 @@ fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
     }
 }
 
+/// The order a circuit's link puts go out in. It is there before the circuit
+/// is, for the CREATE_CHANNELs that wait for the dial.
+pub(super) struct Line {
+    /// The places of the next requests, none once the circuit has ended.
+    /// Taken ahead of every table of the circuit, and never held across an
+    /// encode.
+    turns: Mutex<Option<Turns>>,
+    /// Unset until the circuit is up.
+    circuit: OnceLock<std::sync::Weak<Circuit>>,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            turns: Mutex::new(Some(Turns::default())),
+            circuit: OnceLock::new(),
+        }
+    }
+}
+
+impl Line {
+    /// The one way to the places. None once [`Circuit::end`] took them: what
+    /// it wakes is what waited until then, and nothing would wake a request
+    /// that began to wait after.
+    fn turns(&self) -> Option<MappedMutexGuard<'_, Turns>> {
+        MutexGuard::try_map(self.turns.lock(), Option::as_mut).ok()
+    }
+
+    /// Opens a place at `number` for a request that has no op.
+    pub(super) fn open(&self, number: Number, second: bool) {
+        if let Some(mut turns) = self.turns() {
+            turns.open_at(number, second);
+        }
+    }
+
+    /// See [`Turns::creates`].
+    pub(super) fn creates(&self, from: Option<Number>, to: Option<Number>) {
+        self.change(|turns| turns.creates(from, to));
+    }
+
+    /// See [`Turns::created`].
+    pub(super) fn created(&self, oldest: Number) {
+        self.change(|turns| turns.created(oldest));
+    }
+
+    /// See [`Turns::creating_for`].
+    pub(super) fn creating_for(&self) -> Duration {
+        self.turns()
+            .map_or(Duration::ZERO, |turns| turns.creating_for())
+    }
+
+    /// Closes the place [`Self::open`] opened, if no request took it.
+    pub(super) fn give_back(&self, number: Number) {
+        self.change(|turns| {
+            turns.give_back(number);
+        });
+    }
+
+    /// See [`Turns::is_behind`].
+    pub(super) fn is_behind(
+        &self,
+        ioid: u32,
+        number: Number,
+        first: Option<u32>,
+        gone: &Arc<Notify>,
+    ) -> bool {
+        (self.turns()).is_some_and(|mut turns| turns.is_behind(ioid, number, first, gone))
+    }
+
+    /// See [`Turns::keep_behind`].
+    pub(super) fn keep_behind(&self, first: u32, second: u32) {
+        self.change(|turns| turns.keep_behind(first, second));
+    }
+
+    /// See [`Turns::renumber`].
+    pub(super) fn renumber(&self, from: Number, to: Number) {
+        self.change(|turns| turns.renumber(from, to));
+    }
+
+    #[cfg(test)]
+    pub(super) fn take(&self, op: Op, number: Number) {
+        self.change(|turns| turns.claim(op, number));
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Turns)) {
+        let Some(circuit) = self.circuit.get().and_then(std::sync::Weak::upgrade) else {
+            if let Some(mut turns) = self.turns() {
+                change(&mut turns);
+            }
+            return;
+        };
+        if let Some(mut turns) = circuit.turns() {
+            change(&mut turns);
+            circuit.send_made(&mut turns);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn awaits_create(&self, number: Number) -> bool {
+        self.turns()
+            .is_some_and(|turns| turns.awaits_create(number))
+    }
+
+    #[cfg(test)]
+    pub(super) fn places(&self) -> Vec<Number> {
+        self.turns().map_or(Vec::new(), |turns| turns.numbers())
+    }
+}
+
+/// The places of a circuit, locked for who sends by them. What they send
+/// meanwhile goes out as this drops, the places unlocked by then.
+struct InTurn<'a> {
+    // In this order: they drop as they stand.
+    turns: MappedMutexGuard<'a, Turns>,
+    sent: Gathered<'a>,
+}
+
+impl InTurn<'_> {
+    /// Writes what was sent: [`PvaError::Disconnected`] if the first of it
+    /// was dropped.
+    fn write(self) -> PvaResult<()> {
+        drop(self.turns);
+        unless_refused(self.sent.write())
+    }
+}
+
+impl std::ops::Deref for InTurn<'_> {
+    type Target = Turns;
+
+    fn deref(&self) -> &Turns {
+        &self.turns
+    }
+}
+
+impl std::ops::DerefMut for InTurn<'_> {
+    fn deref_mut(&mut self) -> &mut Turns {
+        &mut self.turns
+    }
+}
+
+/// How an op ends at the server.
+#[derive(Clone, Copy)]
+pub(crate) enum OpEnd {
+    /// On the server's last reply: its DESTROY_REQUEST counts in its
+    /// channel's tx, as pvxs `GPROp::sendReply` counts it in `Done`
+    /// (`clientget.cpp:331-349`).
+    Finish,
+    /// Any other way: its DESTROY_REQUEST is left out of its channel's tx, as
+    /// pvxs `_cancel` leaves it (`clientget.cpp:198-209`).
+    Cancel,
+    /// With nothing sent.
+    Forget,
+}
+
+/// [`PvaError::Disconnected`] if a frame was not `sent`.
+fn unless_refused(sent: bool) -> PvaResult<()> {
+    sent.then_some(()).ok_or(PvaError::Disconnected)
+}
+
 /// A circuit's routing state, shared by its [`ServerConn`] and its reader.
 /// [`Self::end`] is its one teardown, run by whichever ends the circuit first:
 /// [`ServerConn::close`] or the reader's end.
-struct Circuit {
+pub(super) struct Circuit {
     /// Every frame of the circuit goes out through it, and it owns whether
     /// the circuit is up.
     outbox: Arc<Outbox>,
@@ -2376,7 +2880,7 @@ struct Circuit {
     /// returns after the first.
     route_gate: Arc<Mutex<()>>,
     /// Per-IOID routing: DashMap for lock-free access.
-    by_ioid: Arc<DashMap<u32, IoidSlot>>,
+    by_ioid: Arc<IoidMap<IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, CidWaiter>>,
     /// Each live SID's close registration: the channel's [`Binding`], which
@@ -2393,7 +2897,7 @@ struct Circuit {
     /// command checks. Without this gate a buggy or malicious
     /// server could satisfy a GET with a MONITOR-shaped frame
     /// because IOID alone is enough to find a registered sink.
-    ioid_to_cmd: Arc<DashMap<u32, u8>>,
+    ioid_to_cmd: Arc<IoidMap<u8>>,
     /// Per-IOID introspection captured by the reader task from each op's
     /// INIT response (Get/Put/Monitor → the single descriptor). The reader consults it to value-flatten 0xFD/0xFE markers
     /// embedded in an `any` DATA value (see
@@ -2402,7 +2906,7 @@ struct Circuit {
     /// ([`Self::forget_ioid`], [`Self::retired`]). The connection's single 0xFD/0xFE type-
     /// cache lives reader-task-local (`reader_type_cache`) — there is no
     /// shared decode-time cache, so per-op decoders never race over it.
-    op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
+    op_introspection: Arc<IoidMap<crate::pvdata::FieldDesc>>,
     /// Per-channel (by server-assigned SID) byte counters + PV name, for
     /// pvxs `Context::report` per-channel `Report::Channel` parity
     /// (src/client.cpp:464-501). pvxs bumps `chan->statTx` on each op-body send
@@ -2414,9 +2918,10 @@ struct Circuit {
     /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
     retired: Mutex<RetiredOps>,
+    line: Arc<Line>,
     /// The op whose reply ended the circuit unread, and why. That reply never
     /// reaches the op, which sees the lost circuit; one that must not take it
-    /// for no answer asks [`ServerConn::unreadable_reply`].
+    /// for no answer asks [`Self::unreadable_reply`].
     unreadable: OnceLock<(u32, String)>,
     /// Hands the monitor updates the reader routes to their subscriptions,
     /// and holds each reply until the updates routed before it are handed on.
@@ -2424,6 +2929,20 @@ struct Circuit {
 }
 
 impl Circuit {
+    /// Why the circuit's reader could not read the reply the op on `ioid`
+    /// waited for, if it ended the circuit over it.
+    pub(super) fn unreadable_reply(&self, ioid: u32) -> Option<CircuitFault> {
+        let (of, why) = self.unreadable.get()?;
+        (*of == ioid).then(|| CircuitFault(why.clone()))
+    }
+
+    /// [`ServerConn::count_chan_rx`].
+    pub(super) fn count_chan_rx(&self, sid: u32, frame: &Frame) {
+        if let Some(s) = self.chan_stats.get(&sid) {
+            s.count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
+        }
+    }
+
     /// Fails every op in flight at once, each queue closed behind what it
     /// holds, and ends the writer, unsent frames discarded and the socket
     /// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).
@@ -2432,6 +2951,9 @@ impl Circuit {
     fn end(&self) {
         let _routing = self.route_gate.lock();
         self.outbox.close();
+        // Ahead of the waiters, so that each request that waits its turn has
+        // its own dropped below.
+        self.line.turns.lock().take();
         // Each channel ends here as at any other end, so its waiters wake
         // once, as pvxs runs every channel of a lost circuit, created or not,
         // through `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes
@@ -2447,7 +2969,7 @@ impl Circuit {
         for (cid, sid) in channels {
             if let Some(sid) = sid {
                 if let Some(taken) = self.by_sid_close.remove(&sid) {
-                    end_sid(taken, Vec::new(), |_| false, self);
+                    end_sid(taken, Vec::new(), |_, _| false, self);
                 }
             } else if let Some((_, waiter)) = self.by_cid.remove(&cid) {
                 waiter.close.end(&self.fence, || ());
@@ -2466,6 +2988,130 @@ impl Circuit {
         self.chan_stats.clear();
         self.retired.lock().ops.clear();
         self.fence.flush();
+    }
+
+    /// [`Line::turns`], for who sends by them.
+    fn turns(&self) -> Option<InTurn<'_>> {
+        let turns = self.line.turns()?;
+        let sent = self.outbox.gather();
+        Some(InTurn { turns, sent })
+    }
+
+    /// [`ServerConn::send_for_channel_sync`].
+    fn send_for_channel(&self, to: &impl Sends, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
+        self.while_sid_live(sid, |chan| {
+            let len = frame.len() as u64;
+            self.note_request(&frame);
+            unless_refused(to.send(frame))?;
+            chan.count_tx(len);
+            Ok(())
+        })
+    }
+
+    /// Sets the state of the [`GprOp`] `frame` is a request of, before the
+    /// frame is queued, so its reply cannot be routed first.
+    fn note_request(&self, frame: &[u8]) {
+        let Some((cmd, ioid, subcmd)) = request_ioid(frame) else {
+            return;
+        };
+        let expected = self.ioid_to_cmd.get(&ioid).map(|c| *c);
+        if expected == Some(cmd)
+            && let Some(mut slot) = self.by_ioid.get_mut(&ioid)
+            && let IoidSlot::Gpr(op) = slot.value_mut()
+        {
+            op.requested(cmd, subcmd);
+        }
+    }
+
+    /// [`ServerConn::send_for_op`].
+    fn send_for_op(&self, ioid: u32, frame: Vec<u8>) -> bool {
+        self.ioid_to_sid
+            .sid_of(ioid)
+            .is_some_and(|sid| self.send_for_channel(&*self.outbox, sid, frame).is_ok())
+    }
+
+    /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
+    /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
+    /// is queued only in here or by [`shut_sid_gate`]: the entry is held
+    /// across `send`, so a frame goes out ahead of the SID's DESTROY_CHANNEL
+    /// or, that queued, not at all.
+    fn while_sid_live(
+        &self,
+        sid: u32,
+        send: impl FnOnce(&ChanStat) -> PvaResult<()>,
+    ) -> PvaResult<()> {
+        let Some(chan) = self.chan_stats.get(&sid) else {
+            return Err(PvaError::Disconnected);
+        };
+        send(&chan)
+    }
+
+    /// [`OpEnd::Cancel`].
+    fn cancel_op(&self, to: &impl Sends, ioid: u32, destroy_request: impl FnOnce(u32) -> Vec<u8>) {
+        if let Some(sid) = self.ioid_to_sid.take(ioid) {
+            let _ = self.while_sid_live(sid, |_| unless_refused(to.send(destroy_request(sid))));
+        }
+        self.forget_ioid(ioid);
+    }
+
+    /// Opens a place for the next request of the link put on `ioid`, at
+    /// `number` if it has one and else behind all others ([`Turns::open`]),
+    /// unless its channel's end took the op, and with it its places
+    /// ([`Self::drop_turns`]).
+    fn open_turn(&self, ioid: u32, number: Option<Number>, data: bool) {
+        let Some(mut turns) = self.line.turns() else {
+            return;
+        };
+        if let Some(sid) = self.ioid_to_sid.sid_of(ioid) {
+            let op = Op { ioid, sid };
+            match number {
+                Some(number) => turns.claim(op, number),
+                None => turns.open(op, data),
+            }
+        }
+    }
+
+    /// Gives `to` the open place of `from`, by the same rule.
+    fn hand_turn_over(&self, from: u32, to: u32) {
+        let Some(mut turns) = self.line.turns() else {
+            return;
+        };
+        if let Some(sid) = self.ioid_to_sid.sid_of(to) {
+            turns.hand_over(from, Op { ioid: to, sid });
+        }
+    }
+
+    /// Sends what no open place holds back any longer.
+    fn send_made(&self, turns: &mut InTurn<'_>) {
+        while let Some((op, made)) = turns.pop_made() {
+            let Some(op) = op else {
+                turns.sent.send(made.frame);
+                continue;
+            };
+            let _ = self.send_for_channel(&turns.sent, op.sid, made.frame);
+            if let Some(destroy) = made.destroy {
+                self.cancel_op(&turns.sent, op.ioid, |_| destroy);
+            }
+        }
+    }
+
+    fn pass_turns(&self, ioid: u32) {
+        let Some(mut turns) = self.turns() else {
+            return;
+        };
+        turns.pass(ioid);
+        self.send_made(&mut turns);
+    }
+
+    /// Takes the places of `ioids`, and releases those whose owners ended
+    /// them.
+    fn drop_turns(&self, turns: &mut InTurn<'_>, ioids: &[u32]) {
+        for &ioid in ioids {
+            if (turns.remove(ioid)).is_some_and(|made| made.destroy.is_some()) {
+                self.forget_ioid(ioid);
+            }
+        }
+        self.send_made(turns);
     }
 
     /// Keeps the type an op's INIT reply declared, for the op's owner to
@@ -2665,7 +3311,7 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
         let dropped_ioids = end_sid(
             taken,
             codec.build_destroy_channel(sid, cid),
-            |frame| outbox.send(frame),
+            |to, frame| to.send(frame),
             circuit,
         );
         tracing::warn!(
@@ -2708,6 +3354,9 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
                 by_sid_close,
                 chan_stats,
             );
+            if !waiter.reply.is_closed() {
+                binding.created(resp.sid, &circuit.line);
+            }
             CreateReply::Created(CreatedSid {
                 sid: resp.sid,
                 cid,
@@ -2821,10 +3470,6 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
             "frame command {cmd} does not match IOID {ioid}'s command {expected}"
         )));
     }
-    let reply = |frame| Reply {
-        frame,
-        after: fence.point(),
-    };
     let recipient = match entry.value_mut() {
         IoidSlot::Gpr(op) => match gpr {
             Some((subcmd, ok)) if op.answer(ioid, subcmd, ok)? => op.recipient(),
@@ -2849,9 +3494,15 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
         }
         IoidSlot::Ended | IoidSlot::Retired => None,
     };
+    // The INIT's and the readback's: another request of the op follows.
+    let opens = matches!(entry.value(), IoidSlot::Gpr(op) if matches!(op.to, ReplyTo::InTurn(..)));
+    let opens = gpr.filter(|(subcmd, ok)| opens && *ok && subcmd & 0x48 != 0);
     drop(entry);
     if let Some(to) = recipient {
-        to.send(reply(frame));
+        if let Some((subcmd, _)) = opens {
+            circuit.open_turn(ioid, None, subcmd & 0x40 != 0);
+        }
+        to.send(frame, fence);
     }
     Ok(())
 }
@@ -2990,6 +3641,7 @@ impl Drop for CreatedSid {
         let Some(owner) = self.unbound.take() else {
             return;
         };
+        self.binding.unbound();
         if owner
             .by_sid_close
             .remove_if(&self.sid, |_, e| Arc::ptr_eq(e, &self.binding))
@@ -3061,7 +3713,7 @@ fn shut_sid_gate(
 fn end_sid(
     (sid, binding): (u32, CloseEntry),
     destroy_channel: Vec<u8>,
-    send: impl FnOnce(Vec<u8>) -> bool,
+    send: impl FnOnce(&Gathered<'_>, Vec<u8>) -> bool,
     circuit: &Circuit,
 ) -> usize {
     let Circuit {
@@ -3073,14 +3725,27 @@ fn end_sid(
         ..
     } = circuit;
     binding.end(fence, || {
-        shut_sid_gate(chan_stats, sid, destroy_channel, send);
+        // Held until the ops have neither a binding nor a place: whoever sees
+        // a place then sends for a channel that is there, and not for the one
+        // the server gives the SID to next.
+        let mut turns = circuit.turns();
+        shut_sid_gate(chan_stats, sid, destroy_channel, |frame| {
+            // An ended circuit has no turns, and sends nothing.
+            (turns.as_ref()).is_some_and(|turns| send(&turns.sent, frame))
+        });
         let detached = ioid_to_sid.detach(sid);
-        for ioid in &detached {
-            if let Some(mut slot) = by_ioid.get_mut(ioid) {
-                *slot = IoidSlot::Ended;
-            }
+        let end = |ioid| {
             ioid_to_cmd.remove(ioid);
+            let mut slot = by_ioid.get_mut(ioid)?;
+            Some(std::mem::replace(&mut *slot, IoidSlot::Ended))
+        };
+        let ended: Vec<_> = detached.iter().filter_map(end).collect();
+        if let Some(turns) = &mut turns {
+            circuit.drop_turns(turns, &detached);
         }
+        drop(turns);
+        // Their waiters wake with nothing locked.
+        drop(ended);
         detached.len()
     })
 }
@@ -3092,7 +3757,7 @@ fn end_sid(
 /// Whoever removes an IOID's binding (`take`, `detach`) owns that op's end.
 #[derive(Default)]
 struct IoidBindings {
-    sid: DashMap<u32, u32>,
+    sid: IoidMap<u32>,
     /// A SID's entry outlives its last op, so an op per request allocates
     /// nothing here; the channel's end removes it.
     ioids: DashMap<u32, Vec<u32>>,
@@ -3585,6 +4250,8 @@ pub(crate) mod tests {
     struct Gate {
         wire: Wire,
         room: Arc<std::sync::atomic::AtomicUsize>,
+        /// How often a sender wrote.
+        writes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Gate {
@@ -3631,7 +4298,18 @@ pub(crate) mod tests {
         }
 
         fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
             self.take(buf)
+        }
+
+        fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.take(
+                &bufs
+                    .iter()
+                    .flat_map(|b| b.iter().copied())
+                    .collect::<Vec<_>>(),
+            )
         }
     }
 
@@ -3642,8 +4320,22 @@ pub(crate) mod tests {
         let gate = Gate {
             wire: wire.clone(),
             room: room.clone(),
+            writes: Arc::default(),
         };
         (Outbox::new(Box::new(gate), Arc::default()), wire, room)
+    }
+
+    /// An outbox with room for all, and how often it wrote.
+    fn counted() -> (Outbox, Wire, Arc<std::sync::atomic::AtomicUsize>) {
+        let wire = Wire::default();
+        let writes = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let gate = Gate {
+            wire: wire.clone(),
+            room: Arc::new(usize::MAX.into()),
+            writes: writes.clone(),
+        };
+        let outbox = Outbox::new(Box::new(gate), Arc::default());
+        (outbox, wire, writes)
     }
 
     fn drain(outbox: &Outbox) -> std::task::Poll<std::io::Result<()>> {
@@ -3694,8 +4386,9 @@ pub(crate) mod tests {
         assert_eq!(wire.take(), b"D");
     }
 
-    /// Closing drops what waits and refuses what comes after, so nothing is
-    /// written once `close` returns, and the writer task ends.
+    /// Closing drops what waits and refuses what comes after, so with no
+    /// write under way nothing is written once `close` returns, and the
+    /// writer task ends.
     #[test]
     fn a_closed_outbox_writes_nothing() {
         let (outbox, wire, room) = gated(0);
@@ -3722,10 +4415,240 @@ pub(crate) mod tests {
         held.release();
         assert_eq!(wire.take(), b"during");
 
-        let _faulted = outbox.hold();
+        let faulted = outbox.hold();
         assert!(outbox.send(b"lost".to_vec()));
-        outbox.close();
+        drop(faulted);
+        assert!(!outbox.is_open());
         assert!(wire.take().is_empty());
+    }
+
+    /// Frames held go out in one write per [`DRAIN_SLICES`] of them.
+    #[test]
+    fn held_frames_go_out_in_one_write() {
+        for (frames, writes) in [(0, 0), (1, 1), (64, 1), (65, 2)] {
+            let (outbox, wire, wrote) = counted();
+            let held = outbox.hold();
+            let sent: Vec<u8> = (0..frames).flat_map(|i| [i, i]).collect();
+            for frame in sent.chunks(2) {
+                assert!(outbox.send(frame.to_vec()));
+            }
+            held.release();
+            assert_eq!(wire.take(), sent);
+            assert_eq!(wrote.load(Ordering::SeqCst), writes, "{frames} frames");
+        }
+    }
+
+    /// Of held frames the socket takes `room` bytes, wherever that ends in
+    /// them: the rest, and a frame sent after, wait in order for the writer
+    /// task, which is woken once.
+    #[test]
+    fn held_frames_a_socket_takes_part_of_keep_their_order() {
+        let frames: [&[u8]; 4] = [b"AAA", b"B", b"CCCC", b"DD"];
+        let all = frames.concat();
+        for room in 0..=all.len() {
+            let (outbox, wire, gate) = gated(room);
+            let held = outbox.hold();
+            for frame in frames {
+                assert!(outbox.send(frame.to_vec()));
+            }
+            held.release();
+            assert_eq!(wire.take(), all[..room]);
+            let woken = std::pin::pin!(outbox.kick.notified())
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert_eq!(woken.is_ready(), room < all.len(), "{room}");
+            gate.store(usize::MAX, Ordering::SeqCst);
+            assert!(outbox.send(b"after".to_vec()));
+            assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+            assert_eq!(wire.take(), [&all[room..], b"after"].concat(), "{room}");
+        }
+    }
+
+    /// What is gathered while a read is routed waits for the read, and what
+    /// was sent before the read ended waits for no gathering.
+    #[test]
+    fn a_gathering_waits_for_a_read_and_no_read_for_a_gathering() {
+        for read_ends_first in [false, true] {
+            let (outbox, wire, _) = gated(usize::MAX);
+            let read = outbox.hold();
+            assert!(outbox.send(b"A".to_vec()));
+            let gathered = outbox.gather();
+            assert!(gathered.send(b"B".to_vec()));
+            if read_ends_first {
+                read.release();
+                assert_eq!(wire.take(), b"AB");
+                assert!(gathered.send(b"C".to_vec()));
+                assert!(wire.take().is_empty());
+                drop(gathered);
+                assert_eq!(wire.take(), b"C");
+            } else {
+                drop(gathered);
+                assert!(outbox.send(b"C".to_vec()));
+                assert!(wire.take().is_empty());
+                read.release();
+                assert_eq!(wire.take(), b"ABC");
+            }
+        }
+    }
+
+    /// Who gathers may be long: what another sends meanwhile, alone or
+    /// gathered, goes out behind what is gathered, which it takes along.
+    #[test]
+    fn a_send_waits_for_no_gathering_of_another() {
+        let (outbox, wire, _) = gated(usize::MAX);
+        let (first, second) = (outbox.gather(), outbox.gather());
+        assert!(outbox.send(b"A".to_vec()));
+        assert_eq!(wire.take(), b"A");
+        assert!(first.send(b"B".to_vec()));
+        assert!(wire.take().is_empty());
+        assert!(outbox.send(b"C".to_vec()));
+        assert_eq!(wire.take(), b"BC");
+        assert!(first.write());
+        assert!(first.send(b"D".to_vec()) && second.send(b"E".to_vec()));
+        drop(second);
+        assert_eq!(wire.take(), b"DE");
+        drop(first);
+        assert!(wire.take().is_empty());
+    }
+
+    /// A circuit closed before who gathers has written drops what nobody took
+    /// to write by then, and only that is refused.
+    #[test]
+    fn what_a_close_drops_of_a_gathering_is_refused() {
+        for taken in [false, true] {
+            let (outbox, wire, _) = gated(usize::MAX);
+            assert!(outbox.send(b"before".to_vec()));
+            let gathered = outbox.gather();
+            assert!(gathered.send(b"A".to_vec()));
+            if taken {
+                assert!(outbox.send(b"B".to_vec()));
+            }
+            assert!(gathered.send(b"C".to_vec()));
+            outbox.close();
+            assert!(!gathered.send(b"after".to_vec()));
+            assert_eq!(gathered.write(), taken);
+            let went: &[u8] = if taken { b"beforeAB" } else { b"before" };
+            assert_eq!(wire.take(), went);
+        }
+    }
+
+    /// A read that ends the circuit takes what was gathered meanwhile with it.
+    #[test]
+    fn a_fault_in_a_read_drops_what_was_gathered() {
+        let (outbox, wire, _) = gated(usize::MAX);
+        let read = outbox.hold();
+        let gathered = outbox.gather();
+        assert!(gathered.send(b"lost".to_vec()));
+        drop(read);
+        assert!(!outbox.send(b"after".to_vec()));
+        assert!(!gathered.write());
+        assert!(wire.take().is_empty());
+    }
+
+    /// However a sender leaves while it gathers, its frames go out, and so
+    /// does what is sent after.
+    #[test]
+    fn every_way_out_of_a_gathering_sends_what_it_gathered() {
+        let (outbox, wire, _) = gated(usize::MAX);
+        let left_early = |early: bool| {
+            let gathered = outbox.gather();
+            assert!(gathered.send(b"A".to_vec()));
+            if early {
+                return;
+            }
+            panic!("by design");
+        };
+        for early in [true, false] {
+            let left = std::panic::AssertUnwindSafe(|| left_early(early));
+            assert_eq!(std::panic::catch_unwind(left).is_ok(), early);
+            assert_eq!(wire.take(), b"A");
+            assert!(outbox.send(b"B".to_vec()));
+            assert_eq!(wire.take(), b"B");
+        }
+    }
+
+    /// Several requests behind an open place, or one with its DESTROY.
+    #[test]
+    fn requests_an_open_place_held_back_go_out_in_one_write() {
+        const SID: u32 = 1;
+        let op = |ioid| Op { ioid, sid: SID };
+        for (last, destroy, sent) in [(2, false, 1), (2, true, 2), (4, false, 3)] {
+            let (outbox, wire, writes) = counted();
+            let circuit = Circuit {
+                outbox: Arc::new(outbox),
+                ..fresh_router().0
+            };
+            circuit.chan_stats.insert(SID, ChanStat::new("X"));
+            let mut turns = circuit.turns().unwrap();
+            turns.open(op(1), true);
+            for ioid in 2..=last {
+                circuit.ioid_to_sid.bind(ioid, SID);
+                turns.open(op(ioid), true);
+                assert!(
+                    turns
+                        .fill(op(ioid), vec![ioid as u8], Instant::now())
+                        .is_none()
+                );
+            }
+            if destroy {
+                turns.waiting(2).unwrap().1.destroy = Some(vec![3]);
+            }
+            circuit.drop_turns(&mut turns, &[1]);
+            assert!(wire.take().is_empty(), "written with the places locked");
+            drop(turns);
+            assert_eq!(wire.take(), [2, 3, 4][..sent]);
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Sends, holds, releases, a socket with little room and a writer task
+    /// that runs now and then, in any order: the wire is what was sent.
+    #[test]
+    fn whatever_the_order_of_sends_and_holds_the_wire_is_what_was_sent() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let (outbox, wire, room) = gated(0);
+            let (mut sent, mut got) = (Vec::new(), Vec::new());
+            let (mut reads, mut gatherings) = (Vec::new(), Vec::<Gathered>::new());
+            let mut byte = 0u8;
+            for _ in 0..40 {
+                match draw(6) {
+                    0..=2 => {
+                        let frame: Vec<u8> =
+                            (0..=draw(5)).map(|i| byte.wrapping_add(i as u8)).collect();
+                        byte = byte.wrapping_add(frame.len() as u8);
+                        sent.extend_from_slice(&frame);
+                        let by = draw(gatherings.len() as u64 + 1) as usize;
+                        assert!(match gatherings.get(by) {
+                            Some(gathered) => gathered.send(frame),
+                            None => outbox.send(frame),
+                        });
+                    }
+                    3 => match (draw(4), reads.len(), gatherings.len()) {
+                        (0, ..) => reads.push(outbox.hold()),
+                        (1, ..) => gatherings.push(outbox.gather()),
+                        (2, n @ 1.., _) => reads.swap_remove(draw(n as u64) as usize).release(),
+                        (3, _, n @ 1..) => drop(gatherings.swap_remove(draw(n as u64) as usize)),
+                        _ => {}
+                    },
+                    4 => room.store(draw(12) as usize, Ordering::SeqCst),
+                    _ => drop(drain(&outbox)),
+                }
+                got.append(&mut wire.take());
+                assert!(sent.starts_with(&got));
+            }
+            reads.into_iter().for_each(Held::release);
+            drop(gatherings);
+            room.store(usize::MAX, Ordering::SeqCst);
+            assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+            got.append(&mut wire.take());
+            assert_eq!(got, sent);
+        }
     }
 
     /// A socket its peer has reset.
@@ -3762,6 +4685,275 @@ pub(crate) mod tests {
         }
     }
 
+    type Act = Box<dyn FnMut(&[u8]) -> std::io::Result<usize> + Send>;
+
+    /// A socket whose every write is `Act`, a flush one of no bytes.
+    struct Acting(Act);
+
+    impl tokio::io::AsyncWrite for Acting {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            match self.get_mut().0(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::task::Poll::Pending,
+                res => std::task::Poll::Ready(res),
+            }
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            tokio::io::AsyncWrite::poll_write(self, cx, &[]).map_ok(drop)
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl CircuitWrite for Acting {
+        fn writer_owns_stall(&self) -> bool {
+            true
+        }
+        fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0(buf)
+        }
+        fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            self.0(&bufs.iter().flat_map(|b| b.to_vec()).collect::<Vec<_>>())
+        }
+    }
+
+    /// An outbox whose socket runs `act`, given the outbox, the number of the
+    /// write and its bytes, in the middle of each write; what it wrote; and
+    /// the socket, alive as long as the outbox or a writer has it.
+    fn acting(
+        mut act: impl FnMut(&Outbox, usize, &[u8]) -> std::io::Result<usize> + Send + 'static,
+    ) -> (Arc<Outbox>, Wire, std::sync::Weak<()>) {
+        let (wire, socket) = (Wire::default(), Arc::new(()));
+        let (mut written, alive) = (wire.clone(), Arc::downgrade(&socket));
+        let outbox = Arc::new_cyclic(|outbox: &std::sync::Weak<Outbox>| {
+            let (outbox, mut number) = (outbox.clone(), 0);
+            let write = move |buf: &[u8]| {
+                let _ = &socket;
+                number += 1;
+                let n = act(&outbox.upgrade().unwrap(), number, buf)?;
+                written.try_write(&buf[..n])
+            };
+            Outbox::new(Box::new(Acting(Box::new(write))), Arc::default())
+        });
+        (outbox, wire, alive)
+    }
+
+    fn kicked(outbox: &Outbox) -> bool {
+        std::pin::pin!(outbox.kick.notified())
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_ready()
+    }
+
+    /// The outbox is not locked across a write, and a frame sent then, up to
+    /// the last moment, is written by who writes, behind what they had.
+    #[test]
+    fn a_frame_left_during_a_write_is_written_by_who_writes() {
+        let (outbox, wire, _) = acting(|outbox, number, buf| {
+            assert!(outbox.state.try_lock().is_some(), "written under the lock");
+            if number == 1 {
+                assert!(outbox.send(b"left".to_vec()));
+                assert!(outbox.send(b"too".to_vec()));
+            }
+            Ok(buf.len())
+        });
+        assert!(outbox.send(b"first".to_vec()));
+        assert_eq!(wire.take(), b"firstlefttoo");
+        assert!(!kicked(&outbox));
+        assert!(outbox.send(b"next".to_vec()));
+        assert_eq!(wire.take(), b"next");
+    }
+
+    /// No frame is left lying however senders meet: with no writer task to
+    /// come unless it is woken, all is written each time they have returned.
+    #[test]
+    fn no_frame_is_left_lying_as_a_writer_stops() {
+        const SENDERS: u8 = 4;
+        const ROUNDS: u32 = 10_000;
+        let (outbox, wire, _) = counted();
+        let round = std::sync::Barrier::new(SENDERS as usize);
+        let lying = std::sync::atomic::AtomicUsize::new(0);
+        let send = |sender: u8| {
+            for i in 0..ROUNDS {
+                let frame = [&[sender], &i.to_be_bytes()[..]].concat();
+                round.wait();
+                for _ in 0..i * (u32::from(sender) + 1) % 61 {
+                    std::hint::spin_loop();
+                }
+                let gathered = (i % 7 == 0).then(|| outbox.gather());
+                let read = (sender == 0 && i % 5 == 0).then(|| outbox.hold());
+                assert!(match &gathered {
+                    Some(gathered) => gathered.send(frame),
+                    None => outbox.send(frame),
+                });
+                drop(gathered);
+                if let Some(read) = read {
+                    read.release();
+                }
+                if round.wait().is_leader() {
+                    if kicked(&outbox) {
+                        assert!(drain(&outbox).is_ready());
+                    }
+                    lying.fetch_add(outbox.state.lock().waiting.len(), Ordering::SeqCst);
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for sender in 0..SENDERS {
+                s.spawn(move || send(sender));
+            }
+        });
+        assert_eq!(lying.into_inner(), 0);
+        let mut next = [0u32; SENDERS as usize];
+        for frame in wire.take().chunks(5) {
+            let (sender, i) = (frame[0] as usize, &frame[1..]);
+            assert_eq!(i, next[sender].to_be_bytes(), "of sender {sender}");
+            next[sender] += 1;
+        }
+        assert_eq!(next, [ROUNDS; SENDERS as usize]);
+    }
+
+    /// A sender others keep busy stops at its number of writes: the writer
+    /// task is woken for the rest, and writes it in order.
+    #[test]
+    fn a_sender_at_its_limit_hands_over_to_the_writer_task() {
+        const LAST: usize = SENDER_WRITES + 5;
+        let (outbox, wire, _) = acting(|outbox, number, buf| {
+            if number < LAST {
+                assert!(outbox.send(vec![number as u8]));
+            }
+            Ok(buf.len())
+        });
+        let all: Vec<u8> = (0..LAST as u8).collect();
+        assert!(outbox.send(vec![0]));
+        assert_eq!(wire.take(), all[..SENDER_WRITES]);
+        assert!(kicked(&outbox));
+        assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+        assert_eq!(wire.take(), all[SENDER_WRITES..]);
+        assert!(outbox.send(b"next".to_vec()));
+        assert_eq!(wire.take(), b"next");
+    }
+
+    /// A frame sent while the writer task flushes, its last write done, is
+    /// written by it: the sender leaves it there and wakes nobody.
+    #[test]
+    fn a_frame_left_during_the_last_flush_is_written_by_the_writer_task() {
+        let (outbox, wire, _) = acting(|outbox, number, buf| {
+            if number == 1 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            if number == 3 {
+                assert!(buf.is_empty(), "not the flush");
+                assert!(outbox.send(b"left".to_vec()));
+            }
+            Ok(buf.len())
+        });
+        assert!(outbox.send(b"first".to_vec()));
+        assert!(kicked(&outbox));
+        assert!(matches!(drain(&outbox), std::task::Poll::Ready(Ok(()))));
+        assert_eq!(wire.take(), b"firstleft");
+        assert!(!kicked(&outbox));
+        assert!(outbox.send(b"next".to_vec()));
+        assert_eq!(wire.take(), b"next");
+    }
+
+    /// A write that fails ends the circuit and its socket. The sender is
+    /// refused only if nothing of its own frame went out.
+    #[test]
+    fn a_write_that_fails_refuses_only_a_frame_none_of_which_went() {
+        for (takes, sent) in [(0, false), (1, true), (5, true)] {
+            let (outbox, wire, socket) = acting(move |outbox, number, _| {
+                assert!(outbox.send(b"left".to_vec()));
+                if number == 1 && takes > 0 {
+                    return Ok(takes);
+                }
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            });
+            assert_eq!(outbox.send(b"frame".to_vec()), sent, "{takes}");
+            assert_eq!(wire.take(), b"frame"[..takes]);
+            assert!(!outbox.is_open() && outbox.ended.is_cancelled());
+            assert_eq!(socket.strong_count(), 0, "the socket is still open");
+        }
+    }
+
+    /// The same for what is sent with the places locked, though that is
+    /// written only after.
+    #[test]
+    fn a_failed_write_refuses_what_was_sent_in_turn() {
+        for closes_first in [false, true] {
+            let (failing, _, _) = acting(|_, _, _| Err(std::io::ErrorKind::ConnectionReset.into()));
+            let circuit = Circuit {
+                outbox: failing,
+                ..fresh_router().0
+            };
+            let turns = circuit.turns().unwrap();
+            assert!(turns.sent.send(b"frame".to_vec()));
+            if closes_first {
+                circuit.outbox.close();
+            }
+            assert!(matches!(turns.write(), Err(PvaError::Disconnected)));
+            assert!(!circuit.outbox.is_open());
+        }
+    }
+
+    /// A circuit closed during a write writes nothing more, and who writes
+    /// shuts the socket.
+    #[test]
+    fn a_close_during_a_write_ends_it_there() {
+        for retires in [false, true] {
+            let (outbox, wire, socket) = acting(move |outbox, _, buf| {
+                assert!(outbox.send(b"left".to_vec()));
+                if retires {
+                    assert!(outbox.retire().is_none());
+                } else {
+                    outbox.close();
+                }
+                Ok(buf.len())
+            });
+            assert!(outbox.send(b"frame".to_vec()), "it went out");
+            assert_eq!(wire.take(), b"frame");
+            assert_eq!(socket.strong_count(), 0, "the socket is still open");
+            assert!(!outbox.send(b"after".to_vec()));
+            assert!(matches!(drain(&outbox), std::task::Poll::Ready(Err(_))));
+        }
+    }
+
+    /// A panic in a write, a sender's or the writer task's, ends the circuit.
+    #[test]
+    fn a_panic_during_a_write_ends_the_circuit() {
+        for in_task in [false, true] {
+            let (outbox, _, socket) = acting(move |_, number, _| {
+                if in_task && number == 1 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                panic!("by design");
+            });
+            if in_task {
+                assert!(outbox.send(b"waits".to_vec()));
+            }
+            let write = std::panic::AssertUnwindSafe(|| {
+                if in_task {
+                    drop(drain(&outbox));
+                } else {
+                    outbox.send(b"frame".to_vec());
+                }
+            });
+            assert!(std::panic::catch_unwind(write).is_err());
+            assert!(!outbox.is_open() && outbox.ended.is_cancelled());
+            assert_eq!(socket.strong_count(), 0, "the socket is still open");
+            assert!(!outbox.send(b"after".to_vec()));
+        }
+    }
+
     /// A sender's own write that fails takes the circuit down before the
     /// sender returns, so nobody is refused on one that reads as alive.
     #[test]
@@ -3787,6 +4979,76 @@ pub(crate) mod tests {
         assert!(outbox.ended.is_cancelled());
     }
 
+    /// A client of `server` whose ops wait up to `FACT_BUDGET`, and which gives
+    /// a silent circuit up only later: no op is answered through that.
+    #[cfg(tokio_backend)]
+    fn patient_client(
+        server: &crate::server_native::PvaServer,
+    ) -> crate::client_native::context::PvaClient {
+        crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .tcp_timeout(fact_budget::FACT_BUDGET * 2)
+            .build()
+    }
+
+    /// Gives a circuit at rest another socket, for its own.
+    #[cfg(tokio_backend)]
+    fn change_socket(
+        outbox: &Outbox,
+        writer: impl CircuitWrite + 'static,
+    ) -> Box<dyn CircuitWrite> {
+        match &mut outbox.state.lock().half {
+            Place::Idle(half) => std::mem::replace(&mut half.writer, Box::new(writer)),
+            _ => panic!("the circuit is writing"),
+        }
+    }
+
+    /// A sender in the middle of its write.
+    #[cfg(tokio_backend)]
+    pub(crate) struct WriteUnderWay {
+        conn: Arc<ServerConn>,
+        socket: Box<dyn CircuitWrite>,
+        fails: std::sync::mpsc::Sender<()>,
+        sender: std::thread::JoinHandle<bool>,
+    }
+
+    #[cfg(tokio_backend)]
+    impl WriteUnderWay {
+        pub(crate) fn on(conn: Arc<ServerConn>) -> Self {
+            let (fails, failed) = std::sync::mpsc::channel();
+            let (begins, begun) = std::sync::mpsc::channel();
+            let write = move |_: &[u8]| {
+                begins.send(()).unwrap();
+                failed.recv().unwrap();
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            };
+            let socket = change_socket(&conn.circuit.outbox, Acting(Box::new(write)));
+            let sender = std::thread::spawn({
+                let conn = conn.clone();
+                move || conn.circuit.outbox.send(b"frame".to_vec())
+            });
+            begun.recv().unwrap();
+            Self {
+                conn,
+                socket,
+                fails,
+                sender,
+            }
+        }
+
+        /// How many frames others left the sender.
+        pub(crate) fn left(&self) -> usize {
+            self.conn.circuit.outbox.state.lock().waiting.len()
+        }
+
+        pub(crate) fn fail(self) {
+            self.fails.send(()).unwrap();
+            assert!(!self.sender.join().unwrap());
+            drop(self.socket);
+        }
+    }
+
     /// A GET whose circuit the peer reset, sent before the client's own tasks
     /// have seen it, is answered over a new circuit.
     #[cfg(tokio_backend)]
@@ -3804,12 +5066,12 @@ pub(crate) mod tests {
         let source = SharedSource::new();
         source.add("RESET:PV", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
-        let client = server.client_config();
+        let client = patient_client(&server);
         client.pvget("RESET:PV").await.expect("the first GET");
         let channel = client.channel("RESET:PV").await.unwrap();
         let (first, _) = channel.ensure_active().await.unwrap();
 
-        first.circuit.outbox.state.lock().writer = Some(Box::new(Reset));
+        change_socket(&first.circuit.outbox, Reset);
         let read = client.pvget("RESET:PV").await;
         assert!(read.is_ok(), "{read:?}");
         let (second, _) = channel.ensure_active().await.unwrap();
@@ -3875,7 +5137,7 @@ pub(crate) mod tests {
         let source = SharedSource::new();
         source.add("LAST:PV", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
-        let client = server.client_config();
+        let client = patient_client(&server);
         let fields = [("value".to_owned(), PutLeaf::Str("2".into()))];
         for onto_present in [false, true] {
             let op = client.pvput_begin("LAST:PV", None, onto_present).await;
@@ -3883,7 +5145,7 @@ pub(crate) mod tests {
             let channel = client.channel("LAST:PV").await.unwrap();
             let (conn, _) = channel.ensure_active().await.unwrap();
             let outbox = &conn.circuit.outbox;
-            outbox.state.lock().writer = Some(Box::new(LastFrame(outbox.open.clone())));
+            change_socket(outbox, LastFrame(outbox.open.clone()));
             let sent = if onto_present {
                 op.send_fields_onto_present(&fields).await
             } else {
@@ -3909,6 +5171,7 @@ pub(crate) mod tests {
             op_introspection: Arc::default(),
             chan_stats: Arc::default(),
             retired: Mutex::default(),
+            line: Arc::default(),
             unreadable: OnceLock::new(),
             fence: DeliveryFence::new(),
         };
@@ -4233,7 +5496,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             rx_c.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            Err(mpsc::error::TryRecvError::Empty)
         ));
         for ioid in [1001u32, 1002] {
             assert!(matches!(
@@ -4879,6 +6142,21 @@ pub(crate) mod tests {
         (conn, server.await.unwrap())
     }
 
+    /// One its server closed, ended by its reader, which is gone: a second
+    /// end would wake what began to wait after the first.
+    pub(crate) async fn lost_circuit() -> Arc<ServerConn> {
+        let (conn, sock) = validated_circuit().await;
+        drop(sock);
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while Arc::strong_count(&conn.circuit) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reader never ended");
+        conn
+    }
+
     /// 1 MiB GET replies arrive byte-exact through the reader however the
     /// server's writes cut them, and the small replies between them keep
     /// their framing.
@@ -5054,6 +6332,7 @@ pub(crate) mod tests {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
+            Arc::default(),
         )
         .await
         .unwrap();
@@ -5195,6 +6474,7 @@ pub(crate) mod tests {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
             },
+            Arc::default(),
         );
         let conn = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connect)
             .await
@@ -5734,6 +7014,7 @@ pub(crate) mod tests {
                 tcp_timeout: TCP_TIMEOUT,
                 max_message_size: None,
             },
+            Arc::default(),
         )
         .await
         .unwrap();
@@ -6690,7 +7971,7 @@ pub(crate) mod tests {
         use std::task::{Context, Wake, Waker};
         const IOID: u32 = 5;
         struct Probe {
-            by_ioid: Arc<DashMap<u32, IoidSlot>>,
+            by_ioid: Arc<IoidMap<IoidSlot>>,
             locked: Mutex<Vec<bool>>,
         }
         impl Wake for Probe {
@@ -6990,9 +8271,10 @@ pub(crate) mod tests {
 
     /// A reply settles once the monitor frame its connection routed before
     /// it is handed on, as pvxs runs the update's and the reply's callbacks
-    /// on one loop in wire order.
+    /// on one loop in wire order: a caller is woken then, though the circuit
+    /// ended, and an op that takes its replies itself has it before.
     #[test]
-    fn a_reply_settles_after_the_monitor_frame_routed_before_it() {
+    fn a_monitor_frame_holds_a_waiting_caller_and_leaves_a_put_op_its_reply() {
         struct Count(Arc<std::sync::atomic::AtomicUsize>);
         impl crate::client_native::monitor_queue::Deliver for Count {
             fn deliver(&mut self, _: &Frame) -> bool {
@@ -7039,9 +8321,19 @@ pub(crate) mod tests {
         put.state = GprState::Exec;
         by_ioid.insert(2, IoidSlot::Gpr(put));
         ioid_to_cmd.insert(2, Command::Put.code());
+        let (tx, mut caller) = oneshot::channel::<Reply>();
+        by_ioid.insert(3, IoidSlot::Info(Some(tx)));
+        ioid_to_cmd.insert(3, Command::GetField.code());
 
         route(1, Command::Monitor);
+        route(3, Command::GetField);
         route(2, Command::Put);
+        circuit.end();
+        assert!(
+            caller
+                .try_recv()
+                .is_err_and(|e| e == oneshot::error::TryRecvError::Empty)
+        );
         let reply = rx.try_recv().expect("the reply is routed");
         let mut settled = std::pin::pin!(reply.settle());
         let mut poll = || {
@@ -7054,6 +8346,74 @@ pub(crate) mod tests {
         fence.hand_on_ready();
         assert_eq!(handed.load(Ordering::SeqCst), 1);
         assert!(poll());
+        assert!(caller.try_recv().is_ok());
+    }
+
+    /// Whoever uses a link's outbox takes the replies in, and with one goes the
+    /// receiver its put's task waits on.
+    #[test]
+    fn a_reply_that_is_sent_wakes_its_waiter_whoever_takes_it() {
+        const ROUNDS: usize = 100_000;
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let order = ByteOrder::Little;
+        let reply = || Reply {
+            frame: Frame {
+                header: PvaHeader::application(true, order, Command::Put.code(), 0),
+                payload: Vec::new().into(),
+            },
+            after: FencePoint::default(),
+        };
+        let next = Mutex::new(None::<mpsc::UnboundedSender<Reply>>);
+        let begun = AtomicU64::new(0);
+        let ended = Mutex::new(None);
+        let (mut sent, mut asleep) = (0, 0);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for round in 0..ROUNDS {
+                    let tx = loop {
+                        if let Some(tx) = next.lock().take() {
+                            break tx;
+                        }
+                        std::thread::yield_now();
+                    };
+                    let reply = reply();
+                    begun.fetch_add(1, Ordering::SeqCst);
+                    // Moves the send across the receiver's end.
+                    for step in 0..round % 100 {
+                        std::hint::black_box(step);
+                    }
+                    let sent = tx.send(reply).is_ok();
+                    *ended.lock() = Some(sent);
+                }
+            });
+            for round in 1..=ROUNDS as u64 {
+                let woken = Arc::new(Woken(AtomicBool::new(false)));
+                let task = std::task::Waker::from(Arc::clone(&woken));
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let asked = rx.poll_recv(&mut std::task::Context::from_waker(&task));
+                assert!(asked.is_pending());
+                *next.lock() = Some(tx);
+                while begun.load(Ordering::SeqCst) != round {
+                    std::thread::yield_now();
+                }
+                drop(rx);
+                let is_sent = loop {
+                    if let Some(is_sent) = ended.lock().take() {
+                        break is_sent;
+                    }
+                    std::thread::yield_now();
+                };
+                sent += usize::from(is_sent);
+                asleep += usize::from(is_sent && !woken.0.load(Ordering::SeqCst));
+            }
+        });
+        assert!(sent > 0);
+        assert_eq!(asleep, 0, "of {sent} sent");
     }
 
     /// pvxs runs `handle_CONNECTION_VALIDATION` whenever the frame arrives
@@ -7238,10 +8598,259 @@ pub(crate) mod tests {
         let (_, mut get_init, mut get_data) = conn.register_ioid_twoshot(1, Command::Get.code());
         let (_, mut put) = conn.register_ioid_stream(1, Command::Put.code());
         conn.close();
-        use tokio::sync::{mpsc::error::TryRecvError as Stream, oneshot::error::TryRecvError};
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError as Stream;
+        use tokio::sync::oneshot::error::TryRecvError;
         assert!(matches!(get_init.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(get_data.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(put.try_recv(), Err(Stream::Disconnected)));
+    }
+
+    /// Runs `during` inside the end of `conn`, which has SID 1: behind the
+    /// end of its line and ahead of its channels'.
+    fn while_ending(conn: &ServerConn, during: impl FnOnce()) {
+        conn.line().open(Number::of(0), false);
+        std::thread::scope(|threads| {
+            let held = conn.circuit.by_sid_close.get_mut(&1).unwrap();
+            threads.spawn(|| conn.close());
+            let begun = std::time::Instant::now();
+            while !conn.line().places().is_empty() {
+                assert!(begun.elapsed() < fact_budget::FACT_BUDGET, "no end");
+                std::thread::yield_now();
+            }
+            during();
+            drop(held);
+        });
+    }
+
+    /// A link's put on SID 1, its first request's place at `order`.
+    fn put_at(conn: &ServerConn, order: u64) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        conn.register_ioid_in_turn(1, Command::Put.code(), Some(Number::of(order)))
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_puts_request_counts_from_when_it_left_and_until_its_answer() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let (ioid, _replies) = put_at(&conn, 1);
+        let asked_after = |step: &dyn Fn(&mut GprOp)| {
+            match conn.circuit.by_ioid.get_mut(&ioid).unwrap().value_mut() {
+                IoidSlot::Gpr(op) => step(op),
+                _ => unreachable!("a put's op"),
+            }
+            conn.asked(ioid)
+        };
+        let put = Command::Put.code();
+        assert_eq!(conn.asked(ioid), None);
+        for init_then_readback in [0x08, 0x40] {
+            let now = Instant::now();
+            let asked = asked_after(&|op| op.requested(put, init_then_readback));
+            assert!(asked >= Some(now), "{init_then_readback:#x}");
+            let asked = asked_after(&|op| {
+                assert!(op.answer(ioid, init_then_readback, true).unwrap());
+            });
+            assert_eq!(asked, None, "{init_then_readback:#x}");
+        }
+        assert_eq!(asked_after(&|op| op.requested(put, 0)), None);
+    }
+
+    fn later() -> Option<Instant> {
+        let budget = fact_budget::FACT_BUDGET;
+        Some(epics_base_rs::runtime::task::deadline_from_now(budget))
+    }
+
+    #[track_caller]
+    fn assert_refused(sent: PvaResult<bool>) {
+        assert!(matches!(sent, Err(PvaError::Disconnected)), "{sent:?}");
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ended_circuit_opens_no_place() {
+        let (conn, _sock) = validated_circuit().await;
+        conn.close();
+        conn.line().open(Number::of(1), false);
+        assert_eq!(conn.line().places(), []);
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_refuses_a_puts_init_behind_an_open_place() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        while_ending(&conn, || {
+            let [_ahead, (ioid, _replies)] = [1, 2].map(|order| put_at(&conn, order));
+            assert_refused(conn.send_in_turn(1, ioid, Vec::new(), later()));
+        });
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_refuses_a_puts_next_request_behind_an_open_place() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let (ioid, _replies) = put_at(&conn, 1);
+        let init = crate::codec::PvaCodec { big_endian: false }.build_put_init(1, ioid, &[]);
+        assert!(!conn.send_in_turn(1, ioid, init, later()).unwrap());
+        while_ending(&conn, || {
+            let _ahead = put_at(&conn, 2);
+            conn.circuit.open_turn(ioid, None, false);
+            assert_refused(conn.send_in_turn(1, ioid, Vec::new(), later()));
+        });
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_refuses_a_put_asked_again_behind_an_open_place() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        while_ending(&conn, || {
+            let [_ahead, (first, _replies)] = [1, 2].map(|order| put_at(&conn, order));
+            let (again, _replies) = conn.register_ioid_in_place_of(first, 1, Command::Put.code());
+            assert_refused(conn.send_in_turn(1, again, Vec::new(), later()));
+        });
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_put_that_is_asked_again_is_ahead_all_along() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let [(mut first, _replies), (second, _seconds)] = [1, 2].map(|at| put_at(&conn, at));
+        let put = crate::client_native::channel::OwedPut::new(1);
+        put.goes_by(|| ((Arc::downgrade(&conn), first), ()));
+        let gone = Arc::default();
+        std::thread::scope(|threads| {
+            let asked_again = threads.spawn(|| {
+                for _ in 0..20_000 {
+                    put.goes_by(|| {
+                        let cmd = Command::Put.code();
+                        first = conn.register_ioid_in_place_of(first, 1, cmd).0;
+                        ((Arc::downgrade(&conn), first), ())
+                    });
+                }
+            });
+            while !asked_again.is_finished() {
+                assert!(put.is_ahead((&conn, second), &gone));
+            }
+        });
+    }
+
+    /// Another put of its channel ends it while its own task is about to send.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ended_put_sends_no_init() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        for due in [later(), None] {
+            let (ioid, _replies) = put_at(&conn, 1);
+            conn.end_in_turn(ioid, OpEnd::Cancel);
+            assert_refused(conn.send_in_turn(1, ioid, Vec::new(), due));
+        }
+    }
+
+    /// The end of a put wakes its waiter, whose waker is the caller's own.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_waker_that_panics_leaves_no_circuit_that_sends_nothing() {
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::AsyncReadExt;
+        struct Panics;
+        impl Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("by design");
+            }
+        }
+        let (conn, mut sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let [(ahead, _replies), (ioid, mut replies)] = [1, 2].map(|order| put_at(&conn, order));
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let init = codec.build_put_init(1, ioid, &[]);
+        assert!(conn.send_in_turn(1, ioid, init.clone(), later()).unwrap());
+        conn.end_in_turn(ioid, OpEnd::Cancel);
+        let waker = Waker::from(Arc::new(Panics));
+        assert!(
+            replies
+                .poll_recv(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let leave = std::panic::AssertUnwindSafe(|| conn.leave_turn(ahead));
+        assert!(std::panic::catch_unwind(leave).is_err());
+        assert!(conn.circuit.send_echo(ByteOrder::Little));
+
+        let mut echo = Vec::new();
+        PvaHeader::application(false, ByteOrder::Little, Command::Echo.code(), 0)
+            .write_into(&mut echo);
+        let sent = [init, codec.build_destroy_request(1, ioid), echo].concat();
+        let mut got = vec![0; sent.len()];
+        let read = sock.read_exact(&mut got);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, read)
+            .await
+            .expect("nothing came")
+            .unwrap();
+        assert_eq!(got, sent);
+    }
+
+    /// The server may give a SID to its next channel once it has read the
+    /// DESTROY_CHANNEL, while this side is still ending the ops of the first.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_put_of_an_ending_channel_is_not_sent_to_the_next_with_its_sid() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("ENDS:PV"));
+        let next = ChanStat::new("NEXT:PV");
+        let (ioid, _replies) = put_at(&conn, 1);
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let send = || conn.send_in_turn(1, ioid, codec.build_put_init(1, ioid, &[]), later());
+        let sent = std::thread::scope(|threads| {
+            let held = conn.circuit.by_ioid.get_mut(&ioid).unwrap();
+            let ending = threads.spawn(|| {
+                end_sid(
+                    conn.circuit.by_sid_close.remove(&1).unwrap(),
+                    codec.build_destroy_channel(1, 1),
+                    |to, frame| to.send(frame),
+                    &conn.circuit,
+                )
+            });
+            let begun = std::time::Instant::now();
+            while conn.circuit.ioid_to_sid.sid_of(ioid).is_some() {
+                assert!(begun.elapsed() < fact_budget::FACT_BUDGET, "no end");
+                std::thread::yield_now();
+            }
+            let _next = register(&conn, 1, &next);
+            // Where another thread's send can run, it does.
+            let sent = (!conn.circuit.line.turns.is_locked()).then(send);
+            drop(held);
+            ending.join().unwrap();
+            sent.unwrap_or_else(send)
+        });
+        assert_refused(sent);
+        assert_eq!(next.tx(), 0);
+    }
+
+    /// Its request waits for no turn, so nothing else would see to its end.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_ends_a_put_at_once() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        while_ending(&conn, || {
+            let [_ahead, (ioid, _replies)] = [1, 2].map(|order| put_at(&conn, order));
+            let _ = conn.send_in_turn(1, ioid, Vec::new(), later());
+            conn.end_in_turn(ioid, OpEnd::Forget);
+            assert!(!conn.circuit.by_ioid.contains_key(&ioid));
+        });
     }
 
     /// A slot `queue_ioid_reply` adds takes the reply after the two
@@ -7321,19 +8930,18 @@ pub(crate) mod tests {
         frame.extend_from_slice(&payload);
         sock.write_all(&frame).await.unwrap();
         tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !destroyed.is_destroyed() {
+            let slot = || conn.circuit.by_ioid.get(&ioid);
+            while !matches!(slot().as_deref(), Some(IoidSlot::Ended)) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the client did not handle the DESTROY_CHANNEL");
-        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !conn.channel_reports(false).is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the server's destroy left the channel's counters on its SID");
+        assert!(destroyed.is_destroyed());
+        assert!(
+            conn.channel_reports(false).is_empty(),
+            "the server's destroy left the channel's counters on its SID"
+        );
 
         assert!(
             !conn.make_ioid_reusable(ioid),
@@ -7415,13 +9023,13 @@ pub(crate) mod tests {
         end_sid(
             conn.circuit.by_sid_close.remove(&1).unwrap(),
             codec.build_destroy_channel(1, 1),
-            |frame| {
+            |to, frame| {
                 // Where another thread's cancel can run, it does.
                 cancelled = !conn.circuit.chan_stats.try_get(&1).is_locked();
                 if cancelled {
                     cancel();
                 }
-                conn.try_send(frame)
+                to.send(frame)
             },
             &conn.circuit,
         );
@@ -7881,6 +9489,7 @@ pub(crate) mod tests {
                     dialed,
                     Arc::new(Login::own("op", "box")),
                     conn(),
+                    Arc::default(),
                 )
                 .await
                 .expect("circuit")
@@ -8138,6 +9747,7 @@ pub(crate) mod tests {
                         tcp_timeout: TCP_TIMEOUT,
                         max_message_size: None,
                     },
+                    Arc::default(),
                 )
                 .await
             }

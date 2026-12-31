@@ -4,19 +4,23 @@
 //! public surface.
 
 use epics_base_rs::error::CaError;
+use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use epics_base_rs::server::database::{ClientPutStarted, PvDatabase};
 use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
 
 use super::update_queue::{QueueBudget, held_bytes};
-use crate::proto::{MessageType, Status};
+use crate::proto::{BitSet, MessageType, Status};
 use crate::pv_request::PvRequest;
+use crate::pvdata::encode::{changed_bitset_paths, marked_changed_bitset};
 use crate::pvdata::flat::FlatValue;
-use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
+use crate::pvdata::{
+    FieldDesc, NoConvert, PvField, PvStructure, Renumber, RpcReply, ScalarValue, convert,
+};
 use crate::server_native::shared_pv::SealQueue;
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 pub use epics_base_rs::server::database::ProcessMode;
@@ -55,12 +59,26 @@ pub struct RemoteLogMessage {
 /// (channel lifecycle / watermark edges, where pvAccess has no IOID to
 /// tag and pvxs correspondingly exposes no `RemoteLogger`) are never
 /// drained and are dropped with the context.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RemoteLog {
-    queued: Arc<Mutex<Vec<RemoteLogMessage>>>,
+    /// `None` where nobody drains it.
+    queued: Option<Arc<Mutex<Vec<RemoteLogMessage>>>>,
+}
+
+impl Default for RemoteLog {
+    fn default() -> Self {
+        Self {
+            queued: Some(Arc::default()),
+        }
+    }
 }
 
 impl RemoteLog {
+    /// The log of a context nobody drains.
+    pub(crate) const fn unread() -> Self {
+        Self { queued: None }
+    }
+
     /// pvxs `logRemote(Level::Warn, msg)` — a `messageType=1` frame.
     pub fn warn(&self, message: impl Into<String>) {
         self.push(MessageType::Warning, message.into());
@@ -71,18 +89,22 @@ impl RemoteLog {
         self.push(MessageType::Fatal, message.into());
     }
 
-    fn push(&self, level: MessageType, message: String) {
-        self.queued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(RemoteLogMessage { level, message });
+    pub(crate) fn push(&self, level: MessageType, message: String) {
+        if let Some(queued) = &self.queued {
+            queued
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(RemoteLogMessage { level, message });
+        }
     }
 
     /// Drain every recorded diagnostic, in the order the source recorded
     /// them. The wire layer is the single caller; a source never drains
     /// its own sink.
     pub fn take(&self) -> Vec<RemoteLogMessage> {
-        std::mem::take(&mut *self.queued.lock().unwrap_or_else(|e| e.into_inner()))
+        self.queued.as_ref().map_or_else(Vec::new, |queued| {
+            std::mem::take(&mut *queued.lock().unwrap_or_else(|e| e.into_inner()))
+        })
     }
 }
 
@@ -951,10 +973,11 @@ impl ChannelControl {
     }
 
     /// [`Self::close`], put off until each PUT and RPC running on the channel
-    /// has its answer queued to the client, which would send an unanswered one
-    /// again on its next channel. The channel's monitors end now and it takes
-    /// no new operation; its DESTROY_CHANNEL waits for as long as the source
-    /// takes to answer, unless [`Self::close`] is called meanwhile.
+    /// has its answer queued to the client: a pvxs client would send an
+    /// unanswered one again on its next channel, and this crate's would not
+    /// know whether it ran. The channel's monitors end now and it takes no new
+    /// operation; its DESTROY_CHANNEL waits for as long as the source takes to
+    /// answer, unless [`Self::close`] is called meanwhile.
     pub fn close_when_answered(&self) {
         self.end(true);
     }
@@ -995,7 +1018,8 @@ impl ChannelControl {
 
     /// Whether an operation's error reaches the client, which takes it as the
     /// last word, where it asks again after a destroyed channel. `ran`: the
-    /// error is of a PUT or RPC that ran, and would run again.
+    /// error is of a PUT or RPC that ran, and that a pvxs client would run
+    /// again.
     pub(crate) fn tells_error(&self, ran: bool) -> bool {
         match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
             ChannelMonitors::Open(..) => true,
@@ -1948,7 +1972,8 @@ pub trait ChannelSource: Send + Sync + 'static {
             };
             let intro = self
                 .get_introspection_checked(checked.pv_name(), ctx.clone())
-                .await;
+                .await
+                .map(Arc::new);
             let read = self.read_checked(checked, ctx).await;
             Ok(Some(SubscriptionSeed::read_after(
                 updates,
@@ -2088,11 +2113,14 @@ pub trait ChannelSource: Send + Sync + 'static {
 
     /// An operation of `channel` is about to reach this source: a GET, a PUT
     /// or its readback, an RPC, or the open of a MONITOR or a PUT, its access
-    /// checked just before under `ctx`. A source that has to end the channel
-    /// before it serves another operation there, as a name it now serves from
-    /// elsewhere, ends it here with [`ChannelControl::close_when_answered`]:
-    /// the operation is then dropped unanswered, and the client sends it again
-    /// on the channel it connects next. Default impl ignores it.
+    /// checked just before under `ctx`; or an RPC is about to be opened, which
+    /// asks for no access and whose `ctx` carries no pvRequest. A source that
+    /// has to end the channel before it serves another operation there, as a
+    /// name it now serves from elsewhere, ends it here with
+    /// [`ChannelControl::close_when_answered`]: the operation is then dropped
+    /// unanswered. Its client opens it on the channel it connects next, but may
+    /// not send a PUT or RPC again that it had handed over by then. Default
+    /// impl ignores it.
     fn notify_channel_operation(
         &self,
         name: &[u8],
@@ -2172,19 +2200,18 @@ pub trait ChannelSource: Send + Sync + 'static {
 /// frames the full request mask — a source whose every event carries a
 /// whole value (pvxs's fully-marked `Value`).
 ///
-/// `marked == Some(paths)` carries an *explicit* marked-leaf set: the
-/// dot-separated field paths the source declares changed for this
-/// event, marked whether or not their value differs from the previous
-/// snapshot. A QSRV group monitor uses this to honor `+trigger` target
-/// graphs (pvxs `groupsource.cpp:328-346` marks each trigger target
-/// assigned-not-changed); the encoder turns the paths into a wire
-/// changed-bitset via [`crate::pvdata::encode::marked_changed_bitset`].
+/// `marked == Some(marks)` carries an *explicit* marked-leaf set
+/// ([`Marks`]): the fields the source declares changed for this event,
+/// marked whether or not their value differs from the previous snapshot. A
+/// QSRV group monitor uses this to honor `+trigger` target graphs (pvxs
+/// `groupsource.cpp:328-346` marks each trigger target
+/// assigned-not-changed).
 #[derive(Debug, Clone)]
 pub struct MonitorUpdate {
     /// The full snapshot value for this event.
     pub value: PostValue,
-    /// Explicit changed field paths, or `None` to let the server
-    /// derive the changed-bitset.
+    /// Explicit changed fields, or `None` to let the server derive the
+    /// changed-bitset.
     pub marked: Option<Marks>,
     /// When `true`, this event signals an upstream **descriptor
     /// change** — a subscription boundary, not a value. `value`/`marked`
@@ -2284,49 +2311,121 @@ impl From<Arc<PvField>> for PostValue {
     }
 }
 
-/// A post's marked paths: handed over by its producer, or one of the sets a
-/// subscription fixed at subscribe. The server keys its wire changed-bitset
-/// on a `Shared` set's identity, so a set shared across posts is resolved
-/// against the descriptor once, not once per post.
+/// The fields a post marks: dot-separated paths handed over by its producer,
+/// one of the sets of paths a subscription fixed at subscribe, or the bits of
+/// a changed bitset. The server resolves a `Shared` set, by its identity, and
+/// equal `Bits` of one `desc` against the descriptor once, not once per post.
 #[derive(Debug, Clone)]
 pub enum Marks {
     Owned(Vec<String>),
     Shared(Arc<[String]>),
+    /// As [`ReadMarks::Bits`]. The only form that tells a member named `a.b`
+    /// from the member `b` of `a` in a type that has both.
+    Bits {
+        desc: Arc<FieldDesc>,
+        bits: Arc<BitSet>,
+    },
 }
 
 impl Marks {
+    /// The marks as paths, to show: read back they may name other fields,
+    /// see [`Self::Bits`].
     pub fn into_vec(self) -> Vec<String> {
         match self {
             Self::Owned(v) => v,
             Self::Shared(v) => v.to_vec(),
+            Self::Bits { desc, bits } => changed_bitset_paths(&desc, &bits),
         }
     }
 
-    /// Whether `self` and `other` are one shared set.
-    pub fn same_set(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Shared(a), Self::Shared(b)) if Arc::ptr_eq(a, b))
-    }
-}
-
-impl std::ops::Deref for Marks {
-    type Target = [String];
-    fn deref(&self) -> &[String] {
+    /// The paths the producer gave, `None` for bits.
+    pub fn paths(&self) -> Option<&[String]> {
         match self {
-            Self::Owned(v) => v,
-            Self::Shared(v) => v,
+            Self::Owned(v) => Some(v),
+            Self::Shared(v) => Some(v),
+            Self::Bits { .. } => None,
         }
+    }
+
+    /// Whether `self` and `other` are one shared set, or equal bits of one
+    /// descriptor.
+    #[inline]
+    pub fn same_set(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(a, b),
+            (Self::Bits { desc, bits }, Self::Bits { desc: of, bits: b }) => {
+                Arc::ptr_eq(desc, of) && (Arc::ptr_eq(bits, b) || bits == b)
+            }
+            _ => false,
+        }
+    }
+
+    /// The marks in `desc`'s numbering.
+    pub(crate) fn bits_in(&self, desc: &FieldDesc) -> Cow<'_, BitSet> {
+        match self {
+            Self::Owned(paths) => Cow::Owned(marked_changed_bitset(desc, paths)),
+            Self::Shared(paths) => Cow::Owned(marked_changed_bitset(desc, paths)),
+            Self::Bits { desc: of, bits } => Renumber::between(of, desc).apply(bits),
+        }
+    }
+
+    /// The type to read both marks in, unless both are paths: the newer's
+    /// where it has one.
+    fn common_type<'a>(&'a self, newer: &'a Self) -> Option<&'a Arc<FieldDesc>> {
+        match (self, newer) {
+            (_, Self::Bits { desc, .. }) | (Self::Bits { desc, .. }, _) => Some(desc),
+            _ => None,
+        }
+    }
+
+    /// The marks of both.
+    fn union(self, newer: &Self) -> Self {
+        if self.same_set(newer) {
+            return self;
+        }
+        if let Some(desc) = self.common_type(newer) {
+            let mut bits = self.bits_in(desc).into_owned();
+            bits.union_with(&newer.bits_in(desc));
+            return Self::Bits {
+                desc: desc.clone(),
+                bits: bits.into(),
+            };
+        }
+        let mut paths = self.into_vec();
+        union_paths(&mut paths, newer.paths().unwrap_or_default());
+        paths.into()
+    }
+
+    /// The paths of what is in both.
+    fn in_both(&self, newer: &Self) -> Vec<String> {
+        if let Some(desc) = self.common_type(newer) {
+            let newer = newer.bits_in(desc);
+            let mut both = BitSet::new();
+            for bit in self.bits_in(desc).iter().filter(|&bit| newer.get(bit)) {
+                both.set(bit);
+            }
+            return changed_bitset_paths(desc, &both);
+        }
+        let newer = newer.paths().unwrap_or_default();
+        let older = self.paths().unwrap_or_default().iter();
+        older.filter(|p| newer.contains(p)).cloned().collect()
     }
 }
 
 impl PartialEq for Marks {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        match (self, other) {
+            (Self::Bits { desc, bits }, Self::Bits { desc: of, bits: b }) => {
+                desc == of && bits == b
+            }
+            _ => self.paths() == other.paths(),
+        }
     }
 }
 
 impl PartialEq<Vec<String>> for Marks {
     fn eq(&self, other: &Vec<String>) -> bool {
-        **self == **other
+        self.paths() == Some(other)
     }
 }
 
@@ -2410,24 +2509,16 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
     /// descriptor-change boundary stays set once seen: the loop emits
     /// FINISH for it before it would read the (superseded) value.
     fn squash(&mut self, newer: Self) {
-        let lost = self.marked.take();
-        let both = match (&lost, &newer.marked) {
-            (Some(a), Some(b)) => a.iter().filter(|p| b.contains(p)).cloned().collect(),
-            (None, Some(b)) => b.to_vec(),
-            (Some(a), None) => a.to_vec(),
-            (None, None) => Vec::new(),
+        let (marked, both) = match (self.marked.take(), newer.marked) {
+            (Some(a), Some(b)) => {
+                let both = a.in_both(&b);
+                (Some(a.union(&b)), both)
+            }
+            (a, b) => (None, a.or(b).map(Marks::into_vec).unwrap_or_default()),
         };
+        self.marked = marked;
         union_paths(&mut self.overrun, &newer.overrun);
         union_paths(&mut self.overrun, &both);
-        self.marked = match (lost, newer.marked) {
-            (Some(a), Some(b)) if a.same_set(&b) => Some(a),
-            (Some(a), Some(b)) => {
-                let mut a = a.into_vec();
-                union_paths(&mut a, &b);
-                Some(a.into())
-            }
-            _ => None,
-        };
         self.value = newer.value;
         self.type_changed |= newer.type_changed;
     }
@@ -2444,6 +2535,7 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
         let paths = |set: &[String]| size_of_val(set) + set.iter().map(String::len).sum::<usize>();
         let marked = match &self.marked {
             Some(Marks::Owned(set)) => paths(set),
+            Some(Marks::Bits { bits, .. }) => bits.byte_size(),
             Some(Marks::Shared(_)) | None => 0,
         };
         size_of_val(self) + held_bytes(&self.value) + marked + paths(&self.overrun)
@@ -2476,21 +2568,25 @@ pub enum ReadMarks {
     /// Dot-separated field paths, resolved against the channel's descriptor.
     Paths(Vec<String>),
     /// A changed bitset in `desc`'s wire numbering: a set node marks its
-    /// whole subtree, the root bit marks nothing. When `desc` is the
-    /// channel's descriptor the server frames from the bits directly;
-    /// otherwise it resolves them through field names.
-    Bits {
-        desc: Arc<FieldDesc>,
-        bits: crate::proto::BitSet,
-    },
+    /// whole subtree, the root bit marks nothing. When the channel's
+    /// descriptor is another, they mark its members of the same names.
+    Bits { desc: Arc<FieldDesc>, bits: BitSet },
 }
 
 impl ReadMarks {
-    /// The marks as dot-separated field paths.
+    /// The marks as dot-separated field paths, to show: read back they may
+    /// name other fields, see [`Marks::Bits`].
     pub fn into_paths(self) -> Vec<String> {
+        self.into_marks().into_vec()
+    }
+
+    fn into_marks(self) -> Marks {
         match self {
-            Self::Paths(paths) => paths,
-            Self::Bits { desc, bits } => crate::pvdata::encode::changed_bitset_paths(&desc, &bits),
+            Self::Paths(paths) => paths.into(),
+            Self::Bits { desc, bits } => Marks::Bits {
+                desc,
+                bits: bits.into(),
+            },
         }
     }
 }
@@ -2504,7 +2600,7 @@ impl SourceRead {
         }
         if !update.rights_changed {
             self.value = update.value.into_owned();
-            self.mark(update.marked.map(Marks::into_vec));
+            self.mark(update.marked);
         }
         None
     }
@@ -2515,9 +2611,8 @@ impl SourceRead {
     fn fold_raw(
         &mut self,
         event: RawMonitorEvent,
-        intro: Option<&FieldDesc>,
+        intro: Option<&Arc<FieldDesc>>,
     ) -> Option<RawMonitorEvent> {
-        use crate::proto::BitSet;
         if event.rights_changed {
             return None;
         }
@@ -2526,7 +2621,7 @@ impl SourceRead {
         }
         let mut body = std::io::Cursor::new(&event.body_bytes[..]);
         let mut apply = || {
-            let intro = event.intro.as_deref().or(intro)?;
+            let intro = event.intro.as_ref().or(intro)?;
             let changed = BitSet::decode(&mut body, event.byte_order).ok()?;
             crate::pvdata::encode::decode_pv_field_with_bitset_into(
                 &mut self.value,
@@ -2539,10 +2634,10 @@ impl SourceRead {
             )
             .ok()?;
             BitSet::decode(&mut body, event.byte_order).ok()?;
-            Some(
-                (!changed.get(0))
-                    .then(|| crate::pvdata::encode::changed_bitset_paths(intro, &changed)),
-            )
+            Some((!changed.get(0)).then(|| Marks::Bits {
+                desc: intro.clone(),
+                bits: changed.into(),
+            }))
         };
         match apply() {
             Some(marked) => {
@@ -2554,11 +2649,15 @@ impl SourceRead {
     }
 
     /// Mark `newer` too; `None`, on either side, is every leaf.
-    fn mark(&mut self, newer: Option<Vec<String>>) {
+    fn mark(&mut self, newer: Option<Marks>) {
         self.marked = self.marked.take().zip(newer).map(|(marked, newer)| {
-            let mut paths = marked.into_paths();
-            union_paths(&mut paths, &newer);
-            ReadMarks::Paths(paths)
+            match marked.into_marks().union(&newer) {
+                Marks::Bits { desc, bits } => ReadMarks::Bits {
+                    desc,
+                    bits: Arc::unwrap_or_clone(bits),
+                },
+                paths => ReadMarks::Paths(paths.into_vec()),
+            }
         });
     }
 
@@ -2572,7 +2671,7 @@ impl SourceRead {
 
     /// A read whose marked leaves are `bits`, numbered against `desc`, the
     /// descriptor the value was read under (a GET reply's changed bitset).
-    pub fn marked_bits(value: PvField, desc: Arc<FieldDesc>, bits: crate::proto::BitSet) -> Self {
+    pub fn marked_bits(value: PvField, desc: Arc<FieldDesc>, bits: BitSet) -> Self {
         Self {
             value,
             marked: Some(ReadMarks::Bits { desc, bits }),
@@ -2624,7 +2723,7 @@ impl From<SourceRead> for MonitorUpdate {
     fn from(read: SourceRead) -> Self {
         Self {
             value: read.value.into(),
-            marked: read.marked.map(|m| Marks::from(m.into_paths())),
+            marked: read.marked.map(ReadMarks::into_marks),
             type_changed: false,
             rights_changed: false,
             overrun: Vec::new(),
@@ -2799,6 +2898,13 @@ impl PlainMonitor {
         }
     }
 
+    fn front_behind(&self) -> Option<u64> {
+        match &self.0 {
+            PlainMonitorKind::Ring(ring) => ring.front_behind(),
+            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => None,
+        }
+    }
+
     fn poll_holds(&self, cx: &std::task::Context<'_>) -> bool {
         match &self.0 {
             PlainMonitorKind::Ring(ring) => ring.poll_holds(cx),
@@ -2938,6 +3044,16 @@ impl<T> MonitorStream<T> {
             Self::Ring(ring) => ring.queued(),
             Self::Upstream(up) => up.held(),
             Self::Mapped { inner, seated, .. } => usize::from(seated.is_some()) + inner.queued(),
+        }
+    }
+
+    /// The reply the next update of a [`MonitorStream::Ring`], the op's queue,
+    /// stands behind.
+    pub(crate) fn front_behind(&self) -> Option<u64> {
+        match self {
+            Self::Ring(ring) => ring.front_behind(),
+            Self::Mapped { inner, seated, .. } if seated.is_none() => inner.front_behind(),
+            _ => None,
         }
     }
 
@@ -4708,7 +4824,7 @@ mod tests {
             let initial = seed.initial.map(|r| r.value);
             let mut held = SourceRead::from(initial.clone().unwrap_or_else(|| pair((0, 0))));
             while let Ok(event) = seed.updates.try_recv() {
-                let folded = held.fold_raw(event, Some(&pair_desc())).is_none();
+                let folded = held.fold_raw(event, Some(&pair_desc().into())).is_none();
                 seen.push(folded.then(|| held.value.clone()));
             }
             (initial, seen)
@@ -4800,7 +4916,7 @@ mod tests {
             };
             assert!(decoded.fold(update).is_none());
             let event = raw_event(Post::Value((1, 3), post));
-            assert!(raw.fold_raw(event, Some(&pair_desc())).is_none());
+            assert!(raw.fold_raw(event, Some(&pair_desc().into())).is_none());
             for seed in [decoded, raw] {
                 let paths = seed.marked.map(ReadMarks::into_paths);
                 assert_eq!(
@@ -4820,7 +4936,7 @@ mod tests {
         let bytes = event.body_bytes.clone();
         let mut read = SourceRead::from(pair((1, 1)));
         let back = read
-            .fold_raw(event, Some(&pair_desc()))
+            .fold_raw(event, Some(&pair_desc().into()))
             .expect("handed back");
         assert_eq!(back.body_bytes, bytes);
     }
@@ -4842,6 +4958,7 @@ mod tests {
     fn paths(u: &MonitorUpdate) -> Option<Vec<&str>> {
         u.marked
             .as_ref()
+            .and_then(Marks::paths)
             .map(|m| m.iter().map(String::as_str).collect())
     }
 
@@ -4859,6 +4976,80 @@ mod tests {
         );
         assert_eq!(tail.overrun, ["value"]);
         assert!(!tail.type_changed);
+    }
+
+    /// Bits are united in the newer's type, or the older's where the newer
+    /// has paths, and a member named `a.b` stays apart from the `b` of `a`.
+    #[test]
+    fn squash_unites_bits_by_the_members_they_mark() {
+        use crate::pvdata::ScalarType::Int;
+        let int = FieldDesc::Scalar(Int);
+        let of = |members: &[(&str, &FieldDesc)]| {
+            let fields: Vec<_> = members
+                .iter()
+                .map(|&(n, d)| (n.to_string(), d.clone()))
+                .collect();
+            FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: fields.into(),
+            }
+        };
+        let b = of(&[("b", &int)]);
+        let one = Arc::new(of(&[("a.b", &int), ("a", &b), ("c", &int)]));
+        let other = Arc::new(of(&[("c", &int), ("a", &b), ("a.b", &int)]));
+        let bits = |desc: &Arc<FieldDesc>, of: &[usize]| {
+            let mut bits = BitSet::new();
+            of.iter().for_each(|&bit| bits.set(bit));
+            Some(Marks::Bits {
+                desc: desc.clone(),
+                bits: bits.into(),
+            })
+        };
+        let paths = |of: &[&str]| Some(Marks::from_iter(of.iter().map(|p| p.to_string())));
+        for (older, newer, want, twice) in [
+            (
+                bits(&one, &[1]),
+                bits(&one, &[3]),
+                bits(&one, &[1, 3]),
+                &[][..],
+            ),
+            (
+                bits(&one, &[1, 4]),
+                bits(&one, &[1]),
+                bits(&one, &[1, 4]),
+                &["a.b"],
+            ),
+            (
+                bits(&one, &[1]),
+                bits(&other, &[3]),
+                bits(&other, &[3, 4]),
+                &[],
+            ),
+            (
+                bits(&one, &[3, 4]),
+                bits(&other, &[1, 4]),
+                bits(&other, &[1, 3, 4]),
+                &["c"],
+            ),
+            (bits(&one, &[1]), paths(&["a.b"]), bits(&one, &[1, 3]), &[]),
+            (
+                paths(&["c"]),
+                bits(&one, &[1, 4]),
+                bits(&one, &[1, 4]),
+                &["c"],
+            ),
+            (bits(&one, &[4]), None, None, &["c"]),
+            (None, bits(&one, &[1]), None, &["a.b"]),
+        ] {
+            let update = |marked: &Option<Marks>| MonitorUpdate {
+                marked: marked.clone(),
+                ..self::marked(0, &[])
+            };
+            let mut tail = update(&older);
+            tail.squash(update(&newer));
+            assert_eq!(tail.marked, want, "{older:?} {newer:?}");
+            assert_eq!(tail.overrun, twice, "{older:?} {newer:?}");
+        }
     }
 
     /// Boundary: `None` (every leaf) on either side. The union is every

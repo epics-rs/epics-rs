@@ -8,12 +8,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::access_security::AccessChecked;
 use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use super::blocking::tests::isolated_config;
 use super::crossed_exec::op as op_frame;
@@ -128,21 +128,19 @@ fn whole_update(body: &[u8]) -> (u32, f64) {
 /// and a `ring` one keeps each monitor's queue, of one update, itself.
 struct Arrays {
     now: PvField,
-    /// The array of `now`, which a GET shares until its reply is encoded.
-    elements: Arc<Vec<f64>>,
     monitors: Mutex<Vec<Box<dyn Fn(&Post) + Send>>>,
     /// The channel of the PV [`ENDS`], and the RPCs it has served.
     ends: Mutex<(Option<ChannelControl>, u32)>,
-    /// A GET has its value; its reply is still to be sent.
-    got: std::sync::mpsc::Sender<()>,
+    /// The RPC to [`HOLDS`] has its thread.
+    holds: std::sync::mpsc::Sender<()>,
     closed: std::sync::mpsc::Sender<()>,
 }
 
 /// Its source closes its channel as it serves the last of `OPS` RPCs.
 const ENDS: &str = "ends";
 
-/// A GET of it keeps its thread until half of `GETS` others have lost their
-/// value.
+/// An RPC to it keeps its thread until half of the `GETS` its client sent
+/// before it are gone.
 const HOLDS: &str = "holds";
 const GETS: u32 = 4 * 1024;
 
@@ -158,15 +156,7 @@ impl ChannelSource for Arrays {
     async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
         Some(desc())
     }
-    async fn get_value(&self, name: &[u8]) -> Option<PvField> {
-        let _ = self.got.send(());
-        if name == HOLDS.as_bytes() {
-            let by = deadline_from_now(FACT_BUDGET);
-            while Arc::strong_count(&self.elements) > GETS as usize / 2 {
-                assert!(Instant::now() < by, "the GETs keep their values");
-                std::thread::yield_now();
-            }
-        }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
         Some(self.now.clone())
     }
     async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
@@ -184,11 +174,22 @@ impl ChannelSource for Arrays {
     }
     async fn rpc_checked(
         &self,
-        _: AccessChecked,
+        checked: AccessChecked,
         _: FieldDesc,
         _: PvField,
         ctx: ChannelContext,
     ) -> Result<RpcReply, OpError> {
+        if checked.pv_name().as_ref() == HOLDS.as_bytes() {
+            // Each GET that waits has its context.
+            let waiting = || Arc::strong_count(&ctx.creds);
+            assert!(waiting() > GETS as usize / 4 * 3, "{} wait", waiting());
+            let _ = self.holds.send(());
+            let by = deadline_from_now(FACT_BUDGET);
+            while waiting() > GETS as usize / 2 {
+                assert!(Instant::now() < by, "the GETs are not gone");
+                std::thread::yield_now();
+            }
+        }
         ctx.log.warn("served");
         let mut ends = self.ends.lock();
         ends.1 += 1;
@@ -246,7 +247,7 @@ struct Served<S> {
     _server: S,
     addr: SocketAddr,
     source: Arc<Arrays>,
-    got: std::sync::mpsc::Receiver<()>,
+    holds: std::sync::mpsc::Receiver<()>,
     closed: std::sync::mpsc::Receiver<()>,
 }
 
@@ -255,15 +256,22 @@ impl<S> Served<S> {
         serve: impl FnOnce(DynSource, PvaServerConfig) -> (S, SocketAddr),
         send_timeout: Duration,
     ) -> Self {
-        let (got_tx, got) = std::sync::mpsc::channel();
+        Self::start_of(serve, send_timeout, ARRAY)
+    }
+
+    /// The source's array has `bytes`, until the first post.
+    fn start_of(
+        serve: impl FnOnce(DynSource, PvaServerConfig) -> (S, SocketAddr),
+        send_timeout: Duration,
+        bytes: usize,
+    ) -> Self {
+        let (holds_tx, holds) = std::sync::mpsc::channel();
         let (tx, closed) = std::sync::mpsc::channel();
-        let elements = Arc::new(vec![0.0; ARRAY / 8]);
         let source = Arc::new(Arrays {
-            now: array_of(PvArray::from_owner(elements.clone()), 0.0),
-            elements,
+            now: array_of(vec![0.0; bytes / 8].into(), 0.0),
             monitors: Mutex::default(),
             ends: Mutex::default(),
-            got: got_tx,
+            holds: holds_tx,
             closed: tx,
         });
         let config = PvaServerConfig {
@@ -275,7 +283,7 @@ impl<S> Served<S> {
             _server: server,
             addr,
             source,
-            got,
+            holds,
             closed,
         }
     }
@@ -354,27 +362,27 @@ impl<S> Served<S> {
         (client, execs)
     }
 
-    fn replies_nobody_reads(&self, command: Command, subcmd: u8) {
+    fn replies_nobody_reads(&self, command: Command, subcmd: u8, bytes: usize) {
         let (mut client, execs) = self.execs(command, subcmd, "ring", OPS);
         let since = large::since_now();
         client.send(&execs);
         // A block is up to twice the frame that grew it.
-        self.assert_held(client, &since, 2 * (send_budget() + 2 * ARRAY));
+        self.assert_held(client, &since, 2 * (send_budget() + 2 * bytes));
     }
 
-    /// The server is stopped while the replies of thousands of GETs wait for a
-    /// client that reads none, and the thread that would end them is taken.
-    fn a_stop_behind_replies_nobody_reads(self) {
-        let (mut client, execs) = self.execs(Command::Get, 0x00, "ring", GETS);
+    /// The server is stopped while thousands of GETs wait for a client that
+    /// reads no reply, and the thread that would end them is taken. No reply is
+    /// encoded any more.
+    fn a_stop_behind_replies_nobody_reads(self, command: Command, subcmd: u8) {
+        let (mut client, execs) = self.execs(command, subcmd, "ring", GETS);
         let holds = client.create(3, HOLDS);
         let request = build_pv_request_fields(&["value"], false);
-        client.send(&op_frame(Command::Get, holds, GETS, 0x08, &[&request]));
-        client.reply(Command::Get);
+        client.send(&op_frame(Command::Rpc, holds, GETS, 0x08, &[&request]));
+        client.reply(Command::Rpc);
+        let since = large::since_now();
         client.send(&execs);
-        client.send(&op_frame(Command::Get, holds, GETS, 0x00, &[]));
-        for _ in 0..=GETS {
-            self.got.recv_timeout(FACT_BUDGET).expect("a GET's value");
-        }
+        client.send(&op_frame(Command::Rpc, holds, GETS, 0x00, &[&request]));
+        self.holds.recv_timeout(FACT_BUDGET).expect("the RPC runs");
         let source = Arc::downgrade(&self.source);
         drop(self);
         let by = deadline_from_now(FACT_BUDGET);
@@ -382,6 +390,8 @@ impl<S> Served<S> {
             assert!(Instant::now() < by, "the server is not gone");
             std::thread::yield_now();
         }
+        let taken = since.taken();
+        assert!(taken < OPS as usize, "{taken} blocks taken");
     }
 
     /// Every RPC is served when the channel closes, and few are answered.
@@ -478,7 +488,10 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
     };
     for pv in NAMES {
         start(Duration::from_secs(1)).first_values_nobody_reads(pv);
-        start(Duration::from_secs(1)).updates_nobody_reads(pv);
+        // The first values fit in the sockets, so that a client slow to read
+        // them is not taken for a stopped one.
+        large::wait_for_none();
+        Served::start_of(&serve, Duration::from_secs(1), 8).updates_nobody_reads(pv);
         start(FACT_BUDGET).an_echo_passes_the_updates_that_wait(pv);
     }
     for (command, subcmd) in [
@@ -486,7 +499,21 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
         (Command::Put, 0x40),
         (Command::Rpc, 0x00),
     ] {
-        start(Duration::from_secs(1)).replies_nobody_reads(command, subcmd);
+        // The second fills the budget alone, however much the system buffers.
+        for bytes in [ARRAY, ARRAY.max(2 * send_budget().next_power_of_two())] {
+            large::wait_for_none();
+            Served::start_of(&serve, Duration::from_secs(1), bytes)
+                .replies_nobody_reads(command, subcmd, bytes);
+        }
+    }
+}
+
+fn stops_behind_replies_nobody_reads<S>(
+    serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr),
+) {
+    for (command, subcmd) in [(Command::Get, 0x00), (Command::Put, 0x40)] {
+        large::wait_for_none();
+        Served::start(&serve, FACT_BUDGET).a_stop_behind_replies_nobody_reads(command, subcmd);
     }
 }
 
@@ -564,8 +591,9 @@ fn the_blocking_driver_stops_behind_replies_nobody_reads() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    Served::start(driven_with(DriverKind::Blocking), FACT_BUDGET)
-        .a_stop_behind_replies_nobody_reads();
+    stops_behind_replies_nobody_reads(|source, config| {
+        driven_with(DriverKind::Blocking)(source, config)
+    });
 }
 
 #[cfg(unix)]
@@ -574,8 +602,9 @@ fn the_reactor_driver_stops_behind_replies_nobody_reads() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    Served::start(driven_with(DriverKind::Reactor), FACT_BUDGET)
-        .a_stop_behind_replies_nobody_reads();
+    stops_behind_replies_nobody_reads(|source, config| {
+        driven_with(DriverKind::Reactor)(source, config)
+    });
 }
 
 #[cfg(tokio_backend)]
@@ -584,6 +613,5 @@ fn the_tokio_driver_stops_behind_replies_nobody_reads() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    Served::start(super::read_race::driven_by_tokio_with, FACT_BUDGET)
-        .a_stop_behind_replies_nobody_reads();
+    stops_behind_replies_nobody_reads(super::read_race::driven_by_tokio_with);
 }

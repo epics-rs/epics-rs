@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::pv::ProcessVariable;
 use epics_base_rs::server::records::scalcout::ScalcoutRecord;
 use epics_base_rs::server::records::sseq::SseqRecord;
 use epics_base_rs::types::EpicsValue;
@@ -228,4 +229,27 @@ async fn name_to_dbaddr_gives_the_dbf_type_of_every_field_class() {
     for pv in ["X.TIME$", "X.MLOK$", "C.RPCL$"] {
         assert_eq!(addr(pv), None, "{pv}");
     }
+}
+
+/// The step's switches have a case for the type the PV's clients were told,
+/// whatever number it holds.
+#[epics_macros_rs::epics_test]
+async fn sseq_moves_a_pv_typed_by_ca_as_a_double() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc("record(sseq, \"SQ\") {}\n").await;
+    for (name, value) in [("A", 5), ("B", 1)] {
+        db.add_simple_pv(ProcessVariable::new(name, EpicsValue::Int64(value)).typed_by_ca())
+            .expect("a new name");
+    }
+    for (link, pv) in [("DOL1", "A"), ("LNK1", "B")] {
+        db.put_record_field_from_ca_no_notify("SQ", link, EpicsValue::String(pv.into()))
+            .await
+            .expect("a client's put");
+    }
+    assert_eq!(db.get_pv("SQ.DT1").unwrap(), EpicsValue::Short(10));
+    assert_eq!(db.get_pv("SQ.LT1").unwrap(), EpicsValue::Short(10));
+    run(&db, "SQ", idle("SQ")).await;
+    assert_eq!(db.get_pv("B").unwrap(), EpicsValue::Double(5.0));
 }

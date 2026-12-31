@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use asyn_rs::error::AsynResult;
+use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PidGainKind, PollFailure};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
@@ -55,6 +55,8 @@ struct Stage {
     off_at_load: Option<PortHandle>,
     /// The next move, once logged, waits in the driver until its sender is gone.
     held_move: Option<mpsc::Receiver<()>>,
+    /// The controller answers no poll.
+    dead: bool,
 }
 
 #[derive(Clone, Default)]
@@ -140,6 +142,12 @@ impl AsynMotor for Axis {
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         let mut stage = self.0.lock().unwrap();
         stage.polls += 1;
+        if stage.dead {
+            return Err(AsynError::Status {
+                status: AsynStatus::Timeout,
+                message: "no answer".into(),
+            });
+        }
         if stage.target.is_none()
             && let Some(port) = stage.off_at_rest.take()
         {
@@ -1260,6 +1268,108 @@ async fn a_put_special_answers_is_lost_with_its_line_only() {
     }
     let _put = rig.put(0, "PCOF", EpicsValue::Double(0.25)).await;
     rig.sent(0, &["gain 0.25"]).await;
+}
+
+/// A pass that begins with a refusal in STAT, by `put`: whatever its `link` reaches puts a new
+/// DHLM, and neither that nor the move is held back as with a dead controller.
+async fn a_refusal_ahead_of_the_link(
+    name: &'static str,
+    [link, to, value]: [&str; 3],
+    put: (&str, EpicsValue),
+) {
+    let records = format!(
+        r#"field(URIP, "Yes") field(RRES, "1") }}
+        record(ao, "DP:to") {{ field(VAL, "20") }}
+        record(calcout, "DP:back") {{ field(INPA, "{value}") field(CALC, "B:=B+1;A")
+        field(DOPT, "Use OCAL") field(OCAL, "100+B") field(OUT, "DP:m0.DHLM NPP")"#
+    );
+    let rig = Rig::new(name, &records).await;
+    let limit = rig.put_during(0, "DHLM", EpicsValue::Double(90.0));
+    rig.refused(REFUSALS[0], limit).await;
+    rig.until(0, "STAT", COMM).await;
+    rig.enable(REFUSALS[0]);
+    if link == "DOL" {
+        rig.put_during(0, "OMSL", EpicsValue::Enum(1)).await;
+    }
+    rig.put_during(0, link, EpicsValue::String(to.into())).await;
+    assert_eq!(rig.alarm(), [COMM, INVALID]);
+
+    rig.put_during(0, put.0, put.1).await;
+    let sent = || rig.axes[0].sent();
+    let moves = || sent().iter().any(|command| command == "move by 20");
+    assert!(wait_until(moves).await, "sent {:?}", sent());
+    rig.axes[0].arrive(0.0);
+    rig.until(0, "DMOV", 1).await;
+    let all = || {
+        let passes = rig.db.get_pv("DP:back.B").unwrap().to_f64().unwrap() as i32;
+        let limits = (1..=passes).map(|pass| format!("high limit {}", 100 + pass));
+        let sent = sent().into_iter().filter(|c| c.starts_with("high limit"));
+        passes > 0 && limits.eq(sent)
+    };
+    assert!(wait_until(all).await, "sent {:?}", sent());
+    rig.until(0, "STAT", 0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_from_behind_rdbl_does_not_take_a_refusal_for_a_dead_controller() {
+    let link = ["RDBL", "DP:back PP", "DP:m0.RMP"];
+    a_refusal_ahead_of_the_link("DPRDBL", link, ("VAL", EpicsValue::Double(20.0))).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_from_behind_dol_does_not_take_a_refusal_for_a_dead_controller() {
+    let link = ["DOL", "DP:back PP", "DP:to"];
+    a_refusal_ahead_of_the_link("DPDOL", link, ("PROC", EpicsValue::Char(1))).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_from_behind_rlnk_does_not_take_a_refusal_for_a_dead_controller() {
+    let link = ["RLNK", "DP:back.C PP", "DP:m0.RMP"];
+    a_refusal_ahead_of_the_link("DPRLNK", link, ("VAL", EpicsValue::Double(20.0))).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_dol_value_refused_by_the_queue_is_no_order_again() {
+    let records = r#"field(OMSL, "closed_loop") field(DOL, "DP:to") }
+        record(ao, "DP:to") { field(VAL, "0")"#;
+    let rig = Rig::new("DPAGAIN", records).await;
+    rig.port.set_enable(-1, false).unwrap();
+    rig.db
+        .put_record_field_from_ca_no_notify("DP:to", "VAL", EpicsValue::Double(20.0))
+        .await
+        .unwrap();
+    let refused_by_a_pass = async || {
+        let from = rig.refusals("port DPAGAIN disabled");
+        rig.put_during(0, "PROC", EpicsValue::Char(1)).await;
+        rig.ended_refused(0);
+        rig.refusals("port DPAGAIN disabled") - from
+    };
+    // A line for each message: a move has several, a status request one.
+    assert!(refused_by_a_pass().await > 1);
+    for _ in 0..4 {
+        assert_eq!(refused_by_a_pass().await, 1);
+    }
+    rig.port.set_enable(-1, true).unwrap();
+    rig.put_during(0, "PROC", EpicsValue::Char(1)).await;
+    rig.polled().await;
+    rig.sent(0, &[]).await;
+}
+
+/// The COMM_ALARM that is the controller's own: build_trans queues nothing (devMotorAsyn.c:530-532).
+#[epics_base_rs::epics_test]
+async fn a_move_for_a_dead_controller_is_not_sent() {
+    let rig = Rig::new("DPDEAD", "").await;
+    let dead = |now| rig.axes[0].0.lock().unwrap().dead = now;
+    dead(true);
+    rig.until(0, "STAT", COMM).await;
+    rig.put_during(0, "VAL", EpicsValue::Double(5.0)).await;
+    // The poller takes this from the same queue, behind a move.
+    drop(rig.hold().await);
+    assert_eq!(rig.axes[0].sent(), [""; 0]);
+
+    // The retry, on the first status of a controller that answers.
+    dead(false);
+    rig.sent(0, &["move 5"]).await;
 }
 
 #[epics_base_rs::epics_test]

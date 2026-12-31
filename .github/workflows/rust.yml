@@ -199,10 +199,10 @@ jobs:
   # accidental; `--all-features` is now the hosted backend like every other row,
   # so the reading has to be asked for.
   #
-  # Clippy here is NOT a replacement for anything: no row in this workflow ever
-  # ran clippy at `--all-features`, so the exec backend has never been linted in
-  # CI. The five feature rows this job replaces compiled it at default lint
-  # levels only.
+  # Clippy here is NOT a replacement for anything: the five feature rows this
+  # job replaces compiled the exec backend at default lint levels only, and the
+  # clippy step with every feature, in `no-default-features`, lints the hosted
+  # backend.
   exec-backend:
     runs-on: ubuntu-latest
 
@@ -346,6 +346,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: 1.99.0
+        components: clippy
     - uses: Swatinem/rust-cache@v2
       with:
         key: no-default-features
@@ -370,6 +371,11 @@ jobs:
       env:
         RUSTFLAGS: -D warnings
         RUSTDOCFLAGS: -D warnings
+    # The PVA gateway, mqtt's IOC and CA's service discovery are in no default
+    # feature set, so the other two clippy steps never read them. Here and
+    # not in `all-features`, which takes more than an hour.
+    - name: Clippy with every feature
+      run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   # Every job above runs each test exactly ONCE, and that is the hole two
   # exec-backend defects walked through: `cancel_is_a_sync_point_resource_released`

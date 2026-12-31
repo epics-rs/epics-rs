@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use crate::channel_shape::{ChannelShape, ChannelValue};
 use crate::nt::NTScalar;
@@ -177,7 +177,10 @@ impl Openings {
         // name finds it: one found here is still to end, and takes `channel`
         // along.
         let mut open = self.0.lock();
-        let targets = names.into_iter().map(|name| db.find_opening(name));
+        let targets = names.into_iter().map(|name| {
+            let opening = db.find_opening(name)?;
+            db.serves_held_type(name, "PVA").then_some(opening)
+        });
         match targets.collect() {
             Some(targets) => {
                 open.insert(channel.clone(), targets);
@@ -205,7 +208,7 @@ impl OpeningWatch for Openings {
                     false
                 }
                 // What runs goes on, in the target that lost its name or in the
-                // group's other ones, and the client would send it again to
+                // group's other ones, and a pvxs client would send it again to
                 // those the names find next. Until it is answered, the end of a
                 // target the channel has alone still closes it.
                 _ => {
@@ -1485,7 +1488,12 @@ async fn channel_entry(
 ) -> Option<PvEntry> {
     let (entry, read) = db.channel_entry_from(name, peer).await?;
     // Read otherwise, `name` is no longer what the channel was created to.
-    if read != *cn || cn.json_suffix.is_some() && matches!(entry, PvEntry::Simple(_)) {
+    if read != *cn {
+        return None;
+    }
+    if let PvEntry::Simple(pv) = &entry
+        && (cn.json_suffix.is_some() || !pv.serves_held_type("PVA"))
+    {
         return None;
     }
     Some(entry)
@@ -1756,7 +1764,12 @@ impl ChannelSource for PvDatabaseSource {
 
     fn list_pvs(&self) -> Vec<RecordName> {
         let mut names = self.db.all_record_names();
-        names.extend(self.db.all_simple_pv_names());
+        let simple = self.db.all_simple_pv_names();
+        names.extend(
+            simple
+                .into_iter()
+                .filter(|name| self.db.serves_held_type(name.as_bytes(), "PVA")),
+        );
         // Aliases are independently addressable channel names —
         // a PVA client doing channelList must see them so it can
         // connect by alias. has_name and find_entry already
@@ -1831,7 +1844,7 @@ impl ChannelSource for PvDatabaseSource {
     fn searchable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name(&name).await }
+        async move { db.has_name(&name).await && db.serves_held_type(name.as_bytes(), "PVA") }
     }
 
     fn searchable_from(
@@ -1841,7 +1854,10 @@ impl ChannelSource for PvDatabaseSource {
     ) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name_from(&name, Some(requester)).await }
+        async move {
+            db.has_name_from(&name, Some(requester)).await
+                && db.serves_held_type(name.as_bytes(), "PVA")
+        }
     }
 
     /// [`Self::searchable`]'s answer on the spot, as pvxs `onSearch` answers:
@@ -1853,6 +1869,9 @@ impl ChannelSource for PvDatabaseSource {
             if let Some((resolver, name)) = self.db.search_resolver_for(name) {
                 self.searches.resolve(search, resolver, name);
             }
+            return false;
+        }
+        if !self.db.serves_held_type(name, "PVA") {
             return false;
         }
         match self.db.existence_gate_for(name) {
@@ -2182,7 +2201,7 @@ impl ChannelSource for PvDatabaseSource {
     fn is_writable(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { db.has_name(&name).await }
+        async move { db.has_name(&name).await && db.serves_held_type(name.as_bytes(), "PVA") }
     }
 
     /// pvxs's `SingleSource::onSubscribe` reads `record._options.DBE`
@@ -4791,6 +4810,64 @@ mod tests {
         assert!(db.has_name_no_resolve(b"LAZY:PV"));
     }
 
+    /// A PV typed by CA is found by no question of a PVA server, filtered or
+    /// not, also when the search resolver makes it, and is again once it is
+    /// reopened as one that is not. The PV next to it is there throughout.
+    #[epics_macros_rs::epics_test]
+    async fn a_pv_typed_by_ca_is_found_by_no_question() {
+        const LAZY: &[u8] = b"LAZY";
+        let int = |name: &[u8]| ProcessVariable::new(name, EpicsValue::Int64(1));
+        let db = Arc::new(PvDatabase::new());
+        db.add_simple_pv(int(b"CA").typed_by_ca()).unwrap();
+        db.add_simple_pv(int(b"BOTH")).unwrap();
+        let grown = db.clone();
+        db.set_search_resolver(Arc::new(move |name, _, _| {
+            let made =
+                name.as_bytes() == LAZY && grown.add_simple_pv(int(&name).typed_by_ca()).is_ok();
+            Box::pin(async move { made })
+        }))
+        .await;
+        let src = PvDatabaseSource::new(db.clone());
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        let answers = async |name: &[u8]| {
+            let channel = crate::server_native::ChannelControl::new(
+                1,
+                epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+            );
+            src.openings.open(&db, [name], &channel);
+            [
+                ("searchable", src.searchable(name).await),
+                (
+                    "searchable_from",
+                    src.searchable_from(name, requester()).await,
+                ),
+                ("claims", src.claims(name, &search)),
+                ("has_pv", src.has_pv(name).await),
+                ("is_writable", src.is_writable(name).await),
+                ("introspection", src.get_introspection(name).await.is_some()),
+                ("get", src.get_value(name).await.is_some()),
+                ("monitor", src.subscribe(name).await.is_some()),
+                ("open", !channel.is_closed()),
+            ]
+        };
+        for name in [LAZY, b"CA", br#"CA.{"dbnd":{"d":1}}"#] {
+            for (what, found) in answers(name).await {
+                assert!(!found, "{what} of {}", String::from_utf8_lossy(name));
+            }
+        }
+        assert!(db.find_pv("LAZY").is_some(), "made, and not served");
+        for (what, found) in answers(b"BOTH").await {
+            assert!(found, "{what} of BOTH");
+        }
+        assert_eq!(src.list_pvs(), ["BOTH"]);
+
+        db.reopen_simple_pv(int(b"CA")).unwrap();
+        for (what, found) in answers(b"CA").await {
+            assert!(found, "{what} after the reopen");
+        }
+    }
+
     /// A gate that records the names it is asked about and answers `admits`
     /// of each after a yield.
     fn recording_gate(
@@ -5149,7 +5226,7 @@ mod tests {
 
             let mut ctx = make_ctx("lab-pc1", "op", "ca");
             ctx.peer = requester();
-            let (close, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (close, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             src.notify_channel_open(name, &ctx, &ChannelControl::new(1, close));
             assert!(closed.try_recv().is_err(), "closed at its open");
             assert!(db.remove_simple_pv(resolved).await.is_some());
@@ -6338,8 +6415,10 @@ ASG(LOCKED) {
             "a second peer's channel owns its own filter state"
         );
 
-        let channel =
-            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let channel = crate::server_native::ChannelControl::new(
+            1,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        );
         source.notify_channel_close(name.as_bytes(), &ctx_a, &channel);
         assert!(
             source.channels.lock().get(&ctx_a.peer).is_none(),
@@ -6361,7 +6440,7 @@ ASG(LOCKED) {
         let open = || {
             let channel = crate::server_native::ChannelControl::new(
                 1,
-                tokio::sync::mpsc::unbounded_channel().0,
+                epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
             );
             openings.open(&db, [&b"PV"[..]], &channel);
             channel
@@ -6396,8 +6475,10 @@ ASG(LOCKED) {
             db.add_pv(name, EpicsValue::Double(1.0)).await.unwrap();
         }
         let openings = Openings::watching(&db);
-        let channel =
-            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let channel = crate::server_native::ChannelControl::new(
+            1,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        );
         openings.open(&db, [&b"A"[..], b"B"], &channel);
         for name in ["A", "B"] {
             db.remove_simple_pv(name).await.unwrap();
@@ -7011,7 +7092,10 @@ ASG(LOCKED) {
                 .await
                 .expect("an update must post within 2s")
                 .expect("stream open");
-        let marked = update.marked.expect("a record update declares its marks");
+        let marked = update
+            .marked
+            .expect("a record update declares its marks")
+            .into_vec();
 
         assert!(
             marked.iter().any(|m| m == "value"),
@@ -7707,6 +7791,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             property
                 .marked
                 .as_ref()
+                .and_then(|m| m.paths())
                 .is_some_and(|m| m.iter().any(|l| l == "display.units")),
             "the EGU post marks display.units"
         );
@@ -7785,7 +7870,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     /// drain a monitor without a reactor.
     #[epics_macros_rs::epics_test]
     async fn the_upstream_seed_is_the_first_item_and_needs_no_await() {
-        use tokio::sync::mpsc::error::TryRecvError;
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 
         let db = Arc::new(PvDatabase::new());
         db.add_pv("SEED:MON", EpicsValue::Double(7.0))
@@ -7844,6 +7929,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             value
                 .marked
                 .expect("a record update declares its marks")
+                .into_vec()
                 .iter()
                 .any(|m| m == "value"),
             "the positive control: a marking event still comes through"
@@ -7934,8 +8020,8 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     /// monitor, which is why the mapping is spelled once in `from_queue_err`.
     #[epics_macros_rs::epics_test]
     async fn an_idle_record_monitor_is_empty_not_disconnected() {
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
         use epics_base_rs::server::records::ai::AiRecord;
-        use tokio::sync::mpsc::error::TryRecvError;
 
         let db = Arc::new(PvDatabase::new());
         db.add_record("AI:IDLE", Box::new(AiRecord::new(0.0)))
@@ -8990,7 +9076,7 @@ ASG(PLAIN) {
     /// involved in the alarm-only one staying empty.
     #[epics_macros_rs::epics_test]
     async fn a_dbe_alarm_monitor_is_not_woken_by_a_value_only_post() {
-        use tokio::sync::mpsc::error::TryRecvError;
+        use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 
         let db = ai_db("AI:DBEALARM").await;
         let source = PvDatabaseSource::new(db.clone());
@@ -9059,7 +9145,10 @@ ASG(PLAIN) {
                 .await
                 .expect("a DBE_PROPERTY post must reach every monitor")
                 .expect("stream open");
-        let marked = update.marked.expect("a record update declares its marks");
+        let marked = update
+            .marked
+            .expect("a record update declares its marks")
+            .into_vec();
         assert!(
             marked.iter().any(|m| m.starts_with("display.")),
             "a property post marks the getProperties leaves, got {marked:?}"
@@ -9116,7 +9205,8 @@ ASG(PLAIN) {
                         )
                     })
                     .expect("stream open");
-            marked_sets.push(update.marked.expect("a record update declares its marks"));
+            let marked = update.marked.expect("a record update declares its marks");
+            marked_sets.push(marked.into_vec());
         }
 
         assert!(
@@ -10215,7 +10305,8 @@ ASG(PLAIN) {
                         monitor.recv(),
                     );
                     let update = next.await.expect("an update").expect("stream open");
-                    if update.marked.iter().any(|m| m.iter().any(|m| m == "value")) {
+                    let marked = update.marked.as_ref().and_then(|m| m.paths());
+                    if marked.is_some_and(|m| m.iter().any(|m| m == "value")) {
                         break update;
                     }
                 };
@@ -10287,7 +10378,8 @@ ASG(PLAIN) {
             let marks = update
                 .marked
                 .clone()
-                .expect("a record update declares its marks");
+                .expect("a record update declares its marks")
+                .into_vec();
             if !marks.iter().any(|m| m == "value") {
                 // the DBE_PROPERTY subscription's own post — not this test's
                 continue;

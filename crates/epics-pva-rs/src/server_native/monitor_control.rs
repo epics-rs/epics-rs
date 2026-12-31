@@ -5,7 +5,7 @@
 //! pair. It does NOT reproduce pvxs's full `servermon` flow control —
 //! there is no separate queue-`limit` vs pipeline-`window`, no
 //! coalesce-to-tail `post()`, and `force_post` cannot over-fill past the
-//! channel cap (tokio mpsc has no over-fill). Source authors who need
+//! channel cap (the queue has no over-fill). Source authors who need
 //! exact pvxs monitor semantics must layer those on top.
 //!
 //! - `try_post(value)` — non-blocking send subject to the high
@@ -40,7 +40,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 /// Result of a `try_post` / `force_post` attempt. `Ok(())` means
 /// delivered; the error variants distinguish "receiver dropped"
@@ -112,7 +112,7 @@ impl<T> MonitorControlOp<T> {
 
     /// Send ignoring the high watermark. Unlike pvxs `forcePost` it
     /// cannot over-fill: it still fails with `ChannelFull` at the hard
-    /// channel cap, since the underlying tokio mpsc has no over-fill /
+    /// channel cap, since the underlying queue has no over-fill /
     /// force-overwrite semantics.
     pub fn force_post(&self, value: T) -> Result<(), PostError<T>> {
         self.tx.try_send(value).map_err(|e| match e {
@@ -233,6 +233,20 @@ mod tests {
         op.try_post(1).expect("first");
         op.force_post(2).expect("force_post bypasses HW");
         assert_eq!(op.pending(), 2);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn the_cap_hands_the_value_back_and_a_gone_producer_leaves_its_values() {
+        let (op, mut rx) = MonitorControlOp::<i32>::channel(2);
+        op.force_post(1).expect("first");
+        op.force_post(2).expect("second");
+        assert!(matches!(op.force_post(3), Err(PostError::ChannelFull(3))));
+        assert_eq!(rx.recv().await, Some(1));
+        op.force_post(4).expect("the receive made room");
+        drop(op);
+        assert_eq!(rx.recv().await, Some(2));
+        assert_eq!(rx.recv().await, Some(4));
+        assert_eq!(rx.recv().await, None);
     }
 
     #[epics_macros_rs::epics_test]

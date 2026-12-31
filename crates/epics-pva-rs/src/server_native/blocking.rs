@@ -146,7 +146,7 @@
 //! `Direct`. A client that unicasts or broadcasts a SEARCH to this server's
 //! port is answered; one that relies on being told we exist is not, yet.
 
-// RTEMS-EXEC-MODEL-ALLOW(25): checked - all 25 run and pass in the
+// RTEMS-EXEC-MODEL-ALLOW(29): checked - all 29 run and pass in the
 // exec-backend suite. The three inactivity-deadline tests were added to the
 // count after running them there: the deadline they exercise lives in the
 // writer task, which is the same task on both backends. So was the
@@ -184,7 +184,6 @@ use super::tcp::{ConnInit, handle_connection_io};
 use crate::config::Endpoint;
 use crate::config::env::IgnoreList;
 use crate::error::{PvaError, PvaResult};
-use crate::liveness_clock::LivenessClock;
 use crate::udp_collector::{Dests, Family, SearchListener, UdpManager};
 
 /// The EPICS priority every PVA server thread runs at.
@@ -1052,7 +1051,7 @@ impl BlockingPvaServer {
             channel_invalidator: invalidator,
             tx_limit: set_options(&stream),
             writer_reactor: self.writer_reactor(reactor),
-            liveness_clock: LivenessClock::System,
+            liveness_clock: config.liveness_clock(),
             tcp_port,
             claims: self.claims.clone(),
         };
@@ -1210,6 +1209,7 @@ pub(super) fn handle_udp_search_blocking<'r>(
 pub(super) mod tests {
     use super::*;
     use crate::codec::PvaCodec;
+    use crate::liveness_clock::LivenessClock;
     use crate::proto::{
         ByteOrder, Command, PvaHeader, ReadExt, WriteExt, encode_string_into, ip_from_bytes,
         ip_to_bytes,
@@ -2243,8 +2243,8 @@ pub(super) mod tests {
     /// early on a live one.
     ///
     /// On a [`ManualClock`]: the peer talks every half period, each frame
-    /// is known to be stamped once its echo comes back, and each expiry is
-    /// known to be evaluated once its re-arm is recorded. Nothing here
+    /// is known to be stamped once the loop has listened again, and each
+    /// expiry is known to be evaluated once its re-arm is recorded. Nothing here
     /// waits on the wall clock, so load cannot stretch the peer's silence.
     /// Every re-arm must land one period after the last frame, which is
     /// what a deadline that re-armed for the full period would miss.
@@ -2313,6 +2313,13 @@ pub(super) mod tests {
             h.client.send(&echo);
             h.client
                 .read_until_control(crate::proto::ControlCommand::EchoResponse);
+            tokio::time::timeout(RETIRE_BOUND, async {
+                while clock.listening().is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the loop never listened again");
             last_frame = now;
         }
         assert!(
@@ -2333,15 +2340,109 @@ pub(super) mod tests {
         );
     }
 
-    /// Every `has_pv` waits until the gate opens.
+    /// The server's own ECHO is not put behind a full queue, where it would
+    /// hold up the read loop, and a client that has read nothing for `pause`,
+    /// but sent its own ECHOs, has its line when it reads again.
+    async fn reads_again_after(pause: Duration) {
+        use super::super::tcp::SERVER_ECHO_PERIOD;
+        use crate::liveness_clock::ManualClock;
+        use crate::proto::ControlCommand;
+        const IDLE: Duration = Duration::from_secs(40);
+        // More than the queue and the sockets hold.
+        const LARGE: usize = 8 << 20;
+        let period = SERVER_ECHO_PERIOD.get();
+        let config = PvaServerConfig {
+            idle_timeout: IDLE,
+            send_timeout: RETIRE_BOUND,
+            ..isolated_config()
+        };
+        let clock = Arc::new(ManualClock::default());
+        let mut h = Harness::start_with_clock(
+            config,
+            Arc::new(ConnRegistry::new()),
+            LivenessClock::Manual(clock.clone()),
+            test_source(),
+            PeerEntry::new(false),
+        );
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let echo = |payload: Vec<u8>| app_frame(Command::Echo, ByteOrder::Little, payload);
+        // One period of both tickers, each evaluated.
+        let mut now = Duration::ZERO;
+        let mut tick = || {
+            now += period;
+            clock.advance(period);
+            until("a tick was never evaluated", &|| {
+                let next = clock.ticks().into_iter().filter(|&at| at == now + period);
+                next.count() == 2
+            });
+        };
+
+        h.client.read_until(Command::ConnectionValidation);
+        h.client.send(&echo(vec![0; LARGE]));
+        let mut head = [0; PvaHeader::SIZE];
+        h.client.0.read_exact(&mut head).expect("the large answer");
+        until("the large ECHO was never done", &|| {
+            clock.listening().is_some()
+        });
+        let mut waited = Duration::ZERO;
+        while waited < pause {
+            tick();
+            waited += period;
+            let before = clock.listening().expect("at rest");
+            let both = [echo(b"alive".to_vec()), echo_request()].concat();
+            h.client.send(&both);
+            until("the ECHO was never read", &|| {
+                clock.listening().is_some_and(|now| now > before)
+            });
+        }
+        let mut answer = vec![0; LARGE];
+        h.client.0.read_exact(&mut answer).expect("the rest of it");
+        let (header, body) = h.client.read_frame();
+        assert_eq!(
+            (header.command, &body[..]),
+            (Command::Echo.code(), &b"alive"[..])
+        );
+
+        h.client.send(&echo(b"room".to_vec()));
+        let (header, body) = h.client.read_frame();
+        assert_eq!(
+            (header.command, &body[..]),
+            (Command::Echo.code(), &b"room"[..])
+        );
+        tick();
+        let (header, _) = h.client.read_frame();
+        assert!(header.flags.is_control());
+        assert_eq!(header.command, ControlCommand::EchoRequest.code());
+        let _ = h.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_reads_again_after_one_echo_period_has_its_line() {
+        reads_again_after(Duration::from_secs(15)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_reads_again_after_the_idle_limit_has_its_line() {
+        reads_again_after(Duration::from_secs(60)).await;
+    }
+
+    /// Finds "here" at once, all other names once the gate opens.
     struct GatedSource(tokio::sync::watch::Sender<bool>);
 
     impl crate::server_native::ChannelSource for GatedSource {
         fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
             Vec::new()
         }
-        async fn has_pv(&self, _: &[u8]) -> bool {
-            let _ = self.0.subscribe().wait_for(|open| *open).await;
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            if name != b"here" {
+                let _ = self.0.subscribe().wait_for(|open| *open).await;
+            }
             true
         }
         async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
@@ -2366,6 +2467,97 @@ pub(super) mod tests {
         ) -> Option<crate::server_native::MonitorStream<PvField>> {
             None
         }
+    }
+
+    const GATED_IDLE: Duration = Duration::from_millis(200);
+
+    /// Wait until the read loop has listened more often than `before` times.
+    fn listens_again(clock: &crate::liveness_clock::ManualClock, before: usize) -> usize {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
+        loop {
+            if let Some(now) = clock.listening().filter(|&now| now > before) {
+                return now;
+            }
+            assert!(Instant::now() < deadline, "the loop never listened again");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A connection on a [`ManualClock`] that sent each `first`, and then asked
+    /// for a channel that is found once the gate opens.
+    fn waits_for_a_channel(
+        first: &[Vec<u8>],
+    ) -> (
+        Arc<crate::liveness_clock::ManualClock>,
+        tokio::sync::watch::Sender<bool>,
+        Harness,
+    ) {
+        let config = PvaServerConfig {
+            idle_timeout: GATED_IDLE,
+            send_timeout: RETIRE_BOUND,
+            ..isolated_config()
+        };
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let gate = tokio::sync::watch::Sender::new(false);
+        let mut h = Harness::start_with_clock(
+            config,
+            Arc::new(ConnRegistry::new()),
+            LivenessClock::Manual(clock.clone()),
+            Arc::new(GatedSource(gate.clone())),
+            PeerEntry::new(false),
+        );
+        h.client.read_until(Command::ConnectionValidation);
+        eventually("the writer arms its deadline", || !clock.armed().is_empty());
+        let order = ByteOrder::Little;
+        let create = create_channel_payload(1, "G", order);
+        let create = app_frame(Command::CreateChannel, order, create);
+        let mut listened = 0;
+        for frame in first.iter().chain([&create]) {
+            h.client.send(frame);
+            listened = listens_again(&clock, listened);
+        }
+        (clock, gate, h)
+    }
+
+    /// While the answer of a channel waits for room, nobody listens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_that_waits_for_room_is_no_silence_of_the_client() {
+        use super::super::tcp::{LOOP_REPLIES_BYTES, LOOP_REPLY_COST};
+        // More than the queue and the sockets hold.
+        const LARGE: usize = 8 << 20;
+        let echo = |payload: Vec<u8>| app_frame(Command::Echo, ByteOrder::Little, payload);
+        // Its reply takes all room there is for those of the read loop.
+        const _: () = assert!(4 * u16::MAX as usize + LOOP_REPLY_COST > LOOP_REPLIES_BYTES);
+        let found = vec![(1, "here"); u16::MAX as usize];
+        let search = PvaCodec::new().build_search_batch(1, &found, [0; 4], 0, true);
+        let (clock, gate, mut h) = waits_for_a_channel(&[echo(vec![0; LARGE]), search]);
+        let listened = clock.listening().expect("at rest");
+        gate.send_replace(true);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
+        while clock.listening().is_some() {
+            assert!(Instant::now() < deadline, "the answer never waited");
+            thread::sleep(Duration::from_millis(1));
+        }
+        clock.advance(3 * GATED_IDLE);
+        h.client.read_until(Command::CreateChannel);
+        listens_again(&clock, listened);
+        h.client.send(&echo(b"alive".to_vec()));
+        h.client.read_until(Command::Echo);
+        let _ = h.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_does_not_end_the_silence_of_the_client() {
+        let ping = app_frame(Command::Echo, ByteOrder::Little, b"ping".to_vec());
+        let (clock, gate, mut h) = waits_for_a_channel(&[ping]);
+        let listened = clock.listening().expect("at rest");
+        clock.advance(GATED_IDLE / 2);
+        gate.send_replace(true);
+        h.client.read_until(Command::CreateChannel);
+        listens_again(&clock, listened);
+        clock.advance(GATED_IDLE / 2);
+        let result = h.wait_retired(RETIRE_BOUND).await;
+        assert!(result.is_ok(), "{result:?}");
     }
 
     /// A CREATE_CHANNEL resolver pause is the read loop's own silence, so
@@ -2428,21 +2620,23 @@ pub(super) mod tests {
             peer.bytes_in.load(Ordering::Relaxed) == consumed
         });
 
-        // A pause three periods long: the deadline that falls inside it
-        // does not reap, and re-arms.
-        let resume = 3 * IDLE;
-        clock.advance(resume);
-        let in_pause = armed(2);
-        assert!(in_pause > resume, "{in_pause:?}");
+        // The deadline that falls inside the pause does not reap, and
+        // re-arms, for half a period after the resume.
+        clock.advance(3 * IDLE);
+        assert_eq!(armed(2), 4 * IDLE);
+        clock.advance(IDLE / 2);
         gate.send_replace(true);
         for _ in 0..FRAMES {
             h.client.read_until(Command::CreateChannel);
         }
 
-        clock.advance(in_pause - resume);
+        within("the loop never listened again".into(), &|| {
+            clock.listening().is_some()
+        });
+        clock.advance(IDLE / 2);
         assert_eq!(
             armed(3),
-            resume + IDLE,
+            4 * IDLE + IDLE / 2,
             "the deadline after the resume counted the pause as peer silence"
         );
         let _ = h.finish().await;
@@ -2459,7 +2653,7 @@ pub(super) mod tests {
         use super::super::tcp::{CREATE_CHANNEL_QUEUE_DEPTH, CREATE_CHANNEL_RESOLVE_CONCURRENCY};
         use crate::liveness_clock::ManualClock;
         // Ticks every 15 s, so the close falls exactly on a tick.
-        const OP: Duration = Duration::from_secs(3600);
+        const OP: Duration = Duration::from_secs(60);
         const FRAMES: usize = CREATE_CHANNEL_RESOLVE_CONCURRENCY + CREATE_CHANNEL_QUEUE_DEPTH + 1;
         let order = ByteOrder::Little;
         let config = PvaServerConfig {
@@ -2511,7 +2705,7 @@ pub(super) mod tests {
         });
 
         let mut now = Duration::ZERO;
-        let resume = 50 * OP;
+        let resume = 3 * OP;
         advance_to(&h, &mut now, resume);
         assert!(
             open(&h),
@@ -2522,6 +2716,9 @@ pub(super) mod tests {
         for _ in 0..FRAMES {
             h.client.read_until(Command::CreateChannel);
         }
+        within("the loop never listened again", &|| {
+            clock.listening().is_some()
+        });
         advance_to(&h, &mut now, resume + OP - Duration::from_secs(1));
         assert!(
             open(&h),
@@ -2703,6 +2900,10 @@ pub(super) mod tests {
             last_bytes = now;
         }
 
+        h.until("the loop never listened again", |h| {
+            h.clock.listening().is_some_and(|n| n > 0)
+        })
+        .await;
         h.clock.advance(IDLE);
         let result = h.ended().await;
         assert!(
@@ -3995,23 +4196,27 @@ pub(super) mod tests {
 
     /// Bind a wildcard responder on `config`, send one unicast-flagged
     /// SEARCH to `dest` on its port out of loopback, then start the
-    /// responder; whether it answered. The send precedes the responder
+    /// responder, which answers it or not. The send precedes the responder
     /// thread, so the groups must be joined by the bind.
     #[cfg(target_os = "linux")]
-    fn answers_search_to(config: PvaServerConfig, dest: Ipv4Addr) -> bool {
+    fn assert_search_to(dest: Ipv4Addr, config: PvaServerConfig, answered: bool) {
         let (socket, lease) = wildcard_search_socket(&config);
         let client = group_client();
         client
             .0
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(if answered {
+                fact_budget::FACT_BUDGET
+            } else {
+                Duration::from_secs(1)
+            }))
             .expect("requester read timeout");
         let codec = PvaCodec { big_endian: false };
         let frame = codec.build_search(3, 9, "dut", [127, 0, 0, 1], client.port(), true);
         client.send(&frame, SocketAddr::from((dest, lease.port)));
         let (server, accept, udp) = start_udp_responder_on(socket, config);
-        let answered = client.0.recv_from(&mut [0u8; 1500]).is_ok();
+        let got = client.0.recv_from(&mut [0u8; 1500]);
         stop_all(&server, accept, udp);
-        answered
+        assert_eq!(got.is_ok(), answered, "{dest}: {got:?}");
     }
 
     /// pvxs joins a beacon group on the collector and listens on it only
@@ -4030,15 +4235,9 @@ pub(super) mod tests {
             interfaces: vec![SocketAddr::from((iface, 0)).into()],
             ..isolated_config()
         };
-        assert!(answers_search_to(config(true, Ipv4Addr::LOCALHOST), group));
-        assert!(!answers_search_to(
-            config(false, Ipv4Addr::LOCALHOST),
-            group
-        ));
-        assert!(answers_search_to(
-            config(true, Ipv4Addr::new(127, 0, 0, 2)),
-            group
-        ));
+        assert_search_to(group, config(true, Ipv4Addr::LOCALHOST), true);
+        assert_search_to(group, config(false, Ipv4Addr::LOCALHOST), false);
+        assert_search_to(group, config(true, Ipv4Addr::new(127, 0, 0, 2)), true);
     }
 
     /// A unicast SEARCH to a local address outside `EPICS_PVAS_INTF_ADDR_LIST`
@@ -4050,8 +4249,8 @@ pub(super) mod tests {
             interfaces: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()],
             ..isolated_config()
         };
-        assert!(answers_search_to(config(), Ipv4Addr::LOCALHOST));
-        assert!(!answers_search_to(config(), Ipv4Addr::new(127, 0, 0, 2)));
+        assert_search_to(Ipv4Addr::LOCALHOST, config(), true);
+        assert_search_to(Ipv4Addr::new(127, 0, 0, 2), config(), false);
     }
 
     /// A requester that sends to the group over loopback, as a forwarding

@@ -49,7 +49,7 @@ use epics_pva_rs::pv_request::PvRequest;
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::source::{ChannelControl, OpError, SourceRead};
 use epics_pva_rs::server_native::{
-    MonitorOutbox, MonitorRing, MonitorUpdate, RawMonitorEvent, SquashTail,
+    Marks, MonitorOutbox, MonitorRing, MonitorUpdate, RawMonitorEvent, SquashTail,
 };
 
 use super::error::{GwError, GwResult};
@@ -840,7 +840,7 @@ impl Fanout {
         if subscribers.any_decoded()
             && let Some(snapshot) = &cycle.snapshot
         {
-            subscribers.post_decoded(decoded_update(snapshot, desc, &changed));
+            subscribers.post_decoded(decoded_update(snapshot, desc, changed));
         }
         drop(state);
         subscribers.post_raw(RawMonitorEvent {
@@ -1088,15 +1088,17 @@ impl<T: SquashTail + Send + 'static> DecodedQueue for Mapped<T> {
 /// The decoded stream's update for the frame just folded into `snapshot`:
 /// the merged value, marked with that frame's own changed leaves, as
 /// pva2pva copies the upstream changedBitSet onto each element
-/// (`moncache.cpp:142,187`). A set root bit is the whole structure, which
-/// has no path: `marked: None`.
+/// (`moncache.cpp:142,187`). A set root bit is the whole structure:
+/// `marked: None`.
 fn decoded_update(
     snapshot: &Snapshot,
-    desc: &FieldDesc,
-    changed: &epics_pva_rs::proto::BitSet,
+    desc: &Arc<FieldDesc>,
+    changed: epics_pva_rs::proto::BitSet,
 ) -> MonitorUpdate {
-    let marked = (!changed.get(0))
-        .then(|| epics_pva_rs::pvdata::encode::changed_bitset_paths(desc, changed).into());
+    let marked = (!changed.get(0)).then(|| Marks::Bits {
+        desc: desc.clone(),
+        bits: changed.into(),
+    });
     MonitorUpdate {
         value: snapshot.value.clone().into(),
         marked,
@@ -1598,7 +1600,8 @@ impl Downstream {
     /// The hold of `upstream` on `link` ended, its link already moved:
     /// unregister it unless a newer hold replaced it, and close the channels
     /// attached to it. Its upstream has not gone, so a put or RPC running
-    /// there has its answer first, as its client would send it again.
+    /// there has its answer first: a pvxs client would send it again, and
+    /// this repository's would not know whether it ran.
     fn end(&self, upstream: &str, link: &Arc<HoldLink>) {
         let open = {
             let c = &mut *self.0.lock();
@@ -3559,11 +3562,11 @@ impl Drop for ChannelCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
     use epics_pva_rs::proto::{BitSet, ByteOrder};
     use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
     #[cfg(tokio_backend)]
     use std::sync::atomic::AtomicUsize;
-    use tokio::sync::mpsc::error::TryRecvError;
 
     /// What a monitor's queue holds now.
     fn drain<T>(queue: &mut MonitorRing<T>) -> Vec<T> {
@@ -4918,7 +4921,8 @@ mod tests {
     async fn a_served_lookup_pulls_no_other_subscription() {
         use epics_pva_rs::proto::Status;
         let cache = scripted_cache();
-        let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
+        let (opened_tx, mut opened_rx) =
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel::<(usize, bool)>();
         let start = {
             let (mut opens, mut started) = (0, 0);
             move |subscription: UpstreamSubscription| -> Opened {
@@ -6009,7 +6013,7 @@ mod tests {
     struct CountedUpstream {
         open: UpstreamOpen,
         opens: Arc<AtomicUsize>,
-        streams: parking_lot::Mutex<Vec<tokio::sync::mpsc::Sender<MonitorUpdate>>>,
+        streams: parking_lot::Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<MonitorUpdate>>>,
     }
 
     #[cfg(tokio_backend)]
@@ -6061,7 +6065,7 @@ mod tests {
                 | UpstreamOpen::UnansweredFirst => {}
                 UpstreamOpen::AfterRelease(release) => release.notified().await,
             }
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
             self.streams.lock().push(tx);
             Ok(Some(
                 epics_pva_rs::server_native::source::SubscriptionSeed {
@@ -6718,7 +6722,7 @@ mod tests {
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let (a, b, other) = (
             ChannelControl::new(1, tx.clone()),
             ChannelControl::new(2, tx.clone()),
@@ -6751,7 +6755,7 @@ mod tests {
             client,
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let (a, b) = (
             ChannelControl::new(1, tx.clone()),
             ChannelControl::new(2, tx),
@@ -6774,7 +6778,9 @@ mod tests {
     async fn a_removed_names_channels_close_before_its_monitors_end() {
         /// Whether the channel had closed when its monitor's queue ended.
         struct AtEnd {
-            closed: parking_lot::Mutex<tokio::sync::mpsc::UnboundedReceiver<ChannelControl>>,
+            closed: parking_lot::Mutex<
+                epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<ChannelControl>,
+            >,
             first: OnceLock<bool>,
         }
         impl std::task::Wake for AtEnd {
@@ -6789,7 +6795,7 @@ mod tests {
                 Arc::new(PvaClient::builder().build()),
                 Period::new(Duration::from_secs(60)).unwrap(),
             );
-            let (tx, closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             cache.insert_test_connection("US:M").await;
             let mut monitor = cache.insert_parked("US:M", Vec::new()).fanout.subscribe();
             cache.attach_downstream("US:M", &ChannelControl::new(1, tx));
@@ -6823,7 +6829,7 @@ mod tests {
                 Arc::new(PvaClient::builder().build()),
                 Period::new(Duration::from_secs(60)).unwrap(),
             );
-            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
             let (old, new) = (
                 ChannelControl::new(1, tx.clone()),
                 ChannelControl::new(2, tx),
@@ -6855,7 +6861,7 @@ mod tests {
             Arc::new(PvaClient::builder().build()),
             Period::new(Duration::from_secs(60)).unwrap(),
         );
-        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut closed) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let open = ChannelControl::new(1, tx);
         cache.insert_test_connection("US:A").await;
         let _monitor = cache.insert_parked("US:A", Vec::new()).fanout.subscribe();
@@ -8053,7 +8059,10 @@ mod tests {
     }
 
     fn channel(sid: u32) -> ChannelControl {
-        ChannelControl::new(sid, tokio::sync::mpsc::unbounded_channel().0)
+        ChannelControl::new(
+            sid,
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+        )
     }
 
     /// A downstream channel's close detaches it from the upstream it opened

@@ -31,6 +31,7 @@ use crate::device_state::*;
 use crate::device_support::{BuildError, DialLimitReset, EndTrans, LimitBuild};
 use crate::fields::*;
 use crate::flags::*;
+use status_update::Taken;
 
 /// EPICS Motor Record implementation.
 #[derive(Debug, Clone)]
@@ -58,8 +59,8 @@ pub struct MotorRecord {
     pub(crate) alarm: AlarmFields,
     /// Pending event for next process() call
     pending_event: Option<MotorEvent>,
-    /// The status that came with a `DelayExpired`.
-    delay_update: Option<asyn_rs::interfaces::motor::MotorStatus>,
+    /// What [`Self::take`] gave the pass that has yet to run.
+    taken: Option<Taken>,
     dol_read: DolRead,
     /// What [`Self::open_pass`] did of this pass ahead of `process()`.
     opened: Option<ProcessEffects>,
@@ -261,7 +262,7 @@ impl Default for MotorRecord {
             links: LinkFields::default(),
             alarm: AlarmFields::default(),
             pending_event: None,
-            delay_update: None,
+            taken: None,
             dol_read: DolRead::None,
             opened: None,
             trace: Default::default(),
@@ -630,16 +631,32 @@ impl MotorRecord {
         self.pending_event = Some(event);
     }
 
+    /// Every pass begins here, once: C has the status in the record before
+    /// it reads RDBL or DOL (motorRecord.cc:1276, 3687, 1999), and what
+    /// processes behind those links may read the record.
+    fn take(&mut self) -> Taken {
+        match self.pending_event.take() {
+            Some(event) => self.take_event(event),
+            None => self.determine_event(),
+        }
+    }
+
+    fn take_event(&mut self, event: MotorEvent) -> Taken {
+        match event {
+            MotorEvent::UserWrite(from) => Taken::Put(from),
+            MotorEvent::DeviceUpdate(status) => self.take_status(&status),
+            MotorEvent::DelayExpired => Taken::DelayExpired { with_status: false },
+        }
+    }
+
     /// The pass up to its link write.
     fn run_pass(&mut self) -> ProcessEffects {
-        // If wired to device state, determine event from shared mailbox;
-        // an injected event is not overwritten.
-        let event = match self.pending_event.take() {
-            None if self.device_state.is_some() => self.determine_event(),
-            injected => injected,
+        let taken = match self.taken.take() {
+            Some(taken) => taken,
+            None => self.take(),
         };
         self.end_open_loop_target();
-        self.process_event(event)
+        self.process_event(taken)
     }
 
     /// Runs a closed loop's pass as far as do_work's DOL read, and asks for
@@ -984,6 +1001,12 @@ impl Record for MotorRecord {
                 ds.hand_over(actions, settling);
                 self.settling_told = settling;
             }
+            // Nothing else reads the return on a port that polls on demand.
+            // Never from a poll's own pass, or a poll would ask for the next.
+            let looks = self.internal.away && !self.internal.polled && self.owes_motion();
+            if let Some(port) = self.port.as_ref().filter(|_| looks) {
+                port.look();
+            }
         }
 
         // Every pass, the move-start one included, ends in C process_exit
@@ -1022,6 +1045,7 @@ impl Record for MotorRecord {
     /// - CLOSED_LOOP DOL (motorRecord.cc:1994), after it: the pass is run up
     ///   to there, and goes by the readback.
     fn pre_process_actions(&mut self) -> ProcessActions {
+        self.taken = Some(self.take());
         // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes
         // takes the encoder and the RDBL dbGetLink never executes, so a
         // failed RDBL must not stop the axis while the encoder is in use.
@@ -1115,10 +1139,10 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
-        // Else what the last pass found stays: STAT may be the refusal's.
-        if !self.refusal_shows() {
-            self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
-        }
+        // A put from behind a link of a pass comes when the pass has taken a new
+        // status, and STAT is still of the last one.
+        self.internal.comm_alarm =
+            common.nsta == COMM_ALARM || common.stat == COMM_ALARM && !self.internal.refusal_shown;
         self.internal.disabled = common.disa == common.disv;
         field_access::check_loadpos(self, field)?;
         if self.internal.disabled || common.disp != 0 {
@@ -1287,17 +1311,16 @@ impl Record for MotorRecord {
                 port.force_poll();
             }
         }
-        if self.refusal_shows() {
+        let refusal =
+            self.internal.refusal_stands || self.internal.refused.iter().flatten().next().is_some();
+        self.internal.refusal_shown = refusal && !self.internal.comm_alarm;
+        if refusal {
             rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
         }
     }
 }
 
 impl MotorRecord {
-    fn refusal_shows(&self) -> bool {
-        self.internal.refusal_stands || !self.internal.refused.is_empty()
-    }
-
     fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
         // C 3372-3376: an undefined VAL short-circuits every other check.
         // C tests `udf == TRUE`, so a put byte of 2 or 255 is defined.

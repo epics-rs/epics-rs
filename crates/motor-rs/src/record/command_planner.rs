@@ -111,13 +111,14 @@ impl MotorRecord {
         self.opened = Some(effects);
     }
 
-    /// SET mode uses up a value that is not the last target, or it would start
+    /// SET mode uses up a value that is still a target, or it would start
     /// the axis once SET is 0. Under a Stop or a Pause only a position does,
     /// which waits for its end. A value used up is the last target too once SET
     /// is 0, but no order again before the axis was sent there.
     fn use_dol_up(&mut self) {
         let loads = self.loads_position();
-        let last = !loads && self.dol_is_last_target();
+        let refused = matches!(self.internal.dol, Some(dol) if dol.order == DolOrder::Refused);
+        let last = !loads && !refused && self.dol_is_last_target();
         let sent = last && self.internal.sent.to == self.internal.ldvl;
         let up = !last
             && self.in_set_mode()
@@ -171,7 +172,7 @@ impl MotorRecord {
             } else {
                 value == last || dial == self.internal.ldvl
             };
-            !(last || used_up)
+            self.refused_value_is_due(order) || !(last || used_up)
         };
         let waits = if new { self.leave_other_kind() } else { None };
         let val = if new || !(for_positions || used_up) {
@@ -305,6 +306,9 @@ impl MotorRecord {
                     self.mark(m::MIP);
                 }
                 self.leave_standing();
+            }
+            if let Some(dol) = &mut self.internal.dol {
+                dol.order = dol.order.max(DolOrder::Open);
             }
             // C 2345-2347: update the previous-target registers so the
             // suppressed divergence is not re-detected on every later
@@ -646,6 +650,11 @@ impl MotorRecord {
                 } else {
                     Phase::Missed
                 };
+            }
+            if let Some(dol) = &mut self.internal.dol
+                && dol.order == DolOrder::Refused
+            {
+                dol.order = DolOrder::GivenUp;
             }
             // The Go this pass brought too ends an idle Pause.
             if self.can_accept_command() && !mip.is_empty() {
@@ -1693,6 +1702,8 @@ impl MotorRecord {
             }
             return;
         }
+        // Whoever put it: a limit that refuses this number refuses it for DOL too.
+        let another = self.pos.dval != self.internal.ldvl;
         let goes = self.take_back_target();
         if self.internal.sent.phase == Phase::Running {
             // SPMG Move took MIP from a motion no stop was sent to, and C ends
@@ -1721,11 +1732,12 @@ impl MotorRecord {
                     Phase::GivenUp if mip.contains(MipFlags::STOP) && !retried => Phase::GivenUp,
                     _ => Phase::Refused,
                 };
-                if let Some(dol) = &mut self.internal.dol
-                    && dol.order == DolOrder::GivenUp
-                {
-                    dol.order = DolOrder::Open;
-                }
+            }
+            if let Some(dol) = &mut self.internal.dol
+                && (dol.order == DolOrder::Refused && !another
+                    || sent.is_held() && dol.order == DolOrder::GivenUp)
+            {
+                dol.order = DolOrder::Open;
             }
             if !(stays || sent.is_rested()) {
                 self.take_place();
@@ -2716,12 +2728,21 @@ impl MotorRecord {
 
     /// As `collect_dol` asks it, but a LVAL a DIR put left in the old frame is
     /// not the last target's.
-    fn dol_is_last_target(&self) -> bool {
+    pub(super) fn dol_is_last_target(&self) -> bool {
         self.internal.dol.is_some_and(|dol| {
             let (dial, last) = (self.dial_of(Drive::Dol, dol.value), self.internal.ldvl);
             let half_step = self.conv.mres.abs() / 2.0;
             dial == last || dol.value == self.internal.lval && (dial - last).abs() <= half_step
         })
+    }
+
+    /// DOL's value at `order` is one to serve now: the record is done, nobody
+    /// else's target stands in it, and a command would reach the device.
+    fn refused_value_is_due(&self, order: DolOrder) -> bool {
+        order == DolOrder::Refused
+            && self.stat.dmov != 0
+            && !self.target_waits()
+            && !self.internal.away
     }
 
     fn steps_of(&self, dial: f64) -> Option<i32> {
@@ -2880,11 +2901,14 @@ impl MotorRecord {
 
     /// Process the motor record (called by EPICS record support).
     pub fn do_process(&mut self) -> ProcessEffects {
-        let event = self.pending_event.take();
-        self.process_event(event)
+        let taken = match self.pending_event.take() {
+            Some(event) => self.take_event(event),
+            None => Taken::Nothing,
+        };
+        self.process_event(taken)
     }
 
-    pub(super) fn process_event(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
+    pub(super) fn process_event(&mut self, taken: Taken) -> ProcessEffects {
         // C: do_work calls enforceMinRetryDeadband every pass.
         self.enforce_min_retry_deadband();
 
@@ -2894,7 +2918,7 @@ impl MotorRecord {
         // same cycle is not dropped. The data callback returns BUSY to OFF
         // (process_exit 1498-1502, `after_outputs`).
         let stup_fired = self.stat.stup == 1 && self.request_get_info();
-        let mut effects = self.do_process_inner(event);
+        let mut effects = self.do_process_inner(taken);
         let asks = |c: &MotorCommand| matches!(c, MotorCommand::Poll);
         let begins = |c: &MotorCommand| c.in_flight() == InFlight::Motion;
         if effects.commands.iter().any(asks) && effects.commands.iter().any(begins) {
@@ -2936,25 +2960,23 @@ impl MotorRecord {
         sent
     }
 
-    fn do_process_inner(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
+    fn do_process_inner(&mut self, taken: Taken) -> ProcessEffects {
         // C process() 1276-1293: what update_values read, or a settle
         // delay's ACK, makes this a CALLBACK_DATA pass whether or not a
         // put processed the record; a put that rode it gets do_work at the
         // callback block's exit (callback_do_work).
-        match &event {
-            Some(MotorEvent::UserWrite(cmd_src)) => self.serve_put(*cmd_src),
-            Some(MotorEvent::DeviceUpdate(status)) => {
-                let awaited = self.internal.in_flight == InFlight::Load
-                    || self.stat.mip.contains(MipFlags::DELAY_ACK);
-                self.process_motor_info(status);
+        match taken {
+            Taken::Put(cmd_src) => self.serve_put(cmd_src),
+            Taken::Status { awaited } => {
+                self.process_motor_info_fields(false);
                 // C 1345: the callback acknowledging a BUSY STUP skips
                 // the motor-stopped branch — it is the GET_INFO
                 // response, not a motion completion. The moving branch
                 // already ran via process_motor_info (poll-time NTM
                 // lives in check_completion's still-moving path, which
                 // C also runs: the gate only covers the stopped case),
-                // and the next poll evaluates completion. The answer to a
-                // load or to a delay's own GET_INFO is that poll.
+                // and the next poll evaluates completion. An awaited answer
+                // is that poll.
                 let ended = self.end_answered();
                 let answered = self.internal.stup_ack && self.stat.movn == 0 && !awaited;
                 if ended || answered {
@@ -2965,11 +2987,11 @@ impl MotorRecord {
                 }
                 self.check_completion()
             }
-            Some(MotorEvent::DelayExpired) => {
+            Taken::DelayExpired { with_status } => {
                 // The callback block reads the status before the delay's ACK
                 // (C 1299, 1416).
-                if let Some(status) = self.delay_update.take() {
-                    self.process_motor_info(&status);
+                if with_status {
+                    self.process_motor_info_fields(false);
                     if self.end_answered() {
                         let mut effects = ProcessEffects::default();
                         self.recompute_lvio_during_motion();
@@ -2993,13 +3015,13 @@ impl MotorRecord {
                 }
                 effects
             }
-            None if self.stat.mip.contains(MipFlags::DELAY_ACK) => {
+            Taken::Nothing if self.stat.mip.contains(MipFlags::DELAY_ACK) => {
                 // A DELAY_ACK enters the callback block on any pass (C
                 // 1280), so the pass after the ACK pass ends the wait
                 // whatever processed the record.
                 self.check_completion()
             }
-            None => {
+            Taken::Nothing => {
                 let mut effects = ProcessEffects::default();
                 self.recompute_lvio_during_motion();
                 self.do_work(&mut effects, ProcReason::NothingDone);

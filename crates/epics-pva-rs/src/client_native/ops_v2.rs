@@ -20,11 +20,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::timeout;
+use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout, timeout_at};
 use epics_base_rs::types::PvString;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::codec::PvaCodec;
@@ -36,48 +38,20 @@ use crate::pvdata::encode::{
 };
 use crate::pvdata::{
     FieldDesc, Pairing, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem,
-    VariantValue,
+    VariantValue, member_bit, member_with_bit,
 };
 
-use super::channel::{Binding, Channel, Sent};
+use super::channel::{Binding, Channel, OpAt, OwedPut, Sent};
 use super::decode::{
     Frame, GetFieldResponse, OpDataResponse, OpResponse, decode_get_field_response,
     decode_op_response,
 };
-use super::monitor_queue::DeliveryTask;
+use super::monitor_queue::{DeliveryTask, FencePoint};
 use super::pvput_text::{
     bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
 };
-use super::server_conn::{CircuitId, Reply, ServerConn};
-
-/// Decode a one-shot GET/PUT/RPC op-response frame, closing the virtual
-/// circuit on a wire-decode fault.
-///
-/// pvxs treats a malformed op-response body (bad cursor / truncated payload,
-/// `M.fault()`) — or a wrong op-state — as a connection-level protocol
-/// violation and forces `bev.reset()` (`clientget.cpp:456-493`), not a
-/// per-operation error. A non-success `Status` is decoded *successfully*
-/// (it is data, not a fault) and is surfaced per-op by the caller. Closing
-/// here matters because a circuit left alive after a bad frame would carry a
-/// corrupted peer / type-cache state into later ops on the same connection.
-///
-/// The frame is decoded with an EMPTY type cache: the connection reader
-/// task has already flattened every 0xFD/0xFE marker — in both the INIT
-/// descriptor region and inside `any` DATA values — against its single
-/// reader-owned cache, so a routed frame is self-contained
-/// ([`flatten_type_cache_markers`](super::decode::flatten_type_cache_markers)).
-/// pvxs decodes both through the one connection `rxRegistry`
-/// (`clientget.cpp:410-451`, `dataencode.cpp:542`); folding the value
-/// markers into the same reader-owned cache is the parity equivalent. Per-op
-/// tasks therefore never share decode-time cache state, which makes the
-/// cross-op decode-order race structurally impossible.
-fn decode_op_or_reset(
-    server: &ServerConn,
-    frame: &Frame,
-    introspection: Option<&FieldDesc>,
-) -> Result<OpResponse, CircuitFault> {
-    decode_op_response(frame, introspection).map_err(|e| fault_circuit(server, e))
-}
+use super::server_conn::{Circuit, CircuitId, OpEnd, Reply, ServerConn};
+use super::turns::Number;
 
 /// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
 /// `bev.reset()` (`clientget.cpp:487-503`), whose `Connection::cleanup`
@@ -381,8 +355,8 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// server holds is sent its DESTROY_REQUEST at most once.
 ///
 /// [`Self::done`] ends an op on the server's last reply or refusal through
-/// [`ServerConn::finish_op`]. Drop ends it any other way — a dropped
-/// future, a timeout, a lost circuit — through [`ServerConn::cancel_op`],
+/// [`OpEnd::Finish`]. Drop ends it any other way — a dropped
+/// future, a timeout, a lost circuit — through [`OpEnd::Cancel`],
 /// whether or not the INIT was answered. pvxs's client sends none before
 /// the answer (`clientget.cpp:198-209`), which leaves the op on the server
 /// until its channel closes; its server takes one at any stage
@@ -390,13 +364,32 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// A GET_FIELD's reply ends it on the server too, which leaves its Drop
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
 /// instead, and [`Self::hold`] to a two-phase PUT's caller.
-///
-/// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
-/// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
 struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
     stage: OpStage,
+    turn: Turn,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many requests this thread's ops made, sent or waiting their turn.
+    pub(crate) static REQUESTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// When an op's next request goes out.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// At once: the op is no link's put.
+    None,
+    /// In its turn ([`ServerConn::send_in_turn`]), or past the places open
+    /// ahead of it once it waited this long.
+    Next(Duration),
+    /// As [`Self::Next`], from a new place that [`PutOp::goes_first`] opens:
+    /// it gave its own back, to wait for the put before it.
+    Last(Duration),
+    /// At once, the op's place kept for its DATA.
+    Data(Duration),
 }
 
 #[derive(Clone, Copy)]
@@ -416,6 +409,45 @@ impl IoidGuard {
             server,
             ioid,
             stage: OpStage::Unsent,
+            turn: Turn::None,
+        }
+    }
+
+    /// Queues the op's next request: `Some` when it waits its turn, until
+    /// then at most.
+    fn send(&self, sid: u32, frame: Vec<u8>) -> PvaResult<Option<Instant>> {
+        #[cfg(test)]
+        REQUESTS_MADE.set(REQUESTS_MADE.get() + 1);
+        match self.turn {
+            Turn::Next(bound) | Turn::Last(bound) => {
+                let due = deadline_from_now(bound);
+                let waits = (self.server).send_in_turn(sid, self.ioid, frame, Some(due))?;
+                Ok(waits.then_some(due))
+            }
+            Turn::Data(_) => (self.server.send_in_turn(sid, self.ioid, frame, None)).map(|_| None),
+            Turn::None => (self.server.send_for_channel_sync(sid, frame)).map(|()| None),
+        }
+    }
+
+    /// The answer to its last request is not there at the time [`Self::send`]
+    /// or [`PutOp::again`] set: the request goes out past the places it waits
+    /// behind, one an op's task holds for good among them, and a place kept
+    /// for the DATA goes back.
+    fn overdue(&mut self) {
+        match self.turn {
+            Turn::None => {}
+            Turn::Next(_) | Turn::Last(_) => self.server.pass_turns(self.ioid),
+            Turn::Data(bound) => {
+                self.server.leave_turn(self.ioid);
+                self.turn = Turn::Next(bound);
+            }
+        }
+    }
+
+    fn end(&self, how: OpEnd) {
+        match self.turn {
+            Turn::None => self.server.end_op(self.ioid, how),
+            _ => self.server.end_in_turn(self.ioid, how),
         }
     }
 
@@ -427,8 +459,8 @@ impl IoidGuard {
     /// End the op on the server's reply.
     fn done(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
-            OpStage::Live => self.server.finish_op(self.ioid),
-            OpStage::Unsent | OpStage::Ended => self.server.unregister_ioid(self.ioid),
+            OpStage::Live => self.end(OpEnd::Finish),
+            OpStage::Unsent | OpStage::Ended => self.end(OpEnd::Forget),
         }
     }
 
@@ -449,7 +481,7 @@ impl IoidGuard {
 
     /// Hand the op the server answered to its caller as a [`HeldIoid`].
     fn hold(self) -> HeldIoid {
-        HeldIoid { _op: self }
+        HeldIoid { op: self }
     }
 }
 
@@ -459,15 +491,15 @@ impl IoidGuard {
 /// its one end is the caller's release, `_cancel`, whose DESTROY is not
 /// counted (`:201-203`).
 struct HeldIoid {
-    _op: IoidGuard,
+    op: IoidGuard,
 }
 
 impl Drop for IoidGuard {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
             OpStage::Ended => {}
-            OpStage::Unsent => self.server.unregister_ioid(self.ioid),
-            OpStage::Live => self.server.cancel_op(self.ioid),
+            OpStage::Unsent => self.end(OpEnd::Forget),
+            OpStage::Live => self.end(OpEnd::Cancel),
         }
     }
 }
@@ -629,7 +661,7 @@ where
     Fut: std::future::Future<Output = Result<T, E>>,
     E: AttemptError,
 {
-    use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at, yield_now};
+    use epics_base_rs::runtime::task::yield_now;
     let deadline = deadline_from_now(op_timeout);
     loop {
         if deadline <= Instant::now() {
@@ -1017,8 +1049,8 @@ fn get_exec_reply(
 }
 
 /// The one point where a GET/PUT/RPC op takes its reply: the frame decodes
-/// ([`decode_op_or_reset`]) and `take` finds it the kind the op's state
-/// expects, else the circuit faults (`clientget.cpp:456-494`). Only a reply
+/// and `take` finds it the kind the op's state expects ([`read_op_reply`]),
+/// else the circuit faults (`clientget.cpp:456-494`). Only a reply
 /// past both checks counts in the channel's receive bytes, where pvxs adds
 /// it to `statRx` (`:496`).
 fn accept_op_reply<T>(
@@ -1029,16 +1061,30 @@ fn accept_op_reply<T>(
     expected: impl std::fmt::Display,
     take: impl FnOnce(OpResponse) -> Result<T, Box<OpResponse>>,
 ) -> Result<T, CircuitFault> {
-    match take(decode_op_or_reset(server, frame, intro)?) {
-        Ok(t) => {
-            server.count_chan_rx(sid, frame);
-            Ok(t)
-        }
-        Err(other) => Err(fault_circuit(
-            server,
-            format_args!("expected {expected}, got {other:?}"),
-        )),
-    }
+    let taken = read_op_reply(frame, intro, expected, take);
+    let taken = taken.map_err(|why| fault_circuit(server, why))?;
+    server.count_chan_rx(sid, frame);
+    Ok(taken)
+}
+
+/// `frame` as `take` finds it, or why the circuit it came on is to fault: a
+/// body that does not decode or another state's, as pvxs's `M.fault()`
+/// (`clientget.cpp:456-493`). A failure `Status` is data, the op's own to
+/// tell.
+///
+/// The type cache is empty: the circuit's reader has flattened every
+/// 0xFD/0xFE marker against its own, in the INIT's descriptor and inside
+/// `any` values
+/// ([`flatten_type_cache_markers`](super::decode::flatten_type_cache_markers)),
+/// so ops share no decode state whatever order they decode in.
+fn read_op_reply<T>(
+    frame: &Frame,
+    intro: Option<&FieldDesc>,
+    expected: impl std::fmt::Display,
+    take: impl FnOnce(OpResponse) -> Result<T, Box<OpResponse>>,
+) -> Result<T, String> {
+    take(decode_op_response(frame, intro).map_err(|e| e.to_string())?)
+        .map_err(|other| format!("expected {expected}, got {other:?}"))
 }
 
 fn marked_read(
@@ -1577,11 +1623,17 @@ fn put_done_reply(
     frame: &Frame,
     intro: &FieldDesc,
 ) -> Result<PvaResult<()>, CircuitFault> {
-    accept_op_reply(server, sid, frame, Some(intro), "PUT done", |r| match r {
+    accept_op_reply(server, sid, frame, Some(intro), PUT_DONE, put_done)
+}
+
+const PUT_DONE: &str = "PUT done";
+
+fn put_done(reply: OpResponse) -> Result<PvaResult<()>, Box<OpResponse>> {
+    match reply {
         OpResponse::Status(s) if s.status.is_success() => Ok(Ok(())),
         OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
         other => Err(Box::new(other)),
-    })
+    }
 }
 
 /// PUT a single dotted-path field of the channel's structure (e.g.
@@ -1624,54 +1676,80 @@ pub async fn op_put_field(
     .await
 }
 
-/// Clone the sub-value at a dotted path out of a value tree.
-fn value_at_path(root: &PvField, parts: &[&str]) -> Option<PvField> {
-    field_at_path(root, parts).cloned()
-}
-
-fn field_at_path<'a>(root: &'a PvField, parts: &[&str]) -> Option<&'a PvField> {
-    match parts.split_first() {
-        None => Some(root),
-        Some((head, tail)) => match root {
-            PvField::Structure(s) => s.get_field(head).and_then(|c| field_at_path(c, tail)),
-            _ => None,
-        },
+/// Clone the member each of `names` leads to out of a value tree.
+fn value_at_path(root: &PvField, names: &[&str]) -> Option<PvField> {
+    let mut at = root;
+    for name in names {
+        let PvField::Structure(s) = at else {
+            return None;
+        };
+        at = s.get_field(name)?;
     }
+    Some(at.clone())
 }
 
-/// Assign `leaf` at a dotted path inside a value tree of shape `desc`,
-/// adding each member on the path that the tree lacks, and writing it over
-/// what is there with [`write_over`]. No-op if `desc` has no such path.
-fn assign_at_path(root: &mut PvField, desc: &FieldDesc, parts: &[&str], leaf: PvField) {
-    let Some((head, tail)) = parts.split_first() else {
-        write_over(root, desc, leaf);
-        return;
-    };
+/// The field at `bit` of a value tree of shape `desc`, if the tree has it.
+fn field_at_bit<'a>(root: &'a PvField, desc: &FieldDesc, bit: usize) -> Option<&'a PvField> {
+    if bit == 0 {
+        return Some(root);
+    }
     let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (root, desc) else {
-        return;
+        return None;
     };
-    let Some((_, child_desc)) = fields.iter().find(|(n, _)| n == head) else {
-        return;
-    };
-    if let Some(child) = s.get_field_mut(head) {
-        assign_at_path(child, child_desc, tail, leaf);
-        return;
+    let (at, bit) = member_with_bit(fields, bit)?;
+    let held = Pairing::default().find(fields, at, &s.fields)?;
+    field_at_bit(&s.fields[held].1, &fields[at].1, bit)
+}
+
+/// Write what `leaf` makes of the field at `bit` of a value tree of shape
+/// `desc`, if the tree has it, over what is there with [`write_over`], adding
+/// each member on the way that the tree lacks: whether it made anything. An
+/// `Err` leaves the tree as it was.
+fn assign_at_bit(
+    root: &mut PvField,
+    desc: &FieldDesc,
+    bit: usize,
+    leaf: impl FnOnce(Option<&PvField>) -> PvaResult<Option<PvField>>,
+) -> PvaResult<bool> {
+    if bit == 0 {
+        let made = leaf(Some(root))?;
+        return Ok(made.map(|made| write_over(root, desc, made)).is_some());
     }
-    let child = if tail.is_empty() {
-        leaf
-    } else {
-        let mut child = delta_root(child_desc);
-        assign_at_path(&mut child, child_desc, tail, leaf);
-        child
-    };
-    s.fields.push((head.to_string(), child));
+    if let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (root, desc)
+        && let Some((at, bit)) = member_with_bit(fields, bit)
+    {
+        let (name, desc) = &fields[at];
+        if let Some(held) = Pairing::default().find(fields, at, &s.fields) {
+            return assign_at_bit(&mut s.fields[held].1, desc, bit, leaf);
+        }
+        let made = leaf(None)?.map(|made| (name.clone(), with_at_bit(desc, bit, made)));
+        let any = made.is_some();
+        s.fields.extend(made);
+        return Ok(any);
+    }
+    Ok(leaf(None)?.is_some())
+}
+
+/// A value tree of shape `desc` that has `leaf` at `bit` and nothing beside.
+fn with_at_bit(desc: &FieldDesc, bit: usize, leaf: PvField) -> PvField {
+    if bit == 0 {
+        return leaf;
+    }
+    let mut root = delta_root(desc);
+    if let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (&mut root, desc)
+        && let Some((at, bit)) = member_with_bit(fields, bit)
+    {
+        let (name, desc) = &fields[at];
+        (s.fields).push((name.clone(), with_at_bit(desc, bit, leaf)));
+    }
+    root
 }
 
 /// Write `leaf` over `dst`, a field of shape `desc`. A structure goes member
 /// by member, so no assignment removes a member another wrote, as pvxs's
 /// struct-to-struct `copyIn` fills members and removes none
 /// (`data.cpp:731-760`); anything else replaces `dst`. Kept out of line:
-/// inlined into `assign_at_path`, it cost a one-field PUT +0.4-0.6% cycles.
+/// inlined into its caller, it cost a one-field PUT +0.4-0.6% cycles.
 #[inline(never)]
 fn write_over(dst: &mut PvField, desc: &FieldDesc, leaf: PvField) {
     let (PvField::Structure(to), FieldDesc::Structure { fields, .. }) = (&mut *dst, desc) else {
@@ -1846,43 +1924,60 @@ pub async fn op_put_value_field_with_request(
         op_timeout,
         OneShotPut {
             pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
-            // Resolve the effective leaf path: if the introspected field at
-            // `field_path` is an NT-style struct carrying a `value` child,
-            // drill one level deeper so the typed value lands on the actual
-            // scalar/array leaf (pvxs `linkBuildPut:138-143`).
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
-                let effective_path = effective_typed_put_path(intro, field_path);
-                build_field_delta(intro, &[(effective_path, PutLeaf::Typed(value.clone()))])
+                let (target, _) = typed_put_target(intro, field_path)?;
+                let (mut delta, mut changed) = (delta_root(intro), BitSet::new());
+                let leaf = PutLeaf::Typed(value.clone());
+                assign_field(intro, &mut delta, &mut changed, target, &leaf)?;
+                Ok((delta, changed))
             },
         },
     )
     .await
 }
 
-/// Resolve the effective leaf path for a typed field-targeted PUT, as pvxs
-/// `linkBuildPut` does (`pvalink_channel.cpp:138-154`): a structure with a
-/// `value` sub-field drills into it, and an `enum_t` there drills into its
-/// `index`.
+/// The field a typed PUT to `field_path` writes, as pvxs `linkBuildPut` finds
+/// it (`pvalink_channel.cpp:138-154`), and the names it is below that path: a
+/// structure with a `value` sub-field drills into it, and an `enum_t` there
+/// drills into its `index`.
+pub(crate) fn typed_put_target<'a>(
+    intro: &'a FieldDesc,
+    field_path: &str,
+) -> PvaResult<((usize, &'a FieldDesc), Vec<&'static str>)> {
+    let named: Vec<&str> = field_path.split('.').collect();
+    let mut target = put_target(intro, &named)?;
+    let mut drilled = Vec::new();
+    for name in ["value", "index"] {
+        let (bit, FieldDesc::Structure { struct_id, fields }) = target else {
+            break;
+        };
+        if name == "index" && struct_id != "enum_t" {
+            break;
+        }
+        if let Some(at) = member_named(fields, name)? {
+            target = (bit + member_bit(fields, at), &fields[at].1);
+            drilled.push(name);
+        }
+    }
+    if drilled.is_empty() {
+        // Empty names are passed over only on the way to a drilled one.
+        target = put_target(intro, &[field_path])?;
+    }
+    Ok((target, drilled))
+}
+
+/// The path of the field a typed PUT to `field_path` writes, to be shown or
+/// given to [`PutOp::send_fields_typed`]: a structure with a `value` sub-field
+/// drills into it, and an `enum_t` there drills into its `index`.
 pub fn effective_typed_put_path(intro: &FieldDesc, field_path: &str) -> String {
-    let parts: Vec<&str> = field_path.split('.').filter(|s| !s.is_empty()).collect();
-    let Some(mut target) = field_desc_at_path(intro, &parts) else {
-        return field_path.to_string();
-    };
-    let mut drill: Vec<&str> = Vec::new();
-    if let Some(value) = field_desc_at_path(target, &["value"]) {
-        drill.push("value");
-        target = value;
+    match typed_put_target(intro, field_path) {
+        Ok((_, drilled)) if !drilled.is_empty() => {
+            let named = field_path.split('.').filter(|name| !name.is_empty());
+            named.chain(drilled).collect::<Vec<_>>().join(".")
+        }
+        _ => field_path.to_string(),
     }
-    if matches!(target, FieldDesc::Structure { struct_id, .. } if struct_id == "enum_t")
-        && field_desc_at_path(target, &["index"]).is_some()
-    {
-        drill.push("index");
-    }
-    if drill.is_empty() {
-        return field_path.to_string();
-    }
-    parts.into_iter().chain(drill).collect::<Vec<_>>().join(".")
 }
 
 /// The delta a whole-value PUT sends: `value` assigned through
@@ -2064,11 +2159,12 @@ impl OpLife {
         self.circuit.load(Ordering::SeqCst) && !self.binding.is_destroyed()
     }
 
-    /// End the op now, its DESTROY_REQUEST queued when this returns, though
-    /// its owner still waits on it. One that has ended sends nothing.
+    /// End the link put now, its DESTROY_REQUEST queued when this returns,
+    /// behind its DATA if that waits its turn, though its owner still waits on
+    /// it. One that has ended sends nothing.
     pub(crate) fn cancel(&self) {
         if let Some(server) = self.op.0.upgrade() {
-            server.cancel_op(self.op.1);
+            server.end_in_turn(self.op.1, OpEnd::Cancel);
         }
     }
 }
@@ -2157,58 +2253,127 @@ async fn op_put_begin_attempt(
     fetch_present: bool,
     commit_timeout: Option<Duration>,
 ) -> Result<PutOp, PutEnd> {
-    let (server, sid) = channel.ensure_active().await?;
-    // `Channel::activate` registers the binding before the channel is
-    // active: none is a channel letting its SID go.
-    let binding = channel
-        .binding_of(&server, sid)
-        .ok_or(PvaError::Disconnected)?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
+    let at = channel.ensure_active().await?;
+    PutClaim::new(channel.clone(), at, None)
+        .begin(request, fetch_present, commit_timeout, || {})
+        .await
+}
 
-    // Encoded per attempt: a reconnect may land on a server of the other
-    // byte order.
-    let pv_req = match request {
-        Some(req) => req.encode_pv_request(order)?,
-        None => sentinel_all_fields().to_vec(),
-    };
-    let (ioid, mut stream) = server.register_ioid_stream(sid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
+/// A PUT op with nothing sent yet. A link put claims its own where it starts,
+/// ahead of the task that sends it: with it goes the place of its INIT among
+/// its circuit's requests.
+pub(crate) struct PutClaim {
+    channel: Arc<Channel>,
+    server: Arc<ServerConn>,
+    sid: u32,
+    stream: mpsc::UnboundedReceiver<Reply>,
+    op: IoidGuard,
+    /// Of a put that asks again, when its readback is late.
+    late: Option<Instant>,
+}
 
-    let init_req = codec.build_put_init(sid, ioid, &pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    ioid_guard.sent();
-    let init_frame = await_put_reply(&server, ioid, &mut stream, None).await?;
-    let init = op_init_reply(&server, sid, &init_frame, "PUT").map_err(PutAnswer::Unreadable)?;
-    let intro = init.and_then(|d| reply_type(d, "PUT"));
-    let intro = Arc::new((ioid_guard.done_on_err(intro)).map_err(PutAnswer::Refused)?);
+impl PutClaim {
+    /// `turn` is of a link's put: [`Turn::Next`]'s, and the place of its
+    /// first request.
+    pub(crate) fn new(
+        channel: Arc<Channel>,
+        (server, sid): (Arc<ServerConn>, u32),
+        turn: Option<(Duration, Number)>,
+    ) -> Self {
+        let (ioid, stream) = match turn {
+            Some((_, at)) => server.register_ioid_in_turn(sid, Command::Put.code(), Some(at)),
+            None => server.register_ioid_stream(sid, Command::Put.code()),
+        };
+        let mut op = IoidGuard::new(server.clone(), ioid);
+        op.turn = turn.map_or(Turn::None, |(bound, _)| Turn::Next(bound));
+        Self {
+            channel,
+            server,
+            sid,
+            stream,
+            op,
+            late: None,
+        }
+    }
 
-    let present = if fetch_present {
-        let get_oput = codec.build_put_get(sid, ioid);
-        server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_put_reply(&server, ioid, &mut stream, None).await?;
-        let readback =
-            put_readback_reply(&server, sid, &snap_frame, &intro).map_err(PutAnswer::Unreadable)?;
-        let d = (ioid_guard.done_on_err(readback)).map_err(PutAnswer::Refused)?;
-        Some((d.value, d.changed))
-    } else {
-        None
-    };
+    pub(super) fn at(&self) -> OpAt {
+        (Arc::downgrade(&self.server), self.op.ioid)
+    }
 
-    Ok(PutOp {
-        server,
-        sid,
-        ioid,
-        stream,
-        held: ioid_guard.hold(),
-        order,
-        intro,
-        present,
-        op_timeout: commit_timeout,
-        channel: channel.clone(),
-        binding,
-    })
+    /// See [`op_put_begin_attempt`].
+    pub(crate) async fn begin(
+        self,
+        request: Option<&dyn EncodePvRequest>,
+        fetch_present: bool,
+        commit_timeout: Option<Duration>,
+        reads: impl FnOnce(),
+    ) -> Result<PutOp, PutEnd> {
+        let PutClaim {
+            channel,
+            server,
+            sid,
+            mut stream,
+            op: mut ioid_guard,
+            late,
+        } = self;
+        let ioid = ioid_guard.ioid;
+        // `Channel::activate` registers the binding before the channel is
+        // active: none is a channel letting its SID go.
+        let binding = channel
+            .binding_of(&server, sid)
+            .ok_or(PvaError::Disconnected)?;
+        let order = server.byte_order();
+        let big_endian = matches!(order, ByteOrder::Big);
+        let codec = PvaCodec { big_endian };
+
+        // Encoded per attempt: a reconnect may land on a server of the other
+        // byte order.
+        let pv_req = match request {
+            Some(req) => req.encode_pv_request(order)?,
+            None => sentinel_all_fields().to_vec(),
+        };
+        let waits = ioid_guard.send(sid, codec.build_put_init(sid, ioid, &pv_req))?;
+        ioid_guard.sent();
+        let init_frame =
+            await_put_reply(&mut ioid_guard, &mut stream, None, waits.or(late)).await?;
+        let init =
+            op_init_reply(&server, sid, &init_frame, "PUT").map_err(PutAnswer::Unreadable)?;
+        let intro = init.and_then(|d| reply_type(d, "PUT"));
+        let intro = Arc::new((ioid_guard.done_on_err(intro)).map_err(PutAnswer::Refused)?);
+
+        let present = if fetch_present {
+            reads();
+            let waits = ioid_guard.send(sid, codec.build_put_get(sid, ioid))?;
+            let snap_frame =
+                await_put_reply(&mut ioid_guard, &mut stream, None, waits.or(late)).await?;
+            let readback = put_readback_reply(&server, sid, &snap_frame, &intro)
+                .map_err(PutAnswer::Unreadable)?;
+            let d = (ioid_guard.done_on_err(readback)).map_err(PutAnswer::Refused)?;
+            Some((d.value, d.changed))
+        } else {
+            None
+        };
+        if let Turn::Data(bound) = ioid_guard.turn {
+            ioid_guard.turn = Turn::Next(bound);
+        }
+        if late.is_some_and(|late| Instant::now() < late) {
+            binding.readback_owed.store(false, Ordering::Relaxed);
+        }
+
+        Ok(PutOp {
+            server,
+            sid,
+            ioid,
+            stream,
+            held: ioid_guard.hold(),
+            order,
+            intro,
+            present,
+            op_timeout: commit_timeout,
+            channel,
+            binding,
+        })
+    }
 }
 
 impl PutOp {
@@ -2217,6 +2382,79 @@ impl PutOp {
             circuit: self.server.alive_flag(),
             binding: self.binding.clone(),
             op: (Arc::downgrade(&self.server), self.ioid),
+        }
+    }
+
+    /// It is the channel's first put, with its next request ahead of that of
+    /// the `second`: behind all others now if it gave its place back.
+    pub(crate) fn goes_first(&mut self, second: Option<&OwedPut>) {
+        if let Turn::Last(bound) = self.held.op.turn {
+            self.server.open_last(self.ioid);
+            self.held.op.turn = Turn::Next(bound);
+        }
+        if let Some(second) = second {
+            second.goes_behind(&self.server, self.ioid);
+        }
+    }
+
+    /// Until when to wait for `first`, whose request [`OwedPut::holds`] this one
+    /// while [`OwedPut::is_ahead`] and unless this one `passes` it. For the
+    /// latter it gives its place back: nothing else waits for the two.
+    pub(crate) fn is_behind(
+        &mut self,
+        first: &OwedPut,
+        passes: bool,
+        gone: &Arc<Notify>,
+    ) -> Option<Instant> {
+        let turn = &mut self.held.op.turn;
+        let (Turn::Next(bound) | Turn::Last(bound)) = *turn else {
+            return None;
+        };
+        let is_ahead = first.is_ahead((&self.server, self.ioid), gone);
+        if passes && !is_ahead {
+            return None;
+        }
+        let until = first.holds(bound)?;
+        if let (Turn::Next(_), false) = (*turn, is_ahead) {
+            self.server.leave_turn(self.ioid);
+            *turn = Turn::Last(bound);
+        }
+        Some(until)
+    }
+
+    /// The claim to ask this link's put again in a new op. It is late by as
+    /// much as this one took, so its INIT and readback go out at once and its
+    /// DATA in the place of this one's, if the readback is there within a
+    /// tenth of the time a request waits its turn: the other links' puts wait
+    /// behind that place. Until one was, the channel's next has no such place
+    /// and goes behind the others from its INIT on.
+    pub(crate) fn again(self, owed: &OwedPut) -> PutClaim {
+        let (server, sid, cmd) = (&self.server, self.sid, Command::Put.code());
+        let (turn, late, op, stream) = owed.goes_by(|| {
+            let (turn, late, (ioid, stream)) = match self.held.op.turn {
+                Turn::None => (Turn::None, None, server.register_ioid_stream(sid, cmd)),
+                Turn::Next(bound) | Turn::Last(bound) | Turn::Data(bound) => {
+                    let late = Some(deadline_from_now(bound / 10));
+                    if self.binding.readback_owed.swap(true, Ordering::Relaxed) {
+                        let op = server.register_ioid_in_turn(sid, cmd, None);
+                        (Turn::Next(bound), late, op)
+                    } else {
+                        let op = server.register_ioid_in_place_of(self.ioid, sid, cmd);
+                        (Turn::Data(bound), late, op)
+                    }
+                }
+            };
+            ((Arc::downgrade(server), ioid), (turn, late, ioid, stream))
+        });
+        let mut op = IoidGuard::new(self.server.clone(), op);
+        op.turn = turn;
+        PutClaim {
+            channel: self.channel,
+            server: self.server,
+            sid: self.sid,
+            stream,
+            op,
+            late,
         }
     }
 
@@ -2279,16 +2517,21 @@ impl PutOp {
         // ioid — the same finalizer every abandoned op reaches.
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
         superseded.iter().for_each(OpLife::cancel);
-        server.send_for_channel_sync(sid, frame)?;
+        let waits = held.op.send(sid, frame)?;
         Ok(PutSent {
-            server,
-            sid,
-            ioid,
-            stream,
-            held,
-            intro,
-            op_timeout,
-            _channel: channel,
+            reply: PutReply {
+                circuit: server.circuit().clone(),
+                sid,
+                ioid,
+                stream,
+                intro,
+            },
+            hold: PutHold {
+                held,
+                op_timeout,
+                waits,
+                _channel: channel,
+            },
         })
     }
 
@@ -2342,17 +2585,39 @@ impl PutOp {
         (self.present.as_ref()).map_or_else(BitSet::new, |(_, marks)| marks.clone())
     }
 
-    /// Assign `leaf` to the field at `path` of the readback, or of an empty
-    /// delta with no readback, for [`Self::send_present_now`]: the bits it
-    /// assigned, none for an empty array into a scalar field. An `Err`
-    /// leaves the op as it was, to take the next.
-    pub(crate) fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
-        let target = put_target(&self.intro, path)?;
+    /// Assign `leaf` to the field `target`, its bit and type, of the readback,
+    /// or of an empty delta with no readback, for [`Self::send_present_now`]:
+    /// the bits it assigned, none for an empty array into a scalar field. An
+    /// `Err` leaves the op as it was, to take the next.
+    pub(crate) fn assign(
+        &mut self,
+        target: (usize, &FieldDesc),
+        leaf: &PutLeaf,
+    ) -> PvaResult<BitSet> {
         let (value, _) =
             (self.present).get_or_insert_with(|| (delta_root(&self.intro), BitSet::new()));
         let mut assigned = BitSet::new();
-        assign_field(&self.intro, value, &mut assigned, path, target, leaf)?;
+        assign_field(&self.intro, value, &mut assigned, target, leaf)?;
         Ok(assigned)
+    }
+
+    /// Whether the readback has in the field `target` what [`Self::assign`]
+    /// would make of `leaf` there.
+    pub(crate) fn holds(&self, (bit, desc): (usize, &FieldDesc), leaf: &PutLeaf) -> bool {
+        let present = self.present.as_ref();
+        let Some(cur) = present.and_then(|(held, _)| field_at_bit(held, &self.intro, bit)) else {
+            return false;
+        };
+        // Another put or a record writing to the channel may wait for this: an
+        // array is not converted whole first.
+        if let (FieldDesc::ScalarArray(t), PutLeaf::Typed(pv) | PutLeaf::Declared(_, pv)) =
+            (desc, leaf)
+            && let Some(holds) = crate::pvdata::holds_cast(pv, *t, cur)
+        {
+            return holds;
+        }
+        leaf_into_field(desc, Some(cur), leaf, bit, &mut BitSet::new())
+            .is_ok_and(|made| made.is_some_and(|made| made.same_value(cur)))
     }
 
     /// Send what `changed` selects of the readback as [`Self::assign`] left
@@ -2373,23 +2638,93 @@ impl PutOp {
 /// releases the ioid through its `HeldIoid`, as dropping an uncommitted
 /// [`PutOp`] does.
 pub struct PutSent {
-    server: Arc<super::server_conn::ServerConn>,
+    reply: PutReply,
+    hold: PutHold,
+}
+
+/// The reply half of a [`PutSent`], for an owner that asks under a lock
+/// whether it has come: asking waits for nothing, and neither the half nor
+/// asking keeps the circuit open or ends it.
+pub(crate) struct PutReply {
+    circuit: Arc<Circuit>,
     sid: u32,
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
-    held: HeldIoid,
     intro: Arc<FieldDesc>,
+}
+
+/// How a PUT was answered, and the monitor frames read before the answer:
+/// whoever waits for the PUT is told of it behind them ([`Reply::settle`]).
+pub(crate) type PutAnswered = (Result<(), PutAnswer>, FencePoint);
+
+impl PutReply {
+    /// The answer once it has come, `None` where the op ended without one.
+    /// With `cx`, that one is woken when either happens, whoever then takes the
+    /// answer: only one may ask so. `tokio`'s channel does not hold to that; one
+    /// that takes a message and goes, before its sender woke, leaves it asleep.
+    pub(crate) fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<PutAnswered>> {
+        let reply = match cx {
+            Some(cx) => std::task::ready!(self.stream.poll_recv(cx)),
+            None => match self.stream.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(mpsc::error::TryRecvError::Empty) => return Poll::Pending,
+                Err(mpsc::error::TryRecvError::Disconnected) => None,
+            },
+        };
+        let Some(reply) = reply else {
+            let fault = self.circuit.unreadable_reply(self.ioid);
+            let answer = fault.map(|fault| Err(PutAnswer::Unreadable(fault)));
+            return Poll::Ready(answer.map(|answer| (answer, FencePoint::default())));
+        };
+        let (frame, after) = reply.unsettled();
+        let answer = match read_op_reply(&frame, Some(&self.intro), PUT_DONE, put_done) {
+            Ok(done) => {
+                self.circuit.count_chan_rx(self.sid, &frame);
+                done.map_err(PutAnswer::Refused)
+            }
+            Err(why) => Err(PutAnswer::Unreadable(CircuitFault(why))),
+        };
+        Poll::Ready(Some((answer, after)))
+    }
+}
+
+/// The op of a [`PutSent`], which lasts as long as this.
+pub(crate) struct PutHold {
+    held: HeldIoid,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
+    /// [`IoidGuard::send`]'s, of the DATA.
+    waits: Option<Instant>,
     /// See [`PutOp`]'s.
     _channel: Arc<Channel>,
+}
+
+impl PutHold {
+    /// Runs while its reply is awaited: the op may become overdue.
+    pub(crate) async fn waits(&mut self) -> std::convert::Infallible {
+        if let Some(due) = self.waits {
+            let _ = timeout_at(due, std::future::pending::<()>()).await;
+            self.waits = None;
+            self.held.op.overdue();
+        }
+        std::future::pending().await
+    }
+
+    /// Its reply could not be read, `why`: the circuit faults, unless its
+    /// reader ended it over that.
+    pub(crate) fn fault(&self, why: &CircuitFault) {
+        let server = &self.held.op.server;
+        if server.is_alive() {
+            fault_circuit(server, &why.0);
+        }
+    }
 }
 
 impl std::fmt::Debug for PutSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PutSent")
-            .field("sid", &self.sid)
-            .field("ioid", &self.ioid)
+            .field("sid", &self.reply.sid)
+            .field("ioid", &self.reply.ioid)
             .finish()
     }
 }
@@ -2399,27 +2734,22 @@ impl PutSent {
     /// a lost channel leaves open whether it was executed
     /// ([`CommandError::Sent`]).
     pub async fn wait(self) -> PvaResult<()> {
-        Ok(self.answer().await?)
+        let PutSent {
+            mut reply,
+            hold:
+                PutHold {
+                    mut held,
+                    op_timeout,
+                    waits,
+                    _channel,
+                },
+        } = self;
+        let done = await_put_reply(&mut held.op, &mut reply.stream, op_timeout, waits).await?;
+        put_done_reply(&held.op.server, reply.sid, &done, &reply.intro)?
     }
 
-    /// [`Self::wait`], saying of a put that failed whether it was answered.
-    pub(crate) async fn answer(self) -> Result<(), PutEnd> {
-        let PutSent {
-            server,
-            sid,
-            ioid,
-            mut stream,
-            held,
-            intro,
-            op_timeout,
-            ..
-        } = self;
-
-        let done_frame = await_put_reply(&server, ioid, &mut stream, op_timeout).await?;
-        let result =
-            put_done_reply(&server, sid, &done_frame, &intro).map_err(PutAnswer::Unreadable)?;
-        drop(held);
-        Ok(result.map_err(PutAnswer::Refused)?)
+    pub(crate) fn split(self) -> (PutReply, PutHold) {
+        (self.reply, self.hold)
     }
 }
 
@@ -4408,7 +4738,7 @@ where
             ))));
         }
         // Decode fault in the INIT body — circuit-fatal, exactly as for the
-        // one-shot ops (`decode_op_or_reset`).
+        // one-shot ops (`accept_op_reply`).
         Err(e) => return Err(td.invalid(e)),
     };
     op.answered();
@@ -5310,19 +5640,29 @@ async fn await_frame_within(
 }
 
 /// [`await_frame_within`] for a PUT, whose reply counts as its answer when
-/// the circuit's reader could not read it.
+/// the circuit's reader could not read it. `waits` is when `op` is
+/// [`IoidGuard::overdue`].
 async fn await_put_reply(
-    server: &ServerConn,
-    ioid: u32,
+    op: &mut IoidGuard,
     stream: &mut mpsc::UnboundedReceiver<Reply>,
     op_timeout: Option<Duration>,
+    waits: Option<Instant>,
 ) -> Result<super::decode::Frame, PutEnd> {
-    await_frame_within(stream, op_timeout)
-        .await
-        .map_err(|e| match server.unreadable_reply(ioid) {
-            Some(fault) => PutAnswer::Unreadable(fault).into(),
-            None => e.into(),
-        })
+    let mut reply = std::pin::pin!(await_frame_within(stream, op_timeout));
+    let reply = match waits {
+        None => reply.await,
+        Some(due) => match timeout_at(due, reply.as_mut()).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                op.overdue();
+                reply.await
+            }
+        },
+    };
+    reply.map_err(|e| match op.server.circuit().unreadable_reply(op.ioid) {
+        Some(fault) => PutAnswer::Unreadable(fault).into(),
+        None => e.into(),
+    })
 }
 
 /// The next reply, settled behind the monitor frames read before it. The
@@ -5637,13 +5977,9 @@ fn resolve_enum_index(token: &[u8], choices: Option<&[PvString]>) -> PvaResult<i
 /// array.
 fn build_enum_value_delta(intro: &FieldDesc, index: i32) -> PvaResult<(PvField, BitSet)> {
     let mut value = delta_root(intro);
-    let (bit, _) = put_target(intro, "value.index")?;
-    assign_at_path(
-        &mut value,
-        intro,
-        &["value", "index"],
-        PvField::Scalar(ScalarValue::Int(index)),
-    );
+    let (bit, _) = put_target(intro, &["value", "index"])?;
+    let index = PvField::Scalar(ScalarValue::Int(index));
+    assign_at_bit(&mut value, intro, bit, |_| Ok(Some(index)))?;
     let mut changed = BitSet::new();
     changed.set(bit);
     Ok((value, changed))
@@ -5753,37 +6089,32 @@ fn assign_fields(
         }
     };
     for (slot, (i, (path, _))) in order.iter_mut().zip(assignments.iter().enumerate()) {
-        let (bit, desc) = put_target(intro, path)?;
+        let (bit, desc) = put_target(intro, &[path])?;
         *slot = (bit, i, desc);
     }
     if order.len() > 1 {
         order.sort_unstable_by_key(|&(bit, i, _)| (bit, i));
     }
     for &(bit, i, desc) in &*order {
-        let (path, leaf) = &assignments[i];
-        assign_field(intro, &mut value, &mut changed, path, (bit, desc), leaf)?;
+        let (_, leaf) = &assignments[i];
+        assign_field(intro, &mut value, &mut changed, (bit, desc), leaf)?;
     }
     Ok((value, changed))
 }
 
-/// Assign `leaf` to the field at `path`, whose [`put_target`] is `(bit,
-/// desc)`, marking in `changed` each leaf it writes: whether it wrote any. An
-/// `Err` leaves `value` as it was.
+/// Assign `leaf` to the field at `bit`, of shape `desc`, marking in `changed`
+/// each leaf it writes: whether it wrote any. An `Err` leaves `value` as it
+/// was.
 fn assign_field(
     intro: &FieldDesc,
     value: &mut PvField,
     changed: &mut BitSet,
-    path: &str,
     (bit, desc): (usize, &FieldDesc),
     leaf: &PutLeaf,
 ) -> PvaResult<bool> {
-    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-    let cur = field_at_path(value, &parts);
-    let Some(pv) = leaf_into_field(desc, cur, leaf, bit, changed)? else {
-        return Ok(false);
-    };
-    assign_at_path(value, intro, &parts, pv);
-    Ok(true)
+    assign_at_bit(value, intro, bit, |cur| {
+        leaf_into_field(desc, cur, leaf, bit, changed)
+    })
 }
 
 /// What `leaf` assigns into a field of shape `desc` at `bit`, holding
@@ -5886,7 +6217,7 @@ fn members_into(
 }
 
 /// The name of the first leaf `s` holds at any depth.
-fn first_leaf(s: &PvStructure) -> Option<&str> {
+pub(crate) fn first_leaf(s: &PvStructure) -> Option<&str> {
     s.fields.iter().find_map(|(name, member)| match member {
         PvField::Structure(inner) => first_leaf(inner),
         _ => Some(name.as_str()),
@@ -5989,50 +6320,37 @@ fn refused(desc: &FieldDesc, pv: &PvField) -> PvaError {
 /// the name alone then does not say which member is meant: an error.
 fn member_named<T>(fields: &[(String, T)], name: &str) -> PvaResult<Option<usize>> {
     let at = fields.iter().position(|(n, _)| n == name);
-    match at {
-        Some(at) if fields[at + 1..].iter().any(|(n, _)| n == name) => Err(PvaError::InvalidValue(
-            format!("field name '{name}' is ambiguous: the type has more than one of that name"),
-        )),
-        at => Ok(at),
-    }
+    at.map(|at| one_of_its_name(fields, at)).transpose()
 }
 
-/// The bit and shape of the field a PUT names by dotted `path`.
-fn put_target<'a>(intro: &'a FieldDesc, path: &str) -> PvaResult<(usize, &'a FieldDesc)> {
-    let missing =
-        || PvaError::InvalidValue(format!("field path '{path}' not present in introspection"));
-    let (mut bit, mut desc) = (0, intro);
-    if !path.is_empty() {
-        for name in path.split('.') {
-            let FieldDesc::Structure { fields, .. } = desc else {
-                return Err(missing());
-            };
-            let at = member_named(fields, name)?.ok_or_else(missing)?;
-            bit += 1 + fields[..at]
-                .iter()
-                .map(|(_, d)| d.total_bits())
-                .sum::<usize>();
-            desc = &fields[at].1;
-        }
+/// `at`, unless a later member has the same name.
+fn one_of_its_name<T>(fields: &[(String, T)], at: usize) -> PvaResult<usize> {
+    let name = &fields[at].0;
+    if fields[at + 1..].iter().any(|(n, _)| n == name) {
+        return Err(PvaError::InvalidValue(format!(
+            "field name '{name}' is ambiguous: the type has more than one of that name"
+        )));
     }
-    Ok((bit, desc))
+    Ok(at)
 }
 
-/// The descriptor at a dotted field path inside `desc`, or `None` when a
-/// segment is missing or a non-structure is traversed. The descriptor
-/// twin of [`value_at_path`].
-pub(crate) fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
-    match parts.split_first() {
-        None => Some(desc),
-        Some((head, tail)) => {
-            if let FieldDesc::Structure { fields, .. } = desc {
-                let child = fields.iter().find(|(n, _)| n == head).map(|(_, d)| d)?;
-                field_desc_at_path(child, tail)
-            } else {
-                None
-            }
+/// The bit and shape of the field a PUT names by dotted `path`, in one piece
+/// or more.
+pub(crate) fn put_target<'a>(
+    intro: &'a FieldDesc,
+    path: &[&str],
+) -> PvaResult<(usize, &'a FieldDesc)> {
+    let mut one = Ok(0);
+    let target = intro.member_of_text(path, |fields, at| {
+        if let Err(e) = one_of_its_name(fields, at) {
+            one = Err(e);
         }
-    }
+    });
+    let target = target.ok_or_else(|| {
+        let path = path.join(".");
+        PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
+    })?;
+    one.map(|_| target)
 }
 
 /// One JSON scalar into a field of type `st`: its text, as [`parse_to_pod`]
@@ -6527,8 +6845,7 @@ fn build_put_field_pairs(
     let mut value = delta_root(intro);
     let mut changed = BitSet::new();
     for (fname, raw) in pairs {
-        let parts: Vec<&str> = fname.split('.').filter(|s| !s.is_empty()).collect();
-        let (bit, desc) = put_target(intro, fname)?;
+        let (bit, desc) = put_target(intro, &[fname])?;
         let fv = if let Some(numbers) = bracketed_numbers(desc, raw) {
             changed.set(bit);
             numbers?
@@ -6550,7 +6867,7 @@ fn build_put_field_pairs(
             epics_libcom_rs::stderr_println!("{fname} : Error: need a scalar field");
             continue;
         };
-        assign_at_path(&mut value, intro, &parts, fv);
+        assign_at_bit(&mut value, intro, bit, |_| Ok(Some(fv)))?;
     }
     Ok((value, changed))
 }
@@ -6825,6 +7142,37 @@ mod tests {
     use super::*;
     use crate::pvdata::encode::{decode_pv_field, encode_pv_field, encode_pv_field_with_bitset};
     use std::io::Cursor;
+
+    /// `op_timeout` bounds the whole operation: an attempt after a lost one
+    /// gets what is left of it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn attempts_after_a_loss_share_one_deadline() {
+        let channel = Arc::new(Channel::new_direct(
+            crate::test_reactor(),
+            "PV".into(),
+            "user".into(),
+            "host".into(),
+            Duration::from_secs(1),
+            crate::client_native::channel::ConnectionPool::new(),
+            "127.0.0.1:5075".parse().unwrap(),
+        ));
+        let attempts = std::cell::Cell::new(0);
+        let begun = tokio::time::Instant::now();
+        let ended = requeue_on_disconnect(&channel, Duration::from_secs(10), || async {
+            attempts.set(attempts.get() + 1);
+            // not-a-wait: virtual time, how long this attempt takes to be lost
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if attempts.get() > 3 {
+                return Ok(());
+            }
+            Err(PvaError::Disconnected)
+        })
+        .await;
+        assert!(matches!(ended, Err(PvaError::Timeout)), "{ended:?}");
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(begun.elapsed(), Duration::from_secs(10));
+    }
 
     /// Monitor `-F delta` must mark only the leaves the server flagged
     /// changed in *this* update. `changed_bitset_to_marked_paths` resolves
@@ -7981,7 +8329,8 @@ mod tests {
             });
             let mut previous = delta_root(&menu);
             let choices = PvField::ScalarArray(vec![string(b"\xe8"), string(b"\xe9")]);
-            assign_at_path(&mut previous, &menu, &["value", "choices"], choices);
+            let (at, _) = put_target(&menu, &["value", "choices"]).unwrap();
+            assign_at_bit(&mut previous, &menu, at, |_| Ok(Some(choices))).unwrap();
             let (value, _) = build_put_from_args(&menu, &[b"\xe9"], Some(&previous)).unwrap();
             assert_eq!(scalar_at(&value, &["value", "index"]), &ScalarValue::Int(1));
         }
@@ -8583,6 +8932,21 @@ mod tests {
                 "alarm.severity"
             );
             assert_eq!(effective_typed_put_path(&desc, "nosuch"), "nosuch");
+        }
+
+        /// Empty names are passed over where the path is drilled, and refused
+        /// where it is the whole path.
+        #[test]
+        fn a_typed_put_takes_an_empty_name_only_where_it_drills() {
+            let desc = nt_enum();
+            let index = desc.bit_for_path("value.index").unwrap();
+            for path in ["value", "value.", ".value", "."] {
+                let ((bit, _), drilled) = typed_put_target(&desc, path).unwrap();
+                assert_eq!((bit, drilled.last()), (index, Some(&"index")), "{path}");
+            }
+            for path in ["value.index.", ".value.index", "value..index", "alarm."] {
+                assert!(typed_put_target(&desc, path).is_err(), "{path}");
+            }
         }
 
         /// A get-first snapshot whose `value.choices` are the given labels.
@@ -9284,7 +9648,7 @@ mod tests {
             let mut bits = BitSet::new();
             for (path, leaf) in assignments {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-                let desc = field_desc_at_path(intro, &parts).unwrap();
+                let (_, desc) = intro.member_of_text(&parts, |_, _| ()).unwrap();
                 if let Some(pv) = leaf_into_field(desc, None, leaf, 0, &mut BitSet::new()).unwrap()
                 {
                     let mut slot = &mut value;
@@ -9474,7 +9838,8 @@ mod tests {
         let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
         let int = |i| PvField::Scalar(ScalarValue::Int(i));
         let mut base = crate::pvdata::encode::default_value_for(&intro);
-        assign_at_path(&mut base, &intro, &["alarm", "severity"], int(1));
+        let (severity, _) = put_target(&intro, &["alarm", "severity"]).unwrap();
+        assign_at_bit(&mut base, &intro, severity, |_| Ok(Some(int(1)))).unwrap();
         let mut marked = BitSet::new();
         marked.set(intro.bit_for_path("alarm.severity").unwrap());
         let mut alarm = PvStructure::new("alarm_t");
@@ -9712,6 +10077,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_put_by_path_writes_the_member_meant() {
+        use crate::pvdata::made_up_types::{meant, paths, types, written, zeros};
+        for desc in types() {
+            for path in paths() {
+                let seven = PutLeaf::Typed(PvField::Scalar(ScalarValue::Int(7)));
+                let put = [(path.clone(), seven)];
+                let onto = |value| assign_fields(&desc, value, BitSet::new(), &put);
+                let Some((bit, FieldDesc::Scalar(_))) = meant(&desc, &path) else {
+                    assert!(onto(zeros(&desc)).is_err(), "{path} in {desc}");
+                    continue;
+                };
+                let (value, changed) = onto(zeros(&desc)).unwrap();
+                assert_eq!(written(&value), [bit], "{path} in {desc}");
+                assert_eq!(changed.iter().collect::<Vec<_>>(), [bit]);
+                let (delta, changed) = onto(delta_root(&desc)).unwrap();
+                let mut sent = zeros(&desc);
+                crate::pvdata::apply_marked_delta(&desc, &changed, 0, &delta, &mut sent).unwrap();
+                assert_eq!(written(&sent), [bit], "{path} in {desc}");
+            }
+        }
+    }
+
     /// A type may repeat a member name. A structure's members go in order, the
     /// nth of a name into the nth; a name given alone means no one of them.
     mod a_type_that_repeats_a_name {
@@ -9794,22 +10182,24 @@ mod tests {
                 put(vec![value(1, 2, 3, 4), value(5, 6, 7, 8)]),
                 value(5, 6, 7, 8)
             );
-            // An empty array assigns a scalar nothing.
-            let second = |a, b| {
-                structure(vec![
-                    ("x", none()),
-                    ("s", structure(vec![("x", none()), ("x", int(a))])),
-                    ("x", int(b)),
-                ])
-            };
-            assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
-            assert_eq!(
-                put(vec![value(1, 2, 3, 4), second(7, 8)]),
-                value(1, 2, 7, 8)
-            );
-            let first = structure(vec![("x", int(9))]);
-            assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
-            assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+            // An empty array assigns a scalar nothing, as an empty structure.
+            for nothing in [none, || structure(vec![])] {
+                let second = |a, b| {
+                    structure(vec![
+                        ("x", nothing()),
+                        ("s", structure(vec![("x", nothing()), ("x", int(a))])),
+                        ("x", int(b)),
+                    ])
+                };
+                assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
+                assert_eq!(
+                    put(vec![value(1, 2, 3, 4), second(7, 8)]),
+                    value(1, 2, 7, 8)
+                );
+                let first = structure(vec![("x", int(9))]);
+                assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
+                assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+            }
         }
 
         #[test]
@@ -11885,7 +12275,7 @@ mod tests {
         source.add("OPS:PINNED", pv);
         let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
         let client = server.client_config();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = client
             .pvmonitor_handle_from(
                 "OPS:PINNED",
@@ -11935,7 +12325,7 @@ mod tests {
         let client = server.client_config();
         let ch = client.channel("OPS:RAW").await.unwrap();
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<FieldDesc>>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Arc<FieldDesc>>();
         let _handle = op_monitor_raw_frames_handle(
             ch.clone(),
             &[],

@@ -1718,9 +1718,8 @@ pub fn marked_wire_changed_bitset(
 
 /// [`marked_wire_changed_bitset`] for marks given as a changed bitset in
 /// `desc`'s numbering instead of as paths: a set node marks its whole
-/// subtree and the root bit marks nothing. Equal to
-/// `marked_wire_changed_bitset(desc, &changed_bitset_paths(desc, marks), mask)`,
-/// walking only the subtrees that hold a mark.
+/// subtree and the root bit marks nothing. Walks only the subtrees that hold
+/// a mark.
 pub fn marked_bits_wire_changed_bitset(
     desc: &FieldDesc,
     marks: &crate::proto::BitSet,
@@ -1767,14 +1766,13 @@ pub fn marked_bits_wire_changed_bitset(
 /// `FieldDesc::bit_span_for_path`, which `marked_changed_bitset` resolves
 /// through, so the round trip
 /// `marked_changed_bitset(desc, &changed_bitset_paths(desc, &bs))`
-/// reproduces any node-aligned `bs`.
+/// reproduces any node-aligned `bs`, but for a member named `a.b` of a type
+/// where `a` has a member `b` too: its path means that one. So the paths are
+/// to show, and what marks a post is the bits.
 ///
 /// The root bit (0) carries no path and is NOT emitted: a set root bit
 /// denotes "the whole structure changed", which the caller represents as
 /// `marked == None` (full request mask) rather than an empty path list.
-/// Used by the PVA gateway to forward the upstream monitor's real changed
-/// leaves downstream (pva2pva `p2pApp/moncache.cpp:142,187` copy the
-/// upstream `changedBitSet` verbatim) instead of a synthesised full mask.
 ///
 /// Only subtrees holding a set bit are visited, and a path is allocated only
 /// for a node returned, so the cost follows the bits set, not the fields.

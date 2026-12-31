@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::context::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
@@ -23,7 +24,7 @@ use epics_pva_rs::server_native::{
     PvaServer, RawMonitorEvent,
 };
 use fact_budget::FACT_BUDGET;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 const REFUSED: &str = "Unable to assign double with string in field 'value'";
 

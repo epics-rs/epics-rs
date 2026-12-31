@@ -9,7 +9,7 @@ use crate::server::record::{
 use crate::server::snapshot::Snapshot;
 use crate::types::{EpicsValue, PvString, RecordName};
 
-use super::{InFrame, PvDatabase};
+use super::{ChainPuts, InFrame, ProcStack, PvDatabase};
 
 /// pvxs's `record._options.process` term (`ioc/iocsource.cpp:426-448`)
 /// as the database sees it: how much processing an EXTERNAL client put
@@ -2038,15 +2038,7 @@ impl<'a> PutSrc<'a> {
             PutSrc::LongStr(c) => EpicsValue::CharArray(c),
             PutSrc::Field { rec, soft } => field_value(rec, soft),
             // The name came to be served here since the record was asked.
-            PutSrc::ByTarget(forms) => {
-                let double = super::LinkShape {
-                    dbf_type: Some(super::LinkDbfType::Double),
-                    element_count: Some(1),
-                };
-                (forms.for_target(None).or(forms.for_target(Some(double))))
-                    .cloned()
-                    .unwrap_or(EpicsValue::Double(0.0))
-            }
+            PutSrc::ByTarget(forms) => forms.untyped_value(),
         }
     }
 }
@@ -3659,6 +3651,11 @@ impl PvDatabase {
     /// code and need to be visible to CA monitors without triggering record
     /// processing. Clears UDF on a value-field write, as `dbPut` does.
     ///
+    /// To a simple PV it is its owner's write
+    /// ([`crate::server::pv::ProcessVariable::set`]): `TypeMismatch`, storing
+    /// and posting nothing, for a number the PV's type has no room for. A
+    /// record's field and [`Self::put_pv`] take C's cast of it.
+    ///
     /// `origin`: writer ID for self-write filtering. Subscribers with the
     /// same `ignore_origin` will skip this event. Pass 0 to disable.
     pub async fn put_pv_and_post(&self, name: impl AsRef<[u8]>, value: EpicsValue) -> CaResult<()> {
@@ -3688,7 +3685,8 @@ impl PvDatabase {
 
     /// Store a full snapshot (value + alarm status/severity + timestamp) on
     /// a simple PV and post it to every value, log and alarm monitor
-    /// ([`crate::server::pv::ProcessVariable::set_snapshot`]). Returns `ChannelNotFound` for
+    /// ([`crate::server::pv::ProcessVariable::set_snapshot`], which refuses
+    /// what [`Self::put_pv_and_post`] does). Returns `ChannelNotFound` for
     /// record-backed PVs (those carry their own alarm engine).
     pub async fn put_pv_and_post_snapshot(
         &self,
@@ -3752,8 +3750,8 @@ impl PvDatabase {
     /// control-DBR timestamp left as-is (`gatePv.cc:1594-1595`).
     ///
     /// Returns `ChannelNotFound` for record-backed PVs, and `TypeMismatch`,
-    /// changing and posting nothing, for a value with no conversion to the
-    /// PV's type.
+    /// changing and posting nothing, for a value that
+    /// [`crate::server::pv::ProcessVariable::set`] refuses.
     pub async fn post_pv_property(
         &self,
         name: impl AsRef<[u8]>,
@@ -4414,6 +4412,7 @@ impl PvDatabase {
                 &held,
                 notify,
                 NotifyArrival::Fresh,
+                ChainPuts::default(),
             )?;
             (installed, callback)
         };
@@ -4539,6 +4538,11 @@ impl PvDatabase {
             let Some(queued) = rec.write().take_next_notify_restart() else {
                 return;
             };
+            // The read of an async soft input, which its chain asked for.
+            let puts = match queued {
+                DeferredNotify::ProcessGet { .. } => rec.came_with.puts(),
+                _ => ChainPuts::default(),
+            };
             match queued {
                 DeferredNotify::Put(crate::server::record::DeferredNotifyPut {
                     field,
@@ -4581,6 +4585,7 @@ impl PvDatabase {
                             &held,
                             notify,
                             NotifyArrival::Replay,
+                            puts,
                         );
                         (rec, false, None)
                     }
@@ -4607,11 +4612,14 @@ impl PvDatabase {
     /// across the `precord->ppn` assignment and the `dbProcess` it arms
     /// (`:257-262`). Being an `_already_locked` body this contains no `.await`,
     /// so the gate cannot be held across a suspension.
+    ///
+    /// The cycle stays behind `puts`, those of the chain that asked for it.
     fn install_notify_and_process_already_locked(
         &self,
         held: &GatedRecord,
         notify: std::sync::Arc<NotifyWaitSet>,
         arrival: NotifyArrival,
+        puts: ChainPuts,
     ) -> CaResult<NotifyInstall> {
         // The gated cell, not the caller's name: C addresses a notify by
         // `dbCommon *`, so an alias is the same record (`dbNotify.c:492-499`
@@ -4635,7 +4643,7 @@ impl PvDatabase {
             }
             arrival.raise_putf(&mut guard.common);
         }
-        let mut visited = crate::server::database::ProcStack::new();
+        let mut visited = ProcStack::behind(puts);
         self.process_record_with_links_already_locked(&held.name, &mut visited)
             .or_else(CaError::unless_process_status)?;
         Ok(NotifyInstall::Armed)
@@ -5563,7 +5571,7 @@ fn put_simple_pv(pv: &crate::server::pv::ProcessVariable, value: EpicsValue) -> 
     pv.put(value).map_err(|_| not_its_type(pv))
 }
 
-/// The refusal of a value with no conversion to `pv`'s type.
+/// The refusal of a value that `pv`'s type does not take.
 fn not_its_type(pv: &crate::server::pv::ProcessVariable) -> CaError {
     CaError::TypeMismatch(pv.name.to_string())
 }
@@ -6392,7 +6400,8 @@ mod tests {
                 &db.gate_record(b"REPLAY:TAKEN", "", None)
                     .expect("the record is loaded"),
                 NotifyWaitSet::new(client_tx),
-                NotifyArrival::Replay
+                NotifyArrival::Replay,
+                super::ChainPuts::default(),
             )
             .expect("the record is loaded")
             .is_queued(),
@@ -6765,7 +6774,8 @@ mod tests {
                 &db.gate_record(b"REPLAY:FREE", "", None)
                     .expect("the record is loaded"),
                 NotifyWaitSet::new(client_tx),
-                NotifyArrival::Replay
+                NotifyArrival::Replay,
+                super::ChainPuts::default(),
             )
             .expect("the record is loaded")
             .is_armed(),
@@ -7294,6 +7304,35 @@ record(ai, "OTHER") {
         assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(3.0));
         db.put_pv_and_post("P", text("4.5")).await.unwrap();
         assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(4.5));
+    }
+
+    /// A number a simple PV's type has no room for is C's cast of it by a put,
+    /// and refused by the owner's writes.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_casts_what_an_owners_write_refuses() {
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::Short(0)).await.unwrap();
+        let of = |v: f64| EpicsValue::Double(v);
+        db.put_pv("P", of(70000.0)).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4464));
+        db.put_pv_no_process("P", of(70001.0)).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4465));
+        let mut snapshot = db.find_pv("P").unwrap().snapshot();
+        snapshot.value = of(f64::NAN);
+        for refused in [
+            db.put_pv_and_post("P", of(70000.0)).await,
+            db.put_pv_and_post_with_origin("P", of(f64::NAN), 3).await,
+            db.put_pv_and_post_snapshot("P", snapshot.clone()).await,
+            db.post_pv_property("P", snapshot).await,
+        ] {
+            assert!(matches!(
+                refused,
+                Err(crate::error::CaError::TypeMismatch(_))
+            ));
+        }
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4465));
+        db.put_pv_and_post("P", of(4.7)).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4));
     }
 
     /// The `dbPutField` routes accept link fields, but their DISP, request

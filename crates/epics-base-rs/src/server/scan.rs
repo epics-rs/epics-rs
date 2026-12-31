@@ -3541,10 +3541,20 @@ mod tests {
 
         let hold = OnceHold::of(&db);
         db.scan_once(b"Y");
-        assert!(db.get_record("Y").unwrap().queue_once().is_none());
+        assert!(
+            db.get_record("Y")
+                .unwrap()
+                .queue_once(Default::default())
+                .is_none()
+        );
         db.scan_control().stop();
         drop(hold);
-        assert!(db.get_record("Y").unwrap().queue_once().is_some());
+        assert!(
+            db.get_record("Y")
+                .unwrap()
+                .queue_once(Default::default())
+                .is_some()
+        );
         assert_eq!(get("Y"), 1.0);
     }
 

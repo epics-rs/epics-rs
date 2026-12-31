@@ -269,13 +269,49 @@ impl PutShape {
     }
 }
 
+/// The type the clients of a PV that holds `value` were told: its own, or for
+/// a PV [typed by CA](crate::server::pv::ProcessVariable::typed_by_ca) what
+/// carries its CA type.
+#[inline]
+pub(crate) fn told_type(value: &EpicsValue, typed_by_ca: bool) -> DbFieldType {
+    match typed_by_ca {
+        true => value.dbr_type().wire_carrier(),
+        false => value.db_field_type(),
+    }
+}
+
+/// The type `value` must be given on a PV that holds `held`, `None` if the PV's
+/// clients were told its own.
+pub(crate) fn retyped(
+    held: &EpicsValue,
+    value: &EpicsValue,
+    typed_by_ca: bool,
+) -> Option<DbFieldType> {
+    if value.db_field_type() == held.db_field_type() {
+        return None;
+    }
+    let told = told_type(held, typed_by_ca);
+    (told_type(value, typed_by_ca) != told).then_some(told)
+}
+
+/// What becomes of a number a whole-number type has no room for
+/// ([`EpicsValue::first_without_room`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Contract {
+    /// A client's put: C's cast of it, whatever that gives.
+    Put,
+    /// The owner's write: refused, as its value would be lost unnoticed.
+    Owners,
+}
+
 /// `put` as a target of type `to` and `shape`, whose states are `enums`,
-/// stores it ([`Snapshot::put_value`]).
+/// stores it ([`Snapshot::put_value`]) under `contract`.
 pub(crate) fn put_converted(
     put: EpicsValue,
     to: DbFieldType,
     shape: PutShape,
     enums: Option<&EnumInfo>,
+    contract: Contract,
 ) -> Result<EpicsValue, DbStatus> {
     let no_convert = DbStatus::CAS_NO_CONVERT;
     let put = match shape == PutShape::Scalar && put.is_array() {
@@ -286,6 +322,9 @@ pub(crate) fn put_converted(
         Some(states) if to == DbFieldType::Enum => states.index_labels(put),
         _ => put,
     };
+    if contract == Contract::Owners && put.first_without_room(to).is_some() {
+        return Err(no_convert);
+    }
     let value = put.get_convert(to).map_err(|_| no_convert)?;
     Ok(match shape {
         PutShape::Array => value.one_element_buffer().unwrap_or(value),
@@ -334,6 +373,8 @@ pub struct Snapshot {
     /// seed 0 (`dbAccess.c:388`) and a `DBR_STRING` conversion keeps its own
     /// seed 6 (`dbConvert.c:778`).
     pub(crate) precision_seeded: bool,
+    /// Read from a PV [typed by CA](crate::server::pv::ProcessVariable::typed_by_ca).
+    pub(crate) typed_by_ca: bool,
     /// See [`Self::place`].
     pub(crate) place: Option<NonZeroU64>,
 }
@@ -404,6 +445,7 @@ impl Snapshot {
             user_tag: 0,
             class_name: None,
             precision_seeded: false,
+            typed_by_ca: false,
             place: None,
         }
     }
@@ -422,7 +464,8 @@ impl Snapshot {
     /// status, when it has no conversion; the value then stands.
     pub fn put_value(&mut self, put: EpicsValue) -> DbResult {
         let shape = PutShape::of(&self.value);
-        self.value = put_converted(put, self.value.db_field_type(), shape, self.enums.as_ref())?;
+        let to = retyped(&self.value, &put, self.typed_by_ca).unwrap_or(put.db_field_type());
+        self.value = put_converted(put, to, shape, self.enums.as_ref(), Contract::Put)?;
         Ok(())
     }
 

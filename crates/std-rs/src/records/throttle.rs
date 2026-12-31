@@ -135,12 +135,10 @@ pub struct ThrottleRecord {
     /// Whether the DLY cooldown timer is armed — C `rpvtStruct.delay_flag`.
     #[state]
     delay_active: bool,
-    /// The value waiting to be written to OUT — C `rpvtStruct.wait_flag`
-    /// together with the `prec->val` its `valuePut` reads at drain time.
-    /// `is_some()` is exactly C's `wait_flag == 1`, the only thing
-    /// `valuePut` branches on (throttleRecord.c:551).
+    /// VAL waits to be written to OUT — C `rpvtStruct.wait_flag`, the only
+    /// thing `valuePut` branches on (throttleRecord.c:551).
     #[state]
-    pending_value: Option<f64>,
+    pending: bool,
     /// [`POSTS`] marks `valuePut` made, drained by the framework.
     #[state]
     posts: u64,
@@ -153,9 +151,6 @@ pub struct ThrottleRecord {
     /// `valuePut` ran a wait arm: STS posts after the forward link (:592).
     #[state]
     tail_sts: bool,
-    /// The last `process()` found VAL off OVAL (C :298).
-    #[state]
-    val_moved: bool,
     /// A SYNC request has been made but not yet carried out — C
     /// `rpvtStruct.sync_flag`. Set while a value is still waiting to reach
     /// OUT, because C `valueSync` returns early in that case
@@ -219,10 +214,9 @@ impl Default for ThrottleRecord {
             sync: 0, // Idle
             limit_flag: false,
             delay_active: false,
-            pending_value: None,
+            pending: false,
             posts: 0,
             process_posts: 0,
-            val_moved: false,
             tail_due: false,
             tail_sts: false,
             sync_flag: false,
@@ -291,7 +285,7 @@ impl ThrottleRecord {
     /// read's LINK alarm folds into `valuePut`'s reset as C's does.
     fn value_sync(&mut self, actions: &mut Vec<ProcessAction>) {
         self.sync_flag = true;
-        if self.pending_value.is_some() {
+        if self.pending {
             return;
         }
         actions.push(ProcessAction::GetLink { link_field: "SINP" });
@@ -347,13 +341,13 @@ impl ThrottleRecord {
     /// happens here — C branches only on `wait_flag`, i.e. on whether a value
     /// is actually waiting.
     fn value_put(&mut self, actions: &mut Vec<ProcessAction>) {
-        let Some(value) = self.pending_value.take() else {
+        if !std::mem::take(&mut self.pending) {
             // C :597-599 — the timer found nothing waiting: it clears
             // `delay_flag` and runs only the tail.
             self.delay_active = false;
             self.value_put_tail();
             return;
-        };
+        }
 
         // C :556-587 branches on the OUT link type. A CONSTANT/empty OUT is
         // never written: STS is forced to Error and the forward link does not
@@ -364,36 +358,31 @@ impl ThrottleRecord {
         if parse_output_link_v2(&self.out).is_constant_type() {
             self.sts = THROTTLE_STS_ERR;
             self.out_written = false;
-            self.value_put_done();
+            self.value_put_done(actions);
         } else {
             self.out_written = true;
             actions.push(ProcessAction::WriteDbLink {
                 link_field: "OUT",
-                value: EpicsValue::Double(value),
+                value: EpicsValue::Double(self.val),
             });
-        }
-
-        // C :592-593 re-arms unconditionally, even for `delay == 0`: a
-        // zero-delay `callbackRequestDelayed` fires at once, finds
-        // `wait_flag == 0` and clears `delay_flag` again. The port collapses
-        // that round trip — with DLY = 0 there is no cooldown, so the next
-        // value goes straight out — rather than spawning a timer task per put
-        // whose only job is to switch a flag back off.
-        let delay = epics_base_rs::runtime::time::duration_from_secs(self.dly);
-        if !delay.is_zero() {
-            self.delay_active = true;
-            actions.push(ProcessAction::ValuePutAfter(delay));
-        } else {
-            self.delay_active = false;
         }
     }
 
-    /// C :575-589 — WAIT clears and STS posts on both OUT arms.
-    fn value_put_done(&mut self) {
+    /// C :577-595 — WAIT clears, STS posts and the cooldown starts on both OUT
+    /// arms, from DLY as the put's chain left it.
+    fn value_put_done(&mut self, actions: &mut Vec<ProcessAction>) {
         self.wait = 0;
         self.posts |= POST_WAIT;
         self.tail_sts = true;
         self.value_put_tail();
+        // C :594-595 arms a zero delay too, whose callback finds
+        // `wait_flag == 0` and clears `delay_flag` again. The port collapses
+        // that round trip.
+        let delay = epics_base_rs::runtime::time::duration_from_secs(self.dly);
+        self.delay_active = !delay.is_zero();
+        if self.delay_active {
+            actions.push(ProcessAction::ValuePutAfter(delay));
+        }
     }
 
     /// C :602-612, taken by `take_value_put_tail` after the forward link.
@@ -511,23 +500,16 @@ impl Record for ThrottleRecord {
             }
 
             // C `enterValue` (:517-528): set `wait_flag` — the waiting value
-            // is `prec->val` itself, last one wins — then call `valuePut` only
-            // when no cooldown is running. With one running, the timer armed
-            // at the last send picks this value up; C requests no second
-            // callback here, and neither may the port, or the record would
-            // re-anchor its own cooldown on every put.
-            self.pending_value = Some(self.val);
+            // is `prec->val` itself, read when it is sent — then call
+            // `valuePut` only when no cooldown is running. With one running,
+            // the timer armed at the last send picks this value up; C requests
+            // no second callback here, and neither may the port, or the record
+            // would re-anchor its own cooldown on every put.
+            self.pending = true;
             if !self.delay_active {
                 self.value_put(&mut actions);
             }
         }
-
-        // OVAL end-of-process update (C :299-303), whose VAL post is
-        // `monitor()`'s. `prec->oval` (the OVAL field) is
-        // distinct from the `prpvt->oval` that `valuePut` hands to
-        // `dbPutLink`.
-        self.val_moved = self.oval != self.val;
-        self.oval = self.val;
 
         Ok(ProcessOutcome::complete_with(actions))
     }
@@ -721,11 +703,13 @@ impl Record for ThrottleRecord {
         true
     }
 
-    /// C `process()`'s closing VAL post (`throttleRecord.c:298-305`): the
-    /// alarm mask, and `DBE_VALUE|DBE_LOG` when VAL moved off OVAL.
+    /// C `process()`'s close (`throttleRecord.c:296-305`), past `valuePut`
+    /// and its forward link: OVAL takes VAL, posted with the alarm mask, and
+    /// `DBE_VALUE|DBE_LOG` when it moved.
     fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
         let mut mask = m.alarm_mask();
-        if std::mem::take(&mut self.val_moved) {
+        if self.oval != self.val {
+            self.oval = self.val;
             mask |= EventMask::VALUE | EventMask::LOG;
         }
         m.post_val(mask);
@@ -763,7 +747,7 @@ impl Record for ThrottleRecord {
                 self.value_sync(&mut actions);
             }
         }
-        self.value_put_done();
+        self.value_put_done(&mut actions);
         actions.into()
     }
 
@@ -783,7 +767,7 @@ impl Record for ThrottleRecord {
             self.val = 0.0;
             self.limit_flag = self.drvlh > self.drvll;
             self.delay_active = false;
-            self.pending_value = None;
+            self.pending = false;
             self.sync_flag = false;
             self.special_actions.clear();
             self.out_written = false;

@@ -91,7 +91,7 @@ fn assert_posts_fill_in_place(snap: impl Fn(u32) -> Snapshot) {
                 .clone()
                 .expect("a record post declares its marks");
             assert_eq!(
-                *marks,
+                marks,
                 crate::nt::event_leaves(
                     EventMask::VALUE | EventMask::ALARM,
                     s.properties,

@@ -488,6 +488,7 @@ mod tests {
     use crate::task::log_msg;
     use epics_base_rs::server::access_security::{TrapWriteMeta, parse_acf, put_with_trap};
     use epics_base_rs::server::database::channel_io::channel_create;
+    use epics_base_rs::server::pv::ProcessVariable;
 
     async fn ioc(db: &str) -> Arc<PvDatabase> {
         let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
@@ -693,6 +694,38 @@ mod tests {
         };
         assert_eq!(logged(pv), logged(record));
         assert_eq!(line(pv), "T h u CPL:SP$ new=110 old=111");
+    }
+
+    /// A PV typed by CA is logged in the type its clients were told, whatever
+    /// number it held before the put.
+    #[epics_base_rs::epics_test]
+    async fn a_put_on_a_pv_typed_by_ca_is_logged_whole() {
+        let db = ioc("").await;
+        let int = ProcessVariable::new("CPL:INT", EpicsValue::Int64(5));
+        db.add_simple_pv(int.typed_by_ca()).expect("add");
+        let pa = PutLogAs::default();
+        let seen = collector(&pa, &db);
+        let opened = channel_create(&db, b"CPL:INT", None)
+            .await
+            .ok()
+            .map(|c| TrapWriteChannel::of_db_channel(&db, &c));
+        let channel = || opened.clone();
+        let meta = TrapWriteMeta {
+            pv_name: b"CPL:INT",
+            user: b"u",
+            host: "h",
+            peer: "h",
+            dbr_type: 6,
+            channel: &channel,
+        };
+        put_with_trap(true, meta, EpicsValue::Double(4.7), |v| async move {
+            db.put_pv("CPL:INT", v).await
+        })
+        .await
+        .expect("put");
+        let seen = seen.lock().unwrap();
+        let [d] = &seen[..] else { panic!("{seen:?}") };
+        assert_eq!(line(d), "T h u CPL:INT new=4.7 old=5");
     }
 
     /// `dbGet` cuts `nRequest` to the `DBR_CHAR[40]` address and ends the

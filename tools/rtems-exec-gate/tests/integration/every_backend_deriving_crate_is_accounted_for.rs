@@ -183,6 +183,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_dotted_member_name_passes_the_gateway.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_gateway_monitor_waits_for_a_late_upstream.rs",
     ),
     (
@@ -652,6 +656,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     ("epics-pva-rs", "src/pvalink/link/overlapping_puts.rs"),
     ("epics-pva-rs", "src/server/pva_server.rs"),
+    ("epics-pva-rs", "src/server_native/large_writes.rs"),
     (
         "epics-pva-rs",
         "tests/integration/a_channel_close_follows_what_its_source_did_first.rs",
@@ -683,6 +688,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/a_filtered_monitor_sends_whole_updates.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_flood_of_requests_is_read_beside_a_get.rs",
     ),
     (
         "epics-pva-rs",

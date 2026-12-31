@@ -27,6 +27,10 @@ struct Axis {
     dol: LinkRead,
     dol_reads: u32,
     rdbl: Option<f64>,
+    /// RDBL's source reads the record instead.
+    rdbl_of: Option<fn(&MotorRecord) -> f64>,
+    /// What the chain behind RDBL's source puts, once.
+    behind_rdbl: Option<fn(&mut MotorRecord)>,
     /// The last pass showed DMOV 1 and nothing was put since: a client that
     /// waits for its put is answered, so no motion may follow.
     answered: bool,
@@ -74,6 +78,8 @@ impl Axis {
             dol: LinkRead::Failed,
             dol_reads: 0,
             rdbl: None,
+            rdbl_of: None,
+            behind_rdbl: None,
             answered: false,
             common: CommonFields::default(),
         };
@@ -127,8 +133,11 @@ impl Axis {
                 self.dol_reads += 1;
                 self.dol.clone()
             } else {
-                self.rdbl
-                    .map_or(LinkRead::Failed, |v| LinkRead::Value(EpicsValue::Double(v)))
+                if let Some(puts) = self.behind_rdbl.take() {
+                    puts(&mut self.rec);
+                }
+                let rdbl = self.rdbl_of.map(|of| of(&self.rec)).or(self.rdbl);
+                rdbl.map_or(LinkRead::Failed, |v| LinkRead::Value(EpicsValue::Double(v)))
             };
             actions = self.rec.link_read_result(link_field, read);
         }
@@ -579,6 +588,102 @@ fn a_status_with_the_delay_s_end_takes_this_pass_s_rdbl() {
     axis.rdbl = Some(4.0);
     axis.stopped(5.0);
     assert_eq!(axis.rec.pos.rbv, 4.0);
+}
+
+/// C 3658, 3687: a status is in the record when RDBL is read, also when the
+/// settle delay runs out on that pass; what C derives from it is not.
+#[test]
+fn rdbl_s_source_finds_the_status_and_nothing_derived_from_it() {
+    let mut axis = Axis::to_five();
+    encoder(&mut axis);
+    axis.rdbl_of = Some(|rec| f64::from(rec.pos.rmp) * rec.conv.mres);
+    axis.write("DLY", 1.0);
+    axis.set("RTRY", 3);
+    assert_eq!(axis.stopped(4.9), []);
+    let id = axis.rec.next_delay_id - 1;
+    axis.state.lock().unwrap().expired_delay_id = Some(id);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!(axis.rec.pos.rbv, 5.0);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!((axis.rec.pos.rbv, axis.rec.stat.dmov), (5.0, 1));
+
+    axis.rdbl_of = Some(|rec| rec.pos.rbv + 1.0 + 100.0 * f64::from(rec.limits.hls));
+    assert_eq!(axis.report(6.0, false, true), []);
+    assert_eq!((axis.rec.pos.rbv, axis.rec.limits.hls), (6.0, 1));
+}
+
+/// MOVN and DRBV are still the old ones there, so what stands in for them
+/// until a status comes is needed up to the pass.
+#[test]
+fn a_put_from_behind_rdbl_counts_as_one_ahead_of_the_status() {
+    let commands: [(fn(&mut Axis), f64, bool); 3] = [
+        (
+            |axis| {
+                axis.write("VAL", 5.0);
+                assert_eq!(axis.pass(), [Move(5.0)]);
+                axis.write("VAL", 7.0);
+                assert_eq!(axis.pass(), []);
+            },
+            1.0,
+            true,
+        ),
+        (
+            |axis| {
+                axis.set("HOMF", 1);
+                assert_eq!(axis.pass(), [Home]);
+            },
+            1.0,
+            true,
+        ),
+        (
+            |axis| {
+                axis.set("SET", 1);
+                axis.write("DVAL", 3.0);
+                assert_eq!(axis.pass(), [Load(3.0)]);
+            },
+            3.0,
+            false,
+        ),
+    ];
+    let puts: [fn(&mut MotorRecord); 3] = [
+        |rec| rec.put_field("VAL", EpicsValue::Double(9.0)).unwrap(),
+        |rec| {
+            rec.put_field("SET", EpicsValue::Short(1)).unwrap();
+            rec.put_field("OFF", EpicsValue::Double(1.0)).unwrap();
+        },
+        |rec| {
+            let off = rec.pos.off;
+            rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
+            rec.put_field("OFF", EpicsValue::Double(off)).unwrap();
+        },
+    ];
+    for (c, (command, at, moving)) in commands.into_iter().enumerate() {
+        for (p, puts) in puts.into_iter().enumerate() {
+            let run = |behind: bool| {
+                let mut axis = Axis::new();
+                encoder(&mut axis);
+                axis.set("RTRY", 0);
+                command(&mut axis);
+                axis.rdbl = Some(at);
+                axis.answered = false;
+                if behind {
+                    axis.behind_rdbl = Some(puts);
+                } else {
+                    puts(&mut axis.rec);
+                }
+                let mut seen = vec![(axis.callback(at, moving), axis.target())];
+                assert!(axis.behind_rdbl.is_none());
+                axis.answered = false;
+                seen.push((axis.pass(), axis.target()));
+                for at in [5.0, 9.0] {
+                    axis.rdbl = Some(at);
+                    seen.push((axis.stopped(at), axis.target()));
+                }
+                seen
+            };
+            assert_eq!(run(true), run(false), "command {c}, puts {p}");
+        }
+    }
 }
 
 /// C 1999: DOL is read over whatever a put left in VAL.
@@ -3039,6 +3144,24 @@ fn a_stop_keeps_the_last_dol_value_even_if_the_limits_refused_it_once() {
     assert_eq!(axis.pass(), []);
 }
 
+/// Not the value but the stop is what the port has refused.
+#[test]
+fn a_stop_refused_in_a_comm_alarm_gives_the_dol_value_up_too() {
+    let mut axis = Axis::led_to_five();
+    let (port, _sent) = crate::device_support::CommandPort::capture();
+    axis.rec.set_command_port(port);
+    axis.rec.internal.comm_alarm = true;
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), []);
+    axis.rec.internal.comm_alarm = false;
+    assert_eq!(axis.stopped(3.0), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(
+        (axis.rec.stat.dmov, axis.rec.stat.mip),
+        (1, MipFlags::empty())
+    );
+}
+
 #[test]
 fn a_dval_put_behind_a_stop_is_no_last_target_beside_a_refused_dol_value() {
     let mut axis = Axis::led_to_five();
@@ -3969,6 +4092,49 @@ fn a_home_after_a_stop_during_a_retry_waits_for_the_axis() {
 
         assert_eq!(axis.stopped(4.3), [Home], "{home}");
         assert_eq!(axis.rec.stat.dmov, 0, "{home}");
+    }
+}
+
+/// A status request the port refuses in a COMM alarm leaves a closed loop no
+/// order but the retry its move still had.
+#[test]
+fn a_status_request_refused_in_a_comm_alarm_starts_no_move_dol_has_had() {
+    for (case, at, retries, then) in [
+        ("on its way", None, 0, None),
+        ("on its way", None, 1, None),
+        ("short", Some(4.0), 0, None),
+        ("short", Some(4.0), 10, Some(Move(5.0))),
+        ("there", Some(5.0), 0, None),
+        ("there", Some(5.0), 10, None),
+    ] {
+        let case = format!("{case}, RTRY {retries}");
+        let mut axis = Axis::led_to_five();
+        axis.set("RTRY", retries);
+        let (port, _sent) = crate::device_support::CommandPort::capture();
+        axis.rec.set_command_port(port);
+        if let Some(at) = at {
+            axis.write("DLY", 1.0);
+            assert_eq!(axis.stopped(at), [], "{case}");
+            let expired = axis.rec.next_delay_id.wrapping_sub(1);
+            axis.state.lock().unwrap().expired_delay_id = Some(expired);
+        } else {
+            axis.set("STUP", 1);
+        }
+        axis.rec.internal.comm_alarm = true;
+        assert_eq!(axis.pass(), [], "{case}");
+        axis.rec.internal.comm_alarm = false;
+        assert_eq!(axis.rec.stat.dmov, i16::from(at.is_some()), "{case}");
+        if at.is_none() {
+            for _ in 0..retries {
+                assert_eq!(axis.stopped(3.0), [Move(5.0)], "{case}");
+            }
+        }
+        if at != Some(4.0) {
+            assert_eq!(axis.stopped(3.0), [], "{case}");
+        }
+        axis.source(5.0);
+        assert_eq!(axis.pass(), Vec::from_iter(then), "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
     }
 }
 
@@ -8054,6 +8220,28 @@ fn a_new_resolution_put_in_a_comm_alarm_waits_for_its_end() {
     assert_eq!(axis.pass(), [Load(0.0)]);
 }
 
+/// C's build_trans refuses a record with COMM_ALARM in stat or nsta (devMotorAsyn.c:530); a put
+/// passes over the one a refusal alone has left in STAT.
+#[test]
+fn a_put_finds_every_comm_alarm_but_that_of_a_refusal() {
+    for (dead, raised, finds) in [
+        (false, 0, false),
+        (false, COMM_ALARM, true),
+        (true, 0, true),
+    ] {
+        let mut axis = Axis::to_five();
+        let stop = MotorCommand::Stop { acceleration: 1.0 };
+        axis.state.lock().unwrap().commands_refused(vec![stop], 0);
+        axis.moving(3.0);
+        axis.rec.stat.msta.set(MstaFlags::COMM_ERR, dead);
+        axis.common.stat = axis.alarm();
+        assert_eq!(axis.common.stat, COMM_ALARM);
+        axis.common.nsta = raised;
+        axis.put("DHLM", EpicsValue::Double(90.0));
+        assert_eq!(axis.rec.internal.comm_alarm, finds, "{dead} {raised}");
+    }
+}
+
 /// The place is loaded once the port takes it; until then nothing changes.
 #[test]
 fn a_refused_load_of_a_new_resolution_leaves_the_target_as_it_is() {
@@ -10098,7 +10286,7 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
         "last leg",
     ];
     // The end still to come answers the target put again too.
-    let ends_short = ["dwell short, RTRY 0", "status asked for in the motion"];
+    let ends_short = ["dwell short, RTRY 0"];
     for (name, ends, state) in states {
         for field in ["VAL", "DVAL", "RVAL"] {
             // The last is the number under the axis, which goes on past it.

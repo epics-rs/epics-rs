@@ -122,6 +122,22 @@ pub fn port_held(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::AddrInUse
 }
 
+/// Binds an IPv6-only UDP socket beside this process's IPv4 one on `v4_port`:
+/// on the same number, or on any where another socket holds that on IPv6.
+///
+/// Alone on a number of its own it would leave the IPv4 half to the kernel's
+/// `bind(0)`, and a pvxs client that is handed it cannot bind the IPv6 half
+/// and ends (`client.cpp:591-596`).
+pub fn bind_v6_beside<T>(
+    v4_port: u16,
+    mut bind: impl FnMut(u16) -> io::Result<T>,
+) -> io::Result<T> {
+    match bind(v4_port) {
+        Err(e) if port_held(&e) => bind(0),
+        bound => bound,
+    }
+}
+
 /// Whose number a fanout socket binds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PortOrigin {

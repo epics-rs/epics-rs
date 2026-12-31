@@ -5,6 +5,7 @@
 
 mod a_device_call_that_panics_frees_the_record;
 mod a_lock_holder_delivers_no_event;
+mod a_put_by_target_is_answered_once;
 mod an_async_put_follows_the_delay;
 mod autosave_pass;
 mod autosave_wait;
@@ -95,6 +96,7 @@ mod a_put_may_be_answered_with_the_next;
 mod a_put_s_answer_follows_the_low_band;
 mod a_put_to_an_unopened_ca_link_is_refused;
 mod a_pva_link_is_not_a_ca_link;
+mod a_pva_put_leaves_behind_its_chains_ca_puts;
 mod a_read_time_warning_prints_at_its_line;
 mod a_readback_leaves_udf_to_its_device;
 mod a_readback_pass_follows_its_arm;
@@ -1069,6 +1071,7 @@ mod sseq_db_link_put_posts_like_softioc;
 mod sseq_dly_quantization;
 mod sseq_dol_source_typed;
 mod sseq_dol_string;
+mod sseq_ends_its_step_after_the_put;
 mod sseq_filtered_link_switches_on_the_filtered_type;
 mod sseq_filtered_lnk_puts_the_filtered_count;
 mod sseq_internal_put_coerces;

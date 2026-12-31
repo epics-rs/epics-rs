@@ -5,6 +5,21 @@ fn is_load(command: &MotorCommand) -> bool {
     matches!(command, MotorCommand::SetPosition { .. })
 }
 
+/// What a pass works on. A status is in the record already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Taken {
+    Nothing,
+    Put(CommandSource),
+    /// `awaited`: a load's answer, that of a delay's own GET_INFO, or for a
+    /// motion that is not over a poll that reached the controller.
+    Status {
+        awaited: bool,
+    },
+    DelayExpired {
+        with_status: bool,
+    },
+}
+
 impl MotorRecord {
     /// C `update_values`'s line (devMotorAsyn.c:445-447), which every
     /// process prints.
@@ -25,16 +40,16 @@ impl MotorRecord {
     /// included, takes what the device left for the record — a status
     /// with `needUpdate`, the settle delay's expiry, a model-1 driver's
     /// `mr->cdir` — so the callback's own later pass reads nothing new.
-    pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
-        let mut ds = self.device_state.as_ref()?.lock().ok()?;
+    pub(super) fn determine_event(&mut self) -> Taken {
+        let state = self.device_state.as_ref();
+        let Some(mut ds) = state.and_then(|state| state.lock().ok()) else {
+            return Taken::Nothing;
+        };
         let update = ds.update_values();
         let refused = update.as_ref().and_then(|_| ds.take_refused());
         let (cdir, delay_id) = (ds.driver_cdir.take(), ds.expired_delay_id.take());
         drop(ds);
-        if refused.as_ref().is_some_and(Vec::is_empty) {
-            self.internal.loads.clear();
-        }
-        self.internal.refused = refused.unwrap_or_default();
+        self.internal.refused = refused;
         self.unload_refused();
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
@@ -44,12 +59,34 @@ impl MotorRecord {
         // The GET_INFO response has arrived. STUP itself stays BUSY until
         // process_exit (`after_outputs`).
         self.internal.stup_ack = update.is_some() && self.stat.stup == 2;
-        if delay_id.is_some() {
-            self.delay_update = update;
-            return Some(MotorEvent::DelayExpired);
-        }
+        self.internal.polled = update.is_some();
         // C process_reason == CALLBACK_DATA, whatever the record is doing.
-        update.map(MotorEvent::DeviceUpdate)
+        let status = update.map(|status| self.take_status(&status));
+        if delay_id.is_some() {
+            let with_status = status.is_some();
+            return Taken::DelayExpired { with_status };
+        }
+        status.unwrap_or(Taken::Nothing)
+    }
+
+    pub(super) fn take_status(
+        &mut self,
+        status: &asyn_rs::interfaces::motor::MotorStatus,
+    ) -> Taken {
+        let awaited = self.internal.in_flight == InFlight::Load
+            || self.stat.mip.contains(MipFlags::DELAY_ACK);
+        let owed = self.owes_motion();
+        self.store_status(status);
+        let read = !self.internal.away && !status.readbacks.bailed;
+        let awaited = awaited || owed && read;
+        Taken::Status { awaited }
+    }
+
+    /// A motion is not over, and no command waits for its first status: only
+    /// another status can send or end it.
+    pub(super) fn owes_motion(&self) -> bool {
+        let answered = self.internal.in_flight == InFlight::Nothing;
+        self.stat.dmov == 0 && answered
     }
 
     /// The settle delay the record waits out: the last one asked for, until
@@ -101,11 +138,22 @@ impl MotorRecord {
                 }
                 return built;
             }
-            Err((BuildError::Queue, refused)) => refused,
-            Err((BuildError::CommAlarm, refused)) if load => refused,
-            Err(_) => return Vec::new(),
+            Err((BuildError::CommAlarm, refused)) if !load => {
+                let owed = new == Some(InFlight::Motion)
+                    || self.misses_target() && self.retry.rcnt < self.retry.rtry;
+                let again = owed && self.pursues_target() && self.dol_is_last_target();
+                if let Some(dol) = self.internal.dol.as_mut().filter(|_| again) {
+                    dol.order = DolOrder::Refused;
+                }
+                if self.internal.away {
+                    return Vec::new();
+                }
+                refused
+            }
+            Err((_, refused)) => refused,
         };
-        self.internal.refused.extend_from_slice(&refused);
+        let known = self.internal.refused.get_or_insert_default();
+        known.extend_from_slice(&refused);
         self.unload_refused();
         if self.end_refused(&refused) {
             if self.give_up_waiting_target() {
@@ -126,14 +174,11 @@ impl MotorRecord {
 
     /// `end_refused` for what the port refused since the last pass.
     pub(super) fn end_answered(&mut self) -> bool {
-        if self.internal.refused.is_empty() {
-            return false;
-        }
-        let refused = self.internal.refused.clone();
-        self.end_refused(&refused)
+        let refused = self.internal.refused.as_ref().filter(|r| !r.is_empty());
+        refused.cloned().is_some_and(|r| self.end_refused(&r))
     }
 
-    /// The port's queue refused `commands`, so no callback of theirs will end
+    /// The device refused `commands`, so no callback of theirs will end
     /// what they were to begin. C leaves such a record with DMOV FALSE for
     /// good. Whether the record is done here: an axis in motion ends it by
     /// coming to rest.
@@ -305,15 +350,16 @@ impl MotorRecord {
             let refused = &self.internal.refused;
             self.internal.load_sent.take_if(|sent| {
                 let position = sent.position();
-                refused.contains(&MotorCommand::SetPosition { position })
+                let load = MotorCommand::SetPosition { position };
+                refused.iter().flatten().any(|c| *c == load)
             });
         }
     }
 
     /// devMotorAsyn `update_values`' copy of the driver status into RMP,
-    /// REP, MSTA and RVEL (devMotorAsyn.c:449-476).
+    /// REP, MSTA and RVEL (devMotorAsyn.c:449-476), and what MSTA says of
+    /// UEIP.
     fn store_status(&mut self, status: &asyn_rs::interfaces::motor::MotorStatus) {
-        self.internal.in_flight = InFlight::Nothing;
         self.end_loading(true);
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
@@ -336,6 +382,7 @@ impl MotorRecord {
         }
         self.stat.msta = msta;
         let contact = !msta.contains(MstaFlags::COMM_ERR);
+        self.internal.away = !contact;
         if let Some(sent) = self.internal.load_sent.take_if(|_| contact) {
             // One of its own reads what it did or the place at ERES, to a count.
             let off = |count: f64| (f64::from(rep) - count).abs();
@@ -350,21 +397,30 @@ impl MotorRecord {
             self.stat.rvel = rvel;
             self.internal.put_posted |= m::POST_RVEL;
         }
+        self.demote_ueip();
+    }
+
+    /// C 3671-3675: UEIP=Yes is demoted to No on any poll where the
+    /// driver reports no encoder. This — not the put handler — is
+    /// what vets a .db-loaded UEIP=Yes: dbLoadRecords writes field()
+    /// values raw, and the first poll performs the encoder check.
+    /// C posts the change without MARKing M_UEIP, so no re-anchor.
+    fn demote_ueip(&mut self) {
+        if self.conv.ueip == 1 && !self.stat.msta.contains(MstaFlags::ENCODER_PRESENT) {
+            self.conv.ueip = 0;
+            self.internal.put_posted |= m::UEIP_POSTED;
+        }
     }
 
     /// C `process_motor_info` (motorRecord.cc:3652-3768), which reads the
     /// record alone: RMP, REP and MSTA as update_values last left them.
     pub(crate) fn process_motor_info_fields(&mut self, initcall: bool) {
-        let msta = self.stat.msta;
-        // C 3671-3675: UEIP=Yes is demoted to No on any poll where the
-        // driver reports no encoder. This — not the put handler — is
-        // what vets a .db-loaded UEIP=Yes: dbLoadRecords writes field()
-        // values raw, and the first poll performs the encoder check.
-        // C posts the change without MARKing M_UEIP, so no re-anchor.
-        if self.conv.ueip == 1 && !msta.contains(MstaFlags::ENCODER_PRESENT) {
-            self.conv.ueip = 0;
-            self.internal.put_posted |= m::UEIP_POSTED;
+        // Up to here they say what MOVN and DRBV do not yet.
+        self.internal.in_flight = InFlight::Nothing;
+        if self.internal.refused.as_ref().is_some_and(Vec::is_empty) {
+            self.internal.loads.clear();
         }
+        let msta = self.stat.msta;
         let (old_rrbv, old_drbv, old_rbv) = (self.pos.rrbv, self.pos.drbv, self.pos.rbv);
         let (old_tdir, old_movn) = (self.stat.tdir, self.stat.movn);
         let (old_hls, old_lls, old_athm) = (self.limits.hls, self.limits.lls, self.stat.athm);
@@ -865,6 +921,7 @@ impl MotorRecord {
     /// and the drive values take that readback.
     pub(crate) fn init_without_device(&mut self) {
         self.finish_init();
+        self.demote_ueip();
         self.process_motor_info_fields(true);
         self.init_drive_values(None);
     }

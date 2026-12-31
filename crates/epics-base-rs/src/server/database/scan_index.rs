@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::runtime::task::CallbackPriority;
 use crate::server::record::{PiniMode, RecordCell, RecordInstance, ScanList, ScanType};
 
-use super::PvDatabase;
+use super::{ChainPuts, PvDatabase};
 use crate::types::RecordName;
 
 /// The scan buckets themselves. `bucket` is private to THIS module, so no
@@ -736,7 +736,7 @@ impl PvDatabase {
     /// `"5"`, `" 5 "` and `"5.0"` all name the same event.
     pub async fn post_event_named(&self, event_name: impl AsRef<[u8]>) {
         if let Some(want) = self.admit_event_post(event_name.as_ref()) {
-            self.scan_event_lists(|on| on.event.name() == want);
+            self.scan_event_lists(&ChainPuts::default(), |on| on.event.name() == want);
         }
     }
 
@@ -746,7 +746,7 @@ impl PvDatabase {
     /// with no check of its own (`:459-465`), never recursively inside the
     /// posting cycle. A band that is full refuses its list alone, with its own
     /// message: `postEvent` is `void`.
-    pub(crate) fn request_event_post(&self, event_name: impl AsRef<[u8]>) {
+    pub(crate) fn request_event_post(&self, event_name: impl AsRef<[u8]>, puts: &ChainPuts) {
         let Some(want) = self.admit_event_post(event_name.as_ref()) else {
             return;
         };
@@ -763,9 +763,10 @@ impl PvDatabase {
         }
         for list in lists.into_iter().flatten().cloned() {
             let db = self.clone();
+            let puts = puts.clone();
             crate::runtime::task::background_arm();
             let _ = crate::runtime::task::request_callback(list.prio, move || {
-                db.scan_event_lists(|on| *on == list)
+                db.scan_event_lists(&puts, |on| *on == list)
             });
         }
     }
@@ -783,7 +784,8 @@ impl PvDatabase {
         self.inner.scan_ctl.is_running().then_some(want)
     }
 
-    fn scan_event_lists(&self, wanted: impl Fn(&EventList) -> bool) {
+    /// Each record of the list runs behind `puts`, its poster's.
+    fn scan_event_lists(&self, puts: &ChainPuts, wanted: impl Fn(&EventList) -> bool) {
         let Some(list) = ScanType::Event.scan_list() else {
             return;
         };
@@ -800,6 +802,7 @@ impl PvDatabase {
             if !key.event.as_ref().is_some_and(&wanted) {
                 continue;
             }
+            visited.stay_behind(puts);
             let _ = match &key.handle {
                 Some(rec) => self.process_record_with_links_resolved(&key.name, rec, &mut visited),
                 None => self.process_record_with_links_sync(&key.name, &mut visited),

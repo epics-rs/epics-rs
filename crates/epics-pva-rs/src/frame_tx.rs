@@ -20,6 +20,14 @@ pub(crate) trait CircuitWrite: AsyncWrite + Unpin + Send {
     /// and the writer task writes for it.
     #[cfg(feature = "client")]
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+
+    /// [`Self::try_write`] over `bufs` in order, of which it may take less
+    /// than the transport has room for.
+    #[cfg(feature = "client")]
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let first = bufs.iter().find(|buf| !buf.is_empty());
+        self.try_write(first.map_or(&[], |buf| buf))
+    }
 }
 
 /// A pump half parks the waker it is polled with in its one room slot. The
@@ -74,6 +82,11 @@ impl CircuitWrite for tokio::net::tcp::OwnedWriteHalf {
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         tokio::net::tcp::OwnedWriteHalf::try_write(self, buf)
     }
+
+    #[cfg(feature = "client")]
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        tokio::net::tcp::OwnedWriteHalf::try_write_vectored(self, bufs)
+    }
 }
 
 #[cfg(unix)]
@@ -85,6 +98,11 @@ impl CircuitWrite for epics_base_rs::runtime::readiness::WriteHalf {
     #[cfg(feature = "client")]
     fn try_write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         epics_base_rs::runtime::readiness::WriteHalf::try_write(self, buf)
+    }
+
+    #[cfg(feature = "client")]
+    fn try_write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        epics_base_rs::runtime::readiness::WriteHalf::try_write_vectored(self, bufs)
     }
 }
 
@@ -201,29 +219,34 @@ impl WireBatch {
     }
 
     /// Write the whole batch to `w` and flush it: TLS keeps ciphertext until
-    /// a flush, and no later write need come.
-    pub(crate) async fn write_to<W>(&self, w: &mut W) -> std::io::Result<()>
+    /// a flush, and no later write need come. `between` is called when `at`
+    /// bytes are written.
+    pub(crate) async fn write_in_two<W>(
+        &self,
+        w: &mut W,
+        at: usize,
+        between: impl FnOnce(),
+    ) -> std::io::Result<()>
     where
         W: AsyncWrite + Unpin + ?Sized,
     {
-        let mut slices: Vec<std::io::IoSlice<'_>> = self
-            .parts
-            .iter()
-            .map(|part| std::io::IoSlice::new(self.part(part)))
-            .collect();
-        if let [one] = &slices[..] {
-            w.write_all(one).await?;
+        let slices = self.parts.iter().map(|part| self.part(part));
+        if at == 0 {
+            between();
+            write_all(w, slices.map(std::io::IoSlice::new).collect()).await?;
             return w.flush().await;
         }
-        let mut slices = &mut slices[..];
-        std::io::IoSlice::advance_slices(&mut slices, 0);
-        while !slices.is_empty() {
-            let n = w.write_vectored(slices).await?;
-            if n == 0 {
-                return Err(std::io::ErrorKind::WriteZero.into());
-            }
-            std::io::IoSlice::advance_slices(&mut slices, n);
+        let (mut first, mut rest) = (Vec::new(), Vec::new());
+        let mut left = at;
+        for slice in slices {
+            let (a, b) = slice.split_at(left.min(slice.len()));
+            left -= a.len();
+            first.push(std::io::IoSlice::new(a));
+            rest.push(std::io::IoSlice::new(b));
         }
+        write_all(w, first).await?;
+        between();
+        write_all(w, rest).await?;
         w.flush().await
     }
 
@@ -238,12 +261,28 @@ impl WireBatch {
     /// The batch as it goes on the wire.
     #[cfg(test)]
     pub(crate) fn wire(&self) -> Vec<u8> {
-        self.parts
-            .iter()
-            .flat_map(|p| self.part(p))
-            .copied()
-            .collect()
+        let parts: Vec<_> = self.parts.iter().map(|p| self.part(p)).collect();
+        parts.concat()
     }
+}
+
+async fn write_all<W>(w: &mut W, mut slices: Vec<std::io::IoSlice<'_>>) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    if let [one] = &slices[..] {
+        return w.write_all(one).await;
+    }
+    let mut slices = &mut slices[..];
+    std::io::IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        let n = w.write_vectored(slices).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        std::io::IoSlice::advance_slices(&mut slices, n);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -335,8 +374,15 @@ mod tests {
                 cap,
                 writes: 0,
             };
-            batch.write_to(&mut w).await.unwrap();
+            batch.write_in_two(&mut w, 0, || {}).await.unwrap();
             assert!(w.out == expect, "cap {cap}");
+            for at in [1, 8, 9, 5000, expect.len() - 1, expect.len()] {
+                (w.out, w.writes) = (Vec::new(), 0);
+                let mut told = false;
+                let tell = || told = true;
+                batch.write_in_two(&mut w, at, tell).await.unwrap();
+                assert!(w.out == expect && told, "cap {cap}, at {at}");
+            }
         }
     }
 
@@ -361,7 +407,7 @@ mod tests {
             let expect = batch.wire();
             let mut got = vec![0u8; expect.len()];
             let (wrote, read) = tokio::join!(
-                batch.write_to(&mut near),
+                batch.write_in_two(&mut near, 0, || {}),
                 tokio::time::timeout(fact_budget::FACT_BUDGET, far.read_exact(&mut got))
             );
             wrote.unwrap();

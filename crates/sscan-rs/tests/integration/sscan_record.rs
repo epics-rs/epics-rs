@@ -98,6 +98,9 @@ async fn start(db: &PvDatabase, scan: &str) {
 }
 
 async fn finished(db: &PvDatabase, scan: &str) {
+    // Of a scan that waits for a link DATA and BUSY are still the last one's.
+    let exsc = format!("{scan}.EXSC");
+    wait_until(&exsc, || f64_of(db, &exsc) == 0.0).await;
     let data = format!("{scan}.DATA");
     let busy = format!("{scan}.BUSY");
     wait_until(&data, || f64_of(db, &data) == 1.0).await;

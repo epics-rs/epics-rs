@@ -1,4 +1,4 @@
-//! A client sends a PUT or RPC again on its next channel when the channel
+//! A pvxs client sends a PUT or RPC again on its next channel when the channel
 //! closes ahead of the reply, so a source that ends a channel with
 //! `ChannelControl::close_when_answered` has each run once: what runs is
 //! answered before the DESTROY_CHANNEL, and what comes after the call is
@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::codec::PvaCodec;
@@ -22,7 +23,7 @@ use epics_pva_rs::server_native::{
     MonitorStream, MonitorUpdate, OpError, PvaServer,
 };
 use fact_budget::FACT_BUDGET;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::interop_helpers_raw_client::{INIT, ORDER, RawClient, message, op_message};
 
@@ -451,6 +452,7 @@ async fn an_operation_its_source_ends_the_channel_at_does_not_run() {
         (Command::Put, 0),
         (Command::Put, READBACK),
         (Command::Rpc, 0),
+        (Command::Rpc, INIT),
         (Command::Put, INIT),
         (Command::Monitor, INIT),
     ] {

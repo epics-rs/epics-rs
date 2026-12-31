@@ -9,9 +9,10 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::mpsc;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 use crate::codec::PvaCodec;
 use crate::proto::{Command, PvaHeader};
@@ -170,14 +171,21 @@ impl Client {
 
     /// The next message, as its command and its body.
     pub(super) fn next(&mut self) -> (u8, Vec<u8>) {
+        self.next_with(|_| ())
+    }
+
+    /// [`Self::next`], told ahead of each read how many bytes it takes.
+    pub(super) fn next_with(&mut self, reads: impl Fn(usize)) -> (u8, Vec<u8>) {
         loop {
             let mut head = [0u8; PvaHeader::SIZE];
+            reads(head.len());
             self.stream.read_exact(&mut head).expect("a reply's header");
             let head = PvaHeader::decode(&mut Cursor::new(&head[..])).expect("header");
             if head.flags.is_control() {
                 continue;
             }
             let mut body = vec![0u8; head.payload_length as usize];
+            reads(body.len());
             self.stream.read_exact(&mut body).expect("a reply's body");
             return (head.command, body);
         }
@@ -304,6 +312,12 @@ impl<S> Served<S> {
 
 pub(super) struct Driven(Arc<dyn crate::server_native::driver::PvaServerDriver>);
 
+impl Driven {
+    pub(super) fn peers(&self) -> Arc<crate::server_native::peers::PeerRegistry> {
+        self.0.peers().clone()
+    }
+}
+
 impl Drop for Driven {
     fn drop(&mut self) {
         self.0.shutdown();
@@ -367,6 +381,20 @@ pub(super) fn driven_by_tokio_with_buffers(
     config: PvaServerConfig,
     send_buffer: Option<usize>,
 ) -> (tokio::runtime::Runtime, SocketAddr) {
+    let (server, addr, _) = tokio_and_peers(source, config, send_buffer);
+    (server, addr)
+}
+
+#[cfg(tokio_backend)]
+pub(super) fn tokio_and_peers(
+    source: DynSource,
+    config: PvaServerConfig,
+    send_buffer: Option<usize>,
+) -> (
+    tokio::runtime::Runtime,
+    SocketAddr,
+    Arc<crate::server_native::peers::PeerRegistry>,
+) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -381,14 +409,17 @@ pub(super) fn driven_by_tokio_with_buffers(
             .expect("SO_SNDBUF");
     }
     let addr = listener.local_addr().expect("addr");
+    let peers = crate::server_native::peers::PeerRegistry::new();
+    let invalidator = crate::server_native::source::ChannelInvalidator::new();
+    source.set_channel_invalidator(invalidator.clone());
     runtime.spawn(crate::server_native::accept::run_tcp_server_on_listener(
         source,
         listener,
         config,
-        crate::server_native::peers::PeerRegistry::new(),
-        crate::server_native::source::ChannelInvalidator::new(),
+        peers.clone(),
+        invalidator,
     ));
-    (runtime, addr)
+    (runtime, addr, peers)
 }
 
 #[test]

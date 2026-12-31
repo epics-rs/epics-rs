@@ -22,18 +22,18 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - these run and pass in the exec-backend
 // suite.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::runtime::turn;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::RecordName;
-use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::decode::{Frame, PeerRole};
@@ -47,23 +47,25 @@ use crate::proto::{
 use crate::pv_request::PvRequest;
 use crate::pvdata::encode::{
     EncodeTypeCache, TypeCache, decode_pv_field_with_bitset_into, encode_pv_field,
-    encode_type_desc, encode_type_desc_cached,
+    encode_type_desc, encode_type_desc_cached, marked_bits_wire_changed_bitset,
+    marked_wire_changed_bitset,
 };
-use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
+use crate::pvdata::{FieldDesc, NoConvert, PvField, Renumber, RpcReply};
 
 use super::accepted::TxLimit;
 use super::config::PvaServerConfig;
+use super::kept_search::Kept;
 use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::op_stream::OpStream;
 use super::search::Claims;
-use super::search_engine::Transports;
+use super::search_engine::{Transport, Transports};
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, OwedPut,
     PutStarted, ReadJudge, RightsChanges, SourceRead, SubscriptionSeed,
 };
-use super::update_queue::{QueueBudget, UpdateQueue};
+use super::update_queue::{QueueBudget, ReplyMarks, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
 
 // The accept loop moved to `super::accept` (RTEMS phase 6 item 7 stage A);
@@ -602,10 +604,10 @@ enum ParkedOp {
 
 impl ParkedOp {
     /// `None` for a descriptor wait, which is the channel's.
-    fn end_wait(&self) -> Option<OpEnded> {
+    fn end_wait(&self, end: fn(&OpEnd) -> OpEnded) -> Option<OpEnded> {
         match self {
             Self::Intro { .. } => None,
-            Self::Open { wait, .. } => Some(wait.end()),
+            Self::Open { wait, .. } => Some(end(wait)),
         }
     }
 }
@@ -861,10 +863,9 @@ impl Drop for AbortOnDrop {
 
 /// Ends an operation's producer — a hosted MONITOR subscriber, a data-phase
 /// body, a parked op's wait — when dropped: the producer gets one more poll
-/// and is then dropped ([`UntilEnd`]), and a frame that poll left waiting
-/// for the writer is sent ([`Owed`]). A subscriber may have more than one
-/// left: it is polled on for as long as only the writer holds it up
-/// ([`SrvTx::turn`]).
+/// and is then dropped ([`UntilEnd`]). One that only the writer holds up by
+/// then ([`SrvTx::turn`], [`held_by_writer`]) is polled on until it is not, so
+/// what it had to send is sent; not after [`OpEnd::end_unheard`].
 ///
 /// That last poll sends what its source finished before the end: a post, a
 /// closed stream's FINISH, a completed put. pvxs queues each of those on the
@@ -876,19 +877,23 @@ struct OpEnd(Arc<OpEndState>);
 #[derive(Debug, Default)]
 struct OpEndState {
     /// [`Self::LAST_POLL`], [`Self::DEAD`], [`Self::ADOPTED`],
-    /// [`Self::ENDED`] and [`Self::HANDED`], each set once.
+    /// [`Self::ENDED`], [`Self::HANDED`] and [`Self::UNHEARD`], each set once.
     state: std::sync::atomic::AtomicU8,
     producer: epics_base_rs::runtime::sync::AtomicWaker,
     waiter: epics_base_rs::runtime::sync::AtomicWaker,
     /// The updates the producer's latest poll left it with, waiting for
     /// [`SrvTx::turn`].
     owes: std::sync::atomic::AtomicUsize,
+    /// The reply the first of them stands behind.
+    behind: std::sync::atomic::AtomicU64,
     /// The frames the producer queued in this poll.
     sent: std::sync::atomic::AtomicUsize,
+    /// The large update it has to send stays back ([`SrvTx::encode_in_turn`]).
+    barred: std::sync::atomic::AtomicBool,
     /// The writer's, when it runs the producer, and the producer's place
     /// there once the writer adopted it.
     host: Option<Arc<HostQueue>>,
-    seat: std::sync::OnceLock<SeatKey>,
+    seat: std::sync::OnceLock<Arc<Seat>>,
     ioid: u32,
     finish: parking_lot::Mutex<Option<MonitorFinishGuard>>,
 }
@@ -900,6 +905,8 @@ impl OpEndState {
     const ENDED: u8 = 8;
     /// An [`EndedOp`] ends the op, not its body's last poll.
     const HANDED: u8 = 16;
+    /// The client asked for the last poll, and waits for no answer.
+    const UNHEARD: u8 = 32;
 
     fn hosted(host: Arc<HostQueue>, ioid: u32) -> Self {
         Self {
@@ -932,7 +939,9 @@ impl OpEndState {
             if ending(before) || !ending(before | state) {
                 return;
             }
-            turns.ended.extend(self.seat.get());
+            if let Some(seat) = self.seat.get() {
+                turns.ended.push_back(seat.clone());
+            }
             turns.writer.take()
         };
         if let Some(writer) = writer {
@@ -962,6 +971,15 @@ impl OpEnd {
     /// future resolves once the producer has had its last poll and is gone.
     fn end(&self) -> OpEnded {
         self.ask();
+        OpEnded(self.0.clone())
+    }
+
+    /// [`Self::end`] by the client. pvxs sends nothing for an op that no longer
+    /// executes (`serverget.cpp:37-49`), so what the last poll leaves waiting for
+    /// room is dropped, and the read loop, which waits for this end, never waits
+    /// for the client to read.
+    fn end_unheard(&self) -> OpEnded {
+        self.0.ask(OpEndState::LAST_POLL | OpEndState::UNHEARD);
         OpEnded(self.0.clone())
     }
 
@@ -1015,11 +1033,10 @@ impl std::future::Future for OpEnded {
 }
 
 /// `body` until it finishes or, once its [`OpEnd`] dropped, a poll leaves it
-/// waiting for anything but the writer's room; then the frames it was dropped
-/// holding ([`Owed`], [`OwedReply`]). After [`OpEnd::kill`], neither.
+/// waiting for anything but the writer's room; after [`OpEnd::end_unheard`]
+/// for that as well. After [`OpEnd::kill`] it is not polled again.
 struct UntilEnd<F> {
     body: Option<F>,
-    owed: Option<OwedSend>,
     end: Arc<OpEndState>,
 }
 
@@ -1027,103 +1044,35 @@ impl<F> UntilEnd<F> {
     fn new(body: F, end: Arc<OpEndState>) -> Self {
         Self {
             body: Some(body),
-            owed: None,
             end,
         }
     }
 
-    fn end_body(&mut self) {
-        let ending = Ending::begin();
-        self.body = None;
-        let owed = ending.owed();
-        if !owed.is_empty() {
-            self.owed = Some(Box::pin(async move {
-                for send in owed {
-                    send.await;
-                }
-            }));
-        }
-    }
-
     fn finish(&mut self) {
+        self.body = None;
         if !self.end.is(OpEndState::HANDED) {
             self.end.ended();
         }
     }
 }
 
-/// The rest of an [`Owed`] or [`OwedReply`] frame's send.
-type OwedSend = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
 thread_local! {
-    static ENDING: std::cell::RefCell<Option<Vec<OwedSend>>> =
-        const { std::cell::RefCell::new(None) };
+    /// Whether [`held_by_writer`] held up the poll this thread is in.
+    static HELD_BY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// While it lives, an [`Owed`] or [`OwedReply`] dropped on this thread hands
-/// its frame here instead of dropping it.
-struct Ending;
-
-impl Ending {
-    fn begin() -> Self {
-        ENDING.with(|ending| *ending.borrow_mut() = Some(Vec::new()));
-        Self
-    }
-
-    /// Hand `send` to the [`Ending`] on this thread, if one lives.
-    fn owe<F>(send: impl FnOnce() -> F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let _ = ENDING.try_with(|ending| {
-            if let Some(owed) = ending.borrow_mut().as_mut() {
-                owed.push(Box::pin(send()));
-            }
-        });
-    }
-
-    fn owed(self) -> Vec<OwedSend> {
-        ENDING
-            .with(|ending| ending.borrow_mut().take())
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for Ending {
-    fn drop(&mut self) {
-        let _ = ENDING.try_with(|ending| ending.borrow_mut().take());
-    }
-}
-
-/// A frame its producer holds while it waits for the writer's bounds
-/// ([`SrvTx::reserve`]). Dropped there by the producer's [`UntilEnd`], it is
-/// handed to that end, which sends it before it marks the op ended: the read
-/// loop waits for that end ([`all_ended`]), so the frame goes ahead of what
-/// it queues next.
-struct Owed<'a> {
-    tx: &'a SrvTx,
-    frame: Option<TxFrame>,
-}
-
-impl Owed<'_> {
-    fn release(mut self) -> TxFrame {
-        self.frame
-            .take()
-            .expect("an Owed frame is released once, by value")
-    }
-}
-
-impl Drop for Owed<'_> {
-    fn drop(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            Ending::owe(|| {
-                let tx = self.tx.clone();
-                async move {
-                    let _ = tx.send(frame).await;
-                }
-            });
+/// `send`, which waits for the writer's bounds or for the line of the replies
+/// and for nothing else: [`UntilEnd`] polls the producer on that awaits it.
+async fn held_by_writer<T>(send: impl std::future::Future<Output = T>) -> T {
+    let mut send = std::pin::pin!(send);
+    std::future::poll_fn(|cx| {
+        let polled = send.as_mut().poll(cx);
+        if polled.is_pending() {
+            HELD_BY_WRITER.set(true);
         }
-    }
+        polled
+    })
+    .await
 }
 
 /// The answer to one EXEC: the source's messages, then the reply, as one
@@ -1164,83 +1113,16 @@ impl ExecReply {
         ioid: u32,
         order: ByteOrder,
     ) -> Self {
-        let mut head = Vec::new();
-        for message in message_frames(log, ioid, order) {
-            head.extend_from_slice(&message);
-        }
-        if !head.is_empty() {
-            head.append(&mut self.frame);
-            self.frame = head;
-        }
+        log_ahead(&mut self.frame, log, ioid, order);
         self
     }
 }
 
-/// [`Owed`] for an [`ExecReply`] ([`ChannelTx::reserve_reply`]).
-struct OwedReply<'a, E>
-where
-    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
-{
-    tx: &'a ChannelTx,
-    reply: UnsentReply<E>,
-}
-
-/// A reply and its place in the [`ReplyLine`].
 enum UnsentReply<E> {
     /// Waiting for the turn to encode.
-    Waiting(E, ReplyTurn),
+    Waiting(E),
     /// Waiting for the writer's bounds; no other reply is encoded meanwhile.
-    Encoded(ExecReply, ReplyTurn),
-    Released,
-}
-
-impl<E> OwedReply<'_, E>
-where
-    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
-{
-    /// Encode the reply, which has its turn from then on; its length.
-    async fn encode(&mut self) -> usize {
-        if let UnsentReply::Waiting(_, turn) = &self.reply {
-            turn.come().await;
-            if let UnsentReply::Waiting(encode, turn) =
-                std::mem::replace(&mut self.reply, UnsentReply::Released)
-            {
-                self.reply = UnsentReply::Encoded(encode(&self.tx.tx), turn);
-            }
-        }
-        match &self.reply {
-            UnsentReply::Encoded(reply, _) => reply.frame.len(),
-            UnsentReply::Waiting(..) | UnsentReply::Released => 0,
-        }
-    }
-
-    fn release(mut self) -> (ExecReply, ReplyTurn) {
-        match std::mem::replace(&mut self.reply, UnsentReply::Released) {
-            UnsentReply::Encoded(reply, turn) => (reply, turn),
-            UnsentReply::Waiting(..) | UnsentReply::Released => {
-                unreachable!("an OwedReply is released once, by value, after encode")
-            }
-        }
-    }
-}
-
-impl<E> Drop for OwedReply<'_, E>
-where
-    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
-{
-    fn drop(&mut self) {
-        let reply = std::mem::replace(&mut self.reply, UnsentReply::Released);
-        if !matches!(reply, UnsentReply::Released) {
-            Ending::owe(|| {
-                let tx = self.tx.clone();
-                async move {
-                    if let (_, Some(permit)) = tx.reserve_reply(reply).await {
-                        permit.send(None);
-                    }
-                }
-            });
-        }
-    }
+    Encoded(ExecReply),
 }
 
 impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilEnd<F> {
@@ -1255,27 +1137,19 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
             if this.end.host.is_none() {
                 this.end.producer.register(cx.waker());
             }
-            if this.end.is(OpEndState::DEAD) {
-                this.body = None;
-            } else if this.end.is(OpEndState::LAST_POLL) {
+            if this.end.is(OpEndState::LAST_POLL) && !this.end.is(OpEndState::DEAD) {
                 this.end.owes.store(0, Ordering::Relaxed);
+                HELD_BY_WRITER.set(false);
                 let polled = poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx));
-                if polled.is_pending() && this.end.owes.load(Ordering::Relaxed) > 0 {
+                let held = HELD_BY_WRITER.get() || this.end.owes.load(Ordering::Relaxed) > 0;
+                if polled.is_pending() && held && !this.end.is(OpEndState::UNHEARD) {
                     return std::task::Poll::Pending;
                 }
-                this.end_body();
-            } else {
-                if std::pin::Pin::new(body).poll(cx).is_pending() {
-                    return std::task::Poll::Pending;
-                }
-                this.end_body();
-            }
-        }
-        if let Some(owed) = this.owed.as_mut() {
-            if owed.as_mut().poll(cx).is_pending() {
+            } else if !this.end.is(OpEndState::DEAD)
+                && std::pin::Pin::new(body).poll(cx).is_pending()
+            {
                 return std::task::Poll::Pending;
             }
-            this.owed = None;
         }
         this.finish();
         std::task::Poll::Ready(())
@@ -1284,8 +1158,6 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
 
 impl<F> Drop for UntilEnd<F> {
     fn drop(&mut self) {
-        self.body = None;
-        self.owed = None;
         self.finish();
     }
 }
@@ -1735,9 +1607,9 @@ enum ExecState {
 /// task, or `None` to IGNORE this EXEC — either the op is already
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
 /// in-flight task), the op no longer exists, or the source ended the channel:
-/// the client sends the EXEC again on its next one. An op whose answers fill
-/// the line counts as still `Executing` ([`ReplyLine::make_room`]). The
-/// returned `op_id`
+/// on its next one a pvxs client sends the EXEC again, this crate's only a
+/// GET's. An op whose answers fill the line counts as still `Executing`
+/// ([`ReplyLine::make_room`]). The returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32, replies: &ReplyLine) -> Option<u64> {
@@ -1872,7 +1744,13 @@ impl ExecFinishGuard {
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let (ok, permit) = tx.reserve_reply(UnsentReply::Waiting(encode, turn)).await;
+        let fin = self.fin.as_ref().expect("a guard answers once, by value");
+        let of = AnswerKey {
+            sid: fin.sid,
+            ioid: fin.ioid,
+            op: fin.op_id,
+        };
+        let (ok, permit) = tx.reserve_reply(encode, turn, of).await;
         if let Some(fin) = self.fin.as_mut() {
             fin.success = ok;
         }
@@ -1880,7 +1758,7 @@ impl ExecFinishGuard {
             self.signal();
         }
         if let Some(permit) = permit {
-            permit.send(None);
+            permit.send();
         }
         self.fin.take()
     }
@@ -1990,7 +1868,7 @@ impl OpAnswer {
         let answer = self.answer(body);
         self.guard.signal();
         let host = &self.tx.tx.host;
-        let key = answer.and_then(|answer| host.replies.join(answer, updates.is_none()));
+        let key = answer.and_then(|answer| host.join(answer, updates.is_none()));
         if let (Some(key), Some(db)) = (key, updates) {
             db.hold_until_events_delivered(Arc::new(UpdatesDelivered {
                 host: host.clone(),
@@ -2106,24 +1984,54 @@ impl std::task::Wake for PutWatch {
 /// The one order in which the replies of a connection's ops and its monitors'
 /// events leave: each has a number, and the lowest goes first.
 ///
-/// A read takes its number before it reads ([`read_in_turn`]) and the events
-/// take theirs once they are off their monitors' queues
-/// ([`SubscriberSet::leave`]), so an event that leaves its queue after a GET
-/// began to read goes out behind that GET's answer. The answer of a PUT or RPC
-/// is numbered once the monitors have sent what they held after it was given
-/// ([`Seen`]), which puts it behind the updates it made; with no monitor on the
-/// connection, at once.
+/// A read takes its number before it reads ([`read_in_turn`]), and an update has
+/// its place from when it was posted ([`Seat::places_posts`]). Those posted before
+/// the read go ahead of its reply ([`HostQueue::owes_older`]); those posted after it
+/// stay on their monitors' queues until the reply has left ([`ReplyMarks`]). The
+/// answer of a PUT or RPC takes its place, of when it was given, once the monitors
+/// have sent what they held then ([`Seen`]), which puts it behind the updates it
+/// made; with no monitor on the connection, at once.
+///
+/// One bound holds for all of them, whatever their PV: from when it is ready
+/// ([`Since`]) an answer waits for one large update at most and for
+/// [`UPDATES_AHEAD_BYTES`] of small ones. Large is an update whose message, its
+/// header included, is longer than [`UPDATES_AHEAD_BYTES`] itself, so there is no
+/// size between the two. The one that is being written as the answer becomes ready
+/// is its large one, unless no more than its [`LAST_OF_AN_UPDATE`] is left, which a
+/// client that has it all cannot tell from written.
+///
+/// - Once so many small ones have gone, the answer goes, whatever is left.
+/// - Once its large one has gone, the next large one stays back, and the small ones
+///   of the other monitors still go first, however many monitors have a large one
+///   ([`SeatList::Barred`]). Its monitor waits with the value, which it shares
+///   with its source, and encodes it again for its turn, if it is still to go then,
+///   so nothing encoded is kept but the frames of one write.
+/// - A read's reply waits for no update that stays back, which may do so for an
+///   answer that has its place behind the read.
+///
+/// An update older than the answer may so go out behind it, that of a PUT itself too:
+/// once one large update or [`UPDATES_AHEAD_BYTES`] of small ones of the connection,
+/// whatever their PV and also of a monitor just closed, were written since the answer
+/// was ready. For a read it may also be one posted between its number and its value,
+/// or a large one that stays back for an older answer, with what its monitor has
+/// behind it. So a client that is further behind and shows what it received last may
+/// see the old value once more, as with pvxs, where an answer waits for no monitor's
+/// queue (`serverget.cpp:196-331`).
 ///
 /// An [`Answer`] waits in the line itself, and the writer takes it off: giving
-/// one never waits, since a callback thread does it. Any other reply waits with
-/// its producer ([`ReplyTurn`]), which queues it for `rx` once it is the first and
-/// only then gives its place up.
+/// one never waits, since a callback thread does it. A read's reply is left there
+/// too while the line holds less than `limit` bytes, its share of the connection's
+/// send budget ([`ChannelTx::lay_reply`]): a task that waited for its turn would
+/// have to be woken for each. A reply of the read loop is left there whenever its
+/// turn has not come, so the loop waits for no turn, only for the room of
+/// [`LOOP_REPLIES_BYTES`]. Any other reply
+/// waits with its producer ([`ReplyTurn`]), which queues it for `rx` once it is
+/// the first and only then gives its place up.
 ///
 /// An op is over once its answer is given, so a client that reads nothing can
 /// give one op any number of them: past `limit` bytes an op with an answer in
 /// line runs no other EXEC ([`begin_exec`]). What the client no longer waits for
-/// keeps none from running ([`Self::take_back`], [`Self::make_room`]).
-#[derive(Default)]
+/// keeps none from running ([`HostQueue::take_back`], [`Self::make_room`]).
 struct ReplyLine {
     waiting: parking_lot::Mutex<WaitingReplies>,
     writer: epics_base_rs::runtime::sync::AtomicWaker,
@@ -2132,21 +2040,99 @@ struct ReplyLine {
     /// [`SubscriberSet::leave`]. What is due goes ahead of what `rx` is given
     /// from then on.
     writers: std::sync::atomic::AtomicBool,
-    /// The bytes of the answers given and not taken by the writer.
-    held: std::sync::atomic::AtomicUsize,
+    /// The first of the line waits for a monitor's older update: the writer looks
+    /// at the line again once it has polled somebody. Changed under the lock of
+    /// `waiting`.
+    after_poll: std::sync::atomic::AtomicBool,
+    /// Has the marks that the updates posted for this connection go by.
+    updates: Arc<QueueBudget>,
+    held: Arc<HeldBytes>,
+}
+
+/// The bytes of the answers given and not written: the sum of the
+/// [`LineBytes`], which alone move it.
+///
+/// With `limit` of them a read waits before it takes its value, oldest first, and
+/// the connection reads on. It waits for those that are there when it is next, not
+/// for the answers that PUTs and RPCs give meanwhile. Stricter than pvxs on
+/// purpose, which holds the value of every request: a client that asks and takes
+/// no answer has a waiting task per op here.
+struct HeldBytes {
+    sum: std::sync::atomic::AtomicUsize,
     limit: usize,
+    /// An [`Encoding`] lives.
+    encoding: std::sync::atomic::AtomicBool,
+    /// What has left `sum` while that was at `limit` or over.
+    gone: std::sync::atomic::AtomicUsize,
+    /// One permit: of the read that is next for room, until its answer is in `sum`.
+    next: Arc<tokio::sync::Semaphore>,
+    /// Of that read. A reply may wait beside it.
+    to_read: epics_base_rs::runtime::sync::AtomicWaker,
+    /// Of the reply whose turn has come: there is room, or no [`Encoding`].
+    room: epics_base_rs::runtime::sync::AtomicWaker,
+}
+
+impl HeldBytes {
+    fn has_room(&self) -> bool {
+        self.sum.load(Ordering::Acquire) < self.limit
+    }
+
+    fn encoding(&self) -> Option<Encoding<'_>> {
+        if !self.has_room() || self.encoding.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let encoding = Encoding(self, std::marker::PhantomData);
+        self.has_room().then_some(encoding)
+    }
+
+    /// Can a read start at once? The permit goes from one that waits to the other,
+    /// so there is none here while one does.
+    fn starts_read(&self) -> bool {
+        self.has_room() && self.next.available_permits() > 0
+    }
+
+    /// Wait for the room to start a read.
+    async fn wait_to_read(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let next = self.next.clone().acquire_owned().await.ok();
+        // `gone` first, or it would wait for ever for an answer that leaves in between.
+        let gone = self.gone.load(Ordering::Acquire);
+        let over = self.sum.load(Ordering::Relaxed).checked_sub(self.limit);
+        std::future::poll_fn(|cx| {
+            self.to_read.register(cx.waker());
+            let since = self.gone.load(Ordering::Relaxed).wrapping_sub(gone);
+            if over.is_none_or(|over| since > over) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        next
+    }
+}
+
+/// The right to encode a read's reply for the line: one at a time, so that the
+/// line passes its limit by one of them. Nobody queues for it, and as it is not
+/// `Send` no task keeps it over a wait: a task that got it without being polled
+/// would keep every other from the line.
+struct Encoding<'a>(&'a HeldBytes, std::marker::PhantomData<*const ()>);
+
+impl Drop for Encoding<'_> {
+    fn drop(&mut self) {
+        self.0.encoding.store(false, Ordering::Release);
+        self.0.room.wake();
+    }
 }
 
 #[derive(Default)]
 struct WaitingReplies {
     /// The numbers of the reads and of the replies that open or end an id.
-    turns: VecDeque<(u64, Option<std::task::Waker>)>,
+    turns: VecDeque<WaitingTurn>,
     /// The answers of PUTs and RPCs in the order they were given, ...
     answers: VecDeque<WaitingAnswer>,
-    /// ... and by their numbers, once they have one.
-    numbered: VecDeque<(u64, Answer)>,
-    /// The number of the events the writer holds, and how many there are.
-    events: Option<(u64, usize)>,
+    /// ... and by their numbers, once they have one. With them, at its turn's
+    /// number, what was left here ([`Left::Answer`]).
+    numbered: VecDeque<NumberedAnswer>,
     /// What has left the line for the writer, each with `queued` of then: the
     /// replies ahead of it in `rx`.
     due: VecDeque<(u64, Due)>,
@@ -2157,17 +2143,111 @@ struct WaitingReplies {
     /// may use the ioid again.
     ended: Vec<u32>,
     last: u64,
-    /// The replies that have left the line for `rx`.
+    /// The replies given to `rx`.
     queued: u64,
+    /// Some monitor is [`SeatList::Barred`]: the writer looks at every change
+    /// here.
+    bars: bool,
     /// The writer is gone.
     closed: bool,
 }
 
+struct WaitingTurn {
+    number: u64,
+    waker: Option<std::task::Waker>,
+    /// The reply of a read has the value of a PV, so what a monitor still holds
+    /// from before its number goes first ([`HostQueue::owes_older`]).
+    reads: Option<Since>,
+}
+
+/// [`HostQueue::small`] and [`HostQueue::large_written`] of when an answer was ready and
+/// began to let older updates go first: a read's as it takes its place, that of a
+/// PUT or RPC once its updates are posted.
+#[derive(Clone, Copy)]
+struct Since {
+    small: u64,
+    large: u64,
+}
+
+struct NumberedAnswer {
+    number: u64,
+    /// [`WaitingTurn::reads`].
+    reads: Option<Since>,
+    answer: Laid,
+}
+
 struct WaitingAnswer {
     key: u64,
-    /// The updates its put posted are on their way.
-    ready: bool,
+    /// Since when the updates its put posted are on their way.
+    ready: Option<Since>,
+    answer: HeldAnswer,
+}
+
+/// An [`Answer`] in the line, and what it holds of it.
+struct HeldAnswer {
     answer: Answer,
+    bytes: LineBytes,
+}
+
+/// What the writer finds in the line at a number.
+enum Laid {
+    Held(HeldAnswer),
+    /// A reply of the read loop, with the subscriber that a MONITOR INIT's opens.
+    Reply(Box<(Queued, Option<HostedSubscriber>)>),
+}
+
+impl Laid {
+    fn reply(reply: Queued, opens: Option<HostedSubscriber>) -> Self {
+        Self::Reply(Box::new((reply, opens)))
+    }
+
+    fn answer(&self) -> Option<&Answer> {
+        match self {
+            Self::Held(held) => Some(&held.answer),
+            Self::Reply(_) => None,
+        }
+    }
+
+    fn into_entry(self) -> (Queued, Option<HostedSubscriber>) {
+        match self {
+            Self::Held(held) => (held.encode(), None),
+            Self::Reply(entry) => *entry,
+        }
+    }
+}
+
+/// Bytes of [`ReplyLine::held`], from the moment an answer is given to the line
+/// until the writer has written and freed it ([`WriteBatch::reset`]); dropping
+/// them anywhere returns them once.
+struct LineBytes {
+    held: Arc<HeldBytes>,
+    bytes: usize,
+}
+
+impl LineBytes {
+    fn merge(&mut self, mut other: Self) {
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+}
+
+impl Drop for LineBytes {
+    fn drop(&mut self) {
+        // Behind the end of a writer that held them ([`SrvTx::may_encode_now`]).
+        let before = self.held.sum.fetch_sub(self.bytes, Ordering::Release);
+        if before >= self.held.limit {
+            self.held.gone.fetch_add(self.bytes, Ordering::Release);
+            self.held.to_read.wake();
+            self.held.room.wake();
+        }
+    }
+}
+
+impl HeldAnswer {
+    /// The frame for the writer.
+    fn encode(self) -> Queued {
+        let reply = self.answer.body.encode(|| FrameBuf::reusing(Vec::new()));
+        Queued(reply.frame.into(), FrameHold::Line(self.bytes))
+    }
 }
 
 struct Answer {
@@ -2302,21 +2382,21 @@ impl AnswersOf {
 enum Due {
     /// This many frames of [`SubscriberSet::ready`].
     Events(usize),
-    Answer(Answer),
+    Answer(Laid),
 }
 
 impl Due {
     fn answer(&self) -> Option<&Answer> {
         match self {
-            Self::Answer(answer) => Some(answer),
+            Self::Answer(laid) => laid.answer(),
             Self::Events(_) => None,
         }
     }
 
     fn answer_mut(&mut self) -> Option<&mut Answer> {
         match self {
-            Self::Answer(answer) => Some(answer),
-            Self::Events(_) => None,
+            Self::Answer(Laid::Held(held)) => Some(&mut held.answer),
+            _ => None,
         }
     }
 }
@@ -2331,6 +2411,19 @@ fn take_out<T>(queue: &mut VecDeque<T>, mut of: impl FnMut(&T) -> bool) -> VecDe
 }
 
 impl WaitingReplies {
+    /// Send the reply that goes next in the line. The bytes of one that comes back
+    /// wake whoever waits for room, who may take the line where it is woken.
+    fn send_next(
+        mut line: parking_lot::MutexGuard<'_, Self>,
+        slot: mpsc::Permit<'_, Outbound>,
+        reply: Queued,
+    ) {
+        line.queued += 1;
+        let refused = slot.send(Outbound::Reply(reply, None));
+        drop(line);
+        drop(refused);
+    }
+
     fn number(&mut self) -> u64 {
         self.last += 1;
         self.last
@@ -2338,55 +2431,108 @@ impl WaitingReplies {
 
     /// [`u64::MAX`] with nothing in line.
     fn first(&self) -> u64 {
-        let turn = self.turns.front().map_or(u64::MAX, |turn| turn.0);
-        let events = self.events.map_or(u64::MAX, |events| events.0);
-        let answer = self.numbered.front().map_or(u64::MAX, |answer| answer.0);
-        turn.min(events).min(answer)
+        let turn = self.turns.front().map_or(u64::MAX, |turn| turn.number);
+        let answer = self.numbered.front();
+        turn.min(answer.map_or(u64::MAX, |answer| answer.number))
     }
 
-    /// Let go what is first, up to a reply that waits with its producer; that
-    /// one's waker. The writer has no part in it: what it is late with stands
-    /// in nobody's way.
-    fn advance(&mut self) -> Option<std::task::Waker> {
-        loop {
-            let first = self.first();
-            if let Some((number, waker)) = self.turns.front_mut()
-                && *number == first
-            {
-                return waker.take();
-            }
-            let due = match self.events.take_if(|events| events.0 == first) {
-                Some((_, frames)) => Due::Events(frames),
-                None => Due::Answer(self.numbered.pop_front()?.1),
-            };
-            self.due.push_back((self.queued, due));
+    /// Let the answers go that are first, up to a reply that waits with its
+    /// producer and to a read that is still `owed` an update.
+    fn advance(&mut self, mut owed: impl FnMut(u64, Since) -> bool) {
+        let turn = self.turns.front().map_or(u64::MAX, |turn| turn.number);
+        while let Some(NumberedAnswer { answer, .. }) = self.numbered.pop_front_if(|next| {
+            let mut waits = |since| owed(next.number, since);
+            next.number < turn && !next.reads.is_some_and(&mut waits)
+        }) {
+            self.due.push_back((self.queued, Due::Answer(answer)));
         }
     }
 
-    /// The last of the answers that are ready, up to one that is not.
-    fn last_ready(&self) -> Option<u64> {
-        let ready = self.answers.iter().take_while(|waiting| waiting.ready);
-        ready.last().map(|waiting| waiting.key)
+    /// The reply that waits with its producer, if it is the first.
+    fn first_turn(&mut self) -> Option<&mut WaitingTurn> {
+        let first = self.first();
+        self.turns.front_mut().filter(|turn| turn.number == first)
     }
 
-    /// Number the answers that are ready, up to `key`.
-    fn number_answers(&mut self, key: u64) {
-        while let Some(waiting) = self.answers.pop_front_if(|w| w.ready && w.key <= key) {
-            let number = self.number();
-            self.numbered.push_back((number, waiting.answer));
+    fn take_turn(&mut self, number: u64) -> Option<WaitingTurn> {
+        let at = self.turns.binary_search_by_key(&number, |turn| turn.number);
+        at.ok().and_then(|at| self.turns.remove(at))
+    }
+
+    /// Whether the writer has the first: behind [`Self::advance`], a read's
+    /// answer that may be owed an update.
+    fn first_is_laid(&self) -> bool {
+        let first = self.first();
+        self.numbered
+            .front()
+            .is_some_and(|next| next.number == first)
+    }
+
+    /// The answers that are ready, up to one that is not.
+    fn ready(&self) -> impl Iterator<Item = (u64, Since)> {
+        let ready = self.answers.iter();
+        ready.map_while(|waiting| Some((waiting.key, waiting.ready?)))
+    }
+
+    /// Since when those wait that updates still go ahead of: the first of the
+    /// answers that are ready, and the first of the reads.
+    fn waits(&self) -> impl Iterator<Item = Since> {
+        let answer = self.ready().next().map(|(_, since)| since);
+        let turn = self.turns.iter().find_map(|turn| turn.reads);
+        let laid = self.numbered.iter().find_map(|next| next.reads);
+        [answer, turn, laid].into_iter().flatten()
+    }
+
+    /// Number the answers that are ready, up to the first that does not go yet.
+    fn number_answers(&mut self, goes: impl Fn(u64, Since) -> bool) {
+        while let Some(waiting) = self
+            .answers
+            .pop_front_if(|w| w.ready.is_some_and(|since| goes(w.key, since)))
+        {
+            self.number_answer(waiting);
         }
+    }
+
+    /// Its key is its number: a read that came later may have to let another large
+    /// update go first.
+    fn number_answer(&mut self, waiting: WaitingAnswer) {
+        self.lay(NumberedAnswer {
+            number: waiting.key,
+            reads: None,
+            answer: Laid::Held(waiting.answer),
+        });
+    }
+
+    fn lay(&mut self, next: NumberedAnswer) {
+        let at = self.numbered.partition_point(|n| n.number < next.number);
+        self.numbered.insert(at, next);
+    }
+
+    /// Let no monitor hold the laid answers `of` one op or channel
+    /// any longer; whether there is one.
+    fn free_laid(&mut self, of: AnswersOf) -> bool {
+        let mut any = false;
+        let laid = self.numbered.iter_mut().filter(|next| next.reads.is_some());
+        for next in laid.filter(|next| next.answer.answer().is_some_and(|a| of.has(a))) {
+            next.reads = None;
+            any = true;
+        }
+        any
     }
 
     /// Number the answers `of` one op or channel; whether there is one.
     fn number_all(&mut self, of: AnswersOf) -> bool {
-        if !self.answers.iter().any(|waiting| of.has(&waiting.answer)) {
+        if !self
+            .answers
+            .iter()
+            .any(|waiting| of.has(&waiting.answer.answer))
+        {
             return false;
         }
         let answers = std::mem::take(&mut self.answers);
         for waiting in answers {
-            if of.has(&waiting.answer) {
-                let number = self.number();
-                self.numbered.push_back((number, waiting.answer));
+            if of.has(&waiting.answer.answer) {
+                self.number_answer(waiting);
             } else {
                 self.answers.push_back(waiting);
             }
@@ -2399,19 +2545,49 @@ impl WaitingReplies {
         self.hosted == 0 && self.answers.is_empty() && self.first() == u64::MAX
     }
 
-    /// Whether the writer has to go on, with `seated` monitors on it.
-    fn is_writers(&self, seated: usize) -> bool {
-        !self.due.is_empty()
-            || self.events.is_none()
-                && self.hosted == seated
-                && self.answers.front().is_some_and(|waiting| waiting.ready)
+    /// Whether the writer has to go on, with `seated` monitors on it; `None` for
+    /// one that cannot number an answer yet.
+    fn is_writers(&self, seated: Option<usize>) -> bool {
+        !self.due.is_empty() || seated == Some(self.hosted) && self.ready().next().is_some()
     }
 }
 
 impl ReplyLine {
+    fn hold(&self, answer: Answer) -> HeldAnswer {
+        let bytes = answer.held();
+        self.held.sum.fetch_add(bytes, Ordering::Relaxed);
+        let held = self.held.clone();
+        HeldAnswer {
+            answer,
+            bytes: LineBytes { held, bytes },
+        }
+    }
+
+    /// Whether `op` may have another answer. A full line first drops those that
+    /// no op waits for.
+    fn make_room(&self, op: u64) -> bool {
+        if self.held.has_room() {
+            return true;
+        }
+        let mut line = self.waiting.lock();
+        let unasked = take_out(&mut line.due, |(_, due)| {
+            due.answer().is_some_and(|answer| answer.op.is_none())
+        });
+        let due = line.due.iter().filter_map(|(_, due)| due.answer());
+        let numbered = line.numbered.iter().filter_map(|next| next.answer.answer());
+        let answers = line.answers.iter().map(|waiting| &waiting.answer.answer);
+        let mut all = due.chain(numbered).chain(answers);
+        let has_one = all.any(|answer| answer.op == Some(op));
+        drop(line);
+        drop(unasked);
+        !has_one || self.held.has_room()
+    }
+}
+
+impl HostQueue {
     /// Add an answer at the end. With the writer gone it is dropped.
     fn join(&self, answer: Answer, ready: bool) -> Option<u64> {
-        self.join_line(self.waiting.lock(), answer, ready)
+        self.join_line(self.replies.waiting.lock(), answer, ready)
     }
 
     fn join_line(
@@ -2424,9 +2600,13 @@ impl ReplyLine {
             drop(line);
             return None;
         }
-        self.held.fetch_add(answer.held(), Ordering::Relaxed);
+        let answer = self.replies.hold(answer);
         let key = line.number();
-        line.answers.push_back(WaitingAnswer { key, ready, answer });
+        line.answers.push_back(WaitingAnswer {
+            key,
+            ready: ready.then(|| self.since_now()),
+            answer,
+        });
         if ready {
             self.settle(line);
         }
@@ -2434,9 +2614,9 @@ impl ReplyLine {
     }
 
     fn updates_delivered(&self, key: u64) {
-        let mut line = self.waiting.lock();
+        let mut line = self.replies.waiting.lock();
         if let Ok(at) = line.answers.binary_search_by_key(&key, |w| w.key) {
-            line.answers[at].ready = true;
+            line.answers[at].ready = Some(self.since_now());
             self.settle(line);
         }
     }
@@ -2444,75 +2624,82 @@ impl ReplyLine {
     /// The client no longer waits for the answers of `op`. Those still in line
     /// are dropped; one that has left it is sent, if there is room.
     fn take_back(&self, op: u64) {
-        if self.held.load(Ordering::Relaxed) == 0 {
+        if self.replies.held.sum.load(Ordering::Relaxed) == 0 {
             return;
         }
         let has = |answer: &Answer| answer.op == Some(op);
-        let mut line = self.waiting.lock();
-        let answers = take_out(&mut line.answers, |waiting| has(&waiting.answer));
-        let numbered = take_out(&mut line.numbered, |(_, answer)| has(answer));
+        let mut line = self.replies.waiting.lock();
+        let answers = take_out(&mut line.answers, |waiting| has(&waiting.answer.answer));
+        let numbered = take_out(&mut line.numbered, |next| {
+            next.answer.answer().is_some_and(has)
+        });
         let due = line.due.iter_mut().filter_map(|(_, due)| due.answer_mut());
         due.filter(|answer| has(answer))
             .for_each(|answer| answer.op = None);
-        let gone = answers.iter().map(|waiting| &waiting.answer);
-        let gone = gone.chain(numbered.iter().map(|(_, answer)| answer));
-        self.held
-            .fetch_sub(gone.map(Answer::held).sum(), Ordering::Relaxed);
         self.settle(line);
-    }
-
-    /// The writer takes `answer`.
-    fn take(&self, answer: Answer) -> Queued {
-        self.held.fetch_sub(answer.held(), Ordering::Relaxed);
-        let reply = answer.body.encode(|| FrameBuf::reusing(Vec::new()));
-        Queued(reply.frame.into(), None)
-    }
-
-    /// Whether `op` may have another answer. A full line first drops those that
-    /// no op waits for.
-    fn make_room(&self, op: u64) -> bool {
-        if self.held.load(Ordering::Relaxed) < self.limit {
-            return true;
-        }
-        let mut line = self.waiting.lock();
-        let gone = take_out(&mut line.due, |(_, due)| {
-            due.answer().is_some_and(|answer| answer.op.is_none())
-        });
-        let held = gone.iter().filter_map(|(_, due)| due.answer());
-        self.held
-            .fetch_sub(held.map(Answer::held).sum(), Ordering::Relaxed);
-        let due = line.due.iter().filter_map(|(_, due)| due.answer());
-        let numbered = line.numbered.iter().map(|(_, answer)| answer);
-        let answers = line.answers.iter().map(|waiting| &waiting.answer);
-        let mut all = due.chain(numbered).chain(answers);
-        let has_one = all.any(|answer| answer.op == Some(op));
-        drop(line);
-        !has_one || self.held.load(Ordering::Relaxed) < self.limit
+        drop((answers, numbered));
     }
 
     /// Bring the line up to date with what changed in it, and wake whoever has
     /// to go on.
-    fn settle(&self, mut line: parking_lot::MutexGuard<'_, WaitingReplies>) {
+    fn settle(&self, line: parking_lot::MutexGuard<'_, WaitingReplies>) {
+        self.settle_and(line, || {});
+    }
+
+    /// [`Self::settle`], and [`Self::release`] with `hand_over`, whose result
+    /// it gives back.
+    fn settle_and<R>(
+        &self,
+        mut line: parking_lot::MutexGuard<'_, WaitingReplies>,
+        hand_over: impl FnOnce() -> R,
+    ) -> R {
         if line.hosted == 0 || line.closed {
-            line.number_answers(u64::MAX);
+            line.number_answers(|_, _| true);
         }
-        let first = line.advance();
-        let hosted = line.hosted;
-        let writers = line.is_writers(hosted);
-        self.writers.store(writers, Ordering::Relaxed);
-        drop(line);
+        // Whether a read is owed an update is for the writer to see, and for
+        // [`ReplyTurn::come`].
+        line.advance(|_, _| true);
+        let first = line.first_turn().and_then(|turn| turn.waker.take());
+        let looks = line.first_is_laid() || line.bars;
+        let writers = looks || line.is_writers(Some(line.hosted));
+        self.replies.writers.store(writers, Ordering::Relaxed);
+        let refused = self.release(line, hand_over);
         if let Some(first) = first {
             first.wake();
         }
         if writers {
-            self.writer.wake();
+            self.replies.writer.wake();
         }
+        refused
+    }
+
+    /// Give the line up: tell those who post updates where it stands and, if its
+    /// first has gone, queue the monitors that were held for that. Nothing else
+    /// moves the first, so none stays held behind a reply that is no longer there.
+    /// The reply that has just left goes into `rx` by `hand_over`, between the
+    /// two ([`ReplyMarks`]); what `hand_over` returns is the caller's to drop,
+    /// once the line is given up: the subscriber of a reply that `rx` refused
+    /// takes the line's lock as it is dropped.
+    fn release<R>(
+        &self,
+        line: parking_lot::MutexGuard<'_, WaitingReplies>,
+        hand_over: impl FnOnce() -> R,
+    ) -> R {
+        let first = Some(line.first()).filter(|first| *first != u64::MAX);
+        let gone = self.replies.updates.replies.set(line.last, first);
+        let hosts = line.hosted > 0;
+        let refused = hand_over();
+        drop(line);
+        if gone && hosts {
+            self.let_go();
+        }
+        refused
     }
 
     fn close(&self) {
-        let mut line = self.waiting.lock();
+        self.from_loop.sem.close();
+        let mut line = self.replies.waiting.lock();
         line.closed = true;
-        line.events = None;
         let line_of = &mut *line;
         let gone = (
             std::mem::take(&mut line_of.due),
@@ -2524,47 +2711,113 @@ impl ReplyLine {
     }
 }
 
-/// A reply's place in the [`ReplyLine`], given up when dropped.
+/// A reply's place in the [`ReplyLine`], given up when dropped to what is `left`.
 struct ReplyTurn {
     host: Arc<HostQueue>,
     number: u64,
-    queued: bool,
+    left: Left,
+    /// Has the permit of [`HeldBytes::next`], of a read that waited for room.
+    has_permit: bool,
+}
+
+#[derive(Default)]
+enum Left {
+    #[default]
+    Nothing,
+    /// Given up already, to a reply in `rx` ([`ReplyTurn::into_rx`]).
+    Gone,
+    /// Laid in the line at this place: the writer takes it when its turn comes,
+    /// and no task has to run for it.
+    Answer(Laid),
 }
 
 impl ReplyTurn {
     /// Take the place behind everything that has one, and behind the `answers`.
     fn take(host: &Arc<HostQueue>, answers: AnswersOf) -> Self {
+        Self::take_as(host, answers, None)
+    }
+
+    /// [`Self::take`] for the reply of op `ioid` with the value of a PV.
+    fn take_to_read(host: &Arc<HostQueue>, ioid: u32) -> Self {
+        Self::take_as(host, AnswersOf::Op(ioid), Some(host.since_now()))
+    }
+
+    fn take_as(host: &Arc<HostQueue>, answers: AnswersOf, reads: Option<Since>) -> Self {
         let mut line = host.replies.waiting.lock();
-        let let_go = line.number_all(answers);
+        // The read loop may wait for a reply that is no read's.
+        let freed = reads.is_none() && line.free_laid(answers);
+        let let_go = line.number_all(answers) || freed;
         let number = line.number();
-        line.turns.push_back((number, None));
+        line.turns.push_back(WaitingTurn {
+            number,
+            waker: None,
+            reads,
+        });
         if let_go {
-            host.replies.settle(line);
+            host.settle(line);
         } else {
-            drop(line);
+            host.release(line, || {});
         }
         Self {
             host: host.clone(),
             number,
-            queued: false,
+            left: Left::Nothing,
+            has_permit: false,
+        }
+    }
+
+    /// Give the place up to the reply that `hand_over` puts into `rx`.
+    fn into_rx<R>(mut self, hand_over: impl FnOnce() -> R) -> R {
+        self.left = Left::Gone;
+        let mut line = self.host.replies.waiting.lock();
+        let turn = line.take_turn(self.number);
+        line.queued += 1;
+        let refused = self.host.settle_and(line, hand_over);
+        drop(turn);
+        refused
+    }
+
+    fn start_next(&mut self) {
+        if std::mem::take(&mut self.has_permit) {
+            self.host.replies.held.next.add_permits(1);
         }
     }
 
     fn has_come(&self) -> bool {
-        self.host.replies.waiting.lock().first() == self.number
+        self.is_next(&self.host.replies.waiting.lock())
     }
 
-    /// Wait to be the first of the line.
-    async fn come(&self) {
-        std::future::poll_fn(|cx| {
+    /// Whether this is the first of the line, and no monitor owes an update from
+    /// before it.
+    fn is_next(&self, line: &WaitingReplies) -> bool {
+        if line.first() != self.number {
+            return false;
+        }
+        let reads = line.turns.front().and_then(|turn| turn.reads);
+        let Some(since) = reads.filter(|_| line.hosted > 0 && !line.closed) else {
+            return true;
+        };
+        // Ahead of the look, for the poll that ends just behind it.
+        let after_poll = &self.host.replies.after_poll;
+        after_poll.store(true, Ordering::Relaxed);
+        let owed = self.host.owes_older(self.number, since);
+        after_poll.store(owed, Ordering::Relaxed);
+        !owed
+    }
+
+    /// Wait to be the next to go.
+    async fn come(&mut self) {
+        std::future::poll_fn(move |cx| {
             let mut line = self.host.replies.waiting.lock();
-            if line.first() == self.number {
+            if self.is_next(&line) {
                 return std::task::Poll::Ready(());
             }
-            let at = line.turns.binary_search_by_key(&self.number, |turn| turn.0);
+            let at = line
+                .turns
+                .binary_search_by_key(&self.number, |turn| turn.number);
             let old = at
                 .ok()
-                .map(|at| line.turns[at].1.replace(cx.waker().clone()));
+                .map(|at| line.turns[at].waker.replace(cx.waker().clone()));
             drop(line);
             drop(old);
             std::task::Poll::Pending
@@ -2575,28 +2828,154 @@ impl ReplyTurn {
 
 impl Drop for ReplyTurn {
     fn drop(&mut self) {
+        let left = std::mem::take(&mut self.left);
+        if matches!(left, Left::Gone) {
+            return self.start_next();
+        }
         let mut line = self.host.replies.waiting.lock();
-        let at = line.turns.binary_search_by_key(&self.number, |turn| turn.0);
-        let turn = at.ok().and_then(|at| line.turns.remove(at));
-        line.queued += u64::from(self.queued);
-        self.host.replies.settle(line);
-        drop(turn);
+        let turn = line.take_turn(self.number);
+        let mut unsent = None;
+        if let Left::Answer(answer) = left {
+            if line.closed {
+                unsent = Some(answer);
+            } else {
+                line.lay(NumberedAnswer {
+                    number: self.number,
+                    reads: turn.as_ref().and_then(|turn| turn.reads),
+                    answer,
+                });
+            }
+        }
+        self.host.settle(line);
+        self.start_next();
+        drop((turn, unsent));
     }
 }
 
-/// Poll `read` with a place in the line that is older than what it reads. While
-/// it waits it holds none, so a slow source holds up no reply and no event.
+/// Poll `read`, the value of a PV, with a place in the line that is older than
+/// what it reads. While it waits it holds none, so a slow source holds up no reply
+/// and no event; the wake that ends the wait takes the next one ([`WaitingRead`]).
 async fn read_in_turn<T>(
-    host: &Arc<HostQueue>,
+    tx: &ChannelTx,
     ioid: u32,
     read: impl Future<Output = T>,
 ) -> (T, ReplyTurn) {
+    use std::task::{Context, Poll, Waker};
     let mut read = std::pin::pin!(read);
+    let host = &tx.tx.host;
+    let held = &host.replies.held;
+    // Boxed, so that the other reads carry nothing of it.
+    let next = match held.starts_read() {
+        true => None,
+        false => Box::pin(held.wait_to_read()).await,
+    };
+    let mut turn = ReplyTurn::take_to_read(host, ioid);
+    if let Some(next) = next {
+        next.forget();
+        turn.has_permit = true;
+    }
+    let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    if let Poll::Ready(got) = first {
+        return (got, turn);
+    }
+    turn.start_next();
+    let waiting = UntilRead(Arc::new(WaitingRead {
+        host: Arc::downgrade(host),
+        ioid,
+        place: parking_lot::Mutex::new(ReadPlace::Taken(turn)),
+    }));
+    let waker = Waker::from(waiting.0.clone());
     std::future::poll_fn(|cx| {
-        let turn = ReplyTurn::take(host, AnswersOf::Op(ioid));
-        read.as_mut().poll(cx).map(|got| (got, turn))
+        let turn = waiting.0.begin_poll(host, cx.waker());
+        let own = &mut Context::from_waker(&waker);
+        match turn::poll_under(cx, own, |cx| read.as_mut().poll(cx)) {
+            Poll::Ready(got) => Poll::Ready((got, turn)),
+            Poll::Pending => {
+                // Refused for want of units, with the answer there perhaps.
+                if turn::spent(cx) {
+                    waiting.0.keep(turn);
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }
+        }
     })
     .await
+}
+
+/// The waker of a read that waits for its source. The PVA gateway's source is
+/// woken by the thread that hands on what the upstream sent, in the order it was
+/// sent: a place taken there is ahead of the events after the answer. The task of
+/// the read runs later, when those may have theirs.
+struct WaitingRead {
+    host: std::sync::Weak<HostQueue>,
+    ioid: u32,
+    place: parking_lot::Mutex<ReadPlace>,
+}
+
+#[derive(Default)]
+enum ReadPlace {
+    /// Not to be taken any more.
+    #[default]
+    Over,
+    /// The wake of this task takes it.
+    AtWake(std::task::Waker),
+    /// The next poll reads with it.
+    Taken(ReplyTurn),
+}
+
+impl WaitingRead {
+    fn take(&self, host: &Arc<HostQueue>) -> ReplyTurn {
+        ReplyTurn::take_to_read(host, self.ioid)
+    }
+
+    /// The place to read with, and `task` to be woken from now on. Both under
+    /// the lock: a wake in between would leave this place behind its own.
+    fn begin_poll(&self, host: &Arc<HostQueue>, task: &std::task::Waker) -> ReplyTurn {
+        let mut place = self.place.lock();
+        let turn = match std::mem::take(&mut *place) {
+            ReadPlace::Taken(turn) => turn,
+            _ => self.take(host),
+        };
+        *place = ReadPlace::AtWake(task.clone());
+        turn
+    }
+
+    /// The next poll reads with `turn`, whatever a wake has taken since.
+    fn keep(&self, turn: ReplyTurn) {
+        let later = std::mem::replace(&mut *self.place.lock(), ReadPlace::Taken(turn));
+        drop(later);
+    }
+}
+
+impl std::task::Wake for WaitingRead {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let mut place = self.place.lock();
+        let ReadPlace::AtWake(task) = &*place else {
+            return;
+        };
+        let task = task.clone();
+        if let Some(host) = self.host.upgrade() {
+            *place = ReadPlace::Taken(self.take(&host));
+        }
+        drop(place);
+        task.wake();
+    }
+}
+
+/// A read that is over, or given up, keeps no place, nor does a later wake take
+/// one.
+struct UntilRead(Arc<WaitingRead>);
+
+impl Drop for UntilRead {
+    fn drop(&mut self) {
+        let place = std::mem::take(&mut *self.0.place.lock());
+        drop(place);
+    }
 }
 
 /// Dropped once the updates of the put at `key` are on their way
@@ -2608,7 +2987,7 @@ struct UpdatesDelivered {
 
 impl Drop for UpdatesDelivered {
     fn drop(&mut self) {
-        self.host.replies.updates_delivered(self.key);
+        self.host.updates_delivered(self.key);
     }
 }
 
@@ -2619,7 +2998,7 @@ struct AnswerIntake {
 
 impl AnswerIntake {
     /// Ready while the line waits for the writer, which runs `seated` monitors.
-    async fn ready(&self, seated: usize) {
+    async fn ready(&self, seated: Option<usize>) {
         std::future::poll_fn(|cx| {
             self.host.replies.writer.register(cx.waker());
             if self.is_due(seated) {
@@ -2631,14 +3010,19 @@ impl AnswerIntake {
         .await
     }
 
-    fn is_due(&self, seated: usize) -> bool {
-        self.host.replies.waiting.lock().is_writers(seated)
+    fn is_due(&self, seated: Option<usize>) -> bool {
+        let line = self.host.replies.waiting.lock();
+        // An answer that is owed an update waits for that, and a monitor that is
+        // barred for an answer, not for the writer.
+        let looks = line.first_is_laid() || line.bars;
+        let looks = looks && self.host.replies.writers.load(Ordering::Relaxed);
+        looks || line.is_writers(seated)
     }
 }
 
 impl Drop for AnswerIntake {
     fn drop(&mut self) {
-        self.host.replies.close();
+        self.host.close();
     }
 }
 
@@ -2734,7 +3118,8 @@ mod chan_table {
     use super::{
         Arc, ByteOrder, CREATE_CHANNEL_NO_SID, ChannelControl, ClientCredentials, DynSource,
         ENDED_PUTS_KEPT, ExecState, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest,
-        IntroWait, OpEnded, OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
+        IntroWait, OpEnd, OpEnded, OpKind, OpState, ParkedOp, PvField, RecordName, holds_any,
+        next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -2872,7 +3257,7 @@ mod chan_table {
         /// requests go nowhere.
         #[cfg(test)]
         pub(super) fn detached(open: ChannelOpen) -> Self {
-            let control = ChannelControl::new(open.sid, tokio::sync::mpsc::unbounded_channel().0);
+            let control = ChannelControl::new(open.sid, super::mpsc::unbounded_channel().0);
             Self::new(open, control)
         }
 
@@ -2899,13 +3284,14 @@ mod chan_table {
 
         /// End every data-phase task and parked wait the channel's ops own,
         /// while the ops still stand: each gets its last poll as a live op's
-        /// task would be polled ([`super::OpEnd`]).
-        pub(super) fn end_tasks(&self) -> Vec<OpEnded> {
+        /// task would be polled ([`super::OpEnd`]). `end` is [`OpEnd::end`] or,
+        /// for the client, [`OpEnd::end_unheard`].
+        pub(super) fn end_tasks(&self, end: fn(&OpEnd) -> OpEnded) -> Vec<OpEnded> {
             self.ops
                 .values()
-                .filter_map(OpState::end_task)
-                .chain(self.parked.values().filter_map(ParkedOp::end_wait))
-                .chain(self.intro_wait.as_ref().map(|w| w.end.end()))
+                .filter_map(|op| op.end_task(end))
+                .chain(self.parked.values().filter_map(|op| op.end_wait(end)))
+                .chain(self.intro_wait.as_ref().map(|w| end(&w.end)))
                 .collect()
         }
 
@@ -2915,14 +3301,12 @@ mod chan_table {
             self.ops.values().filter_map(OpState::end_monitor).collect()
         }
 
-        /// [`Self::end_tasks`] for the one op `ioid`.
+        /// [`Self::end_tasks`] by the client for the one op `ioid`.
         pub(super) fn end_op_tasks(&self, ioid: u32) -> Vec<OpEnded> {
-            self.ops
-                .get(&ioid)
-                .and_then(OpState::end_task)
-                .into_iter()
-                .chain(self.parked.get(&ioid).and_then(ParkedOp::end_wait))
-                .collect()
+            let end = OpEnd::end_unheard;
+            let op = self.ops.get(&ioid).and_then(|op| op.end_task(end));
+            let parked = self.parked.get(&ioid).and_then(|op| op.end_wait(end));
+            op.into_iter().chain(parked).collect()
         }
 
         /// Whether the source's close of the channel waits for a PUT or RPC
@@ -3510,10 +3894,10 @@ impl OpState {
     }
 
     /// Ask this op's data-phase task to end; the [`OpEnded`] resolves once it
-    /// has had its last poll and the frames it owed are queued. A MONITOR's
-    /// subscriber is not waited for: it ends as the writer comes to it.
-    fn end_task(&self) -> Option<OpEnded> {
-        self.data_task_end.as_deref().map(OpEnd::end)
+    /// has, with nothing owed that `end` still sends. A MONITOR's subscriber is
+    /// not waited for: it ends as the writer comes to it.
+    fn end_task(&self, end: fn(&OpEnd) -> OpEnded) -> Option<OpEnded> {
+        self.data_task_end.as_deref().map(end)
     }
 
     fn end_monitor(&self) -> Option<OpEnded> {
@@ -4055,6 +4439,19 @@ struct QueuedUpdate {
     changed: Arc<BitSet>,
 }
 
+impl QueuedUpdate {
+    fn of(value: crate::server_native::source::PostValue, changed: Arc<BitSet>) -> Self {
+        let update = crate::server_native::MonitorUpdate {
+            value,
+            marked: None,
+            type_changed: false,
+            rights_changed: false,
+            overrun: Vec::new(),
+        };
+        Self { update, changed }
+    }
+}
+
 impl SquashTail for QueuedUpdate {
     /// The update's own squash. The wire bitset of the unioned marked sets is
     /// the union of the two wire bitsets: a marked path selects a subtree,
@@ -4124,6 +4521,10 @@ impl<T: SquashTail> OpQueue<T> {
     fn pop(&mut self) -> Option<T> {
         self.items.pop_front()
     }
+
+    fn front_behind(&self) -> Option<u64> {
+        self.items.front_behind()
+    }
 }
 
 /// Hand `accrue` what a stream the server drains holds as the pass begins,
@@ -4187,7 +4588,8 @@ fn take_ring<T>(
             *source_open = false;
             false
         }
-        std::task::Poll::Pending => false,
+        // What stands behind a reply that waits is not given out.
+        std::task::Poll::Pending => rx.front_behind().is_some(),
     }
 }
 
@@ -4208,6 +4610,9 @@ struct RequestMask {
     /// source fixed at subscribe is resolved against `(intro, mask)` once.
     /// Holding the set keeps its address from being reused by another.
     shared_changed: Vec<(crate::server_native::Marks, Arc<BitSet>)>,
+    /// The type the last bit marks were made under and its walk against
+    /// `intro`, made once for the posts of that type.
+    renumber: Option<(Arc<FieldDesc>, Renumber)>,
 }
 
 /// More distinct shared mark sets than one subscription's event classes;
@@ -4224,6 +4629,7 @@ impl RequestMask {
             mask,
             unmarked_changed,
             shared_changed: Vec::new(),
+            renumber: None,
         }
     }
 
@@ -4265,20 +4671,26 @@ impl RequestMask {
             None => return Arc::clone(&self.unmarked_changed),
             Some(marks) => marks,
         };
-        let resolve = |paths: &[String]| {
-            Arc::new(crate::pvdata::encode::marked_wire_changed_bitset(
-                &self.intro,
-                paths,
-                &self.mask,
-            ))
-        };
-        if let Marks::Owned(paths) = marks {
-            return resolve(paths);
-        }
-        if let Some((_, bits)) = self.shared_changed.iter().find(|(m, _)| m.same_set(marks)) {
+        let comes_again = !matches!(marks, Marks::Owned(_));
+        if comes_again
+            && let Some((_, bits)) = self.shared_changed.iter().find(|(m, _)| m.same_set(marks))
+        {
             return Arc::clone(bits);
         }
-        let bits = resolve(marks);
+        let bits = Arc::new(match marks {
+            Marks::Owned(paths) => marked_wire_changed_bitset(&self.intro, paths, &self.mask),
+            Marks::Shared(paths) => marked_wire_changed_bitset(&self.intro, paths, &self.mask),
+            Marks::Bits { desc, bits } => {
+                let known = self.renumber.take().filter(|(of, _)| Arc::ptr_eq(of, desc));
+                let (_, renumber) = self.renumber.insert(
+                    known.unwrap_or_else(|| (desc.clone(), Renumber::between(desc, &self.intro))),
+                );
+                marked_bits_wire_changed_bitset(&self.intro, &renumber.apply(bits), &self.mask)
+            }
+        });
+        if !comes_again {
+            return bits;
+        }
         if self.shared_changed.len() == SHARED_CHANGED_CAP {
             self.shared_changed.remove(0);
         }
@@ -4317,6 +4729,9 @@ impl RequestMask {
 /// one — exactly `MonitorOp::first` ("set until first update queued").
 struct MonitorQueue {
     queue: OpQueue<QueuedUpdate>,
+    /// The next to go, which has passed its filter: it is large and stayed back
+    /// ([`SrvTx::encode_in_turn`]).
+    back: Option<QueuedUpdate>,
     /// pvxs `MonitorOp::first` — set until the first update is queued.
     first: bool,
     request: RequestMask,
@@ -4326,6 +4741,7 @@ impl MonitorQueue {
     fn new(request: RequestMask, queue: OpQueue<QueuedUpdate>) -> Self {
         Self {
             queue,
+            back: None,
             first: true,
             request,
         }
@@ -4371,15 +4787,19 @@ impl MonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.len() == 0 && self.back.is_none()
     }
 
     fn len(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.back.is_some())
     }
 
     fn pop(&mut self) -> Option<QueuedUpdate> {
-        self.queue.pop()
+        self.back.take().or_else(|| self.queue.pop())
+    }
+
+    fn front_behind(&self) -> Option<u64> {
+        self.queue.front_behind().filter(|_| self.back.is_none())
     }
 }
 
@@ -4450,6 +4870,8 @@ struct RawMonitorQueue {
     /// pvxs `MonitorOp::first` — set until the first update is queued.
     first: bool,
     queue: OpQueue<RawUpdate>,
+    /// [`MonitorQueue::back`].
+    back: Option<RawUpdate>,
 }
 
 impl RawMonitorQueue {
@@ -4473,15 +4895,19 @@ impl RawMonitorQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.len() == 0 && self.back.is_none()
     }
 
     fn len(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.back.is_some())
     }
 
     fn pop(&mut self) -> Option<RawUpdate> {
-        self.queue.pop()
+        self.back.take().or_else(|| self.queue.pop())
+    }
+
+    fn front_behind(&self) -> Option<u64> {
+        self.queue.front_behind().filter(|_| self.back.is_none())
     }
 }
 
@@ -4895,6 +5321,7 @@ async fn raw_monitor(
         return;
     }
     let drains = rx_raw.drain_bound().is_some();
+    tx.places_posts(!drains);
     let mut pending = RawMonitorQueue {
         first: true,
         queue: OpQueue::new(
@@ -4902,6 +5329,7 @@ async fn raw_monitor(
             drains.then(|| mon_stat.clone()),
             tx.tx.updates.clone(),
         ),
+        back: None,
     };
     let mut source_open = true;
     rx_raw.report_into(mon_stat);
@@ -4939,9 +5367,17 @@ async fn raw_monitor(
         let now = exec.get();
         let replies = now.replies_after(held.is_some() || !source_open);
         let owes = held == Some(true) || !pending.is_empty() || !source_open;
-        if replies && !turn && owes {
-            tx.turn(pending.len() + rx_raw.queued()).await;
-            continue;
+        if replies && owes {
+            let refused = !drains && pending.is_empty() && held == Some(true);
+            let behind = match drains {
+                true => pending.front_behind(),
+                false if refused => rx_raw.front_behind(),
+                false => None,
+            };
+            if !turn || refused || !tx.is_due(behind) {
+                tx.turn(pending.len() + rx_raw.queued(), behind).await;
+                continue;
+            }
         }
         // Executing-gated terminal FINISH (see the decoded path): an
         // Idle/never-STARTed monitor holds the backlog and the finish
@@ -4951,6 +5387,7 @@ async fn raw_monitor(
         if !source_open && replies && pending.is_empty() {
             break;
         }
+        let stayed_back = pending.back.is_some();
         if replies && let Some(update) = pending.pop() {
             if update.is_terminal() {
                 break;
@@ -4980,9 +5417,18 @@ async fn raw_monitor(
                     ev
                 }
             };
-            let payload = match raw_monitor_frame(ioid, intro, &ev, env.order_now()) {
-                RawMonitorFrame::Forward(p) => p,
-                RawMonitorFrame::Terminate { frame, reason } => {
+            let encode = || match raw_monitor_frame(ioid, intro, &ev, env.order_now()) {
+                RawMonitorFrame::Forward(p) => Ok(p),
+                RawMonitorFrame::Terminate { frame, reason } => Err((frame, reason)),
+            };
+            let payload = match tx.tx.encode_in_turn(stayed_back, encode) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    tx.tx.stay_back().await;
+                    pending.back = Some(RawUpdate::Event(ev));
+                    continue;
+                }
+                Err((frame, reason)) => {
                     debug!(
                         pv = %pv_name,
                         error = %reason,
@@ -5102,6 +5548,7 @@ async fn decoded_monitor(
     // that drops it suppresses the initial frame, a transform mismatch
     // tears the monitor down with an error).
     let drains = rx.drain_bound().is_some();
+    tx.places_posts(!drains);
     let mut pending = MonitorQueue::new(
         request,
         OpQueue::new(
@@ -5174,17 +5621,27 @@ async fn decoded_monitor(
         let now = exec.get();
         let replies = now.replies_after(held.is_some() || !source_open);
         let sends = replies && room;
-        let owes = held == Some(true) || !pending.is_empty() || !source_open;
-        if sends && !turn && owes {
-            tx.turn(pending.len() + rx.queued()).await;
-            continue;
+        let empty = pending.is_empty();
+        let owes = held == Some(true) || !empty || !source_open;
+        if sends && owes {
+            let refused = !drains && empty && held == Some(true);
+            let behind = match drains {
+                true => pending.front_behind(),
+                false if refused => rx.front_behind(),
+                false => None,
+            };
+            if !turn || refused || !tx.is_due(behind) {
+                tx.turn(pending.len() + rx.queued(), behind).await;
+                continue;
+            }
         }
         if sends {
-            if pending.is_empty() {
+            if empty {
                 if !source_open {
                     break;
                 }
             } else {
+                let stayed_back = pending.back.is_some();
                 let QueuedUpdate {
                     update: value,
                     changed,
@@ -5205,8 +5662,8 @@ async fn decoded_monitor(
                 // Server-side channel filters: skip when the chain drops this
                 // event (no wire frame => no credit consumed).
                 let filtered = match &mut filter {
-                    Some(filter) => filter.run(value, changed),
-                    None => Filtered::Send(value.value, changed),
+                    Some(filter) if !stayed_back => filter.run(value, changed),
+                    _ => Filtered::Send(value.value, changed),
                 };
                 let (value, changed) = match filtered {
                     Filtered::Send(value, changed) => (value, changed),
@@ -5221,14 +5678,6 @@ async fn decoded_monitor(
                         return;
                     }
                 };
-                // Pipeline window: consume one credit AFTER the pause/filter
-                // gates (pvxs `servermon.cpp:192`) — a held or filtered event
-                // produces no wire frame, so it must not consume a slot. The
-                // credit was checked by `credit.available()` above and this
-                // is the only decrementer, so it is still there — unless the
-                // frame goes `free` (see `take`). No-op for a non-pipeline
-                // monitor.
-                credit.take();
                 // A source that declares its marked leaves frames exactly
                 // those (pvxs `to_wire_valid(R, ent, &pvMask)`); one that
                 // declares none posts a wholly-changed value, which is
@@ -5236,21 +5685,32 @@ async fn decoded_monitor(
                 // There is no third form: the port does not reconstruct a
                 // marked set by diffing snapshots, which pvxs never does.
                 // `changed` is that bitset, computed at enqueue.
-                let payload = match build_monitor_payload(
-                    ioid,
-                    intro,
-                    &value,
-                    &changed,
-                    env.order_now(),
-                    &mut frame_size,
-                ) {
-                    Ok(payload) => payload,
+                let encode = || {
+                    let order = env.order_now();
+                    build_monitor_payload(ioid, intro, &value, &changed, order, &mut frame_size)
+                        .map(TxFrame::from)
+                };
+                let payload = match tx.tx.encode_in_turn(stayed_back, encode) {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => {
+                        tx.tx.stay_back().await;
+                        pending.back = Some(QueuedUpdate::of(value, changed));
+                        continue;
+                    }
                     Err(e) => {
                         let err = build_monitor_error(ioid, &unsendable(&e), env.order_now());
                         exec.refuse(tx, err).await;
                         return;
                     }
                 };
+                // Pipeline window: consume one credit AFTER the pause/filter
+                // gates (pvxs `servermon.cpp:192`) — a held or filtered event,
+                // or one that stays back, produces no wire frame, so it must
+                // not consume a slot. The credit was checked by
+                // `credit.available()` above and this is the only decrementer,
+                // so it is still there — unless the frame goes `free` (see
+                // `take`). No-op for a non-pipeline monitor.
+                credit.take();
                 let Ok(permit) = tx.reserve(payload).await else {
                     return;
                 };
@@ -5273,10 +5733,7 @@ async fn decoded_monitor(
             continue;
         }
         if let Some(held) = held {
-            exec.settle(
-                held || !pending.is_empty() || !source_open,
-                replies && !sends,
-            );
+            exec.settle(held || !empty || !source_open, replies && !sends);
         }
         exec.nudged().await;
     }
@@ -5466,6 +5923,8 @@ async fn settle_identity<R: tokio::io::AsyncRead + Unpin + ?Sized>(
         None => ClientCredentials::clone(cred),
     };
     let roles = {
+        // Its frame was read just now.
+        unread.last_rx.stamp();
         let mut roles = std::pin::pin!(crate::auth::roles_of(identity.account.as_bytes()));
         loop {
             tokio::select! {
@@ -5478,6 +5937,7 @@ async fn settle_identity<R: tokio::io::AsyncRead + Unpin + ?Sized>(
                     }
                     unread.last_rx.stamp();
                 }
+                _ = unread.last_rx.expired() => return Err(PvaError::Timeout),
             }
         }
     };
@@ -5486,14 +5946,14 @@ async fn settle_identity<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 }
 
 /// Process a single CONNECTION_VALIDATION frame: parse the client's auth
-/// payload, commit the resulting credential into `cred`, reply
-/// CONNECTION_VALIDATED, and fire the `auth_complete` hook.
+/// payload, reply CONNECTION_VALIDATED, commit the resulting credential with
+/// its roles into `cred`, and fire the `auth_complete` hook.
 ///
 /// pvxs routes CONNECTION_VALIDATION through one `handle_CONNECTION_VALIDATION`
 /// path on every dispatch — both the initial handshake and any later
 /// re-auth ("Client begins (restarts?) Auth handshake",
-/// serverconn.cpp:196-251). Running the full parse → commit →
-/// validated-reply sequence on each frame is what lets a post-handshake
+/// serverconn.cpp:196-251). Running the full parse → validated-reply →
+/// commit sequence on each frame is what lets a post-handshake
 /// re-auth update the connection identity and emit a fresh
 /// CONNECTION_VALIDATED, so this helper is the single owner of that
 /// transition and is invoked from both the pre-handshake branch and the
@@ -5593,10 +6053,6 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
             claimed = candidate;
         }
     }
-    settle_identity(cred, claimed, tx, unread).await?;
-    debug!(?peer, method = %cred.method, account = %cred.account,
-        authority = %cred.authority, roles = ?cred.roles,
-        "PVA client credentials");
     // pvxs `serverconn.cpp:238-241` parity: when the client picks an auth
     // method we never advertised, reply CONNECTION_VALIDATED with
     // Status::Error so the client knows its elevated identity claim was
@@ -5605,7 +6061,7 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
     // forced downgrade to anonymous. Matches "No practical
     // way to handle auth failure. So we accept all credentials, but may not
     // grant rights." `advertised` was decided above from the effective method
-    // (mTLS x509 is always advertised) and `*cred` was committed only on the
+    // (mTLS x509 is always advertised) and `claimed` is set only on the
     // advertised path, so there is nothing to revert here.
     let validated_status = if advertised {
         Status::ok()
@@ -5623,23 +6079,21 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
     let mut buf = Vec::new();
     h.write_into(&mut buf);
     buf.extend_from_slice(&payload);
-    // Commit the validated credential BEFORE the
-    // CONNECTION_VALIDATED frame leaves. pvxs finalises
-    // `cred` (serverconn.cpp:234) before `auth_complete()`
-    // enqueues CONNECTION_VALIDATED (serverconn.cpp:191), so
-    // any observer that has seen VALIDATED must already see
-    // the committed identity. Record it for the per-peer
-    // report and fire the user-installed `auth_complete`
-    // hook (pvxs serverconn.cpp:181 parity — peer addr +
-    // credentials snapshot; ACF integration goes here)
-    // first, then send. Sending first left a window where a
-    // client that observed VALIDATED could race ahead of the
-    // hook (the cause of the flaky auth-hook regression).
-    peer_entry.set_credentials(&cred.account, &cred.method);
+    // The client is told once its claim is judged, as by pvxs
+    // (serverconn.cpp:191), not once its roles are found: that may take
+    // seconds, and a pvxs client over a name server searches only in the first
+    // 200 ms and then not for 7 s. What it sends meanwhile waits for them in
+    // `settle_identity`.
+    let accepted = claimed.as_ref().unwrap_or(cred);
+    peer_entry.set_credentials(&accepted.account, &accepted.method);
+    let _ = tx.send(buf).await;
+    settle_identity(cred, claimed, tx, unread).await?;
+    debug!(?peer, method = %cred.method, account = %cred.account,
+        authority = %cred.authority, roles = ?cred.roles,
+        "PVA client credentials");
     if let Some(hook) = config.auth_complete.as_ref() {
         hook(peer, cred);
     }
-    let _ = tx.send(buf).await;
     Ok(())
 }
 
@@ -5799,11 +6253,128 @@ const WRITER_COALESCE_BYTES: usize = 64 * 1024;
 /// stream lasted.
 const WRITER_PASS_FRAMES: usize = 64;
 
+/// A write of so many bytes lets the connection's other tasks run before the
+/// next: to a client that reads as fast, the socket is always ready, and the
+/// writer kept the read loop off its thread for 128 such writes, tokio's bound.
+const WRITER_YIELD_BYTES: usize = 1 << 20;
+
+/// The bytes of a [`WriterTurn`]. With several workers, 8 MB replies go out a
+/// quarter slower where each ends a turn.
+const WRITER_TURN_BYTES: usize = 16 << 20;
+
+/// What the writer has written since it last gave its worker back or had to
+/// wait. An IOC's runtime has one worker: there every other connection waits for
+/// the writer, which to a client that reads as fast never has to wait itself.
+#[derive(Default)]
+struct WriterTurn {
+    frames: usize,
+    bytes: usize,
+    /// Whether the last write had to wait.
+    waited: bool,
+}
+
+impl WriterTurn {
+    /// Do `write`, after which [`Self::wrote`] is due.
+    fn through<T>(
+        &mut self,
+        mut write: std::pin::Pin<&mut impl Future<Output = T>>,
+    ) -> impl Future<Output = T> {
+        std::future::poll_fn(move |cx| {
+            let polled = write.as_mut().poll(cx);
+            if polled.is_pending() {
+                *self = Self {
+                    waited: true,
+                    ..Self::default()
+                };
+            }
+            polled
+        })
+    }
+
+    /// After a write of `frames` in `bytes`: whether to [`Self::give_back`].
+    /// One that waited ended in a turn of its own, where the socket had room
+    /// for a MiB or so, whatever the length of the whole.
+    #[inline]
+    fn wrote(&mut self, frames: usize, bytes: usize) -> bool {
+        let (frames, bytes) = match std::mem::take(&mut self.waited) {
+            true => (0, bytes.min(WRITER_YIELD_BYTES)),
+            false => (frames, bytes),
+        };
+        let before = self.bytes / WRITER_YIELD_BYTES;
+        self.frames += frames;
+        self.bytes += bytes;
+        self.frames >= WRITER_PASS_FRAMES || self.bytes / WRITER_YIELD_BYTES > before
+    }
+
+    /// Only `yield_now` has a worker of tokio's look at its sockets and timers:
+    /// a task that wakes itself is work, and with work it looks every 61st poll.
+    async fn give_back(&mut self) {
+        if self.frames >= WRITER_PASS_FRAMES || self.bytes >= WRITER_TURN_BYTES {
+            *self = Self::default();
+            epics_base_rs::runtime::task::yield_now().await;
+        } else {
+            let_others_run().await;
+        }
+    }
+
+    /// Never ready. As the last arm of the writer's `select!` it is polled only
+    /// where the writer has to wait, so a lone update never pays for a turn.
+    #[inline]
+    fn over(&mut self) -> impl Future<Output = std::convert::Infallible> {
+        std::future::poll_fn(|_| {
+            *self = Self::default();
+            std::task::Poll::Pending
+        })
+    }
+}
+
+/// To the end of the queue of tasks. tokio's `yield_now` returns only once its worker
+/// has nothing else to do, so behind every large reply being encoded there.
+async fn let_others_run() {
+    let mut gone = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut gone, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// The replies that the read loop gives itself, as to an INIT or a SEARCH, may
+/// take so many bytes until they are written; past them the loop waits. So a
+/// client that asks and reads nothing holds no more than this and one reply. The
+/// blocking driver has written what its pump took: up to two batches more.
+pub(super) const LOOP_REPLIES_BYTES: usize = 256 * 1024;
+
+/// What one of them takes there beside its frame: its entry, its place in the
+/// line, whose buffer doubles, and what the allocator adds.
+pub(super) const LOOP_REPLY_COST: usize = 384;
+
+/// The small updates that go ahead of an answer before it waits for no more
+/// ([`HostQueue::may_go`]): to a client slower than its updates, those posted
+/// before it go on for as long as their monitors' queues last. A longer update
+/// is a large one ([`is_large`]).
+pub(super) const UPDATES_AHEAD_BYTES: u64 = 256 * 1024;
+
+/// What is left to write of a large update when it counts ([`WriteBatch::late`]).
+/// Never nothing ([`ReplyMarks`]): a client that has all of it may send a PUT at
+/// once, and a count after that would let the answer pass the update that the PUT
+/// makes. While no more is left, an answer that gets ready lets one more large one
+/// go ahead.
+const LAST_OF_AN_UPDATE: usize = 16 * 1024;
+const _: () = assert!(0 < LAST_OF_AN_UPDATE && LAST_OF_AN_UPDATE as u64 <= UPDATES_AHEAD_BYTES);
+
+fn is_large(update: usize) -> bool {
+    update as u64 > UPDATES_AHEAD_BYTES
+}
+
 /// Byte budget for the replies in one connection's writer queue: pvxs
-/// `tcp_tx_limit`, less the share its hosted monitors fill by turns
-/// ([`HostQueue`]). Producers acquire `clamp(len, 1..=limit)` permits
-/// before a frame may enter the queue, and the frame carries them
-/// ([`TxBytes`]) until the writer task has written it.
+/// `tcp_tx_limit`, less the shares of its hosted monitors ([`HostQueue`]) and of
+/// the answers in the line ([`ReplyLine::held`]). Producers acquire
+/// `clamp(len, 1..=limit)` permits before a frame may enter the queue, and the
+/// frame carries them ([`TxBytes`]) until the writer task has written it.
 /// The clamp keeps a frame larger than the whole limit admissible —
 /// it charges the full budget and travels alone, exactly how pvxs
 /// admits one oversized monitor reply before suspending the rest.
@@ -5852,6 +6423,14 @@ impl TxBudget {
             .map_err(|_closed| ())
     }
 
+    fn has_room(&self) -> bool {
+        self.sem.available_permits() > 0
+    }
+
+    fn has_ended(&self) -> bool {
+        self.sem.is_closed()
+    }
+
     fn acquire_now(&self, len: usize) -> Option<TxBytes> {
         self.sem
             .clone()
@@ -5865,6 +6444,15 @@ impl TxBudget {
 /// until the writer has written and freed it ([`WriteBatch::reset`]); dropping
 /// them anywhere, a cancelled producer included, returns them once.
 struct TxBytes(tokio::sync::OwnedSemaphorePermit);
+
+impl TxBytes {
+    fn join(self, held: &mut Option<Self>) {
+        match held {
+            Some(held) => held.0.merge(self.0),
+            None => *held = Some(self),
+        }
+    }
+}
 
 /// A frame for the writer: `head`, encoded for this connection, then `body`,
 /// bytes shared with every other holder (a raw MONITOR body goes to each
@@ -5896,9 +6484,17 @@ impl From<Vec<u8>> for TxFrame {
     }
 }
 
-/// A frame in a writer queue and the [`TxBytes`] it holds; none for a hosted
-/// subscriber's, which [`HostedTurns::unwritten`] counts.
-struct Queued(TxFrame, Option<TxBytes>);
+/// A frame in a writer queue and what it holds until it is written.
+struct Queued(TxFrame, FrameHold);
+
+enum FrameHold {
+    Rx(TxBytes),
+    /// Of [`HostQueue::from_loop`].
+    Loop(TxBytes),
+    Line(LineBytes),
+    /// A hosted subscriber's, which [`HostedTurns::unwritten`] counts.
+    Hosted,
+}
 
 /// Closes the budget when the writer task's future is dropped — whether
 /// the loop broke on a write error/timeout or `AbortOnDrop` cancelled it
@@ -5906,12 +6502,27 @@ struct Queued(TxFrame, Option<TxBytes>);
 /// `TxBudget::acquire` would wait forever once the writer is gone: the
 /// mpsc receiver closing fails only senders that reach `tx.send`, not
 /// senders parked on the semaphore in front of it.
-struct TxBudgetCloseGuard(TxBudget);
+///
+/// It owns all that the writer holds: the room of that comes back once the
+/// budget is closed, and nobody takes it for room ([`SrvTx::may_encode_now`]).
+struct TxBudgetCloseGuard {
+    budget: TxBudget,
+    batch: WriteBatch,
+    queues: WriterQueues,
+}
 
 impl Drop for TxBudgetCloseGuard {
     fn drop(&mut self) {
-        self.0.sem.close();
+        self.budget.sem.close();
     }
+}
+
+/// Where a reply that is not encoded yet has room.
+enum MayEncode<'a> {
+    InLine(Encoding<'a>),
+    InRx,
+    /// Nowhere: the writer has ended.
+    Ended,
 }
 
 /// Per-connection write side. Producers (the main read loop — including
@@ -6029,7 +6640,7 @@ const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 #[derive(Clone)]
 enum TxSink {
     /// The writer's `rx`, whose push wakes the writer.
-    Writer(tokio::sync::mpsc::Sender<Outbound>),
+    Writer(mpsc::Sender<Outbound>),
     /// The [`HostQueue`]: the producer is a subscriber the writer is
     /// polling right now, and the writer takes the frame when that poll
     /// returns.
@@ -6063,25 +6674,22 @@ impl SrvTx {
     fn channel(
         depth: usize,
         tx_limit_bytes: usize,
-    ) -> (
-        Self,
-        tokio::sync::mpsc::Receiver<Outbound>,
-        TxBudget,
-        SubscriberSet,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::channel(depth);
-        // Shares apart: a reply waiting for its bytes and a monitor waiting
-        // for its turn never wait for each other.
+    ) -> (Self, mpsc::Receiver<Outbound>, TxBudget, SubscriberSet) {
+        let (tx, rx) = mpsc::channel(depth);
+        // Shares apart: a reply waiting for its bytes never waits for a monitor
+        // waiting for its turn, nor for an answer laid in the line behind it.
         let updates = (tx_limit_bytes / 2).clamp(1, WRITER_COALESCE_BYTES);
-        let budget = TxBudget::new(tx_limit_bytes - updates.min(tx_limit_bytes));
-        let host = Arc::new(HostQueue::new(updates, tx_limit_bytes));
+        let replies = tx_limit_bytes - updates.min(tx_limit_bytes);
+        let answers = (replies / 2).max(1);
+        let budget = TxBudget::new(replies - answers.min(replies));
+        let host = Arc::new(HostQueue::new(updates, answers));
         (
             Self {
                 budget: budget.clone(),
+                updates: host.replies.updates.clone(),
                 host: host.clone(),
                 sink: TxSink::Writer(tx),
                 bufs: Arc::default(),
-                updates: Arc::default(),
             },
             rx,
             budget,
@@ -6121,9 +6729,8 @@ impl SrvTx {
     {
         let (subscriber, ret) = self.hosted(ioid, make);
         let end = OpEnd(subscriber.hosted.end.0.clone());
-        if let Some(permit) = self.reserve_in_turn(AnswersOf::Op(ioid), frame).await {
-            permit.send(Some(subscriber));
-        }
+        let opens = Some(subscriber);
+        self.reply_in_turn(AnswersOf::Op(ioid), frame, opens).await;
         (end, ret)
     }
 
@@ -6167,8 +6774,7 @@ impl SrvTx {
     ///
     /// A hosted producer has its turn already ([`Self::has_turn`]).
     ///
-    /// Any other producer's reservation holds `frame` while it waits
-    /// ([`Owed`]); `Err` hands it back once the writer is gone.
+    /// `Err` hands `frame` back once the writer is gone.
     async fn reserve(&self, frame: TxFrame) -> Result<TxPermit<'_>, TxFrame> {
         if let TxSink::Hosted(end) = &self.sink {
             return Ok(TxPermit {
@@ -6176,14 +6782,7 @@ impl SrvTx {
                 frame,
             });
         }
-        let len = frame.len();
-        let owed = Owed {
-            tx: self,
-            frame: Some(frame),
-        };
-        let slot = self.reserve_rx(len).await;
-        let frame = owed.release();
-        match slot {
+        match held_by_writer(self.reserve_rx(frame.len())).await {
             Ok(slot) => Ok(TxPermit {
                 slot: TxSlot::Writer(slot),
                 frame,
@@ -6204,25 +6803,83 @@ impl SrvTx {
         }
     }
 
-    /// Wait for [`Self::has_turn`]: a hosted subscriber that had its turn
-    /// goes to the back of the line. It `owes` that many updates yet.
-    async fn turn(&self, owes: usize) {
-        std::future::poll_fn(|cx| {
+    /// Whether an update posted `behind` that reply may go out.
+    fn is_due(&self, behind: Option<u64>) -> bool {
+        behind.is_none_or(|reply| self.updates.replies.is_due(reply))
+    }
+
+    /// Wait for [`Self::has_turn`], and for the reply the next update stands
+    /// `behind`: a hosted subscriber that had its turn goes to the back of the
+    /// line. It `owes` that many updates yet. Its op may have been asked to end
+    /// meanwhile, so the caller looks again at both.
+    async fn turn(&self, owes: usize, behind: Option<u64>) {
+        let mut waited = false;
+        std::future::poll_fn(|_| {
             let TxSink::Hosted(end) = &self.sink else {
                 return std::task::Poll::Ready(());
             };
-            if self.has_turn() {
+            let due = std::mem::replace(&mut waited, true) || self.is_due(behind);
+            if due && self.has_turn() {
                 return std::task::Poll::Ready(());
             }
+            // [`HostedTurns::put_back`] is what wakes it.
+            end.behind.store(behind.unwrap_or(0), Ordering::Relaxed);
             end.owes.store(owes.max(1), Ordering::Relaxed);
-            cx.waker().wake_by_ref();
             std::task::Poll::Pending
         })
         .await
     }
 
+    /// The frame of the update whose turn it is, or `None` for a large one that
+    /// stays back ([`ReplyLine`]): its producer waits ([`Self::stay_back`]), judges
+    /// the update again and encodes it for the second time. One that
+    /// `stayed_back` is not encoded before large ones may go.
+    fn encode_in_turn<E>(
+        &self,
+        stayed_back: bool,
+        encode: impl FnOnce() -> Result<TxFrame, E>,
+    ) -> Result<Option<TxFrame>, E> {
+        if stayed_back && self.bars_large() {
+            return Ok(None);
+        }
+        let frame = encode()?;
+        Ok((!is_large(frame.len()) || !self.bars_large()).then_some(frame))
+    }
+
+    fn bars_large(&self) -> bool {
+        matches!(self.sink, TxSink::Hosted(_)) && self.host.bars_large()
+    }
+
+    /// Wait until large updates may go.
+    async fn stay_back(&self) {
+        let TxSink::Hosted(end) = &self.sink else {
+            return;
+        };
+        let mut waited = false;
+        std::future::poll_fn(|_| {
+            if std::mem::replace(&mut waited, true) {
+                return std::task::Poll::Ready(());
+            }
+            // [`HostedTurns::unbar`] is what wakes it.
+            end.barred.store(true, Ordering::Relaxed);
+            end.owes.store(1, Ordering::Relaxed);
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    /// The updates of this hosted producer have their places `from_the_post` on,
+    /// or from their turn on.
+    fn places_posts(&self, from_the_post: bool) {
+        if let TxSink::Hosted(end) = &self.sink
+            && let Some(seat) = end.seat.get()
+        {
+            let _ = seat.places_posts.set(from_the_post);
+        }
+    }
+
     /// The sender of `rx`, which a hosted producer has none of.
-    fn rx_sender(&self) -> Option<&tokio::sync::mpsc::Sender<Outbound>> {
+    fn rx_sender(&self) -> Option<&mpsc::Sender<Outbound>> {
         match &self.sink {
             TxSink::Writer(tx) => Some(tx),
             TxSink::Hosted(_) => None,
@@ -6237,13 +6894,90 @@ impl SrvTx {
         Ok(RxSlot { bytes, permit })
     }
 
-    /// [`Self::reserve_rx`] behind the reply of every read begun before this and
-    /// behind the `answers`.
-    async fn reserve_in_turn(&self, answers: AnswersOf, frame: Vec<u8>) -> Option<ReplyPermit<'_>> {
-        let turn = ReplyTurn::take(&self.host, answers);
+    /// `frame` with its room of [`LOOP_REPLIES_BYTES`], all that a reply of the read
+    /// loop waits for; `None` once the writer is gone.
+    async fn room_from_loop(&self, frame: Vec<u8>) -> Option<Queued> {
+        let cost = frame.capacity() + LOOP_REPLY_COST;
+        let bytes = self.host.from_loop.acquire(cost).await.ok()?;
+        Some(Queued(frame.into(), FrameHold::Loop(bytes)))
+    }
+
+    fn rx_slot_now(&self) -> Option<mpsc::Permit<'_, Outbound>> {
+        self.rx_sender()?.try_reserve().ok()
+    }
+
+    /// Give the writer `frame`, a reply of the read loop, behind the reply of every
+    /// read begun before this and behind the `answers`.
+    async fn reply_in_turn(
+        &self,
+        answers: AnswersOf,
+        frame: Vec<u8>,
+        opens: Option<HostedSubscriber>,
+    ) {
+        // Ahead of the place: one that waits for room holds none.
+        let Some(reply) = self.room_from_loop(frame).await else {
+            return;
+        };
+        let mut turn = ReplyTurn::take(&self.host, answers);
+        match turn.has_come().then(|| self.rx_slot_now()).flatten() {
+            Some(slot) => ReplyPermit { slot, reply, turn }.send(opens),
+            None => turn.left = Left::Answer(Laid::reply(reply, opens)),
+        }
+    }
+
+    async fn send_in_turn(&self, answers: AnswersOf, frame: Vec<u8>) {
+        self.reply_in_turn(answers, frame, None).await;
+    }
+
+    /// Give the writer `frame`, a reply of the read loop that is behind no read.
+    /// What takes its place later leaves after it.
+    async fn reply_out_of_turn(&self, frame: Vec<u8>) {
+        let Some(reply) = self.room_from_loop(frame).await else {
+            return;
+        };
+        let mut line = self.host.replies.waiting.lock();
+        if let Some(slot) = self.rx_slot_now() {
+            WaitingReplies::send_next(line, slot, reply);
+        } else if !line.closed {
+            let at = line.queued;
+            line.due
+                .push_back((at, Due::Answer(Laid::reply(reply, None))));
+            self.host.settle(line);
+        }
+    }
+
+    /// May a reply be encoded now, for `rx` or else for the line? Every reply asks,
+    /// here or in [`Self::may_encode`].
+    fn may_encode_now(&self, for_rx: bool) -> Option<MayEncode<'_>> {
+        let room = if for_rx {
+            self.budget.has_room().then_some(MayEncode::InRx)
+        } else {
+            self.host.replies.held.encoding().map(MayEncode::InLine)
+        };
+        // Last: the end of the writer is told before it gives room back.
+        if self.budget.has_ended() {
+            return Some(MayEncode::Ended);
+        }
+        room
+    }
+
+    /// Wait for room in the line, or at the `turn` in `rx` too: what is laid in the
+    /// line behind a reply whose turn has come leaves after it.
+    async fn may_encode(&self, turn: &mut ReplyTurn) -> MayEncode<'_> {
+        if let Some(may) = self.may_encode_now(false) {
+            return may;
+        }
         turn.come().await;
-        let slot = self.reserve_rx(frame.len()).await.ok()?;
-        Some(ReplyPermit { slot, frame, turn })
+        let mut in_rx = std::pin::pin!(self.budget.acquire(1));
+        std::future::poll_fn(|cx| {
+            self.host.replies.held.room.register(cx.waker());
+            if let Some(may) = self.may_encode_now(false) {
+                return std::task::Poll::Ready(may);
+            }
+            let room = in_rx.as_mut().poll(cx);
+            room.map(|room| room.map_or(MayEncode::Ended, |_| MayEncode::InRx))
+        })
+        .await
     }
 
     /// [`Self::reserve_rx`], if neither bound has to be waited for.
@@ -6265,10 +6999,12 @@ impl SrvTx {
             mut body,
         }: Answer,
     ) {
-        let replies = &self.host.replies;
-        let mut line = replies.waiting.lock();
-        let none_held = replies.held.load(Ordering::Relaxed) == 0;
-        if none_held && line.is_clear() && matches!(body, AnswerBody::Rpc(_)) {
+        let mut line = self.host.replies.waiting.lock();
+        let goes_next = line.due.is_empty() && line.is_clear();
+        if goes_next
+            && matches!(body, AnswerBody::Rpc(_))
+            && matches!(self.may_encode_now(true), Some(MayEncode::InRx))
+        {
             let encode = || body.encode(|| self.frame());
             body = AnswerBody::Encoded(parking_lot::MutexGuard::unlocked(&mut line, encode));
         }
@@ -6277,9 +7013,9 @@ impl SrvTx {
             _ => None,
         };
         match (slot, body) {
-            (Some(slot), AnswerBody::Encoded(reply)) => {
-                line.queued += 1;
-                slot.send(reply.frame.into(), |queued| Outbound::Reply(queued, None));
+            (Some(RxSlot { bytes, permit }), AnswerBody::Encoded(reply)) => {
+                let reply = Queued(reply.frame.into(), FrameHold::Rx(bytes));
+                WaitingReplies::send_next(line, permit, reply);
             }
             (_, body) => {
                 let answer = Answer {
@@ -6288,50 +7024,23 @@ impl SrvTx {
                     op,
                     body,
                 };
-                replies.join_line(line, answer, true);
+                self.host.join_line(line, answer, true);
             }
-        }
-    }
-
-    async fn send_in_turn(&self, answers: AnswersOf, frame: Vec<u8>) {
-        if let Some(permit) = self.reserve_in_turn(answers, frame).await {
-            permit.send(None);
         }
     }
 
     /// Send `frame`, which ends channel `sid`, behind what its `monitors` still
-    /// send. The caller, the read loop, does not wait for that: it may be more
-    /// than the writer has room for, and the client may read nothing.
-    async fn send_behind(
-        &self,
-        reactor: &epics_base_rs::runtime::task::Reactor,
-        monitors: Vec<OpEnded>,
-        sid: u32,
-        frame: Vec<u8>,
-    ) {
-        let hosted = !monitors.is_empty();
-        let tx = self.clone();
-        let send = async move {
-            all_ended(monitors).await;
-            if let Some(permit) = tx.reserve_in_turn(AnswersOf::Channel(sid), frame).await {
-                permit.send(None);
-            }
-        };
-        if hosted {
-            reactor.spawn(send);
-        } else {
-            send.await;
-        }
+    /// send.
+    async fn send_behind(&self, monitors: Vec<OpEnded>, sid: u32, frame: Vec<u8>) {
+        all_ended(monitors).await;
+        self.send_in_turn(AnswersOf::Channel(sid), frame).await;
     }
 
-    async fn send(
-        &self,
-        buf: impl Into<TxFrame>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+    async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let permit = self
             .reserve(buf.into())
             .await
-            .map_err(tokio::sync::mpsc::error::SendError)?;
+            .map_err(mpsc::error::SendError)?;
         permit.send();
         Ok(())
     }
@@ -6382,7 +7091,7 @@ impl Drop for Hosted {
         drop(self.end.0.finish.lock().take());
         let mut line = self.host.replies.waiting.lock();
         line.hosted -= 1;
-        self.host.replies.settle(line);
+        self.host.settle(line);
     }
 }
 
@@ -6423,7 +7132,16 @@ impl Drop for Contained {
 /// replies.
 struct HostQueue {
     turns: std::sync::Mutex<HostedTurns>,
+    /// The bytes of the small updates ([`is_large`]) taken for a write so far.
+    /// Counted once written, what a client has read could count for its next
+    /// request.
+    small: std::sync::atomic::AtomicU64,
+    /// The large updates written so far ([`WriteBatch::late`]). No monitor has room
+    /// between the turn that queues one and its count.
+    large_written: std::sync::atomic::AtomicU64,
     replies: ReplyLine,
+    /// The room for the replies of the read loop ([`LOOP_REPLIES_BYTES`]).
+    from_loop: TxBudget,
 }
 
 /// A hosted subscriber's place in [`Seats`]; `adoption` is never reused, so a
@@ -6434,13 +7152,221 @@ struct SeatKey {
     adoption: u64,
 }
 
+/// How many have each age: whether a read has to wait is asked for each of its
+/// monitors' turns, so it must not take a walk over all of them. One without an age
+/// (`u64::MAX`) holds up no read and is not counted.
+#[derive(Default)]
+struct Ages {
+    /// Nearly all have the latest wake's.
+    newest: (u64, usize),
+    /// Those before it.
+    before: BTreeMap<u64, usize>,
+}
+
+impl Ages {
+    #[inline]
+    fn add(&mut self, age: u64) {
+        if age == self.newest.0 {
+            self.newest.1 += 1;
+        } else if age != u64::MAX {
+            self.add_other(age);
+        }
+    }
+
+    fn add_other(&mut self, age: u64) {
+        let mut before = (age, 1);
+        if age > self.newest.0 {
+            std::mem::swap(&mut self.newest, &mut before);
+        }
+        if before.1 > 0 {
+            *self.before.entry(before.0).or_default() += before.1;
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, age: u64) {
+        if age == self.newest.0 {
+            self.newest.1 -= 1;
+        } else if age != u64::MAX {
+            self.take_other(age);
+        }
+    }
+
+    fn take_other(&mut self, age: u64) {
+        let left = self.before[&age] - 1;
+        if left == 0 {
+            self.before.remove(&age);
+        } else {
+            self.before.insert(age, left);
+        }
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        let newest = (self.newest.1 > 0).then_some(self.newest.0);
+        self.before.keys().next().copied().or(newest)
+    }
+}
+
+/// One of the [`SeatLists`].
+#[derive(Clone, Copy, Default, PartialEq)]
+enum SeatList {
+    /// The woken subscribers in the order they are polled.
+    #[default]
+    Line,
+    /// Those whose next update, older than every reply that waits, is a large one
+    /// that stays back ([`ReplyLine`]), the first barred first. Nothing wakes them
+    /// but [`HostedTurns::unbar`].
+    Barred,
+    /// Those whose next update stands behind the reply of this number, which waits.
+    /// A post does not wake them.
+    Held(u64),
+}
+
+/// The first and the last of a [`SeatList`], by their [`SeatKey::at`], and how many
+/// it has.
+#[derive(Clone, Copy, Default)]
+struct Ends {
+    first: Option<usize>,
+    last: Option<usize>,
+    len: usize,
+}
+
+/// Where a subscriber stands, and the two it stands between.
+#[derive(Default)]
+struct Standing {
+    seat: Option<Arc<Seat>>,
+    list: SeatList,
+    before: Option<usize>,
+    behind: Option<usize>,
+}
+
+/// The subscribers that are [`Seat::queued`] and whose op goes on, each in one list.
+/// Whoever ends leaves it in the same steps however many are there, so its place is
+/// free before another subscriber has its [`SeatKey::at`].
+#[derive(Default)]
+struct SeatLists {
+    /// Each at its [`SeatKey::at`].
+    standing: Vec<Standing>,
+    line: Ends,
+    barred: Ends,
+    held: BTreeMap<u64, Ends>,
+    #[cfg(test)]
+    steps: std::cell::Cell<usize>,
+}
+
+impl SeatLists {
+    #[inline(always)]
+    fn ends(&mut self, list: SeatList) -> &mut Ends {
+        match list {
+            SeatList::Line => &mut self.line,
+            SeatList::Barred => &mut self.barred,
+            SeatList::Held(behind) => self.held.entry(behind).or_default(),
+        }
+    }
+
+    /// One step of the work on the lists.
+    #[inline(always)]
+    fn step(&self) {
+        #[cfg(test)]
+        self.steps.set(self.steps.get() + 1);
+    }
+
+    #[inline(always)]
+    fn at(&mut self, at: usize) -> &mut Standing {
+        self.step();
+        &mut self.standing[at]
+    }
+
+    /// `behind` comes next after `before`; `None` is the end of the list.
+    #[inline(always)]
+    fn join(&mut self, list: SeatList, before: Option<usize>, behind: Option<usize>) {
+        match before {
+            Some(before) => self.at(before).behind = behind,
+            None => self.ends(list).first = behind,
+        }
+        match behind {
+            Some(behind) => self.at(behind).before = before,
+            None => self.ends(list).last = before,
+        }
+    }
+
+    #[inline(always)]
+    fn put(
+        &mut self,
+        seat: Arc<Seat>,
+        list: SeatList,
+        before: Option<usize>,
+        behind: Option<usize>,
+    ) {
+        let at = seat.key.at;
+        if self.standing.len() <= at {
+            self.standing.resize_with(at + 1, Standing::default);
+        }
+        let place = self.at(at);
+        debug_assert!(place.seat.is_none(), "it stands in one list");
+        place.seat = Some(seat);
+        place.list = list;
+        self.join(list, before, Some(at));
+        self.join(list, Some(at), behind);
+        self.ends(list).len += 1;
+    }
+
+    #[inline(always)]
+    fn push_back(&mut self, list: SeatList, seat: Arc<Seat>) {
+        let last = self.ends(list).last;
+        self.put(seat, list, last, None);
+    }
+
+    fn push_front(&mut self, list: SeatList, seat: Arc<Seat>) {
+        let first = self.ends(list).first;
+        self.put(seat, list, None, first);
+    }
+
+    /// Take the one with this [`SeatKey::at`] out of its list, if it is in one.
+    #[inline(always)]
+    fn take(&mut self, at: usize) -> Option<Arc<Seat>> {
+        let place = std::mem::take(self.at(at));
+        let seat = place.seat?;
+        self.join(place.list, place.before, place.behind);
+        let ends = self.ends(place.list);
+        ends.len -= 1;
+        if let (SeatList::Held(behind), 0) = (place.list, ends.len) {
+            self.held.remove(&behind);
+        }
+        Some(seat)
+    }
+
+    /// The first of those held, if it `is_due`.
+    fn take_held(&mut self, is_due: impl FnOnce(&u64) -> bool) -> Option<Arc<Seat>> {
+        let first = self.held.first_key_value();
+        let (_, ends) = first.filter(|(behind, _)| is_due(behind))?;
+        self.take(ends.first?)
+    }
+
+    fn iter(&self, ends: Ends) -> impl Iterator<Item = &Arc<Seat>> {
+        let place = |at: usize| {
+            self.step();
+            &self.standing[at]
+        };
+        let places = std::iter::successors(ends.first.map(place), move |of| of.behind.map(place));
+        places.filter_map(|of| of.seat.as_ref())
+    }
+}
+
 struct HostedTurns {
-    /// The woken subscribers in the order they are polled, each once
-    /// ([`Seat::queued`]).
-    line: VecDeque<SeatKey>,
+    lists: SeatLists,
     /// Subscribers whose op has ended and that may still send; polled ahead
-    /// of `line`.
-    ended: VecDeque<SeatKey>,
+    /// of the line.
+    ended: VecDeque<Arc<Seat>>,
+    /// The [`Seat::oldest`] of those in the line and of those held whose op goes on.
+    ages: Ages,
+    /// The [`Seat::oldest`] of the one whose turn it is, of when it began.
+    polling: Option<u64>,
+    /// Those held as in [`SeatList::Held`] whose op has ended.
+    held_ended: BTreeMap<u64, Vec<Arc<Seat>>>,
+    /// Some of `frames`, or of those the writer took, have no place in the
+    /// [`ReplyLine`] yet.
+    unplaced: bool,
     /// The frames queued since the writer last took them, by their ops' ioids.
     frames: VecDeque<(u32, TxFrame)>,
     /// Frames queued and not written yet, and their bytes.
@@ -6459,33 +7385,108 @@ impl HostedTurns {
         self.unwritten.0 < WRITER_PASS_FRAMES && self.unwritten.1 < self.share
     }
 
-    /// Put `seat` in the line, unless it is there; the writer to wake for it.
-    fn queue(&mut self, seat: &Seat) -> Option<std::task::Waker> {
+    fn has_turn(&self) -> bool {
+        self.has_room() && !(self.lists.line.len == 0 && self.ended.is_empty())
+    }
+
+    /// Put `seat`, with an update behind the reply `latest`, in the line, unless
+    /// it is there or held; the writer to wake for it.
+    fn queue(&mut self, seat: &Arc<Seat>, latest: u64) -> Option<std::task::Waker> {
         if seat.queued.swap(true, Ordering::AcqRel) {
             return None;
         }
-        self.line.push_back(seat.key);
+        let age = seat.age(latest);
+        seat.oldest.store(age, Ordering::Relaxed);
+        self.ages.add(age);
+        self.lists.push_back(SeatList::Line, seat.clone());
         self.writer.take()
+    }
+
+    /// Queue again a seat that had its turn and goes on `behind` that reply.
+    fn put_back(&mut self, seat: Arc<Seat>, ended: bool, behind: u64, replies: &ReplyMarks) {
+        if !ended {
+            let mut age = seat.age(behind);
+            let queued = seat.queued.swap(true, Ordering::AcqRel);
+            if queued {
+                let of_wake = seat.oldest.load(Ordering::Relaxed);
+                self.ages.take(of_wake);
+                age = age.min(of_wake);
+            }
+            seat.oldest.store(age, Ordering::Relaxed);
+            self.ages.add(age);
+            if queued {
+                return;
+            }
+        }
+        match (ended, replies.is_due(behind)) {
+            (false, true) => self.lists.push_back(SeatList::Line, seat),
+            (false, false) => self.lists.push_back(SeatList::Held(behind), seat),
+            (true, true) => self.ended.push_back(seat),
+            (true, false) => self.held_ended.entry(behind).or_default().push(seat),
+        }
+    }
+
+    /// Its op is over, or it is barred. Queued for good, it is not put in the line
+    /// again: with no monitor left, no turn would take it out.
+    fn forget(&mut self, seat: &Arc<Seat>) {
+        let age = seat.oldest.swap(u64::MAX, Ordering::Relaxed);
+        if seat.queued.swap(true, Ordering::AcqRel) {
+            self.ages.take(age);
+            self.lists.take(seat.key.at);
+        }
+    }
+
+    /// `seat` has no turn until [`Self::unbar`] or the end of its op.
+    fn bar(&mut self, seat: Arc<Seat>) {
+        self.forget(&seat);
+        self.lists.push_back(SeatList::Barred, seat);
+    }
+
+    /// Those barred have the next turns, in their order; `asks` each.
+    fn unbar(&mut self, mut asks: impl FnMut(&Seat)) {
+        while let Some(seat) = self.lists.barred.last.and_then(|at| self.lists.take(at)) {
+            seat.oldest.store(0, Ordering::Relaxed);
+            self.ages.add(0);
+            asks(&seat);
+            self.lists.push_front(SeatList::Line, seat);
+        }
+    }
+
+    /// Those that are woken and whose op goes on.
+    fn woken(&self) -> impl Iterator<Item = &Arc<Seat>> {
+        let lists = [&self.lists.line]
+            .into_iter()
+            .chain(self.lists.held.values());
+        lists.flat_map(|ends| self.lists.iter(*ends))
     }
 
     /// Whom to poll next, and whether its op has ended; `None` with no room
     /// or once `left` of the line have had their turn.
-    fn next(&mut self, left: &mut usize) -> Option<(SeatKey, bool)> {
+    fn next(&mut self, left: &mut usize) -> Option<(Arc<Seat>, bool)> {
         if !self.has_room() {
             return None;
         }
-        if let Some(key) = self.ended.pop_front() {
-            return Some((key, true));
+        let (seat, ended) = match self.ended.pop_front() {
+            Some(seat) => (seat, true),
+            None => {
+                *left = left.checked_sub(1)?;
+                (self.lists.take(self.lists.line.first?)?, false)
+            }
+        };
+        let oldest = seat.oldest.load(Ordering::Relaxed);
+        if !ended {
+            self.ages.take(oldest);
         }
-        *left = left.checked_sub(1)?;
-        self.line.pop_front().map(|key| (key, false))
+        self.polling = Some(oldest);
+        Some((seat, ended))
     }
 
-    /// Whether `key`, being polled, has the next turn as well.
-    fn goes_on(&self, key: Option<&SeatKey>) -> bool {
-        let alone = match self.line.len() {
+    /// Whether `seat`, being polled, has the next turn as well.
+    fn goes_on(&self, seat: Option<&Arc<Seat>>) -> bool {
+        let line = &self.lists.line;
+        let alone = match line.len {
             0 => true,
-            1 => self.line.front() == key,
+            1 => line.first == seat.map(|seat| seat.key.at),
             _ => false,
         };
         alone && self.ended.is_empty() && self.has_room()
@@ -6496,17 +7497,36 @@ impl HostQueue {
     fn new(share: usize, answers: usize) -> Self {
         Self {
             turns: std::sync::Mutex::new(HostedTurns {
-                line: VecDeque::new(),
+                lists: SeatLists::default(),
                 ended: VecDeque::new(),
+                ages: Ages::default(),
+                polling: None,
+                held_ended: BTreeMap::new(),
+                unplaced: false,
                 frames: VecDeque::new(),
                 unwritten: (0, 0),
                 share,
                 writer: None,
             }),
+            small: Default::default(),
+            large_written: Default::default(),
             replies: ReplyLine {
-                limit: answers,
-                ..Default::default()
+                waiting: Default::default(),
+                writer: Default::default(),
+                writers: Default::default(),
+                after_poll: Default::default(),
+                updates: Default::default(),
+                held: Arc::new(HeldBytes {
+                    sum: Default::default(),
+                    limit: answers,
+                    encoding: Default::default(),
+                    gone: Default::default(),
+                    next: Arc::new(tokio::sync::Semaphore::new(1)),
+                    to_read: Default::default(),
+                    room: Default::default(),
+                }),
             },
+            from_loop: TxBudget::new(LOOP_REPLIES_BYTES),
         }
     }
 
@@ -6521,10 +7541,75 @@ impl HostQueue {
         turns.unwritten.0 += 1;
         turns.unwritten.1 += frame.len();
         turns.frames.push_back((ioid, frame));
+        turns.unplaced = true;
     }
 
-    /// `frames` frames of `bytes` in all have left for the socket.
-    fn written(&self, (frames, bytes): (usize, usize)) {
+    fn since_now(&self) -> Since {
+        Since {
+            small: self.small.load(Ordering::Relaxed),
+            large: self.large_written.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether a large update has left since then.
+    fn had_large(&self, since: Since) -> bool {
+        self.large_written.load(Ordering::Relaxed) > since.large
+    }
+
+    /// Whether an answer waits for no monitor any more: `is_paid`, or as much has
+    /// gone ahead of it as may. With one `barred`, whose update is older than every
+    /// answer that waits, that of a PUT or RPC waits for it if it has had no large one.
+    fn may_go(&self, since: Since, barred: bool, is_paid: bool) -> bool {
+        self.small.load(Ordering::Relaxed) - since.small >= UPDATES_AHEAD_BYTES
+            || is_paid && (!barred || self.had_large(since))
+    }
+
+    /// Whether some monitor is [`SeatList::Barred`].
+    fn bars(&self) -> bool {
+        self.lock().lists.barred.len > 0
+    }
+
+    /// Whether a large update has to stay back for an answer that has had its one.
+    fn bars_large(&self) -> bool {
+        self.bars_large_in(&self.replies.waiting.lock())
+    }
+
+    fn bars_large_in(&self, line: &WaitingReplies) -> bool {
+        line.waits().any(|since| self.had_large(since))
+    }
+
+    /// Whether the reply `number`, of a read, waits for a monitor that may send an
+    /// update from before it. One that is barred may not.
+    fn owes_older(&self, number: u64, since: Since) -> bool {
+        let turns = self.lock();
+        let older = |oldest: u64| oldest < number;
+        let owes = turns.polling.is_some_and(older) || turns.ages.oldest().is_some_and(older);
+        turns.unplaced || !self.may_go(since, false, !owes)
+    }
+
+    /// The first of the line has changed: queue those that were held for it.
+    fn let_go(&self) {
+        let mut turns = self.lock();
+        let is_due = |behind: &u64| self.replies.updates.replies.is_due(*behind);
+        let mut some = false;
+        while let Some(held) = turns.held_ended.first_entry().filter(|of| is_due(of.key())) {
+            let held = held.remove();
+            turns.ended.extend(held);
+            some = true;
+        }
+        while let Some(seat) = turns.lists.take_held(is_due) {
+            turns.lists.push_back(SeatList::Line, seat);
+            some = true;
+        }
+        let writer = some.then(|| turns.writer.take()).flatten();
+        drop(turns);
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+    }
+
+    /// `frames` frames of `bytes` in all, written or dropped, wait no more.
+    fn give_room(&self, (frames, bytes): (usize, usize)) {
         if frames > 0 {
             let mut turns = self.lock();
             turns.unwritten.0 -= frames;
@@ -6539,12 +7624,33 @@ impl std::fmt::Debug for HostQueue {
     }
 }
 
-/// A hosted subscriber's waker: puts it in [`HostedTurns::line`].
+/// A hosted subscriber's waker: puts it in [`SeatList::Line`].
+#[derive(Debug)]
 struct Seat {
     host: std::sync::Weak<HostQueue>,
     key: SeatKey,
-    /// Whether `key` is in the line; set under the line's lock.
+    /// Whether it is in the line or held, or its op is over; set under the
+    /// line's lock.
     queued: std::sync::atomic::AtomicBool,
+    /// One of [`Seen::unasked`].
+    unasked: std::sync::atomic::AtomicBool,
+    /// While it is queued, its [`Seat::age`]: that of its first update, or an
+    /// earlier one. Changed under the line's lock.
+    oldest: std::sync::atomic::AtomicU64,
+    /// Whether its updates have their places from the post on; not known until
+    /// its first turn.
+    places_posts: std::sync::OnceLock<bool>,
+}
+
+impl Seat {
+    /// The age of an update of its monitor behind the reply `behind`: none, if it
+    /// has its place only from its turn on.
+    fn age(&self, behind: u64) -> u64 {
+        match self.places_posts.get() {
+            Some(false) => u64::MAX,
+            _ => behind,
+        }
+    }
 }
 
 impl std::task::Wake for Seat {
@@ -6560,7 +7666,8 @@ impl std::task::Wake for Seat {
         let Some(host) = self.host.upgrade() else {
             return;
         };
-        let writer = host.lock().queue(self);
+        let latest = host.replies.updates.replies.latest();
+        let writer = host.lock().queue(self, latest);
         if let Some(writer) = writer {
             writer.wake();
         }
@@ -6581,15 +7688,17 @@ struct Seated {
 struct Seen {
     /// The last of them.
     key: u64,
-    /// The first so many in [`HostedTurns::line`] had no turn since that look.
-    /// Whoever was not in it had nothing to send.
+    /// The first of those still in line has waited since.
+    since: Since,
+    /// How many of the [`HostedTurns::woken`] of that look had no turn since
+    /// ([`Seat::unasked`]). Whoever was not one had nothing to send.
     unasked: usize,
     /// How many have a [`Seated::debt`].
     owing: usize,
 }
 
 impl Seen {
-    fn may_go(&self) -> bool {
+    fn is_paid(&self) -> bool {
         self.unasked == 0 && self.owing == 0
     }
 }
@@ -6602,31 +7711,58 @@ struct Seats {
     adoptions: u64,
 }
 
+/// How a subscriber's turn ended.
+enum Polled {
+    Over(Hosted),
+    Rests,
+    /// It goes on once the reply of this number is written.
+    Owes(u64),
+    /// Its next update is a large one that stays back.
+    Barred,
+}
+
 impl Seats {
-    /// Poll the subscriber `key` names, if it is still here.
-    fn poll(
-        &mut self,
-        key: SeatKey,
-        ended: bool,
-        seen: Option<&mut Seen>,
-    ) -> Option<std::task::Poll<Hosted>> {
-        let mut seen = seen;
-        let asked = seen.as_mut().filter(|seen| !ended && seen.unasked > 0);
-        let first = asked.map(|seen| seen.unasked -= 1).is_some();
-        let place = &mut self.seated[key.at];
-        let seated = place.as_mut().filter(|seated| seated.seat.key == key)?;
+    /// The answers [`Seen`] have gone with updates owed to them.
+    fn forgive(&mut self) {
+        for seated in self.seated.iter_mut().flatten() {
+            seated.debt = 0;
+            seated.seat.unasked.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Poll the subscriber of `seat`, if it is still here.
+    fn poll(&mut self, seat: &Seat, ended: bool, mut seen: Option<&mut Seen>) -> Option<Polled> {
+        let mut asked = |due: bool| {
+            let first = due
+                && seat.unasked.load(Ordering::Relaxed)
+                && seat.unasked.swap(false, Ordering::Relaxed);
+            if let Some(seen) = seen.as_mut().filter(|_| first) {
+                seen.unasked -= 1;
+            }
+            first
+        };
+        let first = asked(!ended);
+        let place = &mut self.seated[seat.key.at];
+        let seated = place
+            .as_mut()
+            .filter(|seated| seated.seat.key == seat.key)?;
         if !ended {
             // Ahead of the poll: a wake during it is for the next one.
-            seated.seat.queued.swap(false, Ordering::AcqRel);
+            seat.queued.swap(false, Ordering::AcqRel);
         }
         let end = &seated.hosted.end.0;
         end.sent.store(0, Ordering::Relaxed);
         end.owes.store(0, Ordering::Relaxed);
+        end.barred.store(false, Ordering::Relaxed);
         let mut cx = std::task::Context::from_waker(&seated.waker);
         let pending = seated.task.as_mut().poll(&mut cx).is_pending();
+        let owes = end.owes.load(Ordering::Relaxed);
+        let barred = end.barred.load(Ordering::Relaxed);
+        // No answer waits for one that is barred ([`HostQueue::may_go`]).
+        let waits = pending && !barred;
+        asked(!waits);
         if let Some(seen) = seen {
-            let owes = end.owes.load(Ordering::Relaxed);
-            let debt = match (pending, first) {
+            let debt = match (waits, first) {
                 (false, _) => 0,
                 (true, true) => owes,
                 (true, false) => {
@@ -6639,10 +7775,15 @@ impl Seats {
             seated.debt = debt;
         }
         if pending {
-            return Some(std::task::Poll::Pending);
+            let behind = end.behind.load(Ordering::Relaxed);
+            return Some(match owes {
+                _ if barred => Polled::Barred,
+                0 => Polled::Rests,
+                _ => Polled::Owes(behind),
+            });
         }
-        self.free.push(key.at);
-        place.take().map(|gone| std::task::Poll::Ready(gone.hosted))
+        self.free.push(seat.key.at);
+        place.take().map(|gone| Polled::Over(gone.hosted))
     }
 }
 
@@ -6658,12 +7799,10 @@ struct SubscriberSet {
     due: VecDeque<(u64, Due)>,
     /// The frames of `ready` that `due` counts.
     leaving: usize,
-    /// The other frames of `ready` wait behind a reply. Nobody has a turn
-    /// meanwhile: a frame more would have their place, ahead of replies that
-    /// were read before it.
-    waits: bool,
     /// One adopted had no turn yet.
     unpolled: bool,
+    /// One was barred that [`Self::leave`] has not told the line of yet.
+    barred: bool,
     seen: Option<Seen>,
 }
 
@@ -6676,17 +7815,19 @@ impl SubscriberSet {
             ended: Vec::new(),
             due: VecDeque::new(),
             leaving: 0,
-            waits: false,
             unpolled: false,
+            barred: false,
             seen: None,
         }
     }
 
     /// The next frame a subscriber queued, if any. The writer owes a
-    /// [`HostQueue::written`] for it.
+    /// [`HostQueue::give_room`] for it.
     #[cfg(test)]
     fn take_frame(&mut self) -> Option<Queued> {
-        self.ready.pop_front().map(|(_, frame)| Queued(frame, None))
+        self.ready
+            .pop_front()
+            .map(|(_, frame)| Queued(frame, FrameHold::Hosted))
     }
 
     /// Run `subscriber` from the next poll on.
@@ -6705,15 +7846,21 @@ impl SubscriberSet {
             adoption: *adoptions,
         };
         *adoptions += 1;
+        let HostedSubscriber { task, hosted } = subscriber;
         let seat = Arc::new(Seat {
             host: Arc::downgrade(&self.host),
             key,
             queued: std::sync::atomic::AtomicBool::new(false),
+            unasked: std::sync::atomic::AtomicBool::new(false),
+            oldest: std::sync::atomic::AtomicU64::new(0),
+            places_posts: std::sync::OnceLock::new(),
         });
-        let HostedSubscriber { task, hosted } = subscriber;
-        let _ = hosted.end.0.seat.set(key);
+        let _ = hosted.end.0.seat.set(seat.clone());
         hosted.end.0.set(OpEndState::ADOPTED);
-        self.host.lock().queue(&seat);
+        let latest = self.host.replies.updates.replies.latest();
+        let mut turns = self.host.lock();
+        turns.queue(&seat, latest);
+        drop(turns);
         seated[at] = Some(Seated {
             task,
             hosted,
@@ -6735,38 +7882,56 @@ impl SubscriberSet {
         self.seats.seated.len() > self.seats.free.len()
     }
 
-    /// Whether every subscriber that is due can have its turn.
-    fn has_room(&self) -> bool {
-        !self.hosts_any() || self.host.lock().has_room()
-    }
-
     /// How many of the monitors [`WaitingReplies::hosted`] counts are here.
     fn seated(&self) -> usize {
         self.seats.seated.len() - self.seats.free.len() + self.ended.len()
     }
 
+    /// Whether the answers [`Seen`], or the first of them, wait no longer.
+    fn seen_may_go(&self) -> bool {
+        self.seen.as_ref().is_some_and(|seen| {
+            self.host
+                .may_go(seen.since, self.host.bars(), seen.is_paid())
+        })
+    }
+
+    /// Whether the answers [`Seen`] wait for a turn.
+    fn holds_answers(&self) -> bool {
+        self.seen.is_some() && !self.seen_may_go()
+    }
+
+    /// [`Self::seated`] for the [`AnswerIntake`], and `None` while it is only for
+    /// monitors that are held that answers wait.
+    fn takes_answers(&self) -> Option<usize> {
+        let held = self.holds_answers() && !self.host.lock().has_turn();
+        (!held).then(|| self.seated())
+    }
+
     /// Whether the subscribers have a turn ahead of what the writer does next,
     /// given that entries `arrived` in `rx`.
     fn owes_turn(&self, arrived: bool) -> bool {
-        let idle = self.ready.len() == self.leaving;
-        let owed = self.seen.as_ref().is_some_and(|seen| !seen.may_go());
-        !self.waits
-            && self.hosts_any()
-            && (self.unpolled || owed || arrived && idle)
-            && self.has_room()
+        let due = self.unpolled || arrived && self.ready.len() == self.leaving;
+        if !self.hosts_any() || !(due || self.holds_answers()) {
+            return false;
+        }
+        let turns = self.host.lock();
+        turns.has_turn() || due && turns.has_room()
     }
 
     /// Give the frames of the latest turns their place in the line, the answers
     /// [`Seen`] theirs behind it once they may go, and take what is first.
     fn leave(&mut self) {
+        let host = self.host.clone();
         let seated = self.seated();
-        let replies = &self.host.replies;
-        let popped = !self.waits && self.ready.len() > self.leaving;
-        let may_go = self.seen.as_ref().is_some_and(Seen::may_go);
-        let changed = may_go || popped || !self.ended.is_empty();
-        if !changed && !replies.writers.load(Ordering::Relaxed) {
+        let replies = &host.replies;
+        let popped = self.ready.len() > self.leaving;
+        let may_go = self.seen_may_go();
+        let asked = [&replies.writers, &replies.after_poll];
+        let asked = asked.iter().any(|flag| flag.load(Ordering::Relaxed));
+        if !may_go && !popped && self.ended.is_empty() && !asked && !self.barred {
             return;
         }
+        self.barred = false;
         let mut line = replies.waiting.lock();
         let mut dropped = (0, 0);
         if popped {
@@ -6782,37 +7947,79 @@ impl SubscriberSet {
             }
             let popped = self.ready.len() - self.leaving;
             if popped > 0 {
-                line.events = Some((line.number(), popped));
+                // Each is older than every reply that waits.
+                let at = line.queued;
+                line.due.push_back((at, Due::Events(popped)));
             }
+            self.leaving = self.ready.len();
+            host.lock().unplaced = false;
         }
         line.ended.clear();
-        while line.hosted == seated {
-            if let Some(seen) = self.seen.take_if(|seen| seen.may_go()) {
-                line.number_answers(seen.key);
+        let barred = host.bars();
+        loop {
+            // One that is not here yet may have older updates.
+            let all_here = line.hosted == seated;
+            let paid = self.seen.as_ref();
+            let paid = paid.filter(|seen| all_here && seen.is_paid());
+            let paid = paid.map(|seen| seen.key);
+            line.number_answers(|key, since| {
+                host.may_go(since, barred, paid.is_some_and(|last| key <= last))
+            });
+            let first = line.ready().next();
+            if let Some(seen) = &mut self.seen {
+                if let Some((_, since)) = first.filter(|(key, _)| *key <= seen.key) {
+                    seen.since = since;
+                    break;
+                }
+                if !seen.is_paid() {
+                    self.seats.forgive();
+                }
+                self.seen = None;
             }
-            let ready = line.last_ready().filter(|_| self.seen.is_none());
-            let Some(key) = ready else {
+            let Some(((_, since), (key, _))) = first.zip(line.ready().last()) else {
                 break;
             };
-            drop(line);
+            if !all_here {
+                break;
+            }
+            let mut unasked = 0;
+            for seat in host.lock().woken() {
+                seat.unasked.store(true, Ordering::Relaxed);
+                unasked += 1;
+            }
             self.seen = Some(Seen {
                 key,
-                unasked: self.host.lock().line.len(),
+                since,
+                unasked,
                 owing: 0,
             });
-            line = replies.waiting.lock();
         }
-        let first = line.advance();
+        let mut owed = false;
+        let mut owes = |number, since| {
+            owed = host.owes_older(number, since);
+            owed
+        };
+        line.advance(&mut owes);
+        if barred && !host.bars_large_in(&line) {
+            host.lock().unbar(|seat| {
+                if let Some(seen) = &mut self.seen {
+                    seen.unasked += usize::from(!seat.unasked.swap(true, Ordering::Relaxed));
+                }
+            });
+        }
+        line.bars = barred && host.bars();
+        let turn = line.first_turn().filter(|turn| turn.waker.is_some());
+        let turn = turn.filter(|turn| !turn.reads.is_some_and(|since| owes(turn.number, since)));
+        let first = turn.and_then(|turn| turn.waker.take());
+        replies.after_poll.store(owed, Ordering::Relaxed);
         // The rest stays where [`ReplyLine::make_room`] finds it.
         if self.due.is_empty() {
             std::mem::swap(&mut self.due, &mut line.due);
         }
         let writers = !line.due.is_empty();
         replies.writers.store(writers, Ordering::Relaxed);
-        self.waits = line.events.is_some();
-        self.leaving = self.ready.len() - line.events.map_or(0, |(_, frames)| frames);
-        drop(line);
-        self.host.written(dropped);
+        host.release(line, || {});
+        host.give_room(dropped);
         if let Some(first) = first {
             first.wake();
         }
@@ -6822,7 +8029,7 @@ impl SubscriberSet {
     fn take_leaving(&mut self, frames: usize) -> impl Iterator<Item = Queued> + '_ {
         self.leaving -= frames;
         let frames = self.ready.drain(..frames);
-        frames.map(|(_, frame)| Queued(frame, None))
+        frames.map(|(_, frame)| Queued(frame, FrameHold::Hosted))
     }
 
     #[cfg(test)]
@@ -6831,17 +8038,19 @@ impl SubscriberSet {
     }
 
     /// Give the woken subscribers their turns for as long as there is room,
-    /// and take the frames they queued and those that ended.
-    fn poll_woken(&mut self, cx: &mut std::task::Context<'_>) {
+    /// and take the frames they queued and those that ended. Whether any had one.
+    fn poll_woken(&mut self, cx: &mut std::task::Context<'_>) -> bool {
         if !self.hosts_any() {
-            return;
+            return false;
         }
         self.unpolled = false;
+        let mut any = false;
         let Self {
             host,
             seats,
             ready,
             ended: gone,
+            barred,
             seen,
             ..
         } = self;
@@ -6849,20 +8058,32 @@ impl SubscriberSet {
             let mut turns = host.lock();
             turns.writer = None;
             loop {
-                let (mut left, before) = (turns.line.len(), turns.frames.len());
-                while let Some((key, ended)) = turns.next(&mut left) {
+                let (mut left, before) = (turns.lists.line.len, turns.frames.len());
+                while let Some((seat, ended)) = turns.next(&mut left) {
                     drop(turns);
-                    let polled = seats.poll(key, ended, seen.as_mut());
+                    any = true;
+                    let polled = seats.poll(&seat, ended, seen.as_mut());
                     turns = host.lock();
+                    turns.polling = None;
                     match polled {
-                        Some(std::task::Poll::Ready(hosted)) => gone.push(hosted),
-                        Some(std::task::Poll::Pending) if ended => turns.ended.push_back(key),
-                        _ => {}
+                        Some(Polled::Over(hosted)) => {
+                            turns.forget(&seat);
+                            gone.push(hosted);
+                        }
+                        Some(Polled::Owes(behind)) => {
+                            turns.put_back(seat, ended, behind, &host.replies.updates.replies)
+                        }
+                        Some(Polled::Barred) => {
+                            turns.bar(seat);
+                            *barred = true;
+                        }
+                        Some(Polled::Rests) if ended => turns.ended.push_back(seat),
+                        Some(Polled::Rests) | None => {}
                     }
                 }
                 // Subscribers that only woke themselves get their next turn
                 // in the writer's next poll.
-                if turns.line.is_empty() || turns.frames.len() == before || !turns.has_room() {
+                if turns.lists.line.len == 0 || turns.frames.len() == before || !turns.has_room() {
                     break;
                 }
             }
@@ -6873,6 +8094,7 @@ impl SubscriberSet {
             }
             std::task::Poll::Ready(())
         });
+        any
     }
 
     /// [`Self::poll_woken`], without waiting for a turn.
@@ -6885,17 +8107,22 @@ impl SubscriberSet {
     }
 
     /// Ready when a subscriber ended or a frame is queued, so the writer
-    /// then sends the frames in [`Self::ready`] in one write.
+    /// then sends the frames in [`Self::ready`] in one write, or when a reply
+    /// waited for the turn of one.
     fn poll_drive(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        self.poll_woken(cx);
+        let polled = self.poll_woken(cx);
         if !self.ended.is_empty() || !self.ready.is_empty() {
+            return std::task::Poll::Ready(());
+        }
+        let looks = || self.barred || self.host.replies.after_poll.load(Ordering::Relaxed);
+        if polled && (self.seen_may_go() || looks()) {
             return std::task::Poll::Ready(());
         }
         if !self.hosts_any() {
             return std::task::Poll::Pending;
         }
         let mut turns = self.host.lock();
-        if turns.line.is_empty() && turns.ended.is_empty() {
+        if !turns.has_turn() {
             turns.writer = Some(cx.waker().clone());
         } else {
             drop(turns);
@@ -6917,8 +8144,8 @@ impl SubscriberSet {
     #[cfg(test)]
     async fn run(
         mut self,
-        mut adopt: tokio::sync::mpsc::UnboundedReceiver<HostedSubscriber>,
-        out: tokio::sync::mpsc::WeakSender<Outbound>,
+        mut adopt: mpsc::UnboundedReceiver<HostedSubscriber>,
+        out: mpsc::WeakSender<Outbound>,
     ) {
         while Arc::strong_count(&self.host) > 1 || self.live() > 0 {
             tokio::select! {
@@ -6932,11 +8159,22 @@ impl SubscriberSet {
                 let sent = match self.due.pop_front() {
                     Some((_, Due::Events(frames))) => {
                         let frames: Vec<_> = self.take_leaving(frames).collect();
-                        let bytes = frames.iter().map(|frame| frame.0.len()).sum();
-                        self.host.written((frames.len(), bytes));
+                        let lens = frames.iter().map(|frame| frame.0.len());
+                        for len in lens.clone() {
+                            if is_large(len) {
+                                self.host.large_written.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                self.host.small.fetch_add(len as u64, Ordering::Relaxed);
+                            }
+                        }
+                        self.host.give_room((frames.len(), lens.sum()));
                         frames
                     }
-                    Some((_, Due::Answer(answer))) => vec![self.host.replies.take(answer)],
+                    Some((_, Due::Answer(answer))) => {
+                        let (frame, opens) = answer.into_entry();
+                        opens.into_iter().for_each(|opened| self.adopt(opened));
+                        vec![frame]
+                    }
                     None if self.owes_turn(false) => Vec::new(),
                     None => break,
                 };
@@ -6978,7 +8216,7 @@ fn poll_unbudgeted<T>(
 /// The writer task's inputs: `rx`, and the MONITOR subscribers it adopted
 /// from `rx`.
 struct WriterQueues {
-    rx: tokio::sync::mpsc::Receiver<Outbound>,
+    rx: mpsc::Receiver<Outbound>,
     subscribers: SubscriberSet,
     answers: AnswerIntake,
     /// The entry taken from `rx` last, until it is in a batch.
@@ -6991,7 +8229,7 @@ struct WriterQueues {
 }
 
 impl WriterQueues {
-    fn new(rx: tokio::sync::mpsc::Receiver<Outbound>, subscribers: SubscriberSet) -> Self {
+    fn new(rx: mpsc::Receiver<Outbound>, subscribers: SubscriberSet) -> Self {
         Self {
             rx,
             answers: AnswerIntake {
@@ -7024,7 +8262,7 @@ impl WriterQueues {
     async fn fill(&mut self, first: Option<Outbound>, batch: &mut WriteBatch) {
         self.subscribers
             .host
-            .written(std::mem::take(&mut self.batched));
+            .give_room(std::mem::take(&mut self.batched));
         self.first = self.first.take().or(first);
         let mut arrived = self.first.is_some() || !self.rx.is_empty();
         let mut replies = (0, 0);
@@ -7052,15 +8290,22 @@ impl WriterQueues {
             }
             let (frame, subscriber) = if due.is_some() {
                 match self.subscribers.due.pop_front() {
-                    Some((_, Due::Answer(answer))) => {
-                        (self.answers.host.replies.take(answer), None)
-                    }
+                    Some((_, Due::Answer(answer))) => answer.into_entry(),
                     Some((_, Due::Events(frames))) => {
+                        let (host, mut small) = (&self.answers.host, 0);
                         for frame in self.subscribers.take_leaving(frames) {
+                            let len = frame.0.len();
                             self.batched.0 += 1;
-                            self.batched.1 += frame.0.len();
+                            self.batched.1 += len;
                             batch.push(frame);
+                            if is_large(len) {
+                                let at = batch.len() - LAST_OF_AN_UPDATE;
+                                batch.late = Some((host.clone(), at));
+                            } else {
+                                small += len as u64;
+                            }
                         }
+                        host.small.fetch_add(small, Ordering::Relaxed);
                         continue;
                     }
                     None => return false,
@@ -7093,16 +8338,19 @@ impl WriterQueues {
     }
 }
 
-/// The frames of one write, each one's length, and the [`TxBudget`] bytes
-/// they hold until [`Self::write_to`] has written them. The buffers it is
+/// The frames of one write, each one's length, and the bytes they hold
+/// ([`FrameHold`]) until [`Self::write_to`] has written them. The buffers it is
 /// done with go back to the connection's [`FrameBufs`].
 struct WriteBatch {
     wire: WireBatch,
     lens: Vec<usize>,
     spent: Vec<Vec<u8>>,
     bufs: Arc<FrameBufs>,
+    /// Where a large update has [`LAST_OF_AN_UPDATE`] left. It counts when it is
+    /// written up to there: an answer given before waits for no other one.
+    late: Option<(Arc<HostQueue>, usize)>,
     /// Last, so that a batch dropped unwritten frees its frames first too.
-    held: Option<TxBytes>,
+    held: (Option<TxBytes>, Option<TxBytes>, Option<LineBytes>),
 }
 
 #[cfg(test)]
@@ -7119,7 +8367,8 @@ impl WriteBatch {
             lens: Vec::new(),
             spent: Vec::new(),
             bufs,
-            held: None,
+            late: None,
+            held: (None, None, None),
         }
     }
 
@@ -7130,7 +8379,7 @@ impl WriteBatch {
         self.bufs
             .give(std::iter::once(run).chain(self.spent.drain(..)));
         self.lens.clear();
-        self.held = None;
+        self.held = (None, None, None);
     }
 
     fn len(&self) -> usize {
@@ -7146,9 +8395,19 @@ impl WriteBatch {
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
         stall_after: Option<Duration>,
     ) -> Result<std::io::Result<usize>, Stalled> {
+        let (host, at) = self.late.take().unzip();
+        let (at, wire) = (at.unwrap_or(0), &self.wire);
+        let count = || {
+            if let Some(host) = host {
+                host.large_written.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         let res = match stall_after {
-            None => self.wire.write_to(w).await,
-            Some(after) => self.wire.write_to(&mut SinceProgress::new(w, after)).await,
+            None => wire.write_in_two(w, at, count).await,
+            Some(after) => {
+                let mut w = SinceProgress::new(w, after);
+                wire.write_in_two(&mut w, at, count).await
+            }
         };
         match res {
             Ok(()) => {
@@ -7161,11 +8420,14 @@ impl WriteBatch {
         }
     }
 
-    fn push(&mut self, Queued(frame, bytes): Queued) {
-        match (&mut self.held, bytes) {
-            (Some(held), Some(bytes)) => held.0.merge(bytes.0),
-            (held @ None, bytes) => *held = bytes,
-            (Some(_), None) => {}
+    fn push(&mut self, Queued(frame, hold): Queued) {
+        let (rx, from_loop, line) = &mut self.held;
+        match (hold, line) {
+            (FrameHold::Rx(bytes), _) => bytes.join(rx),
+            (FrameHold::Loop(bytes), _) => bytes.join(from_loop),
+            (FrameHold::Line(bytes), Some(held)) => held.merge(bytes),
+            (FrameHold::Line(bytes), held) => *held = Some(bytes),
+            (FrameHold::Hosted, _) => {}
         }
         self.lens.push(frame.len());
         self.spent.extend(self.wire.push(frame.head, frame.body));
@@ -7311,12 +8573,18 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<W
 /// ([`SrvTx::reserve_rx`]). Dropping it unused returns both.
 struct RxSlot<'a> {
     bytes: TxBytes,
-    permit: tokio::sync::mpsc::Permit<'a, Outbound>,
+    permit: mpsc::Permit<'a, Outbound>,
 }
 
 impl RxSlot<'_> {
-    fn send(self, frame: TxFrame, entry: impl FnOnce(Queued) -> Outbound) {
-        self.permit.send(entry(Queued(frame, Some(self.bytes))));
+    /// The entry comes back once the writer is gone.
+    fn send(
+        self,
+        frame: TxFrame,
+        entry: impl FnOnce(Queued) -> Outbound,
+    ) -> Result<(), mpsc::error::SendError<Outbound>> {
+        self.permit
+            .send(entry(Queued(frame, FrameHold::Rx(self.bytes))))
     }
 }
 
@@ -7336,7 +8604,7 @@ enum TxSlot<'a> {
 impl TxPermit<'_> {
     fn send(self) {
         match self.slot {
-            TxSlot::Writer(slot) => slot.send(self.frame, Outbound::Frame),
+            TxSlot::Writer(slot) => drop(slot.send(self.frame, Outbound::Frame)),
             TxSlot::Hosted(host, end) => {
                 end.sent.fetch_add(1, Ordering::Relaxed);
                 host.push(end.ioid, self.frame);
@@ -7348,21 +8616,40 @@ impl TxPermit<'_> {
 /// [`TxPermit`] for a reply, whose place none behind it may have before it is
 /// queued: a `slot` is room and no place.
 struct ReplyPermit<'a> {
-    slot: RxSlot<'a>,
-    frame: Vec<u8>,
+    slot: mpsc::Permit<'a, Outbound>,
+    reply: Queued,
     turn: ReplyTurn,
 }
 
 impl ReplyPermit<'_> {
     fn send(self, opens: Option<HostedSubscriber>) {
-        let Self {
-            slot,
-            frame,
-            mut turn,
-        } = self;
-        slot.send(frame.into(), |queued| Outbound::Reply(queued, opens));
-        turn.queued = true;
+        let Self { slot, reply, turn } = self;
+        let _ = turn.into_rx(|| slot.send(Outbound::Reply(reply, opens)));
     }
+}
+
+/// The way of an EXEC's reply to the writer, with nothing left to wait for.
+enum ExecPermit<'a> {
+    Rx(ReplyPermit<'a>),
+    /// Left in the line at its place ([`Left::Answer`]).
+    Line(ReplyTurn),
+}
+
+impl ExecPermit<'_> {
+    fn send(self) {
+        match self {
+            Self::Rx(permit) => permit.send(None),
+            Self::Line(turn) => drop(turn),
+        }
+    }
+}
+
+/// Whose answer it is ([`Answer`]).
+#[derive(Clone, Copy)]
+struct AnswerKey {
+    sid: u32,
+    ioid: u32,
+    op: u64,
 }
 
 /// Connection writer handle bound to one channel's byte accounting.
@@ -7405,13 +8692,8 @@ impl ChannelTx {
         }
     }
 
-    /// Emit a per-channel frame, charging its length to the channel's
-    /// `statTx` first so the report stays exact even if the send races
-    /// a writer-task shutdown.
-    async fn send(
-        &self,
-        buf: impl Into<TxFrame>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<TxFrame>> {
+    #[cfg(test)]
+    async fn send(&self, buf: impl Into<TxFrame>) -> Result<(), mpsc::error::SendError<TxFrame>> {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.tx.send(buf).await
@@ -7424,60 +8706,105 @@ impl ChannelTx {
         self.tx.send_in_turn(AnswersOf::Op(ioid), buf).await;
     }
 
+    async fn reply_out_of_turn(&self, buf: Vec<u8>) {
+        self.stat.add_tx(buf.len());
+        self.tx.reply_out_of_turn(buf).await;
+    }
+
     /// [`SrvTx::reserve`] for a per-channel frame, charged to the channel's
-    /// `statTx` as [`Self::send`] charges it.
+    /// `statTx` first so the report stays exact even if the send races
+    /// a writer-task shutdown.
     async fn reserve(&self, buf: impl Into<TxFrame>) -> Result<TxPermit<'_>, TxFrame> {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.tx.reserve(buf).await
     }
 
-    /// `reply` encoded and its room, if neither has to be waited for.
+    /// The reply of `turn` and its room, if neither has to be waited for.
     fn reserve_reply_now<E>(
         &self,
-        reply: UnsentReply<E>,
-    ) -> Result<(ExecReply, RxSlot<'_>, ReplyTurn), UnsentReply<E>>
+        encode: E,
+        turn: &ReplyTurn,
+    ) -> Result<(ExecReply, RxSlot<'_>), UnsentReply<E>>
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let (encode, turn) = match reply {
-            UnsentReply::Waiting(encode, turn) if turn.has_come() => (encode, turn),
-            reply => return Err(reply),
-        };
+        if !matches!(self.tx.may_encode_now(true), Some(MayEncode::InRx)) || !turn.has_come() {
+            return Err(UnsentReply::Waiting(encode));
+        }
         let reply = encode(&self.tx);
         match self.tx.reserve_rx_now(reply.frame.len()) {
-            Some(slot) => Ok((reply, slot, turn)),
-            None => Err(UnsentReply::Encoded(reply, turn)),
+            Some(slot) => Ok((reply, slot)),
+            None => Err(UnsentReply::Encoded(reply)),
         }
     }
 
-    /// [`SrvTx::reserve`] for the reply of an EXEC, and whether it is a
-    /// success. It is encoded at its turn ([`ReplyTurn`]) and holds the turn
-    /// until it is queued, so the EXECs a client pipelines without reading hold
-    /// one encoded reply between them beyond the writer's budget, as a
-    /// monitor's updates do ([`SrvTx::turn`]).
-    ///
-    /// There is no permit for an error the client is to ask again for
-    /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
-    /// there is: the client would run the PUT or RPC again.
-    async fn reserve_reply<E>(&self, reply: UnsentReply<E>) -> (bool, Option<ReplyPermit<'_>>)
+    /// The reply of the op `of` encoded ahead of its `turn`, for the line to hold;
+    /// whether it is a success, and its turn if it is laid.
+    fn lay_reply<E>(
+        &self,
+        encode: E,
+        mut turn: ReplyTurn,
+        of: AnswerKey,
+        _encoding: Encoding<'_>,
+    ) -> (bool, Option<ReplyTurn>)
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let (ExecReply { frame, ok, ran }, slot, turn) = match self.reserve_reply_now(reply) {
-            Ok((reply, slot, turn)) => (reply, Some(slot), turn),
-            Err(reply) => {
-                let mut owed = OwedReply { tx: self, reply };
-                let len = owed.encode().await;
-                let slot = self.tx.reserve_rx(len).await;
-                let (reply, turn) = owed.release();
-                (reply, slot.ok(), turn)
-            }
+        let reply = encode(&self.tx);
+        let ok = reply.ok;
+        if !ok && !self.channel.tells_error(reply.ran) {
+            return (ok, None);
+        }
+        self.stat.add_tx(reply.frame.len());
+        let answer = Answer {
+            sid: of.sid,
+            ioid: of.ioid,
+            op: Some(of.op),
+            body: AnswerBody::Encoded(reply),
+        };
+        turn.left = Left::Answer(Laid::Held(self.tx.host.replies.hold(answer)));
+        (ok, Some(turn))
+    }
+
+    /// [`SrvTx::reserve`] for the reply of an EXEC, and whether it is a
+    /// success. One whose turn is still to come is left in the line for the op
+    /// `of`, up to the line's limit ([`Self::lay_reply`]). Past that it is
+    /// encoded at its turn ([`ReplyTurn`]) and holds the turn until it is queued,
+    /// so the EXECs a client pipelines without reading hold one encoded reply
+    /// between them beyond both limits, as a monitor's updates do
+    /// ([`SrvTx::turn`]).
+    ///
+    /// There is no permit for an error the client is to ask again for
+    /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
+    /// there is: without it a pvxs client would run the PUT or RPC again, and
+    /// this crate's would not know that it ran. Nor is there one, or a success,
+    /// once the writer has ended.
+    async fn reserve_reply<E>(
+        &self,
+        encode: E,
+        turn: ReplyTurn,
+        of: AnswerKey,
+    ) -> (bool, Option<ExecPermit<'_>>)
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let (ExecReply { frame, ok, ran }, slot, turn) = match self.reserve_reply_now(encode, &turn)
+        {
+            Ok((reply, slot)) => (reply, Some(slot), turn),
+            Err(reply) => match held_by_writer(self.reply_in_turn(reply, turn, of)).await {
+                Ok(reserved) => reserved,
+                Err((ok, turn)) => return (ok, turn.map(ExecPermit::Line)),
+            },
         };
         let permit = match slot {
-            Some(slot) if ok || self.channel.tells_error(ran) => {
+            Some(RxSlot { bytes, permit }) if ok || self.channel.tells_error(ran) => {
                 self.stat.add_tx(frame.len());
-                Some(ReplyPermit { slot, frame, turn })
+                Some(ExecPermit::Rx(ReplyPermit {
+                    slot: permit,
+                    reply: Queued(frame.into(), FrameHold::Rx(bytes)),
+                    turn,
+                }))
             }
             // Freed before the turn and the slot are given up to the next.
             _ => {
@@ -7485,11 +8812,36 @@ impl ChannelTx {
                 None
             }
         };
-        (ok, permit)
+        (ok && permit.is_some(), permit)
+    }
+
+    /// `reply` once it is laid in the line, then an `Err` as [`Self::lay_reply`]
+    /// gives it, or else once it has its turn and its room in `rx`.
+    async fn reply_in_turn<E>(
+        &self,
+        reply: UnsentReply<E>,
+        mut turn: ReplyTurn,
+        of: AnswerKey,
+    ) -> Result<(ExecReply, Option<RxSlot<'_>>, ReplyTurn), (bool, Option<ReplyTurn>)>
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let reply = match reply {
+            UnsentReply::Waiting(encode) => match self.tx.may_encode(&mut turn).await {
+                MayEncode::InLine(encoding) => {
+                    return Err(self.lay_reply(encode, turn, of, encoding));
+                }
+                MayEncode::InRx => encode(&self.tx),
+                MayEncode::Ended => return Err((false, None)),
+            },
+            UnsentReply::Encoded(reply) => reply,
+        };
+        let slot = self.tx.reserve_rx(reply.frame.len()).await;
+        Ok((reply, slot.ok(), turn))
     }
 
     /// [`SrvTx::send_hosting`] for a subscriber emitting on this channel;
-    /// `frame` counts against the channel as [`Self::send`]'s does.
+    /// `frame` counts against the channel as [`Self::reserve`]'s does.
     async fn send_hosting<F, R>(
         &self,
         ioid: u32,
@@ -7513,8 +8865,16 @@ impl ChannelTx {
         self.tx.has_turn()
     }
 
-    async fn turn(&self, owes: usize) {
-        self.tx.turn(owes).await
+    fn is_due(&self, behind: Option<u64>) -> bool {
+        self.tx.is_due(behind)
+    }
+
+    async fn turn(&self, owes: usize, behind: Option<u64>) {
+        self.tx.turn(owes, behind).await
+    }
+
+    fn places_posts(&self, from_the_post: bool) {
+        self.tx.places_posts(from_the_post)
     }
 
     /// Register MONITOR `ioid` in this channel's report.
@@ -7627,7 +8987,8 @@ pub(super) struct ConnInit {
 }
 
 /// The server's ECHO_REQUEST cadence.
-const SERVER_ECHO_PERIOD: Period = Period::from_secs(std::num::NonZeroU64::new(15).unwrap());
+pub(super) const SERVER_ECHO_PERIOD: Period =
+    Period::from_secs(std::num::NonZeroU64::new(15).unwrap());
 
 /// The read-stall watchdog never ticks faster than this.
 const OP_DEADLINE_TICK_FLOOR: Period = Period::from_millis(std::num::NonZeroU64::new(100).unwrap());
@@ -7644,11 +9005,12 @@ enum Arm {
     Invalidated,
     Closed,
     Heartbeat,
-    Deadline,
     Read,
+    Silent,
+    Deadline,
 }
 
-const ARMS: usize = Arm::Read as usize + 1;
+const ARMS: usize = Arm::Deadline as usize + 1;
 
 /// One waker per [`Arm`], so a pass polls only the arms that woke.
 ///
@@ -7795,9 +9157,18 @@ enum LoopWake<'a> {
     Invalidated(Option<Arc<[RecordName]>>),
     Closed(Option<ChannelControl>),
     Heartbeat,
+    Frame(PvaResult<Frame>),
+    Silent,
     Deadline,
-    /// And when it was complete.
-    Frame(PvaResult<(Frame, u64)>),
+}
+
+/// What the read loop has done since it last listened to the peer.
+enum Away {
+    No,
+    /// Handled a frame.
+    Frame,
+    /// Something else, since then.
+    Since(u64),
 }
 
 pub(super) async fn handle_connection_io(
@@ -7821,31 +9192,14 @@ pub(super) async fn handle_connection_io(
     } = init;
     #[cfg(test)]
     let reader: SrvRead = Box::new(super::read_race::RacedRead::new(peer, reader));
+    #[cfg(test)]
+    {
+        writer_raw = Box::new(super::held_write::HeldWrite::new(peer, writer_raw));
+    }
     let mut reader = reader;
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
-    // Peer liveness, shared because the deadline and the stamp have
-    // different owners: the read loop stamps it on every read that brings
-    // bytes, as pvxs's bufferevent restarts its read timeout
-    // (`conn.cpp:137-139`), and the writer task enforces the inactivity
-    // deadline against it.
-    //
-    // It cannot be a local of the read loop. That loop parks on `tx`
-    // whenever the peer stops draining, so a deadline evaluated there is
-    // switched off by exactly the condition it exists to catch — measured:
-    // a client `SIGSTOP`ped for 60 s was never reaped and never even
-    // logged, because the heartbeat arm parked in `tx.send` before the tick
-    // that would have noticed. The client side never had this defect; its
-    // heartbeat is a separate task reading a shared `last_rx`
-    // (`client_native::server_conn`), which is the split restored here.
-    let last_rx = LastRx::new(liveness_clock.clone());
-    // When the peer last completed a frame, or reads last resumed: what
-    // `op_timeout` bounds, a peer that trickles one frame forever.
-    let mut last_frame = liveness_clock.now_nanos();
-    // Set while the read loop is deliberately not reading (a CREATE_CHANNEL
-    // resolver pause). Peer silence during such a pause is this loop's
-    // doing, not the peer's, and neither watchdog has ever counted it.
-    let reads_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let last_rx = Arc::new(LastRx::new(peer, liveness_clock.clone(), idle_timeout));
 
     // Spawn the dedicated writer task. All emit sites push framed bytes
     // into `tx`; the task drains and writes serially. Two failure
@@ -7856,8 +9210,7 @@ pub(super) async fn handle_connection_io(
     // 2. Stuck client — the kernel send buffer is full because the
     //    peer stopped reading. `write_all` returns Pending forever
     //    on a non-blocking socket; without a guard the writer task
-    //    would hang and back-pressure both the heartbeat and the
-    //    read-side dispatcher (since both push into the same mpsc).
+    //    would hang, and with it every answer that waits for room.
     //    Where this task writes the socket itself, a write that takes no
     //    byte for `send_timeout` breaks the task, closes the mpsc, and
     //    fails fast; a reply that keeps moving is never cut off. Where a
@@ -7867,32 +9220,20 @@ pub(super) async fn handle_connection_io(
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
         SrvTx::channel(config.write_queue_depth, tx_limit.bytes());
-    let frame_bufs = tx.bufs.clone();
-    let mut queues = WriterQueues::new(rx, subscribers);
+    let mut writer = TxBudgetCloseGuard {
+        budget: writer_budget,
+        batch: WriteBatch::new(tx.bufs.clone()),
+        queues: WriterQueues::new(rx, subscribers),
+    };
     let writer_peer = peer;
     let peer_entry_writer = peer_entry.clone();
-    let last_rx_writer = last_rx.at.clone();
-    let reads_paused_writer = reads_paused.clone();
+    let last_rx_writer = last_rx.clone();
     let writer_clock = liveness_clock.clone();
     let writer_task = writer_reactor.spawn(async move {
-        // Dropping this guard — loop break OR abort at the `recv` await —
-        // closes the byte budget so producers parked in `TxBudget::acquire`
-        // fail instead of waiting on a writer that no longer exists.
-        let _budget_guard = TxBudgetCloseGuard(writer_budget);
-        let mut batch = WriteBatch::new(frame_bufs);
-        // The inactivity deadline, in pvxs's place rather than in the
-        // protocol loop: libevent runs a bufferevent's read timeout
-        // (`serverconn.cpp:84-85`, `tcpTimeout` = 40 s) from the I/O layer,
-        // so a silent peer is reaped whatever the protocol code is waiting
-        // on. This task is the only part of a connection that can make that
-        // promise — it is the queue's consumer, so it never waits on the
-        // queue, and its one blocking call ends on a send stall, its own or
-        // the pump's.
-        //
-        // Reaping is a `break`: dropping `_budget_guard` closes the byte
-        // budget and `rx`, so every producer parked in `reserve` — the
-        // heartbeat and the read-side dispatcher alike — fails and the read
-        // loop unwinds. That is the same path a hard write error takes.
+        let TxBudgetCloseGuard { batch, queues, .. } = &mut writer;
+        let mut turn = WriterTurn::default();
+        // Only asks the read loop, which alone knows whether it listened
+        // all the while ([`LastRx::expired`]).
         //
         // One armed deadline, not a ticker: it is re-armed only when it
         // expires, for whatever silence is still owed, so a live peer costs
@@ -7905,7 +9246,7 @@ pub(super) async fn handle_connection_io(
         // `timeout()` wrapper was removed to avoid.
         let mut idle_deadline = std::pin::pin!(writer_clock.sleep(idle_timeout));
         'writer: loop {
-            let (seated, waits) = (queues.subscribers.seated(), queues.subscribers.waits);
+            let seated = queues.subscribers.takes_answers();
             let mut first = tokio::select! {
                 biased;
                 v = queues.rx.recv() => match v {
@@ -7914,45 +9255,38 @@ pub(super) async fn handle_connection_io(
                     None if queues.answers.is_due(seated) => None,
                     None => break,
                 },
-                _ = queues.subscribers.drive(), if !waits => None,
+                _ = queues.subscribers.drive() => None,
                 _ = queues.answers.ready(seated) => None,
                 _ = idle_deadline.as_mut() => {
                     batch.bufs.end_period();
-                    let silent = Duration::from_nanos(
-                        writer_clock
-                            .now_nanos()
-                            .saturating_sub(last_rx_writer.load(Ordering::Relaxed)),
-                    );
-                    // A CREATE_CHANNEL resolver pause is the read loop's own
-                    // choice, so it does not count as peer silence; re-arm on
-                    // the full period and look again.
-                    if !reads_paused_writer.load(Ordering::Relaxed) && silent >= idle_timeout {
-                        // pvxs's bufferevent read timeout (`conn.cpp:137-139`).
-                        crate::pvxs_log::log(
-                            crate::pvxs_log::TCP_IO,
-                            crate::pvxs_log::Level::Warn,
-                            format_args!("connection to Client {writer_peer} timeout"),
-                        );
-                        break;
-                    }
-                    let owed = idle_timeout
-                        .saturating_sub(silent)
-                        .max(Duration::from_millis(50));
+                    let silent = last_rx_writer.silent_for();
+                    let owed = if silent >= idle_timeout {
+                        last_rx_writer.ask();
+                        idle_timeout
+                    } else {
+                        (idle_timeout - silent).max(Duration::from_millis(50))
+                    };
                     idle_deadline.set(writer_clock.sleep(owed));
                     continue;
                 }
+                never = turn.over() => match never {},
             };
             // Every queue is emptied before the next `select!`, which only
             // wakes for `rx`, the subscribers and the answers.
             loop {
-                queues.fill(first.take(), &mut batch).await;
+                queues.fill(first.take(), batch).await;
                 if batch.lens.is_empty() {
                     break;
                 }
-                match batch.write_to(&mut writer_raw, stall_after).await {
+                let frames = batch.lens.len();
+                let write = std::pin::pin!(batch.write_to(&mut writer_raw, stall_after));
+                match turn.through(write).await {
                     Ok(Ok(sent)) => {
                         // bytes_out counter for PvaServer::report().
                         peer_entry_writer.touch_tx(sent);
+                        if turn.wrote(frames, sent) {
+                            turn.give_back().await;
+                        }
                     }
                     Ok(Err(e)) => {
                         debug!(peer = ?writer_peer, error = %e, "writer task: TCP write failed, dropping connection");
@@ -7979,29 +9313,13 @@ pub(super) async fn handle_connection_io(
     // loop (see `hb_tick` below), so it ends with the loop.
     let _writer_guard = AbortOnDrop(writer_task.abort_handle());
 
-    // Two watchdogs: the writer's inactivity deadline, on `last_rx`, and the
-    // read-stall arm below, on `last_frame`.
-    //
-    // Both measure the peer *while this loop is reading*. A
-    // CREATE_CHANNEL resolver pause (`!pending_creates.is_empty()`, the
-    // gate on the socket arm) is the loop's own choice — the peer's frames
-    // sit unread in the socket — so neither counts it, and both stamps
-    // restart when reads resume. The writer task reads the gate from
-    // `reads_paused`. libevent runs a bufferevent's read timeout only while
-    // `EV_READ` is enabled, which is the bound pvxs's connection timeout
-    // rides on.
-
     // Server-side echo heartbeat as a deadline arm of the read loop rather
-    // than a per-connection task: send ECHO_REQUEST every 15 s, and stop
-    // beating once the writer is gone. It no longer evaluates the
-    // inactivity deadline — that moved to the writer task, which is the one
-    // part of a connection that cannot be silenced by the connection's own
-    // backpressure.
+    // than a per-connection task: send ECHO_REQUEST every 15 s.
     //
     // The loop holds the interval's next tick across passes, which
     // reproduces the task's fixed 15 s cadence exactly, including tokio's
     // default `Burst` catch-up if a long dispatch delays a tick.
-    let mut hb_tick = epics_base_rs::runtime::task::interval(SERVER_ECHO_PERIOD);
+    let mut hb_tick = liveness_clock.interval(SERVER_ECHO_PERIOD);
     // `interval` yields its first tick immediately; the task consumed it the
     // same way, so the first beat lands 15 s in.
     hb_tick.tick().await;
@@ -8012,21 +9330,14 @@ pub(super) async fn handle_connection_io(
     // for `op_timeout`, so a stall is detected within
     // [`op_timeout`, `op_timeout` + tick period] instead of exactly at
     // `op_timeout` — an acceptable coarsening of a guard whose default
-    // is 64,000 s. Unlike the heartbeat this arm is never latched off:
-    // it must keep watching after `hb_stopped`, or a connection whose
-    // writer has gone and whose peer then wedges mid-frame would never be
-    // reclaimed.
-    // On `liveness_clock`, as the `last_frame` stamps it compares are.
+    // is 64,000 s.
     let mut op_deadline_tick = liveness_clock.interval(Period::at_least(
         (op_timeout / 2).min(Duration::from_secs(15)),
         OP_DEADLINE_TICK_FLOOR,
     ));
     op_deadline_tick.tick().await;
-    // Latched when the writer channel closes, so the probe cannot spin
-    // against a writer that is gone while the loop unwinds. Peer silence no
-    // longer latches it: that deadline belongs to the writer task now, and
-    // it ends the connection rather than only the heartbeat.
-    let mut hb_stopped = false;
+    // Whether the answer to an ECHO waits for room.
+    let echo_waits = Arc::new(AtomicBool::new(false));
 
     // Outbound byte order as a shared, mutable per-connection cell, seeded
     // from the configured wire order. The read loop latches a new value if
@@ -8078,6 +9389,7 @@ pub(super) async fn handle_connection_io(
         table: ChannelTable::new(),
         peer,
     };
+    let searches = CircuitSearches::new(claims, peer);
     // Receiver on the server-wide channel invalidator. A source publishes a
     // batch of PV names that must be force-disconnected out of band (PVA
     // gateway operator `:drop`/`:flush`); the read-loop arm below
@@ -8188,6 +9500,8 @@ pub(super) async fn handle_connection_io(
         // next tick, so it stays armed between polls.
         let arms = ArmWakers::new();
         let mut writer_closed = std::pin::pin!(tx.closed());
+        let mut silent = std::pin::pin!(last_rx.expired());
+        let mut away = Away::No;
         let mut hb_ticks =
             std::pin::pin!(futures_util::stream::unfold(hb_tick, |mut t| async move {
                 t.tick().await;
@@ -8256,15 +9570,6 @@ pub(super) async fn handle_connection_io(
             //
             // Completions are polled ahead of the socket. Each is finite per
             // in-flight op, so the socket arm cannot starve.
-            //
-            // Publish whether the next park is this loop's own choice before
-            // taking it: a CREATE_CHANNEL resolver pause leaves the peer's
-            // frames unread in the socket, so its silence is not the peer's and
-            // must not count against the inactivity deadline the writer task
-            // enforces. Both watchdogs used to read `pending_creates` directly;
-            // one of them no longer can, so the gate is published instead of
-            // duplicated.
-            reads_paused.store(!pending_creates.is_empty(), Ordering::Relaxed);
             let wake = {
                 // Built per pass, as `select!` built them: the permit wait only
                 // while a request waits for queue space, the read only while none
@@ -8276,7 +9581,7 @@ pub(super) async fn handle_connection_io(
                     &mut rx,
                     &last_rx
                 )));
-                let (inv_open, hb_live) = (!inv_closed, !hb_stopped);
+                let inv_open = !inv_closed;
                 std::future::poll_fn(|cx| {
                     use futures_util::Stream;
                     use std::task::Poll::Ready;
@@ -8312,12 +9617,32 @@ pub(super) async fn handle_connection_io(
                     if let Ready(control) = arms.poll(Arm::Closed, |cx| close_rx.poll_recv(cx)) {
                         return Ready(LoopWake::Closed(control));
                     }
-                    if hb_live
-                        && arms
-                            .poll(Arm::Heartbeat, |cx| hb_ticks.as_mut().poll_next(cx))
-                            .is_ready()
+                    if arms
+                        .poll(Arm::Heartbeat, |cx| hb_ticks.as_mut().poll_next(cx))
+                        .is_ready()
                     {
                         return Ready(LoopWake::Heartbeat);
+                    }
+                    // A fresh future each pass, but the reader keeps the waker a
+                    // `Pending` read left it, and a `Ready` one leaves the arm due
+                    // for whatever `rx` still holds.
+                    if let Some(read) = read.as_mut().as_pin_mut() {
+                        if let Ready(frame) = arms.poll(Arm::Read, |arm| {
+                            turn::poll_under(cx, arm, |cx| read.poll(cx))
+                        }) {
+                            return Ready(LoopWake::Frame(frame));
+                        }
+                        // Nothing of the peer's stands unread: only from here
+                        // on is its silence its own.
+                        last_rx.listen(std::mem::replace(&mut away, Away::No));
+                        if arms
+                            .poll(Arm::Silent, |cx| silent.as_mut().poll(cx))
+                            .is_ready()
+                        {
+                            return Ready(LoopWake::Silent);
+                        }
+                        #[cfg(test)]
+                        liveness_clock.note_away(false);
                     }
                     if arms
                         .poll(Arm::Deadline, |cx| op_deadline_ticks.as_mut().poll_next(cx))
@@ -8325,38 +9650,25 @@ pub(super) async fn handle_connection_io(
                     {
                         return Ready(LoopWake::Deadline);
                     }
-                    // A fresh future each pass, but the reader keeps the waker a
-                    // `Pending` read left it, and a `Ready` one leaves the arm due
-                    // for whatever `rx` still holds.
-                    if let Some(read) = read.as_mut().as_pin_mut()
-                        && let Ready(frame) = arms.poll(Arm::Read, |arm| {
-                            turn::poll_under(cx, arm, |cx| read.poll(cx))
-                        })
-                    {
-                        return Ready(LoopWake::Frame(frame));
-                    }
                     std::task::Poll::Pending
                 })
                 .await
             };
             arms.release();
-            let (frame, frame_at) = match wake {
-                // The writer task is gone: it hit a write error, its
-                // `send_timeout`, or its inactivity deadline. Nothing produced
-                // after this point can reach the peer, so this outranks every
-                // other arm.
-                //
-                // It has to be an arm and not only the loop-top
-                // `tx.is_closed()` check. The condition this loop is parked on
-                // is the peer sending a frame, and the connection the writer
-                // reaps is by definition one where that never happens — the
-                // check at the top is not reached again until some unrelated
-                // timer fires. Measured before this arm existed: the writer
-                // logged the drop at its 45 s deadline and the socket stayed
-                // open to 60 s, closing only when the next 15 s heartbeat tick
-                // failed its `tx.send`. pvxs has no equivalent gap because the
-                // timeout is libevent's on the bufferevent itself, which owns
-                // the fd.
+            match (&wake, &away) {
+                (LoopWake::Frame(_), _) => away = Away::Frame,
+                (LoopWake::Heartbeat | LoopWake::Silent | LoopWake::Deadline, _) => {}
+                (_, Away::No) => away = Away::Since(liveness_clock.now_nanos()),
+                _ => {}
+            }
+            #[cfg(test)]
+            liveness_clock.note_away(!matches!(away, Away::No));
+            let frame = match wake {
+                // The writer task is gone: it hit a write error or its
+                // `send_timeout`. Nothing produced after this point can reach
+                // the peer, so this outranks every other arm. An arm and not
+                // only the check at the loop's top, which a peer that sends
+                // nothing never lets it reach.
                 LoopWake::WriterClosed => {
                     return Ok(());
                 }
@@ -8480,7 +9792,7 @@ pub(super) async fn handle_connection_io(
                     if let Some(stat) = &reply_stat {
                         stat.add_tx(buf.len());
                     }
-                    let _ = tx.send(buf).await;
+                    tx.reply_out_of_turn(buf).await;
                     continue;
                 }
                 LoopWake::Finished(fin) => {
@@ -8584,12 +9896,7 @@ pub(super) async fn handle_connection_io(
                         )));
                     };
                     if let Some(req) = pending_creates.pop_front() {
-                        permit.send(req);
-                    }
-                    if pending_creates.is_empty() {
-                        // Reads resume. The pause was this loop's choice, not
-                        // peer silence, so the watchdog clocks restart here.
-                        last_frame = last_rx.stamp();
+                        let _ = permit.send(req);
                     }
                     continue;
                 }
@@ -8644,30 +9951,24 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::Heartbeat => {
-                    // Server-side echo heartbeat: probe only. The inactivity
-                    // deadline it used to evaluate here moved to the writer
-                    // task, which can act on it — this arm could not, because
-                    // the `tx.send` below parks on a congested queue and the
-                    // next tick never arrives.
                     let h = PvaHeader::control(true, order, ControlCommand::EchoRequest.code(), 0);
                     let mut buf = Vec::with_capacity(8);
                     h.write_into(&mut buf);
-                    if tx.send(buf).await.is_err() {
-                        // Writer gone. The `tx.closed()` arm above unwinds the
-                        // connection on the next iteration; stop beating so
-                        // this arm cannot spin in the meantime.
-                        hb_stopped = true;
+                    // Behind a full queue it would prove nothing: what stands
+                    // there already asks the peer to take bytes.
+                    if let Some(slot) = tx.reserve_rx_now(buf.len()) {
+                        let _ = slot.send(buf.into(), Outbound::Frame);
                     }
                     continue;
                 }
+                LoopWake::Silent => return Ok(()),
                 LoopWake::Deadline => {
                     // Read-stall bound, moved out of `read_frame` (see the
                     // ticker's construction above): the peer has sent no
                     // complete frame for `op_timeout` while the loop was
                     // reading — a wedged or byte-trickling circuit, never a
                     // resolver pause.
-                    let elapsed = liveness_clock.now_nanos().saturating_sub(last_frame);
-                    if pending_creates.is_empty() && Duration::from_nanos(elapsed) >= op_timeout {
+                    if pending_creates.is_empty() && last_rx.without_frame() >= op_timeout {
                         return Err(PvaError::Timeout);
                     }
                     continue;
@@ -8682,7 +9983,6 @@ pub(super) async fn handle_connection_io(
             // bytes_in counter (header + payload). Drives
             // PvaServer::report() throughput diagnostics.
             peer_entry.touch_rx(PvaHeader::SIZE + frame.payload.len());
-            last_frame = frame_at;
             if frame.header.flags.is_control() {
                 // A peer may re-negotiate the connection byte order mid-stream
                 // with another SET_BYTE_ORDER control frame. pvxs latches
@@ -8702,15 +10002,17 @@ pub(super) async fn handle_connection_io(
                 }
                 // Handle echo etc., otherwise ignore.
                 if frame.header.command == ControlCommand::EchoRequest.code() {
-                    let mut buf = Vec::new();
-                    let h = PvaHeader::control(
-                        true,
-                        order,
-                        ControlCommand::EchoResponse.code(),
-                        frame.header.payload_length,
-                    );
-                    h.write_into(&mut buf);
-                    let _ = tx.send(buf).await;
+                    answer_echo(&reactor, &tx, &echo_waits, || {
+                        let mut buf = Vec::new();
+                        let h = PvaHeader::control(
+                            true,
+                            order,
+                            ControlCommand::EchoResponse.code(),
+                            frame.header.payload_length,
+                        );
+                        h.write_into(&mut buf);
+                        buf
+                    });
                 }
                 continue;
             }
@@ -8742,14 +10044,12 @@ pub(super) async fn handle_connection_io(
                         &mut unread,
                     )
                     .await?;
-                    last_frame = liveness_clock.now_nanos();
                     handshake_complete = true;
                     continue;
                 } else {
                     // Some clients send CREATE_CHANNEL right after SET_BYTE_ORDER
                     // skipping a fresh CONNECTION_VALIDATION exchange — accept.
                     settle_identity(&mut cred, None, &tx, &mut unread).await?;
-                    last_frame = liveness_clock.now_nanos();
                     handshake_complete = true;
                 }
             }
@@ -8883,30 +10183,31 @@ pub(super) async fn handle_connection_io(
                     // had no arm here and the frame fell through to
                     // the silent default — the redirector hung waiting
                     // for SEARCH_RESPONSE.
-                    handle_tcp_search(&claims, &frame, &tx, &config, peer, tcp_port, &reactor)
-                        .await?;
+                    handle_tcp_search(&searches, &frame, &tx, &config, tcp_port, &reactor).await?;
                 }
                 Some(Command::DestroyRequest) => {
-                    handle_destroy_request(&frame, &mut channels, &tx.host.replies).await?;
+                    handle_destroy_request(&frame, &mut channels, &tx.host).await?;
                 }
                 Some(Command::CancelRequest) => {
-                    handle_cancel_request(&frame, &mut channels, &tx.host.replies).await?;
+                    handle_cancel_request(&frame, &mut channels, &tx.host).await?;
                 }
                 Some(Command::Message) => {
                     handle_message(&frame, &channels, &peer)?;
                 }
                 Some(Command::Echo) => {
                     // Echo back the same frame.
-                    let mut buf = Vec::new();
-                    let h = PvaHeader::application(
-                        true,
-                        order,
-                        Command::Echo.code(),
-                        frame.payload.len() as u32,
-                    );
-                    h.write_into(&mut buf);
-                    buf.extend_from_slice(&frame.payload);
-                    let _ = tx.send(buf).await;
+                    answer_echo(&reactor, &tx, &echo_waits, || {
+                        let mut buf = Vec::new();
+                        let h = PvaHeader::application(
+                            true,
+                            order,
+                            Command::Echo.code(),
+                            frame.payload.len() as u32,
+                        );
+                        h.write_into(&mut buf);
+                        buf.extend_from_slice(&frame.payload);
+                        buf
+                    });
                 }
                 Some(Command::ConnectionValidation) => {
                     // Post-handshake re-authentication. pvxs keeps
@@ -8935,7 +10236,6 @@ pub(super) async fn handle_connection_io(
                         },
                     )
                     .await?;
-                    last_frame = liveness_clock.now_nanos();
                 }
                 // In pvxs `ConnBase::bevRead`'s switch with a no-op handler
                 // (PUT_GET's is `ServerConn::handle_PUT_GET() {}`).
@@ -9178,33 +10478,103 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
     }
 }
 
-/// When the peer last sent bytes, on `clock`.
+/// How long the peer is silent, on `clock`. Time in which the read loop did
+/// not listen to it is none of its silence, whatever the loop did meanwhile.
 struct LastRx {
+    peer: SocketAddr,
     clock: crate::liveness_clock::LivenessClock,
-    at: Arc<std::sync::atomic::AtomicU64>,
+    limit: Duration,
+    /// When the peer last sent bytes.
+    at: AtomicU64,
+    /// When it last completed a frame.
+    frame: AtomicU64,
+    /// The writer's timer ran out.
+    asked: tokio::sync::Notify,
 }
 
 impl LastRx {
-    fn new(clock: crate::liveness_clock::LivenessClock) -> Self {
-        let at = Arc::new(std::sync::atomic::AtomicU64::new(clock.now_nanos()));
-        Self { clock, at }
+    #[cfg(test)]
+    fn unheard() -> Self {
+        let peer = (std::net::Ipv4Addr::LOCALHOST, 1).into();
+        Self::new(peer, Default::default(), Duration::MAX)
     }
 
-    /// The time stamped.
-    fn stamp(&self) -> u64 {
+    fn new(peer: SocketAddr, clock: crate::liveness_clock::LivenessClock, limit: Duration) -> Self {
+        let now = clock.now_nanos();
+        Self {
+            peer,
+            clock,
+            limit,
+            at: AtomicU64::new(now),
+            frame: AtomicU64::new(now),
+            asked: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn stamp(&self) {
+        self.at.store(self.clock.now_nanos(), Ordering::Relaxed);
+    }
+
+    /// The read loop, back from `away`, has read all that the peer sent.
+    fn listen(&self, away: Away) {
+        if matches!(away, Away::No) {
+            return;
+        }
         let now = self.clock.now_nanos();
-        self.at.store(now, Ordering::Relaxed);
-        now
+        for stamp in [&self.at, &self.frame] {
+            let from = match away {
+                Away::Since(left) => now.min(stamp.load(Ordering::Relaxed) + (now - left)),
+                _ => now,
+            };
+            stamp.store(from, Ordering::Relaxed);
+        }
+    }
+
+    fn since(&self, stamp: &AtomicU64) -> Duration {
+        let now = self.clock.now_nanos();
+        Duration::from_nanos(now.saturating_sub(stamp.load(Ordering::Relaxed)))
+    }
+
+    fn silent_for(&self) -> Duration {
+        self.since(&self.at)
+    }
+
+    fn without_frame(&self) -> Duration {
+        self.since(&self.frame)
+    }
+
+    /// Until the peer was silent for `limit`, in pvxs its bufferevent's read
+    /// timeout (`conn.cpp:137-139`). For who listens to the peer only.
+    async fn expired(&self) {
+        self.asked.notified().await;
+        // The writer counted time in which nobody listened as well.
+        loop {
+            let silent = self.silent_for();
+            if silent >= self.limit {
+                break;
+            }
+            self.clock.sleep(self.limit - silent).await;
+        }
+        crate::pvxs_log::log(
+            crate::pvxs_log::TCP_IO,
+            crate::pvxs_log::Level::Warn,
+            format_args!("connection to Client {} timeout", self.peer),
+        );
+    }
+
+    /// Have the silence judged by all who may listen, and by who listens next.
+    fn ask(&self) {
+        self.asked.notify_waiters();
+        self.asked.notify_one();
     }
 }
 
-/// The next frame, and when it was complete here.
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
     last_rx: &LastRx,
-) -> PvaResult<(Frame, u64)> {
-    let mut read_at = None;
+) -> PvaResult<Frame> {
+    let mut got = false;
     loop {
         // Role-aware parse (`rx` was built for `PeerRole::Server`): a
         // server's inbound frames must have the Server direction bit CLEAR
@@ -9212,8 +10582,10 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         // A header announcing more than `max_message_size` is refused before
         // any of its body is buffered.
         if let Some(frame) = rx.next_frame()? {
-            let at = read_at.unwrap_or_else(|| last_rx.clock.now_nanos());
-            return Ok((frame, at));
+            return Ok(frame);
+        }
+        if got {
+            last_rx.stamp();
         }
         // No per-read timer: wrapping every read in `timeout()` minted
         // and cancelled a timer-wheel entry per pending read — pure
@@ -9223,7 +10595,7 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         if rx.read_from(reader).await?.is_none() {
             return Err(PvaError::Protocol("client closed".into()));
         }
-        read_at = Some(last_rx.stamp());
+        got = true;
     }
 }
 
@@ -9469,10 +10841,12 @@ enum DestroyCause {
 ///
 /// 1. ends the channel's data-phase tasks and waits for each one's last
 ///    poll ([`OpEnd`]), so a frame its source finished before the teardown
-///    goes out ahead of DESTROY_CHANNEL, as a MONITOR subscriber's does
-///    without this wait ([`SrvTx::send_behind`]) and an answer in line does
-///    ([`AnswersOf::Channel`]),
-/// 2. removes `sid` from the connection table,
+///    goes out ahead of DESTROY_CHANNEL, as a MONITOR subscriber's
+///    ([`SrvTx::send_behind`]) and an answer in line
+///    ([`AnswersOf::Channel`]) do,
+/// 2. removes `sid` from the connection table, of a server-initiated
+///    teardown before step 1, whose rest is no longer the read loop's
+///    ([`apart`]),
 /// 3. runs [`close_channel`] (dropping every `OpState`, which releases
 ///    source-side subscriptions, then the bound source's `onClose`, pvxs
 ///    `ServerChan::cleanup` serverchan.cpp:43-60),
@@ -9501,36 +10875,6 @@ async fn finalize_channel_destroy(
     let Some(ch) = channels.get(&sid) else {
         return false;
     };
-    if cause == DestroyCause::ClientInitiated {
-        ch.ops().values().for_each(OpState::destroy);
-    }
-    // The channel stays in the table over this wait: a connection dropped
-    // during it closes the channels the table holds ([`ConnChannels`]).
-    all_ended(ch.end_tasks()).await;
-    let monitors = ch.end_monitors();
-    // Removing the channel drops every OpState in `ops`, which ends the
-    // associated subscriber and data-phase tasks — preventing orphaned spawns
-    // from holding the source's broadcast subscription. `close_channel` does
-    // that op teardown first, then notifies the bound source's `onClose`.
-    let Some(ch) = channels.remove(&sid) else {
-        return false;
-    };
-    // Capture the channel's stat before `close_channel` consumes the
-    // state, so the server-initiated path can charge the reply below.
-    let stat = ch.stat.clone();
-    // `close_channel` delivers `onClose` with the channel's stored
-    // open-time credential, not `ctx.cred` (the connection's current
-    // identity) — pinned.
-    close_channel(ch, ctx.peer);
-
-    // Client-initiated DESTROY: pvxs `handle_DESTROY_CHANNEL()` erases the
-    // channel from `chanBySID` BEFORE sending the reply, so drop the report
-    // entry now. With no channel `statTx` charge below, a concurrent report
-    // never shows this channel carrying the destroy reply.
-    if cause == DestroyCause::ClientInitiated {
-        ctx.peer_entry.channel_closed(sid);
-    }
-
     let mut payload = Vec::new();
     payload.put_u32(sid, ctx.order);
     payload.put_u32(cid, ctx.order);
@@ -9543,28 +10887,86 @@ async fn finalize_channel_destroy(
     let mut buf = Vec::new();
     h.write_into(&mut buf);
     buf.extend_from_slice(&payload);
-    // Server-initiated close charges the reply to the channel's `statTx`
-    // (pvxs `ch->statTx += 16u`, serverchan.cpp:152); the client-initiated
-    // path charges only the connection counter (the writer task's
-    // `bytes_out`), matching pvxs serverchan.cpp:409-410.
-    match cause {
+    let tasks = match cause {
         DestroyCause::ClientInitiated => {
-            let answers = AnswersOf::Channel(sid);
-            ctx.tx.send_in_turn(answers, buf).await
+            ch.ops().values().for_each(OpState::destroy);
+            // The channel stays in the table over this wait: a connection
+            // dropped during it closes the channels the table holds
+            // ([`ConnChannels`]).
+            all_ended(ch.end_tasks(OpEnd::end_unheard)).await;
+            ch.end_monitors();
+            Vec::new()
         }
-        DestroyCause::ServerInitiated => {
-            stat.add_tx(buf.len());
-            ctx.tx.send_behind(ctx.reactor, monitors, sid, buf).await;
-            // Server-initiated close drops the report entry AFTER charging the
-            // reply (pvxs `cleanup()` runs after `ch->statTx += 16u`). Folded
-            // into this finalizer so no teardown caller can forget it — a no-op
-            // for a SID never registered (`channel_closed` is gated on a
-            // successful map removal). The client-initiated path already
-            // dropped it above.
+        DestroyCause::ServerInitiated => ch.end_tasks(OpEnd::end),
+    };
+    let Some(ch) = channels.remove(&sid) else {
+        return false;
+    };
+    match cause {
+        // pvxs `handle_DESTROY_CHANNEL()` erases the channel from `chanBySID`
+        // before it sends the reply, which it charges to no channel
+        // (serverchan.cpp:409-410), so no report shows it there.
+        DestroyCause::ClientInitiated => {
+            close_channel(ch, ctx.peer);
             ctx.peer_entry.channel_closed(sid);
+            ctx.tx.send_in_turn(AnswersOf::Channel(sid), buf).await;
+        }
+        // pvxs charges the reply to the channel (`ch->statTx += 16u`,
+        // serverchan.cpp:152) and drops the channel's report entry behind it.
+        DestroyCause::ServerInitiated => {
+            ch.stat.add_tx(buf.len());
+            let mut gone = ConnChannels {
+                table: ChannelTable::new(),
+                peer: ctx.peer,
+            };
+            gone.insert(sid, ch);
+            let (tx, peer_entry) = (ctx.tx.clone(), ctx.peer_entry.clone());
+            apart(ctx.reactor, async move {
+                all_ended(tasks).await;
+                let monitors = gone.get(&sid).map(|ch| ch.end_monitors());
+                drop(gone);
+                tx.send_behind(monitors.unwrap_or_default(), sid, buf).await;
+                peer_entry.channel_closed(sid);
+            });
         }
     }
     true
+}
+
+/// Run `send` as far as it goes at once, the rest as a task: what the read
+/// loop sends unasked, and an ECHO's answer, waits for room without it. A
+/// client that reads nothing would else keep it from reading for ever.
+fn apart(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    send: impl Future<Output = ()> + Send + 'static,
+) {
+    let mut send = Box::pin(send);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    if poll_unbudgeted(&mut cx, |cx| send.as_mut().poll(cx)).is_pending() {
+        reactor.spawn(send);
+    }
+}
+
+/// Answer an ECHO with `frame`. While one answer of the connection `waits`
+/// for room, the peer's other ECHOs get none, so a peer that sends them
+/// without end and reads nothing makes the server hold one.
+fn answer_echo(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    tx: &SrvTx,
+    waits: &Arc<AtomicBool>,
+    frame: impl FnOnce() -> Vec<u8>,
+) {
+    if waits.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (tx, waits, frame) = (tx.clone(), waits.clone(), frame());
+    apart(reactor, async move {
+        let permit = tx.reserve(frame.into()).await;
+        waits.store(false, Ordering::Relaxed);
+        if let Ok(permit) = permit {
+            permit.send();
+        }
+    });
 }
 
 /// Force-disconnect every channel this connection serves under
@@ -9661,7 +11063,7 @@ async fn handle_destroy_channel(
 async fn handle_cancel_request(
     frame: &Frame,
     channels: &mut ChannelTable,
-    replies: &ReplyLine,
+    host: &HostQueue,
 ) -> PvaResult<()> {
     // Decode with the frame's own header order (pvxs conn.cpp:195-198).
     let order = frame.order();
@@ -9706,9 +11108,9 @@ async fn handle_cancel_request(
             return Ok(());
         }
         if op.exec_state == ExecState::Executing {
-            all_ended(op.end_task().into_iter().collect()).await;
+            all_ended(op.end_task(OpEnd::end_unheard).into_iter().collect()).await;
         }
-        replies.take_back(op.monitor_op_id);
+        host.take_back(op.monitor_op_id);
     }
     if let Some(mut ch) = channels.get_mut(&osid) {
         // A cancelled GET_FIELD never answers (`serverintrospect.cpp:26-27`),
@@ -9818,7 +11220,7 @@ fn handle_message(frame: &Frame, channels: &ChannelTable, peer: &SocketAddr) -> 
 async fn handle_destroy_request(
     frame: &Frame,
     channels: &mut ChannelTable,
-    replies: &ReplyLine,
+    host: &HostQueue,
 ) -> PvaResult<()> {
     // Decode with the frame's own header order (pvxs conn.cpp:195-198).
     let order = frame.order();
@@ -9848,7 +11250,7 @@ async fn handle_destroy_request(
         }
         all_ended(ch.end_op_tasks(ioid)).await;
         if let Some(op) = op {
-            replies.take_back(op.monitor_op_id);
+            host.take_back(op.monitor_op_id);
         }
     }
     if let Some(mut ch) = channels.get_mut(&osid) {
@@ -9860,6 +11262,21 @@ async fn handle_destroy_request(
     Ok(())
 }
 
+/// What a circuit's SEARCHes are decided with, and what they left open; all of
+/// it ends with the circuit.
+struct CircuitSearches {
+    claims: Arc<Claims>,
+    kept: Kept,
+    peer: SocketAddr,
+}
+
+impl CircuitSearches {
+    fn new(claims: Arc<Claims>, peer: SocketAddr) -> Self {
+        let kept = Kept::default();
+        Self { claims, kept, peer }
+    }
+}
+
 /// handle `Command::Search` arriving on an established
 /// TCP virtual circuit. pvxs `serverchan.cpp:173-255` accepts this
 /// path so a client configured with `EPICS_PVA_NAME_SERVERS=<srv>`
@@ -9868,11 +11285,10 @@ async fn handle_destroy_request(
 /// SEARCH_RESPONSE goes back on the same TCP connection (server-
 /// direction bit set).
 async fn handle_tcp_search(
-    claims: &Claims,
+    searches: &CircuitSearches,
     frame: &Frame,
     tx: &SrvTx,
     config: &PvaServerConfig,
-    peer: SocketAddr,
     tcp_port: u16,
     reactor: &epics_base_rs::runtime::task::Reactor,
 ) -> PvaResult<()> {
@@ -9911,20 +11327,26 @@ async fn handle_tcp_search(
     let transport = transports
         .answer(&req.protocols)
         .unwrap_or(transports.announced());
-    let matched = claims.of(&req, peer, reactor);
+    let CircuitSearches { claims, kept, peer } = searches;
+    let (matched, open) = claims.decide(&req, *peer, reactor);
+    let waiting = kept.keep(claims, reactor, *peer, &req, open);
+    let (guid, seq, order) = (config.guid, req.seq, req.byte_order);
+    let response = move |cids: &[u32]| {
+        let Transport { protocol, port } = transport;
+        super::search::build_search_response_proto(guid, seq, port, cids, order, protocol)
+    };
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
     // avoid leaking server presence on every probe.
     if !matched.is_empty() || req.must_reply {
-        let response = super::search::build_search_response_proto(
-            config.guid,
-            req.seq,
-            transport.port,
-            &matched,
-            req.byte_order,
-            transport.protocol,
-        );
-        let _ = tx.send(response).await;
+        tx.reply_out_of_turn(response(&matched)).await;
+    }
+    if let Some(waiting) = waiting {
+        let tx = tx.clone();
+        reactor.spawn(waiting.answered(move |cids| {
+            let (tx, response) = (tx.clone(), response(&cids));
+            async move { tx.reply_out_of_turn(response).await }
+        }));
     }
     Ok(())
 }
@@ -10084,30 +11506,20 @@ async fn answer_put_open(
     opened: PutOpen,
     mut enc: ReplyEncoding<'_>,
 ) -> PvaResult<()> {
-    flush_remote_log(&opened.log, ioid, enc.order, chan_tx).await;
-    match opened.opened {
-        Err(e) => {
-            refuse_init(
-                ch,
-                chan_tx,
-                OpKind::Put,
-                ioid,
-                subcmd,
-                e.wire_status(),
-                enc.order,
-            )
-            .await
-        }
+    let reply = match opened.opened {
+        Err(e) => refusal(ch, OpKind::Put, ioid, subcmd, e.wire_status(), enc.order),
         Ok(OpenedPut { sink, intro, mask }) => {
             op.intro = intro;
             op.mask = mask;
             op.put_sink = sink.map(OpPutSink::new);
-            if let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
-                chan_tx.send_in_turn(ioid, buf).await;
-            }
-            Ok(())
+            accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc)
         }
+    };
+    if let Some(mut buf) = reply {
+        log_ahead(&mut buf, &opened.log, ioid, enc.order);
+        chan_tx.send_in_turn(ioid, buf).await;
     }
+    Ok(())
 }
 
 /// The op parked behind its source's open, taken out of the park for the
@@ -10186,29 +11598,26 @@ async fn answer_monitor_open(
     mut enc: ReplyEncoding<'_>,
 ) -> PvaResult<()> {
     let (chan_tx, ioid) = (args.tx.clone(), args.ioid);
-    flush_remote_log(&outcome.log, ioid, enc.order, &chan_tx).await;
+    let (log, order) = (outcome.log, enc.order);
     let opened = match outcome.opened {
         Ok(opened) => opened,
         Err(e) => {
-            return refuse_init(
-                ch,
-                &chan_tx,
-                OpKind::Monitor,
-                ioid,
-                subcmd,
-                e.wire_status(),
-                enc.order,
-            )
-            .await;
+            let status = e.wire_status();
+            if let Some(mut buf) = refusal(ch, OpKind::Monitor, ioid, subcmd, status, order) {
+                log_ahead(&mut buf, &log, ioid, order);
+                chan_tx.send_in_turn(ioid, buf).await;
+            }
+            return Ok(());
         }
     };
     let op = OpState {
         monitor_wm: opened.wm_levels,
         ..op
     };
-    let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
+    let Some(mut buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
         return Ok(());
     };
+    log_ahead(&mut buf, &log, ioid, order);
     // The subscriber rides `rx` behind its INIT reply. Install the end guard
     // + start-control in the same synchronous step as the hand-off (teardown
     // invariant: task-hosted <=> end-installed), so a DESTROY-before-START
@@ -10452,18 +11861,17 @@ async fn open_op(
     }
     // pvxs `servermon.cpp:529/542/567/572` — emit `ServerConn::logRemote()`
     // diagnostics for PRESENT-but-invalid monitor options as IOID-tagged
-    // CMD_MESSAGE frames before continuing the INIT. MONITOR-only (GET/PUT/
+    // CMD_MESSAGE frames ahead of the INIT's reply. MONITOR-only (GET/PUT/
     // RPC never negotiate these options), and after the Reject early-return
     // so a rejected pipeline INIT carries only its op-error (matching pvxs
     // `ctrl->error()`, which emits no logRemote). Borrowed before the move
     // below consumes `pipeline_req`.
+    let log = crate::server_native::source::RemoteLog::default();
     if kind == OpKind::Monitor
         && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
     {
         for diag in &o.diagnostics {
-            let frame =
-                build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
-            let _ = chan_tx.send(frame).await;
+            log.push(diag.level, diag.message.clone());
         }
     }
     let pipeline_opt = match pipeline_req {
@@ -10513,16 +11921,11 @@ async fn open_op(
                 match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
                     Ok(chain) => Arc::new(chain),
                     Err(e) => {
-                        refuse_init(
-                            &ch,
-                            chan_tx,
-                            kind,
-                            ioid,
-                            subcmd,
-                            Status::error(format!("invalid channel filter: {e}")),
-                            order,
-                        )
-                        .await?;
+                        let status = Status::error(format!("invalid channel filter: {e}"));
+                        if let Some(mut buf) = refusal(&ch, kind, ioid, subcmd, status, order) {
+                            log_ahead(&mut buf, &log, ioid, order);
+                            chan_tx.send_in_turn(ioid, buf).await;
+                        }
                         return Ok(());
                     }
                 }
@@ -10654,7 +12057,8 @@ async fn open_op(
             mon_fin_tx,
             out_order,
         };
-        let args = host.subscriber_args(&ch, &op, ioid);
+        let mut args = host.subscriber_args(&ch, &op, ioid);
+        args.mon_ctx.log = log;
         let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
         let deliver = move |outcome: Option<SubscribeOutcome>| {
             let _ = ready_tx.send(ParkReady::MonitorOpen(Box::new(MonitorOpened {
@@ -10689,6 +12093,19 @@ async fn open_op(
                 Ok(())
             }
         };
+    }
+
+    // The source may end the channel here, before the client hands it a
+    // command: one that arrives on an ended channel is dropped, and its client
+    // cannot know that it never ran.
+    if kind == OpKind::Rpc {
+        let ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: None,
+            log: crate::server_native::source::RemoteLog::unread(),
+        };
+        source.notify_channel_operation(ch.name.as_bytes(), &ctx, &ch.control);
     }
 
     // Attribute the op INIT reply to the channel (pvxs
@@ -10920,19 +12337,13 @@ async fn handle_op(
     let op = ch.ops().get(&ioid).cloned();
     let (intro, mask, init_pv_request, put_sink) = match op {
         Some(o) => {
-            // data/control frames must match the operation
-            // kind bound at INIT. pvxs `serverget.cpp:421-436`
-            // resets the connection when a GET/PUT/RPC IOID is hit
-            // by the wrong operation class, and `servermon.cpp:
-            // 611-632` does the same for MONITOR. Pre-fix Rust
-            // looked up only descriptor+mask and proceeded into the
-            // current command's branch — a client could INIT a GET
-            // and later run MONITOR start/ack against the same IOID,
-            // spawning a subscriber task or sending a stray response
-            // the original operation never negotiated.
+            // An op takes no command but its INIT's. pvxs resets the circuit too
+            // where one of the two is a MONITOR (`serverget.cpp:429`,
+            // `servermon.cpp:621`) or the op is an RPC (`serverget.cpp:437`);
+            // any other mix it runs and never answers (CBUG-AP289).
             if o.kind != kind {
                 return Err(PvaError::Decode(format!(
-                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid} (pvxs serverget.cpp:421-436 protocol error)",
+                    "data-phase command {:?} does not match INIT kind {:?} for IOID {ioid}",
                     kind, o.kind
                 )));
             }
@@ -11010,8 +12421,7 @@ async fn handle_op(
                     let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
                     Some(src.try_read_flat_checked(checked, ctx).await)
                 };
-                let (got, turn) =
-                    read_in_turn(&tx_clone.tx.host, ioid, catch_handler_panic(read)).await;
+                let (got, turn) = read_in_turn(&tx_clone, ioid, catch_handler_panic(read)).await;
                 let got = match got {
                     Ok(None) => return None,
                     Ok(Some(Ok(v))) => Ok(v),
@@ -11110,7 +12520,7 @@ async fn handle_op(
                         })
                     };
                     let (got, turn) =
-                        read_in_turn(&tx_clone.tx.host, ioid, catch_handler_panic(read)).await;
+                        read_in_turn(&tx_clone, ioid, catch_handler_panic(read)).await;
                     let got = match got {
                         Ok(None) => return None,
                         Ok(Some(got)) => got,
@@ -11389,7 +12799,7 @@ async fn handle_op(
             // no longer trips).
             if is_destroy && let Some(op) = ch.remove_op(ioid) {
                 op.destroy();
-                all_ended(op.end_task().into_iter().collect()).await;
+                all_ended(op.end_task(OpEnd::end_unheard).into_iter().collect()).await;
             }
         }
         OpKind::Rpc => {
@@ -11577,7 +12987,7 @@ async fn reply_get_field(
         }
     }
     let buf = payload.seal(true, order, Command::GetField.code());
-    let _ = chan_tx.send(buf).await;
+    chan_tx.reply_out_of_turn(buf).await;
 }
 
 /// Refuse an INIT on `ch`; [`accept_init`] is the other answer one can get.
@@ -11596,11 +13006,22 @@ async fn refuse_init(
     status: Status,
     order: ByteOrder,
 ) -> PvaResult<()> {
-    if !ch.control.is_closed() {
-        let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
+    if let Some(buf) = refusal(ch, kind, ioid, subcmd, status, order) {
         chan_tx.send_in_turn(ioid, buf).await;
     }
     Ok(())
+}
+
+/// What [`refuse_init`] sends.
+fn refusal(
+    ch: &ChannelState,
+    kind: OpKind,
+    ioid: u32,
+    subcmd: u8,
+    status: Status,
+    order: ByteOrder,
+) -> Option<Vec<u8>> {
+    (!ch.control.is_closed()).then(|| build_op_error_frame(kind, ioid, subcmd, status, order))
 }
 
 /// Encode a single op error reply frame (`kind` command, `ioid`,
@@ -11630,9 +13051,7 @@ fn build_op_error_frame(
 /// sends operation diagnostics this way. The payload layout mirrors the
 /// client decoder `client_native::server_conn` (and is
 /// `ioid:u32 + mtype:u8 + message:string`); the client logs `Warning`
-/// (1) at `warn!` and `Fatal` (3) at `error!`. Used by the MONITOR INIT
-/// owner to surface [`MonitorOptionDiag`] negotiation diagnostics, and
-/// by [`flush_remote_log`] to surface source-layer ones.
+/// (1) at `warn!` and `Fatal` (3) at `error!`.
 fn build_message_frame(
     mut payload: FrameBuf,
     ioid: u32,
@@ -11646,28 +13065,28 @@ fn build_message_frame(
     payload.seal(true, order, Command::Message.code())
 }
 
-/// Drain a source's per-operation [`RemoteLog`](crate::server_native::source::RemoteLog) onto the wire as
-/// IOID-tagged `CMD_MESSAGE` frames — the Rust half of pvxs
-/// `RemoteLogger::logRemote()` (`serverconn.cpp:146-160`), which the
-/// pvxs IOC source layer uses for "present but unusable option"
-/// diagnostics (`ioc/groupsource.cpp:560`, `ioc/singlesource.cpp:129`,
-/// `ioc/iocsource.cpp:447`).
-///
-/// Called immediately after every `ChannelSource` INIT call and before that
-/// INIT's reply is enqueued, so a diagnostic always precedes the reply it
-/// qualifies — the order pvxs produces, where `logRemote` runs inside the
-/// source callback and the reply is sent when it returns. An EXEC's
-/// diagnostics are part of its reply ([`ExecReply::after`]).
-async fn flush_remote_log(
+/// Drain an op's [`RemoteLog`](crate::server_native::source::RemoteLog) into
+/// `reply` as IOID-tagged `CMD_MESSAGE` frames ahead of it: the Rust half of pvxs
+/// `RemoteLogger::logRemote()` (`serverconn.cpp:146-160`), which the pvxs IOC
+/// source layer uses for "present but unusable option" diagnostics
+/// (`ioc/groupsource.cpp:560`, `ioc/singlesource.cpp:129`,
+/// `ioc/iocsource.cpp:447`). pvxs logs inside the source callback and replies
+/// when it returns; in the reply's own entry nothing comes between them, and
+/// no diagnostic leaves without its reply.
+fn log_ahead(
+    reply: &mut Vec<u8>,
     log: &crate::server_native::source::RemoteLog,
     ioid: u32,
     order: ByteOrder,
-    tx: &ChannelTx,
 ) {
-    for frame in message_frames(log, ioid, order) {
-        if tx.send(frame).await.is_err() {
-            return;
-        }
+    let mut head = Vec::new();
+    for message in message_frames(log, ioid, order) {
+        head.extend_from_slice(&message);
+    }
+    if !head.is_empty() {
+        // In place: a copy would hold a large reply twice.
+        reply.reserve_exact(head.len());
+        reply.splice(0..0, head);
     }
 }
 
@@ -11706,9 +13125,7 @@ fn message_frames(
 ///
 /// `MonitorQueue::push` gates on this same computation, so an admitted post
 /// can never frame an empty changed-bitset.
-/// [`read_changed_bitset`] for a [`crate::server_native::ReadMarks`]. Bits
-/// numbered against this channel's descriptor are framed as they are; bits
-/// numbered against another descriptor are resolved through field names.
+/// [`read_changed_bitset`] for a [`crate::server_native::ReadMarks`].
 fn source_read_changed_bitset(
     intro: &FieldDesc,
     mask: &BitSet,
@@ -11716,14 +13133,9 @@ fn source_read_changed_bitset(
 ) -> BitSet {
     use crate::server_native::ReadMarks;
     match marked {
-        Some(ReadMarks::Bits { desc, bits })
-            if std::ptr::eq(&**desc, intro) || **desc == *intro =>
-        {
-            crate::pvdata::encode::marked_bits_wire_changed_bitset(intro, bits, mask)
-        }
         Some(ReadMarks::Bits { desc, bits }) => {
-            let paths = crate::pvdata::encode::changed_bitset_paths(desc, bits);
-            read_changed_bitset(intro, mask, Some(&paths))
+            let bits = Renumber::between(desc, intro).apply(bits);
+            marked_bits_wire_changed_bitset(intro, &bits, mask)
         }
         Some(ReadMarks::Paths(paths)) => read_changed_bitset(intro, mask, Some(paths)),
         None => read_changed_bitset(intro, mask, None),
@@ -12046,18 +13458,14 @@ fn test_srv_tx(depth: usize) -> (SrvTx, TestRx) {
 /// frames then queue behind it.
 #[cfg(test)]
 struct TestRx {
-    rx: tokio::sync::mpsc::Receiver<Outbound>,
-    adopt: tokio::sync::mpsc::UnboundedSender<HostedSubscriber>,
+    rx: mpsc::Receiver<Outbound>,
+    adopt: mpsc::UnboundedSender<HostedSubscriber>,
 }
 
 #[cfg(test)]
 impl TestRx {
-    fn new(
-        rx: tokio::sync::mpsc::Receiver<Outbound>,
-        subscribers: SubscriberSet,
-        tx: &SrvTx,
-    ) -> Self {
-        let (adopt, adopted) = tokio::sync::mpsc::unbounded_channel();
+    fn new(rx: mpsc::Receiver<Outbound>, subscribers: SubscriberSet, tx: &SrvTx) -> Self {
+        let (adopt, adopted) = mpsc::unbounded_channel();
         let out = tx.rx_sender().expect("the writer's handle").downgrade();
         crate::test_reactor().spawn(subscribers.run(adopted, out));
         Self { rx, adopt }
@@ -12084,7 +13492,7 @@ impl TestRx {
         Some(self.take(item))
     }
 
-    fn try_recv(&mut self) -> Result<Vec<u8>, tokio::sync::mpsc::error::TryRecvError> {
+    fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
         let item = self.rx.try_recv()?;
         Ok(self.take(item))
     }
@@ -12495,6 +13903,61 @@ mod tests {
         );
     }
 
+    /// A source may post under two types: a bit is a member of its own.
+    #[test]
+    fn the_same_bit_of_two_types_marks_two_members() {
+        let desc = |names: [&str; 2]| {
+            let int = FieldDesc::Scalar(ScalarType::Int);
+            Arc::new(FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: names
+                    .map(|name| (name.to_string(), int.clone()))
+                    .to_vec()
+                    .into(),
+            })
+        };
+        let (intro, turned) = (desc(["a", "b"]), desc(["b", "a"]));
+        let mut request = RequestMask::new(intro.clone(), Arc::new(BitSet::all_set(3)));
+        let mut bits = BitSet::new();
+        bits.set(1);
+        let bits = Arc::new(bits);
+        for (desc, member) in [(&intro, 1), (&turned, 2), (&intro, 1)] {
+            let value = PvField::Scalar(ScalarValue::Int(0));
+            let mut update = crate::server_native::MonitorUpdate::from(value);
+            update.marked = Some(crate::server_native::Marks::Bits {
+                desc: desc.clone(),
+                bits: bits.clone(),
+            });
+            let changed = request.wire_changed(&update);
+            assert_eq!(changed.iter().collect::<Vec<_>>(), [member]);
+        }
+    }
+
+    /// What stayed back has had its wait: the reply the next one stands behind
+    /// is not its own.
+    #[test]
+    fn an_update_that_stayed_back_stands_behind_no_reply() {
+        let intro = Arc::new(FieldDesc::Scalar(ScalarType::Int));
+        let mask = Arc::new(BitSet::all_set(1));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(intro, mask),
+            OpQueue::new(4, None, Arc::default()),
+        );
+        let mut raw = RawMonitorQueue {
+            first: true,
+            queue: OpQueue::new(4, None, Arc::default()),
+            back: None,
+        };
+        for tag in 1..=2 {
+            assert!(q.push(PvField::Scalar(ScalarValue::Int(tag)).into()));
+            raw.push(pvx61_raw_event(tag, ByteOrder::Little));
+        }
+        assert!(q.front_behind().is_some() && raw.front_behind().is_some());
+        (q.back, raw.back) = (q.pop(), raw.pop());
+        assert_eq!((q.front_behind(), raw.front_behind()), (None, None));
+        assert_eq!((q.len(), raw.len()), (2, 2));
+    }
+
     /// R14-31 — the enqueue gate and the wire changed-bitset must be ONE
     /// computation. pvxs's `testmask` (`pvrequest.cpp:73-92`) scans
     /// `store[idx].valid && mask[idx]`, and only leaves ever carry `valid`,
@@ -12703,6 +14166,45 @@ mod tests {
             let h = PvaHeader::decode(&mut std::io::Cursor::new(&second[..])).expect("a header");
             assert_eq!(h.payload_length as usize, second.len() - PvaHeader::SIZE);
         }
+    }
+
+    /// Bits of one type and set are resolved once per op, also where the op
+    /// serves another type; a set of the same bits of another type is not them.
+    #[test]
+    fn a_shared_bit_set_is_resolved_once_per_op() {
+        use crate::server_native::Marks;
+        let int = FieldDesc::Scalar(ScalarType::Int);
+        let of = |names: [&str; 2]| {
+            Arc::new(FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: names.map(|n| (n.to_string(), int.clone())).to_vec().into(),
+            })
+        };
+        let (intro, turned) = (of(["a", "b"]), of(["b", "a"]));
+        let mut one = BitSet::new();
+        one.set(1);
+        let (one, again) = (Arc::new(one.clone()), Arc::new(one));
+        let mut q = MonitorQueue::new(
+            RequestMask::new(intro.clone(), Arc::new(BitSet::all_set(3))),
+            OpQueue::new(8, None, Arc::default()),
+        );
+        let posts = [&intro, &intro, &turned, &turned, &intro];
+        let framed: Vec<_> = (posts.iter().zip([&one, &again, &one, &again, &one]))
+            .map(|(&desc, bits)| {
+                let mut update =
+                    crate::server_native::MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(0)));
+                update.marked = Some(Marks::Bits {
+                    desc: desc.clone(),
+                    bits: bits.clone(),
+                });
+                assert!(q.push(update));
+                q.pop().expect("taken").changed
+            })
+            .collect();
+        let bits: Vec<Vec<usize>> = framed.iter().map(|f| f.iter().collect()).collect();
+        assert_eq!(bits, [[1], [1], [2], [2], [1]]);
+        assert!(Arc::ptr_eq(&framed[0], &framed[1]) && Arc::ptr_eq(&framed[0], &framed[4]));
+        assert!(Arc::ptr_eq(&framed[2], &framed[3]));
     }
 
     /// A mark set a source shares across posts is resolved against the
@@ -14498,10 +16000,11 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
 
-        // The FIRST frame on the wire is the diagnostic CMD_MESSAGE,
-        // emitted before the INIT reply (pvxs `logRemote` precedes the
-        // subscribe/reply).
-        let frame = rx.recv().await.expect("a diagnostic CMD_MESSAGE frame");
+        // The FIRST frame on the wire is the diagnostic CMD_MESSAGE, in one entry
+        // with the INIT reply (pvxs `logRemote` precedes the subscribe/reply).
+        let entry = rx.recv().await.expect("the INIT's entry");
+        let message = PvaHeader::decode(&mut std::io::Cursor::new(&entry[..])).unwrap();
+        let (frame, reply) = entry.split_at(PvaHeader::SIZE + message.payload_length as usize);
         assert_eq!(
             frame[3],
             Command::Message.code(),
@@ -14520,8 +16023,6 @@ mod tests {
             frame.windows(needle.len()).any(|w| w == needle),
             "message names the pipeline option"
         );
-        // The INIT reply follows the diagnostic.
-        let reply = rx.recv().await.expect("INIT reply");
         assert_eq!(
             reply[3],
             Command::Monitor.code(),
@@ -18585,7 +20086,7 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
-        let claims = Claims::new(source);
+        let claims = Arc::new(Claims::new(source));
         // Plaintext TCP server: tls = None, so `protocol` == "tcp", while
         // the SEARCH below advertises only "tls".
         let config = PvaServerConfig::default();
@@ -18594,17 +20095,17 @@ mod tests {
             "this regression targets the tcp circuit"
         );
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let searches = CircuitSearches::new(claims, peer);
 
         // --- (a) no MustReply: the real match alone must produce a reply. ---
         let body = build_search_body(order, 7, 0x00, &["tls"], &[(42, "MY:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -18629,11 +20130,10 @@ mod tests {
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -18669,19 +20169,19 @@ mod tests {
         let shared = SharedSource::new();
         shared.add("MY:PV", SharedPV::new());
         let source: DynSource = Arc::new(shared);
-        let claims = Claims::new(source);
+        let claims = Arc::new(Claims::new(source));
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let searches = CircuitSearches::new(claims, peer);
 
         let body = build_search_body(order, 11, 0x00, &["tls"], &[(50, "OTHER:PV")]);
         let frame = synth_frame(Command::Search, order, body);
         let (tx, mut rx) = test_srv_tx(8);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -18702,9 +20202,10 @@ mod tests {
 
         let order = ByteOrder::Little;
         let source = Arc::new(HeldSource::default());
-        let claims = Claims::new(source.clone());
+        let claims = Arc::new(Claims::new(source.clone()));
         let config = PvaServerConfig::default();
         let peer: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let searches = CircuitSearches::new(claims, peer);
         let (tx, mut rx) = test_srv_tx(8);
         let search = |cids: &[(u32, &str)]| {
             synth_frame(
@@ -18721,11 +20222,10 @@ mod tests {
 
         let frame = search(&[(50, "HOLD:X"), (51, "A")]);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -18736,11 +20236,10 @@ mod tests {
         source.release.send_replace(true);
         let frame = search(&[(50, "HOLD:X")]);
         handle_tcp_search(
-            &claims,
+            &searches,
             &frame,
             &tx,
             &config,
-            peer,
             5075,
             &crate::test_reactor(),
         )
@@ -18748,6 +20247,160 @@ mod tests {
         .unwrap();
         assert_eq!(claimed(), Some(vec![50]));
         assert_eq!(source.asks(b"HOLD:X"), 2);
+    }
+
+    /// The CIDs of a SEARCH stand for its names while its answer waits for
+    /// room, so what they stood for before is not answered then.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_waiting_to_answer_has_ended_the_earlier_questions() {
+        let source = Arc::new(crate::server_native::search::held::HeldSource::default());
+        let claims = Arc::new(Claims::new(source.clone()));
+        let searches = CircuitSearches::new(claims, "127.0.0.1:34567".parse().unwrap());
+        let config = PvaServerConfig::default();
+        let reactor = crate::test_reactor();
+        let (tx, mut rx) = test_srv_tx(1);
+        let search = |names| {
+            let body = build_search_body(ByteOrder::Little, 3, 0x00, &["tcp"], names);
+            synth_frame(Command::Search, ByteOrder::Little, body)
+        };
+
+        let frame = search(&[(1, "A"), (2, "LATER:X")]);
+        let first = handle_tcp_search(&searches, &frame, &tx, &config, 5075, &reactor);
+        first.await.unwrap();
+        assert_eq!(searches.kept.len(), 1);
+        rx.try_recv().expect("the answer for A");
+        let _room = tx
+            .host
+            .from_loop
+            .acquire_now(usize::MAX)
+            .expect("no reply waits");
+
+        source.looked_up(&["LATER:NOT_HERE"], false);
+        let frame = search(&[(1, "A"), (2, "LATER:NOT_HERE")]);
+        let second = handle_tcp_search(&searches, &frame, &tx, &config, 5075, &reactor);
+        let mut second = std::pin::pin!(second);
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(searches.kept.len(), 0);
+    }
+
+    /// A circuit over [`handle_connection_io`], and the claims it asks.
+    struct Circuit {
+        source: Arc<crate::server_native::search::held::HeldSource>,
+        claims: Arc<Claims>,
+        client: tokio::io::DuplexStream,
+        rx: FrameRx,
+        conn: epics_base_rs::runtime::task::TaskHandle<PvaResult<()>>,
+    }
+
+    impl Circuit {
+        fn open() -> Self {
+            let source = Arc::new(crate::server_native::search::held::HeldSource::default());
+            let claims = Arc::new(Claims::new(source.clone()));
+            let init = ConnInit {
+                peer_entry: crate::server_native::peers::PeerEntry::new(false),
+                x509_identity: None,
+                channel_invalidator: ChannelInvalidator::new(),
+                tx_limit: TxLimit::without_socket(),
+                writer_reactor: crate::test_reactor(),
+                liveness_clock: LivenessClock::System,
+                tcp_port: 5075,
+                claims: claims.clone(),
+            };
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let (reader, writer) = tokio::io::split(server);
+            let conn = crate::test_reactor().spawn(handle_connection_io(
+                crate::test_reactor(),
+                source.clone(),
+                Box::new(reader),
+                Box::new(writer),
+                "127.0.0.1:34567".parse().unwrap(),
+                PvaServerConfig::default(),
+                init,
+            ));
+            Self {
+                source,
+                claims,
+                client,
+                rx: FrameRx::new(PeerRole::Client, None),
+                conn,
+            }
+        }
+
+        async fn send(&mut self, command: Command, payload: Vec<u8>) {
+            use tokio::io::AsyncWriteExt;
+            let frame = synth_frame(command, ByteOrder::Little, payload);
+            let mut raw = Vec::new();
+            frame.header.write_into(&mut raw);
+            raw.extend_from_slice(&frame.payload);
+            self.client.write_all(&raw).await.unwrap();
+        }
+
+        async fn search(&mut self, names: &[(u32, &str)]) {
+            let body = build_search_body(ByteOrder::Little, 3, 0x00, &["tcp"], names);
+            self.send(Command::Search, body).await;
+        }
+
+        /// The next answer to a SEARCH or an ECHO, as the CIDs or none.
+        async fn next(&mut self) -> Option<Vec<u32>> {
+            loop {
+                while let Some(frame) = self.rx.next_frame().unwrap() {
+                    if frame.header.flags.is_control() {
+                        continue;
+                    }
+                    match Command::from_code(frame.header.command) {
+                        Some(Command::Echo) => return None,
+                        Some(Command::SearchResponse) => {
+                            let response = crate::decode::decode_search_response(&frame);
+                            return Some(response.unwrap().cids);
+                        }
+                        _ => {}
+                    }
+                }
+                let read = self.rx.read_from(&mut self.client);
+                let read =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, read).await;
+                read.expect("no answer came").unwrap().expect("open");
+            }
+        }
+
+        async fn room_is_whole(&self) {
+            self.claims.room.is_whole().await;
+        }
+    }
+
+    /// A name its source finds later is answered on the circuit that asked,
+    /// which goes on being served until then.
+    #[epics_macros_rs::epics_test]
+    async fn a_circuit_is_answered_when_the_name_is_found() {
+        let mut circuit = Circuit::open();
+        circuit.search(&[(50, "LATER:X"), (51, "A")]).await;
+        assert_eq!(circuit.next().await, Some(vec![51]));
+        circuit.send(Command::Echo, Vec::new()).await;
+        assert_eq!(circuit.next().await, None);
+        circuit.source.looked_up(&["LATER:X"], true);
+        assert_eq!(circuit.next().await, Some(vec![50]));
+        circuit.room_is_whole().await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuit_leaves_no_question() {
+        let mut circuit = Circuit::open();
+        circuit.search(&[(50, "LATER:X"), (51, "A")]).await;
+        assert_eq!(circuit.next().await, Some(vec![51]));
+        let room = super::super::search_room::PLACES;
+        assert_eq!(circuit.claims.room.free(), room - 1);
+        drop(std::mem::replace(
+            &mut circuit.client,
+            tokio::io::duplex(1).0,
+        ));
+        let ended =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, &mut circuit.conn)
+                .await;
+        let ended = ended.expect("the circuit ends").unwrap();
+        assert!(ended.is_err(), "the client closed it");
+        circuit.source.looked_up(&["LATER:X"], true);
+        circuit.room_is_whole().await;
+        assert_eq!(circuit.source.asks(b"LATER:X"), 1);
     }
 
     #[test]
@@ -19071,7 +20724,7 @@ mod tests {
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::CancelRequest, order, payload);
-        handle_cancel_request(&frame, &mut channels, &ReplyLine::default())
+        handle_cancel_request(&frame, &mut channels, &HostQueue::new(1, 1))
             .await
             .expect("well-formed CancelRequest");
 
@@ -19190,7 +20843,7 @@ mod tests {
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::CancelRequest, order, payload);
-        handle_cancel_request(&frame, &mut channels, &ReplyLine::default())
+        handle_cancel_request(&frame, &mut channels, &HostQueue::new(1, 1))
             .await
             .expect("well-formed CancelRequest");
 
@@ -19223,7 +20876,7 @@ mod tests {
             begin_exec(
                 &mut channels.get_mut(&sid).unwrap(),
                 ioid,
-                &Default::default()
+                &HostQueue::new(1, 1).replies
             )
             .is_some(),
             "a second EXEC must be accepted after cancel (pvxs serverget.cpp:511-514)"
@@ -19289,7 +20942,7 @@ mod tests {
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::CancelRequest, order, payload);
-        handle_cancel_request(&frame, &mut channels, &ReplyLine::default())
+        handle_cancel_request(&frame, &mut channels, &HostQueue::new(1, 1))
             .await
             .expect("well-formed CancelRequest");
 
@@ -19330,7 +20983,7 @@ mod tests {
         let exec_id = begin_exec(
             &mut channels.get_mut(&sid).unwrap(),
             ioid,
-            &Default::default(),
+            &HostQueue::new(1, 1).replies,
         )
         .expect("a non-last EXEC is accepted after cancel");
 
@@ -20354,7 +22007,7 @@ mod tests {
         });
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
-        let (cc_tx, mut cc_rx) = tokio::sync::mpsc::channel::<CreateChannelCompletion>(8);
+        let (cc_tx, mut cc_rx) = mpsc::channel::<CreateChannelCompletion>(8);
         let mut channels = ChannelTable::new();
 
         // CREATE_CHANNEL for "dut", dispatched while the connection identity
@@ -20367,7 +22020,7 @@ mod tests {
         let frame = synth_frame(Command::CreateChannel, order, payload);
 
         let alice = cred_ca("alice");
-        let (cc_req_tx, cc_req_rx) = tokio::sync::mpsc::channel::<CreateChannelRequest>(8);
+        let (cc_req_tx, cc_req_rx) = mpsc::channel::<CreateChannelRequest>(8);
         let _resolvers = spawn_create_channel_resolvers(
             &crate::test_reactor(),
             source.clone(),
@@ -24063,12 +25716,12 @@ mod tests {
             tx.send_in_turn(AnswersOf::Op(1), next).await;
         } else {
             let monitors = op.end_monitor().into_iter().collect();
-            tx.send_behind(&crate::test_reactor(), monitors, 1, next)
-                .await;
+            let tx = tx.clone();
+            crate::test_reactor().spawn(async move { tx.send_behind(monitors, 1, next).await });
         }
         drop(op);
         let mut wire = pass(&mut queues).await;
-        host.written(unwritten);
+        host.give_room(unwritten);
         while wire.last().is_none_or(|last| last[0] != 0xEE) {
             wire.extend(pass(&mut queues).await);
             epics_base_rs::runtime::task::yield_now().await;
@@ -25383,7 +27036,7 @@ mod tests {
         payload.put_u32(2, order);
         payload.put_u32(ioid, order);
         let frame = synth_frame(Command::DestroyRequest, order, payload);
-        handle_destroy_request(&frame, &mut channels, &ReplyLine::default())
+        handle_destroy_request(&frame, &mut channels, &HostQueue::new(1, 1))
             .await
             .expect("DESTROY_REQUEST ok");
 
@@ -25773,7 +27426,7 @@ mod tests {
             &mut Unread {
                 reader: &mut open,
                 rx: &mut FrameRx::new(PeerRole::Server, None),
-                last_rx: &LastRx::new(Default::default()),
+                last_rx: &LastRx::unheard(),
             },
         )
         .await
@@ -25806,7 +27459,7 @@ mod tests {
             &mut Unread {
                 reader: &mut open,
                 rx: &mut FrameRx::new(PeerRole::Server, None),
-                last_rx: &LastRx::new(Default::default()),
+                last_rx: &LastRx::unheard(),
             },
         )
         .await
@@ -25923,7 +27576,7 @@ mod tests {
             &mut Unread {
                 reader: &mut open,
                 rx: &mut FrameRx::new(PeerRole::Server, None),
-                last_rx: &LastRx::new(Default::default()),
+                last_rx: &LastRx::unheard(),
             },
         )
         .await
@@ -25950,7 +27603,7 @@ mod tests {
             &mut Unread {
                 reader: &mut open,
                 rx: &mut FrameRx::new(PeerRole::Server, None),
-                last_rx: &LastRx::new(Default::default()),
+                last_rx: &LastRx::unheard(),
             },
         )
         .await
@@ -26026,24 +27679,21 @@ mod put_answer_line_tests {
     fn next(line: &ReplyLine) -> Option<u8> {
         let (_, due) = line.waiting.lock().due.pop_front()?;
         match due {
-            Due::Answer(answer) => {
-                let id = answer.ioid as u8;
-                line.take(answer);
-                Some(id)
-            }
+            Due::Answer(laid) => laid.answer().map(|answer| answer.ioid as u8),
             Due::Events(_) => None,
         }
     }
 
     #[test]
     fn an_answer_behind_its_updates_keeps_the_later_ones_behind_it() {
-        let line = ReplyLine::default();
-        let first = line.join(answer(1, 1), false).unwrap();
-        line.join(answer(1, 2), true);
-        assert_eq!(next(&line), None);
-        line.updates_delivered(first);
+        let host = HostQueue::new(1, 1);
+        let line = &host.replies;
+        let first = host.join(answer(1, 1), false).unwrap();
+        host.join(answer(1, 2), true);
+        assert_eq!(next(line), None);
+        host.updates_delivered(first);
         assert_eq!(
-            [next(&line), next(&line), next(&line)],
+            [next(line), next(line), next(line)],
             [Some(1), Some(2), None]
         );
     }
@@ -26060,13 +27710,13 @@ mod put_answer_line_tests {
             let host = Arc::new(HostQueue::new(1, 1));
             let line = &host.replies;
             let keys = [(1, 1), (2, 2), (1, 3)]
-                .map(|(sid, ioid)| line.join(answer(sid, ioid), false).unwrap());
+                .map(|(sid, ioid)| host.join(answer(sid, ioid), false).unwrap());
             let turn = ReplyTurn::take(&host, of);
             assert!(turn.has_come());
             let left: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
             assert_eq!(left, ahead);
             drop(turn);
-            keys.into_iter().for_each(|key| line.updates_delivered(key));
+            keys.into_iter().for_each(|key| host.updates_delivered(key));
             let rest: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
             let kept: Vec<u8> = (1..=3).filter(|id| !ahead.contains(id)).collect();
             assert_eq!(rest, kept);
@@ -26078,30 +27728,34 @@ mod put_answer_line_tests {
     fn an_op_that_ends_takes_back_what_has_not_left() {
         let host = Arc::new(HostQueue::new(1, 1));
         let line = &host.replies;
-        let first = line.join(answer(1, 1), true).unwrap();
-        line.updates_delivered(first);
+        let first = host.join(answer(1, 1), true).unwrap();
+        host.updates_delivered(first);
         let turn = ReplyTurn::take(&host, AnswersOf::Op(9));
-        line.join(answer(1, 1), true);
-        line.join(answer(1, 2), true);
-        let waits = line.join(answer(1, 1), false).unwrap();
-        line.take_back(1);
-        assert_eq!(line.held.load(Ordering::Relaxed), 2 * answer(1, 1).held());
-        line.updates_delivered(waits);
+        host.join(answer(1, 1), true);
+        host.join(answer(1, 2), true);
+        let waits = host.join(answer(1, 1), false).unwrap();
+        host.take_back(1);
+        assert_eq!(
+            line.held.sum.load(Ordering::Relaxed),
+            2 * answer(1, 1).held()
+        );
+        host.updates_delivered(waits);
         drop(turn);
         let left: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
         assert_eq!(left, [1, 2]);
-        assert_eq!(line.held.load(Ordering::Relaxed), 0);
+        assert_eq!(line.held.sum.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn a_closed_line_takes_no_answer() {
-        let line = ReplyLine::default();
-        let first = line.join(answer(1, 1), false).unwrap();
-        line.join(answer(1, 2), true);
-        line.close();
-        assert_eq!(line.join(answer(1, 3), true), None);
-        line.updates_delivered(first);
-        assert_eq!(next(&line), None);
+        let host = HostQueue::new(1, 1);
+        let line = &host.replies;
+        let first = host.join(answer(1, 1), false).unwrap();
+        host.join(answer(1, 2), true);
+        host.close();
+        assert_eq!(host.join(answer(1, 3), true), None);
+        host.updates_delivered(first);
+        assert_eq!(next(line), None);
     }
 
     /// The bound: an op has another answer in a full line only with none there.
@@ -26110,11 +27764,11 @@ mod put_answer_line_tests {
         let limit = 2 * answer(1, 1).held();
         let host = HostQueue::new(1, limit);
         let line = &host.replies;
-        let key = line.join(answer(1, 1), false).unwrap();
+        let key = host.join(answer(1, 1), false).unwrap();
         assert!(line.make_room(1), "a line that is not full");
-        line.join(answer(1, 2), true);
+        host.join(answer(1, 2), true);
         assert_eq!([1, 2, 3].map(|op| line.make_room(op)), [false, false, true]);
-        line.updates_delivered(key);
+        host.updates_delivered(key);
         assert!(!line.make_room(1), "on its way");
         assert_eq!(next(line), Some(1));
         assert!(line.make_room(2), "room again");
@@ -26128,19 +27782,22 @@ mod put_answer_line_tests {
         let host = HostQueue::new(1, limit);
         let line = &host.replies;
         for id in [1, 2] {
-            line.join(answer(1, id), true);
+            host.join(answer(1, id), true);
         }
-        line.take_back(1);
+        host.take_back(1);
         assert!(line.make_room(1));
-        assert_eq!(line.held.load(Ordering::Relaxed), 2 * answer(1, 1).held());
+        assert_eq!(
+            line.held.sum.load(Ordering::Relaxed),
+            2 * answer(1, 1).held()
+        );
         for _ in 0..3 {
-            line.join(answer(1, 1), true);
-            line.take_back(1);
+            host.join(answer(1, 1), true);
+            host.take_back(1);
             assert!(line.make_room(1));
         }
         let left: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
         assert_eq!(left, [2]);
-        assert_eq!(line.held.load(Ordering::Relaxed), 0);
+        assert_eq!(line.held.sum.load(Ordering::Relaxed), 0);
     }
 
     /// The last request of an op may leave its answer in line when the next op
@@ -26149,53 +27806,54 @@ mod put_answer_line_tests {
     fn an_op_has_no_part_in_the_answers_of_the_last_with_its_ioid() {
         let host = HostQueue::new(1, 1);
         let line = &host.replies;
-        line.join(answer(1, 1), true);
+        host.join(answer(1, 1), true);
         assert!(line.make_room(2));
-        line.take_back(2);
+        host.take_back(2);
         assert!(line.make_room(2));
         assert!(!line.make_room(1), "still waited for");
-        line.take_back(1);
+        host.take_back(1);
         assert!(line.make_room(1));
         assert_eq!(next(line), None);
+    }
+
+    /// The result of an RPC, which lets its hold of `values` go as it is encoded.
+    pub(super) fn rpc_body(values: &Arc<[f64]>, ioid: u32) -> AnswerBody {
+        use crate::pvdata::{ScalarType, TypedScalarArray};
+        let array = TypedScalarArray::Double(values.clone().into());
+        let desc = FieldDesc::ScalarArray(ScalarType::Double);
+        let value = RpcReply::Value(desc, PvField::ScalarArrayTyped(array));
+        AnswerBody::Rpc(Box::new(RpcAnswer {
+            result: Ok(value),
+            log: Default::default(),
+            ioid,
+            subcmd: 0,
+            order: ByteOrder::Little,
+            stat: crate::server_native::peers::ChannelStat::new(String::new()),
+            held: 32,
+        }))
     }
 
     /// A slow source or a put that waits for its updates keeps the line past
     /// the connection.
     #[test]
     fn a_line_whose_writer_is_gone_keeps_no_answer() {
-        use crate::pvdata::{ScalarType, TypedScalarArray};
         let host = Arc::new(HostQueue::new(1, 1));
-        let line = &host.replies;
         let values: Arc<[f64]> = Arc::new([0.0; 4]);
-        let rpc = |ioid| {
-            let array = TypedScalarArray::Double(values.clone().into());
-            let desc = FieldDesc::ScalarArray(ScalarType::Double);
-            let value = RpcReply::Value(desc, PvField::ScalarArrayTyped(array));
-            let body = AnswerBody::Rpc(Box::new(RpcAnswer {
-                result: Ok(value),
-                log: Default::default(),
-                ioid,
-                subcmd: 0,
-                order: ByteOrder::Little,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
-                held: 32,
-            }));
-            Answer {
-                body,
-                ..answer(1, ioid)
-            }
+        let rpc = |ioid| Answer {
+            body: rpc_body(&values, ioid),
+            ..answer(1, ioid)
         };
         let writer = AnswerIntake { host: host.clone() };
-        line.join(rpc(1), true);
+        host.join(rpc(1), true);
         let read = ReplyTurn::take(&host, AnswersOf::Op(9));
-        line.join(rpc(2), true);
-        let waits = line.join(rpc(3), false).unwrap();
+        host.join(rpc(2), true);
+        let waits = host.join(rpc(3), false).unwrap();
         assert_eq!(Arc::strong_count(&values), 4);
         drop(writer);
         assert_eq!(Arc::strong_count(&values), 1);
-        line.updates_delivered(waits);
+        host.updates_delivered(waits);
         drop(read);
-        assert_eq!(line.join(rpc(4), true), None);
+        assert_eq!(host.join(rpc(4), true), None);
         assert_eq!(Arc::strong_count(&values), 1);
     }
 
@@ -26205,10 +27863,10 @@ mod put_answer_line_tests {
     async fn a_destroy_of_an_ended_op_gives_up_no_answer() {
         let host = HostQueue::new(1, 1);
         let line = &host.replies;
-        line.join(answer(1, 1), true);
+        host.join(answer(1, 1), true);
         let destroy = crate::codec::PvaCodec::new().build_destroy_request(1, 1);
         let (frame, _) = crate::decode::try_parse_frame(&destroy).unwrap().unwrap();
-        handle_destroy_request(&frame, &mut ChannelTable::new(), line)
+        handle_destroy_request(&frame, &mut ChannelTable::new(), &host)
             .await
             .unwrap();
         assert!(line.make_room(2));
@@ -26221,6 +27879,7 @@ mod reply_order_tests {
     //! The answers of one connection go on the wire in the order they were
     //! given, however full its writer queue is, and an event popped after a
     //! read began goes behind that read's reply.
+    use super::super::generated_orders::Dice;
     use super::*;
     use std::task::{Context, Wake, Waker};
 
@@ -26231,6 +27890,13 @@ mod reply_order_tests {
 
     fn body(id: u16) -> AnswerBody {
         AnswerBody::Encoded(ExecReply::done(frame(id)))
+    }
+
+    /// Answer `id` in a frame of `len` bytes.
+    fn long(id: u16, len: usize) -> Vec<u8> {
+        let mut long = vec![0; len];
+        long[PvaHeader::SIZE..][..2].copy_from_slice(&frame(id));
+        long
     }
 
     struct Wire {
@@ -26260,6 +27926,22 @@ mod reply_order_tests {
             wire
         }
 
+        /// While this lives no read's reply is laid in the line: each waits with
+        /// its task.
+        fn fill_line(&self) -> LineBytes {
+            let line = &self.tx.tx.host.replies;
+            line.held.sum.fetch_add(line.held.limit, Ordering::Relaxed);
+            LineBytes {
+                held: line.held.clone(),
+                bytes: line.held.limit,
+            }
+        }
+
+        /// The bytes of the answers given and not written.
+        fn held(&self) -> usize {
+            self.tx.tx.host.replies.held.sum.load(Ordering::Relaxed)
+        }
+
         fn guard(&self, id: u16) -> ExecFinishGuard {
             let fin = ExecFinished {
                 sid: 1,
@@ -26271,11 +27953,18 @@ mod reply_order_tests {
             ExecFinishGuard::new(self.fin_tx.clone(), fin)
         }
 
-        /// A GET, readback or RPC whose source answers once it has `lock`.
+        /// A GET or readback whose source answers once it has `lock`.
         fn get_behind(&self, id: u16, lock: Arc<tokio::sync::Mutex<()>>) -> ExecRun {
+            self.get_from(id, lock.lock_owned())
+        }
+
+        fn get_from<R>(&self, id: u16, read: R) -> ExecRun
+        where
+            R: Future<Output: Send> + Send + 'static,
+        {
             let (guard, tx) = (self.guard(id), self.tx.clone());
             poll_inline_or_spawn(&crate::test_reactor(), async move {
-                let (_, turn) = read_in_turn(&tx.tx.host, id.into(), lock.lock()).await;
+                let (_, turn) = read_in_turn(&tx, id.into(), read).await;
                 guard
                     .reply(&tx, turn, move |_| ExecReply::done(frame(id)))
                     .await
@@ -26300,7 +27989,7 @@ mod reply_order_tests {
 
         /// A GET or readback begins to read.
         fn read(&self) -> ReplyTurn {
-            ReplyTurn::take(&self.tx.tx.host, AnswersOf::Op(0))
+            ReplyTurn::take_to_read(&self.tx.tx.host, 0)
         }
 
         fn reply(&self, turn: ReplyTurn, id: u16) -> ExecRun {
@@ -26325,24 +28014,49 @@ mod reply_order_tests {
             reply.answer.here(AnswerBody::Encoded(encoded))
         }
 
+        /// What the client's CANCEL of the op `id` does; the answers written
+        /// meanwhile.
+        async fn cancel(&mut self, id: u16, run: ExecRun) -> Vec<u16> {
+            let mut got = Vec::new();
+            if let ExecRun::Promoted(end) = &run {
+                let mut ended = std::pin::pin!(all_ended(vec![end.end_unheard()]));
+                while polled(ended.as_mut()).is_pending() {
+                    got.extend(self.written_now().await);
+                    epics_base_rs::runtime::task::yield_now().await;
+                }
+            }
+            self.tx.tx.host.take_back(id.into());
+            got
+        }
+
         /// How many replies wait in line.
         fn waiting(&self) -> usize {
             let line = self.tx.tx.host.replies.waiting.lock();
             line.turns.len() + line.numbered.len() + line.answers.len()
         }
 
+        /// As the writer does first, once a write is over.
+        fn give_room(&mut self) {
+            let written = std::mem::take(&mut self.queues.batched);
+            self.tx.tx.host.give_room(written);
+        }
+
+        /// Wait as the writer does, which has asked for `seated` before.
+        async fn next(&mut self, seated: Option<usize>) -> Option<Outbound> {
+            tokio::select! {
+                biased;
+                entry = self.queues.rx.recv() => entry,
+                _ = self.queues.subscribers.drive() => None,
+                _ = self.queues.answers.ready(seated) => None,
+            }
+        }
+
         /// The next `n` answers the writer writes.
         async fn written(&mut self, n: usize) -> Vec<u16> {
             let mut ids = Vec::new();
             while ids.len() < n {
-                let subscribers = &mut self.queues.subscribers;
-                let (seated, waits) = (subscribers.seated(), subscribers.waits);
-                let first = tokio::select! {
-                    biased;
-                    entry = self.queues.rx.recv() => entry,
-                    _ = subscribers.drive(), if !waits => None,
-                    _ = self.queues.answers.ready(seated) => None,
-                };
+                let seated = self.queues.subscribers.takes_answers();
+                let first = self.next(seated).await;
                 let mut batch = self.batch(first).await;
                 while !batch.is_empty() {
                     ids.extend(batch);
@@ -26356,15 +28070,20 @@ mod reply_order_tests {
         async fn written_now(&mut self) -> Vec<u16> {
             let mut ids = Vec::new();
             loop {
-                if !self.queues.subscribers.waits {
-                    self.queues.subscribers.take_turns().await;
-                }
-                let batch = self.batch(None).await;
+                let batch = self.one().await;
                 if batch.is_empty() {
                     return ids;
                 }
                 ids.extend(batch);
             }
+        }
+
+        /// One write of what the monitors have after one turn.
+        async fn one(&mut self) -> Vec<u16> {
+            self.queues.subscribers.take_turns().await;
+            let ids = self.batch(None).await;
+            self.give_room();
+            ids
         }
 
         async fn batch(&mut self, first: Option<Outbound>) -> Vec<u16> {
@@ -26375,20 +28094,50 @@ mod reply_order_tests {
 
         /// A monitor, whose INIT reply `id` is written, and the way to post to
         /// it.
-        async fn monitor(&mut self, id: u16) -> (OpEnd, mpsc::UnboundedSender<u16>) {
+        async fn monitor(&mut self, id: u16) -> (OpEnd, Post) {
             let monitor = self.unseated(id).await;
             assert_eq!(self.written_now().await, [id]);
             monitor
         }
 
         /// [`Self::monitor`], its INIT reply still in `rx`.
-        async fn unseated(&mut self, id: u16) -> (OpEnd, mpsc::UnboundedSender<u16>) {
+        async fn unseated(&mut self, id: u16) -> (OpEnd, Post) {
             let (post, mut posts) = mpsc::unbounded_channel();
+            let host = self.tx.tx.host.clone();
+            let encodings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let during = During::default();
+            let post = Post {
+                host,
+                posts: post,
+                encodings: encodings.clone(),
+                during: during.clone(),
+            };
             let opened = self.tx.tx.send_hosting(id.into(), frame(id), |tx| {
                 let task = async move {
-                    while let Some(id) = posts.recv().await {
-                        tx.turn(1 + posts.len()).await;
-                        let _ = tx.send(frame(id)).await;
+                    tx.places_posts(true);
+                    while let Some((behind, frame)) = posts.recv().await {
+                        let (mut times, mut stayed_back) = (0, false);
+                        let encoded = loop {
+                            tx.turn(1 + posts.len(), Some(behind)).await;
+                            while !tx.is_due(Some(behind)) {
+                                tx.turn(1 + posts.len(), Some(behind)).await;
+                            }
+                            let encoded = tx.encode_in_turn(stayed_back, || {
+                                times += 1;
+                                encodings.fetch_max(times, Ordering::Relaxed);
+                                let mut during = during.lock();
+                                if let Some((_, happens)) = during.take_if(|at| at.0 == times) {
+                                    happens();
+                                }
+                                Ok::<_, ()>(frame.clone().into())
+                            });
+                            if let Some(encoded) = encoded.unwrap() {
+                                break encoded;
+                            }
+                            tx.stay_back().await;
+                            stayed_back = true;
+                        };
+                        let _ = tx.send(encoded).await;
                     }
                 };
                 (task, post)
@@ -26397,12 +28146,47 @@ mod reply_order_tests {
         }
     }
 
-    async fn written(batch: &mut WriteBatch) -> Vec<u16> {
+    /// Posts to a monitor as a
+    /// [`MonitorRing`](crate::server_native::shared_pv::MonitorRing) does.
+    struct Post {
+        host: Arc<HostQueue>,
+        posts: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+        /// The most times that one of its updates was encoded.
+        encodings: Arc<std::sync::atomic::AtomicUsize>,
+        during: During,
+    }
+
+    /// What another thread does while an update is encoded for that time.
+    type During = Arc<parking_lot::Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>>;
+
+    impl Post {
+        fn send(&self, id: u16) -> Result<(), mpsc::error::SendError<(u64, Vec<u8>)>> {
+            self.send_frame(frame(id))
+        }
+
+        fn send_frame(&self, frame: Vec<u8>) -> Result<(), mpsc::error::SendError<(u64, Vec<u8>)>> {
+            let behind = self.host.replies.updates.replies.latest();
+            self.posts.send((behind, frame))
+        }
+
+        /// An update whose frame has `len` bytes.
+        fn send_large(&self, id: u16, len: usize) {
+            let mut frame = vec![0; len];
+            frame[PvaHeader::SIZE..][..2].copy_from_slice(&id.to_le_bytes());
+            self.send_frame(frame).unwrap();
+        }
+    }
+
+    fn ids(batch: &WriteBatch) -> Vec<u16> {
         let id = |frame: &Vec<u8>| {
             let at = [0, PvaHeader::SIZE][usize::from(frame.len() > 2)];
             u16::from_le_bytes([frame[at], frame[at + 1]])
         };
-        let ids = batch.frames().iter().map(id).collect();
+        batch.frames().iter().map(id).collect()
+    }
+
+    async fn written(batch: &mut WriteBatch) -> Vec<u16> {
+        let ids = ids(batch);
         let sent = batch.write_to(&mut tokio::io::sink(), None).await;
         assert!(matches!(sent, Ok(Ok(_))));
         ids
@@ -26410,6 +28194,36 @@ mod reply_order_tests {
 
     fn polled<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) -> std::task::Poll<T> {
         future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A source whose thread wakes the read when the test says so.
+    #[derive(Default)]
+    struct Relay {
+        answered: std::sync::atomic::AtomicBool,
+        read: parking_lot::Mutex<Option<Waker>>,
+    }
+
+    impl Relay {
+        async fn value(self: Arc<Self>) {
+            std::future::poll_fn(|cx| {
+                *self.read.lock() = Some(cx.waker().clone());
+                match self.answered.load(Ordering::Acquire) {
+                    true => std::task::Poll::Ready(()),
+                    false => std::task::Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        fn wake(&self) {
+            let read = self.read.lock().clone();
+            read.expect("a read").wake();
+        }
+
+        fn answer(&self) {
+            self.answered.store(true, Ordering::Release);
+            self.wake();
+        }
     }
 
     /// What another thread does as soon as this one wakes it.
@@ -26458,10 +28272,11 @@ mod reply_order_tests {
     }
 
     /// The first of the line, one in it and the last, whose client has
-    /// cancelled the op.
+    /// cancelled the op; [`a_laid_reply_leaves_with_its_op`] has the others.
     #[epics_macros_rs::epics_test]
     async fn a_cancelled_reply_gives_its_place_back() {
         let mut wire = Wire::full().await;
+        let _full = wire.fill_line();
         let mut ends: Vec<_> = (1..=5).map(|id| Some(wire.get(id))).collect();
         for (cancelled, left) in [(3, 4), (5, 3), (1, 2)] {
             let Some(ExecRun::Promoted(end)) = ends[cancelled - 1].take() else {
@@ -26545,7 +28360,7 @@ mod reply_order_tests {
         let replies = &wire.tx.tx.host.replies;
         assert_eq!(replies.waiting.lock().due.len(), 1);
         assert!(!replies.make_room(1));
-        replies.take_back(1);
+        wire.tx.tx.host.take_back(1);
         assert!(replies.make_room(1), "the next op of ioid 1");
         wire.put(1);
         assert_eq!(wire.written(4).await, [3, 4, 1, 0]);
@@ -26561,14 +28376,13 @@ mod reply_order_tests {
                 op: Some(id.into()),
                 body: body(id),
             };
-            let line = &wire.tx.tx.host.replies;
-            line.join(answer, ready).expect("a writer")
+            wire.tx.tx.host.join(answer, ready).expect("a writer")
         };
         let put = line(&wire, 3, false);
         line(&wire, 4, true);
         let _ends = (wire.get(1), wire.get(2));
         assert_eq!(wire.written(3).await, [0, 1, 2]);
-        wire.tx.tx.host.replies.updates_delivered(put);
+        wire.tx.tx.host.updates_delivered(put);
         assert_eq!(wire.written(2).await, [3, 4]);
     }
 
@@ -26595,54 +28409,61 @@ mod reply_order_tests {
         assert_eq!(wire.written(4).await, [2, 3, 4, 5]);
     }
 
-    /// The writer runs on while the source reads.
+    /// The writer runs on while the source reads, or while it answers one that
+    /// was about to wait.
     #[epics_macros_rs::epics_test]
     async fn an_event_that_leaves_during_a_read_is_written_behind_its_reply() {
         let mut wire = Wire::new(8);
         let (_monitor, post) = wire.monitor(0).await;
-        let host = wire.tx.tx.host.clone();
-        let subscribers = &mut wire.queues.subscribers;
-        let source = async {
-            post.send(1).unwrap();
-            subscribers.take_turns().await;
-            subscribers.leave();
-        };
-        let ((), read) = read_in_turn(&host, 2, source).await;
-        let _end = wire.reply(read, 2);
-        assert_eq!(wire.written(2).await, [2, 1]);
+        let tx = wire.tx.clone();
+        for mut waits in [false, true] {
+            let subscribers = &mut wire.queues.subscribers;
+            let source = async {
+                post.send(1).unwrap();
+                subscribers.take_turns().await;
+                subscribers.leave();
+                std::future::poll_fn(|_| match std::mem::take(&mut waits) {
+                    true => std::task::Poll::Pending,
+                    false => std::task::Poll::Ready(()),
+                })
+                .await
+            };
+            let ((), read) = read_in_turn(&tx, 2, source).await;
+            let _end = wire.reply(read, 2);
+            assert_eq!(wire.written(2).await, [2, 1]);
+        }
     }
 
-    /// A read begins as the writer has numbered the events and not yet let
-    /// them go.
+    /// The monitor has had its turn, and its event no place yet.
     #[epics_macros_rs::epics_test]
-    async fn events_that_leave_wake_the_reply_behind_them() {
+    async fn an_older_event_that_leaves_wakes_the_reply_behind_it() {
         let mut wire = Wire::new(8);
         let (_monitor, post) = wire.monitor(0).await;
-        let _put = wire.put(2);
-        post.send(1).unwrap();
-        wire.queues.subscribers.take_turns().await;
-        let host = wire.tx.tx.host.clone();
         let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = woken.clone();
         let waker = Waker::from(Arc::new(Meanwhile(move || {
             seen.store(true, Ordering::Relaxed)
         })));
-        let subscribers = &mut wire.queues.subscribers;
-        let turns = host.lock();
-        std::thread::scope(|threads| {
-            let writer = threads.spawn(|| subscribers.leave());
-            while host.replies.waiting.lock().events.is_none() {
-                std::thread::yield_now();
+        for turns_before_the_read in [0, 1] {
+            post.send(1).unwrap();
+            for _ in 0..turns_before_the_read {
+                wire.queues.subscribers.take_turns().await;
             }
-            let read = ReplyTurn::take(&host, AnswersOf::Op(0));
-            let mut come = std::pin::pin!(read.come());
-            let polled = come.as_mut().poll(&mut Context::from_waker(&waker));
-            assert!(polled.is_pending());
-            drop(turns);
-            writer.join().unwrap();
-            assert!(read.has_come());
-        });
-        assert!(woken.load(Ordering::Relaxed));
+            let mut read = wire.read();
+            {
+                let mut come = std::pin::pin!(read.come());
+                let polled = come.as_mut().poll(&mut Context::from_waker(&waker));
+                assert!(polled.is_pending());
+                if turns_before_the_read == 0 {
+                    wire.queues.subscribers.take_turns().await;
+                }
+                assert!(!woken.load(Ordering::Relaxed));
+                wire.queues.subscribers.leave();
+                assert!(woken.swap(false, Ordering::Relaxed));
+            }
+            let _end = wire.reply(read, 2);
+            assert_eq!(wire.written(2).await, [1, 2]);
+        }
     }
 
     /// The read loop sends the DESTROY_CHANNEL of an ended channel once its
@@ -26660,7 +28481,7 @@ mod reply_order_tests {
         wire.queues.subscribers.leave();
         assert!(polled(ended.as_mut()).is_ready());
         let _ends = (wire.get(3), wire.reply(read, 2));
-        assert_eq!(wire.written(3).await, [2, 1, 3]);
+        assert_eq!(wire.written(3).await, [1, 2, 3]);
     }
 
     /// The PUT's update is the last that the ended monitor sends.
@@ -26674,16 +28495,194 @@ mod reply_order_tests {
         assert_eq!(wire.written(2).await, [1, 2]);
     }
 
+    fn seat_of(host: &Arc<HostQueue>, at: usize) -> Arc<Seat> {
+        Arc::new(Seat {
+            host: Arc::downgrade(host),
+            key: SeatKey { at, adoption: 0 },
+            queued: false.into(),
+            unasked: false.into(),
+            oldest: 0.into(),
+            places_posts: Default::default(),
+        })
+    }
+
+    /// Each list, forwards and backwards, against a queue that is searched.
+    #[test]
+    fn each_subscriber_stands_in_the_list_it_was_put_in() {
+        let host = Arc::new(HostQueue::new(1, 1));
+        let seats: Vec<_> = (0..8).map(|at| seat_of(&host, at)).collect();
+        let mut dice = Dice(460);
+        let mut lists = SeatLists::default();
+        let kinds = [0, 1, 2].map(SeatList::Held);
+        let kinds = [[SeatList::Line, SeatList::Barred].as_slice(), &kinds].concat();
+        let mut model = vec![VecDeque::new(); kinds.len()];
+        for _ in 0..20_000 {
+            let at = dice.below(8) as usize;
+            let stands = model.iter_mut().find(|list| list.contains(&at));
+            match (stands, dice.below(3)) {
+                (None, side) => {
+                    let of = dice.below(kinds.len() as u64) as usize;
+                    if side == 0 {
+                        lists.push_front(kinds[of], seats[at].clone());
+                        model[of].push_front(at);
+                    } else {
+                        lists.push_back(kinds[of], seats[at].clone());
+                        model[of].push_back(at);
+                    }
+                }
+                (Some(list), 0 | 1) => {
+                    list.retain(|of| *of != at);
+                    assert_eq!(lists.take(at).map(|seat| seat.key.at), Some(at));
+                    assert!(lists.take(at).is_none());
+                }
+                (Some(_), _) => {
+                    let due = dice.below(3);
+                    let held = lists.take_held(|behind| *behind <= due);
+                    let mut first = model[2..].iter_mut().take(1 + due as usize);
+                    let first = first.find_map(VecDeque::pop_front);
+                    assert_eq!(held.map(|seat| seat.key.at), first);
+                }
+            }
+            for (list, model) in kinds.iter().zip(&model) {
+                let ends = match list {
+                    SeatList::Line => lists.line,
+                    SeatList::Barred => lists.barred,
+                    SeatList::Held(behind) => {
+                        assert_eq!(lists.held.contains_key(behind), !model.is_empty());
+                        lists.held.get(behind).copied().unwrap_or_default()
+                    }
+                };
+                let forwards = lists.iter(ends).map(|seat| seat.key.at);
+                assert!(forwards.eq(model.iter().copied()));
+                let backwards = std::iter::successors(ends.last, |at| lists.standing[*at].before);
+                assert!(backwards.eq(model.iter().rev().copied()));
+                assert_eq!(ends.len, model.len());
+            }
+        }
+    }
+
+    /// A client that leaves ends all its monitors at once, wherever they stand: each
+    /// takes itself and the two beside it.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_ends_in_the_same_steps_however_many_there_are() {
+        for list in [SeatList::Line, SeatList::Held(0), SeatList::Barred] {
+            for many in [20, 400] {
+                let mut wire = Wire::new(8);
+                let mut monitors = Vec::new();
+                for id in 0..many {
+                    monitors.push(wire.monitor(id as u16).await);
+                }
+                let host = wire.tx.tx.host.clone();
+                let read = (list == SeatList::Held(0)).then(|| wire.read());
+                for (monitor, post) in &monitors {
+                    if list == SeatList::Barred {
+                        let seat = monitor.0.seat.get().unwrap();
+                        host.lock().bar(seat.clone());
+                    } else {
+                        post.send(0).unwrap();
+                    }
+                }
+                if read.is_some() {
+                    wire.queues.subscribers.take_turns().await;
+                }
+                let stand = |list: SeatList| {
+                    let turns = host.lock();
+                    let held = turns.lists.held.values().map(|ends| ends.len).sum();
+                    match list {
+                        SeatList::Line => turns.lists.line.len,
+                        SeatList::Barred => turns.lists.barred.len,
+                        SeatList::Held(_) => held,
+                    }
+                };
+                assert_eq!(stand(list), many);
+                // Those in the middle first.
+                let (even, odd): (Vec<_>, Vec<_>) = monitors
+                    .into_iter()
+                    .enumerate()
+                    .partition(|(at, _)| at % 2 == 0);
+                let before = host.lock().lists.steps.get();
+                drop(odd);
+                drop(even);
+                wire.queues.subscribers.take_turns().await;
+                drop(read);
+                wire.written_now().await;
+                assert_eq!((stand(list), wire.queues.subscribers.live()), (0, 0));
+                let steps = host.lock().lists.steps.get() - before;
+                assert!(steps <= 10 * many, "{many}: {steps}");
+            }
+        }
+    }
+
+    /// Each monitor is held behind a read of its own, and the reads go one by one.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_that_leaves_looks_at_no_monitor_held_behind_another() {
+        for many in [20, 400] {
+            let mut wire = Wire::new(8);
+            let (mut monitors, mut reads) = (Vec::new(), Vec::new());
+            for id in 0..many {
+                monitors.push(wire.monitor(id as u16).await);
+            }
+            for (_, post) in &monitors {
+                reads.push(wire.read());
+                post.send(0).unwrap();
+            }
+            wire.queues.subscribers.take_turns().await;
+            let host = wire.tx.tx.host.clone();
+            assert_eq!(host.lock().lists.held.len(), many);
+            let before = host.lock().lists.steps.get();
+            for (at, read) in reads.into_iter().enumerate() {
+                drop(read);
+                assert_eq!(host.lock().lists.line.len, at + 1);
+            }
+            let steps = host.lock().lists.steps.get() - before;
+            assert!(steps <= 10 * many, "{many}: {steps}");
+        }
+    }
+
+    /// Its last updates go before the turns of the line.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_monitor_that_was_held_has_the_next_turn() {
+        let mut wire = Wire::new(8);
+        let host = wire.tx.tx.host.clone();
+        let (monitor, post) = wire.monitor(0).await;
+        let read = wire.read();
+        post.send(1).unwrap();
+        drop(monitor);
+        wire.queues.subscribers.take_turns().await;
+        assert!(host.lock().ended.is_empty());
+        drop(read);
+        assert_eq!(host.lock().ended.len(), 1);
+        assert_eq!(wire.written_now().await, [1]);
+    }
+
+    /// The waker of the one that is over is still with its source.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_has_no_turn_of_the_one_whose_place_it_has() {
+        let mut wire = Wire::new(8);
+        let host = wire.tx.tx.host.clone();
+        let (gone, _post) = wire.monitor(0).await;
+        let old = gone.0.seat.get().unwrap().clone();
+        old.wake_by_ref();
+        host.lock().bar(old.clone());
+        assert_eq!(host.lock().lists.barred.len, 1);
+        drop(gone);
+        wire.queues.subscribers.take_turns().await;
+        assert_eq!(host.lock().lists.barred.len, 0);
+        let (monitor, post) = wire.monitor(1).await;
+        assert_eq!(monitor.0.seat.get().unwrap().key.at, old.key.at);
+        old.wake_by_ref();
+        assert_eq!(host.lock().lists.line.len, 0);
+        post.send(2).unwrap();
+        assert_eq!(host.lock().lists.line.len, 1);
+        assert_eq!(wire.written_now().await, [2]);
+    }
+
     /// A poster gives its PUT's answer once its wake has returned: the monitor
     /// is in the line then, also when another poster's wake was first.
     #[test]
     fn a_wake_returns_with_the_monitor_in_the_line() {
         let host = Arc::new(HostQueue::new(1, 1));
-        let seat = Arc::new(Seat {
-            host: Arc::downgrade(&host),
-            key: SeatKey { at: 0, adoption: 0 },
-            queued: false.into(),
-        });
+        let seat = seat_of(&host, 0);
         let at_the_line = |wakes: usize| Arc::strong_count(&host) == 1 + wakes;
         std::thread::scope(|threads| {
             let turns = host.lock();
@@ -26698,7 +28697,7 @@ mod reply_order_tests {
             assert!(!first.is_finished() && !second.is_finished());
             drop(turns);
         });
-        assert_eq!(host.lock().line.len(), 1);
+        assert_eq!(host.lock().lists.line.len, 1);
     }
 
     /// Reads that go on beginning keep no event from the client: it waits for
@@ -26730,6 +28729,81 @@ mod reply_order_tests {
         assert_eq!(wire.written(1).await, [2]);
     }
 
+    /// The source's thread posts as soon as it has answered: before the task
+    /// of the read ran, and once it waits.
+    #[epics_macros_rs::epics_test]
+    async fn an_event_posted_after_the_answer_of_a_source_is_written_behind_it() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        for waits in [false, true] {
+            let relay = Arc::new(Relay::default());
+            let _end = wire.get_from(2, relay.clone().value());
+            if waits {
+                post.send(1).unwrap();
+                assert_eq!(wire.written(1).await, [1]);
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+            relay.answer();
+            post.send(3).unwrap();
+            assert_eq!(wire.written(2).await, [2, 3]);
+        }
+    }
+
+    /// A wake that brings no answer, one ahead of a CANCEL, and one after the
+    /// reply.
+    #[epics_macros_rs::epics_test]
+    async fn a_wake_holds_no_event_for_a_read_that_goes_on_waiting_or_is_over() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let relay = Arc::new(Relay::default());
+        let _end = wire.get_from(2, relay.clone().value());
+        relay.wake();
+        post.send(1).unwrap();
+        assert_eq!(wire.written(1).await, [1]);
+        relay.answer();
+        assert_eq!(wire.written(1).await, [2]);
+        relay.wake();
+        post.send(3).unwrap();
+        assert_eq!(wire.written(1).await, [3]);
+
+        let relay = Arc::new(Relay::default());
+        let ExecRun::Promoted(end) = wire.get_from(4, relay.clone().value()) else {
+            panic!("the source waits");
+        };
+        relay.wake();
+        end.kill();
+        drop(end);
+        post.send(5).unwrap();
+        assert_eq!(wire.written(1).await, [5]);
+        relay.wake();
+        post.send(6).unwrap();
+        assert_eq!(wire.written(1).await, [6]);
+    }
+
+    /// It keeps the place of the wake that brought its answer.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_that_has_waited_gives_way_to_the_other_tasks() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let relay = Arc::new(Relay::default());
+        let gave_way = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (source, seen) = (relay.clone(), gave_way.clone());
+        let _end = wire.get_from(1, async move {
+            source.clone().value().await;
+            let mut work = std::pin::pin!(super::bfr15_tests::past_the_turn());
+            std::future::poll_fn(|cx| {
+                let polled = work.as_mut().poll(cx);
+                seen.fetch_or(polled.is_pending(), Ordering::Relaxed);
+                polled
+            })
+            .await
+        });
+        relay.answer();
+        post.send(2).unwrap();
+        assert_eq!(wire.written(2).await, [1, 2]);
+        assert!(gave_way.load(Ordering::Relaxed));
+    }
+
     /// A read that ends without a reply, as one whose source panicked or whose
     /// op the client has cancelled.
     #[epics_macros_rs::epics_test]
@@ -26756,7 +28830,7 @@ mod reply_order_tests {
             let _ends = (answer(&wire, 5), wire.get(6));
             assert!(wire.written_now().await.is_empty());
             let _end = wire.reply(read, 3);
-            assert_eq!(wire.written(4).await, [3, 6, 4, 5]);
+            assert_eq!(wire.written(4).await, [3, 4, 5, 6]);
         }
     }
 
@@ -26782,6 +28856,2064 @@ mod reply_order_tests {
         assert_eq!(wire.written(5).await, [1, 2, 3, 4, 5]);
     }
 
+    /// What it has is not told before its first poll.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_a_monitor_that_has_not_run_yet() {
+        let mut wire = Wire::new(8);
+        wire.tx.tx.host.lock().share = 0;
+        let (_monitor, post) = wire.monitor(1).await;
+        post.send(2).unwrap();
+        let _end = wire.get(3);
+        assert_eq!(wire.waiting(), 1, "it waits");
+        assert!(wire.written_now().await.is_empty());
+        let seated = wire.queues.subscribers.takes_answers();
+        let idle = polled(std::pin::pin!(wire.queues.answers.ready(seated))).is_pending();
+        assert!(idle, "the writer has nothing to do");
+        wire.tx.tx.host.lock().share = 1;
+        assert_eq!(wire.written(2).await, [2, 3]);
+    }
+
+    /// Posted ahead of the read, though the monitor puts its first ahead of it
+    /// only at its first poll.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_what_a_shared_value_posted_before_it() {
+        use crate::pvdata::{PvStructure, ScalarType};
+        use crate::server_native::{SharedPV, SharedSource};
+        let intro = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("a".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        };
+        let value = |a: i32| {
+            let mut value = PvStructure::new("");
+            value.fields.push(("a".into(), PvField::Scalar(a.into())));
+            PvField::Structure(value)
+        };
+        let pv = SharedPV::new();
+        pv.open(intro.clone(), value(0)).unwrap();
+        let source = SharedSource::new();
+        source.add("dut", pv.clone());
+        let mut mask = BitSet::new();
+        mask.set(1);
+        let mut wire = Wire::new(8);
+        wire.tx.tx.host.lock().share = 0;
+        let args = MonitorSubscriberArgs {
+            sid: 1,
+            ioid: 1,
+            pv_name: "dut".into(),
+            intro: Arc::new(intro),
+            mask,
+            tx: wire.tx.clone(),
+            src: Arc::new(source),
+            mon_ctx: crate::server_native::source::ChannelContext {
+                peer: TEST_PEER,
+                creds: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+                pv_request: None,
+                log: Default::default(),
+            },
+            window: None,
+            filters: Default::default(),
+            monitor_options: Default::default(),
+            wm_seq: Default::default(),
+            monitor_op_id: 1,
+            mon_fin_tx: mpsc::unbounded_channel().0,
+            out_order: Default::default(),
+        };
+        let opened = opened_monitor(&args).await;
+        let hosted = wire.tx.send_hosting(1, frame(1), |tx| {
+            monitor_subscriber(MonitorSubscriberArgs { tx, ..args }, opened)
+        });
+        let (_monitor, start) = hosted.await;
+        assert_eq!(wire.written_now().await, [1]);
+        start.set(true);
+        pv.try_post(value(1));
+        let _end = wire.get(3);
+        assert_eq!(wire.waiting(), 1, "it waits");
+        wire.tx.tx.host.lock().share = 1;
+        assert_eq!(wire.written(3).await, [1, 1, 3]);
+    }
+
+    /// The read looks while the monitor has its turn, and nothing is queued yet.
+    /// What takes its value at its turn is newer than the read. Once so much is
+    /// written, none is waited for.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_the_update_whose_turn_it_is() {
+        for (name, places_posts, written, waits) in [
+            ("", true, 0, true),
+            ("", false, 0, false),
+            ("", true, UPDATES_AHEAD_BYTES, false),
+            ("other", true, 0, true),
+            ("other", true, UPDATES_AHEAD_BYTES, false),
+        ] {
+            let mut wire = Wire::new(8);
+            let stat = crate::server_native::peers::ChannelStat::new(name.into());
+            let reads_of = std::mem::replace(&mut wire.tx.stat, stat);
+            let (post, mut posts) = mpsc::unbounded_channel();
+            let (reads, read) = std::sync::mpsc::channel::<ReplyTurn>();
+            let (came, seen) = std::sync::mpsc::channel();
+            let opened = wire.tx.tx.send_hosting(1, frame(1), |tx| {
+                let task = async move {
+                    tx.places_posts(places_posts);
+                    posts.recv().await;
+                    tx.turn(1, places_posts.then_some(0)).await;
+                    came.send(read.recv().unwrap().has_come()).unwrap();
+                    let _ = tx.send(frame(2)).await;
+                };
+                (task, post)
+            });
+            let (_monitor, post) = opened.await;
+            wire.tx.stat = reads_of;
+            assert_eq!(wire.written_now().await, [1]);
+            post.send(()).unwrap();
+            reads.send(wire.read()).unwrap();
+            let host = &wire.tx.tx.host;
+            host.small.fetch_add(written, Ordering::Relaxed);
+            assert_eq!(wire.written_now().await, [2]);
+            assert_eq!(seen.try_recv(), Ok(!waits), "{name} {written}");
+        }
+    }
+
+    /// Its op ends while its update stands behind a read.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_waits_once_for_a_monitor_that_ended_behind_a_read() {
+        let mut wire = Wire::new(8);
+        let (monitor, post) = wire.monitor(0).await;
+        let (_other, _posts) = wire.monitor(4).await;
+        let read = wire.read();
+        post.send(2).unwrap();
+        assert!(wire.written_now().await.is_empty());
+        let mut ended = std::pin::pin!(all_ended(vec![monitor.end()]));
+        assert!(polled(ended.as_mut()).is_pending());
+        let _put = wire.put(3);
+        assert!(wire.written_now().await.is_empty());
+        let _get = wire.reply(read, 1);
+        assert_eq!(wire.written_now().await, [1, 2, 3]);
+    }
+
+    /// The first of the line, one in it and the last, which is owed nothing.
+    #[epics_macros_rs::epics_test]
+    async fn a_laid_reply_leaves_with_its_op() {
+        let mut wire = Wire::new(8);
+        let mut before = Some(wire.read());
+        for id in 1..=5 {
+            assert!(matches!(wire.get(id), ExecRun::Ended(Some(_))));
+        }
+        let held = wire.held();
+        for (at, cancelled) in [3, 5, 1].into_iter().enumerate() {
+            if cancelled == 1 {
+                drop(before.take());
+            }
+            wire.tx.tx.host.take_back(cancelled);
+            assert_eq!(wire.held(), held / 5 * (4 - at));
+        }
+        assert_eq!(wire.written_now().await, [2, 4]);
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
+    }
+
+    /// The next op may have the ioid of one that is gone.
+    #[epics_macros_rs::epics_test]
+    async fn a_laid_reply_is_never_the_answer_to_the_next_op_of_its_ioid() {
+        let reply = |wire: &Wire, op_id, id| {
+            let fin = ExecFinished {
+                sid: 1,
+                ioid: 7,
+                op_id,
+                success: true,
+                scratch: None,
+            };
+            let (guard, tx) = (ExecFinishGuard::new(wire.fin_tx.clone(), fin), &wire.tx);
+            let (turn, tx) = (wire.read(), tx.clone());
+            poll_inline_or_spawn(&crate::test_reactor(), async move {
+                let frame = move |_: &SrvTx| ExecReply::done(frame(id));
+                guard.reply(&tx, turn, frame).await
+            })
+        };
+        let mut wire = Wire::new(8);
+        let before = wire.read();
+        reply(&wire, 1, 11);
+        wire.tx.tx.host.take_back(1);
+        reply(&wire, 2, 12);
+        wire.tx.tx.host.take_back(1);
+        drop(before);
+        assert_eq!(wire.written_now().await, [12]);
+
+        // Of a last request, it goes ahead of the INIT reply of the next.
+        let (before, tx) = (wire.read(), wire.tx.tx.clone());
+        reply(&wire, 3, 13);
+        tx.send_in_turn(AnswersOf::Op(7), frame(20)).await;
+        drop(before);
+        reply(&wire, 4, 14);
+        assert_eq!(wire.written_now().await, [13, 20, 14]);
+        assert_eq!(wire.held(), 0);
+    }
+
+    /// The channel's end goes behind the answers of its ops, and those wait for
+    /// no monitor any more.
+    #[epics_macros_rs::epics_test]
+    async fn a_laid_reply_goes_ahead_of_the_end_of_its_channel() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        post.send(1).unwrap();
+        wire.get(2);
+        assert!(wire.held() > 0);
+        wire.tx
+            .tx
+            .send_in_turn(AnswersOf::Channel(1), frame(3))
+            .await;
+        assert_eq!(wire.written(3).await, [2, 3, 1]);
+        assert_eq!(wire.held(), 0);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_laid_reply_leaves_with_its_circuit() {
+        let mut wire = Wire::new(8);
+        let (first, late) = (wire.read(), wire.read());
+        wire.get(1);
+        wire.get(2);
+        assert!(wire.held() > 0);
+        wire.queues = Wire::new(1).queues;
+        assert_eq!(wire.held(), 0);
+        wire.reply(late, 3);
+        assert_eq!((wire.waiting(), wire.held()), (1, 0));
+        wire.reply(first, 4);
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn laid_replies_leave_in_the_order_their_reads_began() {
+        let mut wire = Wire::new(8);
+        let [first, second, third] = [wire.read(), wire.read(), wire.read()];
+        wire.reply(third, 3);
+        wire.reply(second, 2);
+        wire.reply(first, 1);
+        assert_eq!(wire.written_now().await, [1, 2, 3]);
+        assert_eq!(wire.held(), 0);
+    }
+
+    /// As its turn has come the writer's queue is full, and the line is too or has
+    /// another that is being encoded.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_is_encoded_once_either_store_has_room() {
+        use std::sync::atomic::AtomicBool;
+        for (full, line_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut wire = Wire::new(8);
+            let host = wire.tx.tx.host.clone();
+            let mut line = full.then(|| wire.fill_line());
+            let mut other = host.replies.held.encoding();
+            assert_eq!(other.is_none(), full);
+            let mut queue = wire.tx.tx.budget.acquire_now(usize::MAX);
+            assert!(queue.is_some());
+            let [encoded, woken] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+            let set = |flag: &Arc<AtomicBool>| {
+                let flag = flag.clone();
+                move || flag.store(true, Ordering::Relaxed)
+            };
+            let waker = Waker::from(Arc::new(Meanwhile(set(&woken))));
+            let mut cx = Context::from_waker(&waker);
+            let (guard, tx, turn, encodes) =
+                (wire.guard(1), wire.tx.clone(), wire.read(), set(&encoded));
+            let mut reply = Box::pin(guard.reply(&tx, turn, move |_| {
+                encodes();
+                ExecReply::done(frame(1))
+            }));
+            assert!(reply.as_mut().poll(&mut cx).is_pending());
+            if line_first {
+                (line, other) = (None, None);
+            } else {
+                queue = None;
+            }
+            assert!(woken.load(Ordering::Relaxed));
+            assert!(!encoded.load(Ordering::Relaxed));
+            assert!(reply.as_mut().poll(&mut cx).is_ready());
+            drop((line, other, queue));
+            assert_eq!(wire.written_now().await, [1]);
+        }
+    }
+
+    #[test]
+    fn a_message_goes_ahead_of_its_reply_without_a_copy() {
+        const LEN: usize = 1 << 16;
+        let log = crate::server_native::source::RemoteLog::default();
+        for spare in [0, 64] {
+            log.warn("served");
+            let mut expected = message_frames(&log, 1, ByteOrder::Little).next().unwrap();
+            expected.extend([7; LEN]);
+            let mut frame = Vec::with_capacity(LEN + spare);
+            frame.resize(LEN, 7);
+            log.warn("served");
+            let (reply, held) = crate::test_alloc::peak_bytes(|| {
+                ExecReply::done(frame).after(&log, 1, ByteOrder::Little)
+            });
+            assert!(reply.frame == expected);
+            assert!(held < LEN / 2, "{held} bytes held beside the reply");
+        }
+    }
+
+    /// The reply whose turn has come waits for the line as the next read does.
+    #[epics_macros_rs::epics_test]
+    async fn room_in_the_line_wakes_a_reply_and_the_next_read() {
+        use std::sync::atomic::AtomicBool;
+        let wire = Wire::new(8);
+        let (line, queue) = (wire.fill_line(), wire.tx.tx.budget.acquire_now(usize::MAX));
+        assert!(queue.is_some());
+        let woken = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let [by_reply, by_read] = woken.clone().map(|flag| {
+            Waker::from(Arc::new(Meanwhile(move || {
+                flag.store(true, Ordering::Relaxed)
+            })))
+        });
+        let (guard, tx, turn) = (wire.guard(1), wire.tx.clone(), wire.read());
+        let mut reply = Box::pin(guard.reply(&tx, turn, |_| ExecReply::done(frame(1))));
+        let mut read = Box::pin(read_in_turn(&tx, 2, std::future::ready(())));
+        let polled = reply.as_mut().poll(&mut Context::from_waker(&by_reply));
+        assert!(polled.is_pending());
+        let polled = read.as_mut().poll(&mut Context::from_waker(&by_read));
+        assert!(polled.is_pending());
+        drop(line);
+        assert_eq!(woken.map(|flag| flag.load(Ordering::Relaxed)), [true; 2]);
+    }
+
+    /// However a read that waited for room ends, the next one has its turn, and
+    /// that one alone.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_that_waited_gives_its_turn_on_once() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum EndsBy {
+            BeforeItReads,
+            InItsSource,
+            BeforeItsPlace,
+            Answered,
+            Panicked,
+            PanickedLater,
+        }
+        use EndsBy::*;
+        for ends in [
+            BeforeItReads,
+            InItsSource,
+            BeforeItsPlace,
+            Answered,
+            Panicked,
+            PanickedLater,
+        ] {
+            let wire = Wire::new(8);
+            let turns = || wire.tx.tx.host.replies.held.next.available_permits();
+            let older = wire.read();
+            let (line, full) = (wire.fill_line(), std::cell::OnceCell::new());
+            let source = async {
+                match ends {
+                    InItsSource => std::future::pending().await,
+                    BeforeItsPlace => assert!(full.set(wire.fill_line()).is_ok()),
+                    Panicked => panic!("{ends:?}"),
+                    PanickedLater => {
+                        epics_base_rs::runtime::task::yield_now().await;
+                        panic!("{ends:?}")
+                    }
+                    BeforeItReads | Answered => {}
+                }
+            };
+            let mut get = Box::pin(async {
+                let (_, turn) = read_in_turn(&wire.tx, 1, source).await;
+                let guard = wire.guard(1);
+                guard
+                    .reply(&wire.tx, turn, |_| ExecReply::done(frame(1)))
+                    .await
+            });
+            assert!(polled(get.as_mut()).is_pending());
+            assert_eq!(turns(), 0, "{ends:?}");
+            if ends != BeforeItReads {
+                drop(line);
+                let twice = || (0..2).any(|_| polled(get.as_mut()).is_ready());
+                let twice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(twice));
+                let panicked = matches!(ends, Panicked | PanickedLater);
+                assert_eq!(twice.is_err(), panicked, "{ends:?}");
+                assert_eq!(turns(), usize::from(ends != BeforeItsPlace), "{ends:?}");
+            }
+            drop(get);
+            assert_eq!(turns(), 1, "{ends:?}");
+            drop(older);
+        }
+    }
+
+    /// Or the next one would read for room that this answer takes.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_gives_its_turn_on_once_its_answer_counts() {
+        struct HeldAtWake(Arc<HeldBytes>, std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for HeldAtWake {
+            fn wake(self: Arc<Self>) {
+                let held = self.0.sum.load(Ordering::Relaxed);
+                self.1.store(held, Ordering::Relaxed);
+            }
+        }
+        let wire = Wire::new(8);
+        let held = wire.tx.tx.host.replies.held.clone();
+        let _older = wire.read();
+        let line = wire.fill_line();
+        let mut get = Box::pin(async {
+            let (_, turn) = read_in_turn(&wire.tx, 1, std::future::ready(())).await;
+            let done = |_: &SrvTx| ExecReply::done(frame(1));
+            wire.guard(1).reply(&wire.tx, turn, done).await
+        });
+        assert!(polled(get.as_mut()).is_pending());
+        let at_wake = Arc::new(HeldAtWake(held.clone(), Default::default()));
+        let mut next = std::pin::pin!(held.wait_to_read());
+        let waker = Waker::from(at_wake.clone());
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(line);
+        assert!(polled(get.as_mut()).is_ready());
+        assert_ne!(wire.held(), 0);
+        assert_eq!(at_wake.1.load(Ordering::Relaxed), wire.held());
+    }
+
+    /// Though there is room by then.
+    #[epics_macros_rs::epics_test]
+    async fn a_new_read_comes_behind_the_one_that_waits() {
+        let wire = Wire::new(8);
+        let line = wire.fill_line();
+        let read = |id| Box::pin(read_in_turn(&wire.tx, id, std::future::ready(())));
+        let mut first = read(1);
+        assert!(polled(first.as_mut()).is_pending());
+        drop(line);
+        let mut second = read(2);
+        assert!(polled(second.as_mut()).is_pending());
+        let std::task::Poll::Ready((_, turn)) = polled(first.as_mut()) else {
+            panic!("it has room");
+        };
+        assert!(polled(second.as_mut()).is_pending());
+        drop(turn);
+        assert!(polled(second.as_mut()).is_ready());
+    }
+
+    /// The result of an RPC waits as it is while the writer's queue is full.
+    #[epics_macros_rs::epics_test]
+    async fn an_rpc_is_encoded_once_the_writer_has_room() {
+        for full in [false, true] {
+            let mut wire = Wire::new(8);
+            let values: Arc<[f64]> = Arc::new([0.0; 4]);
+            let queue = full.then(|| wire.tx.tx.budget.acquire_now(usize::MAX).unwrap());
+            let body = super::put_answer_line_tests::rpc_body(&values, 1);
+            wire.answer(1).here(body);
+            assert_eq!(Arc::strong_count(&values) > 1, full);
+            drop(queue);
+            assert_eq!(wire.written_now().await, [1]);
+            assert_eq!(Arc::strong_count(&values), 1);
+        }
+    }
+
+    /// There is room, but no writer to come for what is encoded into it.
+    #[epics_macros_rs::epics_test]
+    async fn no_rpc_is_encoded_once_the_writer_has_ended() {
+        let wire = Wire::new(8);
+        let values: Arc<[f64]> = Arc::new([0.0; 4]);
+        wire.tx.tx.budget.sem.close();
+        wire.answer(1)
+            .here(super::put_answer_line_tests::rpc_body(&values, 1));
+        assert!(Arc::strong_count(&values) > 1);
+    }
+
+    /// The bytes the writer held come back behind its end. A reply that has its
+    /// turn, one behind it and one that comes later all end without being encoded.
+    #[epics_macros_rs::epics_test]
+    async fn no_reply_is_encoded_once_the_writer_has_ended() {
+        let mut wire = Wire::new(8);
+        let budget = wire.tx.tx.budget.clone();
+        let batch = WriteBatch {
+            held: (budget.acquire_now(usize::MAX), None, Some(wire.fill_line())),
+            ..Default::default()
+        };
+        let encoded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply = |wire: &Wire, id: u16| {
+            let (guard, tx, encoded) = (wire.guard(id), wire.tx.clone(), encoded.clone());
+            let turn = ReplyTurn::take(&tx.tx.host, AnswersOf::Op(id.into()));
+            Box::pin(async move {
+                let encode = move |_: &SrvTx| {
+                    encoded.fetch_add(1, Ordering::Relaxed);
+                    ExecReply::done(frame(id))
+                };
+                guard.reply(&tx, turn, encode).await
+            })
+        };
+        let (mut first, mut second) = (reply(&wire, 1), reply(&wire, 2));
+        let woken = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let waker = Waker::from(Arc::new(Meanwhile({
+            let (woken, budget) = (woken.clone(), budget.clone());
+            move || woken.lock().push(budget.has_ended())
+        })));
+        let polled_first = first.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled_first.is_pending());
+        assert!(polled(second.as_mut()).is_pending());
+
+        let queues = std::mem::replace(&mut wire.queues, Wire::new(1).queues);
+        drop(TxBudgetCloseGuard {
+            budget,
+            batch,
+            queues,
+        });
+        let woken = std::mem::take(&mut *woken.lock());
+        assert!(
+            !woken.is_empty() && woken.iter().all(|ended| *ended),
+            "{woken:?}"
+        );
+        let mut third = reply(&wire, 3);
+        for (id, reply) in (1..).zip([&mut first, &mut second, &mut third]) {
+            let std::task::Poll::Ready(end) = polled(reply.as_mut()) else {
+                panic!("reply {id} waits");
+            };
+            let end = end.or_else(|| wire.fin_rx.try_recv().ok());
+            let end = end.expect("the op's end");
+            assert_eq!((end.ioid, end.success), (id, false));
+        }
+        assert_eq!(encoded.load(Ordering::Relaxed), 0);
+    }
+
+    /// The line has no room for it.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_is_encoded_once_the_writer_has_room() {
+        let mut wire = Wire::new(8);
+        let _line = wire.fill_line();
+        let queue = wire.tx.tx.budget.acquire_now(usize::MAX);
+        assert!(queue.is_some());
+        let encoded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (encodes, tx) = (encoded.clone(), wire.tx.clone());
+        let encode = move |_: &SrvTx| {
+            encodes.store(true, Ordering::Relaxed);
+            ExecReply::done(frame(1))
+        };
+        let of = AnswerKey {
+            sid: 1,
+            ioid: 1,
+            op: 1,
+        };
+        let mut owed = Box::pin(tx.reserve_reply(encode, wire.read(), of));
+        assert!(polled(owed.as_mut()).is_pending());
+        assert!(!encoded.load(Ordering::Relaxed));
+        drop(queue);
+        let std::task::Poll::Ready((true, Some(permit))) = polled(owed.as_mut()) else {
+            panic!("the writer has room");
+        };
+        permit.send();
+        assert_eq!(wire.written_now().await, [1]);
+    }
+
+    /// Whoever waits for room may take the line where it is woken: a reply's task
+    /// that its band's shutdown drops there gives its place up.
+    #[epics_macros_rs::epics_test]
+    async fn the_line_is_free_when_its_room_wakes_a_reply() {
+        use std::sync::atomic::AtomicBool;
+        let watch = |wire: &Wire| {
+            let [woken, free] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+            let (host, of) = (wire.tx.tx.host.clone(), (woken.clone(), free.clone()));
+            let waker = Waker::from(Arc::new(Meanwhile(move || {
+                of.1.store(host.replies.waiting.try_lock().is_some(), Ordering::Relaxed);
+                of.0.store(true, Ordering::Relaxed);
+            })));
+            let seen = move || [&woken, &free].map(|flag| flag.load(Ordering::Relaxed));
+            (waker, seen)
+        };
+
+        let wire = Wire::full().await;
+        wire.rpc(1);
+        wire.tx.tx.host.take_back(1);
+        let replies = &wire.tx.tx.host.replies;
+        let line = wire.fill_line();
+        let (reply, seen) = watch(&wire);
+        replies.held.room.register(&reply);
+        assert!(replies.make_room(2));
+        assert_eq!(seen(), [true, true], "room in the line");
+        drop(line);
+
+        let mut wire = Wire::new(8);
+        let (_before, turn) = (wire.read(), wire.read());
+        let encode = |_: &SrvTx| ExecReply::done(frame(1));
+        let of = AnswerKey {
+            sid: 1,
+            ioid: 1,
+            op: 1,
+        };
+        let tx = wire.tx.clone();
+        let (_, laid) = tx.reserve_reply(encode, turn, of).await;
+        wire.queues = Wire::new(1).queues;
+        let _line = wire.fill_line();
+        let (reply, seen) = watch(&wire);
+        wire.tx.tx.host.replies.held.room.register(&reply);
+        drop(laid);
+        assert_eq!(
+            seen(),
+            [true, true],
+            "a reply laid in a line that has closed"
+        );
+
+        let mut wire = Wire::new(8);
+        let tx = wire.tx.tx.clone();
+        let RxSlot { bytes, permit } = tx.reserve_rx_now(usize::MAX).expect("an empty queue");
+        wire.queues = Wire::new(1).queues;
+        let (reply, seen) = watch(&wire);
+        let mut room = std::pin::pin!(tx.budget.acquire(1));
+        let mut cx = Context::from_waker(&reply);
+        assert!(room.as_mut().poll(&mut cx).is_pending());
+        let reply = Queued(frame(1).into(), FrameHold::Rx(bytes));
+        WaitingReplies::send_next(tx.host.replies.waiting.lock(), permit, reply);
+        assert_eq!(seen(), [true, true], "a reply that finds the writer gone");
+
+        // The writer's end wakes two that wait for a slot, one after the other,
+        // and the reply with the last slot goes between the two.
+        type Goes = fn(ReplyPermit<'static>, &'static SrvTx);
+        let ways: [(&str, Goes); 2] = [
+            ("by its permit", |reply, _| reply.send(None)),
+            (
+                "next in line",
+                |ReplyPermit {
+                     slot,
+                     reply,
+                     turn: _,
+                 },
+                 tx| {
+                    WaitingReplies::send_next(tx.host.replies.waiting.lock(), slot, reply)
+                },
+            ),
+        ];
+        for (way, goes) in ways {
+            let mut wire = Wire::new(1);
+            let tx: &SrvTx = Box::leak(Box::new(wire.tx.tx.clone()));
+            let reply = tx.room_from_loop(frame(1)).await;
+            let last = parking_lot::Mutex::new(Some(ReplyPermit {
+                slot: tx.rx_slot_now().expect("an empty queue"),
+                reply: reply.expect("room for the reply"),
+                turn: ReplyTurn::take(&tx.host, AnswersOf::Op(1)),
+            }));
+            let first = Waker::from(Arc::new(Meanwhile(move || {
+                let last = last.lock().take();
+                last.into_iter().for_each(|last| goes(last, tx));
+            })));
+            let (second, seen) = watch(&wire);
+            let _waits = [&first, &second].map(|waker| {
+                let mut waits = Box::pin(tx.reserve_rx(1));
+                assert!(
+                    waits
+                        .as_mut()
+                        .poll(&mut Context::from_waker(waker))
+                        .is_pending()
+                );
+                waits
+            });
+            wire.queues = Wire::new(1).queues;
+            assert_eq!(
+                seen(),
+                [true, true],
+                "a slot of the writer that has gone, {way}"
+            );
+        }
+    }
+
+    /// The task of the reply 3 has no worker: it is polled no second time.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_whose_task_stands_still_keeps_no_older_one_waiting() {
+        let mut wire = Wire::new(8);
+        let queue = wire.tx.tx.budget.acquire_now(usize::MAX);
+        assert!(queue.is_some());
+        let line = wire.fill_line();
+        let turns = [1, 2, 3].map(|id| (id, wire.read()));
+        let [mut first, mut second, mut third] = turns.map(|(id, turn)| {
+            let (guard, tx) = (wire.guard(id), wire.tx.clone());
+            Box::pin(async move {
+                let encode = move |_: &SrvTx| ExecReply::done(frame(id));
+                guard.reply(&tx, turn, encode).await
+            })
+        });
+        assert!(polled(second.as_mut()).is_pending());
+        assert!(polled(first.as_mut()).is_pending());
+        assert!(polled(third.as_mut()).is_pending());
+        drop(line);
+        for (id, older) in [(1, &mut first), (2, &mut second)] {
+            assert!(polled(older.as_mut()).is_ready());
+            assert_eq!(wire.written_now().await, [id]);
+        }
+    }
+
+    /// The end of its channel finds it behind another that is being encoded.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_behind_the_one_being_encoded_leaves_ahead_of_its_channels_end() {
+        let mut wire = Wire::new(8);
+        let host = wire.tx.tx.host.clone();
+        let before = wire.read();
+        let encoding = host.replies.held.encoding();
+        assert!(encoding.is_some());
+        let (guard, tx, turn) = (wire.guard(1), wire.tx.clone(), wire.read());
+        let reply = Box::pin(async move {
+            let done = |_: &SrvTx| ExecReply::done(frame(1));
+            guard.reply(&tx, turn, done).await;
+        });
+        let (end, state) = OpEnd::new();
+        let mut reply = std::pin::pin!(UntilEnd::new(reply, state));
+        let ended = end.end();
+        assert!(polled(reply.as_mut()).is_pending());
+        drop(encoding);
+        drop(before);
+        assert!(polled(reply.as_mut()).is_ready());
+        all_ended(vec![ended]).await;
+        assert_eq!(wire.written_now().await, [1]);
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
+    }
+
+    /// Each op is held up by what it waits for itself.
+    #[epics_macros_rs::epics_test]
+    async fn an_op_that_waits_for_its_source_ends_behind_one_the_writer_holds() {
+        let ends_at_once = |body: std::pin::Pin<Box<dyn Future<Output = ()>>>| {
+            let (end, state) = OpEnd::new();
+            let mut body = UntilEnd::new(body, state);
+            let _ended = end.end();
+            polled(std::pin::Pin::new(&mut body)).is_ready()
+        };
+        assert!(!ends_at_once(Box::pin(held_by_writer(
+            std::future::pending()
+        ))));
+        assert!(ends_at_once(Box::pin(std::future::pending())));
+    }
+
+    /// Its bytes stand until the write that has them is over.
+    #[epics_macros_rs::epics_test]
+    async fn a_laid_reply_holds_its_bytes_until_it_is_written() {
+        let mut wire = Wire::new(8);
+        let lay = |wire: &Wire, id| {
+            let before = wire.read();
+            wire.get(id);
+            drop(before);
+            wire.held()
+        };
+        let held = lay(&wire, 1);
+        let mut batch = WriteBatch::default();
+        wire.queues.fill(None, &mut batch).await;
+        assert_eq!((batch.frames().len(), wire.held()), (1, held));
+        assert_eq!(written(&mut batch).await, [1]);
+        assert_eq!(wire.held(), 0);
+
+        assert_eq!(lay(&wire, 2), held);
+        let mut batch = WriteBatch::default();
+        wire.queues.fill(None, &mut batch).await;
+        drop(batch);
+        assert_eq!(wire.held(), 0, "a write that never was");
+    }
+
+    /// Every answer of an op that lives and every event is written once, and
+    /// then the line is empty.
+    #[epics_macros_rs::epics_test]
+    async fn a_random_run_leaves_nothing_in_the_line() {
+        for seed in 0..200 {
+            let run = random_run(Dice(seed));
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, run)
+                .await
+                .unwrap_or_else(|_| panic!("seed {seed}: a standstill"));
+        }
+    }
+
+    async fn random_run(mut dice: Dice) {
+        let mut wire = Wire::new(1 + dice.below(8) as usize);
+        let full = dice.one_in(3).then(|| wire.fill_line());
+        let monitors = [wire.monitor(0).await, wire.monitor(1).await];
+        let (mut sources, mut ops, mut owed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut opened, mut got) = (Vec::new(), Vec::new());
+        for id in 2..150 {
+            match dice.below(12) {
+                0 | 1 => {
+                    let (source, value) = tokio::sync::oneshot::channel::<()>();
+                    sources.push(source);
+                    ops.push((id, wire.get_from(id, value)));
+                    owed.push(id);
+                }
+                2 | 3 if !sources.is_empty() => {
+                    let at = dice.below(sources.len() as u64) as usize;
+                    let _ = sources.swap_remove(at).send(());
+                }
+                4 if !ops.is_empty() => {
+                    let (op, run) = ops.swap_remove(dice.below(ops.len() as u64) as usize);
+                    owed.retain(|id| *id != op);
+                    got.extend(wire.cancel(op, run).await);
+                }
+                5 => got.extend(wire.written_now().await),
+                kind @ (6 | 7) => {
+                    let run = [Wire::put, Wire::rpc][usize::from(kind == 7)](&wire, id);
+                    ops.push((id, run));
+                    owed.push(id);
+                }
+                8 => {
+                    ops.push((id, wire.get(id)));
+                    owed.push(id);
+                }
+                9 => {
+                    let answers = match dice.one_in(3) {
+                        true => AnswersOf::Channel(1),
+                        false => AnswersOf::Op(id.into()),
+                    };
+                    let reply = wire.tx.tx.send_in_turn(answers, frame(id));
+                    assert!(polled(std::pin::pin!(reply)).is_ready(), "{id}");
+                    owed.push(id);
+                }
+                10 => {
+                    let std::task::Poll::Ready(monitor) = polled(std::pin::pin!(wire.unseated(id)))
+                    else {
+                        panic!("the read loop waits with INIT {id}");
+                    };
+                    opened.push(monitor);
+                    owed.push(id);
+                }
+                _ => {
+                    let all = monitors.iter().chain(&opened);
+                    let at = dice.below((monitors.len() + opened.len()) as u64) as usize;
+                    let (_, post) = all.into_iter().nth(at).expect("a monitor");
+                    let large = UPDATES_AHEAD_BYTES as usize + 1;
+                    post.send_large(id, [16, large][usize::from(dice.one_in(3))]);
+                    owed.push(id);
+                }
+            }
+            assert_ages(&wire.tx.tx.host.lock());
+        }
+        for source in sources {
+            let _ = source.send(());
+        }
+        drop(full);
+        while !owed.iter().all(|id| got.contains(id)) {
+            got.extend(wire.written_now().await);
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        let once: std::collections::HashSet<_> = got.iter().collect();
+        assert_eq!(once.len(), got.len(), "{got:?}");
+        drop((monitors, opened));
+        wire.written_now().await;
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
+        assert_ages(&wire.tx.tx.host.lock());
+    }
+
+    /// The count is that of a walk over all that are woken.
+    fn assert_ages(turns: &HostedTurns) {
+        let oldest = |seat: &Arc<Seat>| seat.oldest.load(Ordering::Relaxed);
+        let walked = turns.woken().map(oldest).filter(|age| *age != u64::MAX);
+        let mut walked: Vec<_> = walked.collect();
+        walked.sort_unstable();
+        let ages = &turns.ages;
+        let before = ages.before.iter().map(|(age, seats)| (*age, *seats));
+        let counted = before.chain([ages.newest]);
+        let counted = counted.flat_map(|(age, seats)| vec![age; seats]);
+        assert_eq!(counted.collect::<Vec<_>>(), walked);
+    }
+
+    /// The monitor stands behind a read whose op ends before the writer looks at
+    /// the line again.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_taken_back_holds_no_update() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        post.send(1).unwrap();
+        wire.get(2);
+        post.send(3).unwrap();
+        wire.queues.subscribers.take_turns().await;
+        assert_eq!(wire.tx.tx.host.lock().lists.held.len(), 1);
+        wire.tx.tx.host.take_back(2);
+        wire.get(4);
+        assert_eq!(wire.written_now().await, [1, 3, 4]);
+    }
+
+    /// The server's close waits apart: what the source has answered keeps its place.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_read_is_answered_behind_the_updates_before_it() {
+        let mut wire = Wire::new(8);
+        let _full = wire.fill_line();
+        let (_monitor, post) = wire.monitor(0).await;
+        post.send(1).unwrap();
+        let ExecRun::Promoted(read) = wire.get(2) else {
+            panic!("it waits for the update");
+        };
+        let ended = read.end();
+        assert_eq!(wire.written(2).await, [1, 2]);
+        ended.await;
+    }
+
+    /// The read loop waits for this end, and the client may read nothing.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_its_client_ends_leaves_at_once() {
+        let mut wire = Wire::new(8);
+        let _full = wire.fill_line();
+        let (_monitor, post) = wire.monitor(0).await;
+        post.send(1).unwrap();
+        let ExecRun::Promoted(read) = wire.get(2) else {
+            panic!("it waits for the update");
+        };
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, read.end_unheard())
+            .await
+            .expect("nothing is owed");
+        let _next = wire.get(3);
+        assert_eq!(wire.written(2).await, [1, 3]);
+    }
+
+    /// The monitor's channel has the name the GET has or another: a PV may have
+    /// both.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_the_updates_of_every_name() {
+        for name in ["", "other"] {
+            let mut wire = Wire::new(8);
+            let reads = wire.tx.stat.clone();
+            wire.tx.stat = crate::server_native::peers::ChannelStat::new(name.into());
+            let (_monitor, post) = wire.monitor(0).await;
+            wire.tx.stat = reads;
+            wire.tx.tx.host.lock().share = 1;
+            (1..=3).for_each(|id| post.send(id).unwrap());
+            let _end = wire.get(4);
+            assert_eq!(wire.written(4).await, [1, 2, 3, 4], "{name}");
+        }
+    }
+
+    /// Monitors of the PVs `names`, one update at a time of all of them.
+    async fn monitors<const N: usize>(wire: &mut Wire, names: [&str; N]) -> [(OpEnd, Post); N] {
+        let reads = wire.tx.stat.clone();
+        let mut opened = Vec::new();
+        for name in names {
+            wire.tx.stat = crate::server_native::peers::ChannelStat::new(name.into());
+            opened.push(wire.monitor(20 + opened.len() as u16).await);
+        }
+        wire.tx.stat = reads;
+        wire.tx.tx.host.lock().share = 1;
+        opened.try_into().ok().expect("one of each name")
+    }
+
+    /// The small update that reaches the bound is the last that an answer waits
+    /// for; a larger one is none of them.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_older_updates_until_so_much_is_written() {
+        let bound = UPDATES_AHEAD_BYTES as usize;
+        for ask in [Wire::get, Wire::put, Wire::rpc] {
+            for name in ["", "other"] {
+                for (first, ahead) in [(bound - 1, 2), (bound, 1), (bound + 1, 4), (2 * bound, 4)] {
+                    let mut wire = Wire::new(8);
+                    let [(_monitor, post)] = monitors(&mut wire, [name]).await;
+                    post.send_large(1, first);
+                    (2..=4).for_each(|id| post.send(id).unwrap());
+                    let _end = ask(&wire, 9);
+                    let mut expected = vec![1, 2, 3, 4];
+                    expected.insert(ahead, 9);
+                    assert_eq!(wire.written(5).await, expected, "{name} {first}");
+                }
+            }
+        }
+    }
+
+    /// A connection that takes as many bytes as there is room for.
+    struct Pipe<'a>(&'a std::cell::Cell<usize>);
+
+    impl tokio::io::AsyncWrite for Pipe<'_> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let taken = self.0.get().min(buf.len());
+            self.0.set(self.0.get() - taken);
+            match taken {
+                0 => std::task::Poll::Pending,
+                _ => std::task::Poll::Ready(Ok(taken)),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// On a slow line each large update takes long: an answer given while one is
+    /// written waits for that one alone, unless only its last bytes are left,
+    /// however much of a reply behind it is still to be written.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_given_while_a_large_update_is_written_waits_for_no_other() {
+        let (bound, last) = (UPDATES_AHEAD_BYTES as usize, LAST_OF_AN_UPDATE);
+        for (size, reply, written, expected) in [
+            (8 * bound, 0, 1, [9, 2, 3]),
+            (8 * bound, 0, 8 * bound - last - 1, [9, 2, 3]),
+            (8 * bound, 0, 8 * bound - last, [2, 3, 9]),
+            (8 * bound, 4 * bound, 8 * bound - last - 1, [9, 2, 3]),
+            (8 * bound, 4 * bound, 8 * bound - last, [2, 3, 9]),
+            (8 * bound, 4 * bound, 9 * bound, [2, 3, 9]),
+            (bound + 1, 0, 1, [9, 2, 3]),
+            (bound + 1, 0, bound - last, [9, 2, 3]),
+            (bound + 1, 0, bound + 1 - last, [2, 3, 9]),
+        ] {
+            let mut wire = Wire::new(8);
+            let [(_monitor, post)] = monitors(&mut wire, [""]).await;
+            (1..=2).for_each(|id| post.send_large(id, size));
+            post.send(3).unwrap();
+            wire.queues.subscribers.take_turns().await;
+            let mut batch = WriteBatch::default();
+            if reply > 0 {
+                wire.tx.tx.send(vec![0; reply]).await.unwrap();
+            }
+            wire.queues.fill(None, &mut batch).await;
+            let room = std::cell::Cell::new(written);
+            let mut pipe = Pipe(&room);
+            let mut write = Box::pin(batch.write_to(&mut pipe, None));
+            assert!(polled(write.as_mut()).is_pending());
+            let _end = wire.put(9);
+            room.set(usize::MAX);
+            let sent = write.await.expect("no stall").expect("an open pipe");
+            assert_eq!(sent, size + reply);
+            let row = format!("{written} of {size} and {reply}");
+            assert_eq!(wire.written(3).await, expected, "{row}");
+        }
+    }
+
+    /// A client that acts once it has `left` bytes more.
+    struct Client<F> {
+        left: usize,
+        act: Option<F>,
+    }
+
+    impl<F: FnOnce() + Unpin> tokio::io::AsyncWrite for Client<F> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.left -= buf.len();
+            if self.left == 0 {
+                self.act.take().expect("once")();
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sent on the last byte of a large update, a PUT is answered behind the one it
+    /// makes.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_the_client_has_is_not_the_one_its_next_put_waits_for() {
+        for size in [UPDATES_AHEAD_BYTES as usize + 1, 2_000_000] {
+            let mut wire = Wire::new(8);
+            let [(_monitor, post)] = monitors(&mut wire, [""]).await;
+            post.send_large(1, size);
+            wire.queues.subscribers.take_turns().await;
+            let mut batch = WriteBatch::default();
+            wire.queues.fill(None, &mut batch).await;
+            let mut put = None;
+            let mut client = Client {
+                left: size,
+                act: Some(|| {
+                    post.send_large(2, size);
+                    put = Some(wire.put(9));
+                }),
+            };
+            let sent = batch.write_to(&mut client, None).await;
+            assert_eq!(sent.expect("no stall").expect("an open pipe"), size);
+            assert!(put.is_some());
+            assert_eq!(wire.written(2).await, [2, 9], "{size}");
+        }
+    }
+
+    /// An answer given before its large update is placed, or while that is written,
+    /// waits for as much of small ones as any.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_leaves_the_small_ones_their_bytes() {
+        let bound = UPDATES_AHEAD_BYTES as usize;
+        for is_written in [false, true] {
+            for (second, expected) in [
+                (bound - 1, [2, 3, 9, 4]),
+                (bound, [2, 9, 3, 4]),
+                (bound + 1, [9, 2, 3, 4]),
+            ] {
+                let mut wire = Wire::new(8);
+                let [(_monitor, post)] = monitors(&mut wire, ["other"]).await;
+                post.send_large(1, 2 * bound);
+                post.send_large(2, second);
+                (3..=4).for_each(|id| post.send(id).unwrap());
+                let mut batch = WriteBatch::default();
+                if is_written {
+                    wire.queues.subscribers.take_turns().await;
+                    wire.queues.fill(None, &mut batch).await;
+                }
+                let room = std::cell::Cell::new(1);
+                let mut pipe = Pipe(&room);
+                let mut write = Box::pin(batch.write_to(&mut pipe, None));
+                assert_eq!(polled(write.as_mut()).is_pending(), is_written);
+                let _end = wire.put(9);
+                if is_written {
+                    room.set(usize::MAX);
+                    let sent = write.await.expect("no stall").expect("an open pipe");
+                    assert_eq!(sent, 2 * bound);
+                } else {
+                    assert_eq!(wire.one().await, [1]);
+                }
+                let row = format!("{second} {is_written}");
+                assert_eq!(wire.written(4).await, expected, "{row}");
+            }
+        }
+    }
+
+    /// A monitor's own small update behind its large one has to stay behind it.
+    #[epics_macros_rs::epics_test]
+    async fn the_small_updates_of_others_go_ahead_of_a_large_one_that_stays_back() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for ask in [Wire::get, Wire::put, Wire::rpc] {
+            let mut wire = Wire::new(8);
+            let [(_a, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            a.send(3).unwrap();
+            (4..=6).for_each(|id| b.send(id).unwrap());
+            let _end = ask(&wire, 9);
+            assert_eq!(wire.written(7).await, [1, 4, 5, 6, 9, 2, 3]);
+            assert_idle(&wire.tx.tx.host);
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn the_small_updates_go_first_however_many_large_ones_stay_back() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for ask in [Wire::get, Wire::put, Wire::rpc] {
+            let mut wire = Wire::new(8);
+            let names = ["a", "b", "c", "d"];
+            let [(_a, a), (_b, b), (_c, c), (_d, d)] = monitors(&mut wire, names).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            b.send(3).unwrap();
+            b.send_large(4, large);
+            c.send_large(5, large);
+            (6..=8).for_each(|id| d.send(id).unwrap());
+            let _end = ask(&wire, 9);
+            let mut written = wire.written(9).await;
+            let mut behind = written.split_off(6);
+            assert_eq!(written.pop(), Some(9), "{written:?} {behind:?}");
+            assert_eq!(written.remove(0), 1);
+            written.sort_unstable();
+            behind.sort_unstable();
+            assert_eq!((written, behind), (vec![3, 6, 7, 8], vec![2, 4, 5]));
+            assert_idle(&wire.tx.tx.host);
+        }
+    }
+
+    /// Its client ends the op, or its source does.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_that_stays_back_leaves_with_its_op() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for is_killed in [true, false] {
+            let mut wire = Wire::new(8);
+            let [(end, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            (3..=5).for_each(|id| b.send(id).unwrap());
+            drop(a);
+            let _end = wire.put(9);
+            for id in [1, 3, 4] {
+                assert_eq!(wire.one().await, [id]);
+            }
+            assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+            if is_killed {
+                end.kill();
+            }
+            let left: &[u16] = if is_killed { &[5, 9] } else { &[5, 9, 2] };
+            assert_eq!(wire.written(left.len()).await, left);
+            assert!(wire.written_now().await.is_empty());
+            assert_idle(&wire.tx.tx.host);
+            assert_eq!(wire.queues.subscribers.seated(), 1);
+        }
+    }
+
+    /// What its op sends behind it does not pass it, and is not lost.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_op_sends_on_behind_its_large_update_that_stays_back() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for ends_while_kept in [false, true] {
+            let mut wire = Wire::new(8);
+            let [(end, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            (3..=4).for_each(|id| a.send(id).unwrap());
+            (5..=7).for_each(|id| b.send(id).unwrap());
+            let _end = wire.put(9);
+            assert_eq!(wire.one().await, [1]);
+            if ends_while_kept {
+                assert_eq!(wire.one().await, [5]);
+                assert_eq!(wire.one().await, [6]);
+                assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+            }
+            let mut ended = std::pin::pin!(all_ended(vec![end.end()]));
+            assert!(polled(ended.as_mut()).is_pending());
+            let mut written = wire.written_now().await;
+            written.retain(|id| *id < 5);
+            assert_eq!(written, [2, 3, 4]);
+            assert!(polled(ended.as_mut()).is_ready());
+            assert_idle(&wire.tx.tx.host);
+        }
+    }
+
+    /// The writer's task polls the op while the read loop ends it.
+    #[epics_macros_rs::epics_test]
+    async fn an_op_that_ends_while_its_large_update_is_encoded_holds_no_answer() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for (times, dies) in [(1, false), (1, true), (2, false), (2, true)] {
+            let mut wire = Wire::new(8);
+            let [(end, a), (_b, b)] = monitors(&mut wire, ["other"; 2]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            a.send(3).unwrap();
+            (4..=5).for_each(|id| b.send(id).unwrap());
+            let _end = wire.put(9);
+            assert_eq!(wire.one().await, [1]);
+            let ends = move || match dies {
+                true => end.kill(),
+                false => end.ask(),
+            };
+            *a.during.lock() = Some((times, Box::new(ends)));
+            let mut written = wire.written_now().await;
+            assert!(a.during.lock().is_none());
+            written.sort_unstable();
+            written.retain(|id| !dies || ![2, 3].contains(id));
+            let owed = [2, 3, 4, 5, 9].into_iter();
+            assert_eq!(
+                written,
+                owed.filter(|id| !dies || *id > 3).collect::<Vec<_>>()
+            );
+            let _read = wire.get(10);
+            assert_eq!(wire.written_now().await, [10], "{times} {dies}");
+            assert_idle(&wire.tx.tx.host);
+            assert_ages(&wire.tx.tx.host.lock());
+        }
+    }
+
+    /// The read it stayed back for is given up, and nothing else happens.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_that_stays_back_leaves_once_no_answer_waits() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        let mut wire = Wire::new(8);
+        let [(_a, a)] = monitors(&mut wire, [""]).await;
+        (1..=2).for_each(|id| a.send_large(id, large));
+        let read = wire.read();
+        assert_eq!(wire.written_now().await, [1]);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+        drop(read);
+        let written =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, wire.written(1));
+        assert_eq!(written.await.expect("nobody woke the writer"), [2]);
+    }
+
+    /// The task of a read looks at the line as the writer has just polled it.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_makes_no_large_update_that_stays_back_forgotten() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        let mut wire = Wire::new(8);
+        let [(_a, a)] = monitors(&mut wire, [""]).await;
+        (1..=2).for_each(|id| a.send_large(id, large));
+        let read = wire.read();
+        assert_eq!(wire.one().await, [1]);
+        wire.queues.subscribers.take_turns().await;
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+        assert!(read.has_come());
+        assert!(wire.written_now().await.is_empty());
+        let _end = wire.reply(read, 9);
+        let written =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, wire.written(2));
+        assert_eq!(written.await.expect("it is forgotten"), [9, 2]);
+    }
+
+    /// The writer looks at the line again, whatever a read's task has made of it.
+    #[epics_macros_rs::epics_test]
+    async fn the_writer_looks_again_once_a_large_update_stays_back() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        let mut wire = Wire::new(8);
+        let [(_a, a)] = monitors(&mut wire, [""]).await;
+        (1..=2).for_each(|id| a.send_large(id, large));
+        let _read = wire.read();
+        assert_eq!(wire.one().await, [1]);
+        let after_poll = &wire.tx.tx.host.replies.after_poll;
+        after_poll.store(false, Ordering::Relaxed);
+        let told = polled(std::pin::pin!(wire.queues.subscribers.drive())).is_ready();
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+        assert!(told);
+    }
+
+    /// Another monitor that always has its next one goes ahead of it once.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_that_stayed_back_has_the_next_turn() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        let mut wire = Wire::new(8);
+        let [(_a, a), (_b, b)] = monitors(&mut wire, ["a", "b"]).await;
+        (1..=2).for_each(|id| a.send_large(id, large));
+        let read = wire.read();
+        assert_eq!(wire.written_now().await, [1]);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+        (3..=6).for_each(|id| b.send_large(id, large));
+        drop(read);
+        assert_eq!(wire.written(5).await, [3, 2, 4, 5, 6]);
+    }
+
+    /// While the reply they stay back for waits with its producer.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_has_its_turns_while_large_updates_of_others_stay_back() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        let mut wire = Wire::new(8);
+        let names = ["a", "b", "c", "d"];
+        let [(_a, a), (_b, b), (_c, c), (_d, d)] = monitors(&mut wire, names).await;
+        (1..=2).for_each(|id| a.send_large(id, large));
+        b.send_large(3, large);
+        c.send_large(4, large);
+        (5..=7).for_each(|id| d.send(id).unwrap());
+        let read = wire.read();
+        let mut written = Vec::new();
+        for _ in 0..8 {
+            written.extend(wire.one().await);
+        }
+        assert_eq!(written, [1, 5, 6, 7]);
+        assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 3);
+        let _put = wire.put(8);
+        assert!(wire.written_now().await.is_empty());
+        let _end = wire.reply(read, 9);
+        assert_eq!(wire.written(5).await, [9, 3, 8, 4, 2]);
+        assert_idle(&wire.tx.tx.host);
+    }
+
+    /// Of two answers the first has had its large update, and the next, given
+    /// since, waits for the one that stayed back, if it is no read's.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_with_no_large_update_yet_waits_for_the_one_that_stayed_back() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        type Ask = fn(&Wire, u16) -> ExecRun;
+        let asks: [(Ask, _); 3] = [
+            (Wire::get, [3, 4, 5, 8, 9, 2]),
+            (Wire::put, [3, 4, 5, 8, 2, 9]),
+            (Wire::rpc, [3, 4, 5, 8, 2, 9]),
+        ];
+        for (ask, order) in asks {
+            let mut wire = Wire::new(8);
+            let [(_a, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            (3..=5).for_each(|id| b.send(id).unwrap());
+            let _first = ask(&wire, 8);
+            assert_eq!(wire.one().await, [1]);
+            let _second = ask(&wire, 9);
+            assert_eq!(wire.written(6).await, order);
+            assert_idle(&wire.tx.tx.host);
+        }
+    }
+
+    /// An update stays back for the answer, and the answer waits for one that stands
+    /// behind the read. A source gives its small update that place as it lets the
+    /// latest value replace one that is older.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_holds_no_answer_that_is_owed_what_stands_behind_it() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for ask in [Wire::put, Wire::rpc] {
+            for (reads, order) in [(1, &[8, 3, 7, 2][..]), (3, &[8, 9, 10, 3, 7, 2])] {
+                let mut wire = Wire::new(8);
+                let [(_a, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+                (1..=2).for_each(|id| a.send_large(id, large));
+                wire.queues.subscribers.take_turns().await;
+                let mut batch = WriteBatch::default();
+                wire.queues.fill(None, &mut batch).await;
+                let _answer = ask(&wire, 7);
+                assert_eq!(written(&mut batch).await, [1]);
+                let _reads: Vec<_> = (8..8 + reads).map(|id| wire.get(id)).collect();
+                b.send(3).unwrap();
+                let mut ids = wire.one().await;
+                assert!(ids.starts_with(&order[..reads.into()]), "{ids:?}");
+                ids.extend(wire.written(order.len() - ids.len()).await);
+                assert_eq!(ids, order);
+                assert_idle(&wire.tx.tx.host);
+            }
+        }
+    }
+
+    /// The last thing to happen is that the read comes, and nobody looks again: the
+    /// answer waits for what stands behind the read.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_that_comes_late_holds_no_answer() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for ask in [Wire::put, Wire::rpc] {
+            let mut wire = Wire::new(8);
+            let [(_a, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            wire.queues.subscribers.take_turns().await;
+            let mut batch = WriteBatch::default();
+            wire.queues.fill(None, &mut batch).await;
+            let _answer = ask(&wire, 7);
+            assert_eq!(written(&mut batch).await, [1]);
+            wire.give_room();
+            let _full = wire.fill_line();
+            wire.queues.subscribers.take_turns().await;
+            assert_eq!(wire.tx.tx.host.lock().lists.barred.len, 1);
+            let read = wire.read();
+            b.send(3).unwrap();
+            assert!(wire.batch(None).await.is_empty());
+            let looks = polled(std::pin::pin!(wire.queues.subscribers.drive()));
+            assert!(looks.is_pending());
+            let _end = wire.reply(read, 8);
+            let written = wire.written(4);
+            let written = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, written);
+            assert_eq!(written.await.expect("a standstill"), [8, 3, 7, 2]);
+            assert_idle(&wire.tx.tx.host);
+        }
+    }
+
+    /// As [`a_read_holds_no_answer_that_is_owed_what_stands_behind_it`] with its
+    /// INIT reply, which may have updates behind it.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_being_opened_holds_no_answer_that_has_had_its_updates() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for stays in 1..=2 {
+            let mut wire = Wire::new(8);
+            let [(_a, a), (_b, b)] = monitors(&mut wire, ["", "other"]).await;
+            (1..=2).for_each(|id| a.send_large(id, large));
+            b.send(3).unwrap();
+            (1..stays).for_each(|_| b.send_large(4, large));
+            let _put = wire.put(8);
+            assert_eq!(wire.one().await, [1]);
+            let _get = wire.get(9);
+            let tx = wire.tx.tx.clone();
+            tx.send_hosting(10, frame(10), |_| (std::future::pending(), ()))
+                .await;
+            assert_eq!(wire.written_now().await, [3, 9, 10, 8, 2, 4][..4 + stays]);
+        }
+    }
+
+    /// Its INIT reply stands behind a read that is owed more than the answer.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_being_opened_holds_no_answer_past_the_bound() {
+        let half = UPDATES_AHEAD_BYTES as usize / 2;
+        for ask in [Wire::put, Wire::rpc] {
+            let mut wire = Wire::new(8);
+            let [(_a, a)] = monitors(&mut wire, [""]).await;
+            (1..=5).for_each(|id| a.send_large(id, half));
+            let _answer = ask(&wire, 8);
+            assert_eq!(wire.one().await, [1]);
+            let read = wire.read();
+            let tx = wire.tx.tx.clone();
+            tx.send_hosting(10, frame(10), |_| (std::future::pending(), ()))
+                .await;
+            assert_eq!(wire.written_now().await, [2, 3, 8, 4, 5]);
+            drop(read);
+            assert_eq!(wire.written_now().await, [10]);
+        }
+    }
+
+    /// One that has no turn in the pass after the one that opens it.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_the_updates_of_a_monitor_being_opened() {
+        for ask in [Wire::put, Wire::rpc] {
+            let mut wire = Wire::new(8);
+            let [(_a, a)] = monitors(&mut wire, [""]).await;
+            let (_b, b) = wire.unseated(10).await;
+            (1..=2).for_each(|id| a.send(id).unwrap());
+            b.send(3).unwrap();
+            let _answer = ask(&wire, 9);
+            assert_eq!(wire.written(5).await, [10, 1, 2, 3, 9]);
+        }
+    }
+
+    /// With small updates that never end, large ones too or not.
+    #[epics_macros_rs::epics_test]
+    async fn no_flood_of_updates_holds_an_answer_for_ever() {
+        let (small, large) = (1000, UPDATES_AHEAD_BYTES as usize + 1);
+        for ask in [Wire::get, Wire::put, Wire::rpc] {
+            for larges in 0..=2 {
+                let mut wire = Wire::new(8);
+                let [(_a, a), (_b, b), (_c, c)] = monitors(&mut wire, ["a", "b", "c"]).await;
+                let refill = |id| match id {
+                    1 => a.send_large(1, small),
+                    of => [&b, &c][usize::from(of == 3)].send_large(of, large),
+                };
+                (0..1000).for_each(|_| refill(1));
+                (2..2 + larges).for_each(|of| (0..3).for_each(|_| refill(of)));
+                let _end = ask(&wire, 9);
+                let mut ahead = Vec::new();
+                while !ahead.contains(&9) {
+                    assert!(ahead.len() < 1000, "for ever");
+                    let ids = wire.one().await;
+                    ids.iter().filter(|id| **id != 9).for_each(|id| refill(*id));
+                    ahead.extend(ids);
+                }
+                let at = ahead.iter().position(|id| *id == 9);
+                ahead.truncate(at.expect("written"));
+                let smalls = ahead.iter().filter(|id| **id == 1).count();
+                let most = (UPDATES_AHEAD_BYTES as usize).div_ceil(small);
+                assert!(ahead.len() - smalls <= 1, "{ahead:?}");
+                // One more may be on its way.
+                assert!((most..=most + 1).contains(&smalls), "{larges} {smalls}");
+            }
+        }
+    }
+
+    /// Large updates without end, and an answer for each one written.
+    #[epics_macros_rs::epics_test]
+    async fn answers_without_a_gap_starve_no_large_update() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        for ask in [Wire::get, Wire::put, Wire::rpc] {
+            for waiting in [1, 40] {
+                let mut wire = Wire::new(8);
+                let opened = monitors(&mut wire, ["a", "b", "c"]).await;
+                let mut sent = [0; 3];
+                for (id, (_, post)) in opened.iter().enumerate() {
+                    (0..2).for_each(|_| post.send_large(id as u16, large));
+                }
+                (0..waiting).for_each(|_| drop(ask(&wire, 9)));
+                let mut answers = 0;
+                while answers < 12 * waiting {
+                    for id in wire.one().await {
+                        match opened.get(usize::from(id)) {
+                            Some((_, post)) => {
+                                sent[usize::from(id)] += 1;
+                                post.send_large(id, large);
+                            }
+                            None => {
+                                answers += 1;
+                                drop(ask(&wire, 9));
+                            }
+                        }
+                    }
+                }
+                assert!(sent.iter().all(|sent| *sent >= 3), "{waiting}: {sent:?}");
+                for (_, post) in &opened {
+                    assert!(post.encodings.load(Ordering::Relaxed) <= 2);
+                }
+            }
+        }
+    }
+
+    /// Between small updates, whose monitor has its turns as before.
+    #[epics_macros_rs::epics_test]
+    async fn a_large_update_stays_back_for_its_own_size_alone() {
+        let large = UPDATES_AHEAD_BYTES as usize + 1;
+        let mut wire = Wire::new(8);
+        let [(_a, a), (_b, b)] = monitors(&mut wire, ["a", "b"]).await;
+        (1..=2).for_each(|id| a.send_large(id, large));
+        (3..=4).for_each(|id| a.send(id).unwrap());
+        b.send(5).unwrap();
+        b.send_large(6, large);
+        b.send(7).unwrap();
+        let _first = wire.put(8);
+        assert_eq!(wire.written(3).await, [1, 5, 8]);
+        let _second = wire.put(9);
+        assert_eq!(wire.written(6).await, [2, 3, 4, 9, 6, 7]);
+        assert_idle(&wire.tx.tx.host);
+    }
+
+    fn assert_idle(host: &HostQueue) {
+        let turns = host.lock();
+        assert_eq!((turns.lists.barred.len, turns.unwritten), (0, (0, 0)));
+    }
+
+    /// What the bound allows an answer, beside what it did.
+    #[derive(Default)]
+    struct Allowed {
+        /// The updates of each monitor that are not in a write.
+        queues: [std::collections::VecDeque<(u16, usize)>; 4],
+        /// Those of a monitor that is gone, which may be written still.
+        gone: std::collections::HashMap<u16, usize>,
+        /// The answers that wait: whether each is a read's, and [`Self::given`].
+        answers: std::collections::BTreeMap<u16, (bool, (usize, usize))>,
+        /// The bytes of small updates and the number of large ones.
+        sent: (usize, usize),
+        /// The large ones of the write that is not over.
+        unwritten: usize,
+        /// The small ones before each of the last two writes.
+        before: [usize; 2],
+        /// The small ones before the last reply of a read, for which others waited.
+        read: usize,
+        /// What stayed back at each of the last two writes for an answer that has had
+        /// its large one: another large one, and what its monitor has behind it.
+        held: [Vec<u16>; 2],
+    }
+
+    impl Allowed {
+        fn given(&mut self, id: u16, reads: bool) {
+            let since = (self.sent.0, self.sent.1 - self.unwritten);
+            self.answers.insert(id, (reads, since));
+        }
+
+        fn fills(&mut self, ids: &[u16]) {
+            self.before = [self.before[1], self.sent.0];
+            self.held = [std::mem::take(&mut self.held[1]), Vec::new()];
+            self.unwritten = 0;
+            ids.iter().for_each(|id| {
+                self.stays_back();
+                match self.answers.remove(id) {
+                    Some((reads, given)) => self.answer(*id, reads, given),
+                    None => self.update(*id),
+                }
+            });
+        }
+
+        fn update(&mut self, id: u16) {
+            let mut queues = self.queues.iter_mut();
+            let len = match queues.find(|queue| queue.front().is_some_and(|(of, _)| *of == id)) {
+                Some(queue) => queue.pop_front().expect("its first").1,
+                None => self.gone.remove(&id).expect("written once, in its turn"),
+            };
+            let mut reads = self.answers.iter().filter(|(_, (reads, _))| *reads);
+            assert!(reads.all(|(of, _)| *of > id), "{id} ahead of an older read");
+            if is_large(len) {
+                self.sent.1 += 1;
+                self.unwritten += 1;
+            } else {
+                self.sent.0 += len;
+            }
+        }
+
+        fn stays_back(&mut self) {
+            let mut waiting = self.answers.values();
+            if waiting.any(|(_, given)| self.sent.1 > given.1) {
+                let large =
+                    |queue: &&VecDeque<_>| queue.front().is_some_and(|(_, len)| is_large(*len));
+                let held = self.queues.iter().filter(large).flatten();
+                self.held[1].extend(held.map(|(id, _)| id));
+            }
+        }
+
+        /// The next update of each monitor that is older than `id`.
+        fn older(&self, id: u16) -> impl Iterator<Item = &(u16, usize)> {
+            let next = self.queues.iter().filter_map(|queue| queue.front());
+            next.filter(move |(of, _)| *of < id)
+        }
+
+        fn answer(&self, id: u16, reads: bool, given: (usize, usize)) {
+            let bound = UPDATES_AHEAD_BYTES as usize;
+            let mut waiting = self.answers.iter();
+            let older = waiting.find(|(of, (of_read, _))| **of < id && (*of_read || !reads));
+            assert_eq!(older, None, "{id} ahead of an older one");
+            let large = self.sent.1 - given.1;
+            assert!(large <= 1, "{id} waited for {large} large ones");
+            let since = given.0.max(self.read);
+            assert!(self.before[0] < since + bound, "{id} waited too long");
+            if self.sent.0 - given.0 >= bound {
+                return;
+            }
+            for (of, len) in self.older(id) {
+                let held = reads && self.held.iter().flatten().any(|held| held == of);
+                let may_pass = held || large == 1 && is_large(*len);
+                assert!(may_pass, "{id} ahead of {of}, {len} bytes: {large} large");
+            }
+        }
+
+        /// What is still to be written.
+        fn left(&self) -> usize {
+            let queued = self.queues.iter().map(|queue| queue.len());
+            self.answers.len() + queued.sum::<usize>()
+        }
+    }
+
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Something that is polled when it is woken, as its task would be.
+    struct Task(Arc<Woken>);
+
+    impl Task {
+        fn new() -> Self {
+            Self(Arc::new(Woken(true.into())))
+        }
+
+        fn is_woken(&self) -> bool {
+            self.0.0.load(Ordering::Acquire)
+        }
+
+        fn poll<T>(&self, future: impl Future<Output = T>) -> std::task::Poll<T> {
+            self.0.0.store(false, Ordering::Release);
+            let waker = Waker::from(self.0.clone());
+            std::pin::pin!(future).poll(&mut Context::from_waker(&waker))
+        }
+    }
+
+    /// A GET whose source takes its time.
+    struct Reading {
+        reply: std::pin::Pin<Box<dyn Future<Output = ()>>>,
+        /// Once the source has answered.
+        task: Option<Task>,
+    }
+
+    /// A connection whose tasks run one step at a time, in any order, with what is
+    /// written on the way to the client meanwhile.
+    struct Steps {
+        wire: Wire,
+        allowed: Allowed,
+        reading: Vec<Reading>,
+        batch: WriteBatch,
+        /// What the writer took from `rx`, once it is to look at the line.
+        looks: Option<Option<Outbound>>,
+        /// The writer's, and what it asked for as it began to wait.
+        waits: Option<(Task, Option<usize>)>,
+    }
+
+    impl Steps {
+        fn read(&mut self, id: u16) {
+            self.allowed.given(id, true);
+            let (turn, guard) = (self.wire.read(), self.wire.guard(id));
+            let tx = self.wire.tx.clone();
+            let reply = async move {
+                let reply = guard.reply(&tx, turn, move |_| ExecReply::done(frame(id)));
+                drop(reply.await);
+            };
+            self.reading.push(Reading {
+                reply: Box::pin(reply),
+                task: None,
+            });
+        }
+
+        fn put(&mut self, id: u16) {
+            self.allowed.given(id, false);
+            let _put = self.wire.put(id);
+        }
+
+        /// Unless the monitor `at` is gone.
+        fn post(&mut self, opened: &[(OpEnd, Post)], at: usize, id: u16, len: usize) {
+            let (end, post) = &opened[at];
+            if !end.0.is(OpEndState::DEAD) {
+                post.send_large(id, len);
+                self.allowed.queues[at].push_back((id, len));
+            }
+        }
+
+        /// The source of the read `at` answers.
+        fn answers(&mut self, at: usize) {
+            if let Some(reading) = self.reading.get_mut(at) {
+                reading.task.get_or_insert_with(Task::new);
+            }
+        }
+
+        /// One step of a task that is woken; whether there was one.
+        async fn step(&mut self) -> bool {
+            let woken = |of: &Reading| of.task.as_ref().is_some_and(Task::is_woken);
+            if let Some(at) = self.reading.iter().position(woken) {
+                let Reading { reply, task } = &mut self.reading[at];
+                let task = task.as_ref().expect("it is woken");
+                if task.poll(reply.as_mut()).is_ready() {
+                    self.reading.remove(at);
+                    self.allowed.read = self.allowed.sent.0;
+                }
+                return true;
+            }
+            if let Some(first) = self.looks.take() {
+                self.fill(first).await;
+                return true;
+            }
+            if !self.batch.lens.is_empty() {
+                written(&mut self.batch).await;
+                self.wire.give_room();
+                self.allowed.unwritten = 0;
+                self.looks = Some(None);
+                return true;
+            }
+            let (task, seated) = self.waits.get_or_insert_with(|| {
+                let seated = self.wire.queues.subscribers.takes_answers();
+                (Task::new(), seated)
+            });
+            if !task.is_woken() {
+                return false;
+            }
+            if let std::task::Poll::Ready(first) = task.poll(self.wire.next(*seated)) {
+                self.waits = None;
+                self.looks = Some(first);
+            }
+            true
+        }
+
+        async fn fill(&mut self, first: Option<Outbound>) {
+            self.wire.queues.fill(first, &mut self.batch).await;
+            self.allowed.fills(&ids(&self.batch));
+        }
+
+        async fn run(&mut self) {
+            let mut steps = 0;
+            while self.step().await {
+                steps += 1;
+                assert!(steps < 10_000, "no end");
+            }
+        }
+
+        async fn answers_all(&mut self) {
+            (0..self.reading.len()).for_each(|at| self.answers(at));
+            self.rest().await;
+        }
+
+        /// Run until every task waits: no wake is missing then, and nothing waits
+        /// but for a source.
+        async fn rest(&mut self) {
+            self.run().await;
+            let left = (self.allowed.left(), self.reading.len());
+            if self.reading.iter().all(|of| of.task.is_some()) {
+                assert_eq!(left, (0, 0), "a standstill");
+            }
+            let tasks = self.reading.iter().filter_map(|of| of.task.as_ref());
+            tasks.for_each(|task| task.0.wake_by_ref());
+            self.waits = None;
+            self.wire.tx.tx.host.let_go();
+            self.wire.queues.subscribers.barred = true;
+            self.fill(None).await;
+            self.run().await;
+            let looked = (self.allowed.left(), self.reading.len());
+            assert_eq!(looked, left, "a look that was missing");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn random_answers_wait_for_what_the_bound_says() {
+        for seed in 0..200 {
+            println!("seed {seed}");
+            tokio::task::unconstrained(random_answers(Dice(seed))).await;
+        }
+    }
+
+    async fn random_answers(mut dice: Dice) {
+        let bound = UPDATES_AHEAD_BYTES as usize;
+        let mut wire = Wire::new(8);
+        let opened = monitors(&mut wire, ["", "a", "b", "c"]).await;
+        wire.tx.tx.host.lock().share = [1, WRITER_COALESCE_BYTES][dice.below(2) as usize];
+        let lens = match dice.below(3) {
+            0 => [100, 1000, 30_000, bound + 1],
+            1 => [1000, bound / 3, bound, bound + 1],
+            _ => [1000, bound - 1, bound + 1, 2 * bound],
+        };
+        let mut full = None;
+        let mut steps = Steps {
+            wire,
+            allowed: Allowed::default(),
+            reading: Vec::new(),
+            batch: WriteBatch::default(),
+            looks: None,
+            waits: None,
+        };
+        // How many sources take their time, and how often each thing happens.
+        let slow = dice.below(3);
+        let often = [1, 4, 2, 8, 2, 8, 8].map(|most| 1 + dice.below(most));
+        let mut ids = 1..;
+        for _ in 0..60 {
+            let mut at = dice.below(often.iter().sum());
+            let happens = often.iter().position(|often| {
+                let left = at.checked_sub(*often);
+                at = left.unwrap_or(at);
+                left.is_none()
+            });
+            let id = ids.next().expect("there are more");
+            match happens.expect("one of them") {
+                0 => {
+                    let at = dice.below(12) as usize;
+                    if let Some((end, _)) = opened.get(at) {
+                        end.kill();
+                        let left = steps.allowed.queues[at].drain(..);
+                        steps.allowed.gone.extend(left);
+                    }
+                }
+                // An answer whose large one is written, with another behind it.
+                1 => {
+                    steps.answers_all().await;
+                    full = (dice.below(4) > 0).then(|| steps.wire.fill_line());
+                    let at = dice.below(4) as usize;
+                    steps.post(&opened, at, id, bound + 1);
+                    steps.post(&opened, at, ids.next().expect("as above"), bound + 1);
+                    while steps.batch.lens.is_empty() && steps.step().await {}
+                    steps.put(ids.next().expect("as above"));
+                    steps.step().await;
+                    steps.wire.queues.subscribers.take_turns().await;
+                }
+                2 => steps.put(id),
+                3 => {
+                    steps.read(id);
+                    if dice.below(3) >= slow {
+                        steps.answers(steps.reading.len() - 1);
+                    }
+                }
+                4 if dice.below(2) == 0 => steps.answers_all().await,
+                4 => steps.answers(dice.below(3) as usize),
+                5 => {
+                    if steps.looks.is_some() && dice.below(2) == 0 {
+                        steps.wire.queues.subscribers.take_turns().await;
+                    } else if !steps.step().await {
+                        steps.rest().await;
+                    }
+                }
+                _ => {
+                    let at = dice.below(4) as usize;
+                    steps.post(&opened, at, id, lens[dice.below(4) as usize]);
+                }
+            }
+        }
+        steps.rest().await;
+        while !steps.reading.is_empty() {
+            steps.answers(dice.below(steps.reading.len() as u64) as usize);
+            steps.rest().await;
+        }
+        drop(full);
+        for (_, post) in &opened {
+            assert!(post.encodings.load(Ordering::Relaxed) <= 2);
+        }
+        let host = &steps.wire.tx.tx.host;
+        assert_idle(host);
+        assert_ages(&host.lock());
+    }
+
+    /// Whatever the answer ahead of it has waited for.
+    #[epics_macros_rs::epics_test]
+    async fn each_put_waits_for_as_much_since_it_was_over() {
+        let mut wire = Wire::new(8);
+        let [(_monitor, post)] = monitors(&mut wire, [""]).await;
+        (1..=6).for_each(|id| post.send_large(id, UPDATES_AHEAD_BYTES as usize / 2));
+        let _first = wire.put(8);
+        wire.queues.subscribers.take_turns().await;
+        assert_eq!(wire.batch(None).await, [1]);
+        assert_eq!(wire.batch(None).await, [2]);
+        let _second = wire.put(9);
+        assert_eq!(wire.written(6).await, [8, 3, 4, 9, 5, 6]);
+    }
+
+    /// The first has gone without them: one monitor has more to send, the other
+    /// had no turn, and its op goes on or ends.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_behind_one_that_waited_waits_for_the_updates_that_are_left() {
+        for ends in [false, true] {
+            let mut wire = Wire::new(8);
+            let [(_a, a), (end, b)] = monitors(&mut wire, ["", "other"]).await;
+            a.send_large(1, UPDATES_AHEAD_BYTES as usize);
+            (2..=3).for_each(|id| a.send(id).unwrap());
+            b.send(4).unwrap();
+            let _first = wire.put(8);
+            wire.queues.subscribers.take_turns().await;
+            assert_eq!(wire.batch(None).await, [1]);
+            assert_eq!(wire.batch(None).await, [8]);
+            let mut ended = std::pin::pin!(all_ended(vec![end.end()]));
+            if ends {
+                assert!(polled(ended.as_mut()).is_pending());
+            }
+            let _second = wire.put(9);
+            let written = wire.written(4).await;
+            assert_eq!(written[3], 9, "{written:?}");
+        }
+    }
+
+    /// What is dropped with its op is not written.
+    #[epics_macros_rs::epics_test]
+    async fn a_dropped_update_ends_no_wait() {
+        let bound = UPDATES_AHEAD_BYTES as usize;
+        for size in [bound, bound + 1] {
+            let mut wire = Wire::new(8);
+            let [(end, a), (_b, b)] = monitors(&mut wire, ["other"; 2]).await;
+            a.send_large(1, size);
+            b.send(2).unwrap();
+            b.send_large(3, bound + 1);
+            b.send(4).unwrap();
+            let _end = wire.get(9);
+            wire.queues.subscribers.take_turns().await;
+            end.kill();
+            assert_eq!(wire.written(4).await, [2, 3, 4, 9]);
+            assert_idle(&wire.tx.tx.host);
+        }
+    }
+
+    /// The bytes count from when the read takes its place, not from its reply.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_owes_no_other_name_what_was_written_before_its_reply() {
+        for (before, after) in [
+            ([1].as_slice(), [2, 9, 3, 4].as_slice()),
+            (&[1, 2], &[9, 3, 4]),
+        ] {
+            let mut wire = Wire::new(8);
+            let [(_monitor, post)] = monitors(&mut wire, ["other"]).await;
+            (1..=2).for_each(|id| post.send_large(id, UPDATES_AHEAD_BYTES as usize / 2));
+            (3..=4).for_each(|id| post.send(id).unwrap());
+            let (guard, tx, turn) = (wire.guard(9), wire.tx.clone(), wire.read());
+            assert_eq!(wire.written(before.len()).await, before);
+            let mut reply = Box::pin(guard.reply(&tx, turn, |_| ExecReply::done(frame(9))));
+            assert!(polled(reply.as_mut()).is_ready());
+            assert_eq!(wire.written(after.len()).await, after);
+        }
+    }
+
+    /// Its first turn brings no frame, and it is what the read waits for.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_with_nothing_to_send_lets_the_answer_go() {
+        let mut wire = Wire::new(8);
+        wire.tx.tx.host.lock().share = 0;
+        let (_monitor, _post) = wire.monitor(1).await;
+        let _end = wire.get(2);
+        assert_eq!(wire.waiting(), 1, "it waits");
+        wire.tx.tx.host.lock().share = 1;
+        let told = polled(std::pin::pin!(wire.queues.subscribers.drive())).is_ready();
+        assert!(told, "the writer looks again");
+        assert_eq!(wire.written_now().await, [2]);
+    }
+
+    /// Its last update leaves no room for the turn that a post gave it.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_waits_for_no_monitor_that_is_gone() {
+        let mut wire = Wire::new(8);
+        let [(end, post)] = monitors(&mut wire, ["other"]).await;
+        post.send(1).unwrap();
+        let _end = wire.get(2);
+        assert_eq!(wire.waiting(), 1, "it waits");
+        drop(end);
+        assert_eq!(wire.written_now().await, [1, 2]);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_late_wake_of_a_monitor_that_is_gone_holds_no_answer() {
+        let mut wire = Wire::new(8);
+        let [(end, _post)] = monitors(&mut wire, ["other"]).await;
+        let seated = &wire.queues.subscribers.seats.seated;
+        let waker = seated[0].as_ref().expect("seated").waker.clone();
+        end.kill();
+        wire.queues.subscribers.take_turns().await;
+        waker.wake();
+        let _end = wire.get(1);
+        assert_eq!(wire.written_now().await, [1]);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_that_waits_for_updates_leaves_with_its_op_or_its_channel() {
+        for name in ["", "other"] {
+            for ends in [AnswersOf::Op(8), AnswersOf::Channel(1)] {
+                let mut wire = Wire::new(8);
+                let [(_monitor, post)] = monitors(&mut wire, [name]).await;
+                post.send(1).unwrap();
+                (2..=4).for_each(|id| post.send(id).unwrap());
+                wire.get(8);
+                wire.queues.subscribers.take_turns().await;
+                assert_eq!(wire.batch(None).await, [1]);
+                assert!(wire.held() > 0, "it waits still");
+                let expected = match ends {
+                    AnswersOf::Op(op) => {
+                        wire.tx.tx.host.take_back(op.into());
+                        assert_eq!(wire.held(), 0);
+                        vec![2, 3, 4]
+                    }
+                    AnswersOf::Channel(_) => {
+                        wire.tx.tx.send_in_turn(ends, frame(7)).await;
+                        vec![8, 7, 2, 3, 4]
+                    }
+                };
+                let mut ids = wire.written_now().await;
+                ids.extend(wire.written(expected.len() - ids.len()).await);
+                assert_eq!(ids, expected, "{name}");
+                assert_eq!((wire.waiting(), wire.held()), (0, 0));
+            }
+        }
+    }
+
     /// Another monitor joins the line between an update's turn and its frame.
     #[epics_macros_rs::epics_test]
     async fn an_answer_waits_for_every_update_whoever_joins_the_line() {
@@ -26791,7 +30923,7 @@ mod reply_order_tests {
         let opened = wire.tx.tx.send_hosting(1, frame(1), |tx| {
             let task = async move {
                 while let Some(id) = posts.recv().await {
-                    tx.turn(1 + posts.len()).await;
+                    tx.turn(1 + posts.len(), None).await;
                     let join = || other.send(9).unwrap();
                     (id == 4).then(join);
                     let _ = tx.send(frame(id)).await;
@@ -26898,6 +31030,53 @@ mod reply_order_tests {
         }
     }
 
+    /// Its client may have it and post before the thread that queued it goes on.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_waits_no_more_once_the_writer_can_have_it() {
+        struct Writer(Arc<HostQueue>, parking_lot::Mutex<Vec<bool>>);
+        impl Wake for Writer {
+            fn wake(self: Arc<Self>) {
+                let marks = &self.0.replies.updates.replies;
+                self.1.lock().push(marks.is_due(marks.latest()));
+            }
+        }
+        let mut wire = Wire::new(8);
+        let tx = wire.tx.tx.clone();
+        let writer = Arc::new(Writer(tx.host.clone(), Default::default()));
+        let waker = Waker::from(writer.clone());
+        let mut queued = std::pin::pin!(wire.queues.rx.recv());
+        let taken = queued.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(taken.is_pending());
+        tx.send_in_turn(AnswersOf::Op(1), frame(1)).await;
+        assert_eq!(*writer.1.lock(), [true]);
+    }
+
+    /// A reply that is not sent is none that the writer looks for in `rx`.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_given_up_unsent_keeps_nothing_waiting() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let tx = wire.tx.tx.clone();
+        let read = wire.read();
+        let of = AnswerKey {
+            sid: 1,
+            ioid: 1,
+            op: 1,
+        };
+        let of_read = wire.tx.clone();
+        let encode = |_: &SrvTx| ExecReply::done(frame(1));
+        let (_, reply) = of_read.reserve_reply(encode, read, of).await;
+        assert!(matches!(reply, Some(ExecPermit::Rx(_))));
+        post.send(2).unwrap();
+        assert_eq!(wire.written_now().await, [0; 0]);
+        drop(reply);
+        assert_eq!(wire.written_now().await, [2]);
+        tx.send_in_turn(AnswersOf::Op(1), frame(3)).await;
+        assert_eq!(wire.written(1).await, [3]);
+        post.send(4).unwrap();
+        assert_eq!(wire.written_now().await, [4]);
+    }
+
     /// The INIT that uses the op's ioid again, and the end of its channel.
     #[epics_macros_rs::epics_test]
     async fn a_reply_in_turn_passes_no_answer_of_its_own() {
@@ -26920,7 +31099,6 @@ mod reply_order_tests {
             let mut wire = Wire::new(8);
             let (monitor, post) = wire.monitor(0).await;
             let (_other, others) = wire.monitor(1).await;
-            let read = wire.read();
             post.send(2).unwrap();
             others.send(3).unwrap();
             wire.queues.subscribers.take_turns().await;
@@ -26929,13 +31107,9 @@ mod reply_order_tests {
             }
             post.send(9).unwrap();
             monitor.kill();
-            let tx = wire.tx.clone();
-            let mut reply = std::pin::pin!(tx.send_in_turn(0, frame(4)));
-            assert!(polled(reply.as_mut()).is_pending());
-            let _end = wire.reply(read, 1);
-            let left: &[u16] = if numbered { &[1, 2, 3, 4] } else { &[1, 4, 3] };
-            let (written, ()) = tokio::join!(wire.written(left.len()), reply);
-            assert_eq!(written, left);
+            wire.tx.send_in_turn(0, frame(4)).await;
+            let left: &[u16] = if numbered { &[2, 3, 4] } else { &[4, 3] };
+            assert_eq!(wire.written(left.len()).await, left);
             assert_eq!(wire.tx.tx.host.lock().unwritten.0, 0);
         }
     }
@@ -26953,6 +31127,290 @@ mod reply_order_tests {
         assert_eq!(written(&mut batch).await, [0]);
         post.send(1).unwrap();
         assert_eq!(wire.written(1).await, [1]);
+    }
+
+    /// An INIT, a MONITOR's with its subscriber, and the end of a channel.
+    #[epics_macros_rs::epics_test]
+    async fn the_read_loop_does_not_wait_for_a_read() {
+        let mut wire = Wire::new(8);
+        let read = wire.read();
+        let std::task::Poll::Ready((_monitor, post)) = polled(std::pin::pin!(wire.unseated(2)))
+        else {
+            panic!("it waits with a MONITOR's INIT");
+        };
+        post.send(3).unwrap();
+        for (answers, id) in [(AnswersOf::Op(4), 4), (AnswersOf::Channel(1), 5)] {
+            let reply = wire.tx.tx.send_in_turn(answers, frame(id));
+            assert!(polled(std::pin::pin!(reply)).is_ready(), "{id}");
+        }
+        assert_eq!(wire.written_now().await, [0u16; 0]);
+        let _end = wire.reply(read, 1);
+        let got = wire.written(5).await;
+        let replies = got.iter().copied().filter(|id| *id != 3);
+        assert_eq!(replies.collect::<Vec<_>>(), [1, 2, 4, 5]);
+        let at = |id| got.iter().position(|got| *got == id);
+        assert!(at(2) < at(3), "{got:?}");
+        assert_eq!((wire.waiting(), wire.held()), (0, 0));
+    }
+
+    /// Of those no op waits for, a full line drops the answers and keeps the
+    /// replies of the read loop.
+    #[epics_macros_rs::epics_test]
+    async fn a_full_line_keeps_the_replies_of_the_read_loop() {
+        let mut wire = Wire::full().await;
+        for id in [2, 3] {
+            let answer = AnswerBody::Encoded(ExecReply::done(long(id, 1 << 20)));
+            wire.answer(id).here(answer);
+        }
+        assert_eq!(wire.batch(None).await, [2]);
+        let _put = wire.put(1);
+        for (answers, id) in [(AnswersOf::Op(4), 4), (AnswersOf::Channel(1), 5)] {
+            let reply = wire.tx.tx.send_in_turn(answers, frame(id));
+            assert!(polled(std::pin::pin!(reply)).is_ready(), "{id}");
+        }
+        let monitor = polled(std::pin::pin!(wire.unseated(6)));
+        assert!(monitor.is_ready());
+        let host = wire.tx.tx.host.clone();
+        for op in [1, 4, 5, 6] {
+            host.take_back(op);
+        }
+        let full = wire.fill_line();
+        assert!(host.replies.make_room(9));
+        drop(full);
+        assert_eq!(wire.written(5).await, [3, 4, 5, 6, 0]);
+    }
+
+    /// It takes the line's lock as it is dropped.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_in_the_line_ends_with_its_op_or_the_writer() {
+        for writer_ends in [false, true] {
+            let mut wire = Wire::new(8);
+            let ahead = wire.read();
+            let subscription = Arc::new(());
+            let held = subscription.clone();
+            let opened = wire.tx.tx.send_hosting(1, frame(1), |tx| {
+                let task = async move {
+                    let _held = (tx, held);
+                    std::future::pending::<()>().await
+                };
+                (task, ())
+            });
+            let std::task::Poll::Ready((end, ())) = polled(std::pin::pin!(opened)) else {
+                panic!("the read loop waits");
+            };
+            if writer_ends {
+                let Wire { tx, queues, .. } = wire;
+                drop(queues);
+                assert_eq!(Arc::strong_count(&subscription), 1);
+                drop((ahead, end, tx));
+            } else {
+                drop((end, ahead));
+                assert_eq!(wire.written_now().await, [1]);
+                assert_eq!(Arc::strong_count(&subscription), 1);
+            }
+        }
+    }
+
+    /// The writer goes while the read loop has the place of an INIT's reply.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_whose_writer_is_gone_ends_with_its_place() {
+        let Wire { tx, queues, .. } = Wire::new(8);
+        let subscription = Arc::new(());
+        let held = subscription.clone();
+        let (subscriber, ()) = tx.tx.hosted(1, |tx| {
+            let task = async move {
+                let _held = (tx, held);
+                std::future::pending::<()>().await
+            };
+            (task, ())
+        });
+        let reply = tx.tx.room_from_loop(frame(1)).await.expect("a writer");
+        let mut turn = ReplyTurn::take(&tx.tx.host, AnswersOf::Op(1));
+        drop(queues);
+        turn.left = Left::Answer(Laid::reply(reply, Some(subscriber)));
+        drop(turn);
+        assert_eq!(Arc::strong_count(&subscription), 1);
+    }
+
+    /// `reply` sent until one waits, and how many did not.
+    async fn sent_until_one_waits<F: Future<Output = ()>>(
+        most: u16,
+        reply: impl Fn(u16) -> F,
+    ) -> (u16, std::pin::Pin<Box<F>>) {
+        for sent in 0..=most {
+            // tokio lets a task take 128 permits in one go.
+            let_others_run().await;
+            let mut next = Box::pin(reply(sent));
+            if polled(next.as_mut()).is_pending() {
+                return (sent, next);
+            }
+        }
+        panic!("{most} replies and one more, and none waits");
+    }
+
+    const _: () = assert!(
+        size_of::<(Queued, Option<HostedSubscriber>)>() + 2 * size_of::<NumberedAnswer>() + 32
+            <= LOOP_REPLY_COST
+    );
+
+    /// Eight replies of this length take all room.
+    const EIGHTH: usize = LOOP_REPLIES_BYTES / 8 - LOOP_REPLY_COST;
+    const SMALLEST: usize = PvaHeader::SIZE + 2;
+
+    #[epics_macros_rs::epics_test]
+    async fn the_read_loop_waits_for_room_for_its_replies() {
+        for numbered in [false, true] {
+            for (len, fit) in [
+                (EIGHTH, 8),
+                (EIGHTH + 1, 7),
+                (LOOP_REPLIES_BYTES / 2, 1),
+                (LOOP_REPLIES_BYTES * 2, 1),
+                (SMALLEST, LOOP_REPLIES_BYTES / (SMALLEST + LOOP_REPLY_COST)),
+            ] {
+                let fit = fit as u16;
+                let mut wire = Wire::new(64);
+                let ahead = wire.read();
+                let tx = wire.tx.tx.clone();
+                let reply = |at: u16| {
+                    let (tx, reply) = (tx.clone(), long(1 + at, len));
+                    async move {
+                        if numbered {
+                            tx.send_in_turn(AnswersOf::Op(at.into()), reply).await;
+                        } else {
+                            tx.reply_out_of_turn(reply).await;
+                        }
+                    }
+                };
+                let (sent, last) = sent_until_one_waits(fit, reply).await;
+                assert_eq!(sent, fit, "{len} bytes, numbered {numbered}");
+                drop(ahead);
+                let all = usize::from(sent) + 1;
+                let (got, ()) = tokio::join!(wire.written(all), last);
+                assert_eq!(got, (1..=sent + 1).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// What the read loop answers behind no read keeps its place ahead of what
+    /// it answers later: a client may not hear of a channel's end before it
+    /// hears of the channel.
+    #[epics_macros_rs::epics_test]
+    async fn the_end_of_a_channel_does_not_pass_its_create() {
+        for (slots, reads) in [(1, 1), (8, 1), (1, 0), (8, 0)] {
+            let mut wire = Wire::new(slots);
+            let ahead: Vec<_> = (0..reads).map(|_| wire.read()).collect();
+            let tx = wire.tx.tx.clone();
+            for id in [1, 2] {
+                let create = tx.reply_out_of_turn(frame(id));
+                assert!(polled(std::pin::pin!(create)).is_ready(), "{id}");
+            }
+            let end = tx.send_behind(Vec::new(), 2, frame(3));
+            assert!(polled(std::pin::pin!(end)).is_ready());
+            drop(ahead);
+            let got = wire.written(3).await;
+            assert_eq!(got, [1, 2, 3], "{slots} slots, {reads} reads");
+        }
+    }
+
+    /// One that found no room in the writer's queue is not passed by a later one
+    /// that does, also if the writer is in the middle of a batch.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_behind_no_read_does_not_pass_one_that_waits() {
+        for (numbered, in_batch) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("numbered {numbered}, in a batch {in_batch}");
+            let mut wire = Wire::new(1);
+            let tx = wire.tx.tx.clone();
+            for id in [1, 2] {
+                let reply = tx.reply_out_of_turn(frame(id));
+                assert!(polled(std::pin::pin!(reply)).is_ready(), "{case}: {id}");
+            }
+            wire.queues.first = wire.queues.rx.try_recv().ok();
+            let laid = if numbered {
+                polled(std::pin::pin!(tx.send_in_turn(AnswersOf::Op(3), frame(3))))
+            } else {
+                polled(std::pin::pin!(tx.reply_out_of_turn(frame(3))))
+            };
+            assert!(laid.is_ready(), "{case}");
+            assert_eq!(wire.queues.rx.len(), 1, "{case}");
+            let mut batch = WriteBatch::default();
+            if in_batch {
+                wire.queues.take_due(&mut batch, &mut (0, 0));
+            } else {
+                wire.queues.fill(None, &mut batch).await;
+            }
+            assert_eq!(written(&mut batch).await, [1, 2, 3], "{case}");
+        }
+    }
+
+    /// The answer to a SEARCH whose name is found later comes from a task beside
+    /// the read loop, and no reply given after it passes it.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_does_not_pass_the_answer_for_a_name_found_later() {
+        let source = Arc::new(crate::server_native::search::held::HeldSource::default());
+        let claims = Arc::new(Claims::new(source.clone()));
+        let searches = CircuitSearches::new(claims.clone(), "127.0.0.1:34567".parse().unwrap());
+        let mut config = PvaServerConfig::default();
+        config.guid[..2].copy_from_slice(&frame(2));
+        let mut wire = Wire::new(1);
+        let tx = wire.tx.tx.clone();
+        let search = crate::codec::PvaCodec::new().build_search(1, 7, "LATER:X", [0; 4], 0, false);
+        let (search, _) = crate::decode::try_parse_frame(&search).unwrap().unwrap();
+        handle_tcp_search(
+            &searches,
+            &search,
+            &tx,
+            &config,
+            5075,
+            &crate::test_reactor(),
+        )
+        .await
+        .unwrap();
+        tx.reply_out_of_turn(frame(1)).await;
+        wire.queues.first = wire.queues.rx.try_recv().ok();
+        source.looked_up(&["LATER:X"], true);
+        claims.room.is_whole().await;
+        tx.reply_out_of_turn(frame(3)).await;
+        let mut batch = WriteBatch::default();
+        wire.queues.fill(None, &mut batch).await;
+        assert_eq!(written(&mut batch).await, [1, 2, 3]);
+    }
+
+    /// The end of a channel waits for room in a task of its own. INITs read
+    /// after it take the room that comes, and may not stand behind it.
+    #[epics_macros_rs::epics_test]
+    async fn a_channel_ends_among_inits_that_take_all_room() {
+        let mut wire = Wire::new(64);
+        let ahead = wire.read();
+        let tx = wire.tx.tx.clone();
+        let init = |at: u16| {
+            let (tx, reply) = (tx.clone(), long(1 + at, EIGHTH));
+            async move { tx.send_in_turn(AnswersOf::Op(at.into()), reply).await }
+        };
+        for at in 0..8 {
+            assert!(polled(std::pin::pin!(init(at))).is_ready());
+        }
+        let mut end = std::pin::pin!(tx.send_behind(Vec::new(), 1, long(99, EIGHTH)));
+        assert!(polled(end.as_mut()).is_pending());
+        drop(ahead);
+        let mut got = wire.written(8).await;
+        let mut waits = Vec::new();
+        for at in 8..17 {
+            let mut init = Box::pin(init(at));
+            if polled(init.as_mut()).is_pending() {
+                waits.push(init);
+            }
+        }
+        let inits = async {
+            for init in waits {
+                init.await;
+            }
+        };
+        let all = async { tokio::join!(wire.written(10), end, inits).0 };
+        let rest = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, all).await;
+        got.extend(rest.expect("a standstill"));
+        assert_eq!(got.iter().filter(|id| **id == 99).count(), 1);
+        got.retain(|id| *id != 99);
+        assert_eq!(got, (1..=17).collect::<Vec<_>>());
     }
 }
 
@@ -28131,7 +32589,7 @@ mod bfr15_tests {
         handle_destroy_request(
             &destroy_frame(sid, ioid, order),
             &mut channels,
-            &ReplyLine::default(),
+            &HostQueue::new(1, 1),
         )
         .await
         .expect("DESTROY_REQUEST ok");
@@ -28144,7 +32602,7 @@ mod bfr15_tests {
 
     /// Uses up what the running task may do in one turn, and does one piece
     /// of ready work after it.
-    async fn past_the_turn() {
+    pub(super) async fn past_the_turn() {
         for _ in 0..=u32::from(turn::UNITS) {
             #[cfg(tokio_backend)]
             tokio::task::coop::consume_budget().await;
@@ -28250,7 +32708,7 @@ mod bfr15_tests {
         cancel.put_u32(sid, order);
         cancel.put_u32(ioid, order);
         let cancel = synth_frame(Command::CancelRequest, order, cancel);
-        handle_cancel_request(&cancel, &mut channels, &tx.host.replies)
+        handle_cancel_request(&cancel, &mut channels, &tx.host)
             .await
             .expect("CANCEL_REQUEST");
         rx.try_recv().is_ok() || !tx.host.replies.waiting.lock().due.is_empty()
@@ -28480,7 +32938,7 @@ mod bfr15_tests {
         let op_id = begin_exec(
             &mut channels.get_mut(&sid).unwrap(),
             ioid,
-            &Default::default(),
+            &HostQueue::new(1, 1).replies,
         )
         .expect("Idle op accepts the exec");
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Executing);
@@ -28637,10 +33095,10 @@ mod bfr15_tests {
         }
     }
 
-    /// The next reply is encoded at once when the refused one gives up its
-    /// turn, as on another thread.
+    /// The next reply goes on at once when the refused one gives up its turn, as on
+    /// another thread.
     #[epics_macros_rs::epics_test]
-    async fn a_reply_the_ended_writer_refuses_is_freed_before_the_next_turn() {
+    async fn no_reply_is_encoded_behind_one_the_ended_writer_refuses() {
         use std::task::{Context, Wake, Waker};
         type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
         const LEN: usize = 256 * 1024;
@@ -28667,34 +33125,42 @@ mod bfr15_tests {
             srv_tx,
             crate::server_native::peers::ChannelStat::new(String::new()),
         );
-        chan_tx.send(vec![0u8; LEN / 2]).await.expect("a frame");
+        // It leaves room, but not for a whole reply, and the line has none.
+        chan_tx.send(vec![0u8]).await.expect("a frame");
+        let line = &chan_tx.tx.host.replies.held;
+        line.sum.fetch_add(line.limit, Ordering::Relaxed);
         let encoded = Arc::new(AtomicUsize::new(0));
+        let ended = Arc::new(AtomicUsize::new(0));
         let reply = || {
             let (chan_tx, encoded) = (chan_tx.clone(), encoded.clone());
+            let ended = ended.clone();
             Box::pin(async move {
                 let encode = move |_: &SrvTx| {
                     encoded.fetch_add(1, Ordering::Relaxed);
                     ExecReply::done(vec![1u8; LEN])
                 };
                 let turn = super::ReplyTurn::take(&chan_tx.tx.host, super::AnswersOf::Op(1));
-                let reply = super::UnsentReply::Waiting(encode, turn);
-                let sent = chan_tx.reserve_reply(reply).await;
-                assert!(sent.1.is_none(), "the writer has ended");
+                let of = super::AnswerKey {
+                    sid: 1,
+                    ioid: 1,
+                    op: 1,
+                };
+                let sent = chan_tx.reserve_reply(encode, turn, of).await;
+                assert!(matches!(sent, (false, None)), "the writer has ended");
+                ended.fetch_add(1, Ordering::Relaxed);
             })
         };
-        let ((), held) = crate::test_alloc::peak_bytes(|| {
-            let mut first = reply();
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            let next = Arc::new(Next(parking_lot::Mutex::new(reply())));
-            assert!(!next.poll(), "the first reply has the turn");
-            assert_eq!(encoded.load(Ordering::Relaxed), 1);
+        let mut first = reply();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let next = Arc::new(Next(parking_lot::Mutex::new(reply())));
+        assert!(!next.poll(), "the first reply has the turn");
+        assert_eq!(encoded.load(Ordering::Relaxed), 1);
 
-            budget.sem.close();
-            assert!(first.as_mut().poll(&mut cx).is_ready());
-            assert_eq!(encoded.load(Ordering::Relaxed), 2);
-        });
-        assert!(held < 2 * LEN, "{held} bytes held for one reply of {LEN}");
+        budget.sem.close();
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(ended.load(Ordering::Relaxed), 2);
+        assert_eq!(encoded.load(Ordering::Relaxed), 1);
     }
 
     /// The defect this reservation exists to close, end to end: the owner
@@ -28971,7 +33437,7 @@ mod bfr15_tests {
         let op_id2 = begin_exec(
             &mut channels.get_mut(&sid).unwrap(),
             ioid,
-            &Default::default(),
+            &HostQueue::new(1, 1).replies,
         )
         .expect("re-EXEC accepted after an error reply");
 
@@ -29023,7 +33489,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(DEFAULT_MAX_MESSAGE_SIZE));
-        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
+        let err = read_frame(&mut reader, &mut rx, &LastRx::unheard())
             .await
             .expect_err("an over-cap header must be refused");
         let msg = err.to_string();
@@ -29046,7 +33512,7 @@ mod inbound_message_cap_tests {
         wire.extend_from_slice(&[0u8; 16]);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let (frame, _) = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
+        let frame = read_frame(&mut reader, &mut rx, &LastRx::unheard())
             .await
             .expect("a message exactly at the cap must be admitted");
         assert_eq!(frame.payload.len(), cap);
@@ -29058,7 +33524,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(cap as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
+        let err = read_frame(&mut reader, &mut rx, &LastRx::unheard())
             .await
             .expect_err("one byte over the cap must be refused");
         assert!(err.to_string().contains("exceeds max_message_size"));
@@ -29072,7 +33538,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, None);
-        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
+        let err = read_frame(&mut reader, &mut rx, &LastRx::unheard())
             .await
             .expect_err("the stream ends after the header, so this cannot succeed");
         // The refusal must be the *stream ending*, not the cap.
@@ -29136,6 +33602,22 @@ mod tx_byte_budget_tests {
             .expect("releasing the oversized frame frees the whole budget");
     }
 
+    /// An ECHO may be the last frame of the read loop's turn: the room for its
+    /// answer is not asked of a budget that is spent.
+    #[epics_macros_rs::epics_test]
+    async fn an_echo_is_answered_at_once_in_a_spent_turn() {
+        let (tx, mut rx, _budget, _subscribers) = SrvTx::channel(8, 1024);
+        let waits = Arc::new(AtomicBool::new(false));
+        for _ in 0..turn::UNITS {
+            turn::take();
+        }
+        let reactor = crate::server_native::blocking::tests::harness_reactor();
+        for n in 0..2u8 {
+            answer_echo(&reactor, &tx, &waits, || vec![n]);
+            assert!(rx.try_recv().is_ok(), "answer {n} waits for a task");
+        }
+    }
+
     /// A producer cancelled after it took its bytes and while it waits for
     /// a queue slot gives the bytes back.
     #[epics_macros_rs::epics_test]
@@ -29159,9 +33641,9 @@ mod tx_byte_budget_tests {
     /// written it, as an `rx` frame does.
     #[epics_macros_rs::epics_test]
     async fn a_hosted_frame_holds_its_bytes_until_written() {
-        let (tx, rx, budget, subscribers) = SrvTx::channel(4, 1024);
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(4, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let free = budget.sem.available_permits();
+        let free = |tx: &SrvTx| tx.host.from_loop.sem.available_permits();
         let (_abort, ()) = tx
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let task = async move {
@@ -29179,7 +33661,7 @@ mod tx_byte_budget_tests {
             2,
             "the INIT reply and the hosted frame"
         );
-        assert_eq!(budget.sem.available_permits(), free - 1);
+        assert_eq!(free(&tx), LOOP_REPLIES_BYTES - LOOP_REPLY_COST - 1);
         assert_eq!(queues.subscribers.host.lock().unwritten, (1, 10));
     }
 
@@ -29400,7 +33882,9 @@ mod tx_byte_budget_tests {
         use tokio::io::AsyncReadExt;
         let (tx, rx, budget, subscribers) = SrvTx::channel(8, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let free = budget.sem.available_permits();
+        let host = tx.host.clone();
+        let free = || [&budget, &host.from_loop].map(|room| room.sem.available_permits());
+        let [all, _] = free();
         let (_abort, ()) = tx
             .send_hosting(1, vec![1u8; 30], |tx| {
                 let task = async move {
@@ -29412,15 +33896,15 @@ mod tx_byte_budget_tests {
             })
             .await;
         tx.send(vec![4u8; 40]).await.expect("an rx frame");
-        let replies = 30 + 40;
-        let sent = replies + 50 + 70;
+        let held = [all - 40, LOOP_REPLIES_BYTES - LOOP_REPLY_COST - 30];
+        let sent = 30 + 40 + 50 + 70;
         let unwritten = |queues: &WriterQueues| queues.subscribers.host.lock().unwritten;
 
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
         assert_eq!(batch.frames().len(), 4);
-        assert_eq!(budget.sem.available_permits(), free - replies);
+        assert_eq!(free(), held);
         assert_eq!(unwritten(&queues), (2, 50 + 70));
 
         // A socket that takes 16 bytes until the peer reads.
@@ -29432,12 +33916,12 @@ mod tx_byte_budget_tests {
                 .is_none(),
             "the write must wait on the full socket"
         );
-        assert_eq!(budget.sem.available_permits(), free - replies);
+        assert_eq!(free(), held);
         let mut wire = vec![0u8; sent];
         let (done, read) = tokio::join!(write, peer.read_exact(&mut wire));
         assert!(matches!(done, Ok(Ok(_))));
         read.expect("the peer reads every frame");
-        assert_eq!(budget.sem.available_permits(), free);
+        assert_eq!(free(), [all, LOOP_REPLIES_BYTES]);
         queues.fill(None, &mut WriteBatch::default()).await;
         assert_eq!(unwritten(&queues), (0, 0));
     }
@@ -29657,7 +34141,7 @@ mod tx_byte_budget_tests {
     /// mpsc receiver closing alone cannot reach it there.
     #[epics_macros_rs::epics_test]
     async fn a_closed_budget_fails_parked_senders() {
-        let (tx, _rx, budget, _subscribers) = SrvTx::channel(1024, 8);
+        let (tx, rx, budget, subscribers) = SrvTx::channel(1024, 8);
         tx.send(vec![0u8; 8]).await.expect("fill the budget");
         let mut parked = std::pin::pin!(tx.send(vec![0u8; 1]));
         assert!(
@@ -29666,9 +34150,13 @@ mod tx_byte_budget_tests {
                 .is_none(),
             "the sender must be parked on the exhausted budget"
         );
-        drop(TxBudgetCloseGuard(budget));
+        drop(TxBudgetCloseGuard {
+            budget,
+            batch: WriteBatch::default(),
+            queues: WriterQueues::new(rx, subscribers),
+        });
         match futures_util::future::poll_immediate(parked.as_mut()).await {
-            Some(Err(tokio::sync::mpsc::error::SendError(frame))) => {
+            Some(Err(mpsc::error::SendError(frame))) => {
                 assert_eq!(frame.len(), 1, "the unsent frame comes back to the caller");
             }
             Some(Ok(())) => panic!("a closed budget must not admit new frames"),
@@ -29751,7 +34239,7 @@ mod tx_byte_budget_tests {
     #[epics_macros_rs::epics_test]
     async fn an_owed_reply_waits_no_longer_than_the_writer() {
         use futures_util::future::poll_immediate;
-        let (srv_tx, wire_rx, budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+        let (srv_tx, rx, budget, subscribers) = SrvTx::channel(1, 1 << 20);
         let tx = ChannelTx::new(
             srv_tx,
             crate::server_native::peers::ChannelStat::new(String::new()),
@@ -29767,8 +34255,11 @@ mod tx_byte_budget_tests {
             poll_immediate(producer.as_mut()).await.is_none(),
             "the last poll leaves the reply owed, waiting for room"
         );
-        drop(wire_rx);
-        drop(TxBudgetCloseGuard(budget));
+        drop(TxBudgetCloseGuard {
+            budget,
+            batch: WriteBatch::default(),
+            queues: WriterQueues::new(rx, subscribers),
+        });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, producer)
             .await
             .expect("the owed reply gives up with the writer");
@@ -29936,7 +34427,7 @@ mod tx_byte_budget_tests {
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let task = async move {
                     let _ = tx.send(vec![0u8; 200]).await;
-                    tx.turn(1).await;
+                    tx.turn(1, None).await;
                     let _ = tx.send(vec![2u8; 30]).await;
                     std::future::pending::<()>().await
                 };
@@ -29987,13 +34478,9 @@ mod tx_byte_budget_tests {
                 (task, ())
             })
             .await;
-        tx.send_behind(
-            &crate::test_reactor(),
-            vec![end.end()],
-            1,
-            b"destroy".to_vec(),
-        )
-        .await;
+        let ended = vec![end.end()];
+        crate::test_reactor()
+            .spawn(async move { tx.send_behind(ended, 1, b"destroy".to_vec()).await });
         let mut wire = Vec::new();
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
@@ -30022,6 +34509,7 @@ mod hosted_subscriber_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use epics_base_rs::runtime::sync::mpsc;
     use epics_base_rs::runtime::task::{StackSizeClass, spawn_dedicated_thread};
 
     use crate::codec::PvaCodec;
@@ -30234,7 +34722,7 @@ mod hosted_subscriber_tests {
 
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (post, mut posted) = tokio::sync::mpsc::channel::<()>(1);
+        let (post, mut posted) = mpsc::channel::<()>(1);
         let (_abort, ()) = tx
             .send_hosting(1, b"init".to_vec(), |tx| {
                 let task = async move {
@@ -30336,7 +34824,7 @@ mod hosted_subscriber_tests {
 
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (src_tx, mut src) = tokio::sync::mpsc::channel::<()>(1);
+        let (src_tx, mut src) = mpsc::channel::<()>(1);
         let (_abort, ()) = tx
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let task = async move {
@@ -30355,7 +34843,7 @@ mod hosted_subscriber_tests {
         assert_eq!(batch.frames(), [b"i".to_vec()]);
 
         src_tx.try_send(()).expect("the source has room");
-        let (fill_tx, mut fill) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (fill_tx, mut fill) = mpsc::unbounded_channel::<()>();
         for _ in 0..1024 {
             fill_tx.send(()).unwrap();
         }
@@ -30384,7 +34872,7 @@ mod hosted_subscriber_tests {
         let (tx, rx, _budget, subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
         let mut queues = WriterQueues::new(rx, subscribers);
         let (doomed, ()) = tx.send_hosting(1, b"d".to_vec(), |_| (doomed, ())).await;
-        let (go, mut went) = tokio::sync::mpsc::channel::<()>(1);
+        let (go, mut went) = mpsc::channel::<()>(1);
         let (_live, ()) = tx
             .send_hosting(1, b"l".to_vec(), |tx| {
                 let task = async move {
@@ -30476,6 +34964,31 @@ mod hosted_subscriber_tests {
         assert_eq!(longest_rx_run(frame).await, 8);
     }
 
+    /// The writer ends between the INIT reply's room in `rx` and its frame there:
+    /// the subscriber that comes back takes the line as it is dropped.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_refused_with_its_subscriber_leaves_the_line_free() {
+        use super::{AnswersOf, ReplyPermit, ReplyTurn, SrvTx, WriterQueues};
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(1, 4096);
+        let writer = WriterQueues::new(rx, subscribers);
+        let subscription = Arc::new(());
+        let held = subscription.clone();
+        let (subscriber, ()) = tx.hosted(0, move |tx: SrvTx| {
+            let task = async move {
+                let _held = (tx, held);
+                std::future::pending::<()>().await
+            };
+            (task, ())
+        });
+        let reply = tx.room_from_loop(vec![0; 8]).await;
+        let reply = reply.expect("room for the INIT reply");
+        let turn = ReplyTurn::take(&tx.host, AnswersOf::Op(0));
+        let slot = tx.rx_slot_now().expect("an empty queue");
+        drop(writer);
+        ReplyPermit { slot, reply, turn }.send(Some(subscriber));
+        assert_eq!(Arc::strong_count(&subscription), 1);
+    }
+
     /// A subscriber handed over as the writer ends is dropped, wherever its
     /// INIT reply is by then: not reserved yet, reserved and not stored, or
     /// stored.
@@ -30500,9 +35013,11 @@ mod hosted_subscriber_tests {
                 let end = super::OpEnd(subscriber.hosted.end.0.clone());
                 let slot = tx.reserve_rx_now(0).expect("room for the INIT reply");
                 drop(writer.take());
-                slot.send(Vec::new().into(), |reply| {
+                let sent = slot.send(Vec::new().into(), |reply| {
                     Outbound::Reply(reply, Some(subscriber))
                 });
+                assert!(sent.is_err(), "the writer is gone");
+                drop(sent);
                 end
             } else {
                 if ends_at == "before" {
@@ -30538,7 +35053,7 @@ mod hosted_subscriber_tests {
                 .send_hosting(1, Vec::new(), |tx| {
                     let task = async move {
                         for _ in 0..frames {
-                            tx.turn(1).await;
+                            tx.turn(1, None).await;
                             let _ = tx.send(vec![mark as u8; len]).await;
                         }
                         std::future::pending::<()>().await
@@ -30571,7 +35086,7 @@ mod hosted_subscriber_tests {
         let host = subscribers.host.clone();
         std::iter::from_fn(|| subscribers.take_frame())
             .map(|super::Queued(frame, _)| {
-                host.written((1, frame.len()));
+                host.give_room((1, frame.len()));
                 frame.into_vec()[0]
             })
             .collect()
@@ -30586,7 +35101,7 @@ mod hosted_subscriber_tests {
         let (tx, mut rx, _budget, mut subscribers) = SrvTx::channel(1, TxBudget::MAX_CHARGE);
         for mark in [1u8, 2] {
             assert!(next_pass(&mut subscribers).await.is_empty());
-            assert!(subscribers.has_room());
+            assert!(subscribers.host.lock().has_room());
             let (_end, ()) = tx
                 .send_hosting(1, Vec::new(), |tx| {
                     let task = async move {
@@ -30685,11 +35200,52 @@ mod hosted_subscriber_tests {
         assert_eq!(next_pass(&mut subscribers).await.len(), 8);
     }
 
+    /// Counted over the writes, until the turn has ended or the writer has had
+    /// to wait.
+    #[test]
+    fn the_writer_gives_its_worker_back_at_every_limit() {
+        use super::{WRITER_PASS_FRAMES, WRITER_TURN_BYTES, WRITER_YIELD_BYTES, WriterTurn};
+        use futures_util::FutureExt;
+
+        let mut turn = WriterTurn::default();
+        for (frames, bytes, first, ends) in [
+            (1, 100, WRITER_PASS_FRAMES, WRITER_PASS_FRAMES),
+            (WRITER_PASS_FRAMES, 1, 1, 1),
+            (1, WRITER_YIELD_BYTES / 4, 4, WRITER_PASS_FRAMES),
+            (1, WRITER_TURN_BYTES / 8, 1, 8),
+        ] {
+            let mut given_back = Vec::new();
+            for write in 1..=ends {
+                if turn.wrote(frames, bytes) {
+                    assert!(turn.give_back().now_or_never().is_none());
+                    given_back.push(write);
+                }
+            }
+            let every = (first..=ends).step_by(first).collect::<Vec<_>>();
+            assert_eq!(given_back, every, "{frames} frames in {bytes} bytes");
+            assert_eq!((turn.frames, turn.bytes), (0, 0));
+        }
+        for _ in 0..2 {
+            assert!(!turn.wrote(WRITER_PASS_FRAMES - 1, WRITER_YIELD_BYTES - 1));
+            assert!(turn.over().now_or_never().is_none());
+        }
+        for _ in 0..2 {
+            assert!(!turn.wrote(WRITER_PASS_FRAMES - 1, WRITER_YIELD_BYTES - 1));
+            let mut others = Box::pin(super::let_others_run());
+            let mut write = turn.through(others.as_mut());
+            assert!((&mut write).now_or_never().is_none());
+            assert!(write.now_or_never().is_some());
+            assert!(turn.wrote(WRITER_PASS_FRAMES, 4 * WRITER_TURN_BYTES));
+            assert_eq!((turn.frames, turn.bytes), (0, WRITER_YIELD_BYTES));
+            assert!(turn.over().now_or_never().is_none());
+        }
+    }
+
     /// `dut` as an NTScalarArray of doubles, whose one subscription the test
     /// posts to, counting the GETs, and the PUTs and RPCs, that reach it.
     #[derive(Default)]
     struct Stalls {
-        posts: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<PvField>>>,
+        posts: std::sync::Mutex<Option<mpsc::Sender<PvField>>>,
         gets: std::sync::atomic::AtomicUsize,
         served: std::sync::atomic::AtomicUsize,
     }
@@ -30703,7 +35259,7 @@ mod hosted_subscriber_tests {
 
         /// [`Self::post`], unless the subscription is gone.
         fn post_unless_gone(&self, len: usize) {
-            use tokio::sync::mpsc::error::TrySendError;
+            use mpsc::error::TrySendError;
             let posts = self.posts.lock().unwrap();
             match posts.as_ref().expect("subscribed").try_send(nt_array(len)) {
                 Ok(()) | Err(TrySendError::Closed(_)) => {}
@@ -30766,7 +35322,7 @@ mod hosted_subscriber_tests {
             true
         }
         async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = mpsc::channel(4);
             *self.posts.lock().unwrap() = Some(tx);
             Some(rx.into())
         }
@@ -30893,6 +35449,34 @@ mod hosted_subscriber_tests {
 
         arms.wakers[super::Arm::Read as usize].wake_by_ref();
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// The writer asks while the read loop is away, or while another listens
+    /// in its place.
+    #[test]
+    fn a_silence_ends_when_it_is_due() {
+        use super::{Away, LastRx};
+        let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+        let manual = crate::liveness_clock::LivenessClock::Manual(clock.clone());
+        let peer = (std::net::Ipv4Addr::LOCALHOST, 1).into();
+        let second = Duration::from_secs(1);
+        let last_rx = LastRx::new(peer, manual, 4 * second);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut of_loop = std::pin::pin!(last_rx.expired());
+        let mut of_roles = std::pin::pin!(last_rx.expired());
+        assert!(of_loop.as_mut().poll(&mut cx).is_pending());
+        assert!(of_roles.as_mut().poll(&mut cx).is_pending());
+        clock.advance(second);
+        let left = last_rx.clock.now_nanos();
+        clock.advance(3 * second);
+        last_rx.ask();
+        assert!(of_roles.as_mut().poll(&mut cx).is_ready());
+        last_rx.listen(Away::Since(left));
+        assert!(of_loop.as_mut().poll(&mut cx).is_pending());
+        clock.advance(2 * second);
+        assert!(of_loop.as_mut().poll(&mut cx).is_pending());
+        clock.advance(second);
+        assert!(of_loop.as_mut().poll(&mut cx).is_ready());
     }
 
     /// The connection loop polls a wake source only after its waker fires,
@@ -31182,23 +35766,27 @@ mod hosted_subscriber_tests {
             create_channel(&mut stream);
         }
 
-        /// The writer reaps a peer that went silent, with the loop parked on
-        /// its sources: only the `WriterClosed` waker ends the connection
-        /// before the 15 s heartbeat or deadline tick would.
+        /// A peer that went silent is reaped with the loop parked on its
+        /// sources: only the idle timer's question wakes it, as the clock
+        /// reaches no heartbeat or deadline tick.
         fn a_silent_peer_is_reaped_from_a_parked_loop(
             serve: fn(Arc<LoopDut>, PvaServerConfig) -> (Server, TcpStream),
             live: fn(&Server) -> usize,
         ) {
+            const IDLE: Duration = Duration::from_secs(1);
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
             let config = PvaServerConfig {
-                idle_timeout: Duration::from_millis(200),
+                idle_timeout: IDLE,
+                liveness_clock: crate::liveness_clock::LivenessClock::Manual(clock.clone()),
                 ..isolated_config()
             };
-            let start = std::time::Instant::now();
             let (server, mut stream) = serve(Arc::default(), config);
             create_channel(&mut stream);
+            clock.wait_at_rest();
             assert_eq!(live(&server), 1);
+            clock.advance(IDLE);
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_after(start, fact_budget::FACT_BUDGET);
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while live(&server) != 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -31206,13 +35794,6 @@ mod hosted_subscriber_tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // The first heartbeat tick, which ends a connection whose writer
-            // is gone without the waker, comes a full period after `start`.
-            assert!(
-                start.elapsed() < crate::server_native::tcp::SERVER_ECHO_PERIOD.get(),
-                "reaped after {:?}: by a tick, not the WriterClosed waker",
-                start.elapsed()
-            );
         }
 
         /// A server stopped with a channel open closes it with its source's
@@ -31479,6 +36060,88 @@ mod hosted_subscriber_tests {
             assert_eq!(source.1.load(Ordering::SeqCst), 1);
         }
 
+        /// A DESTROY_CHANNEL waits until the channel's ops have left their
+        /// source, and not for the writer's room: an answer that waits for it
+        /// is dropped, and the DESTROY_CHANNEL reply takes its place in line.
+        #[epics_macros_rs::epics_test]
+        async fn a_destroy_waits_for_an_op_to_leave_its_source_and_not_for_room() {
+            use std::collections::HashMap;
+            use std::net::SocketAddr;
+
+            use futures_util::FutureExt;
+
+            use crate::server_native::peers::ChannelStat;
+            use crate::server_native::tcp::{
+                BitSet, ChannelOpen, ChannelState, ChannelTable, ChannelTeardownCtx, ChannelTx,
+                ClientCredentials, Command, ConnChannels, DestroyCause, OpEnd, OpKind, SrvTx,
+                TestRx, UntilEnd, finalize_channel_destroy, non_monitor_op_state,
+            };
+
+            const ROOM: usize = 4;
+            let (sid, ioid) = (3, 88);
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(8, ROOM);
+            let mut rx = TestRx::new(rx, subscribers, &tx);
+            let answers = ChannelTx::new(tx.clone(), ChannelStat::new(String::new()));
+            answers.send(vec![0u8; ROOM]).await.expect("it fits");
+
+            let (end, state) = OpEnd::new();
+            let mut answer = Box::pin(UntilEnd::new(
+                Box::pin(async move {
+                    let _ = answers.send(vec![1u8]).await;
+                }),
+                state,
+            ));
+            assert!(answer.as_mut().now_or_never().is_none(), "no room");
+
+            let intro = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+            let source = Arc::new(LoopDut::default());
+            let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+            let mut op = non_monitor_op_state(intro.clone(), OpKind::Get, BitSet::new());
+            op.data_task_end = Some(Arc::new(end));
+            let mut table = ChannelTable::new();
+            table.insert(
+                sid,
+                ChannelState::detached(ChannelOpen {
+                    name: "dut".into(),
+                    cid: 1,
+                    sid,
+                    introspection: Some(intro),
+                    source: source.clone(),
+                    stat: ChannelStat::new(String::new()),
+                    open_cred: Arc::new(ClientCredentials::anonymous(peer)),
+                })
+                .with_ops(HashMap::from([(ioid, op)])),
+            );
+            let mut channels = ConnChannels { table, peer };
+            let peer_entry = crate::server_native::peers::PeerEntry::new(false);
+            let ctx = ChannelTeardownCtx {
+                reactor: &crate::test_reactor(),
+                tx: &tx,
+                order: ByteOrder::Little,
+                peer,
+                peer_entry: &peer_entry,
+            };
+            let mut destroy = Box::pin(finalize_channel_destroy(
+                sid,
+                1,
+                DestroyCause::ClientInitiated,
+                &mut channels,
+                &ctx,
+            ));
+            assert!(
+                destroy.as_mut().now_or_never().is_none(),
+                "the op has not had its last poll"
+            );
+            assert_eq!(answer.now_or_never(), Some(()), "dropped");
+            assert_eq!(destroy.now_or_never(), Some(true));
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
+            assert_eq!(rx.recv().await.unwrap(), [0u8; ROOM]);
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply[3], Command::DestroyChannel.code());
+            drop(channels);
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
+        }
+
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_stop_closes_the_open_channels_on_the_tokio_driver() {
@@ -31614,6 +36277,12 @@ mod hosted_subscriber_tests {
                 PvaHeader::application(false, ByteOrder::Little, Command::Echo.code(), 0)
                     .write_into(&mut out);
                 self.stream.write_all(&out).unwrap();
+                self.seen_through(Seen::Echo)
+            }
+
+            /// What the client reads through the first `last`, past the stuck
+            /// update.
+            fn seen_through(&mut self, last: Seen) -> Vec<Seen> {
                 let mut body = vec![0u8; std::mem::take(&mut self.rest)];
                 self.stream.read_exact(&mut body).expect("the stuck update");
                 let mut seen = Vec::new();
@@ -31628,9 +36297,8 @@ mod hosted_subscriber_tests {
                         Some(Command::Echo) => Seen::Echo,
                         _ => continue,
                     };
-                    let last = event == Seen::Echo;
                     seen.push(event);
-                    if last {
+                    if seen.last() == Some(&last) {
                         return seen;
                     }
                 }
@@ -31644,7 +36312,7 @@ mod hosted_subscriber_tests {
         /// and the GET's follow the updates posted before the end that got out
         /// ahead of them, however many the host's buffers let out before the
         /// writer stuck, and no update follows them. One of a monitor only
-        /// `paused` may follow the GET, which had read before it left.
+        /// `paused` may follow the GET and the ECHO, both read before it left.
         fn answers_past_a_stuck_writer(
             serve: fn(Arc<Stalls>, PvaServerConfig) -> (Server, TcpStream),
             end: &dyn Fn(&PvaCodec, u32, u32) -> Vec<u8>,
@@ -31658,21 +36326,20 @@ mod hosted_subscriber_tests {
             let end = end(&stuck.codec, stuck.mon_sid, 1);
             stuck.then_get(end);
             stuck.source.post_unless_gone(1);
-            let seen = stuck.seen_through_echo();
+            let mut seen = stuck.seen_through_echo();
+            seen.extend(stuck.seen_through_echo());
             let update = |seen: &&Seen| **seen == Seen::Update;
             let ahead = seen.iter().take_while(update).count();
             let all = seen.iter().filter(update).count();
-            let answers = reply.iter().chain(&[Seen::GetDone, Seen::Echo]);
+            let answers = [Seen::GetDone, Seen::Echo, Seen::Echo];
+            let answers = reply.iter().chain(&answers);
             if all > 3
                 || all > ahead && !paused
                 || !seen.iter().filter(|seen| !update(seen)).eq(answers)
             {
                 return Err(format!("answered {seen:?}"));
             }
-            match stuck.seen_through_echo()[..] {
-                [Seen::Echo] => Ok(()),
-                ref later => Err(format!("answered {seen:?}, then {later:?}")),
-            }
+            Ok(())
         }
 
         /// A START and STOP with nothing queued leave no reply due, so a post
@@ -31695,7 +36362,49 @@ mod hosted_subscriber_tests {
             );
             let start = stuck.codec.build_monitor_start(stuck.mon_sid, 1);
             stuck.stream.write_all(&start).unwrap();
-            assert_eq!(stuck.seen_through_echo(), [Seen::Update, Seen::Echo]);
+            assert_eq!(stuck.seen_through(Seen::Update), [Seen::Update]);
+            assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
+        }
+
+        /// A source fills its stream while the client reads nothing, and posts
+        /// on as the client reads again: the updates come in the order of the
+        /// posts, and the last one comes. Each is as many doubles as its number.
+        fn a_full_stream_keeps_its_order_and_its_last_update(
+            serve: fn(Arc<Stalls>, PvaServerConfig) -> (Server, TcpStream),
+        ) {
+            use mpsc::error::TrySendError;
+            let mut stuck = Stuck::new(serve);
+            stuck
+                .stream
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .unwrap();
+            let posts = stuck.source.posts.lock().unwrap().clone();
+            let posts = posts.expect("subscribed");
+            let full = (1..4096)
+                .find(|&n| matches!(posts.try_send(nt_array(n)), Err(TrySendError::Full(_))))
+                .expect("the stream fills");
+            let last = full + 100;
+            let poster = std::thread::spawn(move || {
+                for n in full..=last {
+                    posts.blocking_send(nt_array(n)).expect("subscribed");
+                }
+            });
+            let mut body = vec![0u8; std::mem::take(&mut stuck.rest)];
+            stuck
+                .stream
+                .read_exact(&mut body)
+                .expect("the stuck update");
+            let mut seen = vec![0];
+            while !seen.contains(&last) {
+                let (hdr, body) = read_frame(&mut stuck.stream);
+                if hdr.command == Command::Monitor.code() && !hdr.flags.is_control() {
+                    // Beside its doubles an update has 9 to 14 bytes.
+                    seen.push((body.len() - 9) / 8);
+                }
+            }
+            assert!(seen.is_sorted_by(|a, b| a < b), "{seen:?}");
+            assert_eq!(stuck.seen_through_echo(), [Seen::Echo]);
+            poster.join().expect("every post is taken");
         }
 
         /// Each way a client ends or pauses a monitor, whether it is the
@@ -31864,6 +36573,24 @@ mod hosted_subscriber_tests {
         #[test]
         fn every_end_is_answered_past_a_stuck_writer_on_the_reactor_driver() {
             every_end_is_answered_past_a_stuck_writer(reactor_serve);
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_full_stream_keeps_its_order_and_its_last_update_on_the_tokio_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(tokio_serve);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_full_stream_keeps_its_order_and_its_last_update_on_the_reactor_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(reactor_serve);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_full_stream_keeps_its_order_and_its_last_update_on_the_blocking_driver() {
+            a_full_stream_keeps_its_order_and_its_last_update(blocking_serve);
         }
 
         #[cfg(tokio_backend)]

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use super::search_engine::ServerInterfaces;
 use super::serv_iface::TcpRequests;
+use crate::liveness_clock::LivenessClock;
 use crate::pvxs_log;
 
 /// Default ceiling on a single inbound message
@@ -315,11 +316,13 @@ pub struct PvaServerConfig {
     /// unused (pvxs notes the `onLowMark` callback isn't fully
     /// implemented either). Reserved for future flow-control logic.
     pub monitor_low_watermark: usize,
-    /// Optional post-handshake hook. Fires once per accepted client
-    /// connection, immediately after the server has parsed the
-    /// peer's `CONNECTION_VALIDATION` reply and sent
-    /// `CONNECTION_VALIDATED`. Receives the peer address and the
-    /// parsed [`ClientCredentials`].
+    /// Optional post-handshake hook. Fires for each
+    /// `CONNECTION_VALIDATION` of a client, a later one included, when
+    /// the groups of its account have been looked up and before anything
+    /// the client sends next is handled. `CONNECTION_VALIDATED` was sent
+    /// before the lookup: the client may have seen it already, and one
+    /// that leaves during the lookup never reaches the hook. Receives
+    /// the peer address and the [`ClientCredentials`] now in force.
     /// Mirrors pvxs `auth_complete` server-side hook
     /// (serverconn.cpp:181). Use this to integrate per-peer ACF
     /// state — e.g., look up `cred.account` + `cred.roles` against a
@@ -330,6 +333,9 @@ pub struct PvaServerConfig {
     /// per-connection tasks. Default: `None` (no-op).
     pub auth_complete:
         Option<std::sync::Arc<dyn Fn(std::net::SocketAddr, &ClientCredentials) + Send + Sync>>,
+    /// What [`Self::idle_timeout`] runs on, for a test that drives it.
+    #[cfg(test)]
+    pub(crate) liveness_clock: LivenessClock,
 }
 
 impl PvaServerConfig {
@@ -393,6 +399,8 @@ impl Default for PvaServerConfig {
             ignore_addrs: Vec::new(),
             monitor_low_watermark: 0,
             auth_complete: None,
+            #[cfg(test)]
+            liveness_clock: LivenessClock::System,
             send_timeout: tcp_timeout,
             tls_handshake_timeout: Duration::from_secs(10),
             max_message_size: Some(DEFAULT_MAX_MESSAGE_SIZE),
@@ -436,6 +444,13 @@ impl PvaServerConfig {
             self.auto_beacon,
         )?;
         Ok(self.tcp_requests(&interfaces).addresses())
+    }
+
+    pub(crate) fn liveness_clock(&self) -> LivenessClock {
+        #[cfg(test)]
+        return self.liveness_clock.clone();
+        #[cfg(not(test))]
+        LivenessClock::System
     }
 
     pub(crate) fn tcp_requests(&self, interfaces: &ServerInterfaces) -> TcpRequests {
@@ -680,6 +695,8 @@ impl PvaServerConfig {
             ignore_addrs,
             monitor_low_watermark,
             auth_complete: _,
+            #[cfg(test)]
+                liveness_clock: _,
         } = self;
         *tcp_port == other.tcp_port
             && *udp_port == other.udp_port

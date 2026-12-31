@@ -273,6 +273,18 @@ impl PvaLinkResolver {
         }
     }
 
+    /// One whose links run on `client`.
+    #[cfg(test)]
+    pub(super) fn on_client(
+        reactor: epics_base_rs::runtime::task::Reactor,
+        client: crate::client_native::context::PvaClient,
+    ) -> Self {
+        let mut resolver = Self::new(reactor);
+        resolver.registry = Arc::new(PvaLinkRegistry::with_client(client));
+        resolver.opener.registry = resolver.registry.clone();
+        resolver
+    }
+
     /// Attach the database handle the B3 scan-on-update pass
     /// uses to process owning records. Called by
     /// [`install_pvalink_resolver`].
@@ -580,7 +592,7 @@ impl PvaLinkResolver {
             rec.read().common.scan == epics_base_rs::server::record::ScanType::Passive
         });
         if passive || !passive_only {
-            db_handle.scan_once(record);
+            db_handle.scan_once_behind_no_chain(record);
         }
     }
 
@@ -2208,6 +2220,108 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel")
     }
 
     #[cfg(tokio_backend)]
+    /// A record's OUT writes a field of the record its FLNK forwards to, each
+    /// link its own channel: the target processes with that value, as from
+    /// pvxs, which sends every step of both puts where it reads the reply
+    /// before (`pvxs/src/clientget.cpp:510-543`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forward_processes_the_value_put_to_a_field_of_its_target() {
+        use crate::server::PvDatabaseSource;
+        use crate::server_native::PvaServer;
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+        const PAIRS: usize = 20;
+        const PASSES: usize = 20;
+        let mut target = String::new();
+        let mut source = String::new();
+        for i in 0..PAIRS {
+            target += &format!(
+                r#"
+record(calc, "T{i}") {{ field(CALC, "A") field(FLNK, "T{i}:N") }}
+record(calc, "T{i}:N") {{ field(CALC, "VAL+1") }}
+"#
+            );
+            source += &format!(
+                r#"
+record(ao, "FLNK{i}") {{ field(OUT, {{pva:{{pv:"T{i}.A"}}}}) field(FLNK, {{pva:{{pv:"T{i}"}}}}) }}
+record(dfanout, "FAN{i}") {{ field(OUTA, {{pva:{{pv:"T{i}.A"}}}}) field(OUTB, {{pva:{{pv:"T{i}.PROC"}}}}) }}
+"#
+            );
+        }
+        let no_macros = std::collections::HashMap::new();
+        let target = IocBuilder::new().db_string(&target, &no_macros).unwrap();
+        let (target, _) = target.build().await.unwrap();
+        target.ioc_init().await;
+        let served = Arc::new(PvDatabaseSource::new(target.clone()));
+        let server = PvaServer::isolated(served).expect("test PVA server must start");
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let links: Vec<_> = (0..PAIRS)
+            .flat_map(|i| [format!("T{i}.A"), format!("T{i}"), format!("T{i}.PROC")])
+            .map(|pv| {
+                let cfg = PvaLinkConfig::defaults_for(&pv, LinkDirection::Out);
+                (cfg.clone(), Arc::new(PvaLink::held(cfg, client.clone())))
+            })
+            .collect();
+        let held = links.clone();
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                let resolver = install_pvalink_resolver(&db).await;
+                for (cfg, link) in held {
+                    resolver.registry.insert_for_test(&cfg, link);
+                }
+                Vec::new()
+            })
+            .db_string(&source, &no_macros)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        for (_, link) in &links {
+            until_connected(link).await;
+        }
+
+        let number = |pv: String| match target.get_pv(&pv).unwrap() {
+            EpicsValue::Double(v) => v,
+            other => panic!("{pv}: {other:?}"),
+        };
+        let mut stale = Vec::new();
+        for pass in 1..=PASSES {
+            for rec in ["FLNK", "FAN"] {
+                let v = (2 * pass) as f64 + if rec == "FAN" { 1.0 } else { 0.0 };
+                let processed: Vec<_> = (0..PAIRS).map(|i| number(format!("T{i}:N"))).collect();
+                for i in 0..PAIRS {
+                    let field = format!("{rec}{i}.VAL");
+                    let value = EpicsValue::Double(v);
+                    db.put_pv_no_process(&field, value).await.unwrap();
+                    db.process_record(&format!("{rec}{i}")).await.unwrap();
+                }
+                for (i, before) in processed.into_iter().enumerate() {
+                    let deadline =
+                        epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                    while number(format!("T{i}:N")) == before {
+                        let now = std::time::Instant::now();
+                        assert!(now < deadline, "{rec}{i}: T{i} never processed");
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    let processed_with = number(format!("T{i}"));
+                    if processed_with != v {
+                        stale.push((rec, i, v, processed_with));
+                    }
+                }
+                db.sync_external_link_puts().await;
+                for (_, link) in &links {
+                    link.put_landed().await;
+                }
+            }
+        }
+        let first: Vec<_> = stale.iter().take(4).collect();
+        assert!(stale.is_empty(), "{} stale: {first:?}", stale.len());
+    }
+
+    #[cfg(tokio_backend)]
     /// A `retry` value and forward for a target no server has yet hold no
     /// other link's put back, and go in their order once one does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2314,17 +2428,21 @@ record(acalcout, "OT:A:RETRY") { field(NELM, "3") field(CALC, "IX+1")
                                  field(OUT, {pva:{pv:"OT:RETRY", retry:true}}) }
 record(lso, "OT:L:CHR") { field(SIZV, "80") field(OUT, {pva:{pv:"OT:CHR"}}) }
 record(lso, "OT:L:STR") { field(SIZV, "80") field(OUT, {pva:{pv:"OT:STR"}}) }
+record(lso, "OT:L:DOT:CHR") { field(SIZV, "80") field(OUT, {pva:{pv:"OT:DOT:CHR", field:"X:Y.VAL"}}) }
+record(sseq, "OT:S:DOT") { field(STR1, "text") field(LNK1, {pva:{pv:"OT:DOT:STR", field:"X:Y.VAL"}}) }
 record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
                        field(STR2, "text") field(LNK2, {pva:{pv:"OT:S:STR"}})
                        field(DO3, "7.5") field(LNK3, {pva:{pv:"OT:S:LONG"}})
-                       field(STR4, "1") field(LNK4, {pva:{pv:"OT:S:ENUM"}}) }
+                       field(DO4, "1.6") field(LNK4, {pva:{pv:"OT:S:ENUM"}}) }
 "#;
-        const PASSES: [(&str, bool); 5] = [
+        const PASSES: [(&str, bool); 7] = [
             ("OT:A:ARR", true),
             ("OT:A:NUM", true),
             ("OT:L:CHR", false),
             ("OT:L:STR", false),
             ("OT:S", false),
+            ("OT:L:DOT:CHR", false),
+            ("OT:S:DOT", false),
         ];
         let chars = EpicsValue::UCharArray([TEXT.as_bytes(), b"\0"].concat().into());
         let ones = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
@@ -2336,9 +2454,26 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             ]
             .into(),
         };
+        let nt_enum = FieldDesc::Structure {
+            struct_id: "epics:nt/NTEnum:1.0".into(),
+            fields: vec![("value".into(), choice)].into(),
+        };
         let doubles = || PvField::scalar_array_double(vec![7.0, 8.0, 9.0]);
         let of = |v: PvField| (v.descriptor(), v);
+        let dotted = |v: PvField| {
+            let mut s = crate::pvdata::PvStructure::new("");
+            s.fields.push(("X:Y.VAL".into(), v));
+            of(PvField::Structure(s))
+        };
         let targets = [
+            (
+                "OT:DOT:CHR",
+                dotted(PvField::scalar_array_ubyte(vec![7, 8, 9])),
+            ),
+            (
+                "OT:DOT:STR",
+                dotted(PvField::Scalar(ScalarValue::String("".into()))),
+            ),
             ("OT:ARR", of(doubles())),
             ("OT:NUM", of(PvField::Scalar(ScalarValue::Double(7.0)))),
             ("OT:RETRY", of(doubles())),
@@ -2356,8 +2491,8 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             (
                 "OT:S:ENUM",
                 (
-                    choice.clone(),
-                    crate::pvdata::encode::default_value_for(&choice),
+                    nt_enum.clone(),
+                    crate::pvdata::encode::default_value_for(&nt_enum),
                 ),
             ),
         ];
@@ -2370,11 +2505,14 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             .map(|(name, _)| {
                 let (pv, seen, name) = (SharedPV::new(), seen.clone(), *name);
                 pv.on_put(move |_, v| {
-                    let index = match v.field() {
-                        PvField::Structure(s) => s.get_field("index"),
+                    let member = match v.field() {
+                        PvField::Structure(s) => match s.get_field("value") {
+                            Some(PvField::Structure(choice)) => choice.get_field("index"),
+                            _ => s.get_field("X:Y.VAL"),
+                        },
                         _ => None,
                     };
-                    let got = pvfield_to_epics_value(index.unwrap_or(v.field())).unwrap();
+                    let got = pvfield_to_epics_value(member.unwrap_or(v.field())).unwrap();
                     seen.lock().unwrap().entry(name).or_default().push(got);
                     Ok(())
                 });
@@ -2391,6 +2529,9 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             .map(|(name, _)| {
                 let mut cfg = PvaLinkConfig::defaults_for(name, LinkDirection::Out);
                 cfg.retry = *name == "OT:RETRY";
+                if name.starts_with("OT:DOT:") {
+                    cfg.field = "X:Y.VAL".into();
+                }
                 (cfg.clone(), Arc::new(PvaLink::held(cfg, client.clone())))
             })
             .collect();
@@ -2422,7 +2563,7 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }
-        for rec in ["OT:L:CHR", "OT:L:STR"] {
+        for rec in ["OT:L:CHR", "OT:L:STR", "OT:L:DOT:CHR"] {
             db.put_pv_no_process(
                 &format!("{rec}.VAL$"),
                 EpicsValue::CharArray(TEXT.as_bytes().to_vec().into()),
@@ -2434,9 +2575,11 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
         let sequence_ended = async || {
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while db.get_record("OT:S").unwrap().read().is_processing() {
-                assert!(std::time::Instant::now() < deadline, "OT:S never ends");
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            for rec in ["OT:S", "OT:S:DOT"] {
+                while db.get_record(rec).unwrap().read().is_processing() {
+                    assert!(std::time::Instant::now() < deadline, "{rec} never ends");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
             }
         };
         for (rec, alarms) in PASSES {
@@ -2458,10 +2601,12 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
         let text = |s: &str| EpicsValue::String(s.into());
         let want = [
             ("OT:ARR", ones.clone()),
-            ("OT:CHR", chars),
+            ("OT:CHR", chars.clone()),
+            ("OT:DOT:CHR", chars),
+            ("OT:DOT:STR", text("text")),
             ("OT:NUM", EpicsValue::Double(1.0)),
             ("OT:RETRY", ones),
-            ("OT:S:ENUM", EpicsValue::Long(1)),
+            ("OT:S:ENUM", EpicsValue::Long(2)),
             ("OT:S:NUM", EpicsValue::Double(7.5)),
             ("OT:S:STR", text("text")),
             ("OT:STR", text(TEXT)),

@@ -180,8 +180,11 @@ async fn interop_tls_a_pvxget_over_tls_to_rust_server() {
     let src = SharedSource::new();
     src.add("TLS:PV", pv);
 
+    // pvxget binds the number on the wildcard for beacons.
+    let search = named_port::HeldPort::udp();
     let cfg = PvaServerConfig {
         tcp_port: 0,
+        udp_port: search.port,
         tls: Some(Arc::new(tls_cfg)),
         ..PvaServerConfig::isolated()
     };
@@ -358,7 +361,7 @@ fn interop_tls_a_cut_client_is_back_at_a_pvxs_tls_server_by_its_next_circuit() {
                 }
             }
         });
-        let (up, mut watched) = tokio::sync::mpsc::unbounded_channel();
+        let (up, mut watched) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let down = up.clone();
         let _watch = client
             .connect("TLS:AI")

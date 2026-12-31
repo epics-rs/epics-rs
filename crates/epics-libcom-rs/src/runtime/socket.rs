@@ -60,6 +60,7 @@
 //! deviation invented by the port, so [`tcp_connect`] documents the difference
 //! rather than papering over it.
 
+use std::borrow::Borrow;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
@@ -495,6 +496,59 @@ fn poll_once(socket: &impl Pollable, want: Readiness, ms: i32) -> io::Result<boo
         n if n > 0 => Ok(true),
         // `WSAGetLastError` is the `GetLastError` `last_os_error` reads.
         _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The only reader of a blocking datagram socket, and the owner of its
+/// receive timeout.
+///
+/// A receive that `SO_RCVTIMEO` ends on Windows leaves its socket in an
+/// indeterminate state and may lose the datagram that arrives at that moment.
+/// There [`poll_ready`] does the waiting, and the timeout only bounds a receive
+/// that finds nothing after it.
+#[derive(Debug)]
+pub struct DatagramReader<S> {
+    socket: S,
+    wait: Duration,
+}
+
+impl<S: Borrow<UdpSocket>> DatagramReader<S> {
+    /// Read `socket`, each [`read`](Self::read) for at most `wait`, which must
+    /// not be zero.
+    pub fn new(socket: S, wait: Duration) -> io::Result<Self> {
+        socket.borrow().set_read_timeout(Some(wait))?;
+        Ok(Self { socket, wait })
+    }
+
+    pub fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+        if self.wait != wait {
+            self.socket.borrow().set_read_timeout(Some(wait))?;
+            self.wait = wait;
+        }
+        Ok(())
+    }
+
+    /// What `receive` takes off the socket, or `None` when the wait ends first.
+    pub fn read<T>(
+        &self,
+        receive: impl FnOnce(&UdpSocket) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let socket = self.socket.borrow();
+        if cfg!(windows) && !poll_ready(socket, Readiness::Readable, Some(self.wait))? {
+            return Ok(None);
+        }
+        match receive(socket) {
+            Ok(datagram) => Ok(Some(datagram)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1658,6 +1712,80 @@ mod tests {
             assert!(!ready, "the peer sent nothing");
             assert!(elapsed >= timeout, "a 1.9 ms wait ended after {elapsed:?}");
         }
+    }
+
+    /// A read ends at the wait set last, with `None`, and the socket still
+    /// gives the next datagram.
+    #[test]
+    fn a_datagram_read_ends_when_nothing_comes() {
+        let socket = UdpSocket::bind(localhost(0)).unwrap();
+        let to = socket.local_addr().unwrap();
+        let mut reader = DatagramReader::new(socket, fact_budget::FACT_BUDGET).unwrap();
+        // not-a-wait: the bound under test
+        reader.set_wait(Duration::from_millis(20)).unwrap();
+        let mut buf = [0u8; 8];
+
+        let start = std::time::Instant::now();
+        assert_eq!(reader.read(|s| s.recv(&mut buf)).unwrap(), None);
+        assert!(start.elapsed() < fact_budget::FACT_BUDGET);
+
+        reader.set_wait(fact_budget::FACT_BUDGET).unwrap();
+        let sender = UdpSocket::bind(localhost(0)).unwrap();
+        sender.send_to(b"next", to).unwrap();
+        assert_eq!(reader.read(|s| s.recv(&mut buf)).unwrap(), Some(4));
+        assert_eq!(&buf[..4], b"next");
+    }
+
+    /// A receive that finds nothing after the socket was ready ends too.
+    #[test]
+    fn a_datagram_read_ends_when_the_datagram_is_gone() {
+        let socket = UdpSocket::bind(localhost(0)).unwrap();
+        let sender = UdpSocket::bind(localhost(0)).unwrap();
+        sender
+            .send_to(b"gone", socket.local_addr().unwrap())
+            .unwrap();
+        let reader = DatagramReader::new(socket, Duration::from_millis(20)).unwrap();
+        let mut taken = None;
+        let read = reader.read(|s| {
+            taken = Some(s.recv(&mut [0u8; 8])?);
+            s.recv(&mut [0u8; 8])
+        });
+        assert_eq!((read.unwrap(), taken), (None, Some(4)));
+    }
+
+    /// Datagrams sent as a read's wait ends arrive once each, in order.
+    #[test]
+    fn a_datagram_sent_as_the_wait_ends_arrives_once() {
+        const WAIT: Duration = Duration::from_millis(1);
+        const SENT: u32 = 300;
+        let socket = UdpSocket::bind(localhost(0)).unwrap();
+        let to = socket.local_addr().unwrap();
+        let reader = DatagramReader::new(socket, WAIT).unwrap();
+
+        let (turn, turns) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let sender = UdpSocket::bind(localhost(0)).unwrap();
+            for i in 0..SENT {
+                // not-a-wait: spreads the sends over the ends of the waits.
+                std::thread::sleep(WAIT + Duration::from_micros(u64::from(i % 20) * 50));
+                sender.send_to(&i.to_be_bytes(), to).unwrap();
+                turns.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            }
+        });
+        let mut buf = [0u8; 8];
+        for i in 0..SENT {
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let n = loop {
+                if let Some(n) = reader.read(|s| s.recv(&mut buf)).unwrap() {
+                    break n;
+                }
+                assert!(std::time::Instant::now() < deadline, "datagram {i} is lost");
+            };
+            assert_eq!(buf[..n], i.to_be_bytes());
+            turn.send(()).unwrap();
+        }
+        sender.join().unwrap();
+        assert_eq!(reader.read(|s| s.recv(&mut buf)).unwrap(), None);
     }
 
     /// Run `wait` on this thread while another sends it `SIGUSR2` every 20 ms

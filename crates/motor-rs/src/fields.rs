@@ -535,6 +535,10 @@ pub(crate) struct DolGave {
 /// axis sent to the value last makes less of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DolOrder {
+    /// The device refused, in a COMM alarm, the command that was to bring the axis
+    /// there, and nothing has served it or given it up since. A target, though it
+    /// be the last one.
+    Refused,
     /// A target, wherever it is not the last one.
     Open,
     /// VAL stays there, but no motion goes on to it: a stop gave it up, at the
@@ -736,11 +740,18 @@ pub struct InternalFields {
     /// says nothing about the controller: the next command must reach the
     /// port to find it enabled.
     pub comm_alarm: bool,
+    /// The newest status has the COMM bit. It refuses nothing: a command
+    /// refused now stays owed, as the return brings a pass that may send it.
+    pub away: bool,
+    /// This pass took a status.
+    pub polled: bool,
+    /// The COMM_ALARM in STAT, if it is one, is that of a refusal alone.
+    pub(crate) refusal_shown: bool,
     /// DISA was DISV as the last field was put: a put then makes no pass.
     pub(crate) disabled: bool,
     /// The commands the last pass learned the port's queue refused, its own or
-    /// an earlier pass's.
-    pub refused: Vec<MotorCommand>,
+    /// an earlier pass's. `None`: it learned nothing, or a move still pends.
+    pub refused: Option<Vec<MotorCommand>>,
     /// COMM_ALARM for a refused command that acts on the axis, from its pass up
     /// to a later one the queue takes or the end of a motion.
     pub refusal_stands: bool,
@@ -826,7 +837,7 @@ impl InternalFields {
     /// The port refused a position, known since the last pass.
     pub(crate) fn load_refused(&self) -> bool {
         let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
-        self.refused.iter().any(load)
+        self.refused.iter().flatten().any(load)
     }
 
     /// A load on its way would leave the axis at another place if refused.

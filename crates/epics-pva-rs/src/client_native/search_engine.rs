@@ -28,8 +28,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ use std::time::Duration;
 use crate::config::Endpoint;
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
 // `tokio::time`: this loop is spawned through `runtime::task::spawn`, which on
 // the RTEMS target lands it on the callback pool where no tokio timer wheel
@@ -57,7 +57,7 @@ use tokio::sync::{mpsc, oneshot};
 // `start_paused`. Taking `Instant` from the seam alongside the timer is what
 // keeps the two from being different timelines.
 use epics_base_rs::runtime::restart::RestartPause;
-use epics_base_rs::runtime::sync::mpsc as our_mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep,
 };
@@ -369,15 +369,7 @@ impl Default for ClientSearchConfig {
 /// `EPICS_PVA_*` UDP knobs are resolved once at bind time rather than
 /// re-read from the process environment each tick.
 struct UdpTransport {
-    /// Ephemeral v4 SEARCH socket, bound to the wildcard: the routing table
-    /// picks the source of each SEARCH, and the unicast SEARCH_RESPONSE is
-    /// taken on any address of the host, at the port
-    /// [`Self::response_port`] advertises.
-    search_socket: Rebinding<SearchUdpSocket>,
-    /// Optional v6 SEARCH socket, `None` when the host or target has no
-    /// usable IPv6 stack. [`SearchUdpSocketV6`] binds on the embedded targets
-    /// through the same receive pump the v4 socket uses.
-    search_socket_v6: Option<Rebinding<SearchUdpSocketV6>>,
+    search_sockets: Rebinding<SearchSockets>,
     /// Where beacons on the broadcast port arrive from.
     beacons: Beacons,
     destinations: SearchDestinations,
@@ -488,8 +480,7 @@ impl SearchDestinations {
 impl UdpTransport {
     fn burst(&mut self) -> UdpBurst<'_> {
         UdpBurst {
-            v4: self.search_socket.serving(),
-            v6: self.search_socket_v6.as_ref().map(|s| s.serving()),
+            sockets: self.search_sockets.serving(),
             port_v4: self.response_port(),
             port_v6: self.response_port_v6(),
             destinations: &mut self.destinations,
@@ -499,23 +490,19 @@ impl UdpTransport {
     /// Response port stamped into every v4 SEARCH frame: the search
     /// socket's, as bound now.
     fn response_port(&self) -> u16 {
-        self.search_socket
-            .current()
-            .local_addrs()
-            .first()
-            .map_or(0, |a| a.port())
+        let sockets = self.search_sockets.current();
+        sockets.v4.local_addrs().first().map_or(0, |a| a.port())
     }
 
-    /// Response port stamped into v6 SEARCH frames. The v6 socket binds its
-    /// own ephemeral port, and a SEARCH frame must advertise the response
-    /// port of the socket it is transmitted on (pvxs honours the advertised
-    /// `response_port`, `udp_collector.cpp:380 setPort`). The v4 one when
-    /// v6 is disabled, so the two frames are then byte-identical.
+    /// Response port stamped into v6 SEARCH frames. A SEARCH frame must
+    /// advertise the response port of the socket it is transmitted on (pvxs
+    /// honours the advertised `response_port`, `udp_collector.cpp:380
+    /// setPort`), and the v6 one has another than the v4 one where a stranger
+    /// holds that on IPv6.
     fn response_port_v6(&self) -> u16 {
-        self.search_socket_v6
-            .as_ref()
-            .and_then(|s| local_port_v6(&s.current()))
-            .unwrap_or_else(|| self.response_port())
+        let sockets = self.search_sockets.current();
+        let v6 = sockets.v6.get().and_then(local_port_v6);
+        v6.unwrap_or_else(|| self.response_port())
     }
 }
 
@@ -523,7 +510,7 @@ impl UdpTransport {
 /// collectors, or from collectors of this client's own without `share_udp`.
 struct Beacons {
     /// Read only by the engine loop; the lock is never contended.
-    rx: tokio::sync::Mutex<our_mpsc::Receiver<crate::udp_collector::Beacon>>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<crate::udp_collector::Beacon>>,
     /// Empty where no family could bind: beacon-driven fast reconnect is
     /// best-effort.
     _listeners: Vec<crate::udp_collector::Listener>,
@@ -532,7 +519,7 @@ struct Beacons {
 #[cfg(test)]
 impl Beacons {
     fn none() -> Self {
-        let (_, rx) = our_mpsc::channel(1);
+        let (_, rx) = mpsc::channel(1);
         Self {
             rx: tokio::sync::Mutex::new(rx),
             _listeners: Vec::new(),
@@ -548,7 +535,7 @@ impl Beacons {
     fn bind(config: &ClientSearchConfig) -> Self {
         use crate::udp_collector::{Family, McastGroup, UdpManager};
         let manager = UdpManager::instance(config.share_udp);
-        let (tx, rx) = our_mpsc::channel(BEACON_BACKLOG);
+        let (tx, rx) = mpsc::channel(BEACON_BACKLOG);
         // pvxs `Config::expand` (`config.cpp:640-643`): the address list's
         // groups join only under `autoAddrList`.
         let groups =
@@ -615,15 +602,11 @@ impl SearchTransport {
             }
         }
 
-        let search_socket =
-            Rebinding::new("v4 search socket", bind_ephemeral_udp().await?, || async {
-                bind_ephemeral_udp().await.ok()
-            });
-        // Optional v6 send/recv socket alongside the v4 one, absent when the
-        // host has no usable IPv6 stack.
-        let search_socket_v6 = bind_search_udp_v6()
-            .await
-            .map(|socket| Rebinding::new("v6 search socket", socket, bind_search_udp_v6));
+        let search_sockets = SearchSockets::bind().await?;
+        let v6_available = search_sockets.v6.get().is_some();
+        let search_sockets = Rebinding::new("search socket pair", search_sockets, || async {
+            SearchSockets::bind().await.ok()
+        });
         let beacons = Beacons::bind(config);
 
         // The programmatic extras, then the per-client address list. The
@@ -632,10 +615,9 @@ impl SearchTransport {
         // `IP`, `IP:port`, `hostname`, and `hostname:port` all work.
         //
         // v6 entries are routable only when
-        // `search_socket_v6` bound. On a host with no v6 stack, drop them
+        // the v6 search socket bound. On a host with no v6 stack, drop them
         // (avoiding the InvalidInput retry storm on the v4 socket) with a
         // one-shot warning rather than silently.
-        let v6_available = search_socket_v6.is_some();
         let (dropped_v6, listed): (Vec<Endpoint>, Vec<Endpoint>) = extra
             .into_iter()
             .map(Endpoint::from)
@@ -659,8 +641,7 @@ impl SearchTransport {
         };
         let host = HostIfaces::sample(&list);
         Ok(Self::Udp(Box::new(UdpTransport {
-            search_socket,
-            search_socket_v6,
+            search_sockets,
             beacons,
             destinations: SearchDestinations::new(list, host),
         })))
@@ -679,7 +660,6 @@ impl SearchTransport {
         }
     }
 
-    #[cfg(tokio_backend)]
     /// Every UDP address this transport bound. Empty for
     /// [`Self::NameServersOnly`] because that variant holds no socket —
     /// the "bound no UDP socket" property is a fact about the type, and
@@ -694,9 +674,10 @@ impl SearchTransport {
         match self {
             Self::NameServersOnly => Vec::new(),
             Self::Udp(u) => {
-                let mut addrs = u.search_socket.current().local_addrs();
-                if let Some(s) = &u.search_socket_v6 {
-                    addrs.extend(local_port_v6(&s.current()).map(|p| {
+                let sockets = u.search_sockets.current();
+                let mut addrs = sockets.v4.local_addrs();
+                if let Some(s) = sockets.v6.get() {
+                    addrs.extend(local_port_v6(s).map(|p| {
                         SocketAddr::V6(std::net::SocketAddrV6::new(
                             std::net::Ipv6Addr::UNSPECIFIED,
                             p,
@@ -722,9 +703,9 @@ impl SearchTransport {
     async fn recv_search(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         match self {
             Self::Udp(u) => loop {
-                let socket = u.search_socket.current();
-                let received = socket.recv(buf).await.map(|d| (d.n, d.src));
-                if let Some(received) = u.search_socket.received(&socket, received).await {
+                let sockets = u.search_sockets.current();
+                let received = sockets.v4.recv(buf).await.map(|d| (d.n, d.src));
+                if let Some(received) = u.search_sockets.received(&sockets, received).await {
                     return received;
                 }
             },
@@ -739,7 +720,16 @@ impl SearchTransport {
     /// without a UDP transport, and equally when v6 is unavailable.
     async fn recv_search_v6(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         match self {
-            Self::Udp(u) => recv_from_v6(u.search_socket_v6.as_ref(), buf).await,
+            Self::Udp(u) => loop {
+                let sockets = u.search_sockets.current();
+                let Some(v6) = sockets.v6.get() else {
+                    return std::future::pending().await;
+                };
+                let received = v6.recv(buf).await.map(|d| (d.n, d.src));
+                if let Some(received) = u.search_sockets.received(&sockets, received).await {
+                    return received;
+                }
+            },
             Self::NameServersOnly => {
                 let _ = buf;
                 std::future::pending().await
@@ -755,8 +745,8 @@ impl SearchTransport {
         replies.apply(n, peer);
         1 + match self {
             Self::Udp(u) => {
-                let socket = u.search_socket.current();
-                replies.drain(SEARCH_RX_BATCH - 1, |buf| socket.try_recv(buf))
+                let sockets = u.search_sockets.current();
+                replies.drain(SEARCH_RX_BATCH - 1, |buf| sockets.v4.try_recv(buf))
             }
             Self::NameServersOnly => 0,
         }
@@ -766,9 +756,8 @@ impl SearchTransport {
     fn read_batch_v6(&self, replies: &mut Replies<'_>, n: usize, peer: SocketAddr) -> usize {
         replies.apply(n, peer);
         1 + match self {
-            Self::Udp(u) => u.search_socket_v6.as_ref().map_or(0, |s| {
-                let socket = s.current();
-                replies.drain(SEARCH_RX_BATCH - 1, |buf| socket.try_recv(buf))
+            Self::Udp(u) => u.search_sockets.current().v6.get().map_or(0, |v6| {
+                replies.drain(SEARCH_RX_BATCH - 1, |buf| v6.try_recv(buf))
             }),
             Self::NameServersOnly => 0,
         }
@@ -793,11 +782,17 @@ impl SearchTransport {
     /// What a burst sends from, the destinations refreshed for it; `None`
     /// without UDP. The response ports these datagrams advertise exist only
     /// inside `UdpTransport`.
-    fn udp_burst(&mut self) -> Option<UdpBurst<'_>> {
+    async fn udp_burst(&mut self) -> Option<UdpBurst<'_>> {
         let Self::Udp(u) = self else {
             return None;
         };
         u.destinations.refresh();
+        let to_v6 = |st: &SearchTarget| st.ep.addr.is_ipv6();
+        if u.destinations.targets.iter().any(to_v6)
+            && let Some(sockets) = u.search_sockets.serving()
+        {
+            sockets.bind_v6().await;
+        }
         Some(u.burst())
     }
 
@@ -806,7 +801,7 @@ impl SearchTransport {
     /// channels, which every reachable PVA server answers. UDP-only by
     /// nature — discovery has no name-server equivalent.
     async fn broadcast_discover(&mut self, frame: &mut SearchFrame) {
-        if let Some(mut udp) = self.udp_burst() {
+        if let Some(mut udp) = self.udp_burst().await {
             // Stamp the fixed pvxs `search_seq` ("find") rather than a fresh
             // randomized id: the discovery-pong receive path gates on this
             // exact value (src/client.cpp:889) so an unrelated found=false reply
@@ -821,9 +816,9 @@ impl SearchTransport {
 /// Public handle to the engine. Cheap to clone (it's just a sender).
 #[derive(Clone)]
 pub struct SearchEngine {
-    cmd_tx: our_mpsc::Sender<SearchCommand>,
+    cmd_tx: mpsc::Sender<SearchCommand>,
     /// Unbounded, so a channel can enter the ring from a lock it holds.
-    watch_tx: our_mpsc::UnboundedSender<Watch>,
+    watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
     closed: tokio_util::sync::CancellationToken,
     ignore_guids: IgnoreGuids,
@@ -1021,8 +1016,8 @@ impl SearchEngine {
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
-        let (cmd_tx, cmd_rx) = our_mpsc::channel::<SearchCommand>(256);
-        let (watch_tx, watch_rx) = our_mpsc::unbounded_channel::<Watch>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SearchCommand>(256);
+        let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
         let closed = tokio_util::sync::CancellationToken::new();
 
         // pvxs warns when a Context can reach nothing, as the user otherwise
@@ -1212,27 +1207,60 @@ impl SearchEngine {
     }
 }
 
-// ── The IPv6 half ───────────────────────────────────────────────────────
+// ── The SEARCH sockets ──────────────────────────────────────────────────
 
-/// Bind the client's ephemeral IPv6 SEARCH socket, or report why not.
-///
-/// `None` on a host or target with no usable IPv6 stack; the engine then
-/// runs IPv4-only. [`SearchUdpSocketV6`] binds `AF_INET6` through `libc` for
-/// the `IPV6_V6ONLY`-before-bind ordering and receives on the pump thread the
-/// v4 SEARCH socket uses, so the embedded targets reach this path like any
-/// other.
-async fn bind_search_udp_v6() -> Option<SearchUdpSocketV6> {
-    #[cfg(all(exec_backend, unix))]
-    let bound = super::server_conn::client_poller()
-        .await
-        .and_then(|p| SearchUdpSocketV6::bind_search_on(&p));
-    #[cfg(not(all(exec_backend, unix)))]
-    let bound = SearchUdpSocketV6::bind_search("PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY);
-    match bound {
-        Ok(s) => Some(s),
-        Err(e) => {
-            debug!("IPv6 SEARCH socket: {e}; v6 disabled");
-            None
+/// The client's SEARCH sockets, the IPv6 one beside the IPv4 one. They are
+/// bound, and bound again, as one: a stopped one still holds its number, so
+/// the other's successor could not take it.
+struct SearchSockets {
+    /// Bound to the wildcard: the routing table picks the source of each
+    /// SEARCH, and the unicast SEARCH_RESPONSE is taken on any address of the
+    /// host, at the port [`UdpTransport::response_port`] advertises.
+    v4: SearchUdpSocket,
+    /// Empty on a host or target with no usable IPv6 stack; the engine then
+    /// runs IPv4-only.
+    v6: OnceLock<SearchUdpSocketV6>,
+}
+
+impl SearchSockets {
+    async fn bind() -> PvaResult<Self> {
+        let refused = |e: std::io::Error| {
+            PvaError::ResourceExhausted(format!("cannot bind the SEARCH socket: {e}"))
+        };
+        // The wildcard, as pvxs `searchTx4` (`src/client.cpp:578-590`), whatever
+        // `EPICS_PVA_INTF_ADDR_LIST` says: that list is `search_targets`'s.
+        #[cfg(all(exec_backend, unix))]
+        let v4 = {
+            let poller = super::server_conn::client_poller().await.map_err(refused)?;
+            SearchUdpSocket::bind_ephemeral_on(true, &poller)
+        };
+        #[cfg(not(all(exec_backend, unix)))]
+        let v4 = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
+        let sockets = Self {
+            v4: v4.map_err(refused)?,
+            v6: OnceLock::new(),
+        };
+        sockets.bind_v6().await;
+        Ok(sockets)
+    }
+
+    /// Binds the IPv6 socket where there is none. Each burst to an IPv6
+    /// destination asks again: a pair bound again keeps its IPv4 socket when
+    /// the IPv6 one is refused, and that refusal may pass.
+    async fn bind_v6(&self) {
+        if self.v6.get().is_some() {
+            return;
+        }
+        #[cfg(all(exec_backend, unix))]
+        let bound = match super::server_conn::client_poller().await {
+            Ok(poller) => SearchUdpSocketV6::bind_search_on(&self.v4, &poller),
+            Err(e) => Err(e),
+        };
+        #[cfg(not(all(exec_backend, unix)))]
+        let bound = SearchUdpSocketV6::bind_search(&self.v4, "PVAC-UDP6", PVA_SEARCH_UDP_PRIORITY);
+        match bound {
+            Ok(v6) => drop(self.v6.set(v6)),
+            Err(e) => debug!("IPv6 SEARCH socket: {e}; v6 disabled"),
         }
     }
 }
@@ -1254,18 +1282,6 @@ fn local_port_v6(sock: &SearchUdpSocketV6) -> Option<u16> {
 const PVA_SEARCH_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     super::server_conn::PVA_CLIENT_PRIORITY;
 
-async fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
-    // The wildcard, as pvxs `searchTx4` (`src/client.cpp:578-590`), whatever
-    // `EPICS_PVA_INTF_ADDR_LIST` says: that list is `search_targets`'s.
-    #[cfg(all(exec_backend, unix))]
-    let bound = super::server_conn::client_poller()
-        .await
-        .and_then(|p| SearchUdpSocket::bind_ephemeral_on(true, &p));
-    #[cfg(not(all(exec_backend, unix)))]
-    let bound = SearchUdpSocket::bind_ephemeral(true, "PVAC-UDP", PVA_SEARCH_UDP_PRIORITY);
-    bound.map_err(|e| PvaError::ResourceExhausted(format!("cannot bind the SEARCH socket: {e}")))
-}
-
 /// A UDP socket kept bound. When its receive stops for good (`BrokenPipe`:
 /// the poller or pump that served it is gone) it is bound again, through the
 /// client poller where it was bound on one, which replaces a stopped poller,
@@ -1277,6 +1293,8 @@ struct Rebinding<S> {
     /// What the socket is, for the log.
     what: &'static str,
     state: parking_lot::Mutex<Bound<S>>,
+    /// Held by the receive that binds again; the others wait for its outcome.
+    binding: tokio::sync::Mutex<()>,
     bind: Box<dyn Fn() -> BindFuture<S> + Send + Sync>,
 }
 
@@ -1311,6 +1329,7 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
                 pause,
                 serving: Serving::Yes,
             }),
+            binding: tokio::sync::Mutex::new(()),
             bind: Box::new(move || Box::pin(bind())),
         }
     }
@@ -1349,6 +1368,7 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
     /// Returns once `stopped` is replaced. A start is recorded only with its
     /// bind's outcome, so a receive dropped meanwhile costs no start.
     async fn rebind(&self, stopped: &Arc<S>, why: &std::io::Error) {
+        let _binding = self.binding.lock().await;
         loop {
             let (left, ran) = {
                 let mut bound = self.state.lock();
@@ -1398,25 +1418,6 @@ impl<S: Send + Sync + 'static> Rebinding<S> {
             );
             return;
         }
-    }
-}
-
-/// `select!`-friendly recv helper: yields the next datagram from the
-/// optional v6 socket, or parks forever when v6 is disabled. Shared by the
-/// v6 search and v6 beacon arms of [`SearchTransport`].
-async fn recv_from_v6(
-    sock: Option<&Rebinding<SearchUdpSocketV6>>,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr)> {
-    match sock {
-        Some(s) => loop {
-            let socket = s.current();
-            let received = socket.recv(buf).await.map(|dg| (dg.n, dg.src));
-            if let Some(received) = s.received(&socket, received).await {
-                return received;
-            }
-        },
-        None => std::future::pending().await,
     }
 }
 
@@ -1802,8 +1803,8 @@ pub(super) struct NameServerConfig {
 
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    mut cmd_rx: our_mpsc::Receiver<SearchCommand>,
-    mut watch_rx: our_mpsc::UnboundedReceiver<Watch>,
+    mut cmd_rx: mpsc::Receiver<SearchCommand>,
+    mut watch_rx: mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
@@ -1877,11 +1878,11 @@ async fn run_engine(
     // pvxs `split_addr_into` sort+unique (config.cpp:180-182). See
     // `dedup_name_servers`.
     let ns_addrs = dedup_name_servers(name_servers.addrs);
-    let (ns_response_tx, mut ns_response_rx) = our_mpsc::channel::<NsReply>(64);
-    let (ns_login_tx, mut ns_login_rx) = our_mpsc::channel::<NsLogin>(1);
+    let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<NsReply>(64);
+    let (ns_login_tx, mut ns_login_rx) = mpsc::channel::<NsLogin>(1);
     let mut ns_senders: Vec<NsHandle> = Vec::with_capacity(ns_addrs.len());
     for ns_addr in ns_addrs {
-        let (search_tx, search_rx) = our_mpsc::channel::<Vec<u8>>(64);
+        let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
         // Per-NS readiness gate. pvxs (src/client.cpp:1221-1225) skips a name
         // server during a search tick unless `serv->ready && serv->connection()`
         // are both true, and keeps no disconnected-side queue (src/client.cpp:1227-1235).
@@ -2591,14 +2592,13 @@ pub(super) fn nic_broadcasts(
         .collect()
 }
 
-/// What one burst sends from: its destinations, the sockets serving, and
-/// the response ports they advertise. A stopped socket's destinations get
-/// nothing until it is bound again.
+/// What one burst sends from: its destinations, the sockets, and the
+/// response ports they advertise.
 struct UdpBurst<'a> {
     destinations: &'a mut SearchDestinations,
-    v4: Option<Arc<SearchUdpSocket>>,
-    /// `None` without a v6 socket, `Some(None)` while it is stopped.
-    v6: Option<Option<Arc<SearchUdpSocketV6>>>,
+    /// `None` while they are stopped: nothing is sent until they are bound
+    /// again.
+    sockets: Option<Arc<SearchSockets>>,
     port_v4: u16,
     port_v6: u16,
 }
@@ -2606,33 +2606,32 @@ struct UdpBurst<'a> {
 impl UdpBurst<'_> {
     /// Sends `frame` to every destination. pvxs sends the one SEARCH to each
     /// with the Unicast flag set or clear for it (`src/client.cpp:1180-1187`);
-    /// the response port is written per family too, the v6 socket having a
-    /// port of its own.
+    /// the response port is written per family too.
     async fn send(&mut self, frame: &mut SearchFrame) {
+        let Some(sockets) = &self.sockets else {
+            return;
+        };
         let SearchDestinations { host, targets, .. } = &mut *self.destinations;
         for st in targets {
             let is_v4 = st.ep.addr.is_ipv4();
-            if is_v4 && self.v4.is_none() || !is_v4 && matches!(self.v6, Some(None)) {
-                continue;
-            }
             let port = if is_v4 { self.port_v4 } else { self.port_v6 };
             let pkt = frame.addressed(st.unicast, port);
             let ttl = st.ep.mcast_ttl();
-            let result = match (egress(&st.ep, host.names.as_ref()), &self.v4, &self.v6) {
-                (Err(e), ..) => Err(e),
-                (Ok(Egress::GroupV4(to, iface)), Some(s4), _) => {
-                    s4.send_multicast_v4(pkt, to, ttl, iface).await
+            let result = match (egress(&st.ep, host.names.as_ref()), sockets.v6.get()) {
+                (Err(e), _) => Err(e),
+                (Ok(Egress::GroupV4(to, iface)), _) => {
+                    sockets.v4.send_multicast_v4(pkt, to, ttl, iface).await
                 }
-                (Ok(Egress::GroupV6(to, index)), _, Some(Some(s6))) => {
+                (Ok(Egress::GroupV6(to, index)), Some(s6)) => {
                     s6.send_multicast_v6(pkt, to, ttl, index).await
                 }
-                (Ok(Egress::Routed(to)), Some(s4), _) if is_v4 => s4.send_to(pkt, to).await,
-                (Ok(Egress::Routed(to)), _, Some(Some(s6))) if !is_v4 => s6.send_to(pkt, to).await,
+                (Ok(Egress::Routed(to)), _) if is_v4 => sockets.v4.send_to(pkt, to).await,
+                (Ok(Egress::Routed(to)), Some(s6)) => s6.send_to(pkt, to).await,
                 // A programmatic list may hold a v6 destination without there
                 // being a v6 socket.
                 (Ok(_), ..) => Err(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
-                    "no IPv6 search socket; v6 entry routed despite v6 disabled",
+                    "no IPv6 search socket",
                 )),
             };
             st.sent(result.map(|_| ()));
@@ -2644,11 +2643,12 @@ impl UdpBurst<'_> {
     /// The replies already queued on either socket, as many from each as
     /// pvxs reads per wakeup.
     fn drain(&self, replies: &mut Replies<'_>) {
-        if let Some(s) = &self.v4 {
-            replies.drain(SEARCH_RX_BATCH, |buf| s.try_recv(buf));
-        }
-        if let Some(Some(s)) = &self.v6 {
-            replies.drain(SEARCH_RX_BATCH, |buf| s.try_recv(buf));
+        let Some(sockets) = &self.sockets else {
+            return;
+        };
+        replies.drain(SEARCH_RX_BATCH, |buf| sockets.v4.try_recv(buf));
+        if let Some(v6) = sockets.v6.get() {
+            replies.drain(SEARCH_RX_BATCH, |buf| v6.try_recv(buf));
         }
     }
 }
@@ -2723,7 +2723,7 @@ async fn send_searches(
     name_servers: &[NsHandle],
     replies: &mut Replies<'_>,
 ) {
-    let mut udp = transport.udp_burst();
+    let mut udp = transport.udp_burst().await;
     let mut rest = entries;
     while !rest.is_empty() {
         rest = pack_search(frame, offers, rest);
@@ -3297,7 +3297,7 @@ pub(crate) fn advertised_server(addr: SocketAddr, peer: SocketAddr) -> SocketAdd
 /// the instant the connection drops. The engine consults it before forwarding
 /// a SEARCH so frames are never buffered across a disconnected/handshaking NS.
 struct NsHandle {
-    tx: our_mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     ready: Arc<AtomicBool>,
     /// Bytes queued to this name server's writer but not yet written to the
     /// socket. [`ns_forward`] skips the NS for each datagram while this
@@ -3412,9 +3412,9 @@ struct NsConnParams {
 /// reconnect cycle instead of never noticing.
 async fn ns_task(
     ns_addr: SocketAddr,
-    mut search_rx: our_mpsc::Receiver<Vec<u8>>,
-    response_tx: our_mpsc::Sender<NsReply>,
-    login_tx: our_mpsc::Sender<NsLogin>,
+    mut search_rx: mpsc::Receiver<Vec<u8>>,
+    response_tx: mpsc::Sender<NsReply>,
+    login_tx: mpsc::Sender<NsLogin>,
     ready: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
     params: NsConnParams,
@@ -3510,9 +3510,9 @@ struct NsReply {
 /// SEARCH frames and route decoded SEARCH_RESPONSEs back to the engine.
 async fn ns_run_once(
     ns_addr: SocketAddr,
-    search_rx: &mut our_mpsc::Receiver<Vec<u8>>,
-    response_tx: &our_mpsc::Sender<NsReply>,
-    login_tx: &our_mpsc::Sender<NsLogin>,
+    search_rx: &mut mpsc::Receiver<Vec<u8>>,
+    response_tx: &mpsc::Sender<NsReply>,
+    login_tx: &mpsc::Sender<NsLogin>,
     ready: &Arc<AtomicBool>,
     queued_bytes: &AtomicUsize,
     params: &NsConnParams,
@@ -3779,6 +3779,10 @@ mod tests {
     use epics_base_rs::net::iface_v4::{IfaceV4, flags};
     use tokio::io::AsyncReadExt;
 
+    /// A silence limit past every wait of a test here: a circuit that ends is
+    /// then ended by what the test does, not by the time it takes.
+    const PAST_THE_TEST: Duration = fact_budget::FACT_BUDGET.saturating_mul(2);
+
     /// Destinations of just `addr`, worked out over a host with no
     /// interfaces, so it is unicast.
     #[cfg(any(feature = "tls", all(exec_backend, unix)))]
@@ -3873,12 +3877,7 @@ mod tests {
                 .set_read_timeout(Some(fact_budget::FACT_BUDGET))
                 .expect("read timeout");
             let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
-                search_socket: Rebinding::new(
-                    "test search socket",
-                    bind_ephemeral_udp().await.expect("search socket"),
-                    || async { None },
-                ),
-                search_socket_v6: None,
+                search_sockets: unreplaced_sockets().await,
                 beacons: Beacons::none(),
                 destinations: unicast_to(server.local_addr().expect("server addr")),
             }));
@@ -4023,12 +4022,7 @@ mod tests {
             names: Some(Default::default()),
         };
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                bind_ephemeral_udp().await.expect("search socket"),
-                || async { None },
-            ),
-            search_socket_v6: None,
+            search_sockets: unreplaced_sockets().await,
             beacons: Beacons::none(),
             destinations: SearchDestinations::new(list, Ok(host)),
         }));
@@ -4055,12 +4049,99 @@ mod tests {
         assert!(datagrams > 1, "the burst fit one datagram");
     }
 
-    /// An engine whose UDP poller stopped binds its search socket again: a
+    /// Search sockets that are not bound again.
+    async fn unreplaced_sockets() -> Rebinding<SearchSockets> {
+        let sockets = SearchSockets::bind().await.expect("search sockets");
+        Rebinding::new("test search socket pair", sockets, || async { None })
+    }
+
+    #[cfg(all(exec_backend, unix))]
+    fn sockets_on(
+        poller: &Arc<epics_base_rs::runtime::readiness::Poller>,
+    ) -> std::io::Result<SearchSockets> {
+        let v4 = SearchUdpSocket::bind_ephemeral_on(true, poller)?;
+        let v6 = SearchUdpSocketV6::bind_search_on(&v4, poller).map(OnceLock::from);
+        let v6 = v6.unwrap_or_default();
+        Ok(SearchSockets { v4, v6 })
+    }
+
+    /// The numbers of the transport's IPv4 and IPv6 search sockets.
+    fn search_ports(transport: &SearchTransport) -> [u16; 2] {
+        let addrs = transport.bound_udp_addrs();
+        let v6 = addrs.iter().find(|a| a.is_ipv6()).expect("an IPv6 stack");
+        [addrs[0].port(), v6.port()]
+    }
+
+    /// The IPv6 search socket sits beside the IPv4 one, on one number. Alone
+    /// on another it lets the kernel hand that to a pvxs client's IPv4
+    /// socket, and the client ends.
+    #[epics_macros_rs::epics_test]
+    async fn the_search_sockets_of_both_families_share_a_number() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
+        let transport = SearchTransport::bind_udp(&ClientSearchConfig::from_env(), Vec::new())
+            .await
+            .expect("the search sockets");
+        let [v4, v6] = search_ports(&transport);
+        crate::server_native::beacon::tests::assert_beside(v4, v6);
+    }
+
+    /// Both stop with the poller that served them, and are bound again on one
+    /// number. Shutting the process's poller down is this test's alone to do.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn the_search_sockets_bound_again_share_a_number() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
+        let transport = SearchTransport::bind_udp(&ClientSearchConfig::from_env(), Vec::new())
+            .await
+            .expect("the search sockets");
+        let old = search_ports(&transport);
+        let poller = super::super::server_conn::client_poller().await;
+        poller.expect("the poller").shutdown();
+        let until = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let [v4, v6] = loop {
+            assert!(Instant::now() < until, "still on {old:?}");
+            let (mut buf4, mut buf6) = ([0; 64], [0; 64]);
+            tokio::select! {
+                got = transport.recv_search(&mut buf4) => panic!("IPv4: {got:?}"),
+                got = transport.recv_search_v6(&mut buf6) => panic!("IPv6: {got:?}"),
+                () = sleep(Duration::from_millis(20)) => {}
+            }
+            let now = search_ports(&transport);
+            if now[0] != old[0] && now[1] != old[1] {
+                break now;
+            }
+        };
+        crate::server_native::beacon::tests::assert_beside(v4, v6);
+    }
+
+    /// An engine whose UDP poller stopped binds its search sockets again: a
     /// search it is handed afterwards advertises the new socket, and the
     /// reply there answers it.
     #[cfg(all(exec_backend, unix))]
     #[epics_macros_rs::epics_test]
     async fn an_engine_whose_udp_poller_stopped_binds_its_socket_again() {
+        a_search_is_answered_at_the_socket_bound_again(false).await;
+    }
+
+    /// One already sent from the stopped socket is sent again from the new.
+    #[cfg(all(exec_backend, unix))]
+    #[epics_macros_rs::epics_test]
+    async fn a_search_under_way_is_sent_again_from_the_socket_bound_again() {
+        a_search_is_answered_at_the_socket_bound_again(true).await;
+    }
+
+    #[cfg(all(exec_backend, unix))]
+    async fn a_search_is_answered_at_the_socket_bound_again(sent_before_the_stop: bool) {
         use epics_base_rs::runtime::readiness::Poller;
         use epics_base_rs::runtime::task::ThreadPriority;
         struct Found(std::sync::mpsc::Sender<SearchHit>);
@@ -4075,16 +4156,14 @@ mod tests {
             .expect("read timeout");
         let stopping = Poller::new("TPOLL", ThreadPriority::Medium).expect("poller");
         let next = Poller::new("TPOLL2", ThreadPriority::Medium).expect("poller");
-        let search_socket =
-            SearchUdpSocket::bind_ephemeral_on(true, &stopping).expect("search socket");
-        let old_port = search_socket.local_addrs()[0].port();
+        let sockets = sockets_on(&stopping).expect("search sockets");
+        let old_port = sockets.v4.local_addrs()[0].port();
         let rebind = move || {
             let next = Arc::clone(&next);
-            async move { SearchUdpSocket::bind_ephemeral_on(true, &next).ok() }
+            async move { sockets_on(&next).ok() }
         };
         let transport = SearchTransport::Udp(Box::new(UdpTransport {
-            search_socket: Rebinding::new("test search socket", search_socket, rebind),
-            search_socket_v6: None,
+            search_sockets: Rebinding::new("test search socket pair", sockets, rebind),
             beacons: Beacons::none(),
             destinations: unicast_to(target.local_addr().expect("target addr")),
         }));
@@ -4108,11 +4187,13 @@ mod tests {
         )
         .await
         .expect("engine");
-        stopping.shutdown();
+        if !sent_before_the_stop {
+            stopping.shutdown();
+        }
         let (found_tx, found_rx) = std::sync::mpsc::channel();
         let waiter: Arc<dyn SearchWaiter> = Arc::new(Found(found_tx));
         assert!(engine.watch(
-            "after:poller:stop",
+            "across:poller:stop",
             Arc::downgrade(&waiter),
             Entry::Reason(SearchReason::Initial),
         ));
@@ -4130,15 +4211,16 @@ mod tests {
             else {
                 continue;
             };
-            if request.reply_port != old_port
-                && request
-                    .queries
-                    .iter()
-                    .any(|(_, name)| name.as_bytes() == b"after:poller:stop")
-            {
+            let asked = |(_, name): &(u32, _)| AsRef::<[u8]>::as_ref(name) == b"across:poller:stop";
+            if !request.queries.iter().any(asked) {
+                continue;
+            }
+            if request.reply_port != old_port {
                 let reply_to = SocketAddr::new(from.ip(), request.reply_port);
                 break (request, reply_to);
             }
+            assert!(sent_before_the_stop, "a stopped socket sends nothing");
+            stopping.shutdown();
         };
         let cids: Vec<u32> = request.queries.iter().map(|(cid, _)| *cid).collect();
         let reply = crate::server_native::search::build_search_response_proto(
@@ -4153,6 +4235,115 @@ mod tests {
         found_rx
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the reply to the socket bound again answers the search");
+    }
+
+    /// A pair that got no IPv6 socket when it was bound again keeps its IPv4
+    /// one, and the next burst to an IPv6 destination binds the other beside
+    /// it: IPv6 is not lost for the rest of the process.
+    #[epics_macros_rs::epics_test]
+    async fn an_ipv6_socket_refused_once_is_bound_by_the_next_burst() {
+        let server = std::net::UdpSocket::bind("[::1]:0").expect("server");
+        let patience = Some(fact_budget::FACT_BUDGET);
+        server.set_read_timeout(patience).expect("read timeout");
+        let mut u = sends_to(vec![server.local_addr().unwrap().into()]).await;
+        let SearchSockets { v4, .. } = SearchSockets::bind().await.expect("search sockets");
+        let v4_port = v4.local_addrs()[0].port();
+        let without_v6 = SearchSockets {
+            v4,
+            v6: OnceLock::new(),
+        };
+        u.search_sockets = Rebinding::new("test search socket pair", without_v6, || async { None });
+        let mut transport = SearchTransport::Udp(Box::new(u));
+        transport.broadcast_discover(&mut discover()).await;
+        let mut buf = [0u8; 2048];
+        let (_, from) = server.recv_from(&mut buf).expect("the search");
+        crate::server_native::beacon::tests::assert_beside(v4_port, from.port());
+        server.send_to(b"reply", from).expect("a reply");
+        let received = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            transport.recv_search_v6(&mut buf),
+        );
+        let (n, _) = received.await.expect("a receive").expect("the reply");
+        assert_eq!(&buf[..n], b"reply");
+    }
+
+    /// The sockets of a pair have different numbers where a stranger holds the
+    /// IPv4 one's on IPv6: a frame carries that of the socket it leaves from.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_advertises_the_port_it_leaves_from() {
+        let receivers = ["127.0.0.1:0", "[::1]:0"].map(|at| {
+            let receiver = std::net::UdpSocket::bind(at).expect("receiver");
+            let patience = Some(fact_budget::FACT_BUDGET);
+            receiver.set_read_timeout(patience).expect("read timeout");
+            receiver
+        });
+        let [one, other] = [
+            SearchSockets::bind().await.expect("search sockets"),
+            SearchSockets::bind().await.expect("search sockets"),
+        ];
+        let sockets = SearchSockets {
+            v4: one.v4,
+            v6: other.v6,
+        };
+        let mut u = UdpTransport {
+            search_sockets: Rebinding::new("test search socket pair", sockets, || async { None }),
+            beacons: Beacons::none(),
+            destinations: SearchDestinations::new(
+                SearchAddrList {
+                    extra_targets: receivers
+                        .iter()
+                        .map(|r| r.local_addr().unwrap().into())
+                        .collect(),
+                    client_interfaces: Vec::new(),
+                    broadcast_port: 0,
+                    auto_addr_list: false,
+                },
+                Ok(HostIfaces {
+                    v4: Vec::new(),
+                    names: Some(Default::default()),
+                }),
+            ),
+        };
+        let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
+        frame.begin_discover(SEARCH_SEQ);
+        frame.finish();
+        u.burst().send(&mut frame).await;
+        let ports = receivers.map(|receiver| {
+            let mut buf = [0u8; 2048];
+            let (_, from) = receiver.recv_from(&mut buf).expect("the search");
+            let advertised = u16::from_le_bytes([buf[32], buf[33]]);
+            assert_eq!(advertised, from.port(), "the port it leaves from");
+            advertised
+        });
+        assert_ne!(ports[0], ports[1], "the test needs two numbers");
+    }
+
+    /// Both receives of a pair that stopped find it stopped: it is bound again
+    /// once.
+    #[epics_macros_rs::epics_test]
+    async fn two_receives_of_a_stopped_pair_bind_it_again_once() {
+        let binds = Arc::new(AtomicUsize::new(0));
+        let pair = {
+            let binds = Arc::clone(&binds);
+            Rebinding::new("test pair", 0, move || {
+                let nth = binds.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    tokio::task::yield_now().await;
+                    Some(nth)
+                }
+            })
+        };
+        let stopped = pair.current();
+        let receive = || {
+            pair.received(
+                &stopped,
+                Err::<(), _>(std::io::ErrorKind::BrokenPipe.into()),
+            )
+        };
+        let (one, other) = tokio::join!(receive(), receive());
+        assert!(one.is_none() && other.is_none());
+        assert_eq!(*pair.current(), 1);
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
     }
 
     /// A search socket that stopped sends nothing until it is bound again,
@@ -4176,26 +4367,25 @@ mod tests {
                 let (next, bind_again) = (Arc::clone(&next), Arc::clone(&bind_again));
                 async move {
                     bind_again.notified().await;
-                    SearchUdpSocket::bind_ephemeral_on(true, &next).ok()
+                    sockets_on(&next).ok()
                 }
             }
         };
-        let search_socket = Rebinding::new(
-            "test search socket",
-            SearchUdpSocket::bind_ephemeral_on(true, &stopping).expect("search socket"),
+        let search_sockets = Rebinding::new(
+            "test search socket pair",
+            sockets_on(&stopping).expect("search sockets"),
             rebind,
         );
         let mut destinations = unicast_to(target.local_addr().expect("target addr"));
         stopping.shutdown();
-        let stopped = search_socket.current();
+        let stopped = search_sockets.current();
         let mut burst = UdpBurst {
             destinations: &mut destinations,
-            v4: None,
-            v6: None,
+            sockets: None,
             port_v4: 0,
             port_v6: 0,
         };
-        let mut rebinding = std::pin::pin!(search_socket.received(
+        let mut rebinding = std::pin::pin!(search_sockets.received(
             &stopped,
             Err::<(), _>(std::io::ErrorKind::BrokenPipe.into())
         ));
@@ -4208,19 +4398,19 @@ mod tests {
         let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
         frame.begin_discover(SEARCH_SEQ);
         frame.finish();
-        burst.v4 = search_socket.serving();
+        burst.sockets = search_sockets.serving();
         burst.send(&mut frame).await;
         bind_again.notify_one();
         assert!(rebinding.await.is_none());
-        let bound_again = search_socket.current();
+        let bound_again = search_sockets.current();
         assert!(!Arc::ptr_eq(&bound_again, &stopped));
-        burst.v4 = search_socket.serving();
+        burst.sockets = search_sockets.serving();
         burst.send(&mut frame).await;
         let mut buf = [0u8; 2048];
         let (_, from) = target.recv_from(&mut buf).expect("the search goes out");
         assert_eq!(
             from.port(),
-            bound_again.local_addrs()[0].port(),
+            bound_again.v4.local_addrs()[0].port(),
             "the first search comes from the socket bound again"
         );
     }
@@ -7183,9 +7373,9 @@ mod tests {
         let ns_addr = ns_listener.local_addr().unwrap();
         let _ns_handle = spawn_mock_name_server(ns_listener, ns_addr);
 
-        let (search_tx, search_rx) = our_mpsc::channel::<Vec<u8>>(64);
-        let (response_tx, mut response_rx) = our_mpsc::channel::<NsReply>(64);
-        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (response_tx, mut response_rx) = mpsc::channel::<NsReply>(64);
+        let (login_tx, mut login_rx) = mpsc::channel::<NsLogin>(1);
         let task = tokio::spawn(ns_task(
             ns_addr,
             search_rx,
@@ -7195,7 +7385,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             NsConnParams {
                 login: Arc::new(Login::own("", "")),
-                tcp_timeout: Duration::from_secs(5),
+                tcp_timeout: PAST_THE_TEST,
                 tls: None,
                 taken: over_tcp(&[]),
             },
@@ -7291,7 +7481,7 @@ mod tests {
             name_servers,
             Default::default(),
             Default::default(),
-            heartbeat_timeout(),
+            PAST_THE_TEST,
         )
         .await
         .unwrap()
@@ -7401,6 +7591,7 @@ mod tests {
                 .addr_list(Vec::new())
                 .auto_addr_list(false)
                 .timeout(fact_budget::FACT_BUDGET)
+                .tcp_timeout(PAST_THE_TEST)
                 .build();
             first.log_in.send(()).unwrap();
             let access = async {
@@ -7448,19 +7639,21 @@ mod tests {
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let engine = engine_asking(&udp, vec![stuck.local_addr().unwrap()]).await;
         let mut finds = tokio::task::JoinSet::new();
-        for i in 0..WAITING {
-            let engine = engine.clone();
-            finds.spawn(async move {
-                let name = format!("TEST:{i:01000}");
-                engine.find(&name, SearchReason::Initial).await
-            });
-        }
         let run = async {
             let mut datagram = [0; 1500];
             let mut asked = std::collections::HashSet::new();
-            while asked.len() < WAITING {
-                let n = udp.recv(&mut datagram).await.unwrap();
-                asked.extend(searched(&datagram[..n]).unwrap());
+            for i in 1..=WAITING {
+                let engine = engine.clone();
+                finds.spawn(async move {
+                    let name = format!("TEST:{i:01000}");
+                    engine.find(&name, SearchReason::Initial).await
+                });
+                // 25 at a time: a search the socket has no room for is lost,
+                // and comes again rounds later only.
+                while i % 25 == 0 && asked.len() < i {
+                    let n = udp.recv(&mut datagram).await.unwrap();
+                    asked.extend(searched(&datagram[..n]).unwrap());
+                }
             }
             let (mut sock, _) = stuck.accept().await.unwrap();
             let methods = validation_request(&["anonymous"]);
@@ -7472,7 +7665,8 @@ mod tests {
             let seen = async {
                 loop {
                     let n = udp.recv(&mut datagram).await.unwrap();
-                    if searched(&datagram[..n]).unwrap() == ["TEST:NEXT"] {
+                    let names = searched(&datagram[..n]).unwrap();
+                    if names.iter().any(|name| name == "TEST:NEXT") {
                         break;
                     }
                 }
@@ -7486,7 +7680,7 @@ mod tests {
                 assert_ne!(sock.read_buf(&mut buf).await.unwrap(), 0);
                 while let Ok(Some((_, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
                     let frame: Vec<u8> = buf.drain(..n).collect();
-                    for name in searched(&frame).unwrap() {
+                    for name in searched(&frame).into_iter().flatten() {
                         asked.remove(&name);
                     }
                 }
@@ -7861,13 +8055,13 @@ mod tests {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ns_addr = listener.local_addr().unwrap();
-        let (_search_tx, mut search_rx) = our_mpsc::channel(4);
-        let (response_tx, _response_rx) = our_mpsc::channel(4);
-        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (_search_tx, mut search_rx) = mpsc::channel(4);
+        let (response_tx, _response_rx) = mpsc::channel(4);
+        let (login_tx, mut login_rx) = mpsc::channel::<NsLogin>(1);
         let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
-            tcp_timeout: Duration::from_secs(30),
+            tcp_timeout: PAST_THE_TEST,
             tls: None,
             taken: over_tcp(&[]),
         };
@@ -7920,7 +8114,7 @@ mod tests {
     /// side finishes first.
     async fn drive_ns_circuit<F, Fut, T>(script: F) -> Result<T, std::io::Result<()>>
     where
-        F: FnOnce(tokio::net::TcpStream, our_mpsc::Receiver<NsReply>) -> Fut,
+        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         drive_ns_circuit_ignoring(&[], script).await
@@ -7932,7 +8126,7 @@ mod tests {
         script: F,
     ) -> Result<T, std::io::Result<()>>
     where
-        F: FnOnce(tokio::net::TcpStream, our_mpsc::Receiver<NsReply>) -> Fut,
+        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         use crate::client_native::server_conn::tests::{
@@ -7940,13 +8134,13 @@ mod tests {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ns_addr = listener.local_addr().unwrap();
-        let (_search_tx, mut search_rx) = our_mpsc::channel(4);
-        let (response_tx, response_rx) = our_mpsc::channel(4);
-        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (_search_tx, mut search_rx) = mpsc::channel(4);
+        let (response_tx, response_rx) = mpsc::channel(4);
+        let (login_tx, mut login_rx) = mpsc::channel::<NsLogin>(1);
         let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
-            tcp_timeout: Duration::from_secs(30),
+            tcp_timeout: PAST_THE_TEST,
             tls: None,
             taken: over_tcp(ignored),
         };
@@ -8028,13 +8222,13 @@ mod tests {
         tail.extend_from_slice(&resp);
         assert_eq!(tail.len(), crate::frame_rx::STAGING);
 
-        let (_search_tx, mut search_rx) = our_mpsc::channel(4);
-        let (response_tx, mut response_rx) = our_mpsc::channel(4);
-        let (login_tx, mut login_rx) = our_mpsc::channel::<NsLogin>(1);
+        let (_search_tx, mut search_rx) = mpsc::channel(4);
+        let (response_tx, mut response_rx) = mpsc::channel(4);
+        let (login_tx, mut login_rx) = mpsc::channel::<NsLogin>(1);
         let (ready, queued) = (Arc::new(AtomicBool::new(false)), AtomicUsize::new(0));
         let params = NsConnParams {
             login: Arc::new(Login::own("op", "box")),
-            tcp_timeout: Duration::from_secs(30),
+            tcp_timeout: PAST_THE_TEST,
             tls: None,
             taken: over_tcp(&[]),
         };
@@ -8382,7 +8576,7 @@ mod tests {
     async fn a_reply_to_an_address_no_interface_listed_is_taken() {
         // Linux takes all of 127/8 as the host's; `lo` lists 127.0.0.1.
         let gained = Ipv4Addr::new(127, 0, 0, 2);
-        let socket = bind_ephemeral_udp().await.expect("search socket");
+        let socket = SearchSockets::bind().await.expect("search sockets").v4;
         let port = socket.local_addrs()[0].port();
         let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
         server.send_to(b"reply", (gained, port)).expect("reply");
@@ -8467,12 +8661,7 @@ mod tests {
             names: Some(only_lo()),
         };
         UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                bind_ephemeral_udp().await.expect("search socket"),
-                || async { None },
-            ),
-            search_socket_v6: None,
+            search_sockets: unreplaced_sockets().await,
             beacons: Beacons::none(),
             destinations: SearchDestinations::new(list, Ok(host)),
         }
@@ -8569,11 +8758,10 @@ mod tests {
             on_iface("[ff02::1]:9", 0, "gone0"),
         ])
         .await;
-        u.search_socket_v6 = Some(Rebinding::new(
-            "test v6 search socket",
-            bind_search_udp_v6().await.expect("v6 search socket"),
-            || async { None },
-        ));
+        assert!(
+            u.search_sockets.current().v6.get().is_some(),
+            "an IPv6 stack"
+        );
         let gone = crate::config::iface::Iface {
             name: "gone0".to_owned(),
             index: i32::MAX as u32,
@@ -8934,7 +9122,7 @@ mod tests {
     #[test]
     fn ns_search_to_ready_skips_not_ready_and_keeps_no_backlog() {
         let codec = PvaCodec { big_endian: false };
-        let (tx, mut rx) = our_mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
         let ready = Arc::new(AtomicBool::new(false));
         let handles = vec![NsHandle {
             tx,
@@ -8968,8 +9156,8 @@ mod tests {
     #[test]
     fn ns_search_to_ready_targets_only_ready_connections() {
         let codec = PvaCodec { big_endian: false };
-        let (tx_a, mut rx_a) = our_mpsc::channel::<Vec<u8>>(64);
-        let (tx_b, mut rx_b) = our_mpsc::channel::<Vec<u8>>(64);
+        let (tx_a, mut rx_a) = mpsc::channel::<Vec<u8>>(64);
+        let (tx_b, mut rx_b) = mpsc::channel::<Vec<u8>>(64);
         let handles = vec![
             NsHandle {
                 tx: tx_a,
@@ -8998,7 +9186,7 @@ mod tests {
     #[test]
     fn ns_forward_gate_is_byte_based_not_frame_count() {
         let codec = PvaCodec { big_endian: false };
-        let (tx, mut rx) = our_mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
         let ready = Arc::new(AtomicBool::new(true));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let handles = vec![NsHandle {
@@ -9054,12 +9242,7 @@ mod tests {
             names: Some(Default::default()),
         };
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                bind_ephemeral_udp().await.expect("search socket"),
-                || async { None },
-            ),
-            search_socket_v6: None,
+            search_sockets: unreplaced_sockets().await,
             beacons: Beacons::none(),
             destinations: SearchDestinations::new(list, Ok(host)),
         }));
@@ -9067,7 +9250,7 @@ mod tests {
             SearchTransport::Udp(u) => u.response_port(),
             SearchTransport::NameServersOnly => unreachable!(),
         };
-        let (tx, mut ns_rx) = our_mpsc::channel::<Vec<u8>>(64);
+        let (tx, mut ns_rx) = mpsc::channel::<Vec<u8>>(64);
         let name_server = NsHandle {
             tx,
             ready: Arc::new(AtomicBool::new(true)),
@@ -9175,12 +9358,7 @@ mod tests {
     async fn a_burst_reads_the_replies_that_arrive_while_it_sends() {
         let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                bind_ephemeral_udp().await.expect("search socket"),
-                || async { None },
-            ),
-            search_socket_v6: None,
+            search_sockets: unreplaced_sockets().await,
             beacons: Beacons::none(),
             destinations: SearchDestinations::new(
                 SearchAddrList {
@@ -9250,12 +9428,7 @@ mod tests {
     async fn the_receive_arm_reads_a_batch_per_wakeup() {
         let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
         let transport = SearchTransport::Udp(Box::new(UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                bind_ephemeral_udp().await.expect("search socket"),
-                || async { None },
-            ),
-            search_socket_v6: None,
+            search_sockets: unreplaced_sockets().await,
             beacons: Beacons::none(),
             destinations: SearchDestinations::new(
                 SearchAddrList {
@@ -9491,14 +9664,14 @@ mod tests {
     // suite (the runtime only mints the tokio Reactor and is cfg(tokio_backend)).
     fn idle_engine(
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (our_mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         idle_engine_until(Default::default(), on_thread)
     }
 
     fn idle_engine_until(
         closed: tokio_util::sync::CancellationToken,
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (our_mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         #[cfg(tokio_backend)]
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -9510,7 +9683,7 @@ mod tests {
         };
         #[cfg(exec_backend)]
         let reactor = crate::test_reactor();
-        let (cmd_tx, cmd_rx) = our_mpsc::channel(256);
+        let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let engine = std::thread::spawn(move || {
             #[cfg(tokio_backend)]
             let _rt = rt;
@@ -9518,7 +9691,7 @@ mod tests {
             epics_base_rs::runtime::task::block_on_sync(run_engine(
                 reactor,
                 cmd_rx,
-                our_mpsc::unbounded_channel().1,
+                mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
                 no_name_servers(),
                 ClientTls::Off,
@@ -9533,7 +9706,7 @@ mod tests {
         (cmd_tx, engine)
     }
 
-    fn tell(cmd_tx: &our_mpsc::Sender<SearchCommand>, command: SearchCommand) {
+    fn tell(cmd_tx: &mpsc::Sender<SearchCommand>, command: SearchCommand) {
         epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(command))
             .expect("a plain thread parks")
             .expect("the engine runs")

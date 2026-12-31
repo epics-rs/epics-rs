@@ -29,13 +29,14 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use epics_base_rs::runtime::sync::mpsc;
 
 use epics_pva_rs::codec::PvaCodec;
 use epics_pva_rs::proto::{ByteOrder, Command, ControlCommand, PvaHeader};
 use epics_pva_rs::pv_request::build_pv_request_value_only;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServer, PvaServerConfig};
+use fact_budget::FACT_BUDGET;
 
 fn nt_scalar(v: f64) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
@@ -125,9 +126,7 @@ async fn monitor_relatches_outbound_order_on_mid_stream_set_byte_order() {
         let codec = PvaCodec::new(); // little-endian client
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_nodelay(true).ok();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(FACT_BUDGET)).unwrap();
 
         // CREATE_CHANNEL("dut"). The server accepts it right after its
         // SET_BYTE_ORDER without a CONNECTION_VALIDATION reply.

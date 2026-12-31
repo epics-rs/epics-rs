@@ -734,10 +734,10 @@ async fn a_setpoint_put_during_a_move_waits_for_its_end() {
     task::sleep(Duration::from_millis(300)).await;
     assert_near(&ioc, "K:th.VAL", 30.0).await;
     assert_near(&ioc, "K:BraggThetaAO.DRVH", drvh).await;
-    motors_done(&ioc).await;
+    end_drive(&ioc, 30.0).await;
     eventually_near(&ioc, "K:th.VAL", 20.0).await;
     eventually_near(&ioc, "K:BraggThetaAO.DRVH", 85.0).await;
-    motors_done(&ioc).await;
+    end_drive(&ioc, 20.0).await;
     eventually_near(&ioc, "K:KohzuMoving", 0.0).await;
     assert_near(&ioc, "K:th.VAL", 20.0).await;
     assert_near(&ioc, "K:BraggThetaAO", 20.0).await;
@@ -928,7 +928,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
-    motors_done(&ioc).await;
+    end_drive(&ioc, 20.0).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // The next move starts once the speed echo is in.
     shows(&mut vel, th_speed(20.0)).await;

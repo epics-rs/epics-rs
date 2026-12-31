@@ -1,34 +1,23 @@
-# epics-modbus-rs database templates
+# Record templates of epics-modbus-rs
 
-Standard EPICS record templates for binding records to an
-`epics-modbus-rs` driver port (Rust library name `modbus_rs`). These are
-ported from `epics-modules/modbus`'s `modbusApp/Db` and are compatible
-with the `epics-rs` asyn record device support.
+The templates of the EPICS modbus module's `modbusApp/Db`. Macros most of them
+share: `P` and `R` (record name), `PORT` (the port of `drvModbusAsynConfigure`),
+`OFFSET` (register or coil, counted from the port's start address) and `SCAN`
+(`I/O Intr` on a port that polls).
 
-## Macros
+The text after a link's `@asyn(PORT OFFSET)` is one of these:
 
-Common macros across templates:
-
-- `$(P)$(R)` — record name prefix/suffix.
-- `$(PORT)` — the asyn port name passed to `drvModbusAsynConfigure`.
-- `$(OFFSET)` — register/coil offset (the asyn `addr`).
-- `$(SCAN)` — scan rate; use `I/O Intr` for poller-driven updates.
-
-## drvInfo strings
-
-- `MODBUS_DATA` — use the port's **default** data type (the `dataType`
-  argument of `drvModbusAsynConfigure`).
-- A data-type string (`UINT16`, `INT32_LE`, `FLOAT32_BE`, `ZSTRING_HIGH`, …)
-  — override the data type for that record.
-- `READ_OK` / `WRITE_OK` / `IO_ERRORS` / `LAST_IO_TIME` / `MAX_IO_TIME` /
-  `POLL_DELAY` / `ENABLE_HISTOGRAM` / `READ_HISTOGRAM` /
-  `HISTOGRAM_BIN_TIME` / `HISTOGRAM_TIME_AXIS` — driver statistics and the
-  read-time histogram.
-- `MODBUS_READ` (`poll_trigger.template`) — writing it runs one poll cycle
-  before the write completes; C only wakes the poller.
-
-## `=N` string length
-
-A string data type takes an optional `=N` suffix (`ZSTRING_HIGH=20`) that caps
-the record's octet length, as in C. The suffix is refused on a non-string type
-or when `N` is not a non-negative integer, and record init then fails.
+- `MODBUS_DATA`, or nothing: the port's own data type.
+- A data type, for this record only:
+  - `INT16`, `INT16SM`, `UINT16`, `BCD_SIGNED`, `BCD_UNSIGNED`
+  - `INT32`, `UINT32`, `INT64`, `UINT64`, `FLOAT32` or `FLOAT64`, followed by
+    `_LE`, `_LE_BS`, `_BE` or `_BE_BS`
+  - `STRING` or `ZSTRING`, followed by `_HIGH`, `_LOW`, `_HIGH_LOW` or
+    `_LOW_HIGH`; `=N` behind it limits the length, the terminating zero
+    counted: `STRING_HIGH=6` reads five characters.
+- `MODBUS_READ` (`poll_trigger.template`): a put reads the port now, and is done
+  when the read is; C only starts it.
+- `POLL_DELAY` (`poll_delay.template`): the poll time in seconds.
+- `READ_OK`, `WRITE_OK`, `IO_ERRORS`, `LAST_IO_TIME`, `MAX_IO_TIME`,
+  `ENABLE_HISTOGRAM`, `READ_HISTOGRAM`, `HISTOGRAM_BIN_TIME`,
+  `HISTOGRAM_TIME_AXIS` (`statistics.template`).

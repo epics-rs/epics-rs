@@ -685,19 +685,31 @@ fn place_member(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.mapping == FieldMapping::Meta {
-        // pvxs assigns a meta member's `alarm` and `timeStamp` into its node
-        // of the template (the root for an empty field name), beside
-        // whatever else lands there.
-        if let PvField::Structure(meta) = value {
-            let node = node_at(pv, path);
-            for (name, sub) in meta.fields {
-                set_field(node, name, sub);
-            }
+    // Only a meta member may name the root, which its `alarm` and
+    // `timeStamp` then join.
+    match value {
+        PvField::Structure(new) if !path.is_empty() || member.mapping == FieldMapping::Meta => {
+            place_beside(node_at(pv, path), new)
         }
+        value => set_nested_field_recursive(pv, path, value),
+    }
+}
+
+/// Put `new` in `node`, which keeps the members it holds besides.
+fn place_beside(node: &mut PvStructure, new: PvStructure) {
+    if !new.struct_id.is_empty() {
+        node.struct_id = new.struct_id;
+    }
+    if node.fields.is_empty() {
+        node.fields = new.fields;
         return;
     }
-    set_nested_field_recursive(pv, path, value);
+    for (name, new) in new.fields {
+        match new {
+            PvField::Structure(new) => place_beside(get_or_create_struct_field(node, &name), new),
+            new => set_field(node, name, new),
+        }
+    }
 }
 
 fn set_field(pv: &mut PvStructure, name: String, value: PvField) {
@@ -831,24 +843,76 @@ pub fn set_member_field_desc(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.mapping == FieldMapping::Meta {
-        // `alarm` and `timeStamp` join the node's other members, as pvxs
-        // merges the member types into one (`TypeDef::_append`).
-        if let FieldDesc::Structure {
-            fields: meta_fields,
-            ..
-        } = leaf
-        {
-            let mut path = parse_field_path(&member.field_name);
-            for (name, sub) in meta_fields {
+    let mut path = parse_field_path(&member.field_name);
+    match leaf {
+        FieldDesc::Structure { fields: meta, .. } if member.mapping == FieldMapping::Meta => {
+            for (name, sub) in meta {
                 path.push(FieldNameComponent { name, index: None });
-                set_nested_field_desc_recursive(fields, &path, sub);
+                place_desc(fields, &path, sub);
                 path.pop();
             }
         }
-        return;
+        leaf => place_desc(fields, &path, leaf),
     }
-    set_nested_field_desc(fields, &member.field_name, leaf);
+}
+
+/// Counterpart of [`place_member`]: what is at `path` keeps the members it
+/// holds besides, as pvxs merges the member types (`TypeDef::_append`).
+fn place_desc(fields: &mut Vec<(String, FieldDesc)>, path: &[FieldNameComponent], leaf: FieldDesc) {
+    let leaf = match desc_at(fields, path) {
+        Some((struct_id, held)) => desc_beside(struct_id, held, leaf),
+        None => leaf,
+    };
+    set_nested_field_desc_recursive(fields, path, leaf);
+}
+
+/// The structure or array element at `path`, its id and its members; `None`
+/// also where a node on the way is an array and `path` has no index, or the
+/// other way round: the value side replaces such a node.
+fn desc_at<'a>(
+    fields: &'a [(String, FieldDesc)],
+    path: &[FieldNameComponent],
+) -> Option<(&'a str, &'a [(String, FieldDesc)])> {
+    let (first, rest) = path.split_first()?;
+    let (_, desc) = fields.iter().find(|(name, _)| *name == first.name)?;
+    let (struct_id, fields) = match (desc, first.index) {
+        (FieldDesc::Structure { struct_id, fields }, None)
+        | (FieldDesc::StructureArray { struct_id, fields }, Some(_)) => (struct_id, fields),
+        _ => return None,
+    };
+    match rest {
+        [] => Some((struct_id, fields)),
+        rest => desc_at(fields, rest),
+    }
+}
+
+/// Counterpart of [`place_beside`].
+fn desc_beside(held_id: &str, held: &[(String, FieldDesc)], new: FieldDesc) -> FieldDesc {
+    let FieldDesc::Structure { struct_id, fields } = new else {
+        return new;
+    };
+    let mut all = held.to_vec();
+    for (name, new) in fields {
+        match all.iter_mut().find(|(held, _)| *held == name) {
+            Some((_, held)) => {
+                *held = match held {
+                    FieldDesc::Structure { struct_id, fields } => {
+                        desc_beside(struct_id, fields, new)
+                    }
+                    _ => new,
+                }
+            }
+            None => all.push((name, new)),
+        }
+    }
+    let struct_id = match struct_id.is_empty() {
+        true => held_id.to_string(),
+        false => struct_id,
+    };
+    FieldDesc::Structure {
+        struct_id,
+        fields: all.into(),
+    }
 }
 
 /// Insert a nested FieldDesc at a field path (supports `[N]` notation).
@@ -4638,6 +4702,61 @@ mod tests {
         assert!(v.contains(&"a.value".to_string()), "{v:?}");
         assert!(v.contains(&"a.alarm".to_string()), "{v:?}");
         assert!(v.contains(&"a.timeStamp".to_string()), "{v:?}");
+    }
+
+    /// A member put last keeps the members inside it, in the type and in a read.
+    #[epics_base_rs::epics_test]
+    async fn a_member_put_last_keeps_those_inside_it() {
+        use crate::qsrv::group_config::parse_group_config;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_pva_rs::proto::ByteOrder;
+        use epics_pva_rs::pvdata::encode::{decode_pv_field, encode_pv_field};
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("MI:a", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let cfg = r#"{ "MI:G": {
+            "a": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "a.k": {"+type": "const", "+const": 7},
+            "m": {"+type": "meta", "+channel": "MI:a.VAL", "+putorder": 1},
+            "m.alarm.k": {"+type": "const", "+const": 7},
+            "s": {"+type": "structure", "+id": "inner", "+putorder": 2},
+            "s.k": {"+type": "const", "+const": 7},
+            "x[0]": {"+type": "structure", "+id": "inner", "+putorder": 2},
+            "x[0].k": {"+type": "const", "+const": 7},
+            "w": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "w.alarm[0].k": {"+type": "const", "+const": 7},
+            "y": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "y[0].k": {"+type": "const", "+const": 7},
+            "z[0]": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "z.k": {"+type": "const", "+const": 7}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let group = GroupChannel::new(db, def);
+        let value = PvField::Structure(group.get(&PvStructure::new("")).await.unwrap());
+        let desc = group.get_field().await.unwrap();
+        let mut wire = Vec::new();
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut wire).unwrap();
+        let mut wire = std::io::Cursor::new(&wire[..]);
+        let told = decode_pv_field(&desc, &mut wire, ByteOrder::Little).unwrap();
+        let PvField::Structure(told) = &told else {
+            panic!("a group's value is a structure");
+        };
+        for kept in [
+            "a.value",
+            "a.k",
+            "m.alarm.severity",
+            "m.alarm.k",
+            "s.k",
+            "x[0].k",
+        ] {
+            assert!(get_nested_field(told, kept).is_some(), "{kept}");
+        }
+        // One of another shape is replaced, in the type as in the value.
+        for gone in ["w.alarm.k", "y.k", "z[0].k"] {
+            assert!(get_nested_field(told, gone).is_none(), "{gone}");
+        }
     }
 
     /// A value/alarm event on an

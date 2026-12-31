@@ -514,6 +514,29 @@ mod tests {
         wait_drain_stopped(&pump).await;
     }
 
+    /// Three below the workers, as `qsrvSingle`.
+    #[epics_base_rs::epics_test]
+    async fn the_drain_runs_below_the_workers() {
+        use epics_base_rs::runtime::task::{WORKER_BAND, thread_by_name, timeout, yield_now};
+
+        let (db, def) = one_member_group("TB:GRP", "TB:a").await;
+        let mut mon = GroupMonitor::new(db, def).with_pump(GroupPump::new());
+        mon.start().await.expect("start");
+        // The thread lists itself once it runs.
+        let drain = timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if let Some(drain) = thread_by_name("qsrvGroup") {
+                    break drain;
+                }
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("the drain runs");
+        assert_eq!(drain.epics_priority(), WORKER_BAND.value() - 3);
+        mon.stop().await;
+    }
+
     /// Boundary cross-group fairness: two groups share the one drain; group
     /// A's subscriber never polls while A floods, and group B's delivery
     /// must still proceed — the update ring coalesces instead of blocking,

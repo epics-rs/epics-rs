@@ -58,7 +58,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
-use epics_base_rs::runtime::task::{ThreadPriority, join_all};
+use epics_base_rs::runtime::task::{HELPER_BAND, join_all};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 
@@ -6206,7 +6206,7 @@ fn no_udp_socket(which: &str, e: std::io::Error) -> CaError {
 
 /// Runs the lookups of configured host names: one blocks its thread until the
 /// resolver gives up, which takes as long as the site's DNS is silent.
-static HOST_LOOKUPS: OffloadPool = OffloadPool::new("CAC-DNS", ThreadPriority::Low);
+static HOST_LOOKUPS: OffloadPool = OffloadPool::new("CAC-DNS", HELPER_BAND);
 
 /// How long the redial of a name server waits for its host name's address
 /// before it dials the last one.
@@ -6802,6 +6802,27 @@ mod addr_entry_tests {
         });
         assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
         assert!(entry.look_up(), "the next dial looks it up again");
+    }
+
+    /// The redial of a name server waits for its host name.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[test]
+    fn a_lookup_runs_above_the_workers() {
+        use epics_base_rs::runtime::task::{current_thread_id, ioc_runtime_builder, thread_by_id};
+        fn band() -> u32 {
+            let row = thread_by_id(current_thread_id());
+            row.expect("the thread is listed").epics_priority()
+        }
+        let last = Ipv4Addr::new(192, 0, 2, 1);
+        let mut entry = AddrEntry::host("ns", last, 5064, |_| Ok(band().into()));
+        let rt = ioc_runtime_builder().worker_threads(1).build().unwrap();
+        let dialled = rt.spawn(async move { (band(), entry.dial_addr().await) });
+        let (workers, dialled) = rt.block_on(dialled).unwrap();
+        let SocketAddr::V4(dialled) = dialled else {
+            panic!("{dialled}");
+        };
+        let lookup = u32::from(*dialled.ip());
+        assert!(lookup > workers, "at {lookup}, the workers at {workers}");
     }
 }
 

@@ -13062,8 +13062,8 @@ impl RecordInstance {
                     let value: &Option<Cow<'_, EpicsValue>> = logged
                         .get_or_insert_with(|| value.as_value().map(|v| entry.declared_view(v)));
                     // C `db_queue_event_log`: append, or replace this
-                    // monitor's last queued entry in place when the queue
-                    // is in flow control or nearly full. The queue owns
+                    // monitor's last queued entry in place, as the
+                    // `event_queue` module docs say. The queue owns
                     // that decision and counts the displaced value.
                     let head = head.get_or_insert_with(|| self.log_head());
                     sub.post(&mut burst, head, value.as_deref(), origin, mask);

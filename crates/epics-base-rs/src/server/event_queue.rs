@@ -414,10 +414,10 @@ pub enum PostOutcome {
     /// this post.
     Appended { first_event: bool },
     /// C replace branch (`dbEvent.c:812-827`): the monitor already had an entry
-    /// queued and the queue is in flow control or within `EVENTSPERQUE` of full,
-    /// or one of two latest-only logs holds a value, so `*pLastLog` was
-    /// overwritten. The displaced value is never delivered — one lost monitor
-    /// event (C `nreplace`).
+    /// queued and a condition of "Append or replace" (module docs) held, or one
+    /// of two latest-only logs holds a value, so `*pLastLog` was overwritten.
+    /// The displaced value is never delivered — one lost monitor event (C
+    /// `nreplace`).
     Replaced,
     /// C early-drop branch (`dbEvent.c:794-800`): this monitor's last entry
     /// and the post both read the field at delivery, so no value is lost.
@@ -670,8 +670,8 @@ struct QueInner {
     /// Monitors whose one entry gives way to their next post, as that of an
     /// array does ([`LogData::latest_only`]).
     n_one_place: usize,
-    /// Monitors that can come to need several places: a share is held back for
-    /// one of them that has nothing waiting, for no other.
+    /// Monitors that can come to need several places: while they are more than
+    /// those that wait, of any kind, a share is held back for one of them.
     n_sharers: usize,
     /// C `event_read`'s drain loop is in flight in a monitor's own reader: it
     /// does not re-consult `flowCtrlMode` per entry, and ends with the queue
@@ -730,8 +730,10 @@ impl QueInner {
     /// The entries each monitor may have while the user is behind: the places
     /// below `replace_from`, for the monitors that have an entry and, while there
     /// are more than those in `n_sharers`, for one more, so that the next to be
-    /// posted to twice finds room for both. Never under `EVENT_ENTRIES - 1`, what
-    /// every monitor of a full queue has.
+    /// posted to twice finds room for both. It may not beside a flood of
+    /// DBE_PROPERTY posts or of copies a filter made: those wait and are not
+    /// in `n_sharers`, so they can take that share. Never under
+    /// `EVENT_ENTRIES - 1`, what every monitor of a full queue has.
     ///
     /// One of `n_one_place` has its place and no share. A queue sets no limit while
     /// no monitor that can have several entries waits on it; that of the post, which
@@ -4835,9 +4837,9 @@ mod tests {
         assert!(circuit_now(&user).is_pending());
     }
 
-    /// One of two queues nearly full: it alone replaces, in the turn of the
-    /// entry it replaces, and the other queue's events keep their order around
-    /// it. Behind `firstque` as in it.
+    /// The post that finds one of two queues nearly full replaces, in the turn
+    /// of the entry it replaces, and the other queue's events keep their order
+    /// around it. Behind `firstque` as in it.
     #[test]
     fn a_nearly_full_queue_keeps_its_order_with_the_other() {
         for full in [0, 1] {

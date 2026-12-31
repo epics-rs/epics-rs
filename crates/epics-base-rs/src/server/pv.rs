@@ -2853,8 +2853,8 @@ impl ProcessVariable {
             // The channel-filter chain may suppress this event (e.g.
             // `dbnd` deadband not crossed); the event's mask tells value
             // filters whether to pass through (446e0d4a). The queue appends,
-            // or replaces this monitor's last entry in place when it is in
-            // flow control or nearly full.
+            // or replaces this monitor's last entry in place, as the
+            // `event_queue` module docs say.
             // The snapshot may be one read from another record or PV.
             let head = head.get_or_insert_with(|| LogHead {
                 place: self.next_place(),

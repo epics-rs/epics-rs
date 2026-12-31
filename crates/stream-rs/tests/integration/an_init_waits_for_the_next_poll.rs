@@ -1123,6 +1123,8 @@ fn waits_for_its_own(command: &str, sends: &str, comes: fn(&Ioc)) {
         let mut wired = format!("I{sends}");
         sent(ioc, &wired);
         for (line, shown) in [("5\n", "5"), ("6\n", "6")] {
+            // its answer to the output waits for the record
+            ioc.driver(Ioc::port_idle);
             ioc.while_held("REC", || {
                 piece(ioc, line);
                 ioc.driver(reconnect);

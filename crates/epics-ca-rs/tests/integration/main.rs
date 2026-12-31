@@ -224,6 +224,7 @@ mod softioc_shows_its_warnings;
 mod softioc_spawn_verdict;
 mod softioc_undeclared_json_link_type;
 mod softioc_verbose_brackets_the_script_and_iocinit;
+mod softioc_worker_count;
 mod stress_load;
 mod subscription_callbacks_run_in_wire_order;
 mod swait_remote_input;

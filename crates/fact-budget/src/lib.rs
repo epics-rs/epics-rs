@@ -54,6 +54,31 @@ use std::time::{Duration, Instant};
 /// module docs for the derivation and for what deliberately does not use it.
 pub const FACT_BUDGET: Duration = Duration::from_secs(60);
 
+/// How many threads of process `pid` are named `name`: read again until they
+/// are `count`, for [`FACT_BUDGET`] at most. A new thread carries its creator's
+/// name until it sets its own, so nothing is read while one still has the main
+/// thread's.
+#[cfg(target_os = "linux")]
+pub fn threads_named(pid: u32, name: &str, count: usize) -> usize {
+    let named = || {
+        let main = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let names: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .ok()?
+            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+            .collect();
+        let of = |name: &str| names.iter().filter(|n| n.trim_end() == name).count();
+        (of(main.trim_end()) == 1).then(|| of(name))
+    };
+    let start = std::time::Instant::now();
+    loop {
+        let seen = named();
+        if seen == Some(count) || start.elapsed() >= FACT_BUDGET {
+            return seen.unwrap_or(0);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Write to `sock` until the kernel refuses, and return how many bytes its peer
 /// now has to read before what is sent next. Leaves `sock` blocking.
 ///

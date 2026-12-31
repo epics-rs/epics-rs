@@ -20,6 +20,10 @@ dual-gateway-rs --config gateway.toml                           # both gateways 
 
 `--help` lists the options of each command.
 
+`qsrv-rs` and `dual-ioc-rs` each serve from one worker thread. For many clients
+at high rates `TOKIO_WORKER_THREADS` raises the count; on a host with four or
+more CPUs leave one CPU free.
+
 ## IOC with CA, PVA and QSRV
 
 ```toml

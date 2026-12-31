@@ -1363,7 +1363,7 @@ struct QueChain {
     pass: Vec<InPass>,
     /// The next number to give when the pass began; 0 if it was broken off.
     mark: u64,
-    /// [`FlowCtrl::on`] when the pass began, for all its queues: withholding the
+    /// [`FlowCtrl::EVENTS_OFF`] when the pass began, for all its queues: withholding the
     /// older entry of one and not the newer one of the next would turn them round.
     events_off: bool,
     /// C `putNotifyQue`, the extra labor `event_task` runs: frames owed to

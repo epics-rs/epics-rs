@@ -1075,6 +1075,7 @@ mod sseq_dly_quantization;
 mod sseq_dol_source_typed;
 mod sseq_dol_string;
 mod sseq_ends_its_step_after_the_put;
+mod sseq_ends_under_the_lock_of_its_last_put;
 mod sseq_filtered_link_switches_on_the_filtered_type;
 mod sseq_filtered_lnk_puts_the_filtered_count;
 mod sseq_internal_put_coerces;

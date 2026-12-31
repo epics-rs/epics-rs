@@ -2281,6 +2281,14 @@ pub enum ProcessAction {
     /// [`Self::DelayedCallbackAfter`].
     ReprocessAfter(std::time::Duration),
 
+    /// C record support that calls its own `(*prset->process)(prec)` under the
+    /// `dbScanLock` it holds, with no `callbackRequest` in between
+    /// (`sseqRecord.c:416`): the pass [`Self::ReprocessAfter`] makes, but
+    /// before the record is unlocked, so nobody finds it active in between.
+    /// Only for a pass that ends in [`RecordProcessResult::AsyncPending`]; it
+    /// runs once, past the last action of that pass.
+    ProcessNow,
+
     /// C `callbackRequestDelayed()` armed on one of the record's own
     /// `CALLBACK`s, whose function is [`Record::delayed_callback_fire`]:
     /// `boRecord.c::myCallbackFunc` (:105-118) and its `busyRecord.c:107-124`

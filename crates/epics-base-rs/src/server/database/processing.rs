@@ -7463,8 +7463,9 @@ impl PvDatabase {
     }
 
     /// The pass a [`ReadStart::Reentered`](crate::server::device_support::ReadStart::Reentered)
-    /// completion ran inline: C's `prset->process` from inside `queueRequest`,
-    /// under the recursive `dbScanLock` the outer pass holds — not
+    /// completion ran inline, or a [`ProcessNow`](crate::server::record::ProcessAction::ProcessNow)
+    /// asks for: C's `prset->process` from inside `queueRequest` or
+    /// `processCallback`, under the recursive `dbScanLock` held there — not
     /// `dbProcess`, so no PACT test, breakpoint or cycle claim. Its status is
     /// dropped, as devMcaAsyn's `asynCallback` drops it.
     #[cold]
@@ -8846,21 +8847,32 @@ impl PvDatabase {
 
                 // `ReprocessAfter` for a delayed re-entry, and the record's own
                 // `dbPutLink`s made inside `process()`.
-                if let ControlFlow::Break(e) =
-                    self.run_process_actions(name, rec, process_actions, visited, &mut Ok(()))
-                {
-                    cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, cycle_end);
-                    return cycle_status.frame_result(guard);
-                }
+                let process_now = match self.run_process_actions(
+                    name,
+                    rec,
+                    process_actions,
+                    visited,
+                    &mut Ok(()),
+                ) {
+                    ControlFlow::Continue(now) => now,
+                    ControlFlow::Break(e) => {
+                        cycle_status.record(Err(e.status));
+                        self.return_from_process(name, rec, cycle_end);
+                        return cycle_status.frame_result(guard);
+                    }
+                };
                 // A record left idle replays a queued notify straight away; one
                 // that went async leaves the queue head where it is, the
                 // deferral closed under its own restart.
                 self.apply_pact_exit(name, cycle_end.take());
                 // `if (!pact && prec->pact) return 0` (aiRecord.c:153).
                 if async_pending {
+                    if process_now {
+                        self.run_reentered_pass(name, rec, visited);
+                    }
                     return Ok(());
                 }
+                debug_assert!(!process_now, "ProcessNow of a pass that is over");
                 return cycle_status.frame_result(guard);
             }
             if let crate::server::record::RecordProcessResult::AsyncPendingNotify(fields) =
@@ -11027,7 +11039,8 @@ impl PvDatabase {
         visited: &mut ProcStack,
     ) -> ControlFlow<Returned, DbResult> {
         let mut status = Ok(());
-        self.run_process_actions(record_name, rec, actions, visited, &mut status)?;
+        let now = self.run_process_actions(record_name, rec, actions, visited, &mut status)?;
+        debug_assert!(!now, "ProcessNow of a pass that is over");
         ControlFlow::Continue(status)
     }
 
@@ -11083,12 +11096,17 @@ impl PvDatabase {
         actions: impl IntoIterator<Item = crate::server::record::ProcessAction>,
         visited: &mut ProcStack,
     ) {
-        let _ = self.run_process_actions(record_name, rec, actions, visited, &mut Ok(()));
+        let done = self.run_process_actions(record_name, rec, actions, visited, &mut Ok(()));
+        debug_assert!(
+            !matches!(done, ControlFlow::Continue(true)),
+            "ProcessNow outside a pass"
+        );
     }
 
     /// [`Self::execute_process_actions_in`] inside a `process()` cycle:
     /// `Break` is a failed [`ProcessAction::WriteDbLinkOrReturn`], whose
     /// status `process()` returned; the actions after it do not run.
+    /// `Continue` tells whether the pass owes a `ProcessAction::ProcessNow`.
     ///
     /// What the record answers an action with runs ahead of the rest of the
     /// list, from this frame: a record that makes each put from the answer to
@@ -11102,13 +11120,14 @@ impl PvDatabase {
         actions: impl IntoIterator<Item = crate::server::record::ProcessAction>,
         visited: &mut ProcStack,
         returned: &mut DbResult,
-    ) -> ControlFlow<Returned> {
+    ) -> ControlFlow<Returned, bool> {
         use crate::server::record::ProcessAction;
 
         let mut actions = actions.into_iter();
         let mut answers = Answers::default();
         // Set, only what the record answered the failed put with is left.
         let mut returned_from = None;
+        let mut process_now = false;
         while let Some(action) = answers.next().or_else(|| match returned_from {
             None => actions.next(),
             Some(_) => None,
@@ -11217,6 +11236,7 @@ impl PvDatabase {
                     // SDLY async-simulation defer.
                     self.schedule_delayed_reprocess(record_name, rec, delay);
                 }
+                ProcessAction::ProcessNow => process_now = true,
                 ProcessAction::ArmWatchdog => {
                     // C `wdogInit` from `special()` (histogram SDEL,
                     // histogramRecord.c:266-268). A tick that has fired still
@@ -11325,7 +11345,7 @@ impl PvDatabase {
         }
         match returned_from {
             Some(returned_from) => ControlFlow::Break(returned_from),
-            None => ControlFlow::Continue(()),
+            None => ControlFlow::Continue(process_now),
         }
     }
 

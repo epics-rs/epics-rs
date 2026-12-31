@@ -1107,6 +1107,7 @@ impl Shared {
                 rec_gbl_set_sevr(common, stat, AlarmSeverity::Invalid);
                 common.proc_field = 0;
             });
+            hooks.untold.take();
             core.start_next();
             return None;
         }
@@ -1137,6 +1138,7 @@ impl Shared {
     fn complete(&self, hooks: &StreamHooks, status: i64) -> Option<i64> {
         let name = self.name.as_str();
         self.slot.with(|_, common| common.proc_field = 0);
+        let untold = hooks.untold.take();
         if status != NO_ALARM as i64 {
             self.slot.with(|_, common| {
                 rec_gbl_set_sevr(common, status as u16, AlarmSeverity::Invalid);
@@ -1146,6 +1148,14 @@ impl Shared {
                 alarm_text(status)
             ));
             return None;
+        }
+        if let Some(held) = untold {
+            self.slot.with(|_, common| {
+                if (common.sevr, common.stat) == (AlarmSeverity::NoAlarm, NO_ALARM) {
+                    // this cycle's reset sees the alarm end and posts it
+                    (common.sevr, common.stat) = held;
+                }
+            });
         }
         let convert = hooks.convert.get();
         debug!(format!(
@@ -1521,9 +1531,26 @@ pub struct StreamHooks {
     /// `process` sets it.
     run: Cell<Run>,
     turn: Cell<Turn>,
+    /// The run has put a value into the record.
+    took_value: Cell<bool>,
+    /// The SEVR and STAT an `@init` has cleared and clients still hold.
+    untold: Cell<Option<(AlarmSeverity, u16)>>,
 }
 
 impl StreamHooks {
+    /// An `@init` has given the record a value, so it is not UDF/INVALID, as
+    /// records start. Clients are told by the record's next cycle, which has
+    /// converted the value and looked at its limits.
+    fn init_clears_alarm(&self) {
+        self.with_record(|_, common| {
+            let held = (common.sevr, common.stat);
+            if self.shared.interrupt_accept() && held != (AlarmSeverity::NoAlarm, NO_ALARM) {
+                self.untold.set(Some(held));
+            }
+            (common.sevr, common.stat) = (AlarmSeverity::NoAlarm, NO_ALARM);
+        });
+    }
+
     /// Whether a cycle of the record is requested and still to come.
     fn cycle_due(&self) -> bool {
         matches!(self.run.get(), Run::Finished { .. } | Run::Aborted)
@@ -2053,6 +2080,7 @@ impl StreamCoreHooks for StreamHooks {
     }
 
     fn protocol_start_hook(&self, _: &StreamCore<Self>) {
+        self.took_value.set(false);
         self.turn.set(Turn::Running);
     }
 
@@ -2098,15 +2126,10 @@ impl StreamCoreHooks for StreamHooks {
         let status = match result {
             ProtocolResult::Success => {
                 if flags & VALUE_RECEIVED != 0 {
-                    self.with_record(|_, common| {
-                        common.udf = 0;
-                        if flags & INIT_RUN != 0 {
-                            // records start with UDF/INVALID,
-                            // but now this record has a value
-                            common.sevr = AlarmSeverity::NoAlarm;
-                            common.stat = NO_ALARM;
-                        }
-                    });
+                    self.with_record(|_, common| common.udf = 0);
+                }
+                if flags & INIT_RUN != 0 && self.took_value.get() {
+                    self.init_clears_alarm();
                 }
                 NO_ALARM
             }
@@ -2282,6 +2305,7 @@ impl StreamCoreHooks for StreamHooks {
             return ValueMatch::Failed;
         }
         core.flags.set(core.flags.get() | VALUE_RECEIVED);
+        self.took_value.set(true);
         core.consumed_input
             .set(core.consumed_input.get() + self.current_value_length.get() as usize);
         debug!(format!(
@@ -2788,6 +2812,8 @@ impl Stream {
                 initialized: Cell::new(false),
                 run: Cell::new(Run::Idle),
                 turn: Cell::new(Turn::None),
+                took_value: Cell::new(false),
+                untold: Cell::new(None),
             },
             Some(Box::new(move |lock, run, entry| {
                 gate_shared.enter(lock, run, entry)

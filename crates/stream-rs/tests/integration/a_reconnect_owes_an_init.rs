@@ -108,7 +108,7 @@ pub(super) fn piece(ioc: &Ioc, text: &'static str) {
 }
 
 /// The I/O Intr run is at its `in`.
-fn polls(ioc: &Ioc) {
+pub(super) fn polls(ioc: &Ioc) {
     wait_until("the poll", || ioc.report("REC", "AsyncMode"));
 }
 
@@ -120,7 +120,7 @@ fn held(ioc: &Ioc, what: impl FnOnce()) {
     ioc.while_held("REC", what);
 }
 
-fn go_on(ioc: &Ioc) {
+pub(super) fn go_on(ioc: &Ioc) {
     ioc.driver(|port| port.interrupts().notify(event(4)));
 }
 

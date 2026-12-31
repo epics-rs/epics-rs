@@ -13,6 +13,7 @@ mod redirect;
 
 mod a_bus_lock_has_one_owner;
 mod a_driver_callback_waits_for_no_record;
+mod a_later_init_clears_the_alarm;
 mod a_link_put_lands_before_the_record_completes;
 mod a_loss_after_the_end_of_a_run;
 mod a_loss_ends_the_run_it_finds;

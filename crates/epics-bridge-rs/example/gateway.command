@@ -1,7 +1,6 @@
 # Example command file for ca-gateway-rs
-# Send SIGUSR1 to the running daemon to process this file
-# (signal handler integration is planned; the file can also be
-# processed programmatically via CommandHandler::process_file)
+# Send SIGUSR1 to the running daemon to process this file. The reports go to
+# the report file, gateway.report unless --report names another.
 
 # Print summary
 R2
@@ -12,8 +11,5 @@ R2
 # Print access security report
 # R3
 
-# Reload pvlist
-# PVL
-
-# Reload access file
+# Reload access file and pvlist
 # AS

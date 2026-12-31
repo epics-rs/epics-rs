@@ -1,10 +1,10 @@
 # Pre-subscribe list for ca-gateway-rs.
-# One upstream PV name per line. Blank lines and lines starting with #
-# are ignored.
+# One PV name per line, as clients ask for it. Blank lines and lines
+# starting with # are ignored.
 #
 # These names are looked up in the .pvlist for alias/access decisions
-# and then subscribed to upstream IOCs at gateway startup. This is the
-# current alternative to lazy on-demand resolution.
+# and then subscribed to upstream IOCs at gateway startup. Every other
+# name is subscribed when a client first asks for it.
 
 Beam:current
 Beam:energy

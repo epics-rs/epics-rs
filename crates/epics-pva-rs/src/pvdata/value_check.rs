@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 
 use super::encode::encode_pv_field;
+use super::field::{TextParts, member_of_text};
 use super::{FieldDesc, PvField, PvStructure, ScalarValue, VariantValue};
 use crate::proto::{BitSet, ByteOrder};
 
@@ -237,6 +238,38 @@ pub(crate) fn copy_marked(
             }
         }
         child_bit += child_desc.total_bits();
+    }
+}
+
+/// [`copy_marked`] for marks given as dotted paths, each read as
+/// [`FieldDesc::member_of_text`] reads it. One that names no member of `delta`
+/// marks nothing.
+pub(crate) fn copy_marked_paths(paths: &[String], delta: &PvField, cur: &mut PvField) {
+    fn copy_at(places: &[usize], delta: &PvField, cur: &mut PvField) {
+        let (Some((&at, below)), PvField::Structure(ds), PvField::Structure(cs)) =
+            (places.split_last(), delta, &mut *cur)
+        else {
+            cur.clone_from(delta);
+            return;
+        };
+        let member = &ds.fields[at];
+        match Pairing::default().find(&ds.fields, at, &cs.fields) {
+            Some(to) => copy_at(below, &member.1, &mut cs.fields[to].1),
+            None => cs.fields.push(member.clone()),
+        }
+    }
+    let mut places = Vec::new();
+    for path in paths {
+        places.clear();
+        let pieces = [path.as_str()];
+        let mut parts = TextParts::of(&pieces);
+        let (Some(fields), Some(head)) = (delta.members(), parts.next()) else {
+            continue;
+        };
+        let on = &mut |_: &[_], at| places.push(at);
+        if member_of_text(fields, head, parts, &PvField::members, on).is_some() {
+            copy_at(&places, delta, cur);
+        }
     }
 }
 

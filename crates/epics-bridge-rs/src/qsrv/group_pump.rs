@@ -329,6 +329,7 @@ mod tests {
 
     use epics_base_rs::server::recgbl::EventMask;
     use epics_base_rs::server::records::ai::AiRecord;
+    use epics_pva_rs::server_native::MonitorRing;
 
     use crate::qsrv::group_config::parse_group_config;
     use crate::qsrv::provider::PvaMonitor;
@@ -804,11 +805,20 @@ mod tests {
     }
 
     async fn deliver_value(group: &Arc<GroupDelivery>, member_index: usize) {
+        deliver_log(group, member_index, 1.0).await
+    }
+
+    async fn deliver_log(group: &Arc<GroupDelivery>, member_index: usize, value: f64) {
         use epics_base_rs::server::snapshot::Snapshot;
         use epics_base_rs::types::EpicsValue;
 
-        let one = Snapshot::new(EpicsValue::Double(1.0), 0, 0, std::time::SystemTime::now());
-        let post = MonitorEvent::post_log(&one, 0, EventMask::VALUE | EventMask::ALARM);
+        let log = Snapshot::new(
+            EpicsValue::Double(value),
+            0,
+            0,
+            std::time::SystemTime::now(),
+        );
+        let post = MonitorEvent::post_log(&log, 0, EventMask::VALUE | EventMask::ALARM);
         let member = MemberDelivery {
             group: group.clone(),
             member_index,
@@ -862,6 +872,87 @@ mod tests {
         assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("a b"));
         deliver_value(&group, 1).await;
         assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("b"));
+    }
+
+    /// A group of the records `{prefix}:a` and `{prefix}:b`, 1 each, and its
+    /// monitor's ring of `limit` updates.
+    async fn two_member_delivery(
+        prefix: &str,
+        limit: usize,
+    ) -> (
+        Arc<PvDatabase>,
+        Arc<GroupDelivery>,
+        MonitorRing<MonitorUpdate>,
+    ) {
+        let db = Arc::new(PvDatabase::new());
+        for m in ["a", "b"] {
+            db.add_record(&format!("{prefix}:{m}"), Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+        }
+        let cfg = format!(
+            r#"{{ "{prefix}:G": {{
+                "a": {{"+channel": "{prefix}:a.VAL", "+type": "plain"}},
+                "b": {{"+channel": "{prefix}:b.VAL", "+type": "plain"}}
+            }} }}"#
+        );
+        let def = parse_group_config(&cfg).unwrap().pop().unwrap();
+        let (updates, ring) = MonitorRing::bounded(limit);
+        let group = Arc::new(GroupDelivery::new(
+            def.clone(),
+            vec![PropertySupport::default(); 2],
+            GroupChannel::new(db.clone(), def),
+            updates,
+        ));
+        (db, group, ring)
+    }
+
+    /// What the next update tells of `a` and `b`, a member it does not mark as
+    /// `None`.
+    fn told(ring: &mut MonitorRing<MonitorUpdate>) -> [Option<f64>; 2] {
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let update = ring.try_recv().expect("an update waits");
+        let PvField::Structure(value) = &*update.value else {
+            panic!("a group's value is a structure");
+        };
+        let marks = update.marked.expect("a marked update").into_vec();
+        ["a", "b"].map(|m| {
+            marks.iter().any(|x| x == m).then(|| {
+                match value.fields.iter().find(|(name, _)| name == m) {
+                    Some((_, PvField::Scalar(ScalarValue::Double(v)))) => *v,
+                    other => panic!("{m} is {other:?}"),
+                }
+            })
+        })
+    }
+
+    /// Two posts joined in a full outbox tell of each member what its own last
+    /// event brought, as pvxs assigns the marked fields into the tail
+    /// (`servermon.cpp:285`): the record's value of now would run ahead of the
+    /// member's events that still wait, and the client would see it step back.
+    #[epics_base_rs::epics_test]
+    async fn joined_posts_tell_no_member_ahead_of_its_waiting_events() {
+        let (db, group, mut ring) = two_member_delivery("TJ", 1).await;
+        deliver_log(&group, 0, 1.0).await;
+        deliver_log(&group, 1, 1.0).await;
+        assert_eq!(told(&mut ring), [Some(1.0), Some(1.0)]);
+
+        set_value(&db, "TJ:a", 9.0);
+        deliver_log(&group, 0, 2.0).await;
+        deliver_log(&group, 1, 5.0).await;
+        assert_eq!(told(&mut ring), [Some(2.0), Some(5.0)]);
+        deliver_log(&group, 0, 3.0).await;
+        assert_eq!(told(&mut ring), [Some(3.0), None]);
+    }
+
+    fn set_value(db: &PvDatabase, rec: &str, value: f64) {
+        db.get_record(rec)
+            .expect("record exists")
+            .write()
+            .record
+            .put_field("VAL", epics_base_rs::types::EpicsValue::Double(value))
+            .unwrap();
     }
 
     /// Until every member has delivered, the marks of the others' posts wait

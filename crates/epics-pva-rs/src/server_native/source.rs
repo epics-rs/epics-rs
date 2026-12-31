@@ -20,6 +20,7 @@ use crate::pvdata::encode::{changed_bitset_paths, marked_changed_bitset};
 use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{
     FieldDesc, NoConvert, PvField, PvStructure, Renumber, RpcReply, ScalarValue, convert,
+    copy_marked, copy_marked_paths,
 };
 use crate::server_native::shared_pv::SealQueue;
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
@@ -2281,6 +2282,14 @@ impl PostValue {
             Self::Shared(v) => Arc::unwrap_or_clone(v),
         }
     }
+
+    /// The value to change; a `Shared` one is copied while another holds it.
+    fn to_mut(&mut self) -> &mut PvField {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(v) => Arc::make_mut(v),
+        }
+    }
 }
 
 impl std::ops::Deref for PostValue {
@@ -2396,19 +2405,45 @@ impl Marks {
         paths.into()
     }
 
-    /// The paths of what is in both.
-    fn in_both(&self, newer: &Self) -> Vec<String> {
+    /// The paths of what is in both, and whether that is all of `self`.
+    fn in_both(&self, newer: &Self) -> (Vec<String>, bool) {
         if let Some(desc) = self.common_type(newer) {
-            let newer = newer.bits_in(desc);
+            let (older, newer) = (self.bits_in(desc), newer.bits_in(desc));
             let mut both = BitSet::new();
-            for bit in self.bits_in(desc).iter().filter(|&bit| newer.get(bit)) {
+            for bit in older.iter().filter(|&bit| newer.get(bit)) {
                 both.set(bit);
             }
-            return changed_bitset_paths(desc, &both);
+            let all = both.count() == older.count();
+            return (changed_bitset_paths(desc, &both), all);
         }
         let newer = newer.paths().unwrap_or_default();
-        let older = self.paths().unwrap_or_default().iter();
-        older.filter(|p| newer.contains(p)).cloned().collect()
+        let older = self.paths().unwrap_or_default();
+        let both: Vec<_> = older
+            .iter()
+            .filter(|p| newer.contains(p))
+            .cloned()
+            .collect();
+        let all = both.len() == older.len();
+        (both, all)
+    }
+
+    /// Copy the marked leaves of `newer`, and no other, into `value`, pvxs
+    /// `Value::assign`. A value without members is one leaf.
+    fn assign(&self, newer: &PvField, value: &mut PvField) {
+        if newer.members().is_none() || value.members().is_none() {
+            value.clone_from(newer);
+            return;
+        }
+        match self {
+            Self::Bits { desc, bits } if bits.get(0) => {
+                let mut bits = BitSet::clone(bits);
+                bits.clear(0);
+                copy_marked(desc, &bits, 0, newer, value);
+            }
+            Self::Bits { desc, bits } => copy_marked(desc, bits, 0, newer, value),
+            Self::Owned(paths) => copy_marked_paths(paths, newer, value),
+            Self::Shared(paths) => copy_marked_paths(paths, newer, value),
+        }
     }
 }
 
@@ -2498,10 +2533,13 @@ fn union_paths(into: &mut Vec<String>, from: &[String]) {
 }
 
 impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
-    /// pvxs `queue.back().assign(val)`: the newer value wins, and the
-    /// changed sets union, because the tail's own marks were never
-    /// delivered — dropping them would tell the client those leaves are
-    /// unchanged. `None` means every leaf and absorbs the other side. A
+    /// pvxs `queue.back().assign(val)`: the leaves the newer post marks are
+    /// copied into the tail's value, and the changed sets union, because the
+    /// tail's own marks were never delivered — dropping them would tell the
+    /// client those leaves are unchanged. A leaf only the tail marks keeps
+    /// the tail's value: what the newer post holds there may run ahead of the
+    /// posts that are still to mark it. A newer post that marks every leaf
+    /// the tail does is taken whole. `None` means every leaf. A
     /// leaf changed in BOTH updates lost a transition, which is what
     /// `overrun` records (pva2pva `moncache.cpp:160-168`); with `None` on
     /// one side that is the other side's whole set, and with `None` on
@@ -2509,17 +2547,21 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
     /// descriptor-change boundary stays set once seen: the loop emits
     /// FINISH for it before it would read the (superseded) value.
     fn squash(&mut self, newer: Self) {
-        let (marked, both) = match (self.marked.take(), newer.marked) {
+        let (marked, both, whole) = match (self.marked.take(), &newer.marked) {
             (Some(a), Some(b)) => {
-                let both = a.in_both(&b);
-                (Some(a.union(&b)), both)
+                let (both, whole) = a.in_both(b);
+                (Some(a.union(b)), both, whole)
             }
-            (a, b) => (None, a.or(b).map(Marks::into_vec).unwrap_or_default()),
+            (None, Some(b)) => (None, b.clone().into_vec(), false),
+            (a, None) => (None, a.map(Marks::into_vec).unwrap_or_default(), true),
         };
         self.marked = marked;
         union_paths(&mut self.overrun, &newer.overrun);
         union_paths(&mut self.overrun, &both);
-        self.value = newer.value;
+        match &newer.marked {
+            Some(marks) if !whole => marks.assign(&newer.value, self.value.to_mut()),
+            _ => self.value = newer.value,
+        }
         self.type_changed |= newer.type_changed;
     }
 
@@ -2592,14 +2634,17 @@ impl ReadMarks {
 }
 
 impl SourceRead {
-    /// Take on `update`, a post no older than this read. Hands back one that
-    /// has no value in this read's type.
+    /// Take on what `update` marks, a post no older than this read. Hands back
+    /// one that has no value in this read's type.
     pub(crate) fn fold(&mut self, update: MonitorUpdate) -> Option<MonitorUpdate> {
         if update.type_changed {
             return Some(update);
         }
         if !update.rights_changed {
-            self.value = update.value.into_owned();
+            match &update.marked {
+                Some(marks) => marks.assign(&update.value, &mut self.value),
+                None => self.value = update.value.into_owned(),
+            }
             self.mark(update.marked);
         }
         None
@@ -4928,6 +4973,27 @@ mod tests {
         }
     }
 
+    /// A post brings the leaves it marks and no other: its value is the
+    /// source's of now, whose unmarked leaves run ahead of the posts that
+    /// still wait to tell them.
+    #[test]
+    fn a_folded_post_brings_only_the_leaves_it_marks() {
+        let mut decoded = SourceRead {
+            value: pair((1, 1)),
+            marked: Some(ReadMarks::Paths(vec!["a".into()])),
+        };
+        let mut raw = decoded.clone();
+        let update = MonitorUpdate {
+            value: pair((9, 3)).into(),
+            ..marked(0, &["b"])
+        };
+        assert!(decoded.fold(update).is_none());
+        let event = raw_event(Post::Value((9, 3), &["b"]));
+        assert!(raw.fold_raw(event, Some(&pair_desc().into())).is_none());
+        assert_eq!(raw.value, pair((1, 3)), "raw");
+        assert_eq!(decoded.value, pair((1, 3)), "decoded");
+    }
+
     /// A raw body that does not decode reaches the server as it came.
     #[test]
     fn a_malformed_raw_body_is_handed_back() {
@@ -5049,6 +5115,88 @@ mod tests {
             tail.squash(update(&newer));
             assert_eq!(tail.marked, want, "{older:?} {newer:?}");
             assert_eq!(tail.overrun, twice, "{older:?} {newer:?}");
+        }
+    }
+
+    /// The joined update has each leaf from the last post that marks it, as
+    /// pvxs assigns the marked fields into the tail (`servermon.cpp:285`).
+    #[test]
+    fn squash_takes_only_the_leaves_the_newer_post_marks() {
+        let post = |v, paths: &[&str]| MonitorUpdate {
+            value: pair(v).into(),
+            ..marked(0, paths)
+        };
+        let mut tail = post((2, 1), &["a"]);
+        tail.squash(post((9, 5), &["b"]));
+        assert_eq!(*tail.value, pair((2, 5)));
+        tail.squash(post((3, 9), &["a"]));
+        assert_eq!(*tail.value, pair((3, 5)));
+    }
+
+    /// A newer post that marks all the tail marks is taken by a move, no value
+    /// copied; one that does not leaves a value others hold as it was.
+    #[test]
+    fn squash_copies_a_value_only_for_a_leaf_the_newer_post_leaves_unmarked() {
+        let post = |v, paths: &[&str]| MonitorUpdate {
+            value: PostValue::Shared(Arc::new(pair(v))),
+            ..marked(0, paths)
+        };
+        let shared = |update: &MonitorUpdate| match &update.value {
+            PostValue::Shared(v) => v.clone(),
+            PostValue::Owned(_) => panic!("a shared value"),
+        };
+        for newer in [&["a"][..], &["a", "b"]] {
+            let mut tail = post((1, 1), &["a"]);
+            let newer = post((2, 2), newer);
+            let value = shared(&newer);
+            tail.squash(newer);
+            assert!(Arc::ptr_eq(&shared(&tail), &value));
+        }
+
+        let mut tail = post((1, 1), &["a", "b"]);
+        let held = shared(&tail);
+        tail.squash(post((2, 2), &["b"]));
+        assert_eq!(*tail.value, pair((1, 2)));
+        assert_eq!(*held, pair((1, 1)));
+    }
+
+    /// Paths and bits name the same leaves: one below a member, a whole
+    /// member, and one whose own name has a dot.
+    #[test]
+    fn squash_takes_the_leaves_that_paths_and_bits_name() {
+        let structure = |fields: Vec<(&str, PvField)>| {
+            let mut s = crate::pvdata::PvStructure::new("");
+            s.fields = fields.into_iter().map(|(n, v)| (n.into(), v)).collect();
+            PvField::Structure(s)
+        };
+        let value = |v: [i32; 5]| {
+            let [x, y, w, z, d] = v.map(|v| PvField::Scalar(ScalarValue::Int(v)));
+            structure(vec![
+                ("s", structure(vec![("x", x), ("y", y)])),
+                ("t", structure(vec![("w", w), ("z", z)])),
+                ("s.d", d),
+            ])
+        };
+        let desc = Arc::new(value([0; 5]).descriptor());
+        for (names, want) in [
+            (&["s.y"][..], [1, 2, 1, 1, 1]),
+            (&["t"], [1, 1, 2, 2, 1]),
+            (&["s.d", "t.w"], [1, 1, 2, 1, 2]),
+            (&["none", "s.none"], [1; 5]),
+        ] {
+            let paths = Marks::from(names.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+            let bits = Marks::Bits {
+                bits: Arc::new(paths.bits_in(&desc).into_owned()),
+                desc: desc.clone(),
+            };
+            for marks in [paths, bits] {
+                let mut tail = MonitorUpdate::from(value([1; 5]));
+                tail.squash(MonitorUpdate {
+                    marked: Some(marks.clone()),
+                    ..MonitorUpdate::from(value([2; 5]))
+                });
+                assert_eq!(*tail.value, value(want), "{marks:?}");
+            }
         }
     }
 

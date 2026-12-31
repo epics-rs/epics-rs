@@ -866,8 +866,15 @@ fn parts_the_values_before_its_wait(lived: bool) {
             wait_until("the end of the @init", listens);
         }
         ioc.driver(reconnect);
+        let came = Instant::now();
         piece(ioc, "1");
-        std::thread::sleep(Duration::from_millis(300)); // not-a-wait: the silence that ends the value
+        // the run reads at once, and the look a ReadTimeout later
+        wait_until("the look that proves the silence", || {
+            ioc.read_at.lock().unwrap().saturating_duration_since(came)
+                >= Duration::from_millis(100)
+        });
+        // which marks it behind its read, on the port's thread
+        asks(ioc, RequestOp::GetInputEos);
         piece(ioc, "2");
         in_the_pause(put_off, LONG);
         ioc.until("REC", "2").await;

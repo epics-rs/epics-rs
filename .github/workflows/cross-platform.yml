@@ -74,10 +74,10 @@ jobs:
             test_timeout: 60
           - name: macos-x86_64
             os: macos-15-intel
-            # A cold build took 37 min.
-            timeout: 110
-            # nextest took 37-41 min (#325).
-            test_timeout: 60
+            # A cold build took 23-39 min.
+            timeout: 140
+            # nextest took 43-54 min, and was cut at 60 (#415).
+            test_timeout: 90
           # Build ~20 min, then nextest ran 13927 of 17023 tests in 25 min
           # before the 45 min default cancelled the job (run 39710144196).
           - name: windows-x86_64

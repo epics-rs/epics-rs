@@ -46,7 +46,8 @@ async fn main() -> epics_base_rs::error::CaResult<()> {
 }
 ```
 
-`st.cmd`, where channel 1 reads `BL1:count1`, channel 2 `BL1:count2` and so on.
+`st.cmd`, where channel 1 reads `BL1:count1`, channel 2 `BL1:count2` and so on
+to `BL1:count8`. All eight records must exist, or the scaler never counts.
 Channel 1 is the clock, here a record that counts up by 10 in a second (`FREQ`):
 
 ```

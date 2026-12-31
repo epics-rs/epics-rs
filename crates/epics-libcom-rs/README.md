@@ -8,6 +8,7 @@ without a database.
 ```toml
 [dependencies]
 epics-libcom-rs = "0.38"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust

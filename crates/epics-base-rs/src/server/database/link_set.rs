@@ -1341,12 +1341,10 @@ pub trait LinkSet: Send + Sync {
     /// opened `name` — C's `pca == NULL`, which `dbcar` prints as a
     /// not-connected link with zero counters (`dbCaTest.c:127-132`).
     ///
-    /// Async because C's host field is `ca_host_name(pca->chid)`, and this
-    /// port's twin (`CaChannel::host_name`) resolves the peer's PTR record
-    /// on a blocking thread exactly as libca's `hostNameCache` does. That
-    /// makes this the one `LinkSet` method neither half of the C split owns:
-    /// it is a diagnostic, called from iocsh, never from record processing
-    /// and never from the link work owner.
+    /// The one `LinkSet` method neither half of the C split owns: it is a
+    /// diagnostic, called from iocsh, never from record processing and never
+    /// from the link work owner. It does not wait for the network, as C's
+    /// host field, `ca_host_name(pca->chid)`, does not.
     ///
     /// Default: `None`, i.e. "this lset has no per-link report state".
     /// Such an lset's links are invisible to `dbcar`, which is right — C's

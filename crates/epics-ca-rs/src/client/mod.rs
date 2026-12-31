@@ -2705,15 +2705,17 @@ impl CaChannel {
     /// Get channel-level metadata (native type, element count, host, access rights)
     /// without performing a CA read.
     pub async fn info(&self) -> CaResult<ChannelInfo> {
-        self.with_installed(|snap| {
-            Ok(ChannelInfo {
-                pv_name: PvString::from(&*self.pv_name),
-                server_addr: snap.server_addr,
-                native_type: snap.native_type,
-                element_count: snap.element_count,
-                access_rights: snap.access_rights,
-            })
-        })
+        self.with_installed(|snap| Ok(self.info_of(snap)))
+    }
+
+    fn info_of(&self, snap: &ChannelSnapshotPublic) -> ChannelInfo {
+        ChannelInfo {
+            pv_name: PvString::from(&*self.pv_name),
+            server_addr: snap.server_addr,
+            native_type: snap.native_type,
+            element_count: snap.element_count,
+            access_rights: snap.access_rights,
+        }
     }
 
     /// Number of SEARCH attempts the engine has emitted on behalf of
@@ -4607,27 +4609,39 @@ impl CaChannel {
         &self.reactor
     }
 
-    /// The server's host NAME, as libca `ca_host_name(chid)`
+    /// The server's host name, as libca `ca_host_name(chid)`
     /// (`oldChannelNotify.cpp:189` → `tcpiiu::getHostName` → `hostNameCache`)
     /// reports it: reverse-resolved, with the port appended
-    /// (`"ioc1.lab:5064"`), and only the dotted IP when the address has no
-    /// PTR record. This used to hand back the raw `SocketAddr`, which is what
-    /// put a dotted IP on `cainfo`'s `Host:` line where C prints a name
-    /// (W10-B5) — the resolution belongs here, at the `ca_host_name` analog,
-    /// not in the tool.
+    /// (`"ioc1.lab:5064"`), and the dotted IP when the address has no PTR
+    /// record.
     ///
-    /// The lookup is `types::peer_resolved_name` — `hostname::ip_addr_to_a`
-    /// on a blocking thread: this is an `async fn` a caller awaits, so it can
-    /// wait for the resolver exactly as C's `cainfo` does, and no other
-    /// channel's progress is behind it.
+    /// It never waits for the resolver. The lookup begins with the circuit,
+    /// and until it has answered this is the dotted IP, for as long as no DNS
+    /// server answers.
     ///
-    /// Returns `Err` if the channel hasn't connected yet — pvxs
-    /// returns `"<disconnected>"` for the same case; we surface
-    /// the typed error instead so callers can decide.
+    /// Returns `Err` if the channel is not connected, where libca returns
+    /// `"<disconnected>"`.
     pub async fn host_name(&self) -> CaResult<Vec<u8>> {
-        let info = self.info().await?;
-        let addr = info.server_addr;
-        Ok(types::peer_resolved_name(addr).await)
+        self.with_installed(|snap| Ok(snap.writer.io.host.get()))
+    }
+
+    /// [`Self::info`], and the [`Self::host_name`] of that same server once its
+    /// lookup has answered, or as it stands at `deadline`. For `cainfo-rs`,
+    /// which asks as soon as it has connected.
+    #[doc(hidden)]
+    pub fn info_and_host_by(
+        &self,
+        deadline: epics_base_rs::runtime::task::Instant,
+    ) -> CaResult<(ChannelInfo, impl Future<Output = Vec<u8>> + use<>)> {
+        self.with_installed(|snap| {
+            let circuit = snap.writer.io.clone();
+            let host = async move {
+                let answered = circuit.host.answered();
+                let _ = epics_base_rs::runtime::task::timeout_at(deadline, answered).await;
+                circuit.host.get()
+            };
+            Ok((self.info_of(snap), host))
+        })
     }
 
     /// Server's CA minor protocol version: its `CA_PROTO_VERSION` reply on the
@@ -5475,7 +5489,7 @@ async fn run_coordinator(
                             types::dispatch_circuit_exception(
                                 &exception_slot,
                                 circuit.queue(),
-                                types::unresponsive_circuit_exception(server_addr),
+                                types::unresponsive_circuit_exception(server_addr, &circuit.host.get()),
                             );
                         }
                         // Same owner as the two circuit-gone paths: the
@@ -5534,15 +5548,8 @@ async fn run_coordinator(
                         }
                         applied.done();
                     }
-                    #[cfg(feature = "client")]
+                    #[cfg(ca_beacon_monitor)]
                     TransportEvent::ServerConnected { server_addr } => {
-                        // C hands the peer address to `ipAddrToAsciiEngine` in
-                        // the `tcpiiu` constructor, so the name is resolved
-                        // long before anything prints it. Warm the same cache
-                        // here — otherwise the first ask is the exception block
-                        // of a circuit that just died, and it would print the
-                        // dotted IP where C prints `localhost:5064`.
-                        crate::hostname::warm(server_addr);
                         // libca bhe-on-connect parity: tell the beacon
                         // monitor to drop its per-server EMA so the
                         // next beacon reseeds `period_estimate` from
@@ -5551,7 +5558,6 @@ async fn run_coordinator(
                         // its `online_notify_task` ramp-up would log a
                         // short-period anomaly cascade against its stale
                         // steady-state estimate.
-                        #[cfg(ca_beacon_monitor)]
                         let _ = beacon_ctrl_tx.send(
                             beacon_monitor::BeaconControl::ResetServer { server_addr },
                         );
@@ -5901,7 +5907,7 @@ fn handle_disconnect(
         types::dispatch_circuit_exception(
             exception_slot,
             io.queue(),
-            types::circuit_disconnect_exception(server_addr),
+            types::circuit_disconnect_exception(server_addr, &io.host.get()),
         );
     }
 
@@ -6401,8 +6407,12 @@ pub(crate) struct TestCircuit {
 impl TestCircuit {
     /// With `queued` bytes not sent yet.
     pub(crate) fn new(queued: usize) -> Self {
+        Self::of(types::CircuitIo::new(), queued)
+    }
+
+    fn of(io: Arc<types::CircuitIo>, queued: usize) -> Self {
         let (write_tx, mut frames) = mpsc::unbounded_channel();
-        let writer = DirectServerWriter::new(write_tx, types::CircuitIo::new());
+        let writer = DirectServerWriter::new(write_tx, io);
         if queued > 0 {
             writer.send_frame(vec![0; queued]).expect("queued");
             frames.try_recv().expect("the backlog");
@@ -6425,6 +6435,92 @@ impl TestCircuit {
             .filter(|frame| frame[..2] == CA_PROTO_WRITE.to_be_bytes())
             .map(|frame| f64::from_be_bytes(frame[16..24].try_into().expect("a DOUBLE")))
             .collect()
+    }
+}
+
+/// `CaChannel::host_name` before and after its circuit's lookup has answered.
+#[cfg(all(test, feature = "client"))]
+mod host_name_tests {
+    use super::*;
+    use crate::hostname::{Engine, test_dns::Dns};
+    use epics_base_rs::runtime::task::{Instant, deadline_from_now};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn connected_on(io: &Arc<types::CircuitIo>) -> CaChannel {
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
+        let ch = CaChannel::for_test(coord_tx);
+        ch.publish_on(&TestCircuit::of(io.clone(), 0), 1, ChannelState::Connected);
+        ch
+    }
+
+    fn circuit(engine: &'static Engine) -> Arc<types::CircuitIo> {
+        let host = engine.look_up("192.0.2.1:5064".parse().unwrap());
+        types::CircuitIo::on_lane(&callbacks::CallbackLane::inline(), 13, host)
+    }
+
+    /// Its answer to one poll, so a wait of any length fails.
+    fn at_once(ch: &CaChannel) -> Vec<u8> {
+        let asked = std::pin::pin!(ch.host_name());
+        match asked.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(name) => name.expect("connected"),
+            Poll::Pending => panic!("host_name waits for the resolver"),
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn no_caller_waits_and_two_channels_share_their_circuits_lookup() {
+        static DNS: Dns = Dns::new();
+        let io = circuit(Engine::leaked(|a| DNS.resolve(a)));
+        let channels = [connected_on(&io), connected_on(&io)];
+        DNS.asked(1);
+        for ch in &channels {
+            assert_eq!(at_once(ch), b"192.0.2.1:5064");
+        }
+        DNS.answer("ioc.lab:5064");
+        for ch in &channels {
+            let by = deadline_from_now(fact_budget::FACT_BUDGET);
+            let (_, name) = ch.info_and_host_by(by).expect("connected");
+            assert_eq!(name.await, b"ioc.lab:5064");
+            assert_eq!(at_once(ch), b"ioc.lab:5064");
+        }
+        assert_eq!(DNS.asked(1).len(), 1);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_silent_resolver_is_waited_for_until_the_deadline() {
+        static DNS: Dns = Dns::new();
+        let ch = connected_on(&circuit(Engine::leaked(|a| DNS.resolve(a))));
+        for wait in [Duration::ZERO, Duration::from_millis(50)] {
+            let by = deadline_from_now(wait);
+            let (_, name) = ch.info_and_host_by(by).expect("connected");
+            let name = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, name);
+            let name = name.await.expect("the wait ends at its deadline");
+            assert_eq!(name, b"192.0.2.1:5064");
+            assert!(Instant::now() >= by);
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_server_lost_in_the_wait_is_the_one_that_is_named() {
+        static DNS: Dns = Dns::new();
+        let engine = Engine::leaked(|a| DNS.resolve(a));
+        for replaced in [false, true] {
+            let ch = connected_on(&circuit(engine));
+            let by = deadline_from_now(fact_budget::FACT_BUDGET);
+            let (_, name) = ch.info_and_host_by(by).expect("connected");
+            let mut name = std::pin::pin!(name);
+            let first = name.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(first.is_pending(), "no answer yet");
+            ch.unpublish();
+            if replaced {
+                let next = engine.look_up("192.0.2.2:5064".parse().unwrap());
+                let next = types::CircuitIo::on_lane(&callbacks::CallbackLane::inline(), 13, next);
+                ch.publish_on(&TestCircuit::of(next, 0), 2, ChannelState::Connected);
+            }
+            DNS.answer("lost.lab:5064");
+            assert_eq!(name.await, b"lost.lab:5064", "{replaced}");
+        }
     }
 }
 
@@ -8221,13 +8317,10 @@ mod disconnect_transition_tests {
             );
             if let Some((status, ctx, source)) = got.first() {
                 assert_eq!(*status, crate::protocol::ECA_DISCONN);
-                // Context is the resolved peer name, not a port-invented
-                // sentence; `Source File:` is present because `genLocalExcep`
-                // always passes `__FILE__`/`__LINE__`.
-                assert!(
-                    !ctx.is_empty() && !ctx.windows(7).any(|w| w == b"circuit"),
-                    "context: {ctx:?}"
-                );
+                // Context is the circuit's name of its server, not a
+                // port-invented sentence; `Source File:` is present because
+                // `genLocalExcep` always passes `__FILE__`/`__LINE__`.
+                assert_eq!(*ctx, circuit.host.get());
                 assert_eq!(*source, types::LIBCA_CIRCUIT_DISCONNECT_SITE);
             }
         }

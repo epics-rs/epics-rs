@@ -14,7 +14,7 @@
 //! the event handler — that is the byte this test pins.
 
 // …and `client`, because the contract asserted here includes the *resolved
-// peer name* in the exception context, which comes from `hostname::warm`
+// peer name* in the exception context, which comes from the `hostname` module
 // (`lib.rs`, `#[cfg(feature = "client")]`). Under `client-core` the context
 // carries the dotted address by design.
 #![cfg(feature = "client")]
@@ -186,12 +186,12 @@ fn assert_disconnect_contract(stdout: &str, stderr: &str) {
 #[test]
 fn a_disconnect_under_camonitor_writes_no_per_pv_stderr_line() {
     // The resolved-name half of R18-19 races the client's hostname engine:
-    // `hostname::warm` fires at circuit-connect but resolves OFF-TASK, the
-    // exact async shape of C's `ipAddrToAsciiEngine` (tcpiiu.cpp:600) — so a
+    // the lookup begins with the circuit but resolves OFF-TASK, the exact
+    // async shape of C's `ipAddrToAsciiEngine` (tcpiiu.cpp:600) — so a
     // disconnect arriving before the engine answers legitimately prints the
     // dotted IP, in C as in the port. Each pass must satisfy the
     // deterministic contract; the resolved name must show up within the
-    // attempt budget (a cache-bypass regression — the pre-R18-19 port —
+    // attempt budget (a port that looks nothing up — the pre-R18-19 one —
     // prints the dotted IP on EVERY pass and fails all attempts).
     // The resolved loopback name is a `/etc/hosts` guarantee on unix: there
     // `getnameinfo` returns `localhost`, so pin that exact name. Windows has

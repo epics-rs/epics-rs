@@ -16,7 +16,7 @@ cargo install epics-ca-rs epics-pva-rs
 
 softioc-rs --pv TEMP:double:25.0          # a soft IOC with one PV
 softioc-rs -m "P=TEST:" -d my.db          # or with a database; -m comes first
-caget-rs TEMP
+caget-rs TEMP                             # in a second terminal
 ```
 
 | Crate | Main programs |
@@ -69,8 +69,10 @@ async fn main() -> CaResult<()> {
 Device support, drivers and iocsh commands are added on `IocApplication`;
 [`examples/scope-ioc`](examples/scope-ioc) shows a small driver. From a clone,
 `./scripts/run-ioc.sh scope-ioc` runs it and `./scripts/run-ioc.sh --list` names
-the other examples. PyDM screens are in [`opi/`](opi), `crates/*/opi` and
-`examples/*/opi`.
+the others it runs. [`qsrv-ioc`](examples/qsrv-ioc) (group PVs),
+[`regression-ioc`](examples/regression-ioc) and [`rt-probe`](examples/rt-probe)
+(real-time measurements) start as their READMEs say. PyDM screens are in
+[`opi/`](opi), `crates/*/opi` and `examples/*/opi`.
 
 ## Crates
 
@@ -120,13 +122,15 @@ cargo build --release --workspace
 
 ## Testing
 
+With [cargo-nextest](https://nexte.st) installed:
+
 ```bash
 cargo nextest run --profile ci --workspace --exclude epics-oracle-rs
 ```
 
-Without `--profile ci`, tests that read the C sources run too. They look for
-checkouts in `EPICS_BASE`, `EPICS_MODULES` and `PVXS_HOME` or beside this
-repository, and fail without them.
+Without `--profile ci`, tests that compare with the C modules run too. They
+look for built checkouts in `EPICS_BASE`, `EPICS_MODULES` and `PVXS_HOME` or
+beside this repository, and fail without them.
 
 [`epics-oracle-rs`](crates/epics-oracle-rs) compares an IOC with a built C
 `softIoc`. Run it before you send a change to record, CA or PVA behaviour.

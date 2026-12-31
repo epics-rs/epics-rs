@@ -10,7 +10,7 @@ ASG(DEFAULT) {
     RULE(1, READ)
 }
 
-# Beam line PVs: read-only public, write for engineers
+# Beam line PVs: read-only public, write for engineers in the control room
 ASG(BeamGroup) {
     RULE(1, READ)
     RULE(1, WRITE) { UAG(engineers) HAG(controlroom) }

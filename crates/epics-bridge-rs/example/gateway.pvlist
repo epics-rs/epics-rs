@@ -3,11 +3,11 @@
 
 EVALUATION ORDER ALLOW, DENY
 
-# Allow all beam line PVs (default access security group)
+# Allow all beam line PVs (access security group BeamGroup, level 1)
 Beam:.*           ALLOW BeamGroup 1
 
 # Power supplies via alias: ps3 → PSCurrent3.ai
-ps([0-9])         ALIAS PSCurrent\1.ai PSGroup 1
+ps\([0-9]\)       ALIAS PSCurrent\1.ai PSGroup 1
 
 # Detector PVs read-only
 DET:.*            ALLOW DetGroup 1
@@ -15,5 +15,6 @@ DET:.*            ALLOW DetGroup 1
 # Block all test PVs
 test.*            DENY
 
-# Specific deny: block bypass attempts from a known bad host
-secret:.*         DENY FROM bad.host evil.host
+# Specific deny: refuse the beam line PVs to two known bad hosts. A host is an
+# address or a name; a rule none of whose names resolves refuses everyone.
+Beam:.*           DENY FROM 192.0.2.10 192.0.2.11

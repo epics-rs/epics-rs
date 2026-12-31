@@ -537,6 +537,57 @@ fn what_is_behind_the_answer_is_the_records() {
     });
 }
 
+/// The device calls `GOOD` back while the output is written.
+fn answered_in_the_write(init: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let protocol = "p { in \"%s\"; @init { out \"A\"; } }";
+    with_ioc(CYCLE, protocol, async |ioc| {
+        let protocol = format!("p {{ in \"%s\"; {init} }}");
+        ioc.reload("REC", &with_settings(&protocol), "").output();
+        listens(ioc);
+        go(ioc).await;
+    });
+}
+
+#[test]
+fn an_answer_in_the_write_is_no_value() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { out \"?\"; in \"GOOD\"; }";
+    answered_in_the_write(init, async |ioc| {
+        ioc.driver(reconnect);
+        sent(ioc, "A ? ?");
+        polls(ioc);
+        piece(ioc, "3\n");
+        shows(ioc, "3", "1").await;
+        polls(ioc);
+        keeps(ioc, "4\n5\n");
+        sent(ioc, "A ? ? ?");
+        shows(ioc, "5", "3").await;
+        polls(ioc);
+        piece(ioc, "6\n");
+        shows(ioc, "6", "4").await;
+    });
+}
+
+/// An `@init` that reads nothing leaves it to the record.
+#[test]
+fn a_line_in_the_write_is_a_value_once() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    answered_in_the_write("@init { out \"?\"; }", async |ioc| {
+        polls(ioc);
+        let before: usize = ioc.get("N").parse().unwrap();
+        keeps(ioc, "1\n2\n");
+        sent(ioc, "A ? ?");
+        shows(ioc, "GOOD", &format!("{}", before + 3)).await;
+        polls(ioc);
+        piece(ioc, "4\n");
+        shows(ioc, "4", &format!("{}", before + 4)).await;
+    });
+}
+
 /// The `@init` hears its own connection, not the lines of the last one, and
 /// what comes behind the greeting is the record's.
 #[test]
@@ -2034,6 +2085,39 @@ fn a_loss_while_the_init_waits_for_the_bus() {
         asks(ioc, [RequestOp::Connect]);
         release(ioc);
         sent(ioc, "I H I");
+    });
+}
+
+/// `REC` listens beside `H`, which has the bus over a reconnect; `w` is what
+/// the `@init` sends then.
+fn listens_beside_a_bus_owner(w: &str, go: impl AsyncFnOnce(&Ioc)) {
+    let protocol = "h { out \"H\"; event(5) 100000; } p { in \"%s\"; @init { out \"%(W)s\"; } }";
+    let w_is = "record(stringin, \"W\") { field(VAL, \"I\") }";
+    let records = [IO_INTR, H, SEEN, w_is].concat();
+    with_lines_and(Ends::OfPort, &records, protocol, async |ioc| {
+        polls(ioc);
+        ioc.put("W", "VAL", w);
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "I H");
+        ioc.driver(reconnect);
+        wait_until("the @init", || ioc.report("REC", "LockPending"));
+        go(ioc).await;
+    });
+}
+
+/// None is lost with the device.
+#[test]
+fn lines_behind_an_init_whose_write_fails() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    listens_beside_a_bus_owner("LOST", async |ioc| {
+        piece(ioc, "1\n");
+        piece(ioc, "2\n");
+        release(ioc);
+        sent(ioc, "I H LOST LOST");
+        // the loss has its own cycle
+        shows_last(ioc, "2", "3").await;
     });
 }
 

@@ -1369,6 +1369,8 @@ impl Inner {
             let early = std::mem::take(&mut state.received_event);
             if state.news == News::Told {
                 state.early_event = early;
+                // a driver may call the answer back inside its write
+                state.turn(News::No);
             }
             state.event_mask = 0;
         })?;

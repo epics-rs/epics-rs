@@ -2418,6 +2418,9 @@ impl Marks {
         }
         let newer = newer.paths().unwrap_or_default();
         let older = self.paths().unwrap_or_default();
+        if older == newer {
+            return (older.to_vec(), true);
+        }
         let both: Vec<_> = older
             .iter()
             .filter(|p| newer.contains(p))
@@ -2525,6 +2528,9 @@ impl From<PvField> for MonitorUpdate {
 
 /// Append every path of `from` that `into` does not already hold.
 fn union_paths(into: &mut Vec<String>, from: &[String]) {
+    if *into == from {
+        return;
+    }
     for p in from {
         if !into.contains(p) {
             into.push(p.clone());

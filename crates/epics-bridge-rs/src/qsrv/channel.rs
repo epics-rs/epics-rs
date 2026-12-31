@@ -322,15 +322,19 @@ impl MemberChannel {
     /// paths resolve it themselves (`read_group`'s `member_backings` for the
     /// atomic one, `read_member` for the non-atomic one) and hand it down.
     /// This method owns only the `$` view; it carries `backing` through
-    /// untouched. The stamp stays raw; the encoder splits it.
+    /// untouched, and with none leaves the metadata out. The stamp stays raw;
+    /// the encoder splits it.
     pub(super) fn snapshot_in(
         &self,
         instance: &epics_base_rs::server::record::RecordInstance,
         addr: &ChannelAddr,
         view: View,
-        backing: epics_base_rs::server::database::LinkBacking<'_>,
+        backing: Option<epics_base_rs::server::database::LinkBacking<'_>>,
     ) -> Option<epics_base_rs::server::snapshot::Snapshot> {
-        let snap = instance.channel_snapshot_for_field(&self.field, false, backing)?;
+        let snap = match backing {
+            Some(backing) => instance.channel_snapshot_for_field(&self.field, false, backing)?,
+            None => instance.value_snapshot_for_field(&self.field)?,
+        };
         let filters = self.open(&self.value_filters, Some(addr));
         Some(view.read_snapshot(snap, &filters))
     }

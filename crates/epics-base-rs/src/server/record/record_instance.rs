@@ -10650,6 +10650,21 @@ impl RecordInstance {
         Some(self.finish_field_snapshot(field, value, backing))
     }
 
+    /// The value, alarm and stamp of [`Self::channel_snapshot_for_field`],
+    /// without its metadata, for a reader that serves none.
+    pub fn value_snapshot_for_field(
+        &self,
+        field: &str,
+    ) -> Option<super::super::snapshot::Snapshot> {
+        Some(self.value_snapshot(self.client_field_value(field)?))
+    }
+
+    fn value_snapshot(&self, value: EpicsValue) -> super::super::snapshot::Snapshot {
+        let mut snap = common_snapshot(&self.common, value);
+        snap.place = self.next_place();
+        snap
+    }
+
     /// The one finishing pipeline behind every `Snapshot` a read serves
     /// ([`Self::snapshot_for_field`] and the doors around it); a post carries
     /// only a log, and its reader finishes the delivery read here. Every step that shapes a served snapshot — alarm/utag
@@ -10662,8 +10677,7 @@ impl RecordInstance {
         value: EpicsValue,
         backing: LinkBacking<'_>,
     ) -> super::super::snapshot::Snapshot {
-        let mut snap = common_snapshot(&self.common, value);
-        snap.place = self.next_place();
+        let mut snap = self.value_snapshot(value);
         self.finish_metadata(field, backing, &mut snap);
         snap
     }

@@ -302,7 +302,7 @@ pub fn assigned_leaf_paths(
 /// (marking propagates up through every enclosing top, and only the
 /// outermost array field has a bit in the root store). `None` for a path
 /// with no subscript.
-fn enclosing_array_field(path: &str) -> Option<&str> {
+pub(crate) fn enclosing_array_field(path: &str) -> Option<&str> {
     path.split_once('[').map(|(head, _)| head)
 }
 
@@ -342,7 +342,7 @@ pub fn narrow_enum_value_leaves(paths: Vec<String>, root: &PvStructure) -> Vec<S
 /// True iff the node addressed by the dot-separated `base` path (`""` =
 /// the root) carries an NTEnum `value` — its `value` child is itself a
 /// structure with an `index` leaf.
-fn value_node_is_enum(root: &PvStructure, base: &str) -> bool {
+pub(crate) fn value_node_is_enum(root: &PvStructure, base: &str) -> bool {
     let mut node = root;
     if !base.is_empty() {
         for seg in base.split('.') {
@@ -799,42 +799,11 @@ fn limit_scalar(t: ScalarType, v: f64) -> ScalarValue {
 /// Structure ID: `epics:nt/NTScalar:1.0`
 /// Fields: value, alarm, timeStamp, display (optional), control (optional)
 pub fn snapshot_to_nt_scalar(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
-    let mut pv = PvStructure::new("epics:nt/NTScalar:1.0");
-
-    // an empty array landing in NTScalar conversion can't yield a real
-    // scalar — `epics_to_scalar` will fall back to 0/0.0/"". Surface that as
-    // INVALID/UDF so clients don't treat the placeholder as a valid reading.
-    let empty_array = is_empty_array(&snapshot.value);
-
+    let mut pv = nt_scalar_event_leaves(snapshot, nsec_mask);
     // metadata limit fields take the value's scalar type, and the
     // metadata field *set* depends on whether that type is numeric.
     let scalar_type = value_scalar_type(&snapshot.value);
     let numeric = is_numeric_scalar(scalar_type);
-
-    // value
-    pv.fields.push((
-        "value".into(),
-        PvField::Scalar(epics_to_scalar(&snapshot.value)),
-    ));
-
-    // alarm
-    let alarm_struct = if empty_array {
-        build_alarm_overlay(snapshot, /*severity*/ 3, /*status (UDF)*/ 17)
-    } else {
-        build_alarm(snapshot)
-    };
-    pv.fields
-        .push(("alarm".into(), PvField::Structure(alarm_struct)));
-
-    // timeStamp
-    pv.fields.push((
-        "timeStamp".into(),
-        PvField::Structure(build_timestamp(
-            snapshot.timestamp,
-            snapshot.user_tag,
-            nsec_mask,
-        )),
-    ));
 
     // The NTScalar descriptor advertises `display` for every value plus
     // `control`/`valueAlarm` for numeric ones (`nt.cpp:58-112`), and the
@@ -866,6 +835,41 @@ pub fn snapshot_to_nt_scalar(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure
     pv
 }
 
+fn nt_scalar_event_leaves(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
+    let mut pv = PvStructure::new("epics:nt/NTScalar:1.0");
+
+    // an empty array landing in NTScalar conversion can't yield a real
+    // scalar — `epics_to_scalar` will fall back to 0/0.0/"". Surface that as
+    // INVALID/UDF so clients don't treat the placeholder as a valid reading.
+    let empty_array = is_empty_array(&snapshot.value);
+
+    // value
+    pv.fields.push((
+        "value".into(),
+        PvField::Scalar(epics_to_scalar(&snapshot.value)),
+    ));
+
+    // alarm
+    let alarm_struct = if empty_array {
+        build_alarm_overlay(snapshot, /*severity*/ 3, /*status (UDF)*/ 17)
+    } else {
+        build_alarm(snapshot)
+    };
+    pv.fields
+        .push(("alarm".into(), PvField::Structure(alarm_struct)));
+
+    // timeStamp
+    pv.fields.push((
+        "timeStamp".into(),
+        PvField::Structure(build_timestamp(
+            snapshot.timestamp,
+            snapshot.user_tag,
+            nsec_mask,
+        )),
+    ));
+    pv
+}
+
 /// Convert a Snapshot into an NTEnum PvStructure.
 ///
 /// Structure ID: `epics:nt/NTEnum:1.0`
@@ -877,6 +881,29 @@ pub fn snapshot_to_nt_scalar(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure
 /// descriptor with that prevents pvxs clients from seeing
 /// a wrong-type index and missing the description field.
 pub fn snapshot_to_nt_enum(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
+    let mut pv = nt_enum_event_leaves(snapshot, nsec_mask);
+    // trailing `display.description` is part of pvxs's
+    // QSRV NTEnum shape; populate from the DESC field when
+    // available, otherwise emit an empty string so the field
+    // is present (pvxs always emits the leaf).
+    let mut display = PvStructure::new("");
+    display.fields.push((
+        "description".into(),
+        PvField::Scalar(ScalarValue::String(
+            snapshot
+                .display
+                .as_ref()
+                .map(|d| d.description.clone())
+                .unwrap_or_default(),
+        )),
+    ));
+    pv.fields
+        .push(("display".into(), PvField::Structure(display)));
+
+    pv
+}
+
+fn nt_enum_event_leaves(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
     let mut pv = PvStructure::new("epics:nt/NTEnum:1.0");
 
     // value sub-structure with index + choices. A one-element channel on an
@@ -920,24 +947,6 @@ pub fn snapshot_to_nt_enum(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
             nsec_mask,
         )),
     ));
-    // trailing `display.description` is part of pvxs's
-    // QSRV NTEnum shape; populate from the DESC field when
-    // available, otherwise emit an empty string so the field
-    // is present (pvxs always emits the leaf).
-    let mut display = PvStructure::new("");
-    display.fields.push((
-        "description".into(),
-        PvField::Scalar(ScalarValue::String(
-            snapshot
-                .display
-                .as_ref()
-                .map(|d| d.description.clone())
-                .unwrap_or_default(),
-        )),
-    ));
-    pv.fields
-        .push(("display".into(), PvField::Structure(display)));
-
     pv
 }
 
@@ -951,29 +960,10 @@ pub fn snapshot_to_nt_enum(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
 /// numeric array carries `control` and `valueAlarm` just like a scalar
 /// (pvxs `src/nt.cpp:44-112`, confirmed by `test/testqsingle.cpp:354-397`).
 pub fn snapshot_to_nt_scalar_array(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
-    let mut pv = PvStructure::new("epics:nt/NTScalarArray:1.0");
-
+    let mut pv = nt_scalar_array_event_leaves(snapshot, nsec_mask);
     // array metadata limits take the element scalar type.
     let scalar_type = value_scalar_type(&snapshot.value);
     let numeric = is_numeric_scalar(scalar_type);
-
-    // value (array)
-    pv.fields
-        .push(("value".into(), epics_to_pv_field(&snapshot.value)));
-
-    // alarm
-    pv.fields
-        .push(("alarm".into(), PvField::Structure(build_alarm(snapshot))));
-
-    // timeStamp
-    pv.fields.push((
-        "timeStamp".into(),
-        PvField::Structure(build_timestamp(
-            snapshot.timestamp,
-            snapshot.user_tag,
-            nsec_mask,
-        )),
-    ));
 
     // Same descriptor/value consistency rule as the scalar builder:
     // pvxs reuses the NTScalar builder for arrays, so a numeric array
@@ -999,6 +989,29 @@ pub fn snapshot_to_nt_scalar_array(snapshot: &Snapshot, nsec_mask: u64) -> PvStr
         ));
     }
 
+    pv
+}
+
+fn nt_scalar_array_event_leaves(snapshot: &Snapshot, nsec_mask: u64) -> PvStructure {
+    let mut pv = PvStructure::new("epics:nt/NTScalarArray:1.0");
+
+    // value (array)
+    pv.fields
+        .push(("value".into(), epics_to_pv_field(&snapshot.value)));
+
+    // alarm
+    pv.fields
+        .push(("alarm".into(), PvField::Structure(build_alarm(snapshot))));
+
+    // timeStamp
+    pv.fields.push((
+        "timeStamp".into(),
+        PvField::Structure(build_timestamp(
+            snapshot.timestamp,
+            snapshot.user_tag,
+            nsec_mask,
+        )),
+    ));
     pv
 }
 
@@ -1049,9 +1062,13 @@ fn snapshot_to_nt_long_string(
     text: fn(&EpicsValue) -> PvString,
     nsec_mask: u64,
 ) -> PvStructure {
+    snapshot_to_nt_scalar(&as_text(snapshot, text), nsec_mask)
+}
+
+fn as_text(snapshot: &Snapshot, text: fn(&EpicsValue) -> PvString) -> Snapshot {
     let mut snap = snapshot.clone();
     snap.value = EpicsValue::String(text(&snapshot.value));
-    snapshot_to_nt_scalar(&snap, nsec_mask)
+    snap
 }
 
 /// Convert a Snapshot to the appropriate NormativeType based on NtType,
@@ -1070,6 +1087,28 @@ pub fn snapshot_to_pv_structure(
         NtType::LongStringField => snapshot_to_nt_long_string(snapshot, long_string_field_value, m),
         NtType::Dollar(PvaDollar::Text) => snapshot_to_nt_scalar(snapshot, m),
         NtType::Dollar(PvaDollar::Chars) => snapshot_to_nt_scalar_array(snapshot, m),
+    }
+}
+
+/// The `value`, `alarm` and `timeStamp` of [`snapshot_to_pv_structure`], all
+/// a value or alarm event brings ([`change_leaves`]), of a `snapshot` that
+/// needs no metadata.
+pub(crate) fn snapshot_to_event_leaves(
+    snapshot: &Snapshot,
+    nt_type: NtType,
+    nsec_mask: u64,
+) -> PvStructure {
+    let m = nsec_mask;
+    match nt_type {
+        NtType::Scalar | NtType::Dollar(PvaDollar::Text) => nt_scalar_event_leaves(snapshot, m),
+        NtType::Enum => nt_enum_event_leaves(snapshot, m),
+        NtType::ScalarArray | NtType::Dollar(PvaDollar::Chars) => {
+            nt_scalar_array_event_leaves(snapshot, m)
+        }
+        NtType::LongString => nt_scalar_event_leaves(&as_text(snapshot, long_string_value), m),
+        NtType::LongStringField => {
+            nt_scalar_event_leaves(&as_text(snapshot, long_string_field_value), m)
+        }
     }
 }
 

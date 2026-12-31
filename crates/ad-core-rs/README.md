@@ -1,149 +1,65 @@
 # ad-core-rs
 
-Pure Rust implementation of [EPICS areaDetector](https://github.com/areaDetector/areaDetector)
-core (ADCore `R3-14-111-g6c53844e`) — N-dimensional array handling and the plugin framework.
+The core of EPICS [areaDetector](https://github.com/areaDetector/ADCore)
+(ADCore R3-14) in Rust: `NDArray` and its pool, the detector and plugin base
+types, and ADCore's databases and screens. The plugins themselves are in
+[ad-plugins-rs](../ad-plugins-rs/).
 
-No C dependencies. Just `cargo build`.
+## Usage
 
-**Repository:** <https://github.com/epics-rs/epics-rs>
-
-## Where the rest of areaDetector lives
-
-| Crate | Description |
-|-------|-------------|
-| **ad-core-rs** (this crate) | Core types: NDArray, NDArrayPool, attributes, driver/plugin base classes |
-| **ad-plugins-rs** | 27 NDPlugin implementations: stats, ROI, process, transform, FFT, file I/O, etc. |
-| **examples/sim-detector** | Simulated areaDetector driver (4 SimModes, Mono/RGB1/RGB2/RGB3, ROI crop) |
-
-## Features
-
-- `NDArray` — N-dimensional typed array container (the 10 C `NDDataType`s,
-  Int8 through Float64)
-- `NDArrayPool` — Free-list buffer reuse with memory tracking
-- `NDAttributeList` — Metadata attributes through processing chain
-- `NDColorMode` — Mono, Bayer, RGB1/2/3, YUV444/422
-- `ADDriverBase` — Base detector driver with channel-based plugin chain
-- `NDPluginProcess` trait — Pure plugin processing interface, `&self` so one
-  processor can run on `NumThreads` callback threads at once; each plugin
-  declares C's `INTERFACE_MASK` and `INTERRUPT_MASK`, and `max_addr()` its
-  address count
-- `PluginRuntime` — Per-plugin data processing thread, with the frame
-  throttler and the plugin-chain wiring
-- `FileBase` / `FileController` — the capture/stream/single file lifecycle every
-  file writer plugin is built on
-- `simd` — the SIMD kernels the plugins' hot loops call (`simd` feature, on by
-  default)
-
-### Feature levers
-
-| feature | what it does |
-|---|---|
-| `simd` (default) | the SIMD kernels, shared with `ad-plugins-rs/simd` |
-| `ioc` | the iocsh/record side — `epics-base-rs`, `epics-ca-rs` and `asyn-rs/epics`, the plugin manager and the driver context |
-
-### Plugins
-
-The 27 plugin implementations live in `ad-plugins-rs`; its README has the
-table and the notes on rayon parallelism and the shared thread pool.
-
-### examples/sim-detector
-
-- 4 simulation modes: LinearRamp, Peaks, Sine, OffsetNoise
-- Color modes: Mono, RGB1, RGB2, RGB3
-- ROI cropping with min_x/y, size_x/y
-- Actor-based acquisition with PortHandle I/O and channel-based start/stop
-- Single and Continuous image modes
-- Configurable gains, noise, peak parameters
-- IOC support with st.cmd (`ioc` feature)
-
-## Quick Start
-
-### Run SimDetector IOC
-
-```bash
-cargo run -p sim-detector --features ioc --bin sim-ioc -- \
-    examples/sim-detector/ioc/st.cmd
+```toml
+[dependencies]
+ad-core-rs = "0.38"    # or epics-rs with the feature `ad`: `epics_rs::ad_core`
+asyn-rs = "0.38"
 ```
 
-### st.cmd
-
-```bash
-epicsEnvSet("PREFIX", "SIM1:")
-epicsEnvSet("CAM",    "cam1:")
-epicsEnvSet("PORT",   "SIM1")
-epicsEnvSet("EPICS_DB_INCLUDE_PATH", "$(ADCORE)/db")
-simDetectorConfig("$(PORT)", 1024, 1024, 1, 0, 50000000)
-dbLoadRecords("$(ADSIMDETECTOR)/db/simDetector.template", "P=$(PREFIX),R=$(CAM),PORT=$(PORT),ADDR=0,TIMEOUT=1")
-< $(ADCORE)/iocBoot/commonPlugins.cmd
-iocInit()
-```
-
-### Library Usage
+A detector driver holds an `ADDriverBase` and sends each frame to the plugins:
 
 ```rust
-use ad_core_rs::driver::ADDriverBase;
+use ad_core_rs::driver::ad_driver::ADDriverBase;
 use ad_core_rs::ndarray::{NDDataType, NDDimension};
 use ad_core_rs::plugin::runtime::ASYN_NONE;
-use asyn_rs::port::InterfaceMask;
+use asyn_rs::{error::AsynResult, port::InterfaceMask};
+use std::error::Error;
 
-// maxAddr, maxMemory, asynFlags, and the detector's own interface and
-// interrupt masks (simDetector adds none to ADDriver's). C's ADDriver takes
-// no sensor size: set ADMaxSizeX/Y afterwards.
-let mut driver = ADDriverBase::new(
-    "SIM1", 1, 50_000_000, ASYN_NONE, InterfaceMask::NONE, InterfaceMask::NONE,
-)?;
-driver.connect_downstream(stats_handle.array_sender().clone());
+fn new_driver() -> AsynResult<ADDriverBase> {
+    // port name, addresses, maxMemory in bytes (0: no limit)
+    ADDriverBase::new("CAM1", 1, 50_000_000, ASYN_NONE, InterfaceMask::NONE, InterfaceMask::NONE)
+}
 
-let array = driver
-    .pool
-    .alloc(vec![NDDimension::new(64), NDDimension::new(64)], NDDataType::UInt8)?;
-// `None` while ArrayCallbacks is 0.
-if let Some(published) = driver.prepare_array(array)? {
-    driver.array_output.publish(published).await;
+async fn send_frame(driver: &mut ADDriverBase) -> Result<(), Box<dyn Error>> {
+    let size = vec![NDDimension::new(640), NDDimension::new(480)];
+    let mut frame = driver.pool.alloc(size, NDDataType::UInt8)?;
+    frame.fill().data_mut().as_u8_slice_mut().fill(1); // read the detector here
+    // `None` while ArrayCallbacks is 0
+    if let Some(frame) = driver.prepare_array(frame)? {
+        driver.array_output.publish(frame).await;
+    }
+    Ok(())
 }
 ```
 
-## Testing
+[sim-detector](../../examples/sim-detector/) is a whole driver with its IOC:
 
 ```bash
-cargo nextest run -p ad-core-rs
+cargo run -p sim-detector --features ioc --bin sim-ioc -- examples/sim-detector/ioc/st.cmd
 ```
 
-## Architecture
+## What to know
 
-```
-crates/ad-core-rs/
-  src/
-    ndarray.rs          # NDArray, NDDataBuffer, NDDataType
-    ndarray_pool.rs     # buffer pool with memory tracking
-    attributes.rs       # NDAttributeList
-    color.rs            # NDColorMode
-    color_layout.rs     # color-mode indexing
-    pixel_cast.rs       # the PixelCast trait
-    roi.rs              # ROI cropping
-    codec.rs            # the codec descriptor a compressed NDArray carries
-    convert.rs          # data-type conversion
-    simd.rs             # the SIMD kernels (`simd` feature)
-    timestamp.rs        # the NDArray timestamp pair
-    finalize.rs         # end-of-acquisition finalisation
-    params/             # parameter definitions
-    driver/             # ADDriverBase, NDArrayDriver, ADStatus, ImageMode
-    plugin/             # NDPluginProcess, PluginRuntime, channels, throttler,
-                        #   wiring, FileBase/FileController
-    ioc/                # iocsh side: plugin manager, driver context (`ioc`)
-  db/                   # ADCore database templates
-  opi/medm/             # ADCore MEDM .adl screens (66) and their .ui twins
-  opi/pydm/             # PyDM .ui screens
-  doc/                  # the parity notes against C ADCore
+| Feature | Adds |
+|---|---|
+| `simd` (default) | the SIMD kernels |
+| `ioc` | the iocsh side: plugin manager and argument helpers for `*Configure` commands; `EPICS_PV` attributes, which stay undefined without it |
 
-examples/sim-detector/  # the simulated driver and its sim-ioc binary
-crates/ad-plugins-rs/   # the 27 plugins
-```
+- `db/`, `iocBoot/commonPlugins.cmd` and the screens in `opi/` (MEDM, PyDM) are
+  part of the crate. st.cmd reaches them as `$(ADCORE)`, which the `AdIoc` of
+  ad-plugins-rs sets. An IOC without `AdIoc` sets it to `ad_core_rs::AD_CORE_DIR`.
+- `commonPlugins.cmd` needs `PREFIX`, `PORT`, `QSIZE`, `XSIZE`, `YSIZE` and
+  `NCHANS`. As in C, st.cmd creates `image1` itself.
+- A plugin of your own implements `plugin::runtime::NDPluginProcess`.
+  `process_array` takes `&self`, as `NumThreads` threads call it at once.
 
-## Requirements
+## Links
 
-- Rust 1.99.1 (`rust-toolchain.toml`), edition 2024
-
-## License
-
-[EPICS Open License](../../LICENSE)
+[docs.rs](https://docs.rs/ad-core-rs) · [sim-detector](../../examples/sim-detector/)

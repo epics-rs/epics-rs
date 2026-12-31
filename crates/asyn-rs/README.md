@@ -1,257 +1,113 @@
 # asyn-rs
 
-Rust port of [EPICS asyn](https://github.com/epics-modules/asyn) R4-46 — an async device I/O framework for hardware drivers.
+The EPICS [asyn](https://github.com/epics-modules/asyn) module (R4-46) in
+Rust: port drivers, asyn device support for records, the `asyn` record and the
+asyn iocsh commands.
 
-No C dependencies. Pure Rust. The record/device-support side is the `epics`
-feature, **on by default**; `--no-default-features` leaves the driver
-framework on its own, with no dependency on `epics-base-rs`.
-
-**Repository:** <https://github.com/epics-rs/epics-rs>
-
-## Overview
-
-asyn-rs provides the same driver model as C asyn, but uses Rust's type system and async concurrency for safety and performance:
-
-- **PortDriver trait** — implement `read_*`/`write_*` for your hardware
-- **ParamList** — named parameter cache with change tracking and alarm status
-- **InterruptManager** — inline sync callbacks (C `registerInterruptUser`),
-  per-client mailboxes and per-subscriber rings
-- **PortManager** — registry of named port drivers
-- **AsynDeviceSupport** — the universal asyn device support, bridging any
-  asyn-rs driver to `epics-base-rs` records (`epics` feature)
-
-## Execution model
-
-A driver is **not** shared behind a lock. Each one is owned exclusively by an
-actor, and callers hold handles:
-
-- **PortActor / PortRuntimeHandle** — the actor (crate-private) owns the
-  driver, dispatches requests from a channel, broadcasts `RuntimeEvent`
-  (Started/Stopped/Connected/Disconnected/Error) and shuts down gracefully
-- **PortHandle** — a cloneable async handle with typed methods
-  (`read_int32()`, `write_float64()`, …)
-- **AsyncCompletionHandle** — `Future`, plus `wait_blocking()` for sync callers
-- **Supervision** — a restart loop with a configurable policy
-  (`max_restarts`, `restart_window`)
-
-A port's name is claimed before its driver is built (`claim_port_driver`,
-as `asynPortDriver`'s constructor calls `registerPort` first);
-`PortManager::register_port(claim, driver, owner)` builds the runtime,
-publishes the port under the database gate `owner`, and hands back a
-`PortRuntimeHandle`.
-
-### Typed interfaces
-
-`InterfaceType` converts both ways against the C interface names
-(`"asynInt32"` ↔ `InterfaceType::Int32`). A port's `InterfaceMask` is the one
-its C constructor registers, given to `PortDriverBase::new`, and
-`PortHandle::has_interface()` answers C `findInterface` from it.
-
-## Ported drivers
-
-`drivers/` carries the C asyn port drivers:
-
-| driver | state |
-|---|---|
-| `ip_port`, `ip_server_port` | TCP/UDP client and server ports |
-| `serial_port` | POSIX termios, with a Win32 DCB backend behind the same module path — C asyn's `drvAsynSerialPort.c` / `…Win32.c` split |
-| `prologix` | the Prologix GPIB-Ethernet controller |
-| `null_port` | the discard port |
-| `ftdi` (`ftdi-mpsse`), `usbtmc` (`usbtmc`), `vxi11` (`vxi11`) | scaffolds: they compile with the feature off and `connect()` fails fast with "feature not enabled" rather than silently doing nothing |
-
-`interpose/` is the octet-level middleware chain — `eos`, `echo`, `delay`,
-`flush`, `com` — layered under a port the way C's `asynInterposeXxx` is.
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────┐
-│  EPICS Records (ai, ao, longin, ...)        │
-│         ↕ DeviceSupport trait                │
-│  ┌─────────────────────────────────┐        │
-│  │  AsynDeviceSupport (adapter)    │ epics   │
-│  │  - alarm/timestamp propagation  │ feature │
-│  │  - I/O Intr scan bridging       │         │
-│  └──────────┬──────────────────────┘        │
-└─────────────┼───────────────────────────────┘
-              ↕
-┌─────────────────────────────────────────────┐
-│  PortHandle (submit_blocking/submit_async)  │
-│         ↕ RequestOp / RequestResult         │
-│  ┌─────────────────────────────────┐        │
-│  │  PortRuntime / PortActor        │        │
-│  │  - exclusive driver ownership   │        │
-│  │  - RuntimeEvent broadcast       │        │
-│  │  - graceful shutdown            │        │
-│  └──────────┬──────────────────────┘        │
-└─────────────┼───────────────────────────────┘
-              ↕
-┌─────────────────────────────────────────────┐
-│  PortDriver trait                            │
-│  - read/write: Int32, Float64, Octet,       │
-│    UInt32Digital, arrays                     │
-│  - InterfaceType / InterfaceMask            │
-│                                              │
-│  PortDriverBase                              │
-│  ├── ParamList (cache + change tracking)     │
-│  ├── InterruptManager (callbacks + rings)    │
-│  └── interface / interrupt masks             │
-└─────────────────────────────────────────────┘
-              ↕
-┌─────────────────────────────────────────────┐
-│  Your Hardware Driver                        │
-│  - Background async task polls device         │
-│  - set_*_param() + call_param_callbacks()    │
-│  - Default read_* returns cached values      │
-└─────────────────────────────────────────────┘
-```
-
-## Quick Start
-
-Add to `Cargo.toml`:
+## Usage
 
 ```toml
 [dependencies]
-asyn-rs = "0.36"
-# Driver framework only, no record system:
-# asyn-rs = { version = "0.36", default-features = false }
+asyn-rs = "0.38"    # or epics-rs with the feature `asyn`: `epics_rs::asyn`
+epics-base-rs = "0.38"
+epics-ca-rs = "0.38"
 ```
 
-### Implementing a Driver
-
-```rust
-use asyn_rs::param::ParamType;
-use asyn_rs::port::{InterfaceMask, PortDriver, PortDriverBase, PortFlags};
-use asyn_rs::error::AsynResult;
-
-struct TemperatureDriver {
-    base: PortDriverBase,
-    temp_idx: usize,
-}
-
-impl TemperatureDriver {
-    fn new() -> Self {
-        // C's interfaceMask and interruptMask.
-        let mask = InterfaceMask::DRV_USER | InterfaceMask::FLOAT64;
-        let mut base = PortDriverBase::new("tempPort", 1, PortFlags::default(), mask, mask);
-        let temp_idx = base.create_param("TEMPERATURE", ParamType::Float64).unwrap();
-        Self { base, temp_idx }
-    }
-
-    /// Call from a background task to update the cached value.
-    fn update_temperature(&mut self, value: f64) -> AsynResult<()> {
-        self.base.set_float64_param(self.temp_idx, 0, value)?;
-        self.base.call_param_callbacks(0)?;
-        Ok(())
-    }
-}
-
-impl PortDriver for TemperatureDriver {
-    fn base(&self) -> &PortDriverBase { &self.base }
-    fn base_mut(&mut self) -> &mut PortDriverBase { &mut self.base }
-}
-```
-
-### Registering with PortManager
+An IOC with a driver of its own:
 
 ```rust
 use asyn_rs::manager::{PortManager, claim_port_driver};
-use asyn_rs::registry::open_owner;
+use asyn_rs::param::{ParamType, ParamValue};
+use asyn_rs::port::{InterfaceMask, PortDriver, PortDriverBase, PortFlags};
+use asyn_rs::request::ParamSetValue;
+use epics_base_rs::server::{ioc_app::IocApplication, iocsh::registry::*};
+use std::{error::Error, thread, time::Duration};
 
-let manager = PortManager::new();
-// The name first, as asynPortDriver's constructor does.
-let claim = claim_port_driver("tempPort")?;
-// The driver moves into its actor; what comes back is a handle to it.
-// In an IOC `owner` is the database's `scan_control().interrupt_gate()`;
-// `open_owner()` is a gate already open, for a port with no database.
-let runtime = manager.register_port(claim, TemperatureDriver::new(), &open_owner())?;
+struct Thermometer(PortDriverBase);
 
-// Anywhere else, by name:
-let port = manager.find_port_handle("tempPort")?;
+impl PortDriver for Thermometer {
+    fn base(&self) -> &PortDriverBase { &self.0 }
+    fn base_mut(&mut self) -> &mut PortDriverBase { &mut self.0 }
+}
+
+fn start(ctx: &CommandContext) -> Result<(), Box<dyn Error>> {
+    let claim = claim_port_driver("TEMP1")?;
+    let mask = InterfaceMask::DRV_USER | InterfaceMask::FLOAT64;
+    let mut base = PortDriverBase::new("TEMP1", 1, PortFlags::default(), mask, mask);
+    let temperature = base.create_param("TEMPERATURE", ParamType::Float64)?;
+    let gate = ctx.db().scan_control().interrupt_gate();
+    let runtime = PortManager::global().register_port(claim, Thermometer(base), gate)?;
+    let port = runtime.port_handle().clone();
+    thread::spawn(move || loop {
+        let value = ParamValue::Float64(21.5); // read the hardware here
+        let _ = port.set_params_and_notify_blocking(0, vec![ParamSetValue::new(temperature, 0, value)]);
+        thread::sleep(Duration::from_secs(1));
+    });
+    Ok(())
+}
+
+#[epics_base_rs::epics_main]
+async fn main() -> epics_base_rs::error::CaResult<()> {
+    let (name, factory) = asyn_rs::asyn_record::asyn_record_factory();
+    let app = IocApplication::new()
+        .register_record_type(name, factory)
+        .register_startup_command(CommandDef::new(
+            "thermometerStart", vec![], "thermometerStart",
+            |_: &[ArgValue], ctx: &CommandContext| match start(ctx) {
+                Ok(()) => Ok(CommandOutcome::Continue),
+                Err(e) => Err(e.to_string()),
+            },
+        ))
+        .startup_script("st.cmd");
+    epics_ca_rs::server::run_ca_ioc_app(asyn_rs::adapter::register_asyn_device_support(app)).await
+}
 ```
 
-### EPICS Integration
+`st.cmd`:
 
-With the `epics` feature, use `AsynDeviceSupport` to bridge drivers to
-`epics-base-rs` records:
-
-```rust
-use asyn_rs::adapter::{AsynDeviceSupport, parse_asyn_link};
-
-// In a DeviceSupport factory:
-let link = parse_asyn_link("@asyn(tempPort, 0, 1.0) TEMPERATURE").unwrap();
-let handle = manager.find_port_handle(&link.port_name)?;
-let adapter = AsynDeviceSupport::from_handle(handle, link, "asynFloat64");
+```
+thermometerStart
+dbLoadRecords("temp.db")
+dbLoadRecords("$(ASYN)/db/asynRecord.db", "P=temp:,R=asyn,PORT=TEMP1,ADDR=0,OMAX=80,IMAX=80")
+iocInit
 ```
 
-The adapter handles:
-- Parameter resolution via `drvUserCreate`
-- Value read/write through the port driver's cache
-- Alarm status/severity propagation from driver to record
-- Timestamp propagation (driver-supplied or auto-generated)
-- I/O Intr scan support (a callback inline in the driver's notify, as C's
-  `interruptCallbackInput`)
+`temp.db`:
 
-## Modules
-
-| Module | Description |
-|--------|-------------|
-| `error` | `AsynStatus`, `AsynError` error types |
-| `param` | `ParamList` — named parameter cache with types and change tracking |
-| `port` | `PortDriverBase` + `PortDriver` trait with cache-based I/O defaults; the port's time stamp (`update_time_stamp`/`get_time_stamp`/`set_time_stamp`) |
-| `interrupt` | `InterruptManager` — sync callbacks, mailboxes and rings |
-| `manager` | `PortManager` — named port driver registry + runtime registration |
-| `user` | `AsynUser` — per-request context (reason, addr) |
-| `trace` | `asyn_trace!` macro for debug logging |
-| `interfaces` | `InterfaceType`, `InterfaceMask`, and one module per asyn interface — int32/int64/uint32Digital/uint64/float64/octet/enum/arrays/average/gpib/motor/genericPointer |
-| `drivers` | the ported port drivers (see above) |
-| `interpose` | the octet interpose chain — eos, echo, delay, flush, com |
-| `sync_io` | the synchronous convenience API over a port's I/O |
-| `services` | the services every port is born with — C's `pasynBase` |
-| `registry` | the process-wide port registry: the single claim on a port name |
-| `iocsh` | the asyn iocsh commands |
-| `asyn_record` | the `asyn` record and its I/O Intr support *(requires `epics`)* |
-| `timestamp` | named time-stamp sources — C's `registryFunctionFind` |
-| `exception` | port exception callbacks |
-| `port_handle` | `PortHandle` — cloneable async handle with typed convenience methods |
-| `runtime` | `PortRuntimeHandle`, `create_port_runtime`, supervision, `RuntimeEvent` lifecycle, async runtime facade (`sync`, `task`, `select!`) |
-| `adapter` | `AsynDeviceSupport` — the record bridge *(requires `epics`)* |
-| `snl` | testIPServerApp's `ipSNCServer.st`, compiled by snc-rs and run on epics-seq-rs, with its `db/testIPServer.db`; `register_test_ip_server_dbd` makes it startable by `seq` *(requires `epics`)* |
-
-## Runtime Facade
-
-asyn-rs re-exports async runtime primitives so driver authors never depend on tokio directly:
-
-```rust
-use asyn_rs::runtime::sync::{mpsc, Notify, Arc};    // channels, sync primitives
-use asyn_rs::runtime::task::{spawn, sleep, interval}; // task utilities
-use asyn_rs::runtime::select;                         // async multiplexing
+```
+record(ai, "temp") {
+    field(DTYP, "asynFloat64")
+    field(INP,  "@asyn(TEMP1,0)TEMPERATURE")
+    field(SCAN, "I/O Intr")
+}
 ```
 
-For IOC binaries, use `#[epics_base_rs::epics_main]` instead of `#[tokio::main]`, and `#[epics_base_rs::epics_test]` instead of `#[tokio::test]`.
+## What to know
 
-## I/O Model
+- `register_asyn_device_support(app)` registers the asyn `DTYP`s and the asyn
+  iocsh commands, under their C names: `asynReport`, `asynSetOption`,
+  `asynOctetSetInputEos`, `asynSetTraceMask` and so on. Not ported are the
+  `devGpib` commands, the GPIB board drivers and the `…Reboot` helpers.
+- The ports a startup script can create:
 
-The default `PortDriver` methods are `asynPortDriver`'s parameter-library I/O:
+  | Command | Port |
+  |---|---|
+  | `drvAsynIPPortConfigure(port, "host:port [protocol]", priority, noAutoConnect, noProcessEos)` | TCP or UDP client |
+  | `drvAsynIPServerPortConfigure(port, serverInfo, maxClients, priority, noAutoConnect, noProcessEos)` | TCP or UDP server |
+  | `drvAsynSerialPortConfigure(port, tty, priority, noAutoConnect, noProcessEos)` | serial line |
+  | `prologixGPIBConfigure(port, host, priority, noAutoConnect)` | Prologix GPIB-Ethernet controller |
 
-1. A background task polls the hardware
-2. Driver calls `set_*_param()` to update cached values
-3. Driver calls `call_param_callbacks()` to notify subscribers
-4. Default `read_*` methods return the cached value
+- `drvAsynFTDIPortConfigure`, `usbtmcConfigure` and `vxi11Configure` only
+  parse their arguments: the transport is not written yet, and the port never
+  connects, with or without the features `ftdi-mpsse`, `usbtmc` and `vxi11`.
+- `asyn_record_factory()` sets `$(ASYN)` to this crate's folder unless it is
+  already set. It holds `db/asynRecord.db` and, in `opi/`, the MEDM and PyDM
+  screens.
+- `default-features = false` leaves out records, device support and iocsh, and
+  with them `epics-base-rs`.
 
-`PortFlags::can_block` is C's `ASYN_CANBLOCK`. A port that sets it queues
-requests to its own thread (C `queueRequest`) and its records complete
-asynchronously; one that does not runs each request inline in the record's
-process.
+## Links
 
-## Testing
-
-```bash
-cargo nextest run -p asyn-rs                          # with `epics`, the default
-cargo nextest run -p asyn-rs --no-default-features    # framework only
-cargo bench -p asyn-rs                                # criterion throughput
-```
-
-## License
-
-[EPICS Open License](../../LICENSE)
+[docs.rs](https://docs.rs/asyn-rs) · example IOC
+[scope-ioc](../../examples/scope-ioc) · serial and TCP devices without a
+driver of your own: [stream-rs](../stream-rs)

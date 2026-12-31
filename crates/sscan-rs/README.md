@@ -1,85 +1,85 @@
 # sscan-rs
 
-Rust port of the synApps [sscan](https://github.com/epics-modules/sscan)
-module, release R2-12: the `sscan` and `scanparm` record types, `saveData`
-and the `scanProgress` sequence.
-
-| C source | Rust |
-|---|---|
-| `sscanRecord.c` | `records::sscan` |
-| `scanparmRecord.c` | `records::scanparm` |
-| `saveData_writeXDR.c` | `save_data::task`, `save_data::mda` |
-| `writeXDR.c` | `save_data::write_xdr` |
-| `req_file.c` | `save_data::req_file` |
-| `scanProg.st` | `scan_prog`, from `src/snl/scanProg.st` |
-| `recDynLink.c` | `epics_base_rs::server::rec_dyn_link`, re-exported as `sscan_rs::rec_dyn_link` |
-
-`recDynLink` lives in base because the swait record runs on it too.
-`src/snl/scanProg.st` is the upstream file with its C defects fixed in
-place, each under a comment; `build.rs` compiles it with snc-rs and it
-runs on epics-seq-rs.
-
-`db/` and the `.dbd` files in `dbd/` are vendored from `sscanApp/Db` and
-`sscanApp/src`, so an `st.cmd` that loads `$(SSCAN)/db/standardScans.db`
-resolves when `SSCAN` is set to [`SSCAN_DIR`](src/lib.rs). They are
-unchanged but for `alignParms.db`, which starts the scan through a CA
-link, behind the settings it has just sent.
+The synApps [sscan](https://github.com/epics-modules/sscan) module (R2-12) in
+Rust: the `sscan` and `scanparm` records, `saveData`, which writes scans to MDA
+files, the `scanProgress` program, and the module's databases.
 
 ## Usage
 
-Register the record types; either factory also loads sscan's `.dbd` and
-registers saveData's shell commands ([`register_sscan_dbd`](src/lib.rs)).
-From `examples/sscan_ab_ioc.rs`:
+```toml
+[dependencies]
+epics-base-rs = "0.38"
+epics-ca-rs = "0.38"
+sscan-rs = "0.38"
+```
 
 ```rust
-let (name, factory) = sscan_rs::sscan_record_factory();
-let ioc = IocBuilder::new()
-    .register_record_type(name, factory)
-    .db_file(&db_file, &HashMap::new())?
-    .build_ioc()
-    .await?;
+use epics_base_rs::server::{ioc_app::IocApplication, records::scalcout::ScalcoutRecord};
+use epics_ca_rs::server::run_ca_ioc_app;
+
+#[epics_base_rs::epics_main]
+async fn main() -> epics_base_rs::error::CaResult<()> {
+    epics_base_rs::runtime::env::set_default_path("SSCAN", sscan_rs::SSCAN_DIR);
+    let (sscan, sscan_factory) = sscan_rs::sscan_record_factory();
+    let (scanparm, scanparm_factory) = sscan_rs::scanparm_record_factory();
+    sscan_rs::scan_prog::scanProgressRegistrar(); // adds `seq scanProgress`
+    run_ca_ioc_app(
+        IocApplication::new()
+            .register_record_type(sscan, sscan_factory)
+            .register_record_type(scanparm, scanparm_factory)
+            // standardScans.db holds scalcout records
+            .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
+            .startup_script("st.cmd"),
+    )
+    .await
+}
 ```
 
-`scanparm_record_factory()` registers the scanparm record the same way.
-In `st.cmd`, as upstream's `sscan.iocsh` does:
+`st.cmd`:
 
 ```
-dbLoadRecords("$(SSCAN)/db/standardScans.db", "P=xxx:,MAXPTS1=1000,MAXPTS2=1000,MAXPTS3=1000,MAXPTS4=1000,MAXPTSH=1000")
-dbLoadRecords("$(SSCAN)/db/saveData.db", "P=xxx:")
+dbLoadRecords("$(SSCAN)/db/standardScans.db", "P=BL1:,MAXPTS1=1000,MAXPTS2=1000,MAXPTS3=1000,MAXPTS4=1000,MAXPTSH=1000")
+dbLoadRecords("$(SSCAN)/db/saveData.db", "P=BL1:")
+dbLoadRecords("$(SSCAN)/db/scanProgress.db", "P=BL1:scanProgress:")
 iocInit
-saveData_Init("saveData.req", "P=xxx:")
+saveData_Init("saveData.req", "P=BL1:")
+seq scanProgress, "S=BL1:,P=BL1:scanProgress:"
 ```
 
-`scanProgress` starts like any compiled program
-(`tests/integration/scan_progress.rs`):
+`saveData.req` names the scan records to save and the PVs to save with them;
+start from the
+[upstream file](https://github.com/epics-modules/sscan/blob/R2-12/docs/saveData.req)
+and take out the PVs that your IOC does not have. The files go into the folder
+that `BL1:saveData_fileSystem` names.
 
-```rust
-epics_seq_rs::seq(&sscan_rs::scan_prog::scanProgress, "S=xxx:,P=xxx:scanProgress:", 0, &db);
-```
+## st.cmd commands
 
-`sscan_rs::scan_prog::scanProgressRegistrar()` instead registers it for the
-shell's `seq` command, as C's `registrar(scanProgressRegistrar)`.
+`sscan_record_factory()` and `scanparm_record_factory()` add them.
 
-No cargo features.
+| Command | |
+|---|---|
+| `saveData_Init(file, macros)` | start saving, after `iocInit` |
+| `saveData_Info` | settings and state |
+| `saveData_PrintScanInfo(name)` | what is known of one scan record |
+| `saveData_Priority(priority)` | priority of the saving thread |
+| `saveData_SetCptWait_ms(ms)` | shortest time between two progress messages of a scan (100), for `saveData_MessagePolicy` 2 and 3 |
+| `saveData_Version`, `saveData_CVS` | version |
 
-## Not ported
+Variables for `var`: `saveData_MessagePolicy` (progress messages while the queue is
+full: 0 and 3 wait, 1 and 2 drop; 2 and 3 with the shortest time above),
+`debug_saveData`, `debug_saveDataMsg`, `recDynLinkDebug`, `recDynLinkQsize`,
+`scanparmRecordDebug`,
+`sscanRecordDebug`, `sscanRecordViewPos`, `sscanRecordDontCheckLimits`,
+`sscanRecordLookupTime`, `sscanRecordConnectWaitSeconds`.
 
-- `sscanApp/op` display screens and `sscanApp/iocsh/sscan.iocsh`.
-- The MDA reading utilities (`mdautils-src.tar.gz`).
-- `saveData.c` and the `xdr_*.c` files, which sscan's own Makefile no
-  longer builds.
+## What to know
 
-## Testing
+- `alignParms.db` also needs the `transform` record, registered as `scalcout` is
+  above.
+- Not in this crate: the display screens, `sscan.iocsh` and the programs that
+  read MDA files.
 
-```bash
-cargo nextest run -p sscan-rs
-```
+## Links
 
-The MDA and XDR writers are compared byte for byte against files written
-by the C writers (`tests/fixtures/save_data`). `examples/sscan_ab` drives
-this crate and a C IOC with the same `.db` and CA client for an A/B of the
-record's monitor streams.
-
-## License
-
-The synApps software license: [LICENSE](LICENSE).
+[docs.rs](https://docs.rs/sscan-rs). License: the synApps software license,
+[LICENSE](LICENSE).

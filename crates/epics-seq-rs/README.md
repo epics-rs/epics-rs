@@ -24,14 +24,12 @@ program blink("P=xxx:")
 int led;
 assign led to "{P}led";
 
-%%static double period(void) { return 0.5; }
-
 ss toggle {
     state off {
-        when (delay(period())) { led = 1; pvPut(led); } state on
+        when (delay(0.5)) { led = 1; pvPut(led); } state on
     }
     state on {
-        when (delay(period())) { led = 0; pvPut(led); } state off
+        when (delay(0.5)) { led = 0; pvPut(led); } state off
     }
 }
 ```
@@ -52,15 +50,6 @@ use epics_base_rs::error::CaResult;
 use epics_base_rs::server::ioc_app::IocApplication;
 
 pub mod blink {
-    // One arm for each piece of escaped C, with its exact text.
-    macro_rules! seqg_escaped {
-        (r#"static double period(void) { return 0.5; }"#) => {};
-    }
-
-    fn period() -> f64 {
-        0.5
-    }
-
     epics_seq_rs::include_program!("blink");
 }
 
@@ -81,8 +70,9 @@ seq blink, "P=xxx:"
 ## Good to know
 
 - Escaped C (`%{ }%`, `%%`) is not translated. The module that includes the
-  program supplies it in Rust, as `period` above. A piece without an arm in
-  `seqg_escaped!` fails the build. A program without escaped C needs no macro.
+  program supplies it in Rust through a macro `seqg_escaped!`, as
+  [`flex_combined_motion.rs`](../optics-rs/src/snl/flex_combined_motion.rs) of
+  optics-rs does.
 - `epics_seq_rs::c` has the C library functions; a module whose program calls
   them begins with `use epics_seq_rs::c::*;`.
 - snc-rs names the line and stops at what it has no Rust form for, among them

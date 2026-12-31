@@ -106,7 +106,7 @@ for clients only.
 | `EPICS_PVAS_MAX_CONNECTIONS` | 1024 | server hard cap (`PvaServerConfig::max_connections`) |
 | `EPICS_PVAS_SEND_TMO` | the effective `EPICS_PVA_CONN_TMO` | server write timeout (`PvaServerConfig::send_timeout`) |
 | `EPICS_PVA_RS_DRIVER` | `reactor`; `blocking` on Windows | how a server without tokio (RTEMS, or the thread backend) serves: one poller for all connections, or `blocking`, one thread for each (`server_native/driver.rs::DriverKind`) |
-| `PVXS_QSRV_ENABLE` | `YES` | `NO` turns an IOC's QSRV and `{pva:...}` links off (`server/iocsh.rs::qsrv2_enabled`) |
+| `PVXS_QSRV_ENABLE` | `YES` | `NO` leaves out an IOC's commands `dbLoadGroup`, `pvxsl`, `pvxgl` and `dbpvar` and its variable `pvaLinkNWorkers`; records, `info(Q:group)` groups and pva links are served all the same (`server/iocsh.rs::qsrv2_enabled`) |
 
 The PVA gateway also reads `EPICS_PVA_GW_*` (`PvaGatewayConfig::with_env` in
 `epics-bridge-rs`).

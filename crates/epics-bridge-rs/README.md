@@ -48,8 +48,6 @@ JSON file. `{pva:...}` links work in such an IOC.
 | `pvxsl detail` | list the records served over PVA |
 | `pvxgl level, pattern` | list the groups |
 
-`PVXS_QSRV_ENABLE=NO` turns QSRV and `{pva:...}` links off.
-
 ## CA gateway
 
 - `gateway.pvlist`, `gateway.access` and `gateway.command` are read from the

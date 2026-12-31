@@ -363,7 +363,8 @@ dropped. Default: 0 (no limit).
 
 ### `EPICS_CAS_INTROSPECTION_ADDR` (rust-only)
 
-`host:port` to bind the HTTP introspection endpoint. When set, the
+Numeric `address:port` to bind the HTTP introspection endpoint; with a
+host name it is not opened, and nothing says so. When set, the
 server exposes `/healthz`, `/info`, `/clients`, `/queues` (GET) and
 `/drain`, `/reload-acf`, `/reload-tls` (POST) for external supervisors (Kubernetes
 probes, oncall dashboards). Plain JSON, no auth — bind to

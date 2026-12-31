@@ -72,7 +72,11 @@ enum Ask {
 /// priority `HEALTHY` reads on, and has its writes counted apart and its end
 /// noted.
 struct Mock {
-    answering: Arc<RwLock<bool>>,
+    answering: Arc<AtomicBool>,
+    /// Held by a circuit through each read. It does not hold `answering`
+    /// itself: a circuit takes it again at once, and could keep a writer out
+    /// for good.
+    reading: Arc<RwLock<()>>,
     writes: Arc<AtomicUsize>,
     healthy_writes: Arc<AtomicUsize>,
     healthy_end: Arc<Mutex<Option<Duration>>>,
@@ -112,7 +116,8 @@ impl Mock {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
         set_up(&tcp);
         let stop = Arc::new(AtomicBool::new(false));
-        let answering = Arc::new(RwLock::new(true));
+        let answering = Arc::new(AtomicBool::new(true));
+        let reading = Arc::new(RwLock::new(()));
         let writes = Arc::new(AtomicUsize::new(0));
         let healthy_writes = Arc::new(AtomicUsize::new(0));
         let healthy_end = Arc::new(Mutex::new(None));
@@ -155,6 +160,7 @@ impl Mock {
 
         let halt = stop.clone();
         let gate = answering.clone();
+        let read_under = reading.clone();
         let counted = writes.clone();
         let healthy_counted = healthy_writes.clone();
         let end_noted = healthy_end.clone();
@@ -171,6 +177,7 @@ impl Mock {
                         let circuit = Circuit {
                             halt: halt.clone(),
                             answering: gate.clone(),
+                            reading: read_under.clone(),
                             writes: counted.clone(),
                             healthy_writes: healthy_counted.clone(),
                             healthy_end: end_noted.clone(),
@@ -191,6 +198,7 @@ impl Mock {
 
         Mock {
             answering,
+            reading,
             writes,
             healthy_writes,
             healthy_end,
@@ -205,7 +213,10 @@ impl Mock {
     /// Clears or sets `answering`; once it is cleared, no circuit it stops
     /// still reads.
     fn answer(&self, on: bool) {
-        *self.answering.write().unwrap() = on;
+        self.answering.store(on, Ordering::SeqCst);
+        if !on {
+            drop(self.reading.write().unwrap());
+        }
     }
 
     async fn unread(&self) -> usize {
@@ -262,7 +273,8 @@ fn polled(socket: &TcpStream) -> impl Read + Write {
 
 struct Circuit {
     halt: Arc<AtomicBool>,
-    answering: Arc<RwLock<bool>>,
+    answering: Arc<AtomicBool>,
+    reading: Arc<RwLock<()>>,
     writes: Arc<AtomicUsize>,
     healthy_writes: Arc<AtomicUsize>,
     healthy_end: Arc<Mutex<Option<Duration>>>,
@@ -301,9 +313,9 @@ impl Circuit {
         while !self.halt.load(Ordering::SeqCst) {
             *held_up = passed.elapsed().max(*held_up);
             passed = std::time::Instant::now();
-            let answering = self.answering.read().unwrap();
-            if !healthy && !*answering {
-                drop(answering);
+            let reading = (!healthy).then(|| self.reading.read().unwrap());
+            if !healthy && !self.answering.load(Ordering::SeqCst) {
+                drop(reading);
                 let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
                 if self.sends_on && stream.write_all(&echo).is_err() {
                     return healthy;
@@ -328,7 +340,6 @@ impl Circuit {
                 }
                 continue;
             }
-            let _reading = (!healthy).then_some(answering);
             match stream.read(&mut chunk) {
                 Ok(0) => return healthy,
                 Ok(n) => pending.extend_from_slice(&chunk[..n]),

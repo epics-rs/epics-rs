@@ -71,6 +71,23 @@ fn idle(ioc: &Ioc) {
     });
 }
 
+/// Nothing of the script is left for a read to wait with.
+fn read_out(ioc: &Ioc) {
+    let before = reads(ioc);
+    wait_until("the script's read", || reads(ioc) > before);
+    idle(ioc);
+}
+
+/// The first read of `script`, which ends with what is returned.
+fn held(ioc: &Ioc, script: &'static [u8]) -> Sender<()> {
+    read_out(ioc);
+    let (go, wait) = channel();
+    *ioc.go.lock().unwrap() = Some(wait);
+    write(ioc, script);
+    ioc.in_a_read();
+    go
+}
+
 /// `test` on `REC`, whose run has polled the port, which calls its reads back.
 fn with(protocol: &str, test: impl FnOnce(&Ioc)) {
     with_devices(false, protocol, test);
@@ -99,10 +116,7 @@ fn a_poll_ends(behind: u64) {
     with(
         "PollPeriod = 500; ReadTimeout = 1000; p { in \"%s\"; }",
         |ioc| {
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            write(ioc, b"PTIMEOUT|2");
-            ioc.in_a_read();
+            let go = held(ioc, b"PTIMEOUT|2");
             ioc.while_held("REC", || {
                 piece(ioc, "1");
                 pause(Duration::from_millis(behind));
@@ -172,13 +186,15 @@ fn a_port_closes(close: impl Fn(&PortHandle) + Copy + Send + 'static) {
     });
 }
 
-/// The run behind the one whose read, or write, finds the device gone.
-fn hears_of_the_loss(ioc: &Ioc, low: Vec<LowBand>, cycles: &str) {
+/// The run behind the one whose read, or write, finds the device gone: its
+/// cycle, the second, has the loss.
+fn hears_of_the_loss(ioc: &Ioc, low: Vec<LowBand>) {
     wait_until("the next run", || ioc.get("N") == "1" && polls(ioc));
     pause(LOOK);
-    write(ioc, b"P2\n");
     drop(low);
-    wait_until("the line", || ioc.get("N") == cycles);
+    wait_until("the loss", || ioc.get("N") == "2");
+    write(ioc, b"P2\n");
+    wait_until("the line", || ioc.get("N") == "3");
     assert_eq!(ioc.get("REC"), "2");
 }
 
@@ -257,8 +273,10 @@ tests! {
     the_rest_of_a_line_is_asked_for_once_for_a_held_record {
         with(NO_POLLS, |ioc| {
             let before = reads(ioc);
+            let begun = Instant::now();
             piece(ioc, "1");
             ioc.while_held("REC", || {
+                in_the_pause(begun, Duration::from_millis(300));
                 wait_until("the look", || reads(ioc) > before);
                 pause(LOOK);
                 assert_eq!(reads(ioc) - before, 1);
@@ -344,10 +362,7 @@ tests! {
     // two lines, though the poll that read `1` ended just before the look.
     a_piece_another_listener_holds {
         with("PollPeriod = 500; ReadTimeout = 1000; p { in \"%s\"; }", |ioc| {
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            write(ioc, b"P1");
-            ioc.in_a_read();
+            let go = held(ioc, b"P1");
             ioc.while_held("REC", || {
                 let (told, called) = channel();
                 let all = InterruptFilter::default();
@@ -577,18 +592,14 @@ tests! {
     /// The read of the run before finds the device gone.
     a_loss_the_run_is_still_to_be_told {
         with(POLLS, |ioc| {
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            write(ioc, b"PGONE");
-            ioc.in_a_read();
+            let go = held(ioc, b"PGONE");
             let low = LowBand::all(1);
             ioc.while_held("REC", || {
                 piece(ioc, "1\n");
                 drop(go);
                 idle(ioc);
             });
-            // cycle 2 has the loss
-            hears_of_the_loss(ioc, low, "3");
+            hears_of_the_loss(ioc, low);
         });
     }
     /// The same found by the write of a run that is over, on a port that stays
@@ -596,6 +607,7 @@ tests! {
     a_loss_by_a_write_the_run_is_still_to_be_told {
         let times = "Terminator = LF; PollPeriod = 500; ReadTimeout = 300;";
         with(&format!("{times} p {{ wait 300; in \"%s\"; out \"GONE\"; }}"), |ioc| {
+            read_out(ioc);
             let low = LowBand::all(1);
             let (go, wait) = channel();
             *ioc.go.lock().unwrap() = Some(wait);
@@ -603,12 +615,15 @@ tests! {
             wait_until("the write", || ioc.go.lock().unwrap().is_none());
             ioc.while_held("REC", || {
                 ioc.db_put("REC", "SCAN", "Passive");
+                let begun = Instant::now();
                 ioc.db_put("REC", "SCAN", "I/O Intr");
                 drop(go);
                 idle(ioc);
-                assert!(ioc.report("REC", "active command=wait "));
+                let waits = ioc.report("REC", "active command=wait ");
+                in_the_pause(begun, Duration::from_millis(300));
+                assert!(waits);
             });
-            hears_of_the_loss(ioc, low, "2");
+            hears_of_the_loss(ioc, low);
         });
     }
     /// The port says it never lost the device, and is looked at on.
@@ -627,9 +642,7 @@ tests! {
     a_look_the_port_is_long_at {
         with(POLLS, |ioc| {
             ioc.while_held("REC", || {
-                let (go, wait) = channel();
-                *ioc.go.lock().unwrap() = Some(wait);
-                ioc.in_a_read();
+                let go = held(ioc, b"PTIMEOUT");
                 let before = reads(ioc);
                 pause(2 * LOOK);
                 let since = Instant::now();

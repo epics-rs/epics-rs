@@ -134,10 +134,13 @@ fn is_put_off(ioc: &Ioc) -> Instant {
 }
 
 /// What the scene did by now it did in the pause.
+#[track_caller]
 pub(super) fn in_the_pause(begun: Instant, pause: Duration) {
     // not-a-wait: the pause goes by the clock
-    if begun.elapsed() >= pause {
-        panic!("the pause is over: {}", crate::common::TOO_LATE);
+    let took = begun.elapsed();
+    if took >= pause {
+        let late = crate::common::TOO_LATE;
+        panic!("the pause of {pause:?} is over at {took:?}: {late}");
     }
 }
 
@@ -178,14 +181,22 @@ fn of_the_second_connection_is_sent_once_at_rest() {
 }
 
 /// Each loss takes its connection's `@init` with it.
+fn of_many_connections(records: &str) {
+    let protocol = "in \"%s\"; @init { out \"I\"; }";
+    with_ioc(records, SELDOM, protocol, async |ioc| {
+        let begun = is_put_off(ioc);
+        (0..5).for_each(|_| ioc.driver(reconnect));
+        in_the_pause(begun, LONG);
+        is_sent_once(ioc, begun, LONG).await;
+    });
+}
+
 #[test]
 fn of_many_connections_is_sent_once() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    is_sent_at_the_next(LISTENS, SELDOM, LONG, |ioc| {
-        (0..5).for_each(|_| ioc.driver(reconnect))
-    });
+    of_many_connections(LISTENS);
 }
 
 #[test]
@@ -193,9 +204,7 @@ fn of_many_connections_is_sent_once_at_rest() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    is_sent_at_the_next(PASSIVE, SELDOM, LONG, |ioc| {
-        (0..5).for_each(|_| ioc.driver(reconnect))
-    });
+    of_many_connections(PASSIVE);
 }
 
 fn asks(ioc: &Ioc, op: RequestOp) {
@@ -350,8 +359,10 @@ fn is_sent_behind_a_line_in_two_pieces_where_no_poll_is() {
     }
     let times = "PollPeriod = 0; ReadTimeout = 400;";
     is_sent_at_the_next(LISTENS, times, LONG, |ioc| {
+        let begun = Instant::now();
         piece(ioc, "par");
         piece(ioc, "t\n");
+        in_the_pause(begun, Duration::from_millis(400));
         wait_until("the line", || ioc.get("REC") == "part");
     });
 }
@@ -998,6 +1009,7 @@ fn parts_the_lines_that_its_in_refuses() {
         answers(ioc, b"PPAUSE|OK\n");
         ioc.reload("REC", &next, "").output();
         sent(ioc, "I PPAUSE|OK J");
+        let begun = Instant::now();
         ioc.driver(reconnect);
         wait_until("the wait of the @init", || {
             ioc.report("REC", "active command=wait ")
@@ -1006,6 +1018,7 @@ fn parts_the_lines_that_its_in_refuses() {
         std::thread::sleep(Duration::from_millis(300)); // not-a-wait: the device's own
         piece(ioc, "34\n");
         piece(ioc, "OK\n");
+        in_the_pause(begun, Duration::from_millis(1000));
         sent(ioc, "I PPAUSE|OK J J");
         ioc.until("REC", "34").await;
         ioc.until("REC.SEVR", "0").await;
@@ -1017,6 +1030,8 @@ fn look_finds_it(ioc: &Ioc) {
     answers(ioc, b"<1234\n");
 }
 
+const WAIT: Duration = Duration::from_millis(1000);
+
 /// `comes` brings the answer of the `@init` while that stands in its `wait`:
 /// it is for the `in` behind, whoever read it.
 fn takes_its_answer(init: &str, sends: &str, comes: fn(&Ioc)) {
@@ -1026,19 +1041,28 @@ fn takes_its_answer(init: &str, sends: &str, comes: fn(&Ioc)) {
     with_ioc(&records, times, protocol, async |ioc| {
         sent(ioc, "I");
         let next = format!("Terminator = LF; {times} p {{ in \"%s\"; @init {{ {init} }} }}");
-        let waits = || ioc.report("REC", "active command=wait ");
+        let waits = |begun| {
+            wait_until("the wait of the @init", || {
+                in_the_pause(begun, WAIT);
+                ioc.report("REC", "active command=wait ")
+            })
+        };
+        let begun = Instant::now();
         let reload = ioc.reload("REC", &next, "");
-        wait_until("the wait of the @init", waits);
+        waits(begun);
         if init.starts_with("wait") {
             look_finds_it(ioc);
+            in_the_pause(begun, WAIT);
         }
         reload.output();
         let sends = |times: usize| format!("I {}", sends.repeat(times));
         let wired = || wire(ioc).replace("<1234 ", "");
         assert_eq!(wired(), sends(1));
+        let begun = Instant::now();
         ioc.driver(reconnect);
-        wait_until("the wait of the @init", waits);
+        waits(begun);
         comes(ioc);
+        in_the_pause(begun, WAIT);
         wait_until("its output", || wired() == sends(2));
         piece(ioc, "5\n");
         ioc.until("REC", "5").await;
@@ -1099,6 +1123,8 @@ fn waits_for_its_own(command: &str, sends: &str, comes: fn(&Ioc)) {
         let mut wired = format!("I{sends}");
         sent(ioc, &wired);
         for (line, shown) in [("5\n", "5"), ("6\n", "6")] {
+            // its answer to the output waits for the record
+            ioc.driver(Ioc::port_idle);
             ioc.while_held("REC", || {
                 piece(ioc, line);
                 ioc.driver(reconnect);

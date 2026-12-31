@@ -306,7 +306,9 @@ Default: 1024. Minimum: 8.
 
 Size of the event queues a client's subscriptions share, C's fixed
 `EVENTSPERQUE`. A queue holds four times as many updates; once only this
-much room is left, a subscription's newest update replaces its last one.
+much room is left, a subscription's newest update replaces its last one,
+and until the client has caught up each has an equal share of the queue
+(`07-flow-control.md`).
 Default: 36. Range: 4..65535; the server reports a value outside it.
 
 ### `EPICS_CAS_SEND_TMO` (rust-only)

@@ -13132,8 +13132,8 @@ impl RecordInstance {
                     let value: &Option<Cow<'_, EpicsValue>> = logged
                         .get_or_insert_with(|| value.as_value().map(|v| entry.declared_view(v)));
                     // C `db_queue_event_log`: append, or replace this
-                    // monitor's last queued entry in place when the queue
-                    // is in flow control or nearly full. The queue owns
+                    // monitor's last queued entry in place, as the
+                    // `event_queue` module docs say. The queue owns
                     // that decision and counts the displaced value.
                     let head = head.get_or_insert_with(|| self.log_head());
                     sub.post(&mut burst, head, value.as_deref(), origin, mask);
@@ -13488,7 +13488,9 @@ impl RecordInstance {
         let desc = self.field_desc(field);
         let kind =
             crate::server::event_queue::LogKind::of_field(desc, || self.resolve_field(field));
-        let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);
+        let events = crate::server::recgbl::EventMask::from_bits(mask);
+        let (sink, reader) =
+            crate::server::event_queue::attach_with(user, sid, kind, events, context);
         let subscriber = Subscriber::new(sid, data_type, mask, sink);
         let declared = declared_desc(desc, field);
         let ix = FieldIx::of(self.record.as_ref(), declared.or(desc));

@@ -74,8 +74,9 @@ monitor task has to test it:
 2. **Coalesce.** `EventSink::post`, C `db_queue_event_log`, replaces
    the monitor's *last* queued entry in place when it already has one
    queued and the queue is in flow control or within `EVENTSPERQUE`
-   of full, leaving ring occupancy and `nDuplicates` untouched;
-   otherwise it appends.
+   of full, or the monitor has its share of a circuit that is behind
+   (Layer 2, server side), leaving ring occupancy and `nDuplicates`
+   untouched; otherwise it appends.
 
 So EVENTS_OFF stops writes to the TCP socket without losing state, and
 on EVENTS_ON the client receives the queued **backlog** — each earlier
@@ -128,7 +129,10 @@ blocking backend) is the only way out. The ring is bounded by
 construction: each attached monitor reserves `EVENT_ENTRIES` slots,
 and once ring space falls to `EVENTSPERQUE`
 (`EPICS_CAS_MAX_EVENTS_PER_CHAN`) a post replaces the monitor's last
-queued entry instead of appending. A `LogKind::Ref` monitor (a field C
+queued entry instead of appending. From then until the consumer finds
+nothing left to take, the circuit is behind, and a post also replaces
+once its monitor has an equal share of the ring's places queued
+(`QueInner::limit`). A `LogKind::Ref` monitor (a field C
 does not copy into the queue) queues at most one entry, which reads
 the field at delivery.
 

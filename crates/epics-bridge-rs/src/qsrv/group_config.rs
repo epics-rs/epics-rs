@@ -96,6 +96,9 @@ pub struct GroupPvDef {
     /// The member records the group's atomic GET and PUT hold, bound with
     /// [`Self::channels`] by [`Self::finalize`].
     pub record_locks: std::sync::Arc<GroupRecordLocks>,
+    /// The members a monitor puts together anew at an event of one of them,
+    /// bound by [`Self::finalize`].
+    pub(crate) overlaps: std::sync::Arc<super::group::Overlaps>,
     /// The group's flat GET layout, which every channel of the group shares,
     /// begun empty by [`Self::finalize`] for the members it binds.
     pub(crate) read_layout: std::sync::Arc<super::group::LayoutCache>,
@@ -112,6 +115,9 @@ pub struct GroupRecordLocks {
     one: Vec<epics_base_rs::server::database::ManyLock>,
     /// Per entry of [`GroupPvDef::channels`], its record's index in `all`.
     slots: Vec<Option<usize>>,
+    /// Per entry of [`GroupPvDef::channels`], the records its value event
+    /// refreshes, pvxs `field.lock`; `None` for no more than one.
+    triggered: Vec<Option<epics_base_rs::server::database::ManyLock>>,
 }
 
 impl GroupRecordLocks {
@@ -130,6 +136,19 @@ impl GroupRecordLocks {
                     .then(|| records.binary_search(&&m.record).expect("listed above"))
             })
             .collect();
+        let triggered = (0..channels.len())
+            .map(|idx| {
+                let targets = channels[idx]
+                    .def
+                    .triggers
+                    .targets(idx, channels.iter().map(|m| &m.def));
+                (targets.len() > 1).then(|| {
+                    epics_base_rs::server::database::ManyLock::new(
+                        targets.iter().map(|&at| channels[at].record.as_bytes()),
+                    )
+                })
+            })
+            .collect();
         Self {
             all: epics_base_rs::server::database::ManyLock::new(
                 records.iter().map(|r| r.as_bytes()),
@@ -139,7 +158,17 @@ impl GroupRecordLocks {
                 .map(|r| epics_base_rs::server::database::ManyLock::new([r.as_bytes()]))
                 .collect(),
             slots,
+            triggered,
         }
+    }
+
+    /// The locks a value event of member `idx` reads its targets under,
+    /// `None` when it has at most one.
+    pub(crate) fn triggered(
+        &self,
+        idx: usize,
+    ) -> Option<&epics_base_rs::server::database::ManyLock> {
+        self.triggered.get(idx)?.as_ref()
     }
 
     pub fn all(&self) -> &epics_base_rs::server::database::ManyLock {
@@ -236,6 +265,7 @@ impl GroupPvDef {
                 .collect(),
         );
         self.record_locks = std::sync::Arc::new(GroupRecordLocks::of(&self.channels));
+        self.overlaps = std::sync::Arc::new(super::group::Overlaps::of(&self.channels));
         self.read_layout = Default::default();
         self.told_refusals = Default::default();
     }
@@ -252,6 +282,7 @@ impl GroupPvDef {
             atomic_write_lock: _,
             channels: _,
             record_locks: _,
+            overlaps: _,
             read_layout: _,
             told_refusals: _,
         } = self;
@@ -356,6 +387,33 @@ pub enum TriggerDef {
     SelfOnly,
     /// `""` — never trigger a group update for this member.
     None,
+}
+
+impl TriggerDef {
+    /// The members a value event of member `source` refreshes, pvxs
+    /// `field.triggers`: of `"*"` and of named ones those with a channel
+    /// (`groupconfigprocessor.cpp:387-410`), a channel-less member having no
+    /// value of its own to refresh.
+    pub(crate) fn targets<'a>(
+        &self,
+        source: usize,
+        members: impl Iterator<Item = &'a GroupMember>,
+    ) -> Vec<usize> {
+        let named = |m: &GroupMember| match self {
+            Self::All => true,
+            Self::Fields(refs) => refs.contains(&m.field_name),
+            Self::SelfOnly | Self::None => false,
+        };
+        match self {
+            Self::None => Vec::new(),
+            Self::SelfOnly => vec![source],
+            Self::All | Self::Fields(_) => members
+                .enumerate()
+                .filter(|(_, m)| !m.channel.is_empty() && named(m))
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
 }
 
 /// One parsed group definition text. It is not judged: another source can
@@ -806,6 +864,7 @@ fn raw_to_group_def(
         // Bound by the `finalize()` below, once `members` is settled.
         channels: std::sync::Arc::new(Vec::new()),
         record_locks: std::sync::Arc::new(GroupRecordLocks::of(&[])),
+        overlaps: Default::default(),
         read_layout: Default::default(),
         told_refusals: Default::default(),
     };

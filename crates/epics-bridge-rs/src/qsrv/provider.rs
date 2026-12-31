@@ -1684,7 +1684,7 @@ pub async fn channel_property_support(
         .as_deref()
         .map(f::parse_filter_chain)
         .unwrap_or_default();
-    property_support_for(db, &cn.record, &cn.field, &chain).await
+    property_support_for(db, &cn.record, &cn.field, &chain)
 }
 
 /// The same answer for a group member, taken off the channel it already
@@ -1693,14 +1693,21 @@ pub async fn member_property_support(
     db: &PvDatabase,
     member: &super::channel::MemberChannel,
 ) -> epics_base_rs::server::snapshot::PropertySupport {
+    property_support(db, member)
+}
+
+pub(crate) fn property_support(
+    db: &PvDatabase,
+    member: &super::channel::MemberChannel,
+) -> epics_base_rs::server::snapshot::PropertySupport {
     let (record, field) = member.names();
-    property_support_for(db, record, field, &member.value_filters).await
+    property_support_for(db, record, field, &member.value_filters)
 }
 
 /// The field's support, narrowed again to the type its `filters` leave the
 /// log at: `dbGet` takes the options off `pfl->field_type`
 /// (`dbAccess.c:341-348`), which a `ts` value mode rewrites.
-async fn property_support_for(
+fn property_support_for(
     db: &PvDatabase,
     record: &[u8],
     field: &str,

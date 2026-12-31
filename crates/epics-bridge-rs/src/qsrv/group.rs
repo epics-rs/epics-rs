@@ -25,7 +25,7 @@ use epics_pva_rs::server_native::source::RemoteLog;
 use epics_pva_rs::server_native::{MonitorRing, MonitorUpdate};
 
 use super::channel::MemberChannel;
-use super::group_config::{GroupMember, GroupPvDef, TriggerDef};
+use super::group_config::{GroupMember, GroupPvDef};
 use super::pvif::{self, FieldMapping, NtType};
 use crate::convert::dbf_to_scalar_type;
 use crate::error::{BridgeError, BridgeResult};
@@ -453,10 +453,11 @@ fn push_record_options(pv: &mut PvStructure, op_atomic: bool, stamp: OptionsStam
     // an existing `record` structure and replacing only the `_options`
     // child — user `record.*` siblings are left intact.
     hoist_record_member(&mut pv.fields, || PvField::Structure(PvStructure::new("")));
-    static RECORD_OPTIONS: std::sync::LazyLock<Vec<FieldNameComponent>> =
-        std::sync::LazyLock::new(|| parse_field_path("record._options"));
     set_nested_field_recursive(pv, &RECORD_OPTIONS, PvField::Structure(options));
 }
+
+static RECORD_OPTIONS: std::sync::LazyLock<Vec<FieldNameComponent>> =
+    std::sync::LazyLock::new(|| parse_field_path("record._options"));
 
 /// The `record._options` `(atomic, queueSize)` a read stamps.
 fn record_options(op_atomic: bool, stamp: OptionsStamp) -> (bool, i32) {
@@ -685,19 +686,242 @@ fn place_member(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.mapping == FieldMapping::Meta {
-        // pvxs assigns a meta member's `alarm` and `timeStamp` into its node
-        // of the template (the root for an empty field name), beside
-        // whatever else lands there.
-        if let PvField::Structure(meta) = value {
-            let node = node_at(pv, path);
-            for (name, sub) in meta.fields {
-                set_field(node, name, sub);
-            }
+    // Only a meta member may name the root, which its `alarm` and
+    // `timeStamp` then join.
+    match value {
+        PvField::Structure(new) if !path.is_empty() || member.mapping == FieldMapping::Meta => {
+            place_beside(node_at(pv, path), new)
         }
+        value => set_nested_field_recursive(pv, path, value),
+    }
+}
+
+/// Put `new` in `node`, which keeps the members it holds besides.
+fn place_beside(node: &mut PvStructure, new: PvStructure) {
+    if !new.struct_id.is_empty() {
+        node.struct_id = new.struct_id;
+    }
+    if node.fields.is_empty() {
+        node.fields = new.fields;
         return;
     }
-    set_nested_field_recursive(pv, path, value);
+    for (name, new) in new.fields {
+        match new {
+            PvField::Structure(new) => place_beside(get_or_create_struct_field(node, &name), new),
+            new => set_field(node, name, new),
+        }
+    }
+}
+
+/// A change that brings every leaf, as a read of the whole member does.
+pub(crate) const WHOLE: DbeMask =
+    DbeMask::from_bits(DbeMask::VALUE.bits() | DbeMask::ALARM.bits() | DbeMask::PROPERTY.bits());
+
+fn brings_metadata(change: DbeMask) -> bool {
+    change.intersects(DbeMask::PROPERTY)
+}
+
+/// Assign at `at` in `pv` the leaves `change` brings out of `read`, the whole
+/// value of member `def`, and no other, pvxs `IOCSource::get`, and add their
+/// paths in the group to `marks`.
+fn assign_member(
+    pv: &mut PvStructure,
+    def: &GroupMember,
+    at: &[FieldNameComponent],
+    read: PvField,
+    change: DbeMask,
+    props: PropertySupport,
+    marks: &mut Vec<String>,
+) {
+    let paths = pvif::change_leaf_paths(&def.field_name, def.mapping, change, props);
+    match read {
+        PvField::Structure(mut read)
+            if matches!(def.mapping, FieldMapping::Scalar | FieldMapping::Meta) =>
+        {
+            let is_enum = pvif::value_node_is_enum(&read, "");
+            // A mark inside an array is the array's own, which may be named `value`.
+            let by_index = is_enum && pvif::enclosing_array_field(&def.field_name).is_none();
+            let node = node_at(pv, at);
+            for leaf in pvif::change_leaves(def.mapping, change, props) {
+                let leaf = match leaf {
+                    "value" if is_enum => "value.index",
+                    _ => leaf,
+                };
+                match (leaf_mut(&mut read, leaf), leaf_mut(node, leaf)) {
+                    (Some(new), Some(held)) => std::mem::swap(new, held),
+                    (Some(new), None) => set_nested_field(node, leaf, new.clone()),
+                    (None, _) => {}
+                }
+            }
+            marks.extend(paths.into_iter().map(|path| {
+                match by_index && (path == "value" || path.ends_with(".value")) {
+                    true => path + ".index",
+                    false => path,
+                }
+            }));
+        }
+        read => {
+            place_member(pv, def, at, read);
+            marks.extend(paths);
+        }
+    }
+}
+
+/// Which members of a group put the same nodes, by [`GroupPvDef::channels`].
+#[derive(Debug, Default)]
+pub(crate) struct Overlaps(Vec<Option<Arc<[usize]>>>);
+
+impl Overlaps {
+    pub(crate) fn of(channels: &[MemberChannel]) -> Self {
+        let puts: Vec<_> = channels.iter().map(|m| (m.path(), m.def.mapping)).collect();
+        let options = (&RECORD_OPTIONS[..], FieldMapping::Plain);
+        let mut shares: Vec<_> = puts.iter().map(|put| overlap(*put, options)).collect();
+        let mut set: Vec<usize> = (0..puts.len()).collect();
+        for b in 0..puts.len() {
+            for a in 0..b {
+                if overlap(puts[a], puts[b]) {
+                    (shares[a], shares[b]) = (true, true);
+                    let (into, from) = (set[a], set[b]);
+                    if into != from {
+                        set.iter_mut()
+                            .filter(|s| **s == from)
+                            .for_each(|s| *s = into);
+                    }
+                }
+            }
+        }
+        let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+        for idx in (0..puts.len()).filter(|idx| shares[*idx]) {
+            members.entry(set[idx]).or_default().push(idx);
+        }
+        let members: HashMap<_, Arc<[usize]>> =
+            members.into_iter().map(|(s, m)| (s, m.into())).collect();
+        Self(set.iter().map(|s| members.get(s).cloned()).collect())
+    }
+
+    /// The members of `idx`'s set in put order, itself among them; `None` for
+    /// one whose nodes are its own.
+    fn with(&self, idx: usize) -> Option<&[usize]> {
+        self.0[idx].as_deref()
+    }
+}
+
+/// Whether two members, each its path and mapping, put one node: the longer
+/// path leads into what the shorter puts, or one has an array where the other
+/// has none.
+fn overlap(
+    a: (&[FieldNameComponent], FieldMapping),
+    b: (&[FieldNameComponent], FieldMapping),
+) -> bool {
+    if a.1 == FieldMapping::Proc || b.1 == FieldMapping::Proc {
+        return false;
+    }
+    let ((outer, mapping), (inner, _)) = if a.0.len() <= b.0.len() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    for (a, b) in outer.iter().zip(inner) {
+        match (a.index, b.index) {
+            _ if a.name != b.name => return false,
+            (a, b) if a == b => {}
+            (Some(_), Some(_)) => return false,
+            _ => return true,
+        }
+    }
+    match (mapping, inner.get(outer.len())) {
+        (FieldMapping::Structure, Some(_)) => false,
+        (FieldMapping::Meta, Some(next)) => matches!(&next.name[..], "alarm" | "timeStamp"),
+        _ => true,
+    }
+}
+
+/// A group monitor's own value, pvxs `currentValue`.
+///
+/// MUST: it is the group put together of each member's last read, in the order
+/// and by the function a GET puts it together of the records. Only
+/// [`Self::take`] changes it. A member that shares no node is filled in place,
+/// which comes to the same.
+pub(crate) struct KeptValue {
+    /// Shared with the posts still queued: an event writes into a copy while
+    /// one of them holds it.
+    value: Arc<PvField>,
+    /// Per member which metadata its record has, `None` when no read of it has
+    /// succeeded or the last one failed: the next that does brings the member
+    /// whole.
+    support: Vec<Option<PropertySupport>>,
+    /// The last read, at [`OWN`], of each member that has [`Overlaps`].
+    own: Vec<Option<PvStructure>>,
+}
+
+static OWN: [FieldNameComponent; 1] = [FieldNameComponent {
+    name: String::new(),
+    index: None,
+}];
+
+impl KeptValue {
+    pub(crate) fn value(&self) -> &Arc<PvField> {
+        &self.value
+    }
+
+    pub(crate) fn support(&self, idx: usize) -> Option<PropertySupport> {
+        self.support[idx]
+    }
+
+    /// A read of member `idx` failed; what it was to bring is not to be lost.
+    pub(crate) fn missed(&mut self, idx: usize) {
+        self.support[idx] = None;
+    }
+
+    /// Take what an event of `change` brings of member `idx` out of `read`, the
+    /// member's whole value, and add the paths of those leaves to `marks`.
+    pub(crate) fn take(
+        &mut self,
+        group: &GroupChannel,
+        idx: usize,
+        read: PvField,
+        change: DbeMask,
+        marks: &mut Vec<String>,
+    ) {
+        let member = &group.def.channels[idx];
+        let def = &member.def;
+        let PvField::Structure(root) = Arc::make_mut(&mut self.value) else {
+            unreachable!("a group's value is a structure");
+        };
+        let shared = group.def.overlaps.with(idx);
+        let (pv, at) = match shared {
+            None => (&mut *root, member.path()),
+            Some(_) => {
+                let own = self.own[idx].get_or_insert_with(|| PvStructure::new(""));
+                (own, &OWN[..])
+            }
+        };
+        match self.support[idx] {
+            Some(props) => assign_member(pv, def, at, read, change, props, marks),
+            None => place_member(pv, def, at, read),
+        }
+        if let Some(members) = shared {
+            group.put_together(root, members, &self.own);
+        }
+        if self.support[idx].is_none() {
+            let props = super::provider::property_support(&group.db, member);
+            self.support[idx] = Some(props);
+            let paths =
+                pvif::read_leaf_paths(&def.field_name, def.mapping, member.is_value_field(), props);
+            marks.extend(pvif::narrow_enum_value_leaves(paths, root));
+        }
+    }
+}
+
+/// The leaf at a dotted path of plain member names.
+fn leaf_mut<'a>(node: &'a mut PvStructure, leaf: &str) -> Option<&'a mut PvField> {
+    match leaf.split_once('.') {
+        None => node.get_field_mut(leaf),
+        Some((head, rest)) => match node.get_field_mut(head)? {
+            PvField::Structure(node) => leaf_mut(node, rest),
+            _ => None,
+        },
+    }
 }
 
 fn set_field(pv: &mut PvStructure, name: String, value: PvField) {
@@ -831,24 +1055,76 @@ pub fn set_member_field_desc(
 ) {
     use crate::qsrv::FieldMapping;
 
-    if member.mapping == FieldMapping::Meta {
-        // `alarm` and `timeStamp` join the node's other members, as pvxs
-        // merges the member types into one (`TypeDef::_append`).
-        if let FieldDesc::Structure {
-            fields: meta_fields,
-            ..
-        } = leaf
-        {
-            let mut path = parse_field_path(&member.field_name);
-            for (name, sub) in meta_fields {
+    let mut path = parse_field_path(&member.field_name);
+    match leaf {
+        FieldDesc::Structure { fields: meta, .. } if member.mapping == FieldMapping::Meta => {
+            for (name, sub) in meta {
                 path.push(FieldNameComponent { name, index: None });
-                set_nested_field_desc_recursive(fields, &path, sub);
+                place_desc(fields, &path, sub);
                 path.pop();
             }
         }
-        return;
+        leaf => place_desc(fields, &path, leaf),
     }
-    set_nested_field_desc(fields, &member.field_name, leaf);
+}
+
+/// Counterpart of [`place_member`]: what is at `path` keeps the members it
+/// holds besides, as pvxs merges the member types (`TypeDef::_append`).
+fn place_desc(fields: &mut Vec<(String, FieldDesc)>, path: &[FieldNameComponent], leaf: FieldDesc) {
+    let leaf = match desc_at(fields, path) {
+        Some((struct_id, held)) => desc_beside(struct_id, held, leaf),
+        None => leaf,
+    };
+    set_nested_field_desc_recursive(fields, path, leaf);
+}
+
+/// The structure or array element at `path`, its id and its members; `None`
+/// also where a node on the way is an array and `path` has no index, or the
+/// other way round: the value side replaces such a node.
+fn desc_at<'a>(
+    fields: &'a [(String, FieldDesc)],
+    path: &[FieldNameComponent],
+) -> Option<(&'a str, &'a [(String, FieldDesc)])> {
+    let (first, rest) = path.split_first()?;
+    let (_, desc) = fields.iter().find(|(name, _)| *name == first.name)?;
+    let (struct_id, fields) = match (desc, first.index) {
+        (FieldDesc::Structure { struct_id, fields }, None)
+        | (FieldDesc::StructureArray { struct_id, fields }, Some(_)) => (struct_id, fields),
+        _ => return None,
+    };
+    match rest {
+        [] => Some((struct_id, fields)),
+        rest => desc_at(fields, rest),
+    }
+}
+
+/// Counterpart of [`place_beside`].
+fn desc_beside(held_id: &str, held: &[(String, FieldDesc)], new: FieldDesc) -> FieldDesc {
+    let FieldDesc::Structure { struct_id, fields } = new else {
+        return new;
+    };
+    let mut all = held.to_vec();
+    for (name, new) in fields {
+        match all.iter_mut().find(|(held, _)| *held == name) {
+            Some((_, held)) => {
+                *held = match held {
+                    FieldDesc::Structure { struct_id, fields } => {
+                        desc_beside(struct_id, fields, new)
+                    }
+                    _ => new,
+                }
+            }
+            None => all.push((name, new)),
+        }
+    }
+    let struct_id = match struct_id.is_empty() {
+        true => held_id.to_string(),
+        false => struct_id,
+    };
+    FieldDesc::Structure {
+        struct_id,
+        fields: all.into(),
+    }
 }
 
 /// Insert a nested FieldDesc at a field path (supports `[N]` notation).
@@ -1337,38 +1613,14 @@ impl GroupChannel {
 
     /// Read all member values and compose into a single PvStructure.
     ///
-    /// The MONITOR snapshot entry point: `GroupMonitor::seed()` calls this
-    /// via the cached monitor `group_channel`, and the drain
-    /// [`Self::read_group_unjudged`] for each member event; `Channel::get()`
-    /// calls `read_group_atomic` with the operation atomicity.
-    ///
-    /// A monitor ALWAYS composes its snapshot atomically, independent of the
-    /// group's `+atomic` setting. pvxs locks the fired field's entire
-    /// trigger-target record set (`DBManyLocker G(field.lock)`,
-    /// `groupsource.cpp:326`) for every value callback and stamps the value
-    /// `atomic=true` unconditionally (`:401-405`). So a monitor read forces the
-    /// atomic path even for a `+atomic:false` group: otherwise a multi-target
-    /// trigger (`*` or a named set) whose targets update concurrently would
-    /// sample its marked leaves at different instants (the sequential
-    /// per-member `read_group_atomic(false)` path) and ship a torn snapshot the
-    /// wire still advertises as atomic (an `OptionsStamp::Monitor` channel
-    /// stamps `atomic=true`). Forcing the atomic read here keeps that stamp
-    /// truthful by construction. A `+atomic:false` group's non-atomic reads
-    /// remain reachable only through GET's `read_group_atomic(false)`.
+    /// A monitor's channel ALWAYS composes atomically, independent of the
+    /// group's `+atomic` setting, as pvxs stamps a monitor's value
+    /// `atomic=true` unconditionally (`groupsource.cpp:401-405`). A
+    /// `+atomic:false` group's non-atomic reads remain reachable only through
+    /// GET's `read_group_atomic(false)`.
     pub(crate) async fn read_group(&self) -> BridgeResult<PvStructure> {
         self.check_read().await?;
-        self.read_group_unjudged(None).await
-    }
-
-    /// [`Self::read_group`] for a value event of member `log.0`, whose leaf
-    /// is served from the event's log, without asking whether the client may
-    /// read it: that is asked of an update as it is handed to the client.
-    pub(crate) async fn read_group_unjudged(
-        &self,
-        log: Option<(usize, &MonitorEvent)>,
-    ) -> BridgeResult<PvStructure> {
-        self.read_group_with(self.is_monitor() || self.def.atomic, log)
-            .await
+        self.read_group_with(self.is_monitor() || self.def.atomic)
     }
 
     /// Root structure ID advertised for this group's value and descriptor.
@@ -1391,7 +1643,7 @@ impl GroupChannel {
     /// pvRequest carries `record._options.atomic`.
     pub(crate) async fn read_group_atomic(&self, atomic: bool) -> BridgeResult<PvStructure> {
         self.check_read().await?;
-        self.read_group_with(atomic, None).await
+        self.read_group_with(atomic)
     }
 
     /// Whether the client may read the group. A group has no rights of its
@@ -1441,13 +1693,9 @@ impl GroupChannel {
         )))
     }
 
-    async fn read_group_with(
-        &self,
-        atomic: bool,
-        log: Option<(usize, &MonitorEvent)>,
-    ) -> BridgeResult<PvStructure> {
+    fn read_group_with(&self, atomic: bool) -> BridgeResult<PvStructure> {
         let mut pv = PvStructure::new(self.root_struct_id());
-        self.compose_group(atomic, log, &mut pv).await?;
+        self.compose_group(atomic, &mut pv)?;
         Ok(pv)
     }
 
@@ -1481,7 +1729,7 @@ impl GroupChannel {
             fits: true,
         };
         self.check_read().await?;
-        self.compose_group(atomic, None, &mut sink).await?;
+        self.compose_group(atomic, &mut sink)?;
         if !sink.fits {
             return Err(BridgeError::TypeMismatch {
                 expected: format!("group {} read as its type", self.def.name),
@@ -1491,88 +1739,25 @@ impl GroupChannel {
         Ok(Some(sink.value))
     }
 
-    async fn compose_group<S: GroupSink>(
-        &self,
-        atomic: bool,
-        log: Option<(usize, &MonitorEvent)>,
-        pv: &mut S,
-    ) -> BridgeResult<()> {
+    fn compose_group<S: GroupSink>(&self, atomic: bool, pv: &mut S) -> BridgeResult<()> {
         #[cfg(test)]
         COMPOSED.set(COMPOSED.get() + 1);
-        let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
-
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
-        // `DBManyLocker G(group.value.lock)`, groupsource.cpp:490-503).
+        // `DBManyLocker G(group.value.lock)`, groupsource.cpp:490-503): the
+        // same locks the atomic PUT holds (`:621` onPutGroup), and every
+        // other write to a member's record.
+        let channels = &self.def.channels;
         if atomic {
-            // The same locks the atomic PUT holds (`groupsource.cpp:492` onGet,
-            // `:621` onPutGroup), and every other write to a member's record.
-            let (_many_guard, member_records) =
-                lock_group_records(&self.db, self.def.record_locks.all());
-
-            // Every member's link-backed metadata, resolved while the gate is
-            // held (so it is as consistent with the values as the atomic read
-            // is) but before any member's read guard is taken (so a resolve
-            // can still take its link target's lock). Once the guards below
-            // exist, no member may reach for a second record's lock.
-            let member_backings: HashMap<
-                &[u8],
-                std::collections::HashMap<String, epics_base_rs::server::database::LinkMetadata>,
-            > = member_records
-                .iter()
-                .filter(|(name, rec)| {
-                    self.def
-                        .channels
-                        .iter()
-                        .any(|m| m.names().0 == &name[..] && Self::reads_link_backing(m, rec))
-                })
-                .map(|(name, rec)| (&name[..], self.db.resolve_link_backed_metadata(rec)))
-                .collect();
-
-            // Each of these re-enters a set `_many_guard` holds.
-            let guards: Vec<(
-                &[u8],
-                &epics_base_rs::server::record::RecordCell,
-                epics_base_rs::server::record::RecordRef<'_>,
-            )> = member_records
-                .iter()
-                .map(|(name, rec)| (&name[..], &**rec, rec.read()))
-                .collect();
-            // Build a name→guard lookup so each member resolves
-            // against the already-held guard for its backing record.
-            let guard_map: GuardMap<'_> = guards
-                .iter()
-                .map(|(name, cell, g)| (*name, (*cell, &**g)))
-                .collect();
-            for (idx, member) in self.def.channels.iter().enumerate() {
-                // Only `proc` places no value field. A `+type:"structure"`
-                // member emits an empty struct branch (resolved by
-                // read_member -> read_member_channelless), matching the
-                // advertised descriptor. pvxs adds the empty Struct to the
-                // value template (groupconfigprocessor.cpp:922-931) and
-                // clones it into every GET/MONITOR snapshot
-                // (groupsource.cpp:484, :398-399).
-                if member.def.mapping == FieldMapping::Proc {
-                    continue;
-                }
-                let field =
-                    self.read_member_locked(member, &guard_map, &member_backings, log_of(idx))?;
-                pv.member(idx, member, field);
-            }
+            let lock = self.def.record_locks.all();
+            self.read_members_locked(lock, self.placed_members(), None, |idx, field| {
+                pv.member(idx, &channels[idx], field?);
+                Ok(())
+            })?;
         } else {
-            for (idx, member) in self.def.channels.iter().enumerate() {
-                // Only `proc` places no value field. A `+type:"structure"`
-                // member emits an empty struct branch (resolved by
-                // read_member -> read_member_channelless), matching the
-                // advertised descriptor. pvxs adds the empty Struct to the
-                // value template (groupconfigprocessor.cpp:922-931) and
-                // clones it into every GET/MONITOR snapshot
-                // (groupsource.cpp:484, :398-399).
-                if member.def.mapping == FieldMapping::Proc {
-                    continue;
-                }
-                let field = self.read_member(member, log_of(idx)).await?;
-                pv.member(idx, member, field);
+            for (idx, change) in self.placed_members() {
+                let field = self.read_member(&channels[idx], change, None)?;
+                pv.member(idx, &channels[idx], field);
             }
         }
 
@@ -1585,6 +1770,158 @@ impl GroupChannel {
         // *stamped* atomicity is forced on the monitor path.
         pv.options(atomic, self.stamp);
         Ok(())
+    }
+
+    /// The members a read places. Only `proc` places no value field. A
+    /// `+type:"structure"` member emits an empty struct branch, matching the
+    /// advertised descriptor: pvxs adds the empty Struct to the value template
+    /// (groupconfigprocessor.cpp:922-931) and clones it into every GET/MONITOR
+    /// snapshot (groupsource.cpp:484, :398-399).
+    fn placed_members(&self) -> impl Iterator<Item = (usize, DbeMask)> + Clone + '_ {
+        let members = self.def.channels.iter().enumerate();
+        members
+            .filter(|(_, m)| m.def.mapping != FieldMapping::Proc)
+            .map(|(idx, _)| (idx, WHOLE))
+    }
+
+    /// Hand `place` what `change` brings of each of `members`, read with the
+    /// records of `lock` held together, theirs among them, until it fails.
+    fn read_members_locked(
+        &self,
+        lock: &ManyLock,
+        members: impl Iterator<Item = (usize, DbeMask)> + Clone,
+        log: Option<(usize, &MonitorEvent)>,
+        mut place: impl FnMut(usize, BridgeResult<PvField>) -> BridgeResult<()>,
+    ) -> BridgeResult<()> {
+        let serves_metadata = members.clone().any(|(_, change)| brings_metadata(change));
+        let channels = || members.clone().map(|(idx, _)| &self.def.channels[idx]);
+        let (_many_guard, records) = lock_group_records(&self.db, lock);
+
+        // Every member's link-backed metadata, resolved while the gate is
+        // held (so it is as consistent with the values as the atomic read
+        // is) but before any member's read guard is taken (so a resolve
+        // can still take its link target's lock). Once the guards below
+        // exist, no member may reach for a second record's lock.
+        let member_backings: HashMap<
+            &[u8],
+            std::collections::HashMap<String, epics_base_rs::server::database::LinkMetadata>,
+        > = records
+            .iter()
+            .filter(|(name, rec)| {
+                serves_metadata
+                    && channels()
+                        .any(|m| m.names().0 == &name[..] && Self::reads_link_backing(m, rec))
+            })
+            .map(|(name, rec)| (&name[..], self.db.resolve_link_backed_metadata(rec)))
+            .collect();
+
+        // Each of these re-enters a set `_many_guard` holds.
+        let guards: Vec<(
+            &[u8],
+            &epics_base_rs::server::record::RecordCell,
+            epics_base_rs::server::record::RecordRef<'_>,
+        )> = records
+            .iter()
+            .map(|(name, rec)| (&name[..], &**rec, rec.read()))
+            .collect();
+        // Build a name→guard lookup so each member resolves
+        // against the already-held guard for its backing record.
+        let guard_map: GuardMap<'_> = guards
+            .iter()
+            .map(|(name, cell, g)| (*name, (*cell, &**g)))
+            .collect();
+        let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
+        for (idx, change) in members.clone() {
+            let member = &self.def.channels[idx];
+            let log = log_of(idx);
+            let field = self.read_member_locked(member, change, &guard_map, &member_backings, log);
+            place(idx, field)?;
+        }
+        Ok(())
+    }
+
+    /// What a monitor starts from: every member that can be read, and why the
+    /// others cannot.
+    pub(crate) fn read_kept(&self) -> (KeptValue, Vec<(usize, BridgeError)>) {
+        let channels = &self.def.channels;
+        let mut root = PvStructure::new(self.root_struct_id());
+        let mut own = vec![None; channels.len()];
+        let mut unread = Vec::new();
+        let lock = self.def.record_locks.all();
+        let _ = self.read_members_locked(lock, self.placed_members(), None, |idx, field| {
+            let (def, shared) = (&channels[idx].def, self.def.overlaps.with(idx));
+            match field {
+                Ok(read) if shared.is_none() => {
+                    place_member(&mut root, def, channels[idx].path(), read);
+                }
+                Ok(read) => {
+                    place_member(own[idx].insert(PvStructure::new("")), def, &OWN, read);
+                }
+                Err(e) => unread.push((idx, e)),
+            }
+            Ok(())
+        });
+        for idx in 0..channels.len() {
+            if let Some(members) = self.def.overlaps.with(idx).filter(|m| m[0] == idx) {
+                self.put_together(&mut root, members, &own);
+            }
+        }
+        root.options(true, self.stamp);
+        let mut support: Vec<_> = channels
+            .iter()
+            .map(|m| Some(super::provider::property_support(&self.db, m)))
+            .collect();
+        for (idx, _) in &unread {
+            support[*idx] = None;
+        }
+        let value = Arc::new(PvField::Structure(root));
+        let kept = KeptValue {
+            value,
+            support,
+            own,
+        };
+        (kept, unread)
+    }
+
+    /// Put `members`, a set of [`Overlaps`], into `root` out of their `own`
+    /// reads.
+    fn put_together(&self, root: &mut PvStructure, members: &[usize], own: &[Option<PvStructure>]) {
+        for &idx in members {
+            let member = &self.def.channels[idx];
+            if let Some(read) = own[idx].as_ref().and_then(|own| own.get_field("")) {
+                place_member(root, &member.def, member.path(), read.clone());
+            }
+        }
+        root.options(true, self.stamp);
+    }
+
+    /// The values of `targets`, members an event of member `source` refreshes,
+    /// read under one lock set as pvxs does (`DBManyLocker G(field.lock)`,
+    /// `groupsource.cpp:326`). `log` serves `source` itself.
+    pub(crate) fn read_targets(
+        &self,
+        source: usize,
+        targets: &[(usize, DbeMask)],
+        log: Option<&MonitorEvent>,
+    ) -> Vec<BridgeResult<PvField>> {
+        match *targets {
+            [] => return Vec::new(),
+            [(idx, change)] => {
+                let log = log.filter(|_| idx == source);
+                return vec![self.read_member(&self.def.channels[idx], change, log)];
+            }
+            _ => {}
+        }
+        let locks = &self.def.record_locks;
+        let lock = locks.triggered(source).unwrap_or_else(|| locks.all());
+        let mut read = Vec::with_capacity(targets.len());
+        let log = log.map(|log| (source, log));
+        let targets = targets.iter().copied();
+        let _ = self.read_members_locked(lock, targets, log, |_, field| {
+            read.push(field);
+            Ok(())
+        });
+        read
     }
 
     /// Resolve the channel-less mappings (Const / Structure / Proc)
@@ -1615,9 +1952,10 @@ impl GroupChannel {
     /// non-atomic `read_group` path: it locks the backing record
     /// itself (no pre-held guard exists). The atomic path uses
     /// [`Self::read_member_locked`] instead.
-    async fn read_member(
+    fn read_member(
         &self,
         member: &MemberChannel,
+        change: DbeMask,
         log: Option<&MonitorEvent>,
     ) -> BridgeResult<PvField> {
         if let Some(field) = Self::read_member_channelless(member) {
@@ -1633,12 +1971,14 @@ impl GroupChannel {
         // Resolved before the record's own guard: a link-backed member
         // (`CALC.A`) answers its units/precision from the LINK TARGET's
         // record, and that second lock cannot be taken from under this one.
-        let resolved = Self::reads_link_backing(member, &rec)
+        let metadata = brings_metadata(change);
+        let resolved = (metadata && Self::reads_link_backing(member, &rec))
             .then(|| self.db.resolve_link_backed_metadata(&rec));
         let backing = match &resolved {
             Some(resolved) => epics_base_rs::server::database::LinkBacking::resolved(resolved),
             None => epics_base_rs::server::database::LinkBacking::none(),
         };
+        let backing = metadata.then_some(backing);
 
         let addr = member.addr(&self.db, &rec);
         let instance = rec.read();
@@ -1659,6 +1999,7 @@ impl GroupChannel {
     fn read_member_locked(
         &self,
         member: &MemberChannel,
+        change: DbeMask,
         guard_map: &GuardMap<'_>,
         backings: &HashMap<
             &[u8],
@@ -1682,6 +2023,7 @@ impl GroupChannel {
             .get(record_name)
             .map(epics_base_rs::server::database::LinkBacking::resolved)
             .unwrap_or_else(epics_base_rs::server::database::LinkBacking::none);
+        let backing = brings_metadata(change).then_some(backing);
         let addr = member.addr(&self.db, cell);
         Self::decode_member(
             member,
@@ -1703,14 +2045,15 @@ impl GroupChannel {
     /// so `arr` slicing and `ts` tagging reach a group GET exactly as they
     /// reach a single-record one: every value comes through
     /// [`MemberChannel::read_with`] or [`MemberChannel::snapshot_in`], or for
-    /// the member a value event `log` came from, from that log.
+    /// the member a value event `log` came from, from that log. With no
+    /// `backing` a scalar member has its event leaves alone.
     fn decode_member(
         member: &MemberChannel,
         record_name: &[u8],
         field_name: &str,
         addr: Option<ChannelAddr>,
         instance: &epics_base_rs::server::record::RecordInstance,
-        backing: epics_base_rs::server::database::LinkBacking<'_>,
+        backing: Option<epics_base_rs::server::database::LinkBacking<'_>>,
         log: Option<&MonitorEvent>,
     ) -> BridgeResult<PvField> {
         let not_found = || BridgeError::FieldNotFound {
@@ -1735,11 +2078,12 @@ impl GroupChannel {
                 // Matches the single-record path and pvxs's per-channel
                 // `getChannelValueType` (groupconfigprocessor.cpp:960-974).
                 let nt_type = member.nt_type_in(&addr, view);
-                Ok(PvField::Structure(pvif::snapshot_to_pv_structure(
-                    &snapshot,
-                    nt_type,
-                    instance.qtime_nsec_mask(),
-                )))
+                let render = match backing {
+                    Some(_) => pvif::snapshot_to_pv_structure,
+                    None => pvif::snapshot_to_event_leaves,
+                };
+                let nsec_mask = instance.qtime_nsec_mask();
+                Ok(PvField::Structure(render(&snapshot, nt_type, nsec_mask)))
             }
             FieldMapping::Plain | FieldMapping::Any => {
                 let value = log
@@ -2975,7 +3319,8 @@ pub struct GroupMonitor {
 /// how a member subscription event maps onto a group
 /// monitor post — pvxs `groupsource.cpp:306-353` (value) /
 /// `:355-385` (property) / `subscriptionPost` `:250-281`.
-pub(crate) enum EventMark {
+#[cfg(test)]
+enum EventMark {
     /// Post the group, marking exactly these group field paths
     /// (the resolved `+trigger` target set, assigned-not-changed).
     Marked(Vec<String>),
@@ -3089,10 +3434,6 @@ impl GroupMonitor {
     /// whose limits did not change diffed to nothing, where pvxs carries
     /// them assigned-not-changed).
     ///
-    /// Takes `&GroupPvDef` (not `&self`) so `poll` can call it while
-    /// holding the `&mut self.event_rx` borrow — `def` is a disjoint
-    /// field.
-    ///
     /// `event_mask` is the event's DBE mask. pvxs refreshes every
     /// triggered target with `Value | Alarm`, EXCEPT the self-triggered
     /// field, which uses `pDbFieldLog->mask & UpdateType::Everything`
@@ -3103,15 +3444,11 @@ impl GroupMonitor {
     /// unmasked post carries no classification) falls back to
     /// `Value | Alarm`, the same default pvxs uses when no field log is
     /// available (pre-7.0.6 builds).
-    pub(crate) fn value_event_mark(
+    pub(crate) fn value_event_targets(
         def: &GroupPvDef,
-        props: &[PropertySupport],
         source_idx: usize,
         event_mask: DbeMask,
-    ) -> EventMark {
-        let Some(source) = def.members.get(source_idx) else {
-            return EventMark::Skip;
-        };
+    ) -> Vec<(usize, DbeMask)> {
         let trigger_change = DbeMask::VALUE | DbeMask::ALARM;
         let everything = DbeMask::VALUE | DbeMask::ALARM | DbeMask::PROPERTY;
         let self_change = if event_mask.is_empty() {
@@ -3119,44 +3456,17 @@ impl GroupMonitor {
         } else {
             event_mask & everything
         };
-        let change_for = |idx: usize| {
-            if idx == source_idx {
-                self_change
-            } else {
-                trigger_change
-            }
+        let Some(source) = def.members.get(source_idx) else {
+            return Vec::new();
         };
-        let targets: Vec<(usize, &GroupMember, DbeMask)> = match &source.triggers {
-            TriggerDef::None => return EventMark::Skip,
-            // Self-trigger inside a mixed group marks only its own field.
-            TriggerDef::SelfOnly => vec![(source_idx, source, self_change)],
-            // `"*"` marks every member field WITH A CHANNEL. pvxs drops
-            // channel-less Const/Structure targets from the `*` expansion
-            // (`groupconfigprocessor.cpp:387-390`: `if(!…channel.empty())`)
-            // — a channel-less member never produces a runtime event, so
-            // marking it would flag it "changed" + re-serialize on every
-            // update for nothing.
-            TriggerDef::All => def
-                .members
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !m.channel.is_empty())
-                .map(|(i, m)| (i, m, change_for(i)))
-                .collect(),
-            // Named targets: pvxs resolves only references that name an
-            // existing field WITH A CHANNEL (`groupconfigprocessor.cpp:
-            // 405-410`: a target whose `channel.empty()` is ignored).
-            // Unknown refs were warned + dropped at parse time and are
-            // absent from `members` here too.
-            TriggerDef::Fields(refs) => def
-                .members
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !m.channel.is_empty() && refs.iter().any(|r| r == &m.field_name))
-                .map(|(i, m)| (i, m, change_for(i)))
-                .collect(),
-        };
-        Self::marked_leaves(props, targets)
+        let targets = source.triggers.targets(source_idx, def.members.iter());
+        targets
+            .into_iter()
+            .map(|idx| match idx == source_idx {
+                true => (idx, self_change),
+                false => (idx, trigger_change),
+            })
+            .collect()
     }
 
     /// a *property* event marks only the source field's
@@ -3168,66 +3478,53 @@ impl GroupMonitor {
     /// and marking timeStamp/alarm here (as the snapshot diff did) is
     /// exactly the divergence `getTimeAlarm`'s `change & (Value | Alarm)`
     /// gate rules out (`iocsource.cpp:331-333`).
-    pub(crate) fn property_event_mark(
-        def: &GroupPvDef,
-        props: &[PropertySupport],
-        source_idx: usize,
-    ) -> EventMark {
-        let Some(source) = def.members.get(source_idx) else {
-            return EventMark::Skip;
-        };
-        // pvxs passes `UpdateType::Property` unconditionally for a
-        // property event (`groupsource.cpp:378`) — the event's own DBE
-        // mask is not consulted.
-        Self::marked_leaves(props, vec![(source_idx, source, DbeMask::PROPERTY)])
+    ///
+    /// pvxs passes `UpdateType::Property` unconditionally for a property event
+    /// (`groupsource.cpp:378`) — the event's own DBE mask is not consulted.
+    pub(crate) fn property_event_targets(source_idx: usize) -> Vec<(usize, DbeMask)> {
+        vec![(source_idx, DbeMask::PROPERTY)]
     }
 
-    /// Expand each `(member, change)` pair into the wire leaves its
-    /// change classes actually assign, mirroring pvxs `IOCSource::get`
-    /// (`iocsource.cpp:312-352`). This is the leaf narrowing —
-    /// previously a marked member flagged its WHOLE subtree, so a
-    /// DBE_PROPERTY event re-sent value/alarm/timeStamp and a DBE_VALUE
-    /// event re-sent the display/control limits.
-    ///
-    /// A root-flattened member (`field_name == ""`) is NOT special. The
-    /// only mapping allowed at the struct top is `+type:"meta"`
-    /// (`groupconfigprocessor.cpp:224-231`, mirrored in
-    /// `group_config::parse_group_config`), whose leaves land at the group
-    /// root as `alarm` / `timeStamp` (`set_member_field`) — both nameable,
-    /// so [`pvif::change_leaf_paths`] with an empty prefix addresses them
-    /// exactly. pvxs marks a root member through the same `Field::findIn`
-    /// mark loop as any other (`field.cpp:56-81` returns the root value
-    /// unchanged for an empty `fieldName`; `iocsource.cpp:312-352` runs the
-    /// identical assignment), so it neither forces a full-value post nor
-    /// widens the group's leaf narrowing.
-    ///
-    /// An empty target list → [`EventMark::Skip`]. A target whose change
-    /// classes contribute no leaf (a `Const`/`Structure`/`Proc` member, a
-    /// `Meta`/`Plain`/`Any` member on a property change, or a
-    /// self-trigger whose event was ARCHIVE-only) is dropped; if every
-    /// target drops, the post carries nothing → [`EventMark::Skip`]
-    /// (pvxs `subscriptionPost` `if(empty && !first) return`).
-    ///
-    /// The per-mapping leaf set is [`pvif::change_leaf_paths`] — the one
-    /// owner of pvxs `IOCSource::get`'s assignment, shared with the
-    /// single-record monitor.
+    /// The leaves an event of these targets assigns, as [`KeptValue::take`]
+    /// marks them.
+    #[cfg(test)]
     fn marked_leaves(
+        def: &GroupPvDef,
         props: &[PropertySupport],
-        targets: Vec<(usize, &GroupMember, DbeMask)>,
+        targets: Vec<(usize, DbeMask)>,
     ) -> EventMark {
-        let mut leaves = Vec::new();
-        for (idx, m, change) in targets {
-            leaves.extend(super::pvif::change_leaf_paths(
-                &m.field_name,
-                m.mapping,
-                change,
-                props.get(idx).copied().unwrap_or(PropertySupport::NONE),
-            ));
-        }
+        let leaves: Vec<String> = targets
+            .into_iter()
+            .flat_map(|(idx, change)| {
+                let m = &def.members[idx];
+                let props = props.get(idx).copied().unwrap_or(PropertySupport::NONE);
+                pvif::change_leaf_paths(&m.field_name, m.mapping, change, props)
+            })
+            .collect();
         if leaves.is_empty() {
             return EventMark::Skip;
         }
         EventMark::Marked(leaves)
+    }
+
+    #[cfg(test)]
+    fn value_event_mark(
+        def: &GroupPvDef,
+        props: &[PropertySupport],
+        source_idx: usize,
+        event_mask: DbeMask,
+    ) -> EventMark {
+        let targets = Self::value_event_targets(def, source_idx, event_mask);
+        Self::marked_leaves(def, props, targets)
+    }
+
+    #[cfg(test)]
+    fn property_event_mark(
+        def: &GroupPvDef,
+        props: &[PropertySupport],
+        source_idx: usize,
+    ) -> EventMark {
+        Self::marked_leaves(def, props, Self::property_event_targets(source_idx))
     }
 }
 
@@ -3255,19 +3552,6 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // for a client that lacks read permission on this group.
         group_channel.check_read().await?;
 
-        // Resolve every member's property mask once, before the first event
-        // can arrive — which leaves that member's channel actually supplies
-        // (`dbChannelGet`'s narrowing of `getProperties`'s option mask). Built
-        // by mapping over `def.members`, so the index correspondence
-        // `member_props[i] <-> def.members[i]` holds by construction.
-        let member_props = {
-            let mut props = Vec::with_capacity(self.def.channels.len());
-            for member in self.def.channels.iter() {
-                props.push(super::provider::member_property_support(&self.db, member).await);
-            }
-            props
-        };
-
         // The update ring's capacity is the negotiated queue limit; on
         // overflow the newest update replaces the tail in place (C monitor
         // latest-value coalescing). Built before the first member attaches,
@@ -3275,7 +3559,6 @@ impl super::provider::PvaMonitor for GroupMonitor {
         let (updates, ring) = MonitorRing::bounded(self.queue_limit.max(1) as usize);
         let delivery = Arc::new(super::group_pump::GroupDelivery::new(
             self.def.clone(),
-            member_props,
             group_channel.clone(),
             updates,
         ));
@@ -3289,7 +3572,7 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // setting — pvxs subscribes every field with a dbChannel
         // (groupsource.cpp:410-444). TriggerDef::None only means "don't
         // update the group when this field changes"; its events are
-        // filtered to EventMark::Skip in the pump rather than gating the
+        // left without targets in the pump rather than gating the
         // stream.
         for (idx, member) in self.def.channels.iter().enumerate() {
             if !member.has_channel() {
@@ -4638,6 +4921,61 @@ mod tests {
         assert!(v.contains(&"a.value".to_string()), "{v:?}");
         assert!(v.contains(&"a.alarm".to_string()), "{v:?}");
         assert!(v.contains(&"a.timeStamp".to_string()), "{v:?}");
+    }
+
+    /// A member put last keeps the members inside it, in the type and in a read.
+    #[epics_base_rs::epics_test]
+    async fn a_member_put_last_keeps_those_inside_it() {
+        use crate::qsrv::group_config::parse_group_config;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_pva_rs::proto::ByteOrder;
+        use epics_pva_rs::pvdata::encode::{decode_pv_field, encode_pv_field};
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("MI:a", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let cfg = r#"{ "MI:G": {
+            "a": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "a.k": {"+type": "const", "+const": 7},
+            "m": {"+type": "meta", "+channel": "MI:a.VAL", "+putorder": 1},
+            "m.alarm.k": {"+type": "const", "+const": 7},
+            "s": {"+type": "structure", "+id": "inner", "+putorder": 2},
+            "s.k": {"+type": "const", "+const": 7},
+            "x[0]": {"+type": "structure", "+id": "inner", "+putorder": 2},
+            "x[0].k": {"+type": "const", "+const": 7},
+            "w": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "w.alarm[0].k": {"+type": "const", "+const": 7},
+            "y": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "y[0].k": {"+type": "const", "+const": 7},
+            "z[0]": {"+channel": "MI:a.VAL", "+putorder": 1},
+            "z.k": {"+type": "const", "+const": 7}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let group = GroupChannel::new(db, def);
+        let value = PvField::Structure(group.get(&PvStructure::new("")).await.unwrap());
+        let desc = group.get_field().await.unwrap();
+        let mut wire = Vec::new();
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut wire).unwrap();
+        let mut wire = std::io::Cursor::new(&wire[..]);
+        let told = decode_pv_field(&desc, &mut wire, ByteOrder::Little).unwrap();
+        let PvField::Structure(told) = &told else {
+            panic!("a group's value is a structure");
+        };
+        for kept in [
+            "a.value",
+            "a.k",
+            "m.alarm.severity",
+            "m.alarm.k",
+            "s.k",
+            "x[0].k",
+        ] {
+            assert!(get_nested_field(told, kept).is_some(), "{kept}");
+        }
+        // One of another shape is replaced, in the type as in the value.
+        for gone in ["w.alarm.k", "y.k", "z[0].k"] {
+            assert!(get_nested_field(told, gone).is_none(), "{gone}");
+        }
     }
 
     /// A value/alarm event on an
@@ -7684,18 +8022,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let cfg = r#"{
-            "ONE:GRP": {
-                "w": {"+type": "plain", "+channel": "ONE:wf.VAL[1:2]"},
-                "one": {"+type": "plain", "+channel": "ONE:wf.VAL[-2:-1]"}
-            }
-        }"#;
-        let def = super::super::group_config::parse_group_config(cfg)
-            .unwrap()
-            .pop()
-            .unwrap();
         let members = |group: &PvStructure| {
-            ["w", "one"].map(|m| match get_nested_field(group, m).as_deref() {
+            ["one", "w"].map(|m| match get_nested_field(group, m).as_deref() {
                 Some(PvField::ScalarArrayTyped(v)) => {
                     (0..v.len()).filter_map(|i| v.get(i)).collect::<Vec<_>>()
                 }
@@ -7712,31 +8040,57 @@ mod tests {
                 .await
                 .unwrap();
         };
-        put(vec![1.0, 2.0, 3.0]).await;
         let full = [doubles(&[2.0, 3.0]), doubles(&[2.0, 3.0])];
-        let of_one = [doubles(&[]), doubles(&[7.0])];
+        let of_one = [doubles(&[7.0]), doubles(&[])];
 
-        let mut mon = GroupMonitor::new(db.clone(), def.clone());
-        mon.start().await.expect("the group monitor starts");
-        let channel = GroupChannel::new(db.clone(), def);
-        for (held, before, after) in [
-            (vec![7.0], &full, &of_one),
-            (vec![1.0, 2.0, 3.0], &of_one, &full),
+        for (trigger, events) in [
+            // Each event tells its own member.
+            ("", [[true, false], [false, true]]),
+            (r#", "+trigger": "*""#, [[true, true], [true, true]]),
         ] {
-            put(held).await;
-            let read = channel.read_group().await.expect("group GET");
-            assert_eq!(&members(&read), after);
-            loop {
+            put(vec![1.0, 2.0, 3.0]).await;
+            let cfg = format!(
+                r#"{{ "ONE:GRP": {{
+                    "one": {{"+type": "plain", "+channel": "ONE:wf.VAL[-2:-1]"{trigger}}},
+                    "w": {{"+type": "plain", "+channel": "ONE:wf.VAL[1:2]"{trigger}}}
+                }} }}"#
+            );
+            let def = super::super::group_config::parse_group_config(&cfg)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut mon = GroupMonitor::new(db.clone(), def.clone());
+            mon.start().await.expect("the group monitor starts");
+            for h in mon.activation_handles() {
+                h.enable(&db).await;
+            }
+            let mut next = async || {
                 let update =
                     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, mon.poll())
                         .await
-                        .expect("the put updates the group")
+                        .expect("an update of the group")
                         .expect("an open monitor");
-                let update = members(&update.value);
-                if &update == after {
-                    break;
+                let marks = update.marked.as_deref().expect("a marked update");
+                let marked = ["one", "w"].map(|m| marks.iter().any(|x| x == m));
+                (marked, members(&update.value))
+            };
+            assert_eq!(next().await, ([true; 2], full.clone()), "the first post");
+
+            let channel = GroupChannel::new(db.clone(), def);
+            for (held, before, after) in [
+                (vec![7.0], &full, &of_one),
+                (vec![1.0, 2.0, 3.0], &of_one, &full),
+            ] {
+                put(held).await;
+                let read = channel.read_group().await.expect("group GET");
+                assert_eq!(&members(&read), after);
+                let mut now = before.clone();
+                for told in events {
+                    for m in (0..2).filter(|m| told[*m]) {
+                        now[m] = after[m].clone();
+                    }
+                    assert_eq!(next().await, (told, now.clone()));
                 }
-                assert_eq!(&update, before);
             }
         }
     }

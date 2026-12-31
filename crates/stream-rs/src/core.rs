@@ -1135,7 +1135,9 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             if core.suspended() {
                 return (None, false);
             }
-            core.driver_called.set(driver.called);
+            // the time behind an owed `@init` is not the record's, as in `Aside`
+            core.driver_called
+                .set(driver.called.filter(|_| !driver.paused));
             core.unsent.set(driver.unsent);
             let left = self.step(driver);
             core.unsent.set(false);

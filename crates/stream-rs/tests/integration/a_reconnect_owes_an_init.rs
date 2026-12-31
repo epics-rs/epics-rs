@@ -2105,6 +2105,30 @@ fn listens_beside_a_bus_owner(w: &str, go: impl AsyncFnOnce(&Ioc)) {
     });
 }
 
+/// The time behind the `@init` is not the record's: none of the lines is old.
+#[test]
+fn lines_that_wait_long_behind_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    listens_beside_a_bus_owner("I", async |ioc| {
+        for line in ["1\n", "2\n", "3\n"] {
+            piece(ioc, line);
+        }
+        // not-a-wait: longer than input may wait for the record
+        std::thread::sleep(Duration::from_millis(1100));
+        let begun = Instant::now();
+        release(ioc);
+        sent(ioc, "I H I");
+        ioc.until("SEEN", "3").await;
+        // not-a-wait: the age from which a line may be skipped
+        let late = begun.elapsed() >= Duration::from_secs(1);
+        let cycles = ioc.get("N");
+        assert!(cycles == "3" || !late, "{}", crate::common::TOO_LATE);
+        assert_eq!(cycles, "3");
+    });
+}
+
 /// None is lost with the device.
 #[test]
 fn lines_behind_an_init_whose_write_fails() {

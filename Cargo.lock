@@ -3787,9 +3787,9 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.8.8"
+version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e7e281f87752908f1a713be8aee0a577dd6fa6c592c55d3059bac44b2e37d63"
+checksum = "6392dbe7123c3d0c0e7dfb5b4c8d57ee7c08d2d86ade523759efd11780fb1a10"
 dependencies = [
  "bzip2",
  "fearless_simd",

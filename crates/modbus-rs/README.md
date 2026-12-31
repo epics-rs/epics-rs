@@ -30,7 +30,8 @@ async fn main() -> epics_base_rs::error::CaResult<()> {
 }
 ```
 
-`st.cmd`, as in C:
+`st.cmd`, as in C, with the crate's [db/](db/) folder copied beside it, since
+cargo installs no templates:
 
 ```
 drvAsynIPPortConfigure("PLC", "192.168.1.10:502")
@@ -48,7 +49,8 @@ ports that use `portName`
 - `linkType`: 0 TCP, 1 RTU, 2 ASCII, 3 UDP
 - `timeoutMsec`: 0 means 2000
 
-`drvModbusAsynConfigure portName octetPort slave function startAddr length dataType pollMsec plcType`
+`drvModbusAsynConfigure portName octetPort slave function startAddr length
+dataType pollMsec plcType`
 
 - `function`: 1–6, 15, 16, 17, and 123 or 223 for a read or a write with
   Modbus function 23

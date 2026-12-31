@@ -3,7 +3,8 @@
 The templates of the EPICS modbus module's `modbusApp/Db`. Macros most of them
 share: `P` and `R` (record name), `PORT` (the port of `drvModbusAsynConfigure`),
 `OFFSET` (register or coil, counted from the port's start address) and `SCAN`
-(`I/O Intr` on a port that polls).
+(`I/O Intr` on a port that polls; in `statistics.template` a period such as
+`10 second`, `I/O Intr` is not valid there).
 
 The text after a link's `@asyn(PORT OFFSET)` is one of these:
 

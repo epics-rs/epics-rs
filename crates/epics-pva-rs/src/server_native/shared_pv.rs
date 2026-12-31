@@ -363,6 +363,14 @@ impl<T> MonitorRing<T> {
         self
     }
 
+    /// This ring for a reader to whom all of an element counts, marked or not:
+    /// none is cut down to its marked leaves, and a full ring folds into its
+    /// tail without joining two before it.
+    pub fn whole(self) -> Self {
+        self.shared.inner.lock().items.keep_whole();
+        self
+    }
+
     /// Count this queue's depth and squashes into the op's `stat` from now on.
     pub(crate) fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
         let _ = self.shared.stat.set(Arc::clone(stat));
@@ -410,7 +418,7 @@ impl<T: SquashTail> MonitorRing<T> {
         let mut inner = self.shared.inner.lock();
         let opened = budget.replies.latest();
         let held = inner.items.take().map(|(value, _)| (value, opened));
-        inner.items = UpdateQueue::new(Some(Arc::clone(budget)));
+        inner.items.charge_to(Arc::clone(budget));
         inner.opened = opened;
         self.requeue(&mut inner, held);
     }
@@ -527,6 +535,13 @@ impl<T> MonitorOutbox<T> {
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.shared.inner.lock().items.len()
+    }
+}
+
+impl<T: SquashTail> MonitorOutbox<T> {
+    /// [`UpdateQueue::change_last`] on this ring.
+    pub(crate) fn change_last(&self, change: impl FnOnce(&mut T) -> bool) {
+        self.shared.inner.lock().items.change_last(change);
     }
 }
 

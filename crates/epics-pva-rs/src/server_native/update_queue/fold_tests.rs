@@ -1,5 +1,5 @@
 //! What a full [`UpdateQueue`] does with the posts of a group whose members
-//! are posted one by one.
+//! are posted one by one, and what it holds of the value they share.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +8,8 @@ use super::*;
 use crate::nt::NTScalar;
 use crate::proto::BitSet;
 use crate::pvdata::{FieldDesc, ScalarType};
-use crate::server_native::source::{Marks, MonitorUpdate};
+use crate::server_native::shared_pv::MonitorRing;
+use crate::server_native::source::{Marks, MonitorUpdate, PostValue};
 
 /// The step at which each member's value was posted.
 type Says = BTreeMap<usize, i32>;
@@ -86,6 +87,29 @@ impl Group {
             structure(self.len.iter().enumerate().map(value).collect()),
             Some(marked),
         )
+    }
+
+    /// The value a source keeps before its first post.
+    fn kept(&self) -> Arc<PvField> {
+        let members = (0..self.len.len()).map(|m| (name(m), leaf(AHEAD, 1)));
+        Arc::new(structure(members.collect()))
+    }
+
+    /// The `n`th post of `members`, written into what the source keeps.
+    fn write(&self, kept: &mut Arc<PvField>, members: &[usize], n: i32) {
+        let PvField::Structure(kept) = Arc::make_mut(kept) else {
+            unreachable!("made above");
+        };
+        for &m in members {
+            kept.fields[m].1 = leaf(n, self.len[m]);
+        }
+    }
+
+    fn post_kept(&self, kept: &Arc<PvField>, members: &[usize]) -> MonitorUpdate {
+        MonitorUpdate {
+            value: PostValue::Shared(kept.clone()),
+            ..self.post(members, AHEAD)
+        }
     }
 
     fn says(&self, update: &MonitorUpdate) -> Says {
@@ -228,6 +252,31 @@ impl Case {
     where
         T: SquashTail + From<MonitorUpdate> + Into<MonitorUpdate>,
     {
+        self.run_from(|_: &mut UpdateQueue<T>, members, n| self.group.post(members, n).into())
+    }
+
+    /// From a source that keeps one value and shares it with its posts.
+    fn run_shared<T>(&self, let_go: impl Fn(&mut T, &Arc<PvField>) -> bool) -> Sent
+    where
+        T: SquashTail + From<MonitorUpdate> + Into<MonitorUpdate>,
+    {
+        let mut kept = self.group.kept();
+        self.run_from(|queue, members, n| {
+            queue.change_last(|last| let_go(last, &kept));
+            self.group.write(&mut kept, members, n);
+            self.group.post_kept(&kept, members).into()
+        })
+    }
+
+    /// As a group does, which lets go of its last post before it writes.
+    fn run_kept(&self) -> Sent {
+        self.run_shared(MonitorUpdate::let_go)
+    }
+
+    fn run_from<T>(&self, mut source: impl FnMut(&mut UpdateQueue<T>, &[usize], i32) -> T) -> Sent
+    where
+        T: SquashTail + From<MonitorUpdate> + Into<MonitorUpdate>,
+    {
         let budget = Arc::new(QueueBudget::new(self.room));
         budget.take(self.others);
         let mut queue = UpdateQueue::<T>::new(Some(Arc::clone(&budget)));
@@ -253,7 +302,7 @@ impl Case {
                 Step::Post(members) => {
                     posted.insert(n, (reply, rights));
                     let found = queue.len();
-                    let post = self.group.post(members, n).into();
+                    let post = source(&mut queue, members, n);
                     if queue.post(self.limit, post, false) == Posted::Squashed {
                         assert_eq!(queue.len(), found);
                     }
@@ -364,7 +413,9 @@ fn a_full_queue_loses_no_value_that_a_fold_into_the_tail_keeps() {
         let (sent, reference) = (case.run::<MonitorUpdate>(), case.run::<ByTail>());
         sent.check(&case, seed);
         assert_eq!(sent.lens, reference.lens, "seed {seed}");
-        let (posted, sent, kept) = (case.values(), sent.values(), reference.values());
+        let (posted, updates) = (case.values(), sent.updates.clone());
+        let (sent, kept) = (sent.values(), reference.values());
+        assert_eq!(case.run_kept().updates, updates, "seed {seed}");
         let gone: Vec<_> = kept.difference(&sent).collect();
         assert!(gone.is_empty(), "seed {seed}: lost {gone:?}");
         lost += posted.difference(&sent).count();
@@ -377,18 +428,24 @@ fn a_full_queue_loses_no_value_that_a_fold_into_the_tail_keeps() {
 /// it may lose another value: fewer in all.
 #[test]
 fn a_queue_full_by_its_bytes_loses_fewer_values_than_a_fold_into_the_tail() {
+    let of_posts = |case: &Case| [case.run::<MonitorUpdate>(), case.run::<ByTail>()];
+    let of_a_group = |case: &Case| {
+        let by_tail = case.run_shared::<ByTail>(|_, _| false);
+        [case.run_kept(), by_tail]
+    };
     for short in [Short::OnTheConnection, Short::BehindAReply] {
-        let (mut lost, mut by_tail) = (0, 0);
-        for seed in 0..4_000 {
-            let case = Case::generated(seed, false, short);
-            let sent = case.run::<MonitorUpdate>();
-            sent.check(&case, seed);
-            let (posted, sent) = (case.values(), sent.values());
-            let kept = case.run::<ByTail>().values();
-            lost += posted.difference(&sent).count();
-            by_tail += posted.difference(&kept).count();
+        for run in [&of_posts as &dyn Fn(&Case) -> [Sent; 2], &of_a_group] {
+            let (mut lost, mut by_tail) = (0, 0);
+            for seed in 0..4_000 {
+                let case = Case::generated(seed, false, short);
+                let posted = case.values();
+                let [sent, kept] = run(&case);
+                sent.check(&case, seed);
+                lost += posted.difference(&sent.values()).count();
+                by_tail += posted.difference(&kept.values()).count();
+            }
+            assert!(lost < by_tail, "{short:?}: {lost} of {by_tail}");
         }
-        assert!(lost < by_tail, "{short:?}: {lost} of {by_tail}");
     }
 }
 
@@ -679,4 +736,158 @@ fn updates_behind_replies_that_have_gone_join() {
     }
     let front = queue.pop_due().unwrap();
     assert_eq!(group.says(&front), [(0, 0), (1, 1)].into());
+}
+
+/// Which readers are compared: one of the updates that the source lets go of,
+/// one of the same posts copied whole, and one that is given no part of a
+/// value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reader {
+    LetGo,
+    Copied,
+    Whole,
+}
+
+/// The member values a client has after each of its takes, which fall at random
+/// before, between and after the three steps of an event: let go, write, post.
+fn pictures(case: &Case, seed: u64, reader: Reader) -> Vec<Vec<i32>> {
+    let group = &case.group;
+    let (updates, mut ring) = MonitorRing::<MonitorUpdate>::bounded(case.limit);
+    if reader == Reader::Whole {
+        ring = ring.whole();
+    }
+    let budget = Arc::new(QueueBudget::new(case.room));
+    budget.take(case.others);
+    ring.charge_to(&budget);
+    let mut has = vec![AHEAD; group.len.len()];
+    let (mut after, mut taken) = (Vec::new(), Vec::new());
+    let mut take = |ring: &mut MonitorRing<MonitorUpdate>| {
+        if let Ok(update) = ring.try_recv() {
+            let says = group.says(&update);
+            says.iter().for_each(|(&m, &n)| has[m] = n);
+            taken.push((update, says));
+        }
+        after.push(has.clone());
+    };
+    let mut dice = Dice(seed);
+    let mut kept = group.kept();
+    for (n, members) in case.posts() {
+        for part in 0..3 {
+            if dice.below(4) == 0 {
+                take(&mut ring);
+            }
+            match part {
+                0 if reader == Reader::LetGo => updates.release(&kept),
+                1 => group.write(&mut kept, members, n),
+                2 => {
+                    let mut post = group.post_kept(&kept, members);
+                    if reader == Reader::Copied {
+                        post.value = post.value.into_owned().into();
+                    }
+                    updates.post(post, false);
+                }
+                _ => {}
+            }
+        }
+    }
+    while updates.queued() > 0 {
+        take(&mut ring);
+    }
+    assert_eq!(budget.used(), case.others, "seed {seed} {reader:?}");
+    for (update, says) in &taken {
+        assert_eq!(group.says(update), *says, "seed {seed} {reader:?}");
+    }
+    after
+}
+
+/// MUST: whenever the client takes, it has what a copy of each post would have
+/// brought it, and of no member an older value than under pvxs's rule.
+#[test]
+fn a_take_between_the_steps_of_an_event_brings_what_was_posted() {
+    for seed in 0..4_000 {
+        for short in [Short::Nowhere, Short::OnTheConnection] {
+            let case = Case::generated(seed, true, short);
+            let [let_go, copied, whole] =
+                [Reader::LetGo, Reader::Copied, Reader::Whole].map(|r| pictures(&case, seed, r));
+            assert_eq!(let_go.last(), whole.last(), "seed {seed}");
+            if short != Short::Nowhere {
+                // Parts take less room, so there are more updates to take.
+                continue;
+            }
+            assert_eq!(let_go, copied, "seed {seed}");
+            assert_eq!(let_go.len(), whole.len(), "seed {seed}");
+            let mut pairs = let_go.iter().flatten().zip(whole.iter().flatten());
+            assert!(pairs.all(|(now, before)| now >= before), "seed {seed}");
+        }
+    }
+}
+
+fn three_members() -> (Group, Arc<PvField>) {
+    let group = Group::new(vec![1, 1000, 1], false);
+    let mut kept = group.kept();
+    group.write(&mut kept, &[0, 1, 2], 0);
+    (group, kept)
+}
+
+/// Only a post that shares the very value, with marks, in the ring of a reader
+/// of marked leaves is cut down, and only the newest.
+#[test]
+fn a_queue_lets_go_of_nothing_but_the_value_its_last_post_shares() {
+    let (group, kept) = three_members();
+    let shared = group.post_kept(&kept, &[0]);
+    let foreign = group.post_kept(&Arc::new(PvField::clone(&kept)), &[0]);
+    let unmarked = MonitorUpdate {
+        marked: None,
+        ..shared.clone()
+    };
+    let by_bit = Group::new(group.len.clone(), true).post_kept(&kept, &[0]);
+    let owned = MonitorUpdate {
+        value: PvField::clone(&kept).into(),
+        ..shared.clone()
+    };
+    for (what, last, whole, goes) in [
+        ("shared", &shared, false, true),
+        ("whole ring", &shared, true, false),
+        ("foreign", &foreign, false, false),
+        ("unmarked", &unmarked, false, false),
+        ("by bit", &by_bit, false, false),
+        ("owned", &owned, false, false),
+    ] {
+        let (updates, mut ring) = MonitorRing::<MonitorUpdate>::bounded(4);
+        if whole {
+            ring = ring.whole();
+        }
+        let budget = Arc::new(QueueBudget::new(usize::MAX));
+        ring.charge_to(&budget);
+        for post in [&shared, &shared, last] {
+            updates.post(post.clone(), false);
+        }
+        let charged = budget.used();
+        updates.release(&kept);
+        assert_eq!(budget.used() < charged, goes, "{what}: the bytes");
+        let mut members = || match &*ring.try_recv().expect("queued").value {
+            PvField::Structure(s) => s.fields.len(),
+            other => panic!("{other:?}"),
+        };
+        let left = if goes { 1 } else { 3 };
+        assert_eq!([members(), members(), members()], [3, 3, left], "{what}");
+        assert_eq!(budget.used(), 0, "{what}");
+    }
+}
+
+/// A full queue folds a post into its tail, which shares no value then.
+#[test]
+fn a_folded_tail_is_let_go_of_no_more() {
+    let (group, mut kept) = three_members();
+    let (updates, mut ring) = MonitorRing::<MonitorUpdate>::bounded(1);
+    for (members, n) in [([0], 1), ([0], 2), ([2], 3)] {
+        updates.release(&kept);
+        let at = Arc::as_ptr(&kept);
+        group.write(&mut kept, &members, n);
+        assert_eq!(Arc::as_ptr(&kept), at, "{n}: the source copied its value");
+        updates.post(group.post_kept(&kept, &members), false);
+    }
+    updates.release(&kept);
+    let update = ring.try_recv().expect("the fold");
+    assert_eq!(group.says(&update), Says::from([(0, 2), (2, 3)]));
 }

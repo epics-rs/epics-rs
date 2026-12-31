@@ -162,6 +162,9 @@ pub(crate) struct UpdateQueue<T> {
     /// full queue does not search all of it, which a client may ask for in any
     /// length.
     apart: usize,
+    /// All of an update counts to the reader, marked or not
+    /// ([`super::shared_pv::MonitorRing::whole`]).
+    whole: bool,
     budget: Option<Arc<QueueBudget>>,
 }
 
@@ -179,8 +182,19 @@ impl<T> UpdateQueue<T> {
         Self {
             slots: VecDeque::new(),
             apart: 0,
+            whole: false,
             budget,
         }
+    }
+
+    /// Count what this queue, now empty, will hold against `budget`.
+    pub(crate) fn charge_to(&mut self, budget: Arc<QueueBudget>) {
+        debug_assert!(self.is_empty());
+        self.budget = Some(budget);
+    }
+
+    pub(crate) fn keep_whole(&mut self) {
+        self.whole = true;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -328,8 +342,8 @@ impl<T: SquashTail> UpdateQueue<T> {
         if value.is_rights_change() && self.slots.iter().any(|s| s.update.is_rights_change()) {
             return Posted::Dropped;
         }
-        let never_folds = value.is_rights_change()
-            || value.is_terminal()
+        let ends_run = value.is_rights_change() || value.is_terminal();
+        let never_folds = ends_run
             || self
                 .slots
                 .back()
@@ -338,6 +352,9 @@ impl<T: SquashTail> UpdateQueue<T> {
             || self.slots.len() == 1 && self.front_waits();
         if let Some(charge) = self.room_for(limit, &value, never_folds) {
             self.push(value, charge, behind);
+            if ends_run {
+                self.apart = self.slots.len();
+            }
             return Posted::Queued(self.slots.len());
         }
         if maybe {
@@ -358,9 +375,6 @@ impl<T: SquashTail> UpdateQueue<T> {
     }
 
     fn push(&mut self, update: T, charge: usize, behind: u64) {
-        if self.slots.back().is_some_and(Slot::ends_run) {
-            self.apart = self.slots.len();
-        }
         self.slots.push_back(Slot {
             update,
             charge,
@@ -375,7 +389,7 @@ impl<T: SquashTail> UpdateQueue<T> {
     /// after either.
     fn oldest_pair(&mut self) -> Option<usize> {
         let tail = self.slots.back()?;
-        if tail.ends_run() || !self.is_due(tail.behind) {
+        if self.whole || tail.ends_run() || !self.is_due(tail.behind) {
             return None;
         }
         while let Some(newer) = self.slots.get(self.apart + 1) {
@@ -392,12 +406,29 @@ impl<T: SquashTail> UpdateQueue<T> {
         let slot = &mut self.slots[at];
         slot.update.squash(newer);
         slot.behind = behind;
+        self.recharge(at);
+    }
+
+    /// Let `change` replace the value of the update posted last, unless all of
+    /// it counts; it says whether it did.
+    pub(crate) fn change_last(&mut self, change: impl FnOnce(&mut T) -> bool) {
+        if !self.whole
+            && let Some(last) = self.slots.back_mut()
+            && change(&mut last.update)
+        {
+            self.recharge(self.slots.len() - 1);
+        }
+    }
+
+    /// The update at `at` holds other bytes than it was charged for.
+    fn recharge(&mut self, at: usize) {
         if at > 0
             && let Some(budget) = &self.budget
         {
-            let folded = slot.update.queued_bytes();
-            budget.take(folded);
-            budget.give_back(std::mem::replace(&mut slot.charge, folded));
+            let slot = &mut self.slots[at];
+            let now = slot.update.queued_bytes();
+            budget.take(now);
+            budget.give_back(std::mem::replace(&mut slot.charge, now));
         }
     }
 

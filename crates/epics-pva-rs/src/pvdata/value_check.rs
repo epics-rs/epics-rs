@@ -273,6 +273,94 @@ pub(crate) fn copy_marked_paths(paths: &[String], delta: &PvField, cur: &mut PvF
     }
 }
 
+/// The leaves of `value` that `paths` mark, as [`copy_marked_paths`] reads
+/// them, in structures that hold no other member, by one pass over the members
+/// at each depth. `None` where that pass cannot tell, since a member's name may
+/// hold a dot, and where `value` is no structure.
+pub(crate) fn marked_paths_alone(paths: &[String], value: &PvField) -> Option<PvField> {
+    let PvField::Structure(s) = value else {
+        return None;
+    };
+    let mut paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let fields = alone_behind(0, &mut paths, &s.fields, &mut false)?;
+    let struct_id = s.struct_id.clone();
+    Some(PvField::Structure(PvStructure { struct_id, fields }))
+}
+
+/// What the paths behind their first `cut` bytes mark of `members`. Sets `lost`
+/// where one of them names none.
+fn alone_behind(
+    cut: usize,
+    paths: &mut [&str],
+    members: &[(String, PvField)],
+    lost: &mut bool,
+) -> Option<Vec<(String, PvField)>> {
+    fn head(cut: usize, path: &str) -> &str {
+        let end = path[cut..].bytes().position(|b| b == b'.');
+        &path[cut..end.map_or(path.len(), |end| cut + end)]
+    }
+    let mut heads: Vec<_> = paths.iter().map(|path| head(cut, path)).collect();
+    heads.dedup();
+    heads.sort_unstable();
+    if heads.windows(2).any(|pair| pair[0] == pair[1]) {
+        paths.sort_by_key(|path| head(cut, path));
+    }
+    // With whether a path of it names no member, once the member is found.
+    let mut wanted: Vec<(&str, &mut [&str], Option<bool>)> = paths
+        .chunk_by_mut(|a, b| head(cut, a) == head(cut, b))
+        .map(|run| (head(cut, run[0]), run, None))
+        .collect();
+    wanted.sort_unstable_by_key(|(name, ..)| *name);
+    let mut left = wanted.len();
+    let mut fields = Vec::with_capacity(left);
+    for (name, member) in members {
+        if left == 0 {
+            break;
+        }
+        let Ok(at) = wanted.binary_search_by_key(&&name[..], |(name, ..)| name) else {
+            continue;
+        };
+        let (_, paths, lacks) = &mut wanted[at];
+        // Of members of one name a path means the first.
+        if lacks.is_some() {
+            continue;
+        }
+        let lacks = lacks.insert(false);
+        left -= 1;
+        let end = cut + name.len();
+        let below = member.members().unwrap_or_default();
+        let whole = paths.iter().filter(|path| path.len() == end).count();
+        let alone = if whole == 0 {
+            alone_behind(end + 1, paths, below, lacks)?
+        } else {
+            if whole < paths.len() {
+                let mut deeper: Vec<_> = (paths.iter().copied())
+                    .filter(|path| path.len() != end)
+                    .collect();
+                alone_behind(end + 1, &mut deeper, below, lacks)?;
+            }
+            Vec::new()
+        };
+        let member = match member {
+            _ if whole > 0 => member.clone(),
+            PvField::Structure(s) if !alone.is_empty() => PvField::Structure(PvStructure {
+                struct_id: s.struct_id.clone(),
+                fields: alone,
+            }),
+            _ => continue,
+        };
+        fields.push((name.clone(), member));
+    }
+    for (head, ..) in wanted.iter().filter(|(.., lacks)| *lacks != Some(false)) {
+        *lost = true;
+        let dotted = |name: &str| name.strip_prefix(head).is_some_and(|n| n.starts_with('.'));
+        if members.iter().any(|(name, _)| dotted(name)) {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
 /// Pairs the members of one member list with another's: the nth member of a
 /// name with the nth of that name, which is the same position when both keep
 /// their type's order. A type may repeat a name, so a lookup by name alone
@@ -545,6 +633,178 @@ mod tests {
         let mut s = PvStructure::new(NT_SCALAR);
         s.set("value", PvField::Scalar(value));
         PvField::Structure(s)
+    }
+
+    /// The marked leaves come out in the structures around them, one of a kind
+    /// that has no members of its own whole.
+    #[test]
+    fn the_marked_paths_alone_are_every_marked_leaf_and_no_other() {
+        let int = |n| PvField::Scalar(ScalarValue::Int(n));
+        let of = |id: &str, fields: &[(&str, PvField)]| {
+            let mut s = PvStructure::new(id);
+            (fields.iter()).for_each(|(name, f)| s.fields.push((name.to_string(), f.clone())));
+            s
+        };
+        let elements = PvField::StructureArray(vec![Some(of("e", &[("k", int(5))]))]);
+        let union = PvField::Union {
+            selector: 1,
+            variant_name: "y".into(),
+            value: Box::new(int(6)),
+        };
+        let any = PvField::Variant(Box::new(VariantValue {
+            desc: Some(FieldDesc::Scalar(ScalarType::Int)),
+            value: int(7),
+        }));
+        let time = of("time_t", &[("s", int(1)), ("ns", int(2))]);
+        let a = of(
+            "a_t",
+            &[
+                ("value", int(3)),
+                ("time", PvField::Structure(time.clone())),
+            ],
+        );
+        let value = PvField::Structure(of(
+            "group",
+            &[
+                ("a", PvField::Structure(a.clone())),
+                ("b", int(4)),
+                ("x", elements.clone()),
+                ("u", union.clone()),
+                ("v", any.clone()),
+                ("b1", int(8)),
+                ("b10", int(9)),
+                ("b[1]", int(10)),
+                ("b[10]", int(11)),
+            ],
+        ));
+        let nanoseconds = of("time_t", &[("ns", int(2))]);
+        let in_a = |fields: &[(&str, PvField)]| PvField::Structure(of("a_t", fields));
+        for (paths, fields) in [
+            (&[][..], vec![]),
+            (&["", "nowhere", "a.nowhere"], vec![]),
+            (&["b", "nowhere"], vec![("b", int(4))]),
+            (&["b.nowhere", "a.value.nowhere", "x[0].k"], vec![]),
+            (&["x[0].k", "x", "b.nowhere"], vec![("x", elements.clone())]),
+            (
+                &["b", "b1", "b10"],
+                vec![("b", int(4)), ("b1", int(8)), ("b10", int(9))],
+            ),
+            (&["b10", "b1"], vec![("b1", int(8)), ("b10", int(9))]),
+            (
+                &["b[1]", "b[10]", "b[1].k"],
+                vec![("b[1]", int(10)), ("b[10]", int(11))],
+            ),
+            (
+                &["a.time.ns"],
+                vec![(
+                    "a",
+                    in_a(&[("time", PvField::Structure(nanoseconds.clone()))]),
+                )],
+            ),
+            (
+                &["a.time.ns", "b", "a.value"],
+                vec![
+                    (
+                        "a",
+                        in_a(&[("value", int(3)), ("time", PvField::Structure(nanoseconds))]),
+                    ),
+                    ("b", int(4)),
+                ],
+            ),
+            (
+                &["a.time.ns", "a.time"],
+                vec![("a", in_a(&[("time", PvField::Structure(time))]))],
+            ),
+            (&["a", "a.value"], vec![("a", PvField::Structure(a))]),
+            (
+                &["u", "x", "v"],
+                vec![("x", elements), ("u", union), ("v", any)],
+            ),
+        ] {
+            let paths: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
+            assert_eq!(
+                marked_paths_alone(&paths, &value),
+                Some(PvField::Structure(of("group", &fields))),
+                "{paths:?}"
+            );
+        }
+        let dotted = PvField::Structure(of("group", &[("b.k", int(1)), ("b", int(2))]));
+        for (paths, value) in [
+            (&["b.k"][..], &dotted),
+            (&["b", "b.k"], &dotted),
+            (&["b"], &int(1)),
+        ] {
+            let paths: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
+            assert_eq!(marked_paths_alone(&paths, value), None, "{paths:?}");
+        }
+    }
+
+    /// Over types that repeat a name or have one that holds a dot.
+    #[test]
+    fn a_search_by_member_finds_what_a_search_by_path_does() {
+        const NAMES: [&str; 5] = ["a", "b", "a.b", "a", "c"];
+        let mut seed = 1u64;
+        let mut below = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        fn value(depth: u32, below: &mut impl FnMut(u64) -> u64) -> PvField {
+            if depth == 0 || below(3) == 0 {
+                return PvField::Scalar(ScalarValue::Int(below(1000) as i32));
+            }
+            let mut s = PvStructure::new("s");
+            for _ in 0..below(5) {
+                let name = NAMES[below(5) as usize].to_string();
+                s.fields.push((name, value(depth - 1, below)));
+            }
+            PvField::Structure(s)
+        }
+        /// Of `value` what is at or below one of `places`.
+        fn at(places: &[Vec<usize>], value: &PvField) -> PvField {
+            let PvField::Structure(s) = value else {
+                return value.clone();
+            };
+            if places.iter().any(Vec::is_empty) {
+                return value.clone();
+            }
+            let mut alone = PvStructure::new(&s.struct_id);
+            for (i, (name, member)) in s.fields.iter().enumerate() {
+                let inside = places.iter().filter(|p| p[0] == i);
+                let inside: Vec<_> = inside.map(|p| p[1..].to_vec()).collect();
+                if !inside.is_empty() {
+                    alone.fields.push((name.clone(), at(&inside, member)));
+                }
+            }
+            PvField::Structure(alone)
+        }
+        let place = |path: &str, value: &PvField| {
+            let (pieces, mut place) = ([path], Vec::new());
+            let mut parts = TextParts::of(&pieces);
+            let (fields, head) = (value.members()?, parts.next()?);
+            let on = &mut |_: &[_], at| place.insert(0, at);
+            let found = member_of_text(fields, head, parts, &PvField::members, on).is_some();
+            found.then_some(place)
+        };
+        let mut found = 0;
+        for _ in 0..100_000 {
+            let value = value(3, &mut below);
+            let mut paths = vec![String::new(); below(4) as usize];
+            for path in &mut paths {
+                let parts: Vec<_> = (0..=below(3)).map(|_| NAMES[below(5) as usize]).collect();
+                *path = parts.join(".");
+            }
+            let places: Vec<_> = (paths.iter())
+                .filter_map(|path| place(path, &value))
+                .collect();
+            if let Some(by_member) = marked_paths_alone(&paths, &value) {
+                let by_path = at(&places, &value);
+                assert_eq!(by_member, by_path, "{paths:?} of {value:?}");
+                found += u32::from(!paths.is_empty());
+            }
+        }
+        assert!(found > 3_000, "{found}");
     }
 
     // ── The cited HIGH defect: a leaf type mismatch nested under a

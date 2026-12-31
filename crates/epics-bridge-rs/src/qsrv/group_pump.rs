@@ -54,9 +54,10 @@
 //! The drain posts assembled updates into the subscription's
 //! [`MonitorRing`](epics_pva_rs::server_native::MonitorRing), bounded by
 //! the negotiated `queueSize`: while room remains distinct updates append;
-//! once full the newest REPLACES the tail in place, value newest-wins and
-//! marked leaf sets unioned (pvxs's monitor FIFO squash). A post never
-//! blocks, so one slow subscriber cannot stall the drain for other groups.
+//! once full two neighbours that mark no leaf in common become one, or else the
+//! newest joins the tail, value newest-wins and marked leaf sets unioned
+//! (pvxs's monitor FIFO squash). A post never blocks, so one slow subscriber
+//! cannot stall the drain for other groups.
 
 // RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
 // suite.
@@ -75,7 +76,7 @@ use epics_base_rs::server::snapshot::PropertySupport;
 use epics_pva_rs::pvdata::PvField;
 use epics_pva_rs::server_native::{MonitorOutbox, MonitorUpdate, PostValue};
 
-use super::group::{GroupChannel, GroupMonitor, KeptValue, MemberEventKind, WHOLE};
+use super::group::{EventMarks, GroupChannel, GroupMonitor, KeptValue, MemberEventKind, WHOLE};
 use super::group_config::GroupPvDef;
 use super::pvif::FieldMapping;
 use crate::error::BridgeError;
@@ -224,42 +225,44 @@ impl GroupDelivery {
             });
         }
         let read = self.group_channel.read_targets(member_index, &targets, log);
-        let mut marks = Vec::new();
-        let value = {
-            let mut unposted = self.unposted.lock();
-            let unposted = &mut *unposted;
-            unposted.saw(member_index, kind);
-            for ((idx, change), read) in targets.into_iter().zip(read) {
-                match read {
-                    Ok(read) => {
-                        let group = &self.group_channel;
-                        unposted.kept.take(group, idx, read, change, &mut marks);
-                    }
-                    Err(e) => {
-                        unposted.kept.missed(idx);
-                        self.unread(idx, &e);
-                    }
+        let mut marks = EventMarks::default();
+        let mut unposted = self.unposted.lock();
+        let unposted = &mut *unposted;
+        unposted.saw(member_index, kind);
+        for ((idx, change), read) in targets.into_iter().zip(read) {
+            match read {
+                Ok(read) => {
+                    let (updates, group) = (&self.updates, &self.group_channel);
+                    (unposted.kept).take(updates, group, idx, read, change, &mut marks);
+                }
+                Err(e) => {
+                    unposted.kept.missed(idx);
+                    self.unread(idx, &e);
                 }
             }
-            if unposted.unprimed.is_some() {
-                unposted.marked.extend(marks);
-                return;
-            }
-            if !unposted.marked.is_empty() {
-                unposted.marked.extend(marks);
-                marks = std::mem::take(&mut unposted.marked).into_iter().collect();
-            }
-            if marks.is_empty() {
-                return;
-            }
-            PostValue::Shared(unposted.kept.value().clone())
+        }
+        if unposted.unprimed.is_some() {
+            unposted.marked.extend(marks.paths);
+            return;
+        }
+        if marks.paths.is_empty() && unposted.marked.is_empty() {
+            return;
+        }
+        let value = if unposted.marked.is_empty() {
+            PostValue::Shared(unposted.kept.share(&marks))
+        } else {
+            unposted.marked.extend(marks.paths);
+            marks.paths = std::mem::take(&mut unposted.marked).into_iter().collect();
+            // The first is complete, and stays so: the ring cuts down only what
+            // shares the kept value.
+            PostValue::Owned(PvField::clone(unposted.kept.value()))
         };
         // A consumer gone mid-teardown refuses the post; its monitor's drop
         // detaches the members.
         self.updates.post(
             MonitorUpdate {
                 value,
-                marked: Some(marks.into()),
+                marked: Some(marks.paths.into()),
                 type_changed: false,
                 rights_changed: false,
                 overrun: Vec::new(),
@@ -512,6 +515,29 @@ mod tests {
 
         mon.stop().await;
         wait_drain_stopped(&pump).await;
+    }
+
+    /// Three below the workers, as `qsrvSingle`.
+    #[epics_base_rs::epics_test]
+    async fn the_drain_runs_below_the_workers() {
+        use epics_base_rs::runtime::task::{WORKER_BAND, thread_by_name, timeout, yield_now};
+
+        let (db, def) = one_member_group("TB:GRP", "TB:a").await;
+        let mut mon = GroupMonitor::new(db, def).with_pump(GroupPump::new());
+        mon.start().await.expect("start");
+        // The thread lists itself once it runs.
+        let drain = timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                if let Some(drain) = thread_by_name("qsrvGroup") {
+                    break drain;
+                }
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("the drain runs");
+        assert_eq!(drain.epics_priority(), WORKER_BAND.value() - 3);
+        mon.stop().await;
     }
 
     /// Boundary cross-group fairness: two groups share the one drain; group
@@ -1194,7 +1220,8 @@ mod tests {
             .get_field()
             .await
             .unwrap();
-        let (group, mut ring) = delivery(&db, &cfg, 4).await;
+        let (group, ring) = delivery(&db, &cfg, 4).await;
+        let mut ring = ring.whole();
         for (idx, member) in def.channels.iter().chain(def.channels.iter()).enumerate() {
             let (name, idx) = (&member.def.field_name, idx % def.channels.len());
             deliver_property(&group, idx).await;
@@ -1228,6 +1255,110 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// So does every update that has been let go of, sent as the server sends
+    /// it: each leaf it marks is the group's at the event it was posted for.
+    #[epics_base_rs::epics_test]
+    async fn an_update_let_go_of_is_told_as_the_group_was_at_its_event() {
+        use epics_pva_rs::proto::{BitSet, ByteOrder};
+        use epics_pva_rs::pvdata::encode::{
+            decode_pv_field_with_bitset, encode_pv_field_with_bitset, marked_wire_changed_bitset,
+        };
+
+        const ORDER: ByteOrder = ByteOrder::Little;
+        let db = Arc::new(PvDatabase::new());
+        for rec in ["LN:r", "LN:q"] {
+            db.add_record(rec, Box::new(AiRecord::new(3.0)))
+                .await
+                .unwrap();
+        }
+        let plain = r#""+channel": "LN:r.VAL", "+type": "plain""#;
+        let cfg = format!(
+            r#"{{ "LN:G": {{
+            "": {{"+channel": "LN:q.VAL", "+type": "meta"}},
+            "all": {{"+channel": "LN:q.VAL", "+trigger": "*"}},
+            "a": {{{plain}}}, "a.k": {{{plain}, "+trigger": "a,a.k"}},
+            "d": {{"+channel": "LN:r.VAL"}}, "d.display": {{{plain}}},
+            "in.it": {{"+id": "in_t", "+type": "structure"}}, "in.it.k": {{{plain}}},
+            "s": {{"+channel": "LN:r.VAL", "+trigger": "s,in.it.k"}}, "s.timeStamp.k": {{{plain}}},
+            "u": {{"+channel": "LN:r.VAL", "+type": "any", "+trigger": "u,x"}},
+            "x": {{"+channel": "LN:r.VAL"}}, "x[0].k": {{{plain}}}, "x[1].k": {{{plain}}},
+            "y": {{"+channel": "LN:r.VAL", "+putorder": 1}}, "y[0].k": {{{plain}}},
+            {}
+        }} }}"#,
+            (0..20)
+                .map(|n| format!(r#""z{n}": {{"+channel": "LN:q.VAL"}}"#))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let def = parse_group_config(&cfg).unwrap().pop().unwrap();
+        let desc = GroupChannel::new(db.clone(), def.clone())
+            .get_field()
+            .await
+            .unwrap();
+        let mut every = BitSet::new();
+        (0..desc.total_bits()).for_each(|bit| every.set(bit));
+        let frame = |value: &PvField, marked: &BitSet| {
+            let mut wire = Vec::new();
+            encode_pv_field_with_bitset(value, &desc, marked, 0, ORDER, &mut wire).unwrap();
+            wire
+        };
+
+        let (group, mut ring) = delivery(&db, &cfg, 100).await;
+        let members = def.channels.len();
+        for idx in 0..members {
+            deliver_property(&group, idx).await;
+            deliver_logged(&group, idx, EpicsValue::Double(1.0)).await;
+        }
+        let primed = std::iter::from_fn(|| ring.try_recv().ok()).last();
+        let primed = primed.expect("the first post");
+        let kept = || group.unposted.lock().kept.value().clone();
+        assert_eq!(frame(&primed.value, &every), frame(&kept(), &every));
+
+        let mut told = vec![kept()];
+        for (idx, n) in (0..members).chain(0..members).zip(2..) {
+            let n = f64::from(n);
+            for rec in ["LN:r", "LN:q"] {
+                set_value(&db, rec, 100.0 + n);
+                put(&db, rec, "HOPR", EpicsValue::Double(200.0 + n));
+            }
+            deliver_property(&group, idx).await;
+            told.push(kept());
+            deliver_logged(&group, idx, EpicsValue::Double(n)).await;
+            told.push(kept());
+        }
+        // An event that marks nothing posts nothing and leaves the group; any
+        // other has to write a copy, for `told` holds the last.
+        told.dedup_by(|later, group| Arc::ptr_eq(later, group));
+        told.remove(0);
+        let (mut parts, mut kinds) = (0, std::collections::BTreeSet::new());
+        for (value, at) in told.iter().zip(0..) {
+            let update = ring.try_recv().unwrap_or_else(|_| panic!("update {at}"));
+            let marks = update.marked.clone().expect("marks").into_vec();
+            let marked = marked_wire_changed_bitset(&desc, &marks, &every);
+            let wire = frame(&update.value, &marked);
+            assert_eq!(wire, frame(value, &marked), "update {at}: {marks:?}");
+            let mut wire = std::io::Cursor::new(&wire[..]);
+            decode_pv_field_with_bitset(&desc, &marked, 0, &mut wire, ORDER)
+                .unwrap_or_else(|e| panic!("update {at}: {e}"));
+            assert_eq!(wire.position(), wire.get_ref().len() as u64, "update {at}");
+            parts += usize::from(matches!(update.value, PostValue::Owned(_)));
+            kinds.extend(marks);
+        }
+        assert!(ring.try_recv().is_err());
+        assert_eq!(parts, told.len() - 1, "all but the newest were let go of");
+        for kind in [
+            "alarm",
+            "d.display",
+            "in.it.k",
+            "s.timeStamp",
+            "u",
+            "x",
+            "y.value",
+        ] {
+            assert!(kinds.contains(kind), "nothing marked {kind}: {kinds:?}");
         }
     }
 
@@ -1733,7 +1864,8 @@ mod tests {
             }
         }
 
-        let (_db, group, mut ring) = primed_two_members("TA", 4).await;
+        let (_db, group, ring) = primed_two_members("TA", 4).await;
+        let mut ring = ring.whole();
         deliver_log(&group, 0, 2.0).await;
         let first = shared(&ring.try_recv().unwrap());
         deliver_log(&group, 0, 3.0).await;
@@ -1748,6 +1880,86 @@ mod tests {
             (held(&queued, "a"), held(&next, "a")),
             (Some(4.0), Some(5.0))
         );
+    }
+
+    /// The ring of a reader of marked leaves lets go of the group: the event
+    /// writes where it is, and what is queued keeps its marked leaves. An
+    /// update already taken stays as it was, and only for it is the group
+    /// copied.
+    #[epics_base_rs::epics_test]
+    async fn a_queued_update_is_let_go_of_and_a_taken_one_is_not_touched() {
+        let kept = |group: &GroupDelivery| Arc::as_ptr(group.unposted.lock().kept.value());
+
+        let (_db, group, mut ring) = primed_two_members("TG", 4).await;
+        let at = kept(&group);
+        deliver_log(&group, 0, 2.0).await;
+        deliver_log(&group, 1, 3.0).await;
+        assert_eq!(kept(&group), at, "the group was copied for a queued update");
+        let queued = ring.try_recv().unwrap();
+        assert_eq!([held(&queued, "a"), held(&queued, "b")], [Some(2.0), None]);
+        assert_eq!(told_by(queued), [Some(2.0), None]);
+
+        let taken = ring.try_recv().unwrap();
+        deliver_log(&group, 0, 4.0).await;
+        assert_ne!(kept(&group), at, "the group of a taken update was written");
+        let next = ring.try_recv().unwrap();
+        for (update, a, marked) in [
+            (taken, 2.0, [None, Some(3.0)]),
+            (next, 4.0, [Some(4.0), None]),
+        ] {
+            assert!(matches!(update.value, PostValue::Shared(_)));
+            assert_eq!(
+                [held(&update, "a"), held(&update, "b")],
+                [Some(a), Some(3.0)]
+            );
+            assert_eq!(told_by(update), marked);
+        }
+    }
+
+    /// `poll` hands on the whole group, however many updates are queued.
+    #[epics_base_rs::epics_test]
+    async fn poll_hands_on_the_whole_group_with_more_updates_queued() {
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let db = Arc::new(PvDatabase::new());
+        for rec in ["PW:a", "PW:b"] {
+            db.add_record(rec, Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+        }
+        let cfg = r#"{ "PW:G": {
+            "a": {"+channel": "PW:a.VAL", "+type": "plain"},
+            "b": {"+channel": "PW:b.VAL", "+type": "plain"}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let mut mon = GroupMonitor::new(db.clone(), def).with_pump(GroupPump::new());
+        mon.start().await.expect("start");
+        db.events_delivered().await;
+        for (rec, v) in [
+            ("PW:a", 2.0),
+            ("PW:b", 3.0),
+            ("PW:a", 4.0),
+            ("PW:b", 5.0),
+            ("PW:a", 6.0),
+        ] {
+            db.put_record_field_from_ca(rec, "VAL", EpicsValue::Double(v))
+                .await
+                .unwrap();
+            db.events_delivered().await;
+        }
+        for whole in [[2.0, 3.0], [4.0, 3.0], [4.0, 5.0], [6.0, 5.0]] {
+            let polled =
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, mon.poll())
+                    .await
+                    .expect("an update")
+                    .expect("the monitor runs");
+            for (member, v) in ["a", "b"].into_iter().zip(whole) {
+                let member = polled.value.get_field(member);
+                let v = PvField::Scalar(ScalarValue::Double(v));
+                assert_eq!(member, Some(&v), "of {whole:?}");
+            }
+        }
+        mon.stop().await;
     }
 
     /// A member another one triggers is read from its record at that event and
@@ -1916,6 +2128,88 @@ mod tests {
         assert_eq!(held(&update, "x[0].v"), Some(1.0));
         assert_eq!(held(&update, "x[1].v"), Some(5.0));
         assert_eq!(update.marked.unwrap().into_vec(), ["x"]);
+    }
+
+    /// An array is marked and kept once, however many of its elements an event
+    /// writes, and a member is not taken for one whose name begins alike.
+    #[epics_base_rs::epics_test]
+    async fn members_in_one_array_mark_it_once() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("TO:a", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let of = |name: &str| format!(r#""{name}": {{"+channel": "TO:a.VAL", "+type": "plain"}}"#);
+        let mut members = vec![
+            of("member1"),
+            of("member10"),
+            r#""x[1]": {"+channel": "TO:a.VAL", "+type": "meta"}"#.into(),
+            r#""x[10].v": {"+channel": "TO:a.VAL", "+type": "plain",
+                "+trigger": "member1,member10,x[1],x[1].v,x[2].v,x[10].v"}"#
+                .into(),
+        ];
+        members.extend((0..10).map(|n| of(&format!("x[{n}].v"))));
+        members.extend((0..120).map(|n| of(&format!("other{n}"))));
+        let cfg = format!(r#"{{ "TO:G": {{ {} }} }}"#, members.join(", "));
+        let (group, mut ring) = delivery(&db, &cfg, 4).await;
+        let mut channels = group.def.channels.iter();
+        let tenth = channels.position(|m| m.def.field_name == "x[10].v");
+        for idx in 0..group.def.channels.len() {
+            deliver_property(&group, idx).await;
+        }
+        prime(&group, &mut ring).await;
+        while ring.try_recv().is_ok() {}
+        for n in [5.0, 6.0] {
+            set_value(&db, "TO:a", 10.0 * n);
+            deliver_log(&group, tenth.unwrap(), n).await;
+        }
+        for (n, alone) in [(5.0, true), (6.0, false)] {
+            let update = ring.try_recv().unwrap();
+            assert_eq!(matches!(update.value, PostValue::Owned(_)), alone);
+            assert_eq!(held(&update, "x[10].v"), Some(n));
+            for name in ["member1", "member10", "x[1].v", "x[2].v"] {
+                assert_eq!(held(&update, name), Some(10.0 * n), "{name}");
+            }
+            assert_eq!(held(&update, "x[3].v"), Some(1.0));
+            assert_eq!(held(&update, "other0"), (!alone).then_some(1.0));
+            assert_eq!(
+                update.marked.unwrap().into_vec(),
+                ["member1", "member10", "x"]
+            );
+        }
+    }
+
+    /// A queued update is let go of only where a copy of what it marks costs
+    /// less than one of the whole group: six each for four plain members,
+    /// against one each for the group, its members and the four of `record`.
+    #[epics_base_rs::epics_test]
+    async fn an_update_that_marks_much_of_its_group_stays_whole() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("TM:a", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        for (members, alone) in [(22, false), (23, true)] {
+            let member = |n| {
+                let on = if n == 0 { "m0,m1,m2,m3" } else { "" };
+                format!(
+                    r#""m{n}": {{"+channel": "TM:a.VAL", "+type": "plain", "+trigger": "{on}"}}"#
+                )
+            };
+            let members: Vec<_> = (0..members).map(member).collect();
+            let cfg = format!(r#"{{ "TM:G": {{ {} }} }}"#, members.join(", "));
+            let (group, mut ring) = delivery(&db, &cfg, 4).await;
+            set_value(&db, "TM:a", 1.0);
+            prime(&group, &mut ring).await;
+            for n in [5.0, 6.0] {
+                set_value(&db, "TM:a", 10.0 * n);
+                deliver_log(&group, 0, n).await;
+            }
+            let first = ring.try_recv().unwrap();
+            assert_eq!(matches!(first.value, PostValue::Owned(_)), alone);
+            let m = |n: usize| held(&first, &format!("m{n}"));
+            assert_eq!([m(0), m(1), m(3)], [Some(5.0), Some(50.0), Some(50.0)]);
+            assert_eq!(m(4), (!alone).then_some(1.0));
+            assert_eq!(held(&ring.try_recv().unwrap(), "m3"), Some(60.0));
+        }
     }
 
     /// Until every member has delivered, the marks of the others' posts wait

@@ -241,6 +241,7 @@ async fn open_monitor(
     checked: epics_pva_rs::server_native::source::AccessChecked,
     ctx: epics_pva_rs::server_native::source::ChannelContext,
     opts: epics_pva_rs::server_native::MonitorOptions,
+    marked_only: bool,
 ) -> Option<(Arc<super::group::GroupChannel>, super::group::GroupMonitor)> {
     if !checked.allows_read() {
         return None;
@@ -259,7 +260,8 @@ async fn open_monitor(
         .create_monitor()
         .await
         .ok()?
-        .with_queue_size(opts.queue_size);
+        .with_queue_size(opts.queue_size)
+        .marked_only(marked_only);
     if let Err(e) = monitor.start().await {
         // servermon.cpp:598, logging what `onSubscribe` threw.
         if matches!(e, crate::error::BridgeError::SubscriptionFailed) {
@@ -664,6 +666,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                 checked,
                 ctx,
                 epics_pva_rs::server_native::MonitorOptions::default(),
+                false,
             )
             .await?;
             let (tx, rx) = mpsc::channel::<PvField>(64);
@@ -714,7 +717,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let reactor = self.reactor.clone();
         let cache = self.channel_cache.clone();
         async move {
-            let (_, monitor) = open_monitor(provider, cache, checked, ctx, opts).await?;
+            let (_, monitor) = open_monitor(provider, cache, checked, ctx, opts, false).await?;
             Some(spawn_db_monitor_updates(&reactor, monitor).into())
         }
     }
@@ -741,8 +744,11 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let provider_seed = self.provider.clone();
         let cache = self.channel_cache.clone();
         async move {
+            // A filter judges by leaves that no post marks.
+            let marked_only = !opts.server_filter;
+            let (check, of) = (checked.clone(), ctx.clone());
             let Some((group, mut monitor)) =
-                open_monitor(provider, cache, checked.clone(), ctx.clone(), opts).await
+                open_monitor(provider, cache, check, of, opts, marked_only).await
             else {
                 return Ok(None);
             };
@@ -3127,6 +3133,152 @@ mod tests {
             let read = store.read_flat_checked(checked, ctx()).await;
             assert!(matches!(read, Some(FlatRead::Tree(_))));
             assert_eq!(COMPOSED.get() - composed, 1, "renamed: {renamed}");
+        }
+    }
+
+    /// A group of two plain members in the records `{prefix}:a` and
+    /// `{prefix}:b`, and what opens a monitor on it.
+    async fn two_member_group(
+        prefix: &str,
+    ) -> (
+        Arc<epics_base_rs::server::database::PvDatabase>,
+        QsrvPvStore,
+        epics_pva_rs::server_native::source::AccessChecked,
+        epics_pva_rs::server_native::source::ChannelContext,
+    ) {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_pva_rs::server_native::source::{AccessGate, ChannelContext};
+
+        let db = Arc::new(PvDatabase::new());
+        for rec in ["a", "b"] {
+            db.add_record(format!("{prefix}:{rec}"), Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+        }
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        provider
+            .load_group_config(&format!(
+                r#"{{"{prefix}:G": {{
+                    "a": {{"+channel": "{prefix}:a.VAL", "+type": "plain"}},
+                    "b": {{"+channel": "{prefix}:b.VAL", "+type": "plain"}}
+                }}}}"#
+            ))
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 1);
+        let store = QsrvPvStore::new(crate::test_reactor(), provider);
+        let checked = AccessGate::open()
+            .check(
+                format!("{prefix}:G").as_str(),
+                "127.0.0.1",
+                "anonymous",
+                "anonymous",
+                "",
+            )
+            .await;
+        let ctx = ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+                account: "anonymous".into(),
+                method: "anonymous".into(),
+                host: "127.0.0.1".into(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        (db, store, checked, ctx)
+    }
+
+    fn members(value: &PvField) -> [Option<f64>; 2] {
+        let PvField::Structure(value) = value else {
+            panic!("a group's value is a structure");
+        };
+        ["a", "b"].map(|m| match value.get_field(m) {
+            Some(PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(v))) => Some(*v),
+            None => None,
+            other => panic!("{m} is {other:?}"),
+        })
+    }
+
+    /// A subscriber to bare values is told no marks, so each is the whole
+    /// group.
+    #[epics_base_rs::epics_test]
+    async fn a_subscriber_to_bare_values_gets_the_whole_group() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::server_native::ChannelSource;
+
+        let (db, store, checked, ctx) = two_member_group("BV").await;
+        let mut values = store.subscribe_checked(checked, ctx).await.expect("opens");
+        for n in 1..=200 {
+            for rec in ["BV:a", "BV:b"] {
+                db.put_record_field_from_ca(rec, "VAL", EpicsValue::Double(f64::from(n)))
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut last = [0.0; 2];
+        while last != [200.0; 2] {
+            let value =
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, values.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("nothing after {last:?}"))
+                    .expect("the monitor runs");
+            last =
+                members(&value).map(|v| v.unwrap_or_else(|| panic!("after {last:?}: {value:?}")));
+        }
+    }
+
+    /// The server reads the marked leaves of an update alone, but for a filter,
+    /// which judges by others.
+    #[epics_base_rs::epics_test]
+    async fn an_update_queued_for_a_filter_is_the_whole_group() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::server_native::ChannelSource;
+
+        for server_filter in [false, true] {
+            let (db, store, checked, ctx) = two_member_group("FW").await;
+            let opts = epics_pva_rs::server_native::MonitorOptions {
+                server_filter,
+                ..Default::default()
+            };
+            let mut seed = store
+                .subscribe_seeded(checked, ctx, opts)
+                .await
+                .expect("the group is there")
+                .expect("opens");
+            let start = seed.on_start.as_ref().expect("a START gate");
+            start.set_active(true).await;
+            db.events_delivered().await;
+            for (rec, v) in [("FW:a", 1.0), ("FW:b", 2.0), ("FW:a", 3.0)] {
+                db.put_record_field_from_ca(rec, "VAL", EpicsValue::Double(v))
+                    .await
+                    .unwrap();
+                db.events_delivered().await;
+            }
+            let of = |marked: usize, whole: [Option<f64>; 2]| {
+                let mut held = whole;
+                if !server_filter {
+                    held[1 - marked] = None;
+                }
+                held
+            };
+            for want in [
+                [Some(0.0); 2],
+                of(0, [Some(1.0), Some(0.0)]),
+                of(1, [Some(1.0), Some(2.0)]),
+                [Some(3.0), Some(2.0)],
+            ] {
+                let update = epics_base_rs::runtime::task::timeout(
+                    fact_budget::FACT_BUDGET,
+                    seed.updates.recv(),
+                )
+                .await
+                .expect("an update")
+                .expect("the monitor runs");
+                assert_eq!(members(&update.value), want, "filter: {server_filter}");
+            }
         }
     }
 }

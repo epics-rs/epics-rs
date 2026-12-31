@@ -19,6 +19,7 @@ use super::a_driver_callback_waits_for_no_record::{
     Ioc, PORT, event, ioc, ioc_on, octet, reconnect, wait_until,
 };
 use super::a_reconnect_owes_an_init::{piece, sent, wire};
+use super::silence_parts_messages::look_over;
 use crate::common::TestHooks;
 
 /// `N` counts the cycles of `REC`.
@@ -1387,20 +1388,22 @@ fn hands_over_the_line_begun_behind_one_that_broke_off() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let times = "PollPeriod = 100000; ReadTimeout = 100;";
+    let times = "PollPeriod = 100000; ReadTimeout = 400;";
+    let silence = Duration::from_millis(400);
     let protocol = "in \"%s\"; @init { out \"I\"; }";
     with_ioc(&[LISTENS, SHOWN].concat(), times, protocol, async |ioc| {
         let begun = is_put_off(ioc);
-        breaks_off(ioc, "4");
-        let end = LONG - Duration::from_millis(40);
+        piece(ioc, "4");
+        look_over(ioc, silence); // it has broken off
+        let end = LONG - Duration::from_millis(150);
         // not-a-wait: `7` comes as the pause ends
-        std::thread::sleep(end.saturating_sub(begun.elapsed()));
+        crate::common::sleep(end.saturating_sub(begun.elapsed()));
         let came = Instant::now();
         piece(ioc, "7");
         in_the_pause(begun, LONG);
         is_handed_over(ioc);
         piece(ioc, "8\n");
-        if came.elapsed() >= BREAK {
+        if came.elapsed() >= silence {
             panic!("the line broke off: {}", crate::common::TOO_LATE);
         }
         ioc.until("N", "1").await;

@@ -418,10 +418,15 @@ fn a_connection_lost_before_the_init() {
             port.submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
                 .unwrap();
         });
-        shows(ioc, "2", "2").await;
+        ioc.until("REC", "2").await;
+        ioc.until("REC.SEVR", "0").await;
         sent(ioc, "I");
         asks(ioc, [RequestOp::Connect]);
         sent(ioc, "I I");
+        // an `@init` that starts before the record is told of the loss is
+        // refused, which has a cycle of its own
+        let cycles = ioc.get("N");
+        assert!(["2", "3"].contains(&cycles.as_str()), "{cycles} cycles");
     });
 }
 

@@ -374,27 +374,17 @@ fn is_sent_behind_a_run_that_only_waits() {
 fn goes_before(records: &str, protocol: &str, init: &str, sends: &str, asks: fn(&Ioc, &str)) {
     let protocol = format!("{protocol} @init {{ out \"{init}\"; }}");
     with_ioc(records, SELDOM, &protocol, async |ioc| {
-        let mut all = init.to_string();
-        for cycles in 1..=20 {
-            sent(ioc, &all);
-            ioc.driver(reconnect);
-            all += &format!(" {init}");
-            sent(ioc, &all);
-            let begun = Instant::now();
-            ioc.driver(reconnect);
-            all += &format!(" {init}");
-            asks(ioc, &all);
-            all += sends;
-            sent(ioc, &all);
-            let took = begun.elapsed();
-            ioc.until("N", &cycles.to_string()).await;
-            assert_eq!(ioc.get("REC"), "5");
-            // a loaded host may stand still for longer, but not each time
-            if took < LONG / 2 {
-                return;
-            }
-        }
-        panic!("held for {LONG:?} each time");
+        sent(ioc, init);
+        let put_off = Instant::now();
+        ioc.driver(reconnect);
+        sent(ioc, &[init; 2].join(" "));
+        ioc.driver(reconnect);
+        let all = [init; 3].join(" ");
+        asks(ioc, &all);
+        sent(ioc, &(all + sends));
+        in_the_pause(put_off, LONG);
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC"), "5");
     });
 }
 
@@ -446,13 +436,8 @@ fn goes_before_the_run_of_a_scan_change() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    goes_before(LISTENS, "in \"%s\";", "Q5", "", |ioc, _| {
-        if ioc.get("REC.SCAN") == "Passive" {
-            ioc.put("REC", "PROC", "1");
-        } else {
-            ioc.db_put("REC", "SCAN", "Passive");
-        }
-    });
+    let scan = |ioc: &Ioc, _: &str| ioc.db_put("REC", "SCAN", "Passive");
+    goes_before(LISTENS, "in \"%s\";", "Q5", "", scan);
 }
 
 /// The event came on the connection whose `@init` is held.

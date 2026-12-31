@@ -22,7 +22,7 @@ use epics_base_rs::types::{DbFieldType, RecordName};
 use epics_pva_rs::pvdata::flat::{FlatType, FlatValue};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, VariantValue};
 use epics_pva_rs::server_native::source::RemoteLog;
-use epics_pva_rs::server_native::{MonitorRing, MonitorUpdate};
+use epics_pva_rs::server_native::{MonitorOutbox, MonitorRing, MonitorUpdate};
 
 use super::channel::MemberChannel;
 use super::group_config::{GroupMember, GroupPvDef};
@@ -721,9 +721,78 @@ fn brings_metadata(change: DbeMask) -> bool {
     change.intersects(DbeMask::PROPERTY)
 }
 
+/// What an event marks, and what it costs to copy that alone.
+#[derive(Default)]
+pub(crate) struct EventMarks {
+    pub(crate) paths: Vec<String>,
+    cost: usize,
+}
+
+/// What copies of a group's value cost, in members copied, as it was when a
+/// member was last read for the first time.
+struct CopyCosts {
+    whole: usize,
+    members: Vec<MarkCost>,
+}
+
+/// Of one member of the group.
+struct MarkCost {
+    /// Of the leaves its value and alarm events mark.
+    value: usize,
+    /// Of those its property events mark.
+    property: usize,
+    /// It is in an array, which it marks whole.
+    in_array: bool,
+}
+
+impl CopyCosts {
+    /// What a path costs beside the members it marks. Measured: 19 of 100
+    /// plain members, spread over the group, cost more alone than the whole
+    /// value, 15 cost less.
+    const PATH: usize = 5;
+
+    fn of(
+        root: &mut PvStructure,
+        channels: &[MemberChannel],
+        support: &[Option<PropertySupport>],
+    ) -> Self {
+        let mut of = |(m, props): (&MemberChannel, &Option<PropertySupport>)| {
+            let (name, props) = (&m.def.field_name, props.unwrap_or(PropertySupport::NONE));
+            let mut cost = |change| {
+                let paths = pvif::change_leaf_paths(name, m.def.mapping, change, props);
+                let leaf = |path: &String| leaf_mut(root, path).map_or(0, |leaf| members_in(leaf));
+                paths.iter().map(leaf).map(|n| Self::PATH + n).sum()
+            };
+            MarkCost {
+                value: cost(DbeMask::VALUE | DbeMask::LOG | DbeMask::ALARM),
+                property: cost(DbeMask::PROPERTY),
+                in_array: pvif::enclosing_array_field(name).is_some(),
+            }
+        };
+        Self {
+            members: channels.iter().zip(support).map(&mut of).collect(),
+            whole: 1 + root
+                .fields
+                .iter()
+                .map(|(_, m)| members_in(m))
+                .sum::<usize>(),
+        }
+    }
+}
+
+/// How many members a copy of `value` copies, itself among them.
+fn members_in(value: &PvField) -> usize {
+    let of = |s: &PvStructure| s.fields.iter().map(|(_, m)| members_in(m)).sum::<usize>();
+    1 + match value {
+        PvField::Structure(s) => of(s),
+        PvField::StructureArray(elements) => elements.iter().flatten().map(of).sum(),
+        _ => 0,
+    }
+}
+
 /// Assign at `at` in `pv` the leaves `change` brings out of `read`, the whole
 /// value of member `def`, and no other, pvxs `IOCSource::get`, and add their
-/// paths in the group to `marks`.
+/// paths in the group to `marks`, `None` where those are in it.
 fn assign_member(
     pv: &mut PvStructure,
     def: &GroupMember,
@@ -731,16 +800,16 @@ fn assign_member(
     read: PvField,
     change: DbeMask,
     props: PropertySupport,
-    marks: &mut Vec<String>,
+    marks: Option<&mut Vec<String>>,
 ) {
-    let paths = pvif::change_leaf_paths(&def.field_name, def.mapping, change, props);
+    let mut by_index = false;
     match read {
         PvField::Structure(mut read)
             if matches!(def.mapping, FieldMapping::Scalar | FieldMapping::Meta) =>
         {
             let is_enum = pvif::value_node_is_enum(&read, "");
             // A mark inside an array is the array's own, which may be named `value`.
-            let by_index = is_enum && pvif::enclosing_array_field(&def.field_name).is_none();
+            by_index = is_enum && pvif::enclosing_array_field(&def.field_name).is_none();
             let node = node_at(pv, at);
             for leaf in pvif::change_leaves(def.mapping, change, props) {
                 let leaf = match leaf {
@@ -753,18 +822,22 @@ fn assign_member(
                     (None, _) => {}
                 }
             }
-            marks.extend(paths.into_iter().map(|path| {
-                match by_index && (path == "value" || path.ends_with(".value")) {
-                    true => path + ".index",
-                    false => path,
-                }
-            }));
         }
-        read => {
-            place_member(pv, def, at, read);
-            marks.extend(paths);
-        }
+        read => place_member(pv, def, at, read),
     }
+    let Some(marks) = marks else { return };
+    let paths = pvif::change_leaf_paths(&def.field_name, def.mapping, change, props);
+    if !by_index {
+        return marks.extend(paths);
+    }
+    marks.extend(
+        paths
+            .into_iter()
+            .map(|path| match path == "value" || path.ends_with(".value") {
+                true => path + ".index",
+                false => path,
+            }),
+    );
 }
 
 /// Which members of a group put the same nodes, by [`GroupPvDef::channels`].
@@ -843,9 +916,13 @@ fn overlap(
 /// [`Self::take`] changes it. A member that shares no node is filled in place,
 /// which comes to the same.
 pub(crate) struct KeptValue {
-    /// Shared with the posts still queued: an event writes into a copy while
-    /// one of them holds it.
+    /// Shared with the post before: an event has the ring let go of it, and
+    /// writes into a copy only while the reader holds that post or the ring
+    /// keeps it whole.
     value: Arc<PvField>,
+    costs: CopyCosts,
+    /// Whether a copy of what the last post marks costs less than one of all.
+    marks_little: bool,
     /// Per member which metadata its record has, `None` when no read of it has
     /// succeeded or the last one failed: the next that does brings the member
     /// whole.
@@ -868,6 +945,13 @@ impl KeptValue {
         self.support[idx]
     }
 
+    /// The value for the update that `marks` are of.
+    pub(crate) fn share(&mut self, marks: &EventMarks) -> Arc<PvField> {
+        // The bytes of such a copy are counted, at an eighth of what it costs.
+        self.marks_little = marks.cost + marks.cost / 8 < self.costs.whole;
+        self.value.clone()
+    }
+
     /// A read of member `idx` failed; what it was to bring is not to be lost.
     pub(crate) fn missed(&mut self, idx: usize) {
         self.support[idx] = None;
@@ -875,16 +959,21 @@ impl KeptValue {
 
     /// Take what an event of `change` brings of member `idx` out of `read`, the
     /// member's whole value, and add the paths of those leaves to `marks`.
+    /// `updates` holds the posts of this value.
     pub(crate) fn take(
         &mut self,
+        updates: &MonitorOutbox<MonitorUpdate>,
         group: &GroupChannel,
         idx: usize,
         read: PvField,
         change: DbeMask,
-        marks: &mut Vec<String>,
+        marks: &mut EventMarks,
     ) {
         let member = &group.def.channels[idx];
         let def = &member.def;
+        if self.marks_little && Arc::get_mut(&mut self.value).is_none() {
+            updates.release(&self.value);
+        }
         let PvField::Structure(root) = Arc::make_mut(&mut self.value) else {
             unreachable!("a group's value is a structure");
         };
@@ -897,7 +986,19 @@ impl KeptValue {
             }
         };
         match self.support[idx] {
-            Some(props) => assign_member(pv, def, at, read, change, props, marks),
+            Some(props) => {
+                marks.cost += self.costs.members[idx].value;
+                if change.contains(DbeMask::PROPERTY) {
+                    marks.cost += self.costs.members[idx].property;
+                }
+                // An event takes its members by name, so those inside one
+                // array, each of which marks it whole, follow each other.
+                let array = || pvif::enclosing_array_field(&def.field_name);
+                let marked = self.costs.members[idx].in_array
+                    && marks.paths.last().is_some_and(|mark| array() == Some(mark));
+                let marks = (!marked).then_some(&mut marks.paths);
+                assign_member(pv, def, at, read, change, props, marks);
+            }
             None => place_member(pv, def, at, read),
         }
         if let Some(members) = shared {
@@ -908,7 +1009,11 @@ impl KeptValue {
             self.support[idx] = Some(props);
             let paths =
                 pvif::read_leaf_paths(&def.field_name, def.mapping, member.is_value_field(), props);
-            marks.extend(pvif::narrow_enum_value_leaves(paths, root));
+            marks
+                .paths
+                .extend(pvif::narrow_enum_value_leaves(paths, root));
+            self.costs = CopyCosts::of(root, &group.def.channels, &self.support);
+            marks.cost += self.costs.members[idx].value + self.costs.members[idx].property;
         }
     }
 }
@@ -1874,9 +1979,12 @@ impl GroupChannel {
         for (idx, _) in &unread {
             support[*idx] = None;
         }
+        let costs = CopyCosts::of(&mut root, channels, &support);
         let value = Arc::new(PvField::Structure(root));
         let kept = KeptValue {
             value,
+            costs,
+            marks_little: false,
             support,
             own,
         };
@@ -3314,6 +3422,8 @@ pub struct GroupMonitor {
     /// report — never re-derived from the pvRequest, which the server
     /// already read.
     queue_limit: u32,
+    /// Who reads the updates reads only the leaves they mark.
+    marked_only: bool,
 }
 
 /// how a member subscription event maps onto a group
@@ -3345,7 +3455,15 @@ impl GroupMonitor {
             access: super::provider::AccessContext::allow_all(),
             read_right: Arc::default(),
             queue_limit: epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+            marked_only: false,
         }
+    }
+
+    /// The ring goes to a reader that reads no leaf an update does not mark
+    /// ([`Self::take_updates`]); `poll` hands on the whole group.
+    pub(crate) fn marked_only(mut self, marked_only: bool) -> Self {
+        self.marked_only = marked_only;
+        self
     }
 
     /// Share the server-wide group drain. Called by
@@ -3556,7 +3674,10 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // overflow the newest update replaces the tail in place (C monitor
         // latest-value coalescing). Built before the first member attaches,
         // since an entry can reach the drain from then on.
-        let (updates, ring) = MonitorRing::bounded(self.queue_limit.max(1) as usize);
+        let (updates, mut ring) = MonitorRing::bounded(self.queue_limit.max(1) as usize);
+        if !self.marked_only {
+            ring = ring.whole();
+        }
         let delivery = Arc::new(super::group_pump::GroupDelivery::new(
             self.def.clone(),
             group_channel.clone(),

@@ -290,7 +290,7 @@ pub struct MonitorRing<T = PvField> {
 /// alias because that is the only element type a `SharedPV` ever queues.
 pub type MonitorInbox = MonitorRing<PvField>;
 
-/// How a full ring folds a newer element into its tail — pvxs
+/// How a full ring folds an element into the one before it — pvxs
 /// `servermon.cpp:283-286` `queue.back().assign(val)`.
 ///
 /// The rule belongs to the element type, not to the ring: a whole value
@@ -298,8 +298,16 @@ pub type MonitorInbox = MonitorRing<PvField>;
 /// has to keep the tail's marks, or the leaves only the squashed-away
 /// update changed reach the client as "unchanged" and go stale there.
 pub trait SquashTail {
-    /// Fold `newer` into `self`, the ring's tail.
+    /// Fold `newer` into `self`, the element before it.
     fn squash(&mut self, newer: Self);
+
+    /// Whether [`Self::squash`] of `newer`, the next element, loses a value of
+    /// `self`. Two that share no leaf are joined in a full ring before a value
+    /// is written over. The default folds every post into the tail, as pvxs.
+    fn shares_leaf(&self, newer: &Self) -> bool {
+        let _ = newer;
+        true
+    }
 
     /// pvxs's null `Value`, the end of the stream: appended even to a full
     /// ring (`servermon.cpp:273`, `|| !val`), so it never replaces the
@@ -355,6 +363,14 @@ impl<T> MonitorRing<T> {
         self
     }
 
+    /// This ring for a reader to whom all of an element counts, marked or not:
+    /// none is cut down to its marked leaves, and a full ring folds into its
+    /// tail without joining two before it.
+    pub fn whole(self) -> Self {
+        self.shared.inner.lock().items.keep_whole();
+        self
+    }
+
     /// Count this queue's depth and squashes into the op's `stat` from now on.
     pub(crate) fn report_into(&self, stat: &Arc<super::peers::MonitorStat>) {
         let _ = self.shared.stat.set(Arc::clone(stat));
@@ -402,7 +418,7 @@ impl<T: SquashTail> MonitorRing<T> {
         let mut inner = self.shared.inner.lock();
         let opened = budget.replies.latest();
         let held = inner.items.take().map(|(value, _)| (value, opened));
-        inner.items = UpdateQueue::new(Some(Arc::clone(budget)));
+        inner.items.charge_to(Arc::clone(budget));
         inner.opened = opened;
         self.requeue(&mut inner, held);
     }
@@ -519,6 +535,13 @@ impl<T> MonitorOutbox<T> {
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.shared.inner.lock().items.len()
+    }
+}
+
+impl<T: SquashTail> MonitorOutbox<T> {
+    /// [`UpdateQueue::change_last`] on this ring.
+    pub(crate) fn change_last(&self, change: impl FnOnce(&mut T) -> bool) {
+        self.shared.inner.lock().items.change_last(change);
     }
 }
 

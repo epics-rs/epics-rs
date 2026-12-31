@@ -20,9 +20,9 @@ use crate::pvdata::encode::{changed_bitset_paths, marked_changed_bitset};
 use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{
     FieldDesc, NoConvert, PvField, PvStructure, Renumber, RpcReply, ScalarValue, convert,
-    copy_marked, copy_marked_paths,
+    copy_marked, copy_marked_paths, marked_paths_alone,
 };
-use crate::server_native::shared_pv::SealQueue;
+use crate::server_native::shared_pv::{MonitorOutbox, SealQueue};
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 pub use epics_base_rs::server::database::ProcessMode;
 
@@ -2209,7 +2209,12 @@ pub trait ChannelSource: Send + Sync + 'static {
 /// assigned-not-changed).
 #[derive(Debug, Clone)]
 pub struct MonitorUpdate {
-    /// The full snapshot value for this event.
+    /// The value of this event. It is defined at the leaves `marked` names,
+    /// and everywhere where `marked` is `None` or the monitor asked for a
+    /// [server filter](MonitorOptions::server_filter): a member outside may
+    /// be missing or of another moment. Who needs the whole keeps the first
+    /// update, which is complete, and lays the marked leaves of each that
+    /// follows over it.
     pub value: PostValue,
     /// Explicit changed fields, or `None` to let the server derive the
     /// changed-bitset.
@@ -2265,8 +2270,9 @@ pub struct MonitorUpdate {
 
 /// A post's value: handed over by its producer, or shared with a source that
 /// keeps pvxs's per-subscription `currentValue` (`singlesource.cpp:54-67`)
-/// and fills it in place. A queued `Shared` post pins its slot, so the source
-/// never overwrites a value the queue still holds.
+/// and fills it in place. A `Shared` value is never changed: the source writes
+/// into a copy while anyone holds it. To need none for what is only queued, it
+/// has the queue let go of it first ([`MonitorOutbox::release`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PostValue {
     Owned(PvField),
@@ -2430,6 +2436,37 @@ impl Marks {
         (both, all)
     }
 
+    /// Whether a leaf is marked in both. A mark covers all that lies under
+    /// it, and the root bit counts as every leaf.
+    fn share_leaf(&self, newer: &Self) -> bool {
+        fn below(desc: &FieldDesc, bit: usize, a: &BitSet, b: &BitSet) -> bool {
+            let all = bit..bit + desc.total_bits();
+            if !a.any_in(all.clone()) || !b.any_in(all) {
+                return false;
+            }
+            let FieldDesc::Structure { fields, .. } = desc else {
+                return true;
+            };
+            let mut child = bit + 1;
+            a.get(bit)
+                || b.get(bit)
+                || fields.iter().any(|(_, desc)| {
+                    child += desc.total_bits();
+                    below(desc, child - desc.total_bits(), a, b)
+                })
+        }
+        if let Some(desc) = self.common_type(newer) {
+            return below(desc, 0, &self.bits_in(desc), &newer.bits_in(desc));
+        }
+        let under = |path: &str, of: &str| {
+            path.strip_prefix(of)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        };
+        let newer = newer.paths().unwrap_or_default();
+        let mut older = self.paths().unwrap_or_default().iter();
+        older.any(|a| newer.iter().any(|b| under(a, b) || under(b, a)))
+    }
+
     /// Copy the marked leaves of `newer`, and no other, into `value`, pvxs
     /// `Value::assign`. A value without members is one leaf.
     fn assign(&self, newer: &PvField, value: &mut PvField) {
@@ -2447,6 +2484,13 @@ impl Marks {
             Self::Owned(paths) => copy_marked_paths(paths, newer, value),
             Self::Shared(paths) => copy_marked_paths(paths, newer, value),
         }
+    }
+
+    /// The marked leaves of `value` and no other, `None` where these marks do
+    /// not tell them: bits, whose type may repeat a name, so that a member is
+    /// known by those before it, or a path [`marked_paths_alone`] refuses.
+    fn alone(&self, value: &PvField) -> Option<PvField> {
+        marked_paths_alone(self.paths()?, value)
     }
 }
 
@@ -2538,6 +2582,37 @@ fn union_paths(into: &mut Vec<String>, from: &[String]) {
     }
 }
 
+impl MonitorOutbox<MonitorUpdate> {
+    /// The source is about to write into `value`: if the update queued last
+    /// still shares it, that update keeps a copy of its marked leaves instead.
+    /// It stays as it is where all of it may be read: with no marks, and in a
+    /// [`MonitorRing::whole`] ring. Worth it where the marks are little of the
+    /// value, which the source would copy whole otherwise.
+    ///
+    /// [`MonitorRing::whole`]: super::shared_pv::MonitorRing::whole
+    pub fn release(&self, value: &Arc<PvField>) {
+        self.change_last(|last| last.let_go(value));
+    }
+}
+
+impl MonitorUpdate {
+    /// Hold a copy of the marked leaves alone, if this shares `value`; whether
+    /// it did.
+    pub(crate) fn let_go(&mut self, value: &Arc<PvField>) -> bool {
+        let alone = match (&self.value, &self.marked) {
+            (PostValue::Shared(held), Some(marks)) if Arc::ptr_eq(held, value) => {
+                marks.alone(value)
+            }
+            _ => None,
+        };
+        let Some(alone) = alone else {
+            return false;
+        };
+        self.value = alone.into();
+        true
+    }
+}
+
 impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
     /// pvxs `queue.back().assign(val)`: the leaves the newer post marks are
     /// copied into the tail's value, and the changed sets union, because the
@@ -2569,6 +2644,13 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
             _ => self.value = newer.value,
         }
         self.type_changed |= newer.type_changed;
+    }
+
+    fn shares_leaf(&self, newer: &Self) -> bool {
+        match (&self.marked, &newer.marked) {
+            (Some(older), Some(newer)) => older.share_leaf(newer),
+            _ => true,
+        }
     }
 
     fn is_terminal(&self) -> bool {

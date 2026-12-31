@@ -5,6 +5,7 @@
 
 mod a_diagnostic_with_nowhere_to_go_is_dropped;
 mod a_panic_tokio_catches_is_contained;
+mod a_print_waits_for_no_thread;
 mod a_receiver_above_its_sender;
 mod b107_parked_task_is_kept;
 mod b113_catch_inside_a_boundary;

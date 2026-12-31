@@ -203,7 +203,6 @@ pub struct StagedStderr;
 impl std::io::Write for StagedStderr {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if !left_to_the_worker(LogStream::Stderr, buf) {
-            queued_lines_first();
             let _ = raw_stderr().write_all(buf);
         }
         Ok(buf.len())
@@ -241,7 +240,6 @@ pub fn stderr_whole(line: std::fmt::Arguments<'_>) {
     if left_to_the_worker(LogStream::Stderr, bytes) {
         return;
     }
-    queued_lines_first();
     #[expect(
         clippy::disallowed_macros,
         reason = "the one `eprint!` the workspace keeps: its argument is a single staged `&str`"
@@ -577,20 +575,6 @@ fn drop_what_is_buffered() {
 /// Wait for the lines already queued, if any ever was.
 pub(super) fn queued_lines() {
     if let Some(errlog) = ERRLOG.get() {
-        errlog.flush(None);
-    }
-}
-
-/// Wait for the lines already queued before this thread writes to stdout or
-/// stderr itself, so that a command's output follows the lines raised for it.
-/// Only a thread that may block waits.
-pub(crate) fn queued_lines_first() {
-    if !crate::runtime::task::thread_is_ok_to_block() || errlog_lock::held_here() {
-        return;
-    }
-    if let Some(errlog) = ERRLOG.get()
-        && !errlog.queue.lock().is_idle()
-    {
         errlog.flush(None);
     }
 }
@@ -2091,11 +2075,6 @@ impl std::fmt::Write for ArenaText<'_> {
 impl ErrlogQueue {
     fn is_empty(&self) -> bool {
         self.log.pos == 0 && self.lines.lines.is_empty()
-    }
-
-    /// Nothing is queued, and the worker has handed back the arena it drained.
-    fn is_idle(&self) -> bool {
-        self.is_empty() && !self.print.base.is_empty()
     }
 
     /// The whole admission decision, in one place so it can be tested at its

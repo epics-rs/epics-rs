@@ -23,7 +23,9 @@
 
 use epics_base_rs::server::records::longout::LongoutRecord;
 use epics_ca_rs::server::CaServer;
+use fact_budget::FACT_BUDGET;
 use serial_test::serial;
+use std::time::{Duration, Instant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -43,27 +45,39 @@ async fn cainfo_prints_the_resolved_host_name() {
     let tcp_port = server.tcp_port();
     tokio::spawn(async move { server.run().await });
 
-    let out = tokio::task::spawn_blocking(move || {
-        own_process::command(env!("CARGO_BIN_EXE_cainfo-rs"))
-            .arg("-w")
-            .arg(fact_budget::FACT_BUDGET.as_secs().to_string())
-            .args(["TST:INFO", "TST:INFO2"])
-            .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
-            .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
-            .env("EPICS_CA_SERVER_PORT", port.to_string())
-            .output()
-            .expect("spawn cainfo-rs")
-    })
-    .await
-    .expect("cainfo-rs child joined");
+    // It waits 1 s for the name, which the resolver of a loaded machine can
+    // take longer over: only a run that waited so long may show the address.
+    let address = format!("127.0.0.1:{tcp_port}");
+    let asked_from = Instant::now();
+    let (stdout, hosts) = loop {
+        let started = Instant::now();
+        let out = tokio::task::spawn_blocking(move || {
+            own_process::command(env!("CARGO_BIN_EXE_cainfo-rs"))
+                .arg("-w")
+                .arg(FACT_BUDGET.as_secs().to_string())
+                .args(["TST:INFO", "TST:INFO2"])
+                .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
+                .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+                .env("EPICS_CA_SERVER_PORT", port.to_string())
+                .output()
+                .expect("spawn cainfo-rs")
+        })
+        .await
+        .expect("cainfo-rs child joined");
+        let ran = started.elapsed();
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let hosts: Vec<&str> = stdout
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("Host:"))
-        .map(str::trim)
-        .collect();
-    let &[host, other] = hosts.as_slice() else {
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let hosts: Vec<String> = stdout
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("Host:"))
+            .map(|host| host.trim().to_string())
+            .collect();
+        let waited = ran >= Duration::from_secs(1) && asked_from.elapsed() < FACT_BUDGET;
+        if !(waited && hosts.contains(&address)) {
+            break (stdout, hosts);
+        }
+    };
+    let [host, other] = hosts.as_slice() else {
         panic!("not one `Host:` line for each PV: {stdout:?}");
     };
     assert_eq!(host, other, "one circuit, one name");

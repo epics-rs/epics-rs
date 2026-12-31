@@ -1,44 +1,17 @@
 # epics-stream-rs
 
 Rust port of PSI [StreamDevice](https://github.com/paulscherrerinstitute/StreamDevice)
-2.8.26 (at 562dd5a). An IOC built on it loads the same `.proto` files and
-`DTYP "stream"` records as a C StreamDevice IOC.
-
-> The crate is published on crates.io as `epics-stream-rs` (the bare
-> `stream-rs` name was already taken by an unrelated project), but the
-> Rust library name is `stream_rs`, so consumers write
-> `use stream_rs::...`.
-
-Every `.c`/`.cc` source of `StreamDevice/src` is ported, one module each; the tables
-are in `src/lib.rs` and `src/dev/mod.rs`:
-
-- protocol parser and engine, the `stream` driver and `STREAM_PROTOCOL_PATH`
-  (`StreamProtocol`, `StreamCore`, `StreamBuffer`, `StreamError`,
-  `StreamEpics`);
-- the `asyn` (over `asyn-rs`), `debug` and `dummy` bus interfaces;
-- every converter: the standard ones, Enum, BCD, Raw, RawFloat, Binary,
-  Checksum, MantissaExponent, Timestamp and Regexp;
-- device support for ai, ao, bi, bo, mbbi, mbbo, mbbiDirect, mbboDirect,
-  longin, longout, int64in, int64out, stringin, stringout, lsi, lso,
-  waveform, aai, aao, calcout and scalcout;
-- the iocsh commands `streamReload`, `streamReportRecord`,
-  `streamSetLogfile` and `streamReinit`.
-
-`%/regexp/` runs on `stream_rs::pcre`, PCRE 8.45 ported to Rust, so no C
-library is linked. The vendored C PCRE in
-[`stream-pcre-sys`](../stream-pcre-sys) is only a dev-dependency the tests
-compare the port against.
+2.8.26. An IOC built on it loads the same `.proto` files and `DTYP "stream"`
+records as a C StreamDevice IOC. The library name is `stream_rs`.
 
 ## Use
 
 ```toml
 [dependencies]
-epics-stream-rs = "0.36"
+epics-base-rs = "0.38"
+epics-ca-rs = "0.38"
+epics-stream-rs = "0.38"
 ```
-
-`dev::register_app` brings what C's `streamApp.dbd` does: asyn device
-support and its iocsh commands (`drvAsynIPPortConfigure`, ...), the
-`DTYP "stream"` rows, the bus interfaces and the stream commands.
 
 ```rust
 use epics_base_rs::error::CaResult;
@@ -50,6 +23,8 @@ async fn main() -> CaResult<()> {
     epics_ca_rs::server::run_ca_ioc_app(app.startup_script("st.cmd")).await
 }
 ```
+
+`register_app` also brings asyn device support and its port commands.
 
 ```
 epicsEnvSet("STREAM_PROTOCOL_PATH", "db")
@@ -64,14 +39,29 @@ record(mbbi, "$(dev):sampleTimeM") {
 }
 ```
 
-## Feature flags
+## What is there
 
-None. Every bus interface, converter and record type is always built. C
-drops Regexp from `CONFIG_STREAM` when no PCRE is configured and scalcout
-when calc is absent; here both are always present.
+| | |
+|---|---|
+| Record types | ai, ao, bi, bo, mbbi, mbbo, mbbiDirect, mbboDirect, longin, longout, int64in, int64out, stringin, stringout, lsi, lso, waveform, aai, aao, calcout, scalcout |
+| Commands | `streamReload [record]`, `streamReportRecord [record]`, `streamSetLogfile [file]`, `streamReinit port [addr]` |
+| For `SNAM` of sub and aSub | `streamReload`, `streamReloadSub` |
+| Environment | `STREAM_PROTOCOL_PATH`: directories of the `.proto` files, separated by `:` or `;` |
+
+There are no feature flags. `%/regexp/` needs no C library.
 
 ## Differences from C
 
-- `epics::STREAM_VERSION` is `StreamDevice 2.8.26` with no commit date or hash.
-- On Windows, aao and waveform print an int64 element as 64 bits; C's LLP64
-  `long` truncates it.
+- The iocsh variables `streamDebug`, `streamError` and `streamMsgTimeStamped`
+  do not exist; `var streamDebug 1` is refused.
+- The bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, stand for
+  themselves. Write `\_` for blanks and `\?` for any byte.
+- `@init` runs after every reconnect, also for `I/O Intr` records.
+- A processed or scanned record on a UDP server port goes TIMEOUT when nothing
+  comes within `ReplyTimeout`. Use `SCAN "I/O Intr"` on a port that only listens.
+
+## Links
+
+[API documentation](https://docs.rs/epics-stream-rs),
+[protocol file reference](https://paulscherrerinstitute.github.io/StreamDevice/).
+License: LGPL-3.0-or-later, as StreamDevice.

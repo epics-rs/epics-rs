@@ -9,24 +9,35 @@ registered. Drivers and plugins of your own are built on
 
 ```toml
 [dependencies]
-ad-plugins-rs = { version = "0.38", features = ["pva"] }    # or epics-rs with the feature `ioc`: `epics_rs::ad_plugins`
+ad-plugins-rs = { version = "0.38", features = ["pva"] }
 epics-base-rs = "0.38"
 ```
 
-A detector IOC:
+With CA only it is also in epics-rs, feature `ioc`, as `epics_rs::ad_plugins`.
+
+A detector IOC, here with the simulated detector:
 
 ```rust
 use ad_plugins_rs::ioc::AdIoc;
 
 #[epics_base_rs::epics_main]
 async fn main() -> epics_base_rs::error::CaResult<()> {
-    let ioc = AdIoc::new();
-    // your detector's command here: ioc.register_startup_command(...)
+    let mut ioc = AdIoc::new();
+    // for a detector of your own: ioc.register_startup_command(...)
+    sim_detector::ioc_support::register(&mut ioc);
     ioc.run_from_args_with_pva().await // CA and PVA; run_from_args() for CA only
 }
 ```
 
-Its st.cmd, with [sim-detector](../../examples/sim-detector/) as the detector:
+[sim-detector](../../examples/sim-detector/) is not published, so this program
+runs from a checkout of the repository, where it is `sim-ioc`. The argument is
+the st.cmd:
+
+```bash
+cargo run -p sim-detector --features ioc --bin sim-ioc -- st.cmd
+```
+
+`st.cmd`:
 
 ```
 epicsEnvSet("PREFIX", "SIM1:")

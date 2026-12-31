@@ -15,7 +15,8 @@ cargo nextest run --profile ci --workspace --exclude epics-oracle-rs
 
 The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml)
 (edition 2024) — rustup installs it automatically. No EPICS C installation
-is needed for these commands.
+is needed for these commands. The tests run with
+[cargo-nextest](https://nexte.st): `cargo install --locked cargo-nextest`.
 
 ## Before you push
 
@@ -33,11 +34,11 @@ Warnings are errors. Please fix at the source rather than adding
 
 ## Tests that need a C EPICS installation
 
-The `reference_*` tests compare the port with the C and C++ **sources**.
-They look for the checkouts in `EPICS_BASE`, `EPICS_MODULES` (synApps) and
-`PVXS_HOME`, or beside this repository as `epics-base`, `epics-modules` and
-`pvxs`, and fail without them. A plain `cargo nextest run` includes them;
-`--profile ci` leaves them out.
+The `reference_*` tests compare the port with the C and C++ sources and with
+what their build makes, such as `snc`. They look for the **built** checkouts in
+`EPICS_BASE`, `EPICS_MODULES` (synApps) and `PVXS_HOME`, or beside this
+repository as `epics-base`, `epics-modules` and `pvxs`, and fail without them.
+A plain `cargo nextest run` includes them; `--profile ci` leaves them out.
 
 The interop tests (mostly `interop_*` in `epics-ca-rs` and `interop_pvxs` in
 `epics-pva-rs`) drive the **compiled C tools** (`softIoc`, `caget`, `pvxget`,

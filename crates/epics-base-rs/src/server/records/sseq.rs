@@ -268,6 +268,16 @@ enum SeqPhase {
     End,
 }
 
+/// What C `processNextLink` does past a step (sseqRecord.c:402-450).
+enum Next {
+    /// `process()`, called there: the caller holds the lock already.
+    End,
+    /// A callback, requested with this delay.
+    After(std::time::Duration),
+    /// Nothing: a put-callback goes on.
+    Wait,
+}
+
 /// One in-flight `WAITn` put-callback.
 ///
 /// C `sseqRecord.c` keeps several `dbCaPutLinkCallback`s outstanding at
@@ -788,9 +798,8 @@ impl SseqRecord {
             .any(|f| f.wait == 1 || (f.wait >= 2 && (f.wait - 2) < cur))
     }
 
-    /// C `processNextLink`: the phase that follows the steps before `cursor`,
-    /// and the delay of its pass, `None` when a wake brings it.
-    fn next_step(&mut self, live: &mut Vec<ProcessAction>) -> Option<std::time::Duration> {
+    /// C `processNextLink`: what follows the steps before `cursor`.
+    fn next_step(&mut self, live: &mut Vec<ProcessAction>) -> Next {
         self.prune_done(live);
         let step = (!self.stopping)
             .then(|| self.active.get(self.cursor).copied())
@@ -800,31 +809,31 @@ impl SseqRecord {
             // waits for every outstanding put-callback.
             None if self.in_flight.is_empty() => {
                 self.phase = SeqPhase::End;
-                Some(std::time::Duration::ZERO)
+                Next::End
             }
             // C requests the callback after `DLYn` (`callbackRequestDelayed`)
             // or immediately when `DLYn == 0` (`callbackRequest`).
             Some(step) if !self.barrier_blocks(step) => {
                 self.phase = SeqPhase::Fire;
-                Some(crate::runtime::time::duration_from_secs(
+                Next::After(crate::runtime::time::duration_from_secs(
                     self.steps[step].dly,
                 ))
             }
             _ => {
                 self.phase = SeqPhase::Wait;
                 self.arm_wake();
-                None
+                Next::Wait
             }
         }
     }
 
     /// [`Self::next_step`] from `process()`, which finishes at once.
     fn advance_sequence(&mut self, live: &mut Vec<ProcessAction>) -> ProcessOutcome {
-        let delay = self.next_step(live);
-        if self.phase == SeqPhase::End {
-            return self.finish(live);
+        match self.next_step(live) {
+            Next::End => return self.finish(live),
+            Next::After(delay) => live.push(ProcessAction::ReprocessAfter(delay)),
+            Next::Wait => {}
         }
-        live.extend(delay.map(ProcessAction::ReprocessAfter));
         Self::async_pending()
     }
 
@@ -1795,8 +1804,11 @@ impl Record for SseqRecord {
         }
         self.cursor += 1;
         let mut live = Vec::new();
-        let delay = self.next_step(&mut live);
-        live.extend(delay.map(ProcessAction::ReprocessAfter));
+        match self.next_step(&mut live) {
+            Next::End => live.push(ProcessAction::ProcessNow),
+            Next::After(delay) => live.push(ProcessAction::ReprocessAfter(delay)),
+            Next::Wait => {}
+        }
         live.into()
     }
 

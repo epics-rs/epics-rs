@@ -3,19 +3,16 @@
 //! chain writes into the record decides the next delay and the end.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use epics_base_rs::error::CaResult;
-use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
-use epics_base_rs::runtime::task::{self, CallbackPriority, request_callback};
+use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     LinkDbfType, LinkPutDone, LinkPutOp, LinkRef, LinkSet, LinkShape, PutForms, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record};
 use epics_base_rs::server::records::sseq::SseqRecord;
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::types::EpicsValue;
 
 fn read(db: &PvDatabase, pv: &str) -> f64 {
     db.get_pv(pv).unwrap().to_f64().unwrap()
@@ -265,79 +262,6 @@ async fn a_delay_written_by_the_step_before_is_waited() {
     };
     let between = time("N") - time("T");
     assert!(between >= Duration::from_millis(400), "{between:?}");
-}
-
-/// Its first pass leaves a callback on band Low that lasts until `held` ends.
-struct HoldsTheBand {
-    passes: f64,
-    held: Mutex<Option<mpsc::Receiver<()>>>,
-}
-
-impl Record for HoldsTheBand {
-    fn record_type(&self) -> &'static str {
-        "holds_the_band"
-    }
-    fn process(&mut self) -> CaResult<ProcessOutcome> {
-        self.passes += 1.0;
-        if let Some(held) = self.held.get_mut().unwrap().take() {
-            request_callback(CallbackPriority::Low, move || {
-                let _ = held.recv();
-            })
-            .unwrap();
-        }
-        Ok(ProcessOutcome::complete())
-    }
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        (name == "VAL").then_some(EpicsValue::Double(self.passes))
-    }
-    fn put_field(&mut self, _: &str, _: EpicsValue) -> CaResult<()> {
-        Ok(())
-    }
-    fn declared_fields(&self) -> &'static [FieldDesc] {
-        static VAL: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false)];
-        VAL
-    }
-}
-
-/// `PACT` holds until `asyncFinish`: a `PROC` before it asks for one more
-/// sequence (`dbAccess.c`, `RPRO`), as one during a delay does.
-#[epics_macros_rs::epics_test]
-async fn a_proc_between_the_last_put_and_the_end_runs_the_sequence_again() {
-    // The worker count of the low band is the process's.
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    set_parallel_threads(1, Some(CallbackPriority::Low));
-    let (release, held) = mpsc::channel();
-    let db = IocBuilder::new()
-        .register_record_type("sseq", || Box::new(SseqRecord::default()))
-        .db_string(
-            r#"
-            record(sseq, "Q") { field(DO1, "1") field(LNK1, "T PP") field(FLNK, "ENDED") }
-            record(calc, "ENDED") { field(CALC, "VAL+1") }
-            "#,
-            &HashMap::new(),
-        )
-        .unwrap()
-        .record(
-            "T",
-            HoldsTheBand {
-                passes: 0.0,
-                held: Mutex::new(Some(held)),
-            },
-        )
-        .build()
-        .await
-        .unwrap()
-        .0;
-    let state = || ["Q.BUSY", "Q.RPRO", "ENDED", "T"].map(|pv| read(&db, pv));
-    let proc = || db.put_record_field_from_ca_no_notify("Q", "PROC", EpicsValue::Short(1));
-    proc().await.unwrap();
-    until("the last put", || read(&db, "T") == 1.0).await;
-    proc().await.unwrap();
-    assert_eq!(state(), [1.0, 1.0, 0.0, 1.0]);
-    release.send(()).unwrap();
-    until("the end", || state() == [0.0, 0.0, 2.0, 2.0]).await;
 }
 
 /// Tells its target's type, `Double`, only as it sends.

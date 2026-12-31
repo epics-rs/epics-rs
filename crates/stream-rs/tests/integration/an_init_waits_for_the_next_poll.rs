@@ -846,9 +846,56 @@ fn parts_the_values_that_came_before_it() {
     });
 }
 
+/// Nor in the `wait` of an `@init` put off, whether the connection before that
+/// lived until its own `@init` was over or not.
+fn parts_the_values_before_its_wait(lived: bool) {
+    let protocol = "OutTerminator = LF; ReadTimeout = 100; PollPeriod = 100000; \
+                    p { in \"%s\"; @init { out \"I\"; wait 50; } }";
+    test_block_on(async {
+        let ioc = &ioc(protocol, &format!("{LISTENS}{SHOWN}"), true, |_| {}).await;
+        let listens = || ioc.report("REC", "active command=in ");
+        sent(ioc, "I");
+        wait_until("the I/O Intr run", listens);
+        // as a socket: a line ends at LF, and a read brings what is there
+        asks(ioc, RequestOp::SetInputEos { eos: b"\n".into() });
+        answers(ioc, b"PTIMEOUT\n");
+        let put_off = Instant::now();
+        ioc.driver(reconnect);
+        sent(ioc, "I PTIMEOUT I");
+        if lived {
+            wait_until("the end of the @init", listens);
+        }
+        ioc.driver(reconnect);
+        piece(ioc, "1");
+        std::thread::sleep(Duration::from_millis(300)); // not-a-wait: the silence that ends the value
+        piece(ioc, "2");
+        in_the_pause(put_off, LONG);
+        ioc.until("REC", "2").await;
+        ioc.until("SHOWN", "12").await;
+        sent(ioc, "I PTIMEOUT I I");
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+    });
+}
+
+#[test]
+fn parts_the_values_before_its_wait_behind_a_connection_broken_off() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    parts_the_values_before_its_wait(false);
+}
+
+#[test]
+fn parts_the_values_before_its_wait_behind_a_connection_that_lived() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    parts_the_values_before_its_wait(true);
+}
+
 /// `begun`, a silence and `34` come while the `@init` stands in its `wait`, and
 /// the record shows what of it is `seen` before the next line.
-fn hears_in_its_wait(line: &str, init: &str, begun: &[&'static str], seen: &str) {
+fn hears_in_its_wait(line: &str, init: &str, begun: &[&'static str], seen: &[&str]) {
     let times = "PollPeriod = 100000; ReplyTimeout = 100000; ReadTimeout = 100;";
     let protocol = format!("{line} {times} p {{ in \"%s\"; @init {{ {init} }} }}");
     let ends = if line == LINES {
@@ -879,10 +926,9 @@ fn hears_in_its_wait(line: &str, init: &str, begun: &[&'static str], seen: &str)
         }
         wait_until("the next run", || wire(ioc) == "I I " && stands("in"));
         std::thread::sleep(silence); // not-a-wait: the device's own
-        assert_eq!(ioc.get("REC"), seen);
+        assert_eq!(ioc.get("REC"), *seen.last().unwrap_or(&""));
         piece(ioc, ends[1]);
-        let runs = if seen.is_empty() { 0 } else { begun.len() };
-        ioc.until("N", &(runs + 1).to_string()).await;
+        ioc.until("N", &(seen.len() + 1).to_string()).await;
         assert_eq!(ioc.get("REC"), ends[1].trim_end());
         assert_eq!(ioc.get("REC.SEVR"), "0");
     });
@@ -900,7 +946,7 @@ fn parts_the_lines_that_come_before_its_output() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    hears_in_its_wait(LINES, BEFORE, &["12"], "34");
+    hears_in_its_wait(LINES, BEFORE, &["12"], &["34"]);
 }
 
 #[test]
@@ -908,7 +954,7 @@ fn parts_a_line_begun_in_a_piece_of_its_own() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    hears_in_its_wait(LINES, BEFORE, &["1\n", "2"], "34");
+    hears_in_its_wait(LINES, BEFORE, &["1\n", "2"], &["1", "34"]);
 }
 
 #[test]
@@ -916,7 +962,7 @@ fn joins_the_lines_that_come_behind_its_output() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    hears_in_its_wait(LINES, BEHIND, &["12"], "1234");
+    hears_in_its_wait(LINES, BEHIND, &["12"], &["1234"]);
 }
 
 #[test]
@@ -924,7 +970,7 @@ fn parts_the_lengths_that_come_before_its_output() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    hears_in_its_wait(LENGTHS, BEFORE, &["12"], "");
+    hears_in_its_wait(LENGTHS, BEFORE, &["12"], &[]);
 }
 
 #[test]
@@ -932,16 +978,16 @@ fn joins_the_lengths_that_come_behind_its_output() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    hears_in_its_wait(LENGTHS, BEHIND, &["12"], "1234");
+    hears_in_its_wait(LENGTHS, BEHIND, &["12"], &["1234"]);
 }
 
-/// As in C, where a silence alone ends a value and no `in` is open to it.
+/// As in C: a silence alone ends a value.
 #[test]
-fn joins_the_values_that_come_before_its_output() {
+fn parts_the_values_that_come_before_its_output() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    hears_in_its_wait("OutTerminator = LF;", BEFORE, &["12"], "1234");
+    hears_in_its_wait("OutTerminator = LF;", BEFORE, &["12"], &["12", "34"]);
 }
 
 /// The silence stays in what the `@init`'s own `in` has refused.

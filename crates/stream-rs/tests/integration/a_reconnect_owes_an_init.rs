@@ -3945,7 +3945,12 @@ fn a_line_behind_a_line_begun_and_silence(ends: Ends) {
         piece(ioc, "3\n4");
         silence(ioc);
     };
-    ends_behind_the_output_with(ends, SHORT, "", begun, &["5\n"], &["3", "45"]);
+    // where the port ends the lines a silence alone ends the input
+    let seen: &[&str] = match ends {
+        Ends::OfProtocol => &["3", "45"],
+        Ends::OfPort => &["3", "4", "5"],
+    };
+    ends_behind_the_output_with(ends, SHORT, "", begun, &["5\n"], seen);
 }
 
 /// The rest came at once, but nobody read the port.

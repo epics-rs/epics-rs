@@ -3638,14 +3638,30 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// A silence is over and ends a line cut. In a wait of an `@init` it ends
     /// one begun too, but what the `@init` has not taken may be its answer yet:
     /// that is parted there as it is left to the record. Its `in` ends no line
-    /// begun, with its own read or a look.
+    /// begun, with its own read or a look. Where a silence alone ends the input
+    /// it is a terminator, whatever command but that `in` stands.
     fn silence_ends(&self, paused: bool) {
         let is_timed = || paused || self.is_timed();
         let mut cut = self.cut_over.get();
         cut |= self.timeout_ends_input() && self.cut_line.take().is_some();
         if self.aside.borrow().is_some() {
             if self.timeout_ends_input() {
-                cut |= self.is_all_aside() && self.silence_ends_aside();
+                let all_aside = self.is_all_aside();
+                cut |= all_aside && self.silence_ends_aside();
+                if self.active_command.get() != IN {
+                    let end = || {
+                        self.at_last_input(|| {
+                            if self.has_begun_line() {
+                                self.keep_input(StreamIoStatus::StreamIoTimeout);
+                            }
+                        })
+                    };
+                    if all_aside {
+                        self.at_aside(end);
+                    } else {
+                        end();
+                    }
+                }
             } else if self.active_command.get() != IN {
                 if self.is_all_aside() {
                     if self.at_aside(is_timed) {

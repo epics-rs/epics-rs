@@ -129,8 +129,8 @@ default = ["client"]
 client-core = []
 # `client-core` plus the host-only UDP discovery stack it does not need: the
 # beacon monitor (`client::beacon_monitor`), CA repeater registration
-# (`repeater`), service discovery (`discovery`) and the reverse-DNS peer-name
-# cache (`hostname`). Every one of those is a UDP socket, a `getnameinfo`, or
+# (`repeater`), service discovery (`discovery`) and the reverse-DNS lookup of
+# a server's name (`hostname`). Every one of those is a UDP socket, a `getnameinfo`, or
 # a dependency that does not build for `armv7-rtems-eabihf`; none of them is
 # reachable from a record link.
 client = ["client-core"]

@@ -149,10 +149,10 @@ pub mod copt;
 pub mod discovery;
 pub mod estdlib;
 // Reverse-DNS (`getnameinfo` via `socket2::SockAddr`) for the CA client's
-// peer-name cache. Its only consumer is the client's `peer_display_name` /
-// `peer_resolved_name`, so it follows the `client` feature as well as the
-// target: `client-core` names a peer by its dotted address, which is C's own
-// answer for an address with no PTR record.
+// circuits. Its only consumer is the client (`client::types::HostName`), so it
+// follows the `client` feature as well as the target: `client-core` names a
+// peer by its dotted address, which is C's own answer for an address with no
+// PTR record.
 #[cfg(all(feature = "client", not(epics_embedded_target)))]
 pub mod hostname;
 pub(crate) mod iocinf;

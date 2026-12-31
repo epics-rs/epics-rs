@@ -828,53 +828,38 @@ pub enum ExceptionSite {
     NullFile,
 }
 
-/// The peer's display name — C `tcpiiu::getHostName` (`hostNameCache.cpp`),
-/// which every exception context and `cainfo`'s `Host:` line prints.
-///
-/// One owner for the whole client, so "how a peer is named" has a single
-/// spelling regardless of which half of the crate is compiled. With the
-/// reverse-DNS cache absent (`client-core`, where `hostname` is not built —
-/// `getnameinfo` has no newlib backing) this returns exactly what C returns
-/// for an address with no PTR record: the dotted address with its port
-/// (`ipAddrToA`, `osiSock.c:97-99`). A caller can therefore never tell the two
-/// configurations apart by the *shape* of what it gets back.
 /// The first `max` bytes, as C's fixed buffers and `%.Ns` keep them.
 fn c_prefix(s: &[u8], max: usize) -> &[u8] {
     &s[..s.len().min(max)]
 }
 
-pub(crate) fn peer_display_name(addr: SocketAddr) -> Vec<u8> {
-    #[cfg(feature = "client")]
-    {
-        crate::hostname::cached_name(addr)
-    }
-    #[cfg(not(feature = "client"))]
-    {
-        addr.to_string().into_bytes()
-    }
-}
+#[cfg(feature = "client")]
+pub(crate) use crate::hostname::HostName;
 
-/// The blocking half of [`peer_display_name`] — C `ipAddrToA` proper, which
-/// waits for the resolver instead of reading the cache
-/// (`CaChannel::host_name`, libca `ca_host_name`).
-///
-/// It runs on `hostname::NAME_LOOKUP`, behind any queued cache lookups, so a
-/// dead resolver holds the name thread and not the shared blocking pool.
-pub(crate) async fn peer_resolved_name(addr: SocketAddr) -> Vec<u8> {
-    #[cfg(feature = "client")]
-    {
-        match crate::hostname::NAME_LOOKUP.run(move || crate::hostname::ip_addr_to_a(addr)) {
-            Ok(job) => job.await,
-            // No thread to resolve on, and C's `ipAddrToA` has a well-defined
-            // answer for "no name": the dotted IP. Give that rather than
-            // failing a connected channel.
-            Err(_) => addr.to_string().into_bytes(),
-        }
+/// `client-core` looks no name up (`getnameinfo` has no newlib backing on
+/// RTEMS), so every server is one without a PTR record to it: C prints the
+/// dotted address with its port then (`ipAddrToA`, `osiSock.c:97-99`).
+#[cfg(not(feature = "client"))]
+pub(crate) struct HostName(SocketAddr);
+
+#[cfg(not(feature = "client"))]
+impl HostName {
+    pub(crate) fn look_up(addr: SocketAddr) -> Self {
+        Self(addr)
     }
-    #[cfg(not(feature = "client"))]
-    {
-        addr.to_string().into_bytes()
+
+    #[cfg(test)]
+    pub(crate) fn unasked(addr: SocketAddr) -> Self {
+        Self(addr)
     }
+
+    pub(crate) fn get(&self) -> Vec<u8> {
+        self.0.to_string().into_bytes()
+    }
+
+    pub(crate) async fn answered(&self) {}
+
+    pub(crate) fn withdraw(&self) {}
 }
 
 /// libca `oldChannelNotify::writeException` (`oldChannelNotify.cpp:158-159`) —
@@ -936,15 +921,15 @@ pub(crate) fn server_failure(status: u32, carried: fn(u32) -> CaError) -> CaErro
 /// ..................................................................
 /// ```
 ///
-/// The context is the *resolved* peer name (C `tcpiiu::getHostName`), not
-/// the dotted address, and it is the whole context — this is the plain
+/// The context is the circuit's `host` ([`HostName`], C
+/// `tcpiiu::getHostName`), and it is the whole context — this is the plain
 /// (non-channel) `ca_client_context::exception` overload, so `data_type`
 /// stays `None` and the renderer prints `message` verbatim.
-pub(crate) fn circuit_disconnect_exception(server_addr: SocketAddr) -> CaException {
+pub(crate) fn circuit_disconnect_exception(server_addr: SocketAddr, host: &[u8]) -> CaException {
     CaException {
         kind: CaExceptionKind::ServerError,
         // `char hostNameTmp[64]` (cac.cpp:1239).
-        message: c_prefix(&peer_display_name(server_addr), 63).to_vec(),
+        message: c_prefix(host, 63).to_vec(),
         server_addr: Some(server_addr),
         pv_name: None,
         status: Some(crate::protocol::ECA_DISCONN),
@@ -959,16 +944,16 @@ pub(crate) fn circuit_disconnect_exception(server_addr: SocketAddr) -> CaExcepti
 /// connected channels (C `tcpiiu::unresponsiveCircuitNotify`,
 /// `tcpiiu.cpp:922-926`).
 ///
-/// The context is `getHostName()` — the circuit's *resolved* peer name and
-/// nothing else. The port used to invent a sentence of its own
+/// The context is `getHostName()` — the circuit's [`HostName`] and nothing
+/// else. The port used to invent a sentence of its own
 /// (`"circuit unresponsive: 127.0.0.1:15064 (matches libca ECA_UNRESPTMO)"`),
 /// which is not a string any C tool prints, and dropped the `Source File:`
 /// line that `genLocalExcep` always produces.
-pub(crate) fn unresponsive_circuit_exception(server_addr: SocketAddr) -> CaException {
+pub(crate) fn unresponsive_circuit_exception(server_addr: SocketAddr, host: &[u8]) -> CaException {
     CaException {
         kind: CaExceptionKind::ServerError,
         // `char hostNameTmp[128]` (tcpiiu.cpp:923).
-        message: c_prefix(&peer_display_name(server_addr), 127).to_vec(),
+        message: c_prefix(host, 127).to_vec(),
         server_addr: Some(server_addr),
         pv_name: None,
         status: Some(crate::protocol::ECA_UNRESPTMO),
@@ -1760,6 +1745,8 @@ pub(crate) struct CircuitIo {
     /// How its channels search again once it closes, which its close decides
     /// before that close is sent.
     resume: parking_lot::Mutex<Resume>,
+    /// Its server's name.
+    pub(crate) host: HostName,
 }
 
 /// How a closed circuit's channels search again.
@@ -1923,8 +1910,8 @@ fn never_waits() -> bool {
 
 impl CircuitIo {
     /// A circuit of the client of `lane` to the server a search reply
-    /// carrying `minor` found.
-    pub(crate) fn on_lane(lane: &CallbackLane, minor: u16) -> Arc<Self> {
+    /// carrying `minor` found, whose name is `host`.
+    pub(crate) fn on_lane(lane: &CallbackLane, minor: u16, host: HostName) -> Arc<Self> {
         Arc::new(Self {
             lane: lane.clone(),
             queue: LaneQueue::new(),
@@ -1933,6 +1920,7 @@ impl CircuitIo {
             server_minor: AtomicU16::new(minor),
             send: SendBacklog::new(),
             resume: parking_lot::Mutex::new(Resume::Search),
+            host,
         })
     }
 
@@ -2217,7 +2205,8 @@ impl CircuitIo {
     /// [`Self::on_lane`] an inline lane.
     #[cfg(test)]
     pub(crate) fn with_minor(minor: u16) -> Arc<Self> {
-        Self::on_lane(&CallbackLane::inline(), minor)
+        let host = HostName::unasked(SocketAddr::from(([192, 0, 2, 1], 5064)));
+        Self::on_lane(&CallbackLane::inline(), minor, host)
     }
 
     /// libca `versionRespNotify` (`tcpiiu.cpp:2196-2199`).
@@ -2427,6 +2416,7 @@ impl CircuitIo {
         else {
             return;
         };
+        self.host.withdraw();
         self.send.drop_held(
             self.send
                 .admission
@@ -2701,6 +2691,7 @@ mod default_exception_tests {
                 original_request: cmd,
                 message: b"bad\xff".to_vec(),
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
+                host: b"ioc.lab:5064".to_vec(),
                 data_type: 0,
                 count: 1,
             })
@@ -2709,7 +2700,7 @@ mod default_exception_tests {
         })
         .collect();
         assert_eq!(got[0], b"bad\xff");
-        assert!(got[1].starts_with(b"host=") && got[1].ends_with(b" ctx=bad\xff"));
+        assert_eq!(got[1], b"host=ioc.lab:5064 ctx=bad\xff");
     }
 
     /// C cuts each context by bytes: `%.64s` for the DBLCHNL name and
@@ -2731,6 +2722,7 @@ mod default_exception_tests {
             original_request: crate::protocol::CA_PROTO_SEARCH,
             message: diag.clone(),
             server_addr: "127.0.0.1:5064".parse().unwrap(),
+            host: b"ioc.lab:5064".to_vec(),
             data_type: 0,
             count: 1,
         })
@@ -2751,8 +2743,7 @@ mod default_exception_tests {
     #[test]
     fn an_unresponsive_circuit_renders_c_s_eca_unresptmo_block() {
         let addr: SocketAddr = "127.0.0.1:15064".parse().unwrap();
-        let mut exc = unresponsive_circuit_exception(addr);
-        exc.message = b"localhost:15064".to_vec();
+        let exc = unresponsive_circuit_exception(addr, b"localhost:15064");
         let got = render_default_exception(&exc, "Mon Jul 13 2026 20:57:51.950625115")
             .expect("C prints a block when a circuit stops answering echoes");
         assert_eq!(
@@ -2801,10 +2792,7 @@ mod default_exception_tests {
     #[test]
     fn a_dead_circuit_renders_c_s_eca_disconn_block() {
         let addr: SocketAddr = "127.0.0.1:15064".parse().unwrap();
-        let mut exc = circuit_disconnect_exception(addr);
-        // `cached_name` resolves asynchronously; pin the name the live C run
-        // printed so the test asserts the block, not the resolver.
-        exc.message = b"localhost:15064".to_vec();
+        let exc = circuit_disconnect_exception(addr, b"localhost:15064");
         let got = render_default_exception(&exc, "Mon Jul 13 2026 20:57:51.950625115")
             .expect("C prints a block when a circuit with channels dies");
         assert_eq!(
@@ -4039,9 +4027,9 @@ pub(crate) enum TransportEvent {
     /// short-period anomaly cascade after reconnect. Emitted exactly once
     /// per circuit, before any other event for that circuit.
     ///
-    /// `client` only: its single consumer is the beacon EMA reset, and
-    /// `client-core` has no beacon monitor to reset.
-    #[cfg(feature = "client")]
+    /// Its single consumer is the beacon EMA reset, so a build without a
+    /// beacon monitor has none.
+    #[cfg(ca_beacon_monitor)]
     ServerConnected {
         server_addr: SocketAddr,
     },
@@ -4064,6 +4052,8 @@ pub(crate) struct ServerErrorFrame {
     pub(crate) original_request: u16,
     pub(crate) message: Vec<u8>,
     pub(crate) server_addr: SocketAddr,
+    /// The circuit's [`HostName`].
+    pub(crate) host: Vec<u8>,
     /// DBR type and element count of the echoed request header — libca's
     /// `hdr.m_dataType` / `hdr.m_count`, which the exception block prints.
     pub(crate) data_type: u16,
@@ -4078,6 +4068,7 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
         original_request,
         message,
         server_addr,
+        host,
         data_type,
         count,
     } = err;
@@ -4117,18 +4108,15 @@ pub(crate) fn server_exception(err: ServerErrorFrame) -> Option<CaException> {
     // `ctx="..."`; the request command is carried structurally (op / type /
     // count), not smuggled into the text.
     //
-    // C's host there is `iiu.getHostName` — the circuit's `hostNameCache`,
-    // i.e. the reverse-resolved NAME, the same source `ca_host_name` reads
-    // (W10-B5). This runs on the circuit, so it takes the NON-blocking half
-    // of that cache: a `getnameinfo` here would park the circuit behind one
-    // DNS timeout.
+    // C's host there is `iiu.getHostName`, the source `ca_host_name` reads
+    // (W10-B5).
     let message = if is_channel_exception {
         message
     } else {
         // `char hostName[64]` and `"host=%s ctx=%.400s"`.
         [
             b"host=".as_slice(),
-            c_prefix(&peer_display_name(server_addr), 63),
+            c_prefix(&host, 63),
             b" ctx=",
             c_prefix(&message, 400),
         ]
@@ -4281,13 +4269,27 @@ pub(crate) fn dispatch_server_exception(
 mod peer_name_tests {
     use super::*;
 
-    /// `ca_host_name`'s blocking lookup is a name lookup too: it runs on
-    /// `hostname::NAME_LOOKUP`, not the shared blocking pool.
-    #[epics_macros_rs::epics_test]
-    async fn peer_resolved_name_runs_on_the_name_thread() {
-        let a: SocketAddr = "192.0.2.9:5064".parse().unwrap();
-        assert_eq!(peer_resolved_name(a).await, b"192.0.2.9:5064");
-        assert_eq!(crate::hostname::NAME_LOOKUP.worker_count(), 1);
+    /// C `~hostNameCache` takes the circuit's request back
+    /// (`dnsTransaction.release()`), so a dead resolver is not asked for
+    /// circuits that are gone.
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_closed_circuits_name_is_not_looked_up() {
+        use crate::hostname::{Engine, test_dns::Dns};
+        static DNS: Dns = Dns::new();
+        let engine = Engine::leaked(|addr| DNS.resolve(addr));
+        let circuit = |port| {
+            let addr = SocketAddr::from(([192, 0, 2, 9], port));
+            CircuitIo::on_lane(&CallbackLane::inline(), 13, engine.look_up(addr))
+        };
+        let (_asked, closed, next) = (circuit(1), circuit(2), circuit(3));
+        DNS.asked(1);
+        closed.close(FencePoint::none());
+        DNS.answer("first.lab:1");
+        let asked: Vec<u16> = DNS.asked(2).iter().map(SocketAddr::port).collect();
+        assert_eq!(asked, [1, 3]);
+        assert_eq!(closed.host.get(), b"192.0.2.9:2");
+        assert_eq!(next.host.get(), b"192.0.2.9:3");
     }
 
     /// A channel's report is under way until its callback has run, if only to

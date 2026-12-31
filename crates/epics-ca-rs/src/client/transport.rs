@@ -2451,7 +2451,8 @@ pub(crate) async fn run_transport_manager(
                         let sni = pick_sni(server_addr);
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
-                        let io = CircuitIo::on_lane(&lane, set_up.minor);
+                        let host = super::types::HostName::look_up(server_addr);
+                        let io = CircuitIo::on_lane(&lane, set_up.minor, host);
                         let report = close::Report::new(event_tx.clone(), circuit, io.clone());
                         note_create_queued(&event_tx, &cmd, &io);
                         let queued_io = io.clone();
@@ -2519,7 +2520,7 @@ pub(crate) async fn run_transport_manager(
                         // Emit BEFORE replaying queued commands so the
                         // reset is observed before any subsequent
                         // anomaly classification on this circuit.
-                        #[cfg(feature = "client")]
+                        #[cfg(ca_beacon_monitor)]
                         let _ = event_tx.send(TransportEvent::ServerConnected { server_addr: circuit.0 });
                         for queued_cmd in queued {
                             process_command(queued_cmd, &mut connections, &event_tx);
@@ -4551,6 +4552,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         original_request: echo.cmmd,
                         message: msg,
                         server_addr,
+                        host: io.host.get(),
                         data_type: echo.data_type,
                         count: echo.count,
                     };
@@ -9674,13 +9676,11 @@ mod priority_circuit_tests {
     }
 }
 
-// `feature = "client"`, and stated here rather than inside: every case
-// below reads establishment off `TransportEvent::ServerConnected`, which is a
-// `client`-only variant (`types.rs`) with a `client`-only emit site
-// (`read_loop`) because its one consumer is the beacon EMA reset. Without this
-// in the gate the module referred to a variant that does not exist under
-// `--no-default-features --features client-core`, which is a compile error and
-// not a skipped test.
+// `feature = "client"`, and stated here rather than inside: the tokio cases
+// below read establishment off `TransportEvent::ServerConnected`, which only a
+// build with a beacon monitor has. Without this in the gate the module referred
+// to a variant that does not exist under `--no-default-features --features
+// client-core`, which is a compile error and not a skipped test.
 #[cfg(all(test, feature = "client"))]
 mod circuit_retirement_tests {
     //! The wedge measured on the RTEMS target (topology-B, an 11-minute
@@ -9981,7 +9981,16 @@ mod circuit_retirement_tests {
     }
 
     async fn a_dial_that_panics_at(stage: super::dial_panic::Stage) {
-        let (_listener, addr) = std_listener();
+        let (listener, addr) = std_listener();
+        let dials = match stage {
+            super::dial_panic::Stage::Dial => 1,
+            super::dial_panic::Stage::Pumps => 2,
+        };
+        let (connected, redialed) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let peers: Vec<_> = (0..dials).map(|_| listener.accept().unwrap()).collect();
+            let _ = connected.send(peers);
+        });
         super::dial_panic::plant(addr, stage);
         let start = super::dial_hold::plant(addr, super::dial_hold::At::Start);
         let (cmd_tx, mut event_rx) = spawn_manager();
@@ -10028,15 +10037,9 @@ mod circuit_retirement_tests {
                 }
             };
         }
-        let redialed = loop {
-            match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
-                Ok(Some(TransportEvent::ServerConnected { .. })) => break true,
-                Ok(Some(TransportEvent::DialFailed { server_addr })) => failed.push(server_addr),
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break false,
-            }
-        };
-        assert!(redialed, "the key is free, so the next create dials again");
+        let _peers = timeout(fact_budget::FACT_BUDGET, redialed)
+            .await
+            .expect("the key is free, so the next create dials again");
         assert_eq!(closed.len(), 1, "the panicked dial closes its circuit once");
         assert_eq!(
             closed[0].io().resume(),
@@ -10713,7 +10716,11 @@ mod reply_fence_tests {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let io = CircuitIo::on_lane(thread.lane(), crate::protocol::CA_UKN_MINOR_VERSION);
+        let io = CircuitIo::on_lane(
+            thread.lane(),
+            crate::protocol::CA_UKN_MINOR_VERSION,
+            super::super::types::HostName::unasked("127.0.0.1:5064".parse().unwrap()),
+        );
         let sub = install_for_test(&io, SUBID);
         let (client_io, server_io) = tokio::io::duplex(1024);
         let gate = Arc::new(UnresponsiveGate::new(io.clone()));

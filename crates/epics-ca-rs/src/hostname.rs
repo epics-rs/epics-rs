@@ -11,36 +11,161 @@
 //! Two entry points, because libca has two:
 //!
 //! * [`ip_addr_to_a`] is libcom's `ipAddrToA` (`osiSock.c:92-113`) — a
-//!   synchronous `getnameinfo` that BLOCKS on the resolver. Correct for a
-//!   one-shot tool, which is exactly what C's `ca_host_name` gives a
-//!   connected `cainfo`; must never run on a task that other channels'
-//!   progress depends on, since an IP with no PTR record stalls for the
-//!   resolver's full timeout.
-//! * `cached_name` is libca's `hostNameCache` + the process-wide
-//!   `ipAddrToAsciiEngine` singleton (`hostNameCache.cpp`,
-//!   `ipAddrToAsciiEngine.cpp`) — it NEVER blocks: it answers from the cache,
-//!   and on a miss it answers with the dotted IP and resolves in the
-//!   background so the next caller has the name. libca's own asynchronous
-//!   paths (`cac::defaultExcep` → `tcpiiu::getHostName`) print exactly that:
-//!   the dotted IP until the engine has answered, the name afterwards.
+//!   synchronous `getnameinfo` that BLOCKS on the resolver, for the full
+//!   timeout when no DNS server answers.
+//! * `HostName` is libca's `hostNameCache` (`hostNameCache.cpp`), one per
+//!   circuit — it NEVER blocks: the lookup begins with the circuit, and until
+//!   it has answered the name is the dotted IP. `ca_host_name` and every
+//!   exception block read it (`tcpiiu::getHostName`).
 
-// RTEMS-EXEC-MODEL-ALLOW(1): the flavored test asserts resolution inside a
-// multi-thread tokio runtime. These run and pass in the exec-backend suite
-// on the tokio driver.
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
-use dashmap::{DashMap, DashSet};
+use epics_base_rs::runtime::background::facility::contain;
 use epics_base_rs::runtime::offload::OffloadPool;
 use epics_base_rs::runtime::task::ThreadPriority;
+use parking_lot::Mutex;
+use tokio::sync::watch;
 
-/// libca's `ipAddrToAsciiEngine` thread (`ipToAsciiProxy`,
+static ENGINE: Engine = Engine::new(ip_addr_to_a);
+
+/// libca's `ipAddrToAsciiEngine` (`ipToAsciiProxy`,
 /// `ipAddrToAsciiAsynchronous.cpp:174`, `epicsThreadPriorityLow`): every
-/// reverse lookup in the process, on one worker. A dead resolver holds this
-/// thread and nothing else — not the shared blocking pool that file writes
-/// use.
-pub(crate) static NAME_LOOKUP: OffloadPool =
-    OffloadPool::with_max_workers("ipToAscii", ThreadPriority::Low, 1);
+/// circuit's lookup in the process, in turn on one thread, which is all a
+/// dead resolver holds. The queue is not the pool's own, whose jobs cannot be
+/// taken out again: here nothing waits but one lookup per living circuit.
+pub(crate) struct Engine {
+    thread: OffloadPool,
+    resolve: fn(SocketAddr) -> Vec<u8>,
+    /// The lookups waiting for the job on the thread that takes them, `None`
+    /// while there is no such job.
+    waiting: Mutex<Option<VecDeque<Arc<Lookup>>>>,
+}
+
+struct Lookup {
+    addr: SocketAddr,
+    answer: watch::Sender<Option<Vec<u8>>>,
+}
+
+impl Engine {
+    const fn new(resolve: fn(SocketAddr) -> Vec<u8>) -> Self {
+        Self {
+            thread: OffloadPool::with_max_workers("ipToAscii", ThreadPriority::Low, 1),
+            resolve,
+            waiting: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn look_up(&'static self, addr: SocketAddr) -> HostName {
+        let name = self.unasked(addr);
+        let mut waiting = self.waiting.lock();
+        if waiting.is_none() && self.thread.spawn(move || self.work()).is_err() {
+            name.lookup.settle(None);
+        } else {
+            waiting
+                .get_or_insert_default()
+                .push_back(name.lookup.clone());
+        }
+        drop(waiting);
+        name
+    }
+
+    fn unasked(&'static self, addr: SocketAddr) -> HostName {
+        HostName {
+            engine: self,
+            lookup: Arc::new(Lookup {
+                addr,
+                answer: watch::Sender::new(None),
+            }),
+        }
+    }
+
+    fn work(&self) {
+        loop {
+            let mut waiting = self.waiting.lock();
+            let Some(lookup) = waiting.as_mut().and_then(VecDeque::pop_front) else {
+                *waiting = None;
+                return;
+            };
+            drop(waiting);
+            let (resolve, addr) = (self.resolve, lookup.addr);
+            lookup.settle(contain(move || resolve(addr)).ok());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    pub(crate) fn leaked(resolve: fn(SocketAddr) -> Vec<u8>) -> &'static Self {
+        Box::leak(Box::new(Self::new(resolve)))
+    }
+
+    fn waiting(&self) -> usize {
+        self.waiting.lock().as_ref().map_or(0, VecDeque::len)
+    }
+}
+
+impl Lookup {
+    fn settle(&self, name: Option<Vec<u8>>) {
+        let name = name.unwrap_or_else(|| self.addr.to_string().into_bytes());
+        self.answer.send_replace(Some(name));
+    }
+}
+
+/// The name of one circuit's server, libca's `hostNameCache`: what the lookup
+/// begun with the circuit answered, `<name>:<port>`, and the dotted
+/// `<ip>:<port>` before that and where there is no name. An answer reaches the
+/// circuit that asked and no later one to the same address.
+pub(crate) struct HostName {
+    engine: &'static Engine,
+    lookup: Arc<Lookup>,
+}
+
+impl HostName {
+    /// Begin the lookup, as `tcpiiu`'s constructor does (`tcpiiu.cpp:600`).
+    pub(crate) fn look_up(addr: SocketAddr) -> Self {
+        ENGINE.look_up(addr)
+    }
+
+    /// A name nothing is looked up for.
+    #[cfg(test)]
+    pub(crate) fn unasked(addr: SocketAddr) -> Self {
+        ENGINE.unasked(addr)
+    }
+
+    /// libca `hostNameCache::getName`. Never waits.
+    pub(crate) fn get(&self) -> Vec<u8> {
+        let answer = self.lookup.answer.borrow();
+        match &*answer {
+            Some(name) => name.clone(),
+            None => self.lookup.addr.to_string().into_bytes(),
+        }
+    }
+
+    /// Until the lookup has answered; one withdrawn before that never does.
+    pub(crate) async fn answered(&self) {
+        let _ = self
+            .lookup
+            .answer
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await;
+    }
+
+    /// The circuit has ended: a lookup still waiting its turn is not made.
+    pub(crate) fn withdraw(&self) {
+        if let Some(waiting) = &mut *self.engine.waiting.lock() {
+            waiting.retain(|one| !Arc::ptr_eq(one, &self.lookup));
+        }
+    }
+}
+
+impl Drop for HostName {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
 
 /// libcom `ipAddrToA` (`osiSock.c:92-113`): reverse-resolve the address and
 /// return `<name>:<port>`; on ANY resolver failure fall back to
@@ -52,7 +177,7 @@ pub(crate) static NAME_LOOKUP: OffloadPool =
 /// failure rather than a stringified IP — that flag is what makes C's
 /// fallback branch reachable at all.
 ///
-/// BLOCKING. See the module docs before calling this from a task.
+/// BLOCKING: never from a task or a thread others wait for.
 pub fn ip_addr_to_a(addr: SocketAddr) -> Vec<u8> {
     ip_addr_to_a_from(addr, ip_addr_to_host_name(addr))
 }
@@ -144,119 +269,64 @@ fn ptr_name(name: &std::ffi::CStr) -> Option<Vec<u8>> {
     (!name.is_empty()).then(|| name.to_vec())
 }
 
-/// The resolved names libca's `ipAddrToAsciiEngine` has answered so far.
-/// Process-wide, as it is in libca — the engine is a singleton shared by
-/// every `hostNameCache` in the process.
-fn cache() -> &'static DashMap<SocketAddr, Vec<u8>> {
-    static CACHE: OnceLock<DashMap<SocketAddr, Vec<u8>>> = OnceLock::new();
-    CACHE.get_or_init(DashMap::new)
-}
+#[cfg(test)]
+pub(crate) mod test_dns {
+    use super::{SocketAddr, VecDeque};
+    use fact_budget::FACT_BUDGET;
+    use std::sync::{Condvar, Mutex};
 
-/// libca `hostNameCache::getName` — the NON-blocking half of this module.
-///
-/// Returns the resolved `<name>:<port>` once the engine has answered, and the
-/// dotted `<ip>:<port>` before that, scheduling the lookup off-task on the
-/// first miss. Never blocks the caller, which is the whole point: the CA
-/// coordinator raises exceptions from the same task that drives every other
-/// channel, and a `getnameinfo` on an address with no PTR record parks that
-/// task for the resolver's full timeout.
-///
-pub(crate) fn cached_name(addr: SocketAddr) -> Vec<u8> {
-    if let Some(name) = cache().get(&addr) {
-        return name.clone();
+    /// A DNS server that is silent until told an answer.
+    pub(crate) struct Dns {
+        /// The addresses asked for, and the answers not given yet.
+        state: Mutex<(Vec<SocketAddr>, VecDeque<&'static str>)>,
+        changed: Condvar,
     }
-    schedule(addr);
-    addr.to_string().into_bytes()
-}
 
-/// Start resolving `addr` now, so a later [`cached_name`] has an answer.
-///
-/// C builds the circuit's `hostNameCache` in the `tcpiiu` constructor
-/// (`tcpiiu.cpp:600`), which hands the address to `ipAddrToAsciiEngine`
-/// straight away — so by the time anything asks for the name (an exception
-/// block, `ca_host_name`), the engine has long since answered. The port
-/// resolved lazily on first ASK instead, and the first ask is usually the
-/// exception block of a circuit that just died: it got the dotted IP, C got
-/// `localhost:5064`. Warming at connect closes that by construction.
-pub(crate) fn warm(addr: SocketAddr) {
-    if cache().contains_key(&addr) {
-        return;
-    }
-    schedule(addr);
-}
+    impl Dns {
+        pub(crate) const fn new() -> Self {
+            Self {
+                state: Mutex::new((Vec::new(), VecDeque::new())),
+                changed: Condvar::new(),
+            }
+        }
 
-/// Addresses with a lookup queued or running. A repeat miss for one of them
-/// queues nothing, as libca keeps one pending transaction per
-/// `hostNameCache`: without this, a dead resolver turns every miss into one
-/// more lookup behind it.
-fn in_flight() -> &'static DashSet<SocketAddr> {
-    static IN_FLIGHT: OnceLock<DashSet<SocketAddr>> = OnceLock::new();
-    IN_FLIGHT.get_or_init(DashSet::new)
-}
+        pub(crate) fn resolve(&self, addr: SocketAddr) -> Vec<u8> {
+            let mut state = self.state.lock().unwrap();
+            state.0.push(addr);
+            self.changed.notify_all();
+            let (mut state, _) = self
+                .changed
+                .wait_timeout_while(state, FACT_BUDGET, |state| state.1.is_empty())
+                .unwrap();
+            let name = state.1.pop_front();
+            drop(state);
+            name.expect("an answer").into()
+        }
 
-/// Off-task reverse lookup on [`NAME_LOOKUP`], cached on completion.
-fn schedule(addr: SocketAddr) {
-    schedule_with(addr, ip_addr_to_a);
-}
+        pub(crate) fn answer(&self, name: &'static str) {
+            self.state.lock().unwrap().1.push_back(name);
+            self.changed.notify_all();
+        }
 
-fn schedule_with(addr: SocketAddr, resolve: fn(SocketAddr) -> Vec<u8>) {
-    if !in_flight().insert(addr) {
-        return;
-    }
-    // Clears the mark however the lookup ends, and after the cache has the
-    // answer, so a concurrent miss sees one or the other.
-    struct Done(SocketAddr);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            in_flight().remove(&self.0);
+        /// Every address asked for, once there are `n`.
+        pub(crate) fn asked(&self, n: usize) -> Vec<SocketAddr> {
+            let state = self.state.lock().unwrap();
+            let (state, waited) = self
+                .changed
+                .wait_timeout_while(state, FACT_BUDGET, |state| state.0.len() < n)
+                .unwrap();
+            assert!(!waited.timed_out(), "{n} lookups were made");
+            state.0.clone()
         }
     }
-    let done = Done(addr);
-    // On a spawn failure the job, and `done` with it, is dropped unrun: the
-    // name stays the dotted IP, as libca's does before its engine has run.
-    let _ = NAME_LOOKUP.spawn(move || {
-        let _done = done;
-        cache().insert(addr, resolve(addr));
-    });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_dns::Dns;
     use super::*;
-
-    /// R18-20: warming at circuit-connect is what makes the *first* ask — the
-    /// exception block of a circuit that just died — see the resolved name.
-    /// Pre-fix, `cached_name` scheduled the lookup only when first asked, so
-    /// that first ask always answered with the dotted IP and the ECA_DISCONN /
-    /// ECA_UNRESPTMO blocks printed `Context: "127.0.0.1:5064"` where C prints
-    /// `Context: "localhost:5064"`.
-    ///
-    /// Unix-only: the invariant it exercises — that a warmed loopback address
-    /// resolves to a NON-IP name — holds via `/etc/hosts`' loopback PTR, which
-    /// unix guarantees. Windows has no guaranteed loopback PTR, so
-    /// `getnameinfo(NI_NAMEREQD)` fails and `ip_addr_to_a` correctly falls back
-    /// to the dotted IP (its own contract, covered by
-    /// [`an_unresolvable_address_falls_back_to_the_dotted_ip`]); the warmed name
-    /// would then equal the dotted IP and this assertion would be meaningless.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn warming_at_connect_makes_the_first_ask_see_the_name() {
-        // A port no other test warms, so this exercises a genuine cache miss.
-        let a: SocketAddr = "127.0.0.1:5199".parse().unwrap();
-        warm(a);
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
-        while cache().get(&a).is_none() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let got = String::from_utf8(cached_name(a)).unwrap();
-        assert_ne!(
-            got, "127.0.0.1:5199",
-            "a warmed address answers with the resolved name, as C's \
-             `hostNameCache` does by the time anything prints it"
-        );
-        assert!(got.ends_with(":5199"), "{got}");
-    }
+    use epics_base_rs::runtime::task::timeout;
+    use fact_budget::FACT_BUDGET;
 
     /// `127.0.0.1` reverse-resolves through `/etc/hosts` on every platform the
     /// CA tools run on, and C's `cainfo` prints `Host: localhost:5064` for a
@@ -313,112 +383,103 @@ mod tests {
         assert_eq!(ip_addr_to_a_from(a, None), b"192.0.2.3:5064");
     }
 
-    static STUCK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static STUCK_GATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
-        (std::sync::Mutex::new(false), std::sync::Condvar::new());
-
-    /// A resolver that hangs until released, as a dead one does.
-    fn stuck(addr: SocketAddr) -> Vec<u8> {
-        STUCK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (open, wake) = &STUCK_GATE;
-        let guard = open.lock().unwrap();
-        let _ = wake
-            .wait_timeout_while(guard, std::time::Duration::from_secs(10), |o| !*o)
-            .unwrap();
-        addr.to_string().into_bytes()
+    fn addr(host: u8) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, host], 5064))
     }
 
-    /// A dead resolver: every miss for an address already being looked up
-    /// queues nothing, every lookup waits on the one name thread, and the
-    /// shared blocking pool that file writes use still runs.
-    ///
-    /// In a process of its own: the name thread, its queue and the cache are
-    /// the process's, and every lookup another test starts queues behind it.
+    async fn answered(name: &HostName) -> Vec<u8> {
+        timeout(FACT_BUDGET, name.answered())
+            .await
+            .expect("the lookup answered");
+        name.get()
+    }
+
     #[epics_macros_rs::epics_test]
-    async fn a_stuck_resolver_holds_only_the_name_thread() {
-        if own_process::rerun_with_env::<&str>(&[]) {
-            return;
-        }
-        use epics_base_rs::runtime::task::{sleep, timeout};
-        use std::time::Duration;
-        let addrs: Vec<SocketAddr> = (0..5)
-            .map(|i| format!("192.0.2.{}:5064", 100 + i).parse().unwrap())
-            .collect();
+    async fn the_name_is_the_address_until_the_lookup_has_answered() {
+        static DNS: Dns = Dns::new();
+        let name = Engine::leaked(|a| DNS.resolve(a)).look_up(addr(1));
+        DNS.asked(1);
+        assert_eq!(name.get(), b"192.0.2.1:5064");
+        DNS.answer("ioc.lab:5064");
+        assert_eq!(answered(&name).await, b"ioc.lab:5064");
+    }
+
+    /// C asks anew for each circuit, so a DNS server that was away for one is
+    /// not away for good.
+    #[epics_macros_rs::epics_test]
+    async fn an_address_without_a_name_is_asked_for_again_by_the_next_circuit() {
+        static DNS: Dns = Dns::new();
+        let engine = Engine::leaked(|a| DNS.resolve(a));
+        DNS.answer("192.0.2.1:5064");
+        let first = engine.look_up(addr(1));
+        assert_eq!(answered(&first).await, b"192.0.2.1:5064");
+        DNS.answer("ioc.lab:5064");
+        let next = engine.look_up(addr(1));
+        assert_eq!(answered(&next).await, b"ioc.lab:5064");
+        assert_eq!(first.get(), b"192.0.2.1:5064");
+    }
+
+    /// The first circuit goes while its lookup hangs; the second, to the same
+    /// address, has the answer to its own.
+    #[epics_macros_rs::epics_test]
+    async fn a_late_answer_is_not_the_next_circuits() {
+        static DNS: Dns = Dns::new();
+        let engine = Engine::leaked(|a| DNS.resolve(a));
+        let gone = engine.look_up(addr(1));
+        DNS.asked(1);
+        drop(gone);
+        let next = engine.look_up(addr(1));
+        DNS.answer("late.lab:5064");
+        DNS.asked(2);
+        assert_eq!(next.get(), b"192.0.2.1:5064");
+        DNS.answer("ioc.lab:5064");
+        assert_eq!(answered(&next).await, b"ioc.lab:5064");
+    }
+
+    /// A dead resolver holds one thread and nothing others work on, and what
+    /// waits for it is the living circuits, however often they reconnect.
+    #[epics_macros_rs::epics_test]
+    async fn a_silent_resolver_holds_one_thread_and_the_living_circuits() {
+        static DNS: Dns = Dns::new();
+        let engine = Engine::leaked(|a| DNS.resolve(a));
+        let _asked = engine.look_up(addr(0));
+        DNS.asked(1);
+        let mut circuits: Vec<_> = (0..300).map(|i| engine.look_up(addr(i as u8))).collect();
         for _ in 0..10 {
-            for &a in &addrs {
-                schedule_with(a, stuck);
+            for circuit in &mut circuits {
+                *circuit = engine.look_up(circuit.lookup.addr);
             }
         }
-        timeout(Duration::from_secs(3), async {
-            while STUCK_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the first lookup started");
-        let depth = NAME_LOOKUP.queue_depth();
-        let wrote = timeout(
-            Duration::from_secs(2),
-            epics_base_rs::runtime::fs::blocking(|| Ok(7)),
-        )
-        .await;
-
-        *STUCK_GATE.0.lock().unwrap() = true;
-        STUCK_GATE.1.notify_all();
-        assert_eq!(depth, (4, 1), "one lookup per address, one at a time");
-        assert_eq!(
-            wrote.expect("a stuck lookup starved fs::blocking").unwrap(),
-            7
-        );
-        timeout(Duration::from_secs(5), async {
-            while addrs.iter().any(|a| !cache().contains_key(a)) {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("every address resolved once released");
-        assert_eq!(STUCK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 5);
-        assert!(addrs.iter().all(|a| !in_flight().contains(a)));
+        assert_eq!(engine.waiting(), 300);
+        assert_eq!(engine.thread.worker_count(), 1);
+        assert_eq!(engine.thread.queue_depth(), (0, 1));
+        let wrote = timeout(FACT_BUDGET, epics_base_rs::runtime::fs::blocking(|| Ok(7))).await;
+        assert_eq!(wrote.expect("fs::blocking was held up").unwrap(), 7);
+        drop(circuits);
+        assert_eq!(engine.waiting(), 0);
+        assert_eq!(DNS.asked(1).len(), 1);
     }
 
-    /// The non-blocking half answers immediately on a cold cache — with the
-    /// dotted IP, as libca does before its engine replies.
     #[epics_macros_rs::epics_test]
-    async fn the_cache_answers_without_blocking_on_a_miss() {
-        let a: SocketAddr = "192.0.2.2:5064".parse().unwrap();
-        assert_eq!(cached_name(a), b"192.0.2.2:5064");
+    async fn a_lookup_that_panics_leaves_the_address_and_the_next_lookup() {
+        let engine = Engine::leaked(|a| {
+            assert_ne!(a, addr(1), "the lookup's own");
+            b"ioc.lab:5064".to_vec()
+        });
+        let (panics, next) = (engine.look_up(addr(1)), engine.look_up(addr(2)));
+        assert_eq!(answered(&panics).await, b"192.0.2.1:5064");
+        assert_eq!(answered(&next).await, b"ioc.lab:5064");
     }
 
-    /// The position the CA client actually asks from on the exec backend: a
-    /// thread with no ambient tokio runtime. [`warming_at_connect_makes_the_first_ask_see_the_name`]
-    /// could not see this — `#[tokio::test]` supplies a runtime, which an
-    /// earlier `schedule` needed, so it passed while every real
-    /// `CA.Client.Exception` on the exec backend printed the dotted IP.
-    ///
-    /// Unix-only for the same `/etc/hosts` loopback-PTR reason as its
-    /// siblings above.
-    // RTEMS-EXEC-MODEL-ALLOW(0): no reactor-dependent site — the point of the
-    // case is that it runs on a bare thread, off every runtime.
-    #[cfg(unix)]
+    /// The exec backend's client dials from a thread without a tokio runtime.
     #[test]
-    fn a_bare_thread_still_resolves() {
+    fn a_circuit_made_on_a_bare_thread_is_looked_up() {
+        static DNS: Dns = Dns::new();
         assert!(
             tokio::runtime::Handle::try_current().is_err(),
             "the case is only meaningful with no ambient runtime to read"
         );
-        // A port no other case in this module warms, so this is a real miss.
-        let a: SocketAddr = "127.0.0.1:5197".parse().unwrap();
-        warm(a);
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
-        while cache().get(&a).is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_ne!(
-            cached_name(a),
-            b"127.0.0.1:5197",
-            "the lookup needs no runtime, so a warmed address must answer \
-             with the resolved name"
-        );
+        let _name = Engine::leaked(|a| DNS.resolve(a)).look_up(addr(1));
+        assert_eq!(DNS.asked(1), [addr(1)]);
     }
 }

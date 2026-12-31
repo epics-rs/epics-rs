@@ -33,6 +33,7 @@ async fn cainfo_prints_the_resolved_host_name() {
     let server = CaServer::builder()
         .port(0)
         .record("TST:INFO", LongoutRecord::new(7))
+        .record("TST:INFO2", LongoutRecord::new(8))
         .build()
         .await
         .expect("build CA server");
@@ -46,7 +47,7 @@ async fn cainfo_prints_the_resolved_host_name() {
         own_process::command(env!("CARGO_BIN_EXE_cainfo-rs"))
             .arg("-w")
             .arg(fact_budget::FACT_BUDGET.as_secs().to_string())
-            .arg("TST:INFO")
+            .args(["TST:INFO", "TST:INFO2"])
             .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
             .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
             .env("EPICS_CA_SERVER_PORT", port.to_string())
@@ -57,11 +58,15 @@ async fn cainfo_prints_the_resolved_host_name() {
     .expect("cainfo-rs child joined");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let host = stdout
+    let hosts: Vec<&str> = stdout
         .lines()
-        .find_map(|l| l.trim().strip_prefix("Host:"))
+        .filter_map(|l| l.trim().strip_prefix("Host:"))
         .map(str::trim)
-        .unwrap_or_else(|| panic!("no `Host:` line: {stdout:?}"));
+        .collect();
+    let &[host, other] = hosts.as_slice() else {
+        panic!("not one `Host:` line for each PV: {stdout:?}");
+    };
+    assert_eq!(host, other, "one circuit, one name");
 
     // The port is still there — `ipAddrToA` appends `:%hu` to the NAME.
     let (name, p) = host.rsplit_once(':').expect("`<host>:<port>`");

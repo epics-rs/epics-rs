@@ -8,16 +8,21 @@ consulted in the source tree.
 
 | Variable | Default | Where |
 |----------|---------|-------|
-| `EPICS_PVA_BROADCAST_PORT` | 5076 | UDP search + beacon port (`client_native/search_engine.rs::DEFAULT_BROADCAST_PORT`, `server_native/runtime.rs::PvaServerConfig::default`) |
-| `EPICS_PVA_SERVER_PORT` | 5075 | downstream TCP port (`PvaServerConfig::default`) |
+| `EPICS_PVA_BROADCAST_PORT` | 5076 | UDP search + beacon port (`client_native/search_engine.rs::DEFAULT_BROADCAST_PORT`, `server_native/config.rs::PvaServerConfig::default`) |
+| `EPICS_PVA_SERVER_PORT` | 5075 | server TCP port, and the port of a name server given without one (`PvaServerConfig::default`, `config/env.rs::server_port`) |
+| `EPICS_PVAS_BROADCAST_PORT` | `EPICS_PVA_BROADCAST_PORT` | UDP port of a server alone (`config/env.rs::server_broadcast_port`) |
+| `EPICS_PVAS_SERVER_PORT` | `EPICS_PVA_SERVER_PORT` | TCP port of a server alone (`config/env.rs::pvas_server_port`) |
+| `EPICS_PVA_INTF_ADDR_LIST` | `""` (all) | interfaces the client searches from (`config/env.rs::client_intf_endpoints`); a server does not read it |
 | `EPICS_PVAS_INTF_ADDR_LIST` | `""` (auto) | server bind / multicast join list (`config/env.rs::server_intf_addr_list`). A group is joined on the interface it names, and where no other entry accepts them the server also listens for connections to the address of its `@name`, or to every address if it has none or a `%scope` (`[ff02::42:1%eth1]`). A group whose `@address` no interface holds (`224.0.2.3@10.0.0.5`) is joined on the interface the system picks and opens the server on all, which the start warns of; an `@name` that no interface has fails the start |
-| `EPICS_PVA_ADDR_LIST` | `""` (auto-broadcast) | client unicast/broadcast targets (`SearchEngine::extra_targets`) |
+| `EPICS_PVA_ADDR_LIST` | `""` (auto-broadcast) | client unicast/broadcast targets (`client_native/search_engine.rs::SearchAddrList`) |
 | `EPICS_PVA_AUTO_ADDR_LIST` | `YES` | when `NO`, suppress per-NIC broadcast fan-out (server beacon + client search) |
-| `EPICS_PVA_NAME_SERVERS` | `""` | space-separated `host:port` list for TCP-via-name-server search (`PvaClientBuilder::name_servers`) |
+| `EPICS_PVAS_AUTO_BEACON_ADDR_LIST` | `EPICS_PVA_AUTO_ADDR_LIST` | the same for the server's beacons alone (`PvaServerConfig::auto_beacon`) |
+| `EPICS_PVA_NAME_SERVERS` | `""` | space-separated `host[:port]` list for TCP-via-name-server search (`PvaClientBuilder::name_servers`) |
 | `EPICS_PVAS_BEACON_PERIOD` | 15 (s) | server beacon period of the first burst (`PvaServerConfig::beacon_period`) |
 | `EPICS_PVAS_BEACON_PERIOD_LONG` | 12 × the period above | server beacon period after the burst (`PvaServerConfig::beacon_period_long`) |
 | `EPICS_PVAS_IGNORE_ADDR_LIST` | `""` | peers whose UDP searches the server ignores (`PvaServerConfig::ignore_addrs`), TCP connections not included; `[fe80::1]@eth0` or `[fe80::1%eth0]` is that address on `eth0` alone |
-| `EPICS_PVAS_BEACON_ADDR_LIST` | `""` | explicit beacon destinations (`PvaServerConfig::beacon_destinations`) |
+| `EPICS_PVAS_BEACON_ADDR_LIST` | `EPICS_PVA_ADDR_LIST` | explicit beacon destinations (`PvaServerConfig::beacon_destinations`) |
+| `PVXS_ENABLE_IPV6` | `YES` where the host has `[::1]` | `NO` turns IPv6 off (`sock_attach.rs::can_ipv6`) |
 
 A search or beacon to an entry on an interface (`224.0.2.3@eth1`,
 `[fe80::1%eth1]`) goes out of that interface or not at all: while it is down
@@ -97,9 +102,14 @@ for clients only.
 
 | Variable | Default | Where |
 |----------|---------|-------|
-| `EPICS_PVA_CONN_TMO` | 30 (s) | client-side TCP idle timeout (`PvaClientBuilder::tcp_timeout` default) |
+| `EPICS_PVA_CONN_TMO` | 30 (s) | TCP idle timeout of client and server; a connection ends after 4/3 of it, at least 2 s, as in pvxs (`PvaClientBuilder::tcp_timeout`, `PvaServerConfig::idle_timeout`) |
 | `EPICS_PVAS_MAX_CONNECTIONS` | 1024 | server hard cap (`PvaServerConfig::max_connections`) |
 | `EPICS_PVAS_SEND_TMO` | the effective `EPICS_PVA_CONN_TMO` | server write timeout (`PvaServerConfig::send_timeout`) |
+| `EPICS_PVA_RS_DRIVER` | `reactor`; `blocking` on Windows | how a server without tokio (RTEMS, or the thread backend) serves: one poller for all connections, or `blocking`, one thread for each (`server_native/driver.rs::DriverKind`) |
+| `PVXS_QSRV_ENABLE` | `YES` | `NO` turns an IOC's QSRV and `{pva:...}` links off (`server/iocsh.rs::qsrv2_enabled`) |
+
+The PVA gateway also reads `EPICS_PVA_GW_*` (`PvaGatewayConfig::with_env` in
+`epics-bridge-rs`).
 
 ## How variables are consumed
 

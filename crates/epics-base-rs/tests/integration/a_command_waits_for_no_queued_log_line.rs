@@ -62,7 +62,8 @@ fn a_command_waits_for_no_queued_log_line() {
     ));
 
     let command = "iocshCmd(\"probe\")";
-    let include = format!("< {script}");
+    // Outside quotes the shell drops the backslashes of a Windows path.
+    let include = format!("< \"{script}\"");
     // An argv line and a lone line run outside any `iocshBody`, on a thread
     // that says itself whether it may block.
     let ways: [(&str, bool, &dyn Fn()); 7] = [

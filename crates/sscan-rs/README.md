@@ -65,9 +65,10 @@ that `BL1:saveData_fileSystem` names.
 | `saveData_SetCptWait_ms(ms)` | shortest time between two progress messages of a scan (100), for `saveData_MessagePolicy` 2 and 3 |
 | `saveData_Version`, `saveData_CVS` | version |
 
-Variables for `var`: `saveData_MessagePolicy` (when the queue is full: 0 wait,
-1 drop; 2 and 3 the same with the shortest time above), `debug_saveData`,
-`debug_saveDataMsg`, `recDynLinkDebug`, `recDynLinkQsize`, `scanparmRecordDebug`,
+Variables for `var`: `saveData_MessagePolicy` (progress messages while the queue is
+full: 0 and 3 wait, 1 and 2 drop; 2 and 3 with the shortest time above),
+`debug_saveData`, `debug_saveDataMsg`, `recDynLinkDebug`, `recDynLinkQsize`,
+`scanparmRecordDebug`,
 `sscanRecordDebug`, `sscanRecordViewPos`, `sscanRecordDontCheckLimits`,
 `sscanRecordLookupTime`, `sscanRecordConnectWaitSeconds`.
 

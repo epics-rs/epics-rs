@@ -1,347 +1,150 @@
 # epics-rs
 
-Pure Rust implementation of the [EPICS](https://epics-controls.org/) control system framework.
+[EPICS](https://epics-controls.org/) in Rust: IOCs, Channel Access and
+pvAccess clients and servers, gateways, and ports of asyn, motor, areaDetector
+and other synApps modules. It does not link against the C libraries. `.db`,
+`.substitutions`, `st.cmd`, access security and autosave files are used as they
+are, and C clients and servers work with it over the network. How it differs
+from C: [`docs/differences.md`](docs/differences.md).
 
-Just `cargo build`.
+It runs on Linux, macOS and Windows (x86_64 and arm64) and on RTEMS 6 and 7.
 
-## What's included
-
-- **Channel Access** — client & server (UDP name resolution + TCP circuit, beacons, repeater)
-- **pvAccess** — client & server (search engine, monitor/get/put/RPC, ORIGIN_TAG forwarding)
-- **QSRV bridge** — records as NTScalar/NTEnum/NTNDArray and Group PVs (C++ QSRV JSON compatible), `{pva:…}` / CA database links (pvalink/calink)
-- **IOC runtime** — 34 base record types, .db loader, link chains, scan scheduling, ACF access security, iocsh, autosave, calc engine
-- **asyn** — actor-based async port driver framework
-- **motor** — 9-phase state machine, coordinate transforms, backlash compensation
-- **areaDetector** — NDArray, driver base, 26 plugins (Stats/ROI/FFT/file writers/PVA push/…)
-- **synApps modules** — std (epid/throttle/timestamp), scaler, optics, mca, sscan (sscan/scanparm records, saveData)
-- **StreamDevice** — `.proto` protocol files on asyn, with PCRE 8.45 ported to Rust for `%/regexp/`
-- **Sequencer** — snc compiles an unchanged `.st` program to Rust at build time; seq runs it
-- **Drivers** — MQTT broker bridge, Modbus TCP/RTU/ASCII
-- **Targets** — Linux/macOS/Windows (x86_64 + arm64), RTEMS 7 and 6, Linux PREEMPT_RT
-
-## Installation
-
-Every crate in the [Workspace](#workspace) table except `epics-oracle-rs` is
-published on [crates.io](https://crates.io/crates/epics-rs).
-The umbrella crate pulls in what you select by feature:
-
-```toml
-[dependencies]
-epics-rs = { version = "0.38", features = ["ad"] }
-```
-
-```rust
-use epics_rs::base;        // IOC runtime, records, iocsh
-use epics_rs::ad_core;     // NDArray, driver base
-use epics_rs::ad_plugins;  // Stats, ROI, HDF5, ...
-use epics_rs::asyn;        // port driver framework
-```
-
-| Feature | Description | Default |
-|---------|-------------|---------|
-| `ca` | Channel Access client & server | **yes** |
-| `pva` | pvAccess client & server | no |
-| `bridge` | Record ↔ PVA bridge (QSRV equivalent) | no |
-| `asyn` | Async port driver framework | no |
-| `motor` | Motor record + SimMotor | no |
-| `ad` | areaDetector (core + plugins) | no |
-| `ioc` | areaDetector IOC support (records, iocsh) | no |
-| `std` | Standard records (epid, throttle, timestamp) | no |
-| `scaler` | Scaler record (64-channel counter) | no |
-| `optics` | Optics (table, monochromator, slit, filter, BPM) | no |
-| `mca` | mca record (multichannel analyzer) | no |
-| `full` | Everything above | no |
-
-`calc`, `autosave`, and `busy` are always available through `epics-base-rs`.
-`sscan-rs`, `epics-stream-rs`, `epics-seq-rs`,
-`mqtt-rs` and `epics-modbus-rs` are not surfaced through the umbrella crate —
-depend on them directly when needed.
-
-You can also depend on sub-crates directly:
-
-```toml
-epics-base-rs = "0.38"  # just the IOC runtime
-epics-ca-rs   = "0.38"  # just Channel Access
-```
-
-## Workspace
-
-| Crate | Description |
-|-------|-------------|
-| `epics-rs` | Umbrella crate (feature-gated re-exports) |
-| `epics-base-rs` | IOC core: record system, database, iocsh, calc, autosave |
-| `epics-libcom-rs` | Runtime/socket layer (task seam, priority bands, errlog, net) — re-exported by `epics-base-rs` as `runtime`/`net` |
-| `epics-ca-rs` | Channel Access protocol (client + server) |
-| `epics-pva-rs` | pvAccess protocol (client + server) |
-| `epics-bridge-rs` | Record ↔ PVA bridge (QSRV), CA/PVA gateways, pvalink |
-| `epics-macros-rs` | `#[derive(EpicsRecord)]` proc macro |
-| `epics-tools-rs` | Operational tooling (procserv-rs) |
-| `epics-rtems-boot` | RTEMS boot shim + link contract |
-| `epics-oracle-rs` | Differential oracle vs the C `softIoc` (local harness, needs a C EPICS tree; not published) |
-| `asyn-rs` | Async device I/O framework (port driver model) |
-| `motor-rs` | Motor record + SimMotor |
-| `ad-core-rs` | areaDetector core (NDArray, NDArrayPool, driver base) |
-| `ad-plugins-rs` | 26 NDPlugins (Stats, ROI, FFT, TIFF, JPEG, HDF5, NeXus, PVA, …) |
-| `std-rs` | std module (epid, throttle, timestamp) |
-| `caputlog-rs` | caPutLog R4.2 (trapped-put logging) |
-| `scaler-rs` | Scaler record (64-channel counter) |
-| `optics-rs` | Optics (table, monochromator, slit, filter, BPM) |
-| `mca-rs` | Multichannel analyzer record |
-| `sscan-rs` | synApps sscan R2-12 (sscan and scanparm records, saveData's MDA writer, `scanProg.st`) |
-| `epics-stream-rs` | StreamDevice (imported as `stream_rs`) |
-| `stream-pcre-sys` | C PCRE 8.45, the test oracle for `epics-stream-rs`'s Rust PCRE |
-| `epics-seq-rs` | Sequencer R2-2-9 run-time, and under `snc` its SNL compiler: `.st` → Rust from `build.rs`, and the `snc-rs` CLI |
-| `mqtt-rs` | MQTT broker bridge (FLAT/JSON payloads) |
-| `epics-modbus-rs` | Modbus TCP/RTU/ASCII driver |
-
-Examples under `examples/`: `scope-ioc` (oscilloscope simulator),
-`mini-beamline` (DCM/slit/BPM/detectors), `sim-detector` (areaDetector
-simulation), `xrt-beamline` (ray tracing), `qsrv-ioc` (Group PV demo),
-`mqtt-ioc`, `modbus-ioc`, `ophyd-test-ioc` (bluesky/ophyd test PVs),
-`regression-ioc` (end-to-end wire-behavior pins), `rt-probe` (PREEMPT_RT
-measurement). Each except `rt-probe` has its own README; build everything with
-`cargo build --release --workspace` and run e.g.
+## Command-line programs
 
 ```bash
-cargo run --release -p scope-ioc --features ioc --bin scope-ioc -- examples/scope-ioc/ioc/st.cmd
+cargo install epics-ca-rs epics-pva-rs
+
+softioc-rs --pv TEMP:double:25.0          # a soft IOC with one PV
+softioc-rs -m "P=TEST:" -d my.db          # or with a database; -m comes first
+caget-rs TEMP                             # in a second terminal
 ```
 
-PyDM screens ship under `opi/`, `crates/*/opi`, and `examples/*/opi` — the CA
-wire format is identical, so PyDM/CSS work out of the box.
+| Crate | Main programs |
+|-------|----------|
+| `epics-ca-rs` | `softioc-rs`, `caget-rs`, `caput-rs`, `camonitor-rs`, `cainfo-rs`, `ca-repeater-rs` |
+| `epics-pva-rs` | `pvget-rs`, `pvput-rs`, `pvmonitor-rs`, `pvinfo-rs`, `pvcall-rs`, `pvlist-rs` |
+| `epics-bridge-rs` | `qsrv-rs` (soft IOC over pvAccess), `ca-gateway-rs`; with `--features pva-gateway-bin` `pva-gateway-rs`, with `--features dual-gateway-bin` `dual-gateway-rs` |
+| `epics-tools-rs` | `procserv-rs` |
+| `epics-seq-rs` | `snc-rs`, with `--features snc` |
 
-## Quick start
+`softioc-rs` serves Channel Access only.
 
-### Run a soft IOC
+## Writing a client
+
+`epics-rs = "0.38"` in `Cargo.toml`, and:
+
+```rust
+use epics_rs::ca::client::CaClient;
+
+#[epics_rs::base::epics_main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = CaClient::new().await?;
+    let (_type, value) = client.caget("TEMP").await?;
+    println!("{value:?}");
+    client.caput("TEMP", "42.0").await?;
+    client.camonitor("TEMP", |update| println!("{update:?}")).await?;
+    Ok(())
+}
+```
+
+For pvAccess use `epics_rs::pva::client::PvaClient` (feature `pva`). Both read
+the usual variables, such as `EPICS_CA_ADDR_LIST` and `EPICS_PVA_ADDR_LIST`.
+
+## Writing an IOC
+
+`epics-rs = { version = "0.38", features = ["bridge"] }` in `Cargo.toml`, and:
+
+```rust
+use epics_rs::base::error::CaResult;
+use epics_rs::base::server::ioc_app::IocApplication;
+use epics_rs::bridge::qsrv::run_ca_pva_qsrv_ioc_app;
+
+// Serves the records of st.cmd over Channel Access and pvAccess.
+#[epics_rs::base::epics_main]
+async fn main() -> CaResult<()> {
+    run_ca_pva_qsrv_ioc_app(IocApplication::new().startup_script("st.cmd")).await
+}
+```
+
+Device support, drivers and iocsh commands are added on `IocApplication`;
+[`examples/scope-ioc`](examples/scope-ioc) shows a small driver. From a clone,
+`./scripts/run-ioc.sh scope-ioc` runs it and `./scripts/run-ioc.sh --list` names
+the others it runs. [`qsrv-ioc`](examples/qsrv-ioc) (group PVs),
+[`regression-ioc`](examples/regression-ioc) and [`rt-probe`](examples/rt-probe)
+(real-time measurements) start as their READMEs say. PyDM screens are in
+[`opi/`](opi), `crates/*/opi` and `examples/*/opi`.
+
+## Crates
+
+`epics-rs` re-exports the crates that have a feature here; `full` selects all
+of them. The others are used directly.
+
+| Crate | Feature | Contents |
+|-------|---------|----------|
+| [`epics-base-rs`](crates/epics-base-rs) | always | Records, database, links, iocsh, access security, calc, autosave, busy |
+| [`epics-ca-rs`](crates/epics-ca-rs) | `ca` (default) | Channel Access client and server |
+| [`epics-pva-rs`](crates/epics-pva-rs) | `pva` | pvAccess client and server |
+| [`epics-bridge-rs`](crates/epics-bridge-rs) | `bridge` | QSRV with group PVs, pvAccess links, CA and PVA gateways |
+| [`asyn-rs`](crates/asyn-rs) | `asyn` | asyn port drivers and device support |
+| [`motor-rs`](crates/motor-rs) | `motor` | Motor record, simulated motor |
+| [`ad-core-rs`](crates/ad-core-rs), [`ad-plugins-rs`](crates/ad-plugins-rs) | `ad` | areaDetector; `ioc` adds its iocsh commands |
+| [`std-rs`](crates/std-rs) | `std` | epid, throttle and timestamp records |
+| [`scaler-rs`](crates/scaler-rs) | `scaler` | Scaler record |
+| [`optics-rs`](crates/optics-rs) | `optics` | Table record, monochromators, slits, filters |
+| [`mca-rs`](crates/mca-rs) | `mca` | mca record |
+| [`caputlog-rs`](crates/caputlog-rs) | `caputlog` | caPutLog |
+| [`sscan-rs`](crates/sscan-rs) | – | sscan and scanparm records, saveData |
+| [`epics-stream-rs`](crates/stream-rs) | – | StreamDevice |
+| [`epics-seq-rs`](crates/epics-seq-rs) | – | Sequencer; compiles `.st` programs to Rust at build time |
+| [`mqtt-rs`](crates/mqtt-rs) | – | MQTT topics as records |
+| [`epics-modbus-rs`](crates/modbus-rs) | – | Modbus TCP, RTU and ASCII |
+| [`epics-tools-rs`](crates/epics-tools-rs) | – | procServ |
+| [`epics-libcom-rs`](crates/epics-libcom-rs), [`epics-macros-rs`](crates/epics-macros-rs), [`epics-rtems-boot`](crates/epics-rtems-boot) | – | Runtime and sockets, macros, RTEMS boot code; used by the crates above |
+
+API documentation: [docs.rs/epics-rs](https://docs.rs/epics-rs).
+
+## Building from source
 
 ```bash
 cargo build --release --workspace
-export PATH="$PWD/target/release:$PATH"
-
-softioc-rs --pv TEMP:double:25.0 --pv MSG:string:hello   # simple PVs
-softioc-rs --db my_ioc.db -m "P=TEST:,R=TEMP"            # from a .db file
 ```
 
-### Client tools
+`rustup` installs the toolchain named in
+[`rust-toolchain.toml`](rust-toolchain.toml). A C compiler is needed too.
 
-Drop-in replacements for the C tools, byte-for-byte default output and the
-full C flag set:
-
-```bash
-caget-rs TEMP        caput-rs TEMP 42.0      camonitor-rs TEMP     cainfo-rs TEMP
-pvget-rs TEMP        pvput-rs TEMP 42.0      pvmonitor-rs TEMP     pvinfo-rs TEMP
-```
-
-Also shipped: `ca-repeater-rs`, `ca-gateway-rs`, `pva-gateway-rs`,
-`dual-gateway-rs`, `qsrv-rs`, `procserv-rs`, `pvlist-rs`, `pvcall-rs`, `snc-rs`.
-
-### Client library
-
-For Rust applications talking to existing IOCs. Standard EPICS environment
-variables (`EPICS_CA_ADDR_LIST`, `EPICS_PVA_ADDR_LIST`, …) are read at client
-construction:
-
-```rust
-use epics_ca_rs::client::CaClient;
-
-let client = CaClient::new().await?;
-let (_dbr, value) = client.caget("TEMP:Setpoint").await?;
-client.caput("TEMP:Setpoint", "42.0").await?;
-client.camonitor("TEMP:Reading", |value| println!("update: {value}")).await?;
-```
-
-`epics_pva_rs::client::PvaClient` has the same shape for pvAccess
-(`pvget`/`pvput`/`pvmonitor`/RPC). See [docs.rs/epics-ca-rs](https://docs.rs/epics-ca-rs)
-and [docs.rs/epics-pva-rs](https://docs.rs/epics-pva-rs).
-
-### IOC library
-
-`st.cmd` uses the same syntax as C EPICS (an IOC the script never `iocInit`s
-stays uninitialised, as in C), and the protocol runner is pluggable:
-
-```rust
-use epics_rs::base::server::ioc_app::IocApplication;
-use epics_rs::base::server::record::{DbLinkType, DevSup, Dset};
-use epics_bridge_rs::qsrv::run_ca_pva_qsrv_ioc_app;   // or epics_rs::ca::server::run_ca_ioc_app
-
-// The `device(ai, CONSTANT, devAiMyDriver, "myDriver")` line of a C .dbd.
-static MY_DRIVER: DevSup = DevSup {
-    name: "devAiMyDriver",
-    choice: "myDriver",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 3, 4], false),
-};
-
-// The `_app` entry point, not `IocApplication::run(runner)`: it runs the
-// protocol registrar before the startup script, so `casr`/`pvxsr` and the
-// `dbsr` server layer are there from the script's first line, as in C.
-run_ca_pva_qsrv_ioc_app(                          // CA + PVA with QSRV bridge
-    IocApplication::new()
-        .register_device_support("ai", &MY_DRIVER, || Box::new(MyDeviceSupport::new()))
-        .startup_script("ioc/st.cmd"),
-)
-.await?;
-```
-
-Driver authors use the runtime facade instead of tokio directly —
-`epics_base_rs::runtime::{sync, task, select}` and
-`#[epics_base_rs::epics_main]` / `#[epics_base_rs::epics_test]`. See
-[`crates/epics-base-rs/README.md`](crates/epics-base-rs/README.md) and the
-`scope-ioc` / `mini-beamline` examples for complete drivers.
-
-## Build for RTEMS (armv7-rtems-eabihf)
-
-The workspace cross-compiles to RTEMS — a tier-3 target, so it needs a
-nightly toolchain with `rust-src` (plus `jq`), and `-Zbuild-std`:
-
-```bash
-# type-check the whole RTEMS closure — no cross-toolchain or BSP needed
-./scripts/rtems-check.sh
-
-# the BSP prefix an image links against — cross tools, kernel and libbsd from
-# pinned upstream revisions (RTEMS 7 by default, `--series 6` for the 6 branch)
-./scripts/rtems-bsp.sh
-source ~/rtems-bsp/7/epics-rs-env.sh
-
-# bootable CA IOC image
-cargo +nightly build --release --locked \
-    -Zbuild-std=std,panic_abort --target armv7-rtems-eabihf \
-    -p epics-ca-rs --bin realtime-ca-ioc --no-default-features --features client-core
-```
-
-**The BSP prefix must be built with `scripts/rtems-bsp.sh`.** No RTEMS
-release carries the libbsd and kernel fixes an image relies on (rtems-libbsd
-!153/!154/!156/!159, kernel !1383/!1439), so the prefix is a source build; the
-script pins the revisions, asserts the fixes are in the tree it builds, and
-records them in the prefix's `epics-rs-env.sh`. Sourcing that file is the
-whole setup.
-
-The custom target spec (`has-thread-local: true`, measured to take std's
-per-thread TLS leak on RTEMS from 136 B to 0) is applied by a rustc-wrapper
-wired in `.cargo/config.toml`, so plain `cargo build` is the whole interface.
-`./scripts/embedded-image.sh rtems ca` builds the same binary on the
-`release-embedded` profile (strip + fat LTO): 4.6 MB against the dev build's
-122.9 MB. Full build manual, including the PVA/QSRV image, in
-[`crates/epics-rtems-boot/README.md`](crates/epics-rtems-boot/README.md).
-
-## Run on RT Linux (PREEMPT_RT)
-
-On a PREEMPT_RT kernel the ordinary host build is the whole build, and its
-mutexes already carry priority inheritance (PTHREAD_PRIO_INHERIT), as C's do:
-
-```bash
-cargo build --release
-
-# SCHED_FIFO thread banding is on by default, as in C; grant the privilege via
-# an RTPRIO rlimit, CAP_SYS_NICE, or chrt (without it threads stay SCHED_OTHER)
-./your-ioc
-# turn it off
-EPICS_ALLOW_POSIX_THREAD_PRIORITY_SCHEDULING=NO ./your-ioc
-```
-
-Both levers are documented in
-[`crates/epics-base-rs/README.md`](crates/epics-base-rs/README.md) ("Real-time
-deployment"). Measured on a real PREEMPT_RT kernel, PI collapses the
-record-gate priority inversion to its critical-section bound: worst case
-24.9 ms to 10.1 ms on the measured guest.
-
-## Optional PGO build (Linux x86_64)
-
-Release builds are plain. `realtime-ca-ioc`, `realtime-pva-ioc` and
-`softioc-rs` for `x86_64-unknown-linux-gnu` can be built with profile-guided
-optimization:
-
-```bash
-scripts/pgo-train.sh   # needs `rustup component add llvm-tools`
-scripts/pgo-build.sh   # target/x86_64-unknown-linux-gnu/release/
-```
-
-A profile older than the sources builds without error and without the gain,
-so `pgo-build.sh` refuses one. Benchmark builds stay plain: their
-instruction-count anchors assume the plain layout.
-
-## Architecture
-
-The wire format is byte-identical to C EPICS; the internals are not a
-transliteration:
-
-| Aspect | C EPICS | epics-rs |
-|--------|---------|----------|
-| Concurrency | POSIX threads + mutex pool | Async runtime + per-driver actor (exclusive ownership) |
-| Device drivers | C functions + `void*` | Traits + typed message enums |
-| Metadata | Flat record struct memory | On-demand `Snapshot` (value + alarm + time + GR/CTRL) |
-| Record side effects | Direct `dbPutLink`/callback calls | Pure state machines returning `ProcessAction` data |
-| Module system | `.dbd` + `Makefile` | Cargo workspace + feature flags |
-| IOC configuration | `st.cmd` | Same `st.cmd` syntax, or a Rust builder API |
-
-Per-crate design detail lives in each crate's README and on docs.rs.
-For the stack as a whole: [`docs/compatibility.md`](docs/compatibility.md)
-and [`docs/differences.md`](docs/differences.md).
+- **Real-time Linux**: the same build. Threads take `SCHED_FIFO` priorities if
+  the process may (rtprio limit or `CAP_SYS_NICE`);
+  `EPICS_ALLOW_POSIX_THREAD_PRIORITY_SCHEDULING=NO` turns this off.
+- **RTEMS** (`armv7-rtems-eabihf`): needs a nightly toolchain and a BSP built by
+  `scripts/rtems-bsp.sh`; see
+  [`crates/epics-rtems-boot`](crates/epics-rtems-boot).
+- **PGO builds** and the other scripts: [`scripts/README.md`](scripts/README.md).
 
 ## Testing
 
+With [cargo-nextest](https://nexte.st) installed:
+
 ```bash
-# what CI runs — `--profile ci` excludes the suites that need an upstream
-# C/C++ checkout, because no cross-platform runner provisions one
 cargo nextest run --profile ci --workspace --exclude epics-oracle-rs
-
-# the dev loop: same minus the oracle, but on `profile.default`, which
-# deliberately keeps the reference-tree suites in
-export EPICS_BASE=/path/to/epics-base
-export EPICS_MODULES=/path/to/epics-modules
-export PVXS_HOME=/path/to/pvxs
-cargo nextest run --workspace --exclude epics-oracle-rs
-
-# full suite, 11,000+ tests — adds the differential oracle
-cargo nextest run --workspace
 ```
 
-The `reference_trees` suite compares the port against the upstream C
-sources. It resolves the checkout from `EPICS_BASE` / `EPICS_MODULES` /
-`PVXS_HOME`, or from a sibling directory of this repository, and
-**panics when it is absent** rather than returning early —
-nextest reports an early return as a pass, so a skip there verifies nothing
-while looking clean.
+Without `--profile ci`, tests that compare with the C modules run too. They
+look for built checkouts in `EPICS_BASE`, `EPICS_MODULES` and `PVXS_HOME` or
+beside this repository, and fail without them.
 
-Coverage includes wire-format golden packets (CA + PVA), pvxs interop
-fixtures, record processing and link chains, 46 golden tests against compiled
-C `tableRecord.c` output, and `examples/regression-ioc` — an end-to-end IOC
-that pins fixed wire behavior across releases.
-
-Async tests use `#[epics_test]`, whose driver follows the build's backend:
-re-running a crate's suite with `EPICS_RS_BUILD_EXEC_BACKEND=thread`
-exercises the same test bodies on the reactor-free exec backend that RTEMS
-uses.
-
-`epics-oracle-rs` is the differential oracle: it boots a C `softIoc` and the
-Rust IOC on the same `.db` and diffs their observable CA/PVA behavior. It
-needs a *built* C EPICS tree, not just the sources (point `EPICS_BASE_BIN` /
-`EPICS_ORACLE_DBD` / `PVXS_BIN` at it — see
-[`crates/epics-oracle-rs/README.md`](crates/epics-oracle-rs/README.md)), and
-takes the same fail-loudly rule as the suites above, so CI excludes it too.
-**Before contributing** changes that touch record, CA, or PVA behavior, run
-the full suite *including* the oracle against a local C tree — it is the gate
-CI cannot run for you.
-See [`CHANGELOG.md`](./CHANGELOG.md) for the release-by-release audit trail.
-
-## Requirements
-
-- Rust 1.99.1, pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (edition 2024)
-- RTEMS builds: a nightly toolchain with `rust-src` (see above)
+[`epics-oracle-rs`](crates/epics-oracle-rs) compares an IOC with a built C
+`softIoc`. Run it before you send a change to record, CA or PVA behaviour.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Related projects
 
-Companion projects that build on or pair with `epics-rs`:
-
-- **[epics-rs-iocs](https://github.com/epics-rs/epics-rs-iocs)** — Cargo workspace of `epics-rs`-based IOC applications; each device driver is an independent library crate under `drivers/` and each IOC binary lives under `iocs/`.
-- **[repics](https://github.com/epics-rs/repics)** — Python binding for `epics-rs` (PyO3, abi3 wheels for Linux/macOS/Windows), exposing a p4p-compatible CA + PVA client and server API. Install from PyPI: `pip install repics`.
-- **[ophyd-epicsrs](https://github.com/physwkim/ophyd-epicsrs)** — Rust EPICS backend for bluesky's [ophyd](https://github.com/bluesky/ophyd) / [ophyd-async](https://github.com/bluesky/ophyd-async), replacing pyepics with `epics-rs` over PyO3 (CA + PVA, GIL released during network I/O).
-- **[bsrs](https://github.com/physwkim/bsrs)** — Rust-native re-implementation of the bluesky acquisition stack (RunEngine, devices, plans, document sinks), removing the Python requirement on IOC hosts.
-- **[archiver-rs](https://github.com/physwkim/archiver-rs)** — High-performance EPICS Channel Access archiver in Rust, compatible with the Java EPICS Archiver Appliance data format and REST API.
-
-Related scientific tooling from the same author:
-
-- **[rsplot](https://github.com/physwkim/rsplot)** — silx-style scientific plotting for [egui](https://github.com/emilk/egui), GPU-rendered with wgpu; a Rust port of `silx.gui.plot`.
-- **[tomoxide](https://github.com/physwkim/tomoxide)** — Rust tomographic reconstruction toolkit fusing [tomopy](https://github.com/tomopy/tomopy)'s algorithmic breadth with [tomocupy](https://github.com/tomography/tomocupy)'s streaming reconstruction across a tri-backend CPU / CUDA / wgpu abstraction.
+- [epics-rs-iocs](https://github.com/epics-rs/epics-rs-iocs): IOCs and drivers for devices
+- [repics](https://github.com/epics-rs/repics): Python binding, `pip install repics`
+- [ophyd-epicsrs](https://github.com/physwkim/ophyd-epicsrs): backend for ophyd and ophyd-async
+- [bsrs](https://github.com/physwkim/bsrs): bluesky RunEngine in Rust
+- [archiver-rs](https://github.com/physwkim/archiver-rs): Channel Access archiver
+- [rsplot](https://github.com/physwkim/rsplot): scientific plots for egui
+- [tomoxide](https://github.com/physwkim/tomoxide): tomographic reconstruction
 
 ## Development Note
 
@@ -351,12 +154,13 @@ Final responsibility for correctness of the port remains with the maintainers.
 
 ## License
 
-This software is distributed under the [EPICS Open License](LICENSE), the same
-license used by EPICS Base and most EPICS community modules. Two crates
-differ: `epics-stream-rs` is LGPL-3.0-or-later, as StreamDevice is, and
-`stream-pcre-sys` is BSD-3-Clause, PCRE's licence.
+[EPICS Open License](LICENSE), except:
 
-This repository also reimplements and, in a few places, bundles material from
-EPICS-related upstream projects. See [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)
-for attribution notices, modification notices, and the applicable upstream
-license texts.
+- `epics-seq-rs`, and `seq-validate` (test-only, not published): the
+  [EPICS Sequencer license](crates/epics-seq-rs/LICENSE)
+- `sscan-rs`: the [synApps license](crates/sscan-rs/LICENSE)
+- `epics-stream-rs`: LGPL-3.0-or-later
+- `stream-pcre-sys`: BSD-3-Clause
+
+Bundled and ported upstream material:
+[`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES).

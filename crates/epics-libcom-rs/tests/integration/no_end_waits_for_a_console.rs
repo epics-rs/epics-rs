@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use epics_libcom_rs::runtime::exit::{self, EndWait};
-use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_printf};
+use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_printf, queue_stderr_line};
 use epics_libcom_rs::runtime::stdio::with_stdout;
 use epics_libcom_rs::runtime::task::set_thread_ok_to_block;
 use epics_libcom_rs::{stderr_println, stdout_print, stdout_println};
@@ -94,6 +94,12 @@ fn end_as_told() -> ! {
         "nobody" => {
             fill_the_pipe();
             exit::at_exit("first", || stderr_println!("first"));
+        }
+        "a log line" => {
+            fill_the_pipe();
+            exit::at_exit("first", || {
+                queue_stderr_line(format_args!("first"));
+            });
         }
         "flood" => {
             for _ in 0..4 {
@@ -281,6 +287,7 @@ past_a_standing_console! {
     main_goes_on_past_a_standing_stdout: "goes on", "stdout";
     main_goes_on_past_a_standing_stderr: "goes on", "stderr";
     exit_ends_past_a_full_pipe: "exit", "nobody";
+    exit_ends_past_a_log_line: "exit", "a log line";
     a_signal_ends_it_past_a_full_pipe: "signal", "nobody";
     main_returns_past_a_full_pipe: "main", "nobody";
 }

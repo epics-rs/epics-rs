@@ -2,6 +2,7 @@
 //! one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_creator_comes_between_two_driver_calls;
 #[cfg(feature = "epics")]
 mod a_driver_callback_takes_no_record_lock;
 mod a_failed_array_write_raises_read_alarm;

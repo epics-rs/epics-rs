@@ -3612,6 +3612,8 @@ mod tests {
         asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Runs once as the record takes input.
         takes: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// What the end of a lock request waits for.
+        record: Mutex<()>,
     }
 
     impl Reads {
@@ -3625,6 +3627,7 @@ mod tests {
                 has_terminator: false,
                 asked: Mutex::default(),
                 takes: Mutex::default(),
+                record: Mutex::default(),
             };
             (Arc::new(reads), ended)
         }
@@ -3654,7 +3657,9 @@ mod tests {
             asked.into_iter().for_each(|asked| asked());
             self.has_terminator
         }
-        fn lock_callback(&self, _: StreamIoStatus) {}
+        fn lock_callback(&self, _: StreamIoStatus) {
+            drop(self.record.lock());
+        }
         fn interrupt_accept(&self) -> bool {
             true
         }
@@ -3731,6 +3736,65 @@ mod tests {
         drop(state);
         connects.join().unwrap();
         assert_eq!(asked, Ok(()));
+    }
+
+    /// A device whose write takes back the request of the interface it is
+    /// given, and tells whether that was queued.
+    struct TakesBack {
+        base: PortDriverBase,
+        begins: Mutex<mpsc::Sender<()>>,
+        given: Mutex<mpsc::Receiver<Arc<Inner>>>,
+        tells: Mutex<mpsc::Sender<bool>>,
+    }
+
+    impl PortDriver for TakesBack {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn write_octet(&mut self, _: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+            let _ = self.begins.lock().send(());
+            let inner = self.given.lock().recv().unwrap();
+            let _ = self.tells.lock().send(inner.cell().unqueue());
+            Ok(data.len())
+        }
+    }
+
+    /// Alone of the ends of a request that never ran, a cancel is told on the
+    /// thread that asks for it, which may be the port's inside a driver call.
+    #[test]
+    fn a_cancel_inside_a_driver_call_waits_for_no_record() {
+        const PORT: &str = "TAKES_BACK";
+        let (begins, begun) = mpsc::channel();
+        let (give, given) = mpsc::channel();
+        let (tells, told) = mpsc::channel();
+        let handle = connected_port(PORT, |base| TakesBack {
+            base,
+            begins: Mutex::new(begins),
+            given: Mutex::new(given),
+            tells: Mutex::new(tells),
+        });
+        let (reads, _ended) = Reads::new();
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), PORT.into())
+        });
+        assert!(inner.connect_to_bus(PORT, 0));
+        let write = RequestOp::OctetWrite {
+            data: b"1".to_vec(),
+        };
+        let writes = std::thread::spawn(move || handle.submit_blocking(write, AsynUser::new(0)));
+        let budget = fact_budget::FACT_BUDGET;
+        begun.recv_timeout(budget).unwrap();
+        let record = reads.record.lock();
+        assert!(inner.lock_request(1_000_000));
+        give.send(inner.clone()).unwrap();
+        let was_queued = told.recv_timeout(budget);
+        drop(record);
+        assert_eq!(was_queued, Ok(true));
+        writes.join().unwrap().unwrap();
     }
 
     /// The end of an answer is its own time's and owes no proof, whatever the

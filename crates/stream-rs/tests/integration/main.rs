@@ -21,6 +21,7 @@ mod a_loss_of_input_waits_its_turn;
 mod a_lost_connection_ends_an_input;
 mod a_piece_of_many_lines;
 mod a_poll_ends_no_line;
+mod a_port_waits_for_no_record;
 mod a_reconnect_owes_an_init;
 mod a_record_behind_its_device;
 mod a_refused_request_ends_the_run;

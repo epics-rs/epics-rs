@@ -290,7 +290,7 @@ pub struct MonitorRing<T = PvField> {
 /// alias because that is the only element type a `SharedPV` ever queues.
 pub type MonitorInbox = MonitorRing<PvField>;
 
-/// How a full ring folds a newer element into its tail — pvxs
+/// How a full ring folds an element into the one before it — pvxs
 /// `servermon.cpp:283-286` `queue.back().assign(val)`.
 ///
 /// The rule belongs to the element type, not to the ring: a whole value
@@ -298,8 +298,16 @@ pub type MonitorInbox = MonitorRing<PvField>;
 /// has to keep the tail's marks, or the leaves only the squashed-away
 /// update changed reach the client as "unchanged" and go stale there.
 pub trait SquashTail {
-    /// Fold `newer` into `self`, the ring's tail.
+    /// Fold `newer` into `self`, the element before it.
     fn squash(&mut self, newer: Self);
+
+    /// Whether [`Self::squash`] of `newer`, the next element, loses a value of
+    /// `self`. Two that share no leaf are joined in a full ring before a value
+    /// is written over. The default folds every post into the tail, as pvxs.
+    fn shares_leaf(&self, newer: &Self) -> bool {
+        let _ = newer;
+        true
+    }
 
     /// pvxs's null `Value`, the end of the stream: appended even to a full
     /// ring (`servermon.cpp:273`, `|| !val`), so it never replaces the

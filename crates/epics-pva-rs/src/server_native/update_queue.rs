@@ -12,10 +12,10 @@ use crate::pvdata::{PvField, PvStructure, ScalarValue, TypedScalarArray, UnionIt
 /// `queueSize` its client asked for. It counts what waits behind the update
 /// each monitor sends next; that one is never refused, so an update larger
 /// than the bound is still delivered. At the bound a queue does what it does
-/// at `queueSize`: a post folds into its tail. Only what no queue may fold
-/// goes past it: a rights change with the value behind it, the end of the
-/// stream, the one update behind another that waits for a reply, and what a
-/// fold adds to a tail.
+/// at `queueSize`: updates go out as one. Only what no queue may fold goes
+/// past it: a rights change with the value behind it, the end of the stream,
+/// the one update behind another that waits for a reply, and what a fold adds
+/// to an update.
 pub(crate) const MONITOR_QUEUE_BYTES: usize = if cfg!(epics_embedded_target) {
     4 << 20
 } else {
@@ -27,8 +27,9 @@ pub(crate) const MONITOR_QUEUE_BYTES: usize = if cfg!(epics_embedded_target) {
 /// they are no backlog of the client's.
 const HELD_UPDATES: usize = 64;
 
-/// The bytes a connection's monitor queues may hold for one of them to hold more
-/// than its `queueSize` behind a reply. The next reply may wait for all of them.
+/// The bytes a connection's monitor queues may hold for one of them to make
+/// room past its `queueSize` for what stands behind a waiting reply. The next
+/// reply may wait for all of them.
 const HELD_BYTES: usize = 256 << 10;
 
 /// The bytes one connection's monitor queues hold ([`MONITOR_QUEUE_BYTES`]).
@@ -124,7 +125,8 @@ impl QueueBudget {
 pub(crate) enum Posted {
     /// Appended; the queue now holds this many.
     Queued(usize),
-    /// Folded into the tail.
+    /// It found no slot: two updates before it were joined, or it was folded
+    /// into the tail.
     Squashed,
     /// Dropped: full, and the post was a `maybe`.
     Dropped,
@@ -156,7 +158,18 @@ struct Slot<T> {
 /// front.
 pub(crate) struct UpdateQueue<T> {
     slots: VecDeque<Slot<T>>,
+    /// No update before this place can go out with the next one. A post into a
+    /// full queue does not search all of it, which a client may ask for in any
+    /// length.
+    apart: usize,
     budget: Option<Arc<QueueBudget>>,
+}
+
+impl<T: SquashTail> Slot<T> {
+    /// Whether nothing before this update may go out with what comes after it.
+    fn ends_run(&self) -> bool {
+        self.update.is_rights_change() || self.update.is_terminal()
+    }
 }
 
 impl<T> UpdateQueue<T> {
@@ -165,6 +178,7 @@ impl<T> UpdateQueue<T> {
     pub(crate) fn new(budget: Option<Arc<QueueBudget>>) -> Self {
         Self {
             slots: VecDeque::new(),
+            apart: 0,
             budget,
         }
     }
@@ -179,6 +193,7 @@ impl<T> UpdateQueue<T> {
 
     pub(crate) fn pop_front(&mut self) -> Option<T> {
         let slot = self.slots.pop_front()?;
+        self.apart = self.apart.saturating_sub(1);
         self.free_front();
         Some(slot.update)
     }
@@ -229,7 +244,10 @@ impl<T> UpdateQueue<T> {
         self.slots.front().map(|slot| slot.behind)
     }
 
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool)
+    where
+        T: SquashTail,
+    {
         let mut freed = 0;
         self.slots.retain(|slot| {
             let kept = keep(&slot.update);
@@ -238,6 +256,11 @@ impl<T> UpdateQueue<T> {
             }
             kept
         });
+        self.apart = self
+            .slots
+            .iter()
+            .rposition(Slot::ends_run)
+            .map_or(0, |at| at + 1);
         self.give_back(freed);
         self.free_front();
     }
@@ -245,6 +268,7 @@ impl<T> UpdateQueue<T> {
     /// Empty the queue, each update with the reply it stands behind.
     pub(crate) fn take(&mut self) -> impl Iterator<Item = (T, u64)> + use<T> {
         let slots = std::mem::take(&mut self.slots);
+        self.apart = 0;
         self.give_back(slots.iter().map(|slot| slot.charge).sum());
         slots.into_iter().map(|slot| (slot.update, slot.behind))
     }
@@ -274,9 +298,14 @@ impl<T: SquashTail> UpdateQueue<T> {
     /// pvxs `doPost`'s queue step (`servermon.cpp:273-287`). The queue is
     /// full at `limit` updates ([`Self::is_full`]), or at one if the budget has
     /// no room for this one. A terminal is always appended; anything else is
-    /// appended while there is room and, once full, folded into the tail
-    /// ([`SquashTail`], `queue.back().assign(val)`) or, for a `maybe` post,
-    /// dropped.
+    /// appended while there is room and, once full, dropped for a `maybe` post
+    /// or folded into the tail ([`SquashTail`], `queue.back().assign(val)`).
+    ///
+    /// Unlike pvxs, which so loses a value when one member of a group posts
+    /// twice, a full queue whose tail may go first joins the two updates
+    /// nearest the front that can go out as one ([`SquashTail::shares_leaf`]):
+    /// in the order posted, no other choice brings more values in as many
+    /// updates.
     ///
     /// A rights change is appended unless one is still queued: the server
     /// re-checks under the policy in force when it takes the first, so a
@@ -308,29 +337,68 @@ impl<T: SquashTail> UpdateQueue<T> {
             // Folding into it would put it behind the next reply as well.
             || self.slots.len() == 1 && self.front_waits();
         if let Some(charge) = self.room_for(limit, &value, never_folds) {
-            self.slots.push_back(Slot {
-                update: value,
-                charge,
-                behind,
-            });
+            self.push(value, charge, behind);
             return Posted::Queued(self.slots.len());
         }
         if maybe {
             return Posted::Dropped;
         }
-        let behind_front = self.slots.len() > 1;
-        let tail = self
-            .slots
-            .back_mut()
-            .expect("only a queue that holds an update is full");
-        tail.update.squash(value);
-        tail.behind = behind;
-        if behind_front && let Some(budget) = &self.budget {
-            let folded = tail.update.queued_bytes();
-            budget.take(folded);
-            budget.give_back(std::mem::replace(&mut tail.charge, folded));
+        // The queue may stand over its limit: only a pair with the room for
+        // this post is joined, or it would write over what the join put there.
+        match self.oldest_pair() {
+            Some(at) if let Some(charge) = self.bytes_for(&value, !self.is_due(behind)) => {
+                let newer = self.slots.remove(at + 1).expect("a pair");
+                self.fold(at, newer.update, newer.behind);
+                self.give_back(newer.charge);
+                self.push(value, charge, behind);
+            }
+            _ => self.fold(self.slots.len() - 1, value, behind),
         }
         Posted::Squashed
+    }
+
+    fn push(&mut self, update: T, charge: usize, behind: u64) {
+        if self.slots.back().is_some_and(Slot::ends_run) {
+            self.apart = self.slots.len();
+        }
+        self.slots.push_back(Slot {
+            update,
+            charge,
+            behind,
+        });
+    }
+
+    /// The first of the two updates nearest the front that can go out as one.
+    ///
+    /// Only where the tail may go: a fold into it, which the join stands for,
+    /// then takes one from what may go too, so [`Self::is_full`] says the same
+    /// after either.
+    fn oldest_pair(&mut self) -> Option<usize> {
+        let tail = self.slots.back()?;
+        if tail.ends_run() || !self.is_due(tail.behind) {
+            return None;
+        }
+        while let Some(newer) = self.slots.get(self.apart + 1) {
+            if !self.slots[self.apart].update.shares_leaf(&newer.update) {
+                return Some(self.apart);
+            }
+            self.apart += 1;
+        }
+        None
+    }
+
+    /// Squash `newer`, posted behind reply `behind`, into the update at `at`.
+    fn fold(&mut self, at: usize, newer: T, behind: u64) {
+        let slot = &mut self.slots[at];
+        slot.update.squash(newer);
+        slot.behind = behind;
+        if at > 0
+            && let Some(budget) = &self.budget
+        {
+            let folded = slot.update.queued_bytes();
+            budget.take(folded);
+            budget.give_back(std::mem::replace(&mut slot.charge, folded));
+        }
     }
 
     /// The charge taken for `value` if it gets a slot, `None` if the queue is
@@ -342,19 +410,26 @@ impl<T: SquashTail> UpdateQueue<T> {
         if !never_folds && self.is_full(limit) {
             return None;
         }
+        if never_folds {
+            let Some(budget) = &self.budget else {
+                return Some(0);
+            };
+            let bytes = value.queued_bytes();
+            budget.take(bytes);
+            return Some(bytes);
+        }
+        // Not full at `limit`: it is held behind a reply.
+        self.bytes_for(value, self.slots.len() >= limit)
+    }
+
+    /// The charge taken for `value` behind the front, `None` if the budget has
+    /// no room for it, or for what is `held` behind a waiting reply.
+    fn bytes_for(&self, value: &T, held: bool) -> Option<usize> {
         let Some(budget) = &self.budget else {
             return Some(0);
         };
         let bytes = value.queued_bytes();
-        if never_folds {
-            budget.take(bytes);
-            return Some(bytes);
-        }
-        let most = if self.slots.len() < limit {
-            budget.limit
-        } else {
-            HELD_BYTES
-        };
+        let most = if held { HELD_BYTES } else { budget.limit };
         budget.try_take(bytes, most).then_some(bytes)
     }
 }
@@ -434,6 +509,9 @@ fn typed_array_bytes(array: &TypedScalarArray) -> usize {
         _ => array.len() * array.scalar_type().element_size(),
     }
 }
+
+#[cfg(test)]
+mod fold_tests;
 
 #[cfg(test)]
 mod tests {

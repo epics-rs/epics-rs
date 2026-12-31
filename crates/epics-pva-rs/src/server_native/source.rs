@@ -2430,6 +2430,37 @@ impl Marks {
         (both, all)
     }
 
+    /// Whether a leaf is marked in both. A mark covers all that lies under
+    /// it, and the root bit counts as every leaf.
+    fn share_leaf(&self, newer: &Self) -> bool {
+        fn below(desc: &FieldDesc, bit: usize, a: &BitSet, b: &BitSet) -> bool {
+            let all = bit..bit + desc.total_bits();
+            if !a.any_in(all.clone()) || !b.any_in(all) {
+                return false;
+            }
+            let FieldDesc::Structure { fields, .. } = desc else {
+                return true;
+            };
+            let mut child = bit + 1;
+            a.get(bit)
+                || b.get(bit)
+                || fields.iter().any(|(_, desc)| {
+                    child += desc.total_bits();
+                    below(desc, child - desc.total_bits(), a, b)
+                })
+        }
+        if let Some(desc) = self.common_type(newer) {
+            return below(desc, 0, &self.bits_in(desc), &newer.bits_in(desc));
+        }
+        let under = |path: &str, of: &str| {
+            path.strip_prefix(of)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        };
+        let newer = newer.paths().unwrap_or_default();
+        let mut older = self.paths().unwrap_or_default().iter();
+        older.any(|a| newer.iter().any(|b| under(a, b) || under(b, a)))
+    }
+
     /// Copy the marked leaves of `newer`, and no other, into `value`, pvxs
     /// `Value::assign`. A value without members is one leaf.
     fn assign(&self, newer: &PvField, value: &mut PvField) {
@@ -2569,6 +2600,13 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
             _ => self.value = newer.value,
         }
         self.type_changed |= newer.type_changed;
+    }
+
+    fn shares_leaf(&self, newer: &Self) -> bool {
+        match (&self.marked, &newer.marked) {
+            (Some(older), Some(newer)) => older.share_leaf(newer),
+            _ => true,
+        }
     }
 
     fn is_terminal(&self) -> bool {

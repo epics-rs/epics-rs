@@ -399,7 +399,8 @@ pub struct MonitorReport {
     pub ioid: u32,
     /// Deepest the op's update queue has been.
     pub max_queue: usize,
-    /// Updates squashed into the queue tail because it was full.
+    /// Updates that found the queue full and took no slot more: two before
+    /// them were joined, or they were squashed into its tail.
     pub n_squash: u64,
 }
 
@@ -419,7 +420,7 @@ impl MonitorStat {
         }
     }
 
-    /// An update was squashed into the full queue's tail.
+    /// An update found the queue full and was squashed.
     pub(crate) fn squashed(&self) {
         self.n_squash.fetch_add(1, Ordering::Relaxed);
     }

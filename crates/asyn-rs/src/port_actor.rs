@@ -5087,22 +5087,41 @@ mod tests {
     /// (asynManager.c:657-663).
     #[test]
     fn a_queue_timeout_after_the_release_took_a_request_lets_it_run() {
-        struct Probe(Log<&'static str>);
-        impl crate::request::CellBody for Probe {
+        struct TimesOut<F>(F);
+        impl<F: Fn() + Send + Sync + 'static> crate::request::CellBody for TimesOut<F> {
             fn process(&self, _: &mut dyn PortCalls) {}
             fn unrun(&self, _: crate::request::Unrun) {
-                self.0.lock().push("probe timed out");
+                (self.0)();
             }
             fn done(self: Arc<Self>) {}
         }
+        let queue = Arc::new(CellQueue::default());
+
+        // The one timer thread stands in this callback until the port took the
+        // request, however long that lasts.
+        let (entered, timer_held) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = parking_lot::Mutex::new(held);
+        let hold = queue.new_cell(Arc::new(TimesOut(move || {
+            entered.send(()).unwrap();
+            let _ = held.lock().recv();
+        })));
+        // not-a-wait: due at once.
+        hold.queue(&AsynUser::new(0).with_queue_timeout(Duration::from_millis(1)))
+            .unwrap();
+        timer_held.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
 
         // not-a-wait: the queue deadline under test.
         let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(20));
         let (lend, _cell, seen) = released_with_a_queued_request(&user);
+        drop(let_go);
         // Alone on the one timer thread, the taken request is armed first and
         // due first, so the timer is past it once a request no port takes,
         // armed after it with a later deadline, times out.
-        let probe = Arc::new(CellQueue::default()).new_cell(Arc::new(Probe(Arc::clone(&seen))));
+        let log = Arc::clone(&seen);
+        let probe = queue.new_cell(Arc::new(TimesOut(move || {
+            log.lock().push("probe timed out")
+        })));
         // not-a-wait: a deadline after the taken request's.
         let later = AsynUser::new(0).with_queue_timeout(Duration::from_millis(40));
         probe.queue(&later).unwrap();
@@ -8150,7 +8169,7 @@ mod tests {
         let (runtime, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
         let handle = runtime.port_handle();
         let get = |user: AsynUser| {
-            let user = user.with_queue_timeout(Duration::from_secs(1));
+            let user = user.with_queue_timeout(fact_budget::FACT_BUDGET);
             handle.submit_blocking(RequestOp::GetOption { key: "k".into() }, user)
         };
         let refused = |r: AsynResult<RequestResult>| match r {

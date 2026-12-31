@@ -42,10 +42,17 @@ An IOC of your own calls `epics_rtems_boot::link_anchor()` in its `main` and
 | `EPICS_RTEMS_KQUEUE` | `1`: sockets wait with kqueue on RTEMS 6, where the default is select; the `epics-rs-env.sh` of series 6 sets it |
 | `RTEMS_USE_STOCK_SPEC` | `1`: build with rustc's own target spec; remove `target/armv7-rtems-eabihf` once when you change it |
 
-The network address comes from DHCP. For a fixed one put
-`-DEPICS_RTEMS_STATIC_IP=\"10.0.0.5\"`,
-`-DEPICS_RTEMS_STATIC_NETMASK=\"255.255.255.0\"` and, if needed,
-`-DEPICS_RTEMS_STATIC_GATEWAY=\"10.0.0.1\"` into `CFLAGS_armv7-rtems-eabihf`.
+The network address comes from DHCP. For a fixed one (the gateway may be left
+out):
+
+```bash
+export CFLAGS_armv7_rtems_eabihf_tls="-DEPICS_RTEMS_STATIC_IP=\"10.0.0.5\" \
+  -DEPICS_RTEMS_STATIC_NETMASK=\"255.255.255.0\" \
+  -DEPICS_RTEMS_STATIC_GATEWAY=\"10.0.0.1\""
+```
+
+With `RTEMS_USE_STOCK_SPEC=1` the name is `CFLAGS_armv7_rtems_eabihf`. Under a
+wrong name the image boots with DHCP and says nothing.
 
 ## Boot command line
 

@@ -23,9 +23,10 @@ This page is the architectural reference. End-user usage is in
                                            ▼
                                 ┌────────────────────────┐
                                 │ ChannelCache           │
-                                │  PV → UpstreamEntry    │
-                                │   ├ broadcast::Sender  │  fan-out
-                                │   └ monitor task       │  (one per PV)
+                                │  PV → ChannelEntry     │
+                                │   ├ held channel       │  (one per PV)
+                                │   └ UpstreamEntry      │  fan-out (one per
+                                │      └ monitor task    │   PV and pvRequest)
                                 └──────────┬─────────────┘
                                            │ pvmonitor / pvput
                                            ▼
@@ -41,64 +42,67 @@ This page is the architectural reference. End-user usage is in
 
 | File | Type / function |
 |------|-----------------|
-| `channel_cache.rs` | `ChannelCache` — `Mutex<HashMap<PV, Arc<UpstreamEntry>>>`, periodic 30s cleanup. |
-| `channel_cache.rs` | `UpstreamEntry` — one upstream monitor task + tokio broadcast sender + cached snapshot + first-event Notify. |
+| `channel_cache.rs` | `ChannelCache` — PV name → `ChannelEntry` (the held upstream channel and its `UpstreamEntry`s) behind one mutex, periodic 30s cleanup. |
+| `channel_cache.rs` | `UpstreamEntry` — one upstream monitor task + cached snapshot + the queues of the downstream monitors it feeds. |
 | `source.rs` | `GatewayChannelSource` — implements `ChannelSource`; bridges downstream ops to the cache. |
 | `gateway.rs` | `PvaGateway` / `PvaGatewayConfig` — builds + owns the cache + downstream server. |
+| `status.rs` | `GatewayStatus` — the status PVs. |
+| `control.rs` | `ControlSource` — the control PVs. |
 | `error.rs` | `GwError` — typed gateway-side errors. |
 | `bin/pva_gateway_rs.rs` | `pva-gateway-rs` daemon binary. |
 
 ## Lifecycle of a downstream op
 
-### Search (`has_pv`)
+### Search (`claims`)
 
 1. Downstream PVA client UDP-broadcasts `SEARCH name`.
 2. The gateway's downstream `PvaServer` UDP responder calls
-   `GatewayChannelSource::has_pv(name)`.
-3. `has_pv` calls `ChannelCache::lookup(name, connect_timeout)`.
-4. Cache miss → spawn an upstream monitor task; insert entry; wait on
-   `first_event` notify with `connect_timeout` (default 5s).
-5. Cache hit (already populated) → instant return.
-6. Returning `Ok` → server emits SEARCH_RESPONSE; downstream client
-   opens TCP and starts ops.
+   `GatewayChannelSource::claims(name)`.
+3. `claims` calls `ChannelCache::search(name)`. The first search for a PV
+   opens its upstream channel, without a monitor, and the cache holds it.
+4. Channel connected → server emits SEARCH_RESPONSE.
+5. Not connected yet → no response now. The server asks once more when the
+   channel connects, for up to 30s, and responds then.
+6. The downstream client opens TCP and creates its channel, which waits up
+   to `connect_timeout` (default 5s) for the upstream channel
+   (`ChannelCache::admit_connection`), and starts ops.
 
-The lookup race is solved by holding the cache mutex across spawn +
-insert so two concurrent searches for the same PV never spawn two
-upstream monitor tasks.
+The cache looks up and inserts under one lock, so two concurrent searches
+for the same PV never open two upstream channels, and two concurrent
+monitors with the same pvRequest never start two upstream monitor tasks.
 
-### Get (`get_value`)
+### Get (`read_checked`)
 
-1. `GatewayChannelSource::get_value` calls `ChannelCache::lookup`
-   (fast path now — entry already populated).
-2. Returns the cached `entry.snapshot()` — the same value the
-   upstream server would return on a fresh GET, no extra round-trip.
+1. `GatewayChannelSource::read_checked` forwards every GET to the upstream
+   server, on the upstream channel the cache holds.
+2. The cached monitor snapshot never answers a GET, as in p2pApp.
 
-### Monitor (`subscribe`)
+### Monitor (`subscribe_seeded`)
 
-1. Source `subscribe(name)` looks up the entry, calls
-   `entry.subscribe()` to get a fresh `broadcast::Receiver`.
-2. Spawns a per-subscriber bridge task that:
-   - sends the cached snapshot first (so the downstream client
+1. The source finds or creates the `UpstreamEntry` for the PV and the
+   client's pvRequest.
+2. It registers the downstream monitor's own queue there, sized by the
+   monitor's `queueSize`:
+   - the cached snapshot comes first (so the downstream client
      immediately sees the current value, matching pvxs),
-   - then forwards every broadcast event into a fresh `mpsc::Sender`,
-   - on `RecvError::Lagged(n)` (slow consumer) it swallows and
-     continues; the next upstream tick resyncs the cache,
-   - on `RecvError::Closed` (entry dropped) it exits.
-3. The downstream server's monitor pipeline drains the mpsc and
+   - the entry then posts each upstream event into every queue,
+   - an event for a full queue merges into the queue's newest one, with
+     the changed and overrun bits of both, as p2pApp's overflow element
+     does; the upstream is never slowed down.
+3. The downstream server's monitor pipeline drains the queue and
    serializes each event into a `MonitorElement` frame.
 
 One upstream subscription serves N downstream subscribers. Mirrors
 p2pApp `MonitorCacheEntry` / `MonitorUser` fan-out.
 
-### Put (`put_value`)
+### Put (`open_put`)
 
-1. Source `put_value(name, value)` ensures the entry exists
-   (`ChannelCache::lookup`).
-2. Converts `PvField` to the string form `pvput` accepts via
-   `pvfield_to_pvput_string` (scalar / scalar-array / NTScalar
-   `.value`).
-3. Calls `client.pvput(name, value_str)` — reuses the existing
-   upstream channel, no fresh CREATE_CHAN.
+1. The downstream PUT op opens one upstream PUT op with the same
+   pvRequest, under the downstream user's own identity, so the upstream
+   IOC's access security sees that user.
+2. Each put forwards the value typed, with the changed bits the client
+   sent, once the gateway's ACF grants it.
+3. The upstream server's answer goes back to the client.
 
 Named users' PUTs and RPCs go upstream on connections of their own, for all
 users together at most half the process's soft open-file limit (512 of
@@ -115,15 +119,16 @@ A 30s tick (matches p2pApp `cacheClean`) scans every entry:
 
 `drop_poke` is bumped by every `lookup` / `subscribe`. So an entry
 that's been completely idle for one full tick AND has no live
-broadcast subscribers is dropped; the upstream monitor task is
-aborted via `AbortOnDrop`.
+downstream monitors is dropped; the upstream monitor task is
+aborted via `AbortOnDrop`. A held upstream channel ages the same way,
+bumped by searches and channel creations, and stays while a downstream
+channel is open on it.
 
 ## Quick start
 
 ```rust
-use std::sync::Arc;
 use std::time::Duration;
-use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
 use epics_pva_rs::server_native::PvaServerConfig;
 
@@ -137,8 +142,10 @@ let cfg = PvaGatewayConfig {
     },
     cleanup_interval: Period::new(Duration::from_secs(30)).unwrap(),
     connect_timeout: Duration::from_secs(5),
+    ..PvaGatewayConfig::default()
 };
-let gw = PvaGateway::start(cfg)?;
+let reactor = Reactor::current().expect("called on a runtime");
+let gw = PvaGateway::start(&reactor, cfg)?;
 gw.run().await?;
 # Ok(())
 # }
@@ -323,25 +330,42 @@ and the pvlist together; a `path` argument replaces the ACF path. Both
 files load before either is swapped in, so a failed reload keeps the
 running policy.
 
+## Status PVs
+
+A `servers` entry of the `pva-gateway-rs` JSON config with `statusprefix`
+serves p4p's status PVs, each named by the prefix as it is written
+(`"GW:"` gives `GW:clients`) and this suffix:
+
+| suffix | content |
+|--------|---------|
+| `clients` | the upstream servers connected |
+| `cache` | the upstream PVs cached |
+| `stats` | the number of cached channels (`ccacheSize`) and monitors (`mcacheSize`) |
+| `refs` | the number of client contexts, connections and servers, and the change since the last update |
+| `StatsTime` | how long the last update took, in seconds |
+| `us:bypv:tx`, `us:bypv:rx`, `ds:bypv:tx`, `ds:bypv:rx` | the ten PVs with the highest byte rate, to and from the upstream servers (`us`) and the downstream clients (`ds`) |
+| `us:byhost:tx`, `us:byhost:rx`, `ds:byhost:tx`, `ds:byhost:rx` | the same by server or client |
+| `poke` | a PUT updates all but the rates now; it needs `WRITE` in the server's ACF, if there is one, and `readOnly` refuses it |
+| `threads` | RPC: the gateway's threads |
+| `asTest` | RPC `pv=`, with `user=`, `peer=` and `roles=` for another client than the caller: what the ACF grants |
+| `asDebug` | RPC: the ACF's inputs and their values |
+
+They are updated every 30s. Every client may read them: the pvlist does not
+apply to them, nor the ACF, `poke` apart. One gateway has one set of values,
+over all its clients and servers, whichever prefix it is read by. The
+top-level key `statsdb` names an sqlite file for the rate tables.
+`dual-gateway-rs` serves no status PVs.
+
+`control_prefix`, which `dual-gateway-rs` has too, serves a few more:
+`<prefix>:cacheSize`, `:upstreamCount`, `:liveSubscribers` and `:report`,
+and the RPCs `:flush`, `:drop` and `:reload`, refused without `control_acf`.
+
 ## Gaps vs pvxs / p2pApp
 
-The current implementation covers the read / monitor / put paths.
+The current implementation covers the read / monitor / put / RPC paths.
 Open work:
 
 - **No GUID-based server tracking** — relies on `PvaClient`'s own
   beacon-driven reconnect. pvxs gateway tracks upstream GUIDs to
   detect IOC restarts; we get the same effect via the underlying
   client.
-- **PUT is string-form only** — `pvfield_to_pvput_string` converts
-  `PvField` → str → `pvput`. Lossy for compound types; awaiting a
-  typed `pvput_field` API in `pva-rs::client::PvaClient`.
-- **No server-side stats publication** — pvxs gateway publishes
-  `gw:status:*` introspection PVs. Not yet implemented; can wire up
-  via a `SharedSource` registered alongside `GatewayChannelSource`
-  in a `CompositeSource` setup.
-- **Per-subscriber moncache queue with overflow accumulation** — p2pApp
-  accumulates change/overrun bits into an "overflow element" when the
-  downstream queue is full. We rely on tokio broadcast's lagged
-  semantics, which drops events but doesn't merge them into a single
-  catch-up frame. Acceptable for steady-state; misses the "tell me
-  what changed while I was away" guarantee.

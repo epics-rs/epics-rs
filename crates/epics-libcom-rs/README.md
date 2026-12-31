@@ -1,72 +1,41 @@
 # epics-libcom-rs
 
-EPICS `libCom` for Rust: the layer an IOC is built *on*, with no record system
-above it.
+EPICS `libCom` for Rust: the layer below the record system of
+[epics-rs](https://github.com/epics-rs/epics-rs). `epics-base-rs` re-exports
+`runtime` and `net`, so depend on this crate only for a client or a tool
+without a database.
 
-| module | C counterpart | what it is |
-|---|---|---|
-| `runtime` | `epicsThread`, `epicsTime`, `errlog`, `envDefs`, `epicsString`, `epicsStdlib`, `taskwd`, `macLib`, `epicsExit` | the task spawn/sleep/interval seam and its two backends, EPICS priority bands, the general-time provider, the environment-parameter table, `errlog` and its log client, the task watchdog, macro expansion, C `strtod`/`strtol` (`runtime::stdlib`), the exit and `cantProceed` paths |
-| `net` | `osiSock` | the EPICS protocols' shared socket layer — async UDP by NIC or by the routing table, interface enumeration, loopback multicast, the SEARCH datagram socket |
-| `shared_array` | `shared_vector` (pvxs) | the array payload an `EpicsValue`, an asyn array read and a monitor queue all share without copying |
-| `walltime` | `epicsTimeStamp` | a wall-clock instant with EPICS nanosecond precision on every platform |
-| `cfmt` | `printf` (glibc) | C's float and integer conversions: `CFloat` prints a double as `%f`/`%e`/`%g` do |
+```toml
+[dependencies]
+epics-libcom-rs = "0.38"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
 
-It exists so a consumer that wants the concurrency and socket primitives — a
-protocol client, a gateway — does not have to take the database with them
-(issue #55).
+```rust
+use epics_libcom_rs::runtime::{env, task};
+use std::time::Duration;
 
-**You usually do not depend on this crate directly.** `epics-base-rs` re-exports
-`runtime` and `net` at their original paths, so `epics_base_rs::runtime::…` and
-`epics_base_rs::net::…` still resolve exactly as before; the split changed no
-call site anywhere in the workspace. Depend on `epics-libcom-rs` only when you
-want the layer *without* `epics-base-rs`.
+#[tokio::main]
+async fn main() {
+    let addresses = env::get_lossy("EPICS_CA_ADDR_LIST");
+    println!("{addresses:?}");
+    let nap = task::sleep(Duration::from_secs(5));
+    if task::timeout(Duration::from_secs(1), nap).await.is_err() {
+        println!("timed out");
+    }
+}
+```
 
-## The two task backends
+| Module | Contents |
+|--------|----------|
+| `runtime` | Tasks, threads and their EPICS priorities, locks, time, errlog, environment, macro expansion |
+| `net` | UDP per network interface, interface list, multicast |
+| `shared_array` | Array payload shared without copying |
+| `walltime` | Time stamp with nanoseconds |
+| `cfmt` | Number formatting as C's `printf` |
 
-`runtime::task`'s spawn/sleep/interval seam has two mutually exclusive
-backends, selected by `build.rs` into one `cfg` so the ~two dozen seam sites
-gate on a single uniform condition:
+The crate has no features. `EPICS_RS_BUILD_EXEC_BACKEND=thread`, set for the
+build, runs tasks on OS threads instead of tokio; RTEMS always does, Windows
+cannot. The parts of `net` that need `socket2` are not there on RTEMS.
 
-- **`tokio_backend`** — the tokio runtime. The hosted default; you get this
-  with no flags.
-- **`exec_backend`** — the std-thread background executor (callback pool +
-  delayed timer + scanOnce worker). Unconditional on RTEMS, which has no
-  tokio reactor.
-
-`EXEC_BACKEND` states which one a given build got, so a crate above can pin its
-own copy of the predicate to it with a `const _: () = assert!(…)` —
-`epics-base-rs` does exactly that.
-
-## Priority inheritance
-
-`runtime::sync::PriorityInheritanceMutex` (and its inline form
-`PinnedPriorityInheritanceMutex`) is a `pthread_mutex_t` carrying
-`PTHREAD_PRIO_INHERIT` on Linux and RTEMS in every build, as C's
-`posix/osdMutex.c` builds every mutex (epics-base 7-E `5a8b6e41`). Where the
-kernel refuses PI it degrades to a plain mutex as C does, and
-`is_pi_mutex_active` reports which. Elsewhere it is `parking_lot::Mutex`.
-
-## Backend lever
-
-`EPICS_RS_BUILD_EXEC_BACKEND=thread` selects `exec_backend` on a **hosted**
-target: a Linux (e.g. PREEMPT_RT) blocking-front-end deployment that wants the
-same runtime-free spawn/timer backend the RTEMS build uses, driving async
-record-processing completion on dedicated OS threads instead of a tokio
-runtime. Unset or `tokio` is the hosted default. It is a variable and not a
-cargo feature because a feature that flips a backend is not additive: while it
-was one, `--all-features` turned the reactor *off* and no single invocation
-meant "everything on". Every `build.rs` that reads it also emits
-`cargo::rerun-if-env-changed`, so changing the value rebuilds what depends on
-it.
-
-## RTEMS
-
-The `net` module's socket-bearing submodules — `async_udp_v4` (`tokio_backend`
-only), `iface_map` and `loopback_mcast` (off every embedded target) — are
-host-only: `socket2` does not build for `armv7-rtems-eabihf`, and the RTEMS
-CA server uses the separate raw-libc socket driver. The wire constants beside
-them stay on every target, because the PVA SEARCH decoder has to embed them on
-RTEMS too.
-
-`./scripts/rtems-check.sh` compiles this crate for the target in both build
-configurations.
+API documentation: [docs.rs/epics-libcom-rs](https://docs.rs/epics-libcom-rs)

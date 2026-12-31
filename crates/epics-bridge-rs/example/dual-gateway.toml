@@ -3,24 +3,47 @@
 
 [ca]
 # enabled = true                        # set false to disable the CA gateway
+# Without pvlist, access or command the CA gateway takes gateway.pvlist,
+# gateway.access and gateway.command from the working directory when they
+# exist. A gateway.access found there can grant writes.
 # pvlist = "/etc/gw/gateway.pvlist"
 # access = "/etc/gw/access.acf"
 # putlog = "/var/log/gateway-puts.log"
+# putlog_all = false                    # true = broader fail-loud audit (non-C)
 # preload = "/etc/gw/preload.txt"
 # command = "/etc/gw/command.cmd"      # SIGUSR1-triggered (Unix)
+# report = "/var/log/gateway.report"   # override default report file (gateway.report)
+# no_report = false                     # true = disable the report file entirely
 # port = 5064
+# workers = 2                            # tokio worker threads
+# sip = "192.168.1.10"                   # -sip: EPICS_CAS_INTF_ADDR_LIST
+# signore = "192.168.9.0"                # -signore: EPICS_CAS_IGNORE_ADDR_LIST
+# cip = "10.0.0.1 10.0.0.2"              # -cip: EPICS_CA_ADDR_LIST (+AUTO=NO)
+# cport = 5066                           # -cport: EPICS_CA_SERVER_PORT
 # read_only = false
-# stats_prefix = "gateway:"
+# no_cache = false                       # -no_cache: forward gets, lazy monitor
+# mask = "va"                            # -mask: upstream monitor events (v a l p)
+# archive = false                        # -archive: DBE_LOG monitors of their own
+# stats_prefix = "gateway"               # bare namespace; ':' added at publish
 # heartbeat_interval = 1
 # cleanup_interval = 10
 # stats_interval = 10
+# connect_timeout = 1                    # upstream connect timeout (s)
+# inactive_timeout = 7200                # idle PV -> inactive (s)
+# dead_timeout = 120                     # disconnected PV -> dead (s)
+# disconnect_timeout = 7200              # active PV disconnect grace (s)
+# reconnect_inhibit = 300                # post-beacon reconnect inhibit (s)
 
 [pva]
 # enabled = true                        # set false to disable the PVA gateway
 # bind = "0.0.0.0"
+# workers = 2                           # tokio worker threads
 # tcp_port = 5075
 # udp_port = 5076
 # connect_timeout_secs = 5
 # cleanup_interval_secs = 30
 # control_prefix = "gw"
 # prefetch = ["UPS:VOLTAGE", "UPS:CURRENT"]
+# pvlist = "/etc/gw/pva.pvlist"
+# access = "/etc/gw/pva.acf"
+# putlog = "/var/log/pva-gateway-puts.log"  # must differ from [ca] putlog

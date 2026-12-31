@@ -31,8 +31,9 @@ none, as libca does. A running client looks at the interfaces again
 when it searches, at most every 15 s, so one started before the network
 is up finds its servers without a restart; libca reads them once.
 
-`NO` → use **only** what's in `EPICS_CA_ADDR_LIST` (which must be
-non-empty, otherwise the search engine will silently send no traffic).
+`NO` → use **only** what's in `EPICS_CA_ADDR_LIST`. When that is empty
+too, only `EPICS_CA_NAME_SERVERS` and `EPICS_CA_DISCOVERY` find servers;
+no message says so.
 
 ### `EPICS_CA_SERVER_PORT` (libca)
 
@@ -55,9 +56,19 @@ The echo response timeout (5 s) is not configurable.
 
 ### `EPICS_CA_MAX_ARRAY_BYTES` (libca)
 
-Maximum payload size for any single CA message, in bytes. Default:
-16 MB. Both client and server respect this; messages larger than
-this are rejected at parse time.
+Largest array a client or server takes in, in bytes. Default: 16384.
+Counts only when `EPICS_CA_AUTO_ARRAY_BYTES` is not `YES`: a client then
+skips a larger reply and a server refuses a larger request with
+`ECA_TOLARGE`. The circuit stays open in both cases.
+
+### `EPICS_CA_AUTO_ARRAY_BYTES` (libca)
+
+`YES` (default) → the receive buffer grows with the array, and
+`EPICS_CA_MAX_ARRAY_BYTES` does not limit it. A server still refuses a
+request over 16 MiB (`MAX_FRAME_BODY_BYTES`) with `ECA_TOLARGE`; C has no
+such limit. A client takes a reply of any size.
+
+Any other value → `EPICS_CA_MAX_ARRAY_BYTES` is the limit.
 
 ### `EPICS_CA_MAX_SEARCH_PERIOD` (libca)
 
@@ -96,6 +107,51 @@ the IOC. Default: empty (no nameserver connections).
 EPICS_CA_NAME_SERVERS="ns1.facility.org:5064 ns2.facility.org:5064"
 ```
 
+### `EPICS_CA_MCAST_TTL` (libca)
+
+Time to live of searches and beacons sent to a multicast address.
+Default: 1 (the local network), also for a value outside 1..255.
+
+### `EPICS_CA_DISCOVERY` (rust-only)
+
+Whitespace-separated other ways to find servers, added to the address
+list. Default: none.
+
+- `static:<addr>[,<addr>…]`: fixed addresses
+- `dnssd:<zone>`: DNS-SD in this zone; needs the `discovery` feature
+
+See `12-discovery.md`.
+
+### `EPICS_CA_DNS_REFRESH_SECS` (rust-only)
+
+How often, in seconds, the host names in `EPICS_CA_ADDR_LIST` are looked
+up again. Default: 60, also for 0.
+
+### `EPICS_CA_NAMESERVER_QUEUE_DEPTH` (rust-only)
+
+Search frames held for each server of `EPICS_CA_NAME_SERVERS`.
+Default: 256. Minimum: 8.
+
+### `EPICS_CA_BEACON_REQUIRE_SIGNED` (rust-only)
+
+`NO` → a client that verifies signed beacons (`cap-tokens` feature) counts
+unsigned ones but still uses them. Default: they are dropped.
+
+### `EPICS_CA_TLS_*` (rust-only)
+
+Client side of TLS, in a build with the `experimental-rust-tls` feature. A
+build without it refuses to start a client when one of the first four is set.
+See `11-tls-design.md`.
+
+- `EPICS_CA_TLS_ROOTS_FILE`: CA certificates that sign the servers. Turns
+  TLS on
+- `EPICS_CA_TLS_CLIENT_CERT`, `EPICS_CA_TLS_CLIENT_KEY`: the client's own
+  certificate and key (mTLS); set both or neither
+- `EPICS_CA_TLS_SERVER_NAME`: name expected in every server certificate
+- `EPICS_CA_TLS_SNI_MAP`: `addr[:port]=hostname` entries, the name expected
+  from single servers
+- `EPICS_CA_TLS_HANDSHAKE_TMO`: seconds. Default: 10. Minimum: 1
+
 ### `EPICS_CA_MONITOR_QUEUE` (rust-only)
 
 Per-subscription mpsc capacity on the **client** side. Default: 256.
@@ -106,7 +162,7 @@ slower than events arrive), the newest update replaces the one held in
 the subscription's coalesce slot, so the consumer still gets the latest
 value but not every intermediate one; raise the queue to keep more.
 
-### `EPICS_CA_USE_SHELL_VARS` (libca)
+### `EPICS_CA_USE_SHELL_VARS` (rust-only)
 
 `YES` → expand `${VAR}` and `$(VAR)` references in PV names against
 the process environment (`expand_shell_vars` in `client/mod.rs`).
@@ -122,10 +178,11 @@ EPICS_CA_USE_SHELL_VARS=YES caget-rs '${DETECTOR}:VAL'
 
 ### `EPICS_CAS_INTF_ADDR_LIST` (libca)
 
-Whitespace-separated IPv4 addresses to bind UDP responder sockets on.
+Whitespace-separated IPv4 addresses the server listens on, TCP and UDP.
 Default: `0.0.0.0` (one socket on all interfaces). Each entry gets
 UDP responder threads of its own — use this on multi-NIC IOCs that need
-to answer searches from multiple subnets reliably.
+to answer searches from multiple subnets reliably. A multicast address
+is joined as a group.
 
 ```bash
 EPICS_CAS_INTF_ADDR_LIST="10.0.1.5 10.0.2.5"
@@ -133,19 +190,23 @@ EPICS_CAS_INTF_ADDR_LIST="10.0.1.5 10.0.2.5"
 
 ### `EPICS_CAS_BEACON_ADDR_LIST` (libca)
 
-Whitespace-separated `host[:port]` destinations for beacon
-broadcasts. Default: empty.
+Whitespace-separated `host[:port]` destinations for beacons. An entry
+without a port uses `EPICS_CAS_BEACON_PORT`. Default: empty.
+`EPICS_CA_ADDR_LIST` is not used instead, as in C.
 
-When unset and `EPICS_CAS_AUTO_BEACON_ADDR_LIST=YES` (the default),
-the beacon emitter falls back to:
-
-1. `EPICS_CA_ADDR_LIST` (if set)
-2. Auto-discovered per-NIC broadcasts via `iface_v4`
-3. `255.255.255.255` as last resort
+When this list is empty and `EPICS_CAS_AUTO_BEACON_ADDR_LIST` is `NO`,
+the server prints `Warning: RSRV has empty beacon address list` and
+sends no beacons.
 
 ### `EPICS_CAS_AUTO_BEACON_ADDR_LIST` (libca)
 
-`YES` (default) → also include auto-discovered NIC broadcasts.
+`YES` (default) → also include auto-discovered NIC broadcasts: those of
+the interfaces in `EPICS_CAS_INTF_ADDR_LIST` when it is set, of every
+interface otherwise.
+
+### `EPICS_CAS_BEACON_PORT` (libca)
+
+UDP port beacons are sent to. Default: `EPICS_CA_REPEATER_PORT`.
 
 ### `EPICS_CAS_IGNORE_ADDR_LIST` (libca)
 
@@ -154,7 +215,9 @@ search responder. Useful for filtering test or rogue clients.
 
 ### `EPICS_CAS_BEACON_PERIOD` (libca)
 
-Steady-state beacon period in seconds. Default: 15. Minimum: 0.1.
+Steady-state beacon period in seconds. Default: 15. When unset,
+`EPICS_CA_BEACON_PERIOD` (libca), its old name, is read. A value that is
+not a positive number is reported, and 15 used.
 
 The beacon emitter starts at 20 ms when the server starts, and again
 after each `CaServer::trigger_beacon_anomaly`, and doubles up to this
@@ -163,8 +226,8 @@ disconnect do not restart it.
 
 ### `EPICS_CAS_SERVER_PORT` (libca)
 
-Used by some `softIoc` configurations. `epics-ca-rs` itself uses
-`EPICS_CA_SERVER_PORT` for the `--port` default.
+TCP and UDP port of the server. When unset, `EPICS_CA_SERVER_PORT` is
+used, then 5064. `softioc-rs --port` comes before both.
 
 ### `asCheckClientIP` — an iocsh knob, not an environment variable
 
@@ -234,6 +297,23 @@ subscription count limit, refusing only on genuine memory exhaustion.
 Minimum (when set): 1. When the variable is set, excess `EVENT_ADD`
 requests get `ECA_ALLOCMEM`.
 
+### `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV` (rust-only)
+
+Maximum number of subscriptions to one PV, over all clients.
+Default: 1024. Minimum: 8.
+
+### `EPICS_CAS_MAX_EVENTS_PER_CHAN` (rust-only)
+
+Size of the event queues a client's subscriptions share, C's fixed
+`EVENTSPERQUE`. A queue holds four times as many updates; once only this
+much room is left, a subscription's newest update replaces its last one.
+Default: 36. Range: 4..65535; the server reports a value outside it.
+
+### `EPICS_CAS_SEND_TMO` (rust-only)
+
+Seconds after which a client that does not read is disconnected.
+Default: 5. Minimum: 0.1.
+
 ### `EPICS_CAS_AUDIT_FILE` (rust-only)
 
 Path to a JSON-Lines audit log. When set, the server appends one
@@ -276,9 +356,15 @@ How many consecutive dropped messages cause the connection to be
 torn down. Default: 100. Set to 0 to never disconnect (drop-only
 mode).
 
+### `EPICS_CAS_UDP_SEARCH_RATE_LIMIT` (rust-only)
+
+UDP searches answered per second for one client address; the rest are
+dropped. Default: 0 (no limit).
+
 ### `EPICS_CAS_INTROSPECTION_ADDR` (rust-only)
 
-`host:port` to bind the HTTP introspection endpoint. When set, the
+Numeric `address:port` to bind the HTTP introspection endpoint; with a
+host name it is not opened, and nothing says so. When set, the
 server exposes `/healthz`, `/info`, `/clients`, `/queues` (GET) and
 `/drain`, `/reload-acf`, `/reload-tls` (POST) for external supervisors (Kubernetes
 probes, oncall dashboards). Plain JSON, no auth — bind to
@@ -294,35 +380,40 @@ default), SIGTERM ends the IOC at once, as it does a C IOC. A value
 that does not parse means 30. POST /drain only stops new connections.
 Set to bracket your Kubernetes `terminationGracePeriodSeconds`.
 
+### `EPICS_CAS_TLS_*` (rust-only)
+
+Server side of TLS, in a build with the `experimental-rust-tls` feature. A
+build without it refuses to start a server when one of the files is set.
+See `11-tls-design.md`.
+
+- `EPICS_CAS_TLS_CERT_FILE`, `EPICS_CAS_TLS_KEY_FILE`: the server's
+  certificate and key. Both together turn TLS on
+- `EPICS_CAS_TLS_CLIENT_CA_FILE`: CA certificates that sign the clients;
+  every client must then show a certificate (mTLS)
+- `EPICS_CAS_TLS_HANDSHAKE_TMO`: seconds. Default: 10. Minimum: 1
+
 ### `EPICS_CAS_TLS_MODE` (rust-only)
 
-Selects the wire-level TLS negotiation mode when TLS is enabled.
+Meant to select the wire-level TLS negotiation mode. It has no effect
+yet: the server always works as `rust-only`.
 
-- `rust-only` (default): the entire TCP stream is wrapped in TLS
+- `rust-only`: the entire TCP stream is wrapped in TLS
   from byte zero — interoperable with other `epics-ca-rs` peers, not
   with C tooling.
 - `ca-secure-draft`: placeholder for upstream `epics-base` 7
-  ca-secure spec interop. Currently falls back to `rust-only` with a
-  debug log; see `crates/epics-ca-rs/doc/11-tls-design.md` and `src/tls/ca_secure.rs`
-  for the design path.
+  ca-secure spec interop; see `crates/epics-ca-rs/doc/11-tls-design.md`
+  and `src/tls/ca_secure.rs` for the design path.
 
 ### `EPICS_CA_RS_CHAOS` (rust-only)
 
 Comma-separated fault-injection directives: `drop:5%`, `stall:50ms`,
-`reorder:1%`, `seed:42`. Wired into the TCP server read path for
-soak / chaos testing. Default: unset (no overhead). See
-`src/chaos.rs` for the full grammar.
+`seed:42`; `reorder:1%` is accepted but has no effect yet. Wired into
+the TCP server read path for soak / chaos testing. Default: unset (no
+overhead). See `src/chaos.rs` for the full grammar.
 
 ## Compatibility notes
 
-The **rust-only** variables (`EPICS_CA_MONITOR_QUEUE`,
-`EPICS_CAS_INACTIVITY_TMO`, `EPICS_CAS_MAX_CHANNELS`,
-`EPICS_CAS_MAX_SUBS_PER_CHAN`, `EPICS_CAS_AUDIT_FILE`,
-`EPICS_CAS_AUDIT`, `EPICS_CAS_RATE_LIMIT_*`,
-`EPICS_CAS_INTROSPECTION_ADDR`, `EPICS_CAS_DRAIN_GRACE_SECS`,
-`EPICS_CA_RS_CHAOS`, `EPICS_CAS_TLS_MODE`,
-`EPICS_CAS_UDP_SEARCH_RATE_LIMIT`) are no-ops if observed by
-libca/rsrv.
+The **rust-only** variables are no-ops if observed by libca/rsrv.
 They were chosen to mirror libca's variable-naming convention so
 operators don't need to learn a separate vocabulary.
 
@@ -331,12 +422,9 @@ documented libca defaults.
 
 ## Verification
 
-You can confirm at runtime which addresses the search engine is
-sending to by setting `CA_RS_DEBUG=1` (compile-time gated debug
-print, currently disabled in release builds — see git history for
-how to re-enable during local debugging).
-
-For env-var observability without recompiling, the `ca-soak` binary
-prints the parsed address list in its initial `CA server: UDP search
-on port X, beacons → N address(es)` line (server side) or via
-`CaDiagnostics::history` event records (client side, post-run).
+- `ca-lint-rs --env` checks the `EPICS_CA*` variables that are set, and
+  names those that do not exist.
+- `casr 1` in the shell of an IOC lists the addresses it listens on and
+  the ones it sends beacons to.
+- `CaClient::diagnostics()` gives a client's counters and its last
+  connects, disconnects and beacon events.

@@ -10,12 +10,13 @@ obvious from a fresh clone.
 git clone https://github.com/epics-rs/epics-rs
 cd epics-rs
 cargo build --workspace        # rustup picks the pinned toolchain
-cargo nextest run --workspace  # or: cargo test --workspace
+cargo nextest run --profile ci --workspace --exclude epics-oracle-rs
 ```
 
-The toolchain is pinned by `rust-toolchain.toml` (currently 1.99.0,
-edition 2024) — rustup installs it automatically. No EPICS C installation
-is needed for the default build and test run.
+The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml)
+(edition 2024) — rustup installs it automatically. No EPICS C installation
+is needed for these commands. The tests run with
+[cargo-nextest](https://nexte.st): `cargo install --locked cargo-nextest`.
 
 ## Before you push
 
@@ -24,7 +25,7 @@ CI enforces, in this order — run the same commands locally:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace
+cargo nextest run --profile ci --workspace --exclude epics-oracle-rs
 cargo test --doc --workspace     # nextest does not run doctests
 ```
 
@@ -33,19 +34,27 @@ Warnings are errors. Please fix at the source rather than adding
 
 ## Tests that need a C EPICS installation
 
-Tests marked `#[ignore]` (mostly `interop`/`tls_interop`/`stability` in
-`epics-pva-rs`, and the oracle harness) drive the **compiled C tools**
-(`softIoc`, `caget`, `pvxget`, ...) against the Rust implementation. They
-are skipped by default, so a plain `cargo nextest run` never needs EPICS
-installed.
+The `reference_*` tests compare the port with the C and C++ sources and with
+what their build makes, such as `snc`. They look for the **built** checkouts in
+`EPICS_BASE`, `EPICS_MODULES` (synApps) and `PVXS_HOME`, or beside this
+repository as `epics-base`, `epics-modules` and `pvxs`, and fail without them.
+A plain `cargo nextest run` includes them; `--profile ci` leaves them out.
+
+The interop tests (mostly `interop_*` in `epics-ca-rs` and `interop_pvxs` in
+`epics-pva-rs`) drive the **compiled C tools** (`softIoc`, `caget`, `pvxget`,
+...) against the Rust implementation. They are skipped by default.
 
 To run them, build [EPICS Base](https://github.com/epics-base/epics-base)
-(and [pvxs](https://github.com/epics-base/pvxs) for PVA tests), put their
-`bin/<host-arch>` on `PATH`, and run:
+and [pvxs](https://github.com/epics-base/pvxs), put their `bin/<host-arch>`
+on `PATH`, set `EPICS_BASE` and `PVXS_HOME` to the two checkouts, and run:
 
 ```bash
-cargo nextest run --workspace --run-ignored all
+cargo nextest run --profile interop --workspace --all-features \
+    --exclude epics-oracle-rs --run-ignored all
 ```
+
+`.github/workflows/interop.yml` shows what the TLS and pyepics tests need
+besides.
 
 The **differential oracle** (`crates/epics-oracle-rs`) boots the C
 `softIoc` and the Rust IOC on the same `.db`, drives both with identical
@@ -55,7 +64,9 @@ CA operations, and diffs what a client can observe:
 cargo run -p epics-oracle-rs --bin oracle -- --help
 ```
 
-CI runs these in the gated `interop.yml` workflow.
+It needs built C trees, and its own tests fail without them; see
+[its README](crates/epics-oracle-rs/README.md). CI runs the interop tests in
+the gated `interop.yml` workflow, and does not run the oracle.
 
 ## Generated code — do not hand-edit
 
@@ -64,7 +75,7 @@ vendored `.dbd` files. Edit the `.dbd` (or the generator), then:
 
 ```bash
 cargo run -p dbd-codegen -- --write   # regenerate
-cargo run -p dbd-codegen -- --check   # what CI runs; drift is a failing test
+cargo run -p dbd-codegen -- --check   # reports drift; a test in CI fails on it too
 ```
 
 ## Porting rules
@@ -80,7 +91,7 @@ EPICS Base / pvxs unless a deviation is documented.
 ## Commit messages
 
 `type(scope): imperative summary` — e.g. `fix(pva): ...`,
-`doc(rtems): ...`, `test(oracle): ...`. Look at `git log` and match.
+`docs(rtems): ...`, `test(oracle): ...`. Look at `git log` and match.
 
 ## License
 

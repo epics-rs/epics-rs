@@ -3651,6 +3651,11 @@ impl PvDatabase {
     /// code and need to be visible to CA monitors without triggering record
     /// processing. Clears UDF on a value-field write, as `dbPut` does.
     ///
+    /// To a simple PV it is its owner's write
+    /// ([`crate::server::pv::ProcessVariable::set`]): `TypeMismatch`, storing
+    /// and posting nothing, for a number the PV's type has no room for. A
+    /// record's field and [`Self::put_pv`] take C's cast of it.
+    ///
     /// `origin`: writer ID for self-write filtering. Subscribers with the
     /// same `ignore_origin` will skip this event. Pass 0 to disable.
     pub async fn put_pv_and_post(&self, name: impl AsRef<[u8]>, value: EpicsValue) -> CaResult<()> {
@@ -3680,7 +3685,8 @@ impl PvDatabase {
 
     /// Store a full snapshot (value + alarm status/severity + timestamp) on
     /// a simple PV and post it to every value, log and alarm monitor
-    /// ([`crate::server::pv::ProcessVariable::set_snapshot`]). Returns `ChannelNotFound` for
+    /// ([`crate::server::pv::ProcessVariable::set_snapshot`], which refuses
+    /// what [`Self::put_pv_and_post`] does). Returns `ChannelNotFound` for
     /// record-backed PVs (those carry their own alarm engine).
     pub async fn put_pv_and_post_snapshot(
         &self,
@@ -3744,8 +3750,8 @@ impl PvDatabase {
     /// control-DBR timestamp left as-is (`gatePv.cc:1594-1595`).
     ///
     /// Returns `ChannelNotFound` for record-backed PVs, and `TypeMismatch`,
-    /// changing and posting nothing, for a value with no conversion to the
-    /// PV's type.
+    /// changing and posting nothing, for a value that
+    /// [`crate::server::pv::ProcessVariable::set`] refuses.
     pub async fn post_pv_property(
         &self,
         name: impl AsRef<[u8]>,
@@ -5565,7 +5571,7 @@ fn put_simple_pv(pv: &crate::server::pv::ProcessVariable, value: EpicsValue) -> 
     pv.put(value).map_err(|_| not_its_type(pv))
 }
 
-/// The refusal of a value with no conversion to `pv`'s type.
+/// The refusal of a value that `pv`'s type does not take.
 fn not_its_type(pv: &crate::server::pv::ProcessVariable) -> CaError {
     CaError::TypeMismatch(pv.name.to_string())
 }
@@ -7298,6 +7304,35 @@ record(ai, "OTHER") {
         assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(3.0));
         db.put_pv_and_post("P", text("4.5")).await.unwrap();
         assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(4.5));
+    }
+
+    /// A number a simple PV's type has no room for is C's cast of it by a put,
+    /// and refused by the owner's writes.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_casts_what_an_owners_write_refuses() {
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::Short(0)).await.unwrap();
+        let of = |v: f64| EpicsValue::Double(v);
+        db.put_pv("P", of(70000.0)).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4464));
+        db.put_pv_no_process("P", of(70001.0)).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4465));
+        let mut snapshot = db.find_pv("P").unwrap().snapshot();
+        snapshot.value = of(f64::NAN);
+        for refused in [
+            db.put_pv_and_post("P", of(70000.0)).await,
+            db.put_pv_and_post_with_origin("P", of(f64::NAN), 3).await,
+            db.put_pv_and_post_snapshot("P", snapshot.clone()).await,
+            db.post_pv_property("P", snapshot).await,
+        ] {
+            assert!(matches!(
+                refused,
+                Err(crate::error::CaError::TypeMismatch(_))
+            ));
+        }
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4465));
+        db.put_pv_and_post("P", of(4.7)).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Short(4));
     }
 
     /// The `dbPutField` routes accept link fields, but their DISP, request

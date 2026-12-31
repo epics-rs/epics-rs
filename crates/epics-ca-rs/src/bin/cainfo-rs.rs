@@ -188,17 +188,21 @@ async fn main() {
     // C reads the name once and prints the address where the resolver has not
     // answered yet, which is by luck where one answers. This waits for it: once
     // for all PVs, and not for long where none answers.
+    // Every channel is asked before that wait: it may be lost in it.
     let names_by = epics_base_rs::runtime::task::deadline_from_now(timeout.min(NAMES_WAIT));
+    let connected: Vec<_> = channels
+        .iter()
+        .map(|ch| ch.info_and_host_by(names_by))
+        .collect();
     let mut failed = false;
-    for (pv_name, ch) in pv_names.iter().zip(&channels) {
-        match ch.info().await {
-            Ok(info) => {
+    for (pv_name, connected) in pv_names.iter().zip(connected) {
+        match connected {
+            Ok((info, host)) => {
                 // C `cainfo.c:101` prints `ca_host_name(chid)` — the
-                // reverse-resolved name, not the dotted IP (W10-B5). The
-                // resolution lives behind `CaChannel::host_name`, the
-                // `ca_host_name` analog; `info.server_addr` is the raw peer
-                // address and must not reach this line.
-                let host = ch.host_name_by(names_by).await.unwrap_or_default();
+                // reverse-resolved name, not the dotted IP (W10-B5):
+                // `info.server_addr` is the raw peer address and must not
+                // reach this line.
+                let host = host.await;
                 use std::io::Write as _;
                 let _ = std::io::stdout()
                     .lock()

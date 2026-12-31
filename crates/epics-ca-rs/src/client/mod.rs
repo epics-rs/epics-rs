@@ -2705,15 +2705,17 @@ impl CaChannel {
     /// Get channel-level metadata (native type, element count, host, access rights)
     /// without performing a CA read.
     pub async fn info(&self) -> CaResult<ChannelInfo> {
-        self.with_installed(|snap| {
-            Ok(ChannelInfo {
-                pv_name: PvString::from(&*self.pv_name),
-                server_addr: snap.server_addr,
-                native_type: snap.native_type,
-                element_count: snap.element_count,
-                access_rights: snap.access_rights,
-            })
-        })
+        self.with_installed(|snap| Ok(self.info_of(snap)))
+    }
+
+    fn info_of(&self, snap: &ChannelSnapshotPublic) -> ChannelInfo {
+        ChannelInfo {
+            pv_name: PvString::from(&*self.pv_name),
+            server_addr: snap.server_addr,
+            native_type: snap.native_type,
+            element_count: snap.element_count,
+            access_rights: snap.access_rights,
+        }
     }
 
     /// Number of SEARCH attempts the engine has emitted on behalf of
@@ -4623,16 +4625,23 @@ impl CaChannel {
         self.with_installed(|snap| Ok(snap.writer.io.host.get()))
     }
 
-    /// [`Self::host_name`] once the lookup has answered, or as it stands at
-    /// `deadline`. For `cainfo-rs`, which asks as soon as it has connected.
+    /// [`Self::info`], and the [`Self::host_name`] of that same server once its
+    /// lookup has answered, or as it stands at `deadline`. For `cainfo-rs`,
+    /// which asks as soon as it has connected.
     #[doc(hidden)]
-    pub async fn host_name_by(
+    pub fn info_and_host_by(
         &self,
         deadline: epics_base_rs::runtime::task::Instant,
-    ) -> CaResult<Vec<u8>> {
-        let circuit = self.with_installed(|snap| Ok(snap.writer.io.clone()))?;
-        let _ = epics_base_rs::runtime::task::timeout_at(deadline, circuit.host.answered()).await;
-        self.host_name().await
+    ) -> CaResult<(ChannelInfo, impl Future<Output = Vec<u8>> + use<>)> {
+        self.with_installed(|snap| {
+            let circuit = snap.writer.io.clone();
+            let host = async move {
+                let answered = circuit.host.answered();
+                let _ = epics_base_rs::runtime::task::timeout_at(deadline, answered).await;
+                circuit.host.get()
+            };
+            Ok((self.info_of(snap), host))
+        })
     }
 
     /// Server's CA minor protocol version: its `CA_PROTO_VERSION` reply on the
@@ -6470,8 +6479,9 @@ mod host_name_tests {
         }
         DNS.answer("ioc.lab:5064");
         for ch in &channels {
-            let name = ch.host_name_by(deadline_from_now(fact_budget::FACT_BUDGET));
-            assert_eq!(name.await.unwrap(), b"ioc.lab:5064");
+            let by = deadline_from_now(fact_budget::FACT_BUDGET);
+            let (_, name) = ch.info_and_host_by(by).expect("connected");
+            assert_eq!(name.await, b"ioc.lab:5064");
             assert_eq!(at_once(ch), b"ioc.lab:5064");
         }
         assert_eq!(DNS.asked(1).len(), 1);
@@ -6483,13 +6493,33 @@ mod host_name_tests {
         let ch = connected_on(&circuit(Engine::leaked(|a| DNS.resolve(a))));
         for wait in [Duration::ZERO, Duration::from_millis(50)] {
             let by = deadline_from_now(wait);
-            let name = epics_base_rs::runtime::task::timeout(
-                fact_budget::FACT_BUDGET,
-                ch.host_name_by(by),
-            );
+            let (_, name) = ch.info_and_host_by(by).expect("connected");
+            let name = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, name);
             let name = name.await.expect("the wait ends at its deadline");
-            assert_eq!(name.unwrap(), b"192.0.2.1:5064");
+            assert_eq!(name, b"192.0.2.1:5064");
             assert!(Instant::now() >= by);
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_server_lost_in_the_wait_is_the_one_that_is_named() {
+        static DNS: Dns = Dns::new();
+        let engine = Engine::leaked(|a| DNS.resolve(a));
+        for replaced in [false, true] {
+            let ch = connected_on(&circuit(engine));
+            let by = deadline_from_now(fact_budget::FACT_BUDGET);
+            let (_, name) = ch.info_and_host_by(by).expect("connected");
+            let mut name = std::pin::pin!(name);
+            let first = name.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(first.is_pending(), "no answer yet");
+            ch.unpublish();
+            if replaced {
+                let next = engine.look_up("192.0.2.2:5064".parse().unwrap());
+                let next = types::CircuitIo::on_lane(&callbacks::CallbackLane::inline(), 13, next);
+                ch.publish_on(&TestCircuit::of(next, 0), 2, ChannelState::Connected);
+            }
+            DNS.answer("lost.lab:5064");
+            assert_eq!(name.await, b"lost.lab:5064", "{replaced}");
         }
     }
 }

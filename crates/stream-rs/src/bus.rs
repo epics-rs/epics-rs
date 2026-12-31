@@ -182,9 +182,9 @@ impl DriverCallback {
         self
     }
 
-    pub(crate) fn silence(mut self, before: bool, behind: Arc<AtomicBool>) -> Self {
+    pub(crate) fn silence(mut self, before: bool, behind: Option<Arc<AtomicBool>>) -> Self {
         self.silence = before;
-        self.silent = Some(behind);
+        self.silent = behind;
         self
     }
 

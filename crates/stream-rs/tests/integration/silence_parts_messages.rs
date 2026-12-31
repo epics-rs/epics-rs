@@ -360,6 +360,8 @@ scenes! {
     a_message_in_two_pieces_held: IN, Some("\n"),
         [Hold, Comes("1"), Comes("2"), Silence(300), Comes("3"), Comes("4"), Release]
         => ("34", "1234", 0), "77";
+    the_silence_is_behind_the_second_piece_held: IN, Some("\n"),
+        [Hold, Comes("1"), Comes("2"), Silence(300), Release] => ("12", "12", 0), "77";
     the_time_ends_while_the_record_is_held: IN, Some("\n"),
         [Comes("12"), Hold, Silence(300), Comes("34"), Release] => ("34", "1234", 0), "77";
     the_time_of_a_line_begun_ends_with_more_kept: IN, Some("\n"),

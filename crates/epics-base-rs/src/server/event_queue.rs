@@ -63,8 +63,8 @@
 //! * **Append or replace** — [`EventSink::post`], C `db_queue_event_log`
 //!   (`dbEvent.c:812-852`): with an entry already queued for this monitor AND
 //!   (`flowCtrlMode` OR the ring within `EVENTSPERQUE` of full OR the user
-//!   behind with `BEHIND_ENTRIES` queued for this monitor), overwrite
-//!   `*pLastLog` in place; otherwise append and grow the ring.
+//!   behind and this monitor at the user's limit), overwrite `*pLastLog` in
+//!   place; otherwise append and grow the ring.
 //! * **Drain or suspend** — [`EventReader::recv`] / [`EventReader::try_recv`],
 //!   C `event_read` (`dbEvent.c:932-1014`): suspend only while `flowCtrlMode &&
 //!   nDuplicates == 0`; otherwise drain the queue to empty, for the circuit to
@@ -111,14 +111,16 @@
 //!   goes to whoever posts next, and a ring with few monitors is never full: the
 //!   first posters and the last ring take what the others lose. Here one full
 //!   ring makes its `event_user` behind until its reader finds nothing to take,
-//!   and no monitor of a user that is behind gets a fourth entry.
+//!   and the monitors of a user that is behind have one limit, by which none of
+//!   its rings stays full: from three entries, where all those of a ring have
+//!   some, to C's for a monitor alone on its ring.
 
 use crate::runtime::sync::{
     CMutex, PinnedPriorityInheritanceMutex, PriorityInheritanceMutex as Mutex,
     PriorityInheritanceMutexGuard, UnlistedPriorityInheritanceMutex,
 };
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::runtime::sync::Arc;
 use crate::runtime::turn;
@@ -131,23 +133,6 @@ use crate::types::EpicsValue;
 /// C `EVENTENTRIES` (`dbEvent.c:62`) — ring entries reserved per attached
 /// subscription.
 pub const EVENT_ENTRIES: usize = 4;
-
-/// The queued entries from which a monitor of a user that is behind has its last
-/// one replaced. With as many for each, the monitors of a ring stay below
-/// [`replace_from`]: past it a freed place goes to whoever posts next.
-const BEHIND_ENTRIES: usize = EVENT_ENTRIES - 1;
-
-/// Both sides grow evenly with the length, so its two ends stand for the rest.
-const _: () = assert!(
-    BEHIND_ENTRIES * (EVENT_ENTRIES - 1) < replace_from(EVENT_ENTRIES)
-        && BEHIND_ENTRIES * (MAX_EVENTS_PER_QUE - 1) < replace_from(MAX_EVENTS_PER_QUE)
-);
-
-/// The entries from which a ring of `EVENT_ENTRIES * per_que` places, which
-/// takes `per_que - 1` monitors, has no room for a monitor's second one.
-const fn replace_from(per_que: usize) -> usize {
-    EVENT_ENTRIES * per_que - per_que
-}
 
 /// C `EVENTSPERQUE` (`dbEvent.c:61`) — the ring-space threshold at or below
 /// which a post replaces the monitor's last entry instead of appending, sized
@@ -215,9 +200,10 @@ pub fn event_que_size() -> usize {
 /// back-pointer to the [`EventUser`] that owns the chain.
 #[derive(Debug)]
 struct FlowCtrl {
-    /// [`Self::EVENTS_OFF`] and [`Self::BEHIND`], in one word for the one load
-    /// of a post.
-    mode: AtomicU8,
+    /// [`Self::EVENTS_OFF`], and above it the limit of a user that is behind: a
+    /// monitor with as many queued entries has its last one replaced. Zero while
+    /// it is not. One word, for the one load of a post.
+    mode: AtomicUsize,
     /// The last number given, to an entry of any of the queues or to a mark
     /// behind all of them.
     numbered: AtomicU64,
@@ -285,16 +271,11 @@ impl Pend {
 impl FlowCtrl {
     /// Changed only under the chain lock: a pass begins with it on, or with
     /// everything listed again that it withheld.
-    const EVENTS_OFF: u8 = 1;
-
-    /// From the post that finds a queue with no room for its monitor's second
-    /// entry until a reader finds nothing to take. That reader has seen the
-    /// queue without the entry, under the lock the post held.
-    const BEHIND: u8 = 2;
+    const EVENTS_OFF: usize = 1;
 
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            mode: AtomicU8::new(0),
+            mode: AtomicUsize::new(0),
             numbered: AtomicU64::new(0),
             ppendsem: UnlistedPriorityInheritanceMutex::new(Pend::default()),
         })
@@ -306,14 +287,43 @@ impl FlowCtrl {
 
     /// Whether a post in `mode` replaces the last of its monitor's `npend`
     /// entries, whatever room the queue has.
-    fn replaces(mode: u8, npend: usize) -> bool {
-        mode != 0 && (mode != Self::BEHIND || npend >= BEHIND_ENTRIES)
+    fn replaces(mode: usize, npend: usize) -> bool {
+        mode != 0 && (mode & Self::EVENTS_OFF != 0 || npend >= mode >> 1)
+    }
+
+    /// A post found its queue with no room for a second entry of its monitor.
+    /// The user is behind until a reader finds nothing to take: one that has
+    /// seen this queue empty, under the lock the post holds.
+    #[cold]
+    fn fall_behind(&self, q: &QueInner) {
+        self.lower(q.limit(), true);
+    }
+
+    /// A post gave its monitor a first entry. If a reader found nothing to take
+    /// since the post read the mode, the user is behind no more and stays so.
+    #[cold]
+    fn divide(&self, q: &QueInner) {
+        self.lower(q.limit(), false);
+    }
+
+    /// The queues of the user have one limit, the least of theirs: with two, the
+    /// monitors of one would take what those of the other lose.
+    fn lower(&self, limit: usize, begins: bool) {
+        let _ = self
+            .mode
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |mode| {
+                let lowers = match mode >> 1 {
+                    0 => begins,
+                    held => limit < held,
+                };
+                lowers.then_some(limit << 1 | mode & Self::EVENTS_OFF)
+            });
     }
 
     /// A reader found nothing to take.
     fn caught_up(&self) {
-        if self.mode.load(Ordering::Relaxed) & Self::BEHIND != 0 {
-            self.mode.fetch_and(!Self::BEHIND, Ordering::Relaxed);
+        if self.mode.load(Ordering::Relaxed) > Self::EVENTS_OFF {
+            self.mode.fetch_and(Self::EVENTS_OFF, Ordering::Relaxed);
         }
     }
 
@@ -686,6 +696,15 @@ impl QueInner {
         wrap(self.getix + k, self.ring.len())
     }
 
+    /// The entries each monitor may have while the user is behind: the places
+    /// below `replace_from`, for the monitors that have an entry and for one
+    /// more, so that the next to be posted to twice finds room for both. Never
+    /// under `EVENT_ENTRIES - 1`, what every monitor of a full queue has.
+    fn limit(&self) -> usize {
+        let waiting = self.used - self.n_duplicates;
+        self.replace_from / (waiting + 1).min(self.quota / EVENT_ENTRIES)
+    }
+
     /// C `event_remove`'s accounting for one entry of `id` leaving the ring
     /// (`dbEvent.c:542-558`), and `db_cancel_event`'s deferred free once a
     /// cancelled subscription's last entry has left (`dbEvent.c:999-1002`).
@@ -926,8 +945,7 @@ pub struct EvQue {
 }
 
 impl EvQue {
-    fn new(flow: Arc<FlowCtrl>, at: usize) -> Pin<Arc<Self>> {
-        let threshold = events_per_que();
+    fn new(flow: Arc<FlowCtrl>, at: usize, threshold: usize) -> Pin<Arc<Self>> {
         let size = EVENT_ENTRIES * threshold;
         // The quota admits at most `size / EVENT_ENTRIES - 1` monitors.
         let slots = u16::try_from(size / EVENT_ENTRIES)
@@ -951,7 +969,7 @@ impl EvQue {
                 free: (0..slots).rev().collect(),
                 quota: 0,
                 size,
-                replace_from: replace_from(threshold),
+                replace_from: size - threshold,
                 unreported_ends: 0,
             }),
         });
@@ -1034,11 +1052,11 @@ impl EvQue {
                     || FlowCtrl::replaces(mode, npend)
                     || used >= q.replace_from =>
             {
-                if mode & FlowCtrl::BEHIND == 0 && used >= q.replace_from {
-                    self.flow.mode.fetch_or(FlowCtrl::BEHIND, Ordering::Relaxed);
-                }
                 last.log = log.into_log_or(last.log.mask());
                 sub.nreplace += 1;
+                if used >= q.replace_from && !FlowCtrl::replaces(mode, npend) {
+                    self.flow.fall_behind(q);
+                }
                 PostOutcome::Replaced
             }
             _ => {
@@ -1054,10 +1072,12 @@ impl EvQue {
                 // C: an entry appended while the monitor already had one
                 // queued is a duplicate — the queue-level count the
                 // EVENTS_OFF gate reads (`dbEvent.c:837-839`).
+                q.used += 1;
                 if npend > 0 {
                     q.n_duplicates += 1;
+                } else if mode > FlowCtrl::EVENTS_OFF {
+                    self.flow.divide(q);
                 }
-                q.used += 1;
                 debug_assert!(
                     q.used < ring_len,
                     "the quota reservation must keep the ring from filling"
@@ -1459,7 +1479,7 @@ impl EventUser {
         Self {
             ques: Mutex::new(
                 QueChain {
-                    ques: vec![EvQue::new(flow.clone(), 0)],
+                    ques: vec![EvQue::new(flow.clone(), 0, events_per_que())],
                     pass: Vec::new(),
                     mark: 0,
                     events_off: false,
@@ -1502,7 +1522,7 @@ impl EventUser {
                 return (que.clone(), id);
             }
         }
-        let que = EvQue::new(self.flow.clone(), ques.len());
+        let que = EvQue::new(self.flow.clone(), ques.len(), events_per_que());
         let id = que
             .lock()
             .try_attach(generation, sid, kind, context)
@@ -4795,10 +4815,13 @@ mod tests {
         }
     }
 
-    /// Post to `sink` until its queue has no room for a second entry of a
-    /// monitor.
-    fn overrun(sink: &EventSink) {
-        while sink.post(ev(0)) != PostOutcome::Replaced {}
+    /// Post to the monitors `held` in turn until their queue has no room for a
+    /// second entry of one.
+    fn overrun(held: &[(EventSink, EventReader)]) {
+        while !held
+            .iter()
+            .any(|(sink, _)| sink.post(ev(0)) == PostOutcome::Replaced)
+        {}
     }
 
     /// Which of the posts of `values` to `sink` had an entry of its own.
@@ -4823,19 +4846,21 @@ mod tests {
     }
 
     /// Monitors posted to in one order, four times as fast as they are read:
-    /// each is delivered as often as the others, whichever queue it is on, how
-    /// many share that queue and whoever filled it.
+    /// each is delivered as often as the others, but for what one of them has
+    /// queued, whichever queue it is on, how many share that queue and whoever
+    /// filled it.
     #[test]
     fn the_monitors_of_a_user_that_is_behind_have_equal_shares() {
         const BACKLOG: usize = 100;
+        let room = event_que_size() - events_per_que();
         for monitors in [8, 35, 36, 50, 70, 80] {
-            for filled_by_one in [false, true] {
+            for filled_by in [None, Some(0), Some(monitors as usize - 1)] {
                 let user = EventUser::new();
                 let held: Vec<_> = (0..monitors)
                     .map(|sid| attach(&user, sid, LogKind::Val))
                     .collect();
-                if filled_by_one {
-                    overrun(&held[0].0);
+                if let Some(one) = filled_by {
+                    overrun(&held[one..=one]);
                 }
                 let mut taken = vec![0; held.len()];
                 for round in 0..BACKLOG + 300 {
@@ -4850,8 +4875,8 @@ mod tests {
                 }
                 let (least, most) = (taken.iter().min(), taken.iter().max());
                 assert!(
-                    most.unwrap() - least.unwrap() < EVENT_ENTRIES,
-                    "{monitors} monitors, filled by one {filled_by_one}: {taken:?}"
+                    most.unwrap() - least.unwrap() <= room / held.len().min(35),
+                    "{monitors} monitors, filled by {filled_by:?}: {taken:?}"
                 );
             }
         }
@@ -4894,80 +4919,263 @@ mod tests {
         assert_eq!(taken, [all.clone(), all]);
     }
 
-    /// The first queue has no room left: until everything is taken, a monitor
-    /// of any queue has three entries at most, and the last of them takes the
-    /// later posts.
+    /// The first pulse of all of them at once may find no room for its second
+    /// value. That lowers the limit: both values of every later one arrive.
     #[test]
-    fn one_full_queue_bounds_the_entries_of_every_monitor_of_the_user() {
+    fn every_quiet_monitor_of_a_queue_keeps_its_pulses() {
+        let cap = event_que_size() / EVENT_ENTRIES - 1;
+        for flooding in [1, 10, 20] {
+            let user = EventUser::new();
+            let held: Vec<_> = (0..cap)
+                .map(|sid| attach(&user, sid as u32, LogKind::Val))
+                .collect();
+            let mut taken = vec![vec![]; cap];
+            for round in 0..2000 {
+                for (sink, _) in &held[..flooding] {
+                    sink.post(ev(-1));
+                    sink.post(ev(-2));
+                    let (sid, v) = circuit_event(&user);
+                    taken[sid as usize].push(v);
+                }
+                if round % 200 == 100 {
+                    for (sink, _) in &held[flooding..] {
+                        sink.post(ev(round));
+                        sink.post(ev(round + 1));
+                    }
+                }
+            }
+            let all: Vec<i32> = (300..2000)
+                .step_by(200)
+                .flat_map(|round| [round, round + 1])
+                .collect();
+            for (sid, taken) in taken.iter().enumerate().skip(flooding) {
+                let later = taken.iter().position(|&v| v >= 300).expect("a pulse");
+                assert_eq!(taken[later..], all, "{flooding} flooding, monitor {sid}");
+            }
+        }
+    }
+
+    /// The first `short` monitors have a queue of their own, with fewer places
+    /// than the next.
+    #[test]
+    fn the_monitors_of_queues_of_two_lengths_have_equal_shares() {
+        for (short, long) in [(1, 35), (7, 1), (7, 7), (7, 35)] {
+            let user = EventUser::new();
+            user.ques.lock().ques[0] = EvQue::new(user.flow.clone(), 0, short + 1);
+            let held: Vec<_> = (0..short + long)
+                .map(|sid| attach(&user, sid as u32, LogKind::Val))
+                .collect();
+            assert!(held[short].1.queue().at == 1 && held[short - 1].1.queue().at == 0);
+            let mut taken = vec![0_usize; held.len()];
+            for round in 0..400 {
+                for (at, (sink, _)) in held.iter().enumerate() {
+                    sink.post(ev(1));
+                    sink.post(ev(2));
+                    if at % 2 == 0 {
+                        let (sid, _) = circuit_event(&user);
+                        taken[sid as usize] += usize::from(round >= 200);
+                    }
+                }
+            }
+            let (least, most) = (taken.iter().min(), taken.iter().max());
+            assert!(
+                most.unwrap() - least.unwrap() < EVENT_ENTRIES,
+                "{short} and {long}: {taken:?}"
+            );
+        }
+    }
+
+    /// As in C, where only the queue bounds it.
+    #[test]
+    fn a_monitor_alone_with_its_user_has_every_free_place() {
+        let user = EventUser::new();
+        let held = [attach(&user, 1, LogKind::Val)];
+        overrun(&held);
+        circuit_event(&user);
+        assert_eq!(appended(&held[0].0, 1..=2), [1]);
+    }
+
+    /// The monitors of the first queue that filled it have the places of it by
+    /// equal parts, one part free: so has every monitor of the user, until all
+    /// entries are taken. The next to fill it are counted anew.
+    #[test]
+    fn a_full_queue_limits_every_monitor_of_the_user_until_all_is_taken() {
         let user = EventUser::new();
         let (cap, held) = two_queues(&user);
-        let (busy, other) = (&held[0].0, &held[cap as usize].0);
+        let (first, other) = (&held[..cap as usize], &held[cap as usize].0);
         assert_eq!(appended(other, 1..=10).len(), 10);
-        overrun(busy);
+        overrun(first);
         assert_eq!(rest_of(&user, cap).len(), 10);
-        overrun(busy);
-        assert_eq!(appended(other, 1..=6), [1, 2, 3]);
-        assert_eq!(rest_of(&user, cap), [1, 2, 6]);
+        for (filled_by, limit) in [(35, 3), (1, 54), (35, 3), (8, 12), (2, 36), (34, 3)] {
+            overrun(&first[..filled_by]);
+            let kept = appended(other, 1..=109);
+            assert_eq!(kept.len(), limit, "{filled_by} filled the first queue");
+            let taken = rest_of(&user, cap);
+            assert_eq!((taken.len(), taken.last()), (limit, Some(&109)));
+        }
+    }
+
+    /// Not by its own posts, which find room, but by each first entry of another
+    /// monitor of a queue. It does not rise while the user is behind.
+    #[test]
+    fn every_monitor_more_that_waits_lowers_the_limit_of_the_user() {
+        let user = EventUser::new();
+        let (cap, held) = two_queues(&user);
+        let other = &held[cap as usize].0;
+        overrun(&held[..1]);
+        for (more, limit) in [(1, 36), (4, 21), (8, 12), (34, 3), (1, 3)] {
+            for (sink, _) in &held[1..=more] {
+                sink.post(ev(0));
+            }
+            assert_eq!(appended(other, 1..=109).len(), limit, "{more} more");
+            while other.report().npend > 0 {
+                circuit_event(&user);
+            }
+        }
+    }
+
+    /// Entries that waited before their user was behind, on a queue that had
+    /// room: once it has none, they are counted.
+    #[test]
+    fn a_second_full_queue_lowers_the_limit_of_the_user() {
+        let user = EventUser::new();
+        let (cap, held) = three_queues(&user);
+        for (sink, _) in &held[..9] {
+            sink.post(ev(0));
+        }
+        overrun(&held[cap..=cap]);
+        let other = &held[2 * cap].0;
+        assert_eq!(appended(other, 1..=60).len(), 54);
+        overrun(&held[..2]);
+        while other.report().npend > 0 {
+            circuit_event(&user);
+        }
+        assert_eq!(appended(other, 1..=60).len(), 10);
+    }
+
+    /// Entries of before leave a queue no room when the limit of the user is
+    /// lower already than this queue asks for.
+    #[test]
+    fn a_full_queue_with_few_that_wait_raises_no_limit() {
+        let user = EventUser::new();
+        let (cap, held) = three_queues(&user);
+        assert_eq!(appended(&held[0].0, 1..=100).len(), 100);
+        overrun(&held[cap..2 * cap]);
+        for (sink, _) in &held[1..=8] {
+            sink.post(ev(0));
+        }
+        overrun(&held[1..2]);
+        assert_eq!(appended(&held[2 * cap].0, 1..=60).len(), 3);
+    }
+
+    /// The limit goes with the mode: a post that has read the mode when a reader
+    /// finds nothing to take does not bring it back.
+    #[test]
+    fn a_first_entry_puts_no_user_behind() {
+        let user = EventUser::new();
+        let held = [1, 2, 3].map(|sid| attach(&user, sid, LogKind::Val));
+        held[0].0.post(ev(0));
+        held[1].0.post(ev(0));
+        user.flow.divide(&held[0].1.queue().lock());
+        assert_eq!(appended(&held[2].0, 1..=40).len(), 40);
     }
 
     /// EVENTS_OFF replaces from the first entry of a monitor, whether its user
-    /// is behind or not, and EVENTS_ON leaves the user behind.
+    /// is behind or not, and neither changes the other.
     #[test]
     fn events_off_keeps_one_entry_of_a_monitor_of_a_user_that_is_behind() {
         let user = EventUser::new();
         let (cap, held) = two_queues(&user);
-        let (busy, other) = (&held[0].0, &held[cap as usize].0);
-        overrun(busy);
+        let other = &held[cap as usize].0;
+        overrun(&held[..1]);
         user.flow_ctrl_on();
+        assert_eq!(appended(&held[1].0, 1..=3), [1]);
         assert_eq!(appended(other, 1..=3), [1]);
         user.flow_ctrl_off();
-        assert_eq!(appended(other, 4..=7), [4, 5]);
-        assert_eq!(rest_of(&user, cap), [3, 4, 7]);
+        assert_eq!(appended(other, 4..=99).len(), 35);
+        let taken = rest_of(&user, cap);
+        assert_eq!((taken.len(), taken[0], taken.last()), (36, 3, Some(&99)));
     }
 
-    /// `take` finds nothing left of the monitor's full queue, or nothing but what
-    /// EVENTS_OFF withholds: the next burst is kept as the first was.
+    /// The places of a cancelled monitor are taken until its entries have left:
+    /// the one that comes in its stead has the other half of them, then all.
+    #[test]
+    fn a_monitor_that_follows_a_cancelled_one_has_what_that_one_leaves() {
+        let user = EventUser::new();
+        let (sink, reader) = attach(&user, 1, LogKind::Val);
+        let held = [(sink, reader)];
+        overrun(&held);
+        drop(held);
+        let (sink, _reader) = attach(&user, 2, LogKind::Val);
+        assert_eq!(appended(&sink, 1..=2), [1]);
+        assert_eq!(circuit_event(&user), (2, 2));
+        assert_eq!(appended(&sink, 3..=110).len(), 54);
+        assert_eq!(rest_of(&user, 2).len(), 54);
+        assert_eq!(appended(&sink, 1..=110).len(), 108);
+    }
+
+    /// It takes them from the others of its queue as one that waits does, and a
+    /// monitor attached meanwhile gets a place on the next queue.
+    #[test]
+    fn a_cancelled_monitor_is_counted_while_its_entries_wait() {
+        let user = EventUser::new();
+        let (cap, mut held) = two_queues(&user);
+        overrun(&held[..1]);
+        drop(held.remove(0));
+        held[0].0.post(ev(0));
+        let (sink, reader) = attach(&user, cap + 1, LogKind::Val);
+        assert_eq!(reader.queue().at, 1);
+        assert_eq!(appended(&sink, 1..=60).len(), 36);
+    }
+
+    /// `take` finds nothing left of the queue its two monitors filled, or nothing
+    /// but what EVENTS_OFF withholds: then one of them has all its places. `take`
+    /// is told whose entry is the next.
     fn a_burst_is_kept_after_the_last_take(
         user: &EventUser,
-        sink: &EventSink,
-        mut take: impl FnMut() -> bool,
+        held: &mut [(EventSink, EventReader)],
+        mut take: impl FnMut(&mut EventReader) -> bool,
     ) {
         let room = event_que_size() - events_per_que();
         for withheld in 0..=1 {
-            overrun(sink);
-            for _ in 0..room {
-                assert!(take());
+            overrun(held);
+            for at in 0..room {
+                assert!(take(&mut held[at % 2].1));
             }
             if withheld == 1 {
                 user.flow_ctrl_on();
-                sink.post(ev(0));
+                held[0].0.post(ev(0));
             }
-            assert!(!take());
+            assert!(!take(&mut held[0].1));
             user.flow_ctrl_off();
-            assert_eq!(appended(sink, 1..=room as i32).len(), room - withheld);
+            let kept = appended(&held[0].0, 1..=room as i32);
+            assert_eq!(kept.len(), room - withheld);
+            while take(&mut held[0].1) {}
         }
     }
 
     #[test]
     fn a_circuit_that_took_everything_is_behind_no_more() {
         let user = EventUser::new();
-        let (sink, _reader) = attach(&user, 1, LogKind::Val);
-        a_burst_is_kept_after_the_last_take(&user, &sink, || circuit_now(&user).is_ready());
+        let mut held = [1, 2].map(|sid| attach(&user, sid, LogKind::Val));
+        a_burst_is_kept_after_the_last_take(&user, &mut held, |_| circuit_now(&user).is_ready());
     }
 
     #[test]
     fn a_reader_that_parks_is_behind_no_more() {
         let user = EventUser::new();
-        let (sink, mut reader) = attach(&user, 1, LogKind::Val);
+        let mut held = [1, 2].map(|sid| attach(&user, sid, LogKind::Val));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        a_burst_is_kept_after_the_last_take(&user, &sink, || reader.poll_recv(&mut cx).is_ready());
+        a_burst_is_kept_after_the_last_take(&user, &mut held, |reader| {
+            reader.poll_recv(&mut cx).is_ready()
+        });
     }
 
     #[test]
     fn a_reader_told_there_is_nothing_is_behind_no_more() {
         let user = EventUser::new();
-        let (sink, mut reader) = attach(&user, 1, LogKind::Val);
-        a_burst_is_kept_after_the_last_take(&user, &sink, || reader.try_recv().is_ok());
+        let mut held = [1, 2].map(|sid| attach(&user, sid, LogKind::Val));
+        a_burst_is_kept_after_the_last_take(&user, &mut held, |reader| reader.try_recv().is_ok());
     }
 
     /// Posts, replies, attaches, cancels and EVENTS_OFF between any two reads,
@@ -4976,8 +5184,8 @@ mod tests {
     /// posts, a replacement in the place of the entry it replaced. A pass marks
     /// what it may take where it begins, and what leaves is the first it marked.
     /// Which post replaces follows from the monitor's entries, the room on its
-    /// queue, EVENTS_OFF, and whether a queue has been full since the consumer
-    /// last found nothing.
+    /// queue, EVENTS_OFF, and the least limit a queue has set since one was full
+    /// and the consumer last found nothing.
     #[test]
     fn what_leaves_is_the_oldest_a_pass_may_take() {
         #[derive(Debug, PartialEq)]
@@ -5000,7 +5208,9 @@ mod tests {
         let mut held: Vec<(u32, EventSink, EventReader)> = Vec::new();
         let mut waiting: Vec<Waiting> = Vec::new();
         let (mut replaced, mut last_queue, mut withheld) = (0, 0, 0);
-        let (mut behind, mut fourths) = (false, 0);
+        let room = event_que_size() - events_per_que();
+        let mut limit = usize::MAX;
+        let mut limits = [const { std::collections::BTreeSet::new() }; 2];
         for step in 0..60_000 {
             match below(20) {
                 0 if held.len() < 120 => {
@@ -5015,24 +5225,42 @@ mod tests {
                     }
                 }
                 2 if !held.is_empty() => {
+                    // To a few of them or to most.
+                    let (from, among) = (below(held.len()), 1 << below(8));
                     for v in 0..below(200) as i32 {
-                        let (sid, sink, reader) = &held[below(held.len())];
+                        let at = (from + below(among)) % held.len();
+                        let (sid, sink, reader) = &held[at];
                         let (que, v) = (reader.queue().at, step as i32 * 200 + v);
                         last_queue = last_queue.max(que);
-                        let queued = sink.report();
-                        let full = queued.ring_space <= events_per_que();
-                        let from = match (full || user.is_flow_ctrl_on(), behind) {
-                            (true, _) => 1,
-                            (false, true) => 3,
-                            (false, false) => usize::MAX,
-                        };
-                        behind |= full && queued.npend > 0;
-                        fourths += usize::from(from == 3 && queued.npend >= from);
+                        let of_que = |entry: &&Waiting| entry.que == Some(que);
+                        let used = waiting.iter().filter(of_que).count();
+                        let of_sid = |entry: &&Waiting| entry.sid == *sid;
+                        let npend = waiting.iter().filter(of_sid).count();
+                        let full = used >= room;
+                        let off = user.is_flow_ctrl_on();
+                        let replaces = npend > 0 && (off || full || npend >= limit);
+                        let at_mark = replaces && !off && npend < limit;
+                        if at_mark || npend == 0 && limit < usize::MAX {
+                            let mut sids: Vec<_> =
+                                waiting.iter().filter(of_que).map(|e| e.sid).collect();
+                            sids.push(*sid);
+                            sids.sort_unstable();
+                            sids.dedup();
+                            let with_entry = sids.len();
+                            sids.extend(held.iter().filter(|m| m.2.que.at == que).map(|m| m.0));
+                            sids.sort_unstable();
+                            sids.dedup();
+                            let queues = room / (with_entry + 1).min(sids.len());
+                            if queues < limit {
+                                limit = queues;
+                                limits[usize::from(at_mark)].insert(queues);
+                            }
+                        }
                         let outcome = sink.post(ev(v));
                         assert_eq!(
                             outcome == PostOutcome::Replaced,
-                            queued.npend >= from,
-                            "step {step}: {queued:?}, from {from}"
+                            replaces,
+                            "step {step}: {npend} of {used}, limit {limit}"
                         );
                         if outcome == PostOutcome::Replaced {
                             let old = waiting.iter_mut().rfind(|old| old.sid == *sid);
@@ -5064,7 +5292,7 @@ mod tests {
                     waiting.iter_mut().for_each(|entry| entry.marked = false);
                 }
                 4 => user.flow_ctrl_on(),
-                _ => {
+                _ => loop {
                     let taken = match circuit_now(&user) {
                         std::task::Poll::Ready(CircuitEvent::Event { sid, event, .. }) => {
                             Some((sid, val(&event)))
@@ -5108,22 +5336,21 @@ mod tests {
                         at += 1;
                         !entry.marked || at > end + 1
                     });
-                    let idle = user.is_flow_ctrl_on() || !waiting.iter().any(|e| e.live);
+                    let idle = user.is_flow_ctrl_on()
+                        || !waiting.iter().any(|e| e.live && e.que.is_some());
                     match taken {
-                        None => behind = false,
-                        // Taken where nothing else was found, or ahead of that.
-                        Some((u32::MAX, _)) if idle => {
-                            let mode = user.flow.mode.load(Ordering::Relaxed);
-                            behind &= mode & FlowCtrl::BEHIND != 0;
-                        }
+                        None => limit = usize::MAX,
+                        // Taken ahead of the rest, or after nothing else was found.
+                        Some((u32::MAX, _)) if idle => continue,
                         Some(_) => {}
                     }
-                }
+                    break;
+                },
             }
         }
         assert!(
-            replaced > 0 && last_queue > 2 && withheld > 0 && fourths > 0,
-            "{replaced} {last_queue} {withheld} {fourths}"
+            replaced > 0 && last_queue > 2 && withheld > 0 && limits.iter().all(|l| l.len() > 2),
+            "{replaced} {last_queue} {withheld} {limits:?}"
         );
     }
 
@@ -5459,7 +5686,7 @@ mod tests {
     /// from is never written.
     #[test]
     fn two_live_ids_never_collide_across_a_32_bit_wrap() {
-        let que = || EvQue::new(FlowCtrl::new(), 0);
+        let que = || EvQue::new(FlowCtrl::new(), 0, events_per_que());
         let attach_at = |q: &EvQue, generation: u64| {
             q.lock()
                 .try_attach(generation, 1, LogKind::Val, no_context())

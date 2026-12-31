@@ -819,6 +819,8 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     wait_near(&ioc, "M:th.VELO", th_speed(20.0)).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
+    // Z's VAL is the move's last motor put.
+    wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
     motors_done(&ioc).await;
     wait_near(&ioc, "M:th.VELO", 1.0).await;
     // The next move starts once the speed echo is in.

@@ -82,8 +82,7 @@ crates/epics-pva-rs/src/
 
 `pva-rs` follows pvxs at the API level. Every public method on
 `PvaClient` / `PvaServer` / `SharedPV` corresponds to a method on the
-matching pvxs class. See [`09-pvxs-parity.md`](09-pvxs-parity.md) for
-the per-method matrix.
+matching pvxs class.
 
 The upstream legacy gateway `pva2pva/p2pApp` is mirrored by
 `epics-bridge-rs/src/pva_gateway` — see [`11-gateway.md`](11-gateway.md).

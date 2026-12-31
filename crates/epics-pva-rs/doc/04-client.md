@@ -160,8 +160,7 @@ event.
 
 ## Public API surface
 
-`PvaClient` exposes the pvxs methods at the same names. See
-`09-pvxs-parity.md` for the full table. Highlights:
+`PvaClient` exposes the pvxs methods at the same names. Highlights:
 
 | pvxs | pva-rs |
 |------|--------|

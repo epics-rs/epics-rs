@@ -41,7 +41,7 @@ pub(super) struct LowBand {
 }
 
 /// Returns after every timer of the low band that is due before `delay`.
-fn timers_due(delay: Duration) {
+pub(super) fn timers_due(delay: Duration) {
     let (runs, running) = channel();
     let holder = CallbackCell::new(Holder(Mutex::new(Some((runs, channel().1)))));
     start_cell_background(CallbackPriority::Low, delay, &holder);

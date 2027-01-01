@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use asyn_rs::interrupt::InterruptFilter;
 use asyn_rs::port::{PortFlags, QueuePriority};
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::RequestOp;
+use asyn_rs::request::{OctetReadOp, RequestOp};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
 
@@ -17,7 +17,7 @@ use super::a_driver_callback_waits_for_no_record::{
     Ioc, NO_EOS, event, ioc, ioc_on, octet, reconnect, wait_until,
 };
 use super::an_init_waits_for_the_next_poll::in_the_pause;
-use super::an_owed_cycle_comes_first::LowBand;
+use super::an_owed_cycle_comes_first::{LowBand, timers_due};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, polls};
 
 /// `REC` runs while the low band is busy.
@@ -61,6 +61,13 @@ pub(super) fn busy(ioc: &Ioc) -> Sender<()> {
     std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
     ioc.in_a_read();
     go
+}
+
+pub(super) fn another_reads(ioc: &Ioc) {
+    ioc.driver(|port| {
+        let read = OctetReadOp::Read { buf_size: 10 };
+        drop(port.submit_octet_read_blocking(read, AsynUser::new(0)));
+    });
 }
 
 /// The port has come to a request of the last priority, which it refuses.
@@ -131,27 +138,49 @@ fn a_poll_ends(behind: u64) {
     );
 }
 
-/// The end of a line begun comes late to a busy port, which stayed open when an
-/// earlier read found no device.
-#[test]
-fn a_line_begun_behind_a_read_that_found_no_device() {
-    if crate::common::ran_in_own_process() {
-        return;
-    }
+/// The port stayed open when an earlier read found no device, and is busy when
+/// the line begins, whose rest comes `behind` it.
+fn a_line_begun_behind_no_device(behind: Duration, line: &str) {
     with(POLLS, |ioc| {
         write(ioc, b"PGONE");
         wait_until("the next run", || ioc.get("N") == "1" && polls(ioc));
         let go = busy(ioc);
         let begun = Instant::now();
         piece(ioc, "12");
-        pause(LINE_LOOK);
+        pause(behind);
         piece(ioc, "3\n");
-        // `ReadTimeout` for the silence, and once more for the busy port
-        in_the_pause(begun, Duration::from_millis(600));
+        in_the_pause(begun, behind + Duration::from_millis(200));
         drop(go);
         wait_until("the line", || ioc.get("N") == "2");
-        assert_eq!(ioc.get("REC"), "123");
+        assert_eq!(ioc.get("REC"), line);
     });
+}
+
+/// `2` comes while the look for the line of `1` is in the port, which then says
+/// `found`: that is nothing of the time behind `2`.
+fn a_piece_comes_during_the_look(found: &'static str) {
+    with(
+        "PollPeriod = 100000; ReadTimeout = 1000; p { in \"%s\"; }",
+        |ioc| {
+            let data = format!("P{found}").into_bytes();
+            ioc.driver(|port| submit(port, RequestOp::OctetWrite { data }));
+            let go = holds_the_next(ioc);
+            piece(ioc, "1");
+            ioc.in_a_read();
+            let since = Instant::now();
+            piece(ioc, "2");
+            pause(Duration::from_millis(200));
+            drop(go);
+            idle(ioc);
+            pause(Duration::from_millis(200));
+            piece(ioc, "3");
+            in_the_pause(since, Duration::from_secs(1));
+            wait_until("the line", || ioc.get("REC").ends_with('3'));
+            // the end of the line of `1` is due with the look
+            let line = ioc.get("REC");
+            assert!(["123", "23"].contains(&line.as_str()), "{line}");
+        },
+    );
 }
 
 /// The run ends while its look waits for the port: the cycle's own reads.
@@ -160,12 +189,14 @@ fn a_run_ends(begun: bool) {
         let go = busy(ioc);
         if begun {
             piece(ioc, "1");
+            wait_until("the line", || ioc.get("N") == "1");
             pause(LINE_LOOK);
         }
         ioc.db_put("REC", "SCAN", "Passive");
         let before = reads(ioc);
         drop(go);
-        wait_until("the cycle", || ioc.get("N") == "1");
+        let cycle = if begun { "2" } else { "1" };
+        wait_until("the cycle", || ioc.get("N") == cycle);
         idle(ioc);
         assert_eq!(reads(ioc) - before, 1);
     });
@@ -214,6 +245,47 @@ fn with_a_line_found(poll_period: u32, test: impl FnOnce(&Ioc)) {
         test(ioc);
     });
 }
+
+/// The port's next read, or `busy`'s request, ends with what is returned.
+fn holds_the_next(ioc: &Ioc) -> Sender<()> {
+    let (go, wait) = channel();
+    *ioc.go.lock().unwrap() = Some(wait);
+    go
+}
+
+/// `rest` comes when the time of the line that `begun` began is over, called
+/// back with the port still in the record's own look (`looks`) or in another's
+/// request, or as what the next read finds: it is none of that line's.
+fn a_line_ends_in_its_time(
+    ends: &str,
+    (begun, rest): (&'static str, &'static str),
+    looks: bool,
+    called_back: bool,
+) {
+    let protocol = format!("{ends}; PollPeriod = 100000; ReadTimeout = 300; p {{ in \"%s\"; }}");
+    with(&protocol, |ioc| {
+        let script = if called_back { "TIMEOUT" } else { rest };
+        let data = format!("P{script}").into_bytes();
+        ioc.driver(|port| submit(port, RequestOp::OctetWrite { data }));
+        let go = if looks {
+            holds_the_next(ioc)
+        } else {
+            busy(ioc)
+        };
+        piece(ioc, begun);
+        ioc.in_a_read();
+        timers_due(LINE_LOOK);
+        if called_back {
+            piece(ioc, rest);
+        } else {
+            drop(go);
+        }
+        wait_until("the line", || ioc.get("N") == "1");
+        assert_eq!(ioc.get("REC"), rest.trim_end());
+    });
+}
+
+const SET_LENGTH: &str = "Terminator = ''; MaxInput = 3";
 
 fn a_line_found_is_asked_for_once(poll_period: u32) {
     with_a_line_found(poll_period, |ioc| {
@@ -299,17 +371,46 @@ tests! {
             assert_eq!(ioc.get("REC"), "234");
         });
     }
-    /// A question of the line's own could wait for the port no longer than
-    /// `ReadTimeout`, and the line would end with nobody told of the rest.
+    a_line_ends_in_its_time_beside_a_look {
+        a_line_ends_in_its_time(SET_LENGTH, ("34", "567"), true, true);
+    }
+    a_terminated_line_ends_in_its_time_beside_a_look {
+        a_line_ends_in_its_time("Terminator = LF", ("2", "3\n"), true, true);
+    }
+    a_line_ends_in_its_time_at_a_busy_port {
+        a_line_ends_in_its_time(SET_LENGTH, ("34", "567"), false, true);
+    }
+    a_line_ends_in_its_time_with_nobody_to_read {
+        a_line_ends_in_its_time(SET_LENGTH, ("34", "567"), false, false);
+    }
+    /// What it reads begins the next one.
+    a_line_ends_in_its_time_before_the_look_does {
+        with(NO_POLLS, |ioc| {
+            write(ioc, b"P2");
+            let go = holds_the_next(ioc);
+            piece(ioc, "1");
+            ioc.in_a_read();
+            wait_until("the line", || ioc.get("N") == "1");
+            assert_eq!(ioc.get("REC"), "1");
+            drop(go);
+            wait_until("the next line", || ioc.get("N") == "2");
+            assert_eq!(ioc.get("REC"), "2");
+        });
+    }
+    /// The held record keeps the next run from its first poll.
     a_look_that_takes_long_is_the_only_question {
         with(NO_POLLS, |ioc| {
             write(ioc, b"P2");
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
-            piece(ioc, "1");
-            ioc.in_a_read();
-            pause(LOOK);
-            drop(go);
+            let go = holds_the_next(ioc);
+            let before = reads(ioc);
+            ioc.while_held("REC", || {
+                piece(ioc, "1");
+                ioc.in_a_read();
+                pause(LOOK);
+                drop(go);
+                idle(ioc);
+                assert_eq!(reads(ioc) - before, 1);
+            });
             wait_until("the line", || ioc.get("N") == "1");
             assert_eq!(ioc.get("REC"), "12");
         });
@@ -326,28 +427,35 @@ tests! {
             wait_until("the look", || reads(ioc) > before);
             idle(ioc);
             write(ioc, b"P3");
+            another_reads(ioc);
             wait_until("the line", || ioc.get("N") == "2");
             assert_eq!(ioc.get("REC"), "23");
         });
     }
-    /// The time behind the first is over, the time behind the second is not.
     a_piece_that_comes_during_the_look {
-        with("PollPeriod = 100000; ReadTimeout = 1000; p { in \"%s\"; }", |ioc| {
-            write(ioc, b"PTIMEOUT");
-            let (go, wait) = channel();
-            *ioc.go.lock().unwrap() = Some(wait);
+        a_piece_comes_during_the_look("TIMEOUT");
+    }
+    a_look_that_fails_ends_no_line {
+        a_piece_comes_during_the_look("FAULT");
+    }
+    a_line_begun_behind_a_read_that_found_no_device {
+        a_line_begun_behind_no_device(Duration::from_millis(100), "123");
+    }
+    a_line_that_ends_behind_a_read_that_found_no_device {
+        a_line_begun_behind_no_device(LINE_LOOK, "3");
+    }
+    /// What the record hears first when it is free again is the rest.
+    a_line_whose_rest_waits_for_the_record {
+        with(NO_POLLS, |ioc| {
+            let begun = Instant::now();
             piece(ioc, "1");
-            ioc.in_a_read();
-            let since = Instant::now();
-            piece(ioc, "2");
-            pause(Duration::from_millis(200));
-            drop(go);
-            idle(ioc);
-            pause(Duration::from_millis(200));
-            piece(ioc, "3");
-            let in_time = since.elapsed() < Duration::from_secs(1);
+            ioc.while_held("REC", || {
+                piece(ioc, "2");
+                in_the_pause(begun, Duration::from_millis(300));
+                pause(LINE_LOOK);
+            });
             wait_until("the line", || ioc.get("N") == "1");
-            assert!(!in_time || ioc.get("REC") == "123", "{}", ioc.get("REC"));
+            assert_eq!(ioc.get("REC"), "12");
         });
     }
     /// The port was asked before the line began, and answers in its time.
@@ -379,18 +487,6 @@ tests! {
             });
             wait_until("two lines", || ioc.get("N") == "2");
             assert_eq!(ioc.get("REC"), "2");
-        });
-    }
-    /// The line's own question, once the record is free, finds the rest.
-    a_look_that_fails_ends_no_line {
-        with("PollPeriod = 100000; ReadTimeout = 2000; p { in \"%s\"; }", |ioc| {
-            write(ioc, b"PFAULT|2");
-            let before = reads(ioc);
-            piece(ioc, "1");
-            pause(LINE_LOOK); // to begin the line
-            ioc.while_held("REC", || wait_until("the look", || reads(ioc) > before));
-            wait_until("the line's end", || ioc.get("N") == "1");
-            assert_eq!(ioc.get("REC"), "12");
         });
     }
     a_port_that_answers_with_errors {

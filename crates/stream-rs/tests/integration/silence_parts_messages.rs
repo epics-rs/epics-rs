@@ -773,8 +773,9 @@ fn until(begun: Instant, ms: u64) {
 }
 
 /// `34` comes while the port is another's, from before it can be asked whether
-/// the device is silent until after that: nobody has seen a silence, however
-/// long the pause was. The poll of a free record has the port until it has.
+/// the device is silent until after that. The line of a free record ends in its
+/// time; a held one takes both halves at once, and nobody has seen a silence,
+/// however long the pause was.
 fn beside_another(from: From, second: bool, held: bool, between: Between) {
     test_block_on(async {
         let polls_at = |own| if own { 1200 } else { 100000 };
@@ -813,6 +814,8 @@ fn beside_another(from: From, second: bool, held: bool, between: Between) {
             // the port is asked before the record is free
             pause(if held { 300 } else { 0 });
         };
+        let in_time = from == From::Driver && between == Between::Below;
+        let last = if held || in_time { "1234" } else { "34" };
         if held {
             ioc.while_held("REC", come);
         } else {
@@ -823,13 +826,13 @@ fn beside_another(from: From, second: bool, held: bool, between: Between) {
             .take(1 + usize::from(second))
         {
             wait_until("the second half", || ioc.get(pvs[1]).ends_with("34"));
-            assert_eq!(pvs.map(|pv| ioc.get(pv)), ["1234", "1234"], "{}", pvs[0]);
+            assert_eq!(pvs.map(|pv| ioc.get(pv)), [last, "1234"], "{}", pvs[0]);
         }
     });
 }
 
 /// The record's poll stands in the queue of the port as the driver calls `12`
-/// back, and `34` is unread when the time of the line is over.
+/// back, and `34` is unread when the time of the line is over: C cuts it too.
 #[test]
 fn halves_while_the_poll_waits_for_the_port() {
     if crate::common::ran_in_own_process() {
@@ -849,7 +852,7 @@ fn halves_while_the_poll_waits_for_the_port() {
         drop(go);
         write.join().unwrap().unwrap();
         wait_until("the second half", || ioc.get("SEEN").ends_with("34"));
-        assert_eq!(["REC", "SEEN"].map(|pv| ioc.get(pv)), ["1234", "1234"]);
+        assert_eq!(["REC", "SEEN"].map(|pv| ioc.get(pv)), ["34", "1234"]);
     });
 }
 
@@ -908,9 +911,9 @@ fn dice(seed: &Mutex<u64>, from: u64, to: u64) -> u64 {
 }
 
 /// Messages of two halves, less than ReadTimeout between these on the wire:
-/// whenever the port is read, by whom, and whatever the records do, none is
-/// two values. One whose second half was with the records ReadTimeout after the
-/// first was read, as this machine was late, comes again in the next round.
+/// by whomever the port is read, and whatever the records do, none is two values
+/// whose halves are read within ReadTimeout. The others may be: those of a driver
+/// were late by this machine, and come again in the next round.
 fn at_random(from: From, second: bool, held: bool, seed: u64) {
     const TIMEOUT: u64 = 300;
     // A line that waits for a second is skipped, and one may wait for its end
@@ -950,7 +953,6 @@ fn at_random(from: From, second: bool, held: bool, seed: u64) {
         let interrupts = ioc.port.interrupts();
         let _hears = interrupts.register_sync_callback(InterruptFilter::default(), {
             let (gave, late) = (ioc.gave.clone(), late.clone());
-            let (read_time, longest_hold) = (ioc.read_time.clone(), ioc.longest_hold.clone());
             let firsts = Mutex::new(BTreeMap::new());
             move |input| {
                 let ParamValue::Octet(input) = &input.value else {
@@ -961,18 +963,10 @@ fn at_random(from: From, second: bool, held: bool, seed: u64) {
                     let n = u64::from(half[1] - b'0');
                     if half[0] == b'1' {
                         firsts.insert(n, *gave.lock().unwrap());
-                        *longest_hold.lock().unwrap() = Duration::ZERO;
                         continue;
                     }
-                    let waits = from == From::Driver || !read_time.lock().unwrap().is_zero();
-                    // only a port held so long lets a line end without a look at it
-                    let time = if waits {
-                        firsts[&n].elapsed()
-                    } else {
-                        *longest_hold.lock().unwrap()
-                    };
                     let limit = Duration::from_millis(TIMEOUT);
-                    if let Err(why) = within("both halves", time, limit) {
+                    if let Err(why) = within("both halves", firsts[&n].elapsed(), limit) {
                         late.lock().unwrap().insert(n, why);
                     }
                 }
@@ -1063,7 +1057,7 @@ fn at_random(from: From, second: bool, held: bool, seed: u64) {
                 }
             }
             messages.retain(|(n, _)| late.contains_key(n));
-            if late.is_empty() {
+            if late.is_empty() || from != From::Driver {
                 return Ok(());
             }
             Err(format!("by message: {late:?}"))
@@ -1223,6 +1217,9 @@ fn a_rest_asked_for(held: bool) {
                 asked();
             }
             sees(ioc, "34", 0);
+            if !held && ioc.get("SEEN") == "34" {
+                return Err("the line's end came before the question".into());
+            }
             assert_eq!(ioc.get("SEEN"), "1234");
             assert_eq!(ioc.get("REC"), "1234");
             in_time

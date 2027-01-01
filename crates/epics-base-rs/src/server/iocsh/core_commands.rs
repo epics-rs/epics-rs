@@ -76,8 +76,7 @@ fn update_pwd() {
         return;
     };
     super::iocsh_env_clear(b"PWD");
-    // SAFETY: same single-threaded-shell rationale as `epicsEnvSet`.
-    unsafe { std::env::set_var("PWD", cwd) };
+    crate::runtime::env::set("PWD", cwd);
 }
 
 /// The only way the shell changes its working directory. Routing every
@@ -2110,6 +2109,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().canonicalize().unwrap();
 
+        crate::runtime::env::hold();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
         assert_eq!(
@@ -2136,6 +2136,7 @@ mod tests {
             target,
             "`cd` must update PWD like C `updatePWD`"
         );
+        assert_eq!(crate::runtime::env::get("PWD"), Some(target.into()));
 
         std::env::set_current_dir(&start).unwrap();
     }

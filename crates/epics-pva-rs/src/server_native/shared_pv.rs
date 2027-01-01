@@ -29,6 +29,7 @@ use std::sync::{
 
 use epics_base_rs::runtime::background::facility;
 use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
+use epics_base_rs::runtime::task::run_blocking;
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
 
@@ -78,9 +79,9 @@ impl PutPolicy {
 /// `ExecOp::reply()` overloads: a `(FieldDesc, PvField)` pair converts
 /// into `RpcReply::Value`, and `RpcReply::Empty` is the no-value reply.
 ///
-/// Until it returns, nothing more is read from its client. On tokio it takes a
-/// worker, and a post made in it can hold up one other client too. Where one
-/// thread reads all clients, as by default on unix without tokio, none is read.
+/// Until it returns, nothing more is read from its client; the other clients
+/// are served, and it can run for several of them at once. Where one thread
+/// serves all clients, as by default on unix without tokio, none is.
 pub type OnRpcFn =
     Arc<dyn Fn(&SharedPV, FieldDesc, PvField) -> Result<RpcReply, String> + Send + Sync>;
 
@@ -1621,7 +1622,8 @@ impl SharedPV {
     where
         F: Fn(&SharedPV, Value) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.inner.lock().put_policy = PutPolicy::Custom(Arc::new(handler));
+        let held = move |pv: &SharedPV, value| run_blocking(|| handler(pv, value));
+        self.inner.lock().put_policy = PutPolicy::Custom(Arc::new(held));
     }
 
     /// Install an RPC handler. Mirrors pvxs `SharedPV::onRPC`.
@@ -1640,8 +1642,8 @@ impl SharedPV {
         F: Fn(&SharedPV, FieldDesc, PvField) -> Result<R, String> + Send + Sync + 'static,
         R: Into<RpcReply>,
     {
-        self.inner.lock().on_rpc =
-            Some(Arc::new(move |pv, d, v| handler(pv, d, v).map(Into::into)));
+        let held = move |pv: &SharedPV, d, v| run_blocking(|| handler(pv, d, v).map(Into::into));
+        self.inner.lock().on_rpc = Some(Arc::new(held));
     }
 
     /// Install an async RPC handler. Used by `#[pva_service]` so the
@@ -1674,7 +1676,8 @@ impl SharedPV {
     where
         F: Fn(&SharedPV) + Send + Sync + 'static,
     {
-        self.inner.lock().on_first_connect = Some(Arc::new(handler));
+        let held = move |pv: &SharedPV| run_blocking(|| handler(pv));
+        self.inner.lock().on_first_connect = Some(Arc::new(held));
     }
 
     /// Hook fired when the *last client channel* detaches. Mirrors pvxs
@@ -1685,7 +1688,8 @@ impl SharedPV {
     where
         F: Fn(&SharedPV) + Send + Sync + 'static,
     {
-        self.inner.lock().on_last_disconnect = Some(Arc::new(handler));
+        let held = move |pv: &SharedPV| run_blocking(|| handler(pv));
+        self.inner.lock().on_last_disconnect = Some(Arc::new(held));
     }
 
     /// Record that `channel` attached, firing `on_first_connect` for the
@@ -1800,13 +1804,15 @@ impl SharedPV {
     /// Install the callback for a client that has caught up: resume the
     /// normal `post()` rate. See [`WatermarkFn`].
     pub fn set_on_high_mark(&self, cb: WatermarkFn) {
-        self.inner.lock().on_high_mark = Some(cb);
+        let held = move |pv: &SharedPV| run_blocking(|| cb(pv));
+        self.inner.lock().on_high_mark = Some(Arc::new(held));
     }
 
     /// Install the callback for a client that is falling behind: throttle
     /// `post()`. See [`WatermarkFn`].
     pub fn set_on_low_mark(&self, cb: WatermarkFn) {
-        self.inner.lock().on_low_mark = Some(cb);
+        let held = move |pv: &SharedPV| run_blocking(|| cb(pv));
+        self.inner.lock().on_low_mark = Some(Arc::new(held));
     }
 
     /// Internal: snapshot the current high-mark / low-mark callbacks
@@ -1824,7 +1830,8 @@ impl SharedPV {
     /// start/stop work that only matters while a client is consuming
     /// (upstream subscriptions, hardware sampling). See [`OnStartFn`].
     pub fn set_on_start(&self, cb: OnStartFn) {
-        self.inner.lock().on_start = Some(cb);
+        let held = move |pv: &SharedPV, start| run_blocking(|| cb(pv, start));
+        self.inner.lock().on_start = Some(Arc::new(held));
     }
 
     /// Internal: snapshot the current monitor start/stop callback so the

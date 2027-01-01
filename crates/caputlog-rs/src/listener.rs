@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use epics_base_rs::server::access_security::{
     TrapWriteChannel, TrapWriteListenerHandle, TrapWriteMessage, TrapWriteOp,
-    register_trap_write_listener,
+    register_queueing_trap_write_listener,
 };
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::channel_io::ChannelTarget;
@@ -74,7 +74,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl PutLogAs {
     /// C `caPutLogAsInit` (`caPutLogAs.c:74-96`): `db` is the IOC whose
-    /// access security must be active.
+    /// access security must be active. `send` runs on a server's thread and
+    /// must not block.
     pub fn init(
         &self,
         db: &PvDatabase,
@@ -94,7 +95,7 @@ impl PutLogAs {
         }
         let shared = Arc::clone(&self.shared);
         let pending = Pending::default();
-        let handle = register_trap_write_listener(Arc::new(move |msg| {
+        let handle = register_queueing_trap_write_listener(Arc::new(move |msg| {
             on_trap_write(&shared, &pending, msg)
         }));
         if let Some(old) = lock(&self.listener).replace(handle) {

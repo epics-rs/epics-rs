@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
 use epics_base_rs::runtime::sync::mpsc;
-use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::task::{Period, run_blocking};
 use epics_base_rs::runtime::turn;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::RecordName;
@@ -6092,7 +6092,7 @@ async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>
         authority = %cred.authority, roles = ?cred.roles,
         "PVA client credentials");
     if let Some(hook) = config.auth_complete.as_ref() {
-        hook(peer, cred);
+        run_blocking(|| hook(peer, cred));
     }
     Ok(())
 }
@@ -35493,6 +35493,8 @@ mod hosted_subscriber_tests {
         use crate::server_native::PvaServerConfig;
         use crate::server_native::source::{ChannelControl, ChannelInvalidator};
 
+        #[cfg(local_account_db)]
+        mod held_handlers;
         #[cfg(local_account_db)]
         mod slow_roles;
 

@@ -47,6 +47,7 @@ mod a_peer_certificate_is_verified_for_every_circuit;
 mod a_put_callback_is_answered_while_the_policy_changes;
 mod a_put_callback_resolves_after_its_update;
 mod a_put_handler_drops_its_server;
+mod a_put_log_listener_holds_its_own_client;
 mod a_put_stores_its_number_or_fails;
 mod a_put_the_task_cannot_send_is_dropped;
 mod a_put_to_an_unopened_remote_link_is_refused;

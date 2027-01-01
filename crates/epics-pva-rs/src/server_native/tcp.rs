@@ -4411,11 +4411,15 @@ impl MonitorStartControl {
     }
 
     /// An ACK took the window above its high mark: told now, behind the low
-    /// mark it passed before.
+    /// mark it passed before. An op that ended beside a running PUT or RPC
+    /// takes ACKs until its last update has gone out.
     fn tell_high(&self) {
         let Some(marks) = &self.marks else {
             return;
         };
+        if self.end.turn.get().is_ended() {
+            return;
+        }
         if marks.told_above() {
             self.tell_crossing(marks, WatermarkKind::Pause);
         }
@@ -13752,6 +13756,10 @@ mod tests {
         control.tell_low();
         control.tell_low();
         assert_eq!(told(), [(6, Pause), (7, Resume), (8, Pause)]);
+
+        control.end(TurnInput::End);
+        ack(8);
+        assert_eq!(told(), [], "the monitor has ended");
     }
 
     /// A monitor op destroyed while it held its *shared* upstream paused must

@@ -164,6 +164,11 @@ impl Turn {
         matches!(self.phase, Phase::Draining | Phase::Closing)
     }
 
+    /// The client or the server ended the op.
+    pub(super) fn is_ended(self) -> bool {
+        self.outlives_op() || self.phase == Phase::Dead
+    }
+
     /// The subscriber may send a reply now.
     pub(super) fn replies(self) -> bool {
         match self.phase {

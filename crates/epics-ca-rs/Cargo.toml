@@ -23,14 +23,15 @@ chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tracing = "0.1"
-metrics = "0.23"
+# Not below 0.24.6: 0.24.4 and 0.24.5, both yanked, can split a counter into several.
+metrics = "0.24.6"
 async-trait = "0.1"
 futures-util = "0.3"
 dashmap = "6"
 parking_lot = "0.12"
 # Lock-free snapshot cell for the `calink` CA-link monitor caches.
 arc-swap = "1"
-metrics-exporter-prometheus = { version = "0.15", default-features = false, features = ["http-listener"], optional = true }
+metrics-exporter-prometheus = { version = "0.16", default-features = false, features = ["http-listener"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 rustls-pemfile = { version = "2", optional = true }

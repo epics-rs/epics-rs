@@ -3758,14 +3758,10 @@ struct OpState {
     /// subscriber loop (LOW, on DATA drain) and the per-connection ACK
     /// dispatch (HIGH, on credit refill) read the same levels.
     monitor_wm: Option<(usize, usize)>,
-    /// Hysteresis state + ordering counter shared between the subscriber
-    /// loop and the ACK dispatch so the HIGH (resume) and LOW (pause)
-    /// watermark callbacks fire once per crossing. Its PARITY is the
-    /// state — odd = window above `high` (resume pending), even = at/below
-    /// `low` (pause pending) — and its VALUE is a strictly-monotonic
-    /// firing sequence minted in the same atomic transition that decides
-    /// each crossing (see [`cross_watermark`]). Starts `1` (odd: the
-    /// window begins full, above high).
+    /// The side of `monitor_wm` the window is on, shared between the
+    /// subscriber loop and the ACK dispatch so the HIGH (resume) and LOW
+    /// (pause) watermark callbacks fire once per crossing. Starts above high:
+    /// the window begins full.
     ///
     /// HIGH MUST fire from the ACK path. A gateway source
     /// pauses its single upstream monitor on LOW; while paused no further
@@ -3779,7 +3775,7 @@ struct OpState {
     /// pause/resume out of process can discard a re-ordered command —
     /// closing a residual race where a resume could be lost behind a
     /// stale pause across the two firing tasks.
-    monitor_wm_seq: Arc<std::sync::atomic::AtomicU64>,
+    monitor_wm_side: Arc<WatermarkSide>,
     /// process-unique id for THIS monitor
     /// op, minted once at INIT via [`next_op_id`]. A fanout gateway shares
     /// one upstream monitor across N downstream ops of the same
@@ -3927,74 +3923,88 @@ impl std::fmt::Debug for OpPutSink {
     }
 }
 
-/// atomically cross a pipeline-window watermark and mint
-/// an ordering token in ONE transition over `state`
-/// ([`OpState::monitor_wm_seq`]).
-///
-/// The counter's parity is the hysteresis state — odd = window above
-/// `high` (upstream-resume pending), even = at/below `low`
-/// (upstream-pause pending) — and its value is a strictly-monotonic
-/// firing sequence. Returns `Some(seq)` exactly once per real crossing
-/// (so HIGH/LOW still fire once per edge), with the post-crossing value
-/// as the token; `None` when already in the requested state.
-///
-/// Minting the token in the SAME CAS that decides the crossing is what
-/// lets the gateway apply pause/resume in true firing order: a token
-/// assigned *after* the decision could be re-ordered across the two
-/// firing tasks (subscriber emission loop for LOW, ACK dispatch for
-/// HIGH) and leave an upstream wrongly — and permanently — paused.
-/// `want_above == true` is the HIGH (resume) crossing, `false` the LOW
-/// (pause) crossing.
-fn cross_watermark(state: &std::sync::atomic::AtomicU64, want_above: bool) -> Option<u64> {
-    use std::sync::atomic::Ordering;
-    let mut cur = state.load(Ordering::SeqCst);
-    loop {
-        let is_above = cur & 1 == 1;
-        if is_above == want_above {
-            return None;
-        }
-        let next = cur + 1;
-        match state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return Some(next),
-            Err(observed) => cur = observed,
-        }
-    }
+/// Which side of its watermarks a monitor op's window is on, as its source was
+/// told ([`Self::settle`]).
+#[derive(Debug)]
+struct WatermarkSide {
+    /// Odd = above `high` (resumed), even = at or below `low` (paused). Each
+    /// crossing adds one, so it is also the crossing's ordering token
+    /// ([`WatermarkEvent::seq`](crate::server_native::source::WatermarkEvent::seq)).
+    /// Only the task that settles writes it.
+    seq: std::sync::atomic::AtomicU64,
+    /// [`Self::IDLE`], [`Self::SETTLING`] or [`Self::AGAIN`].
+    settling: std::sync::atomic::AtomicU8,
 }
 
-/// Bring an op's watermark side ([`cross_watermark`]) in step with its
-/// `window`, handing `fire` each crossing. Whoever changes the window calls
-/// this after the change: the subscriber takes from it on one task and the
-/// ACK dispatch adds to it on another, so a side chosen from one reading of
-/// the window can be stale by the time it is stored. Reading the window again
-/// after every crossing leaves the side the last change calls for, and a
-/// source is never left paused over a refilled window.
-fn settle_watermark(
-    window: &std::sync::atomic::AtomicU32,
-    (low, high): (usize, usize),
-    seq: &std::sync::atomic::AtomicU64,
-    mut fire: impl FnMut(crate::server_native::source::WatermarkKind, u64),
-) {
-    use crate::server_native::source::WatermarkKind;
-    loop {
-        // SeqCst with the window's writers and `cross_watermark`: of two
-        // tasks that each change one of the pair and then read the other, one
-        // sees the other's change.
-        let w = window.load(std::sync::atomic::Ordering::SeqCst) as usize;
-        #[cfg(test)]
-        if let Some(race) = WATERMARK_RACE.take() {
-            race();
+impl WatermarkSide {
+    const IDLE: u8 = 0;
+    const SETTLING: u8 = 1;
+    /// A crossing fell due while a task was settling: that task makes it.
+    const AGAIN: u8 = 2;
+
+    fn new(seq: u64) -> Arc<Self> {
+        Arc::new(Self {
+            seq: seq.into(),
+            settling: Self::IDLE.into(),
+        })
+    }
+
+    /// The crossing `window` calls for.
+    fn due(
+        &self,
+        window: &std::sync::atomic::AtomicU32,
+        (low, high): (usize, usize),
+    ) -> Option<crate::server_native::source::WatermarkKind> {
+        use crate::server_native::source::WatermarkKind;
+        use std::sync::atomic::Ordering::SeqCst;
+        // SeqCst with the window's writers and `settle`: of two tasks that
+        // each change one of the pair and then read the other, one sees the
+        // other's change.
+        let window = window.load(SeqCst) as usize;
+        let above = self.seq.load(SeqCst) % 2 == 1;
+        match above {
+            true if window <= low => Some(WatermarkKind::Pause),
+            false if window > high => Some(WatermarkKind::Resume),
+            _ => None,
         }
-        let (kind, above) = if w <= low {
-            (WatermarkKind::Pause, false)
-        } else if w > high {
-            (WatermarkKind::Resume, true)
-        } else {
+    }
+
+    /// Bring the side in step with `window`, handing `fire` each crossing.
+    /// Whoever changes the window calls this after the change: the subscriber
+    /// takes from it on one task and the ACK dispatch adds to it on another.
+    ///
+    /// One task settles at a time, and reads the window again after every
+    /// crossing. So a source hears one crossing after the other, however long
+    /// it takes over one, and the last it hears is the one the last change
+    /// calls for: it is never left paused over a refilled window.
+    fn settle(
+        &self,
+        window: &std::sync::atomic::AtomicU32,
+        levels: (usize, usize),
+        mut fire: impl FnMut(crate::server_native::source::WatermarkKind, u64),
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.due(window, levels).is_none()
+            || self.settling.swap(Self::AGAIN, SeqCst) != Self::IDLE
+        {
             return;
-        };
-        let Some(seq) = cross_watermark(seq, above) else {
-            return;
-        };
-        fire(kind, seq);
+        }
+        loop {
+            self.settling.store(Self::SETTLING, SeqCst);
+            while let Some(kind) = self.due(window, levels) {
+                #[cfg(test)]
+                if let Some(race) = WATERMARK_RACE.take() {
+                    race();
+                }
+                fire(kind, self.seq.fetch_add(1, SeqCst) + 1);
+            }
+            let done = self
+                .settling
+                .compare_exchange(Self::SETTLING, Self::IDLE, SeqCst, SeqCst);
+            if done.is_ok() {
+                return;
+            }
+        }
     }
 }
 
@@ -4019,7 +4029,7 @@ struct MonitorPipelineCredit<'a> {
     /// INIT-clamped `(low, high)` watermark levels, or `None` when the
     /// source declares no pipeline watermarks.
     wm_levels: Option<(usize, usize)>,
-    wm_seq: &'a Arc<std::sync::atomic::AtomicU64>,
+    wm_side: &'a WatermarkSide,
     monitor_op_id: u64,
     src: &'a DynSource,
     pv_name: &'a RecordName,
@@ -4079,7 +4089,7 @@ impl MonitorPipelineCredit<'_> {
         // LOW fires when consuming this credit drained the window to `<= low`
         // (pvxs `onLowMark`).
         if let Some(levels) = self.wm_levels {
-            settle_watermark(w, levels, self.wm_seq, |kind, seq| {
+            self.wm_side.settle(w, levels, |kind, seq| {
                 self.src.notify_watermark(
                     self.pv_name,
                     self.mon_ctx,
@@ -4124,8 +4134,8 @@ impl AfterSpentWindowRead {
 
 #[cfg(test)]
 thread_local! {
-    /// The window change a test lands between [`settle_watermark`]'s reading
-    /// of the window and the crossing it chooses from it, on this thread.
+    /// The window change a test lands between [`WatermarkSide::settle`]'s
+    /// reading of the window and the crossing it makes from it, on this thread.
     static WATERMARK_RACE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -5012,7 +5022,7 @@ struct MonitorSubscriberArgs {
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
-    wm_seq: Arc<std::sync::atomic::AtomicU64>,
+    wm_side: Arc<WatermarkSide>,
     monitor_op_id: u64,
     mon_fin_tx: mpsc::UnboundedSender<MonitorFinished>,
     /// Connection's live outbound byte-order cell.
@@ -5151,7 +5161,7 @@ fn monitor_subscriber(
         window,
         filters,
         monitor_options,
-        wm_seq,
+        wm_side,
         monitor_op_id,
         mon_fin_tx,
         out_order,
@@ -5192,7 +5202,7 @@ fn monitor_subscriber(
         window,
         filters,
         monitor_options,
-        wm_seq,
+        wm_side,
         monitor_op_id,
         wm_levels: opened.wm_levels,
         out_order,
@@ -5231,7 +5241,7 @@ struct MonitorEnv {
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
-    wm_seq: Arc<std::sync::atomic::AtomicU64>,
+    wm_side: Arc<WatermarkSide>,
     monitor_op_id: u64,
     wm_levels: Option<(usize, usize)>,
     out_order: Arc<std::sync::atomic::AtomicBool>,
@@ -5494,7 +5504,7 @@ async fn decoded_monitor(
         ref window,
         ref filters,
         ref monitor_options,
-        ref wm_seq,
+        ref wm_side,
         ..
     } = env;
     let request = RequestMask::new(intro.clone(), Arc::new(mask.clone()));
@@ -5514,7 +5524,7 @@ async fn decoded_monitor(
     let credit = MonitorPipelineCredit {
         window: window.as_ref(),
         wm_levels,
-        wm_seq,
+        wm_side,
         monitor_op_id,
         src,
         pv_name,
@@ -10465,7 +10475,7 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         mask,
         monitor_window: None,
         monitor_wm: None,
-        monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        monitor_wm_side: WatermarkSide::new(1),
         monitor_op_id: next_op_id(),
         monitor_filters: Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
         pv_request: None,
@@ -11577,7 +11587,7 @@ impl MonitorHost<'_> {
             window: op.monitor_window.clone(),
             filters: op.monitor_filters.clone(),
             monitor_options: op.monitor_options.clone(),
-            wm_seq: op.monitor_wm_seq.clone(),
+            wm_side: op.monitor_wm_side.clone(),
             monitor_op_id: op.monitor_op_id,
             mon_fin_tx: self.mon_fin_tx.clone(),
             out_order: self.out_order.clone(),
@@ -11977,7 +11987,7 @@ async fn open_op(
         mask,
         monitor_window,
         monitor_wm: None,
-        monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        monitor_wm_side: WatermarkSide::new(1),
         monitor_op_id: next_op_id(),
         monitor_filters,
         pv_request: request,
@@ -12735,7 +12745,7 @@ async fn handle_op(
                 {
                     op.refill_window(ack_count);
                     if let Some(levels) = op.monitor_wm {
-                        settle_watermark(w, levels, &op.monitor_wm_seq, |kind, seq| {
+                        op.monitor_wm_side.settle(w, levels, |kind, seq| {
                             // This connection's credential context, so a
                             // gateway scopes the resume to the firing
                             // credential's own upstream cache layer.
@@ -13652,42 +13662,26 @@ mod tests {
         mpsc::unbounded_channel().0
     }
 
-    /// `cross_watermark` is the primitive that
-    /// closes the residual pause/resume reorder. Tested by invariant
-    /// boundary, not by narrative — it must fire once per real crossing
-    /// (`None` when already in the requested state), encode the
-    /// resulting state in its PARITY (odd = above/resume, even =
-    /// below/pause), and mint a STRICTLY-monotonic token across
-    /// crossings. Together these let the gateway order pause/resume by
-    /// the token regardless of which firing task reaches it first — a
-    /// resume (higher token) can never be lost behind an earlier pause.
+    /// Each crossing is told once, with a token greater than the last.
     #[test]
-    fn fr11_cross_watermark_is_once_per_crossing_parity_and_monotonic() {
-        use std::sync::atomic::AtomicU64;
-        // Starts odd (1) = window above high (matches OpState init).
-        let state = AtomicU64::new(1);
-
-        // Already above → HIGH is a no-op (no double-fire).
-        assert_eq!(cross_watermark(&state, true), None, "already above");
-
-        // Above → below (LOW): fires once, mints an EVEN token.
-        let low1 = cross_watermark(&state, false).expect("LOW crosses");
-        assert_eq!(low1 % 2, 0, "below crossing token is even");
-        assert_eq!(cross_watermark(&state, false), None, "already below");
-
-        // Below → above (HIGH): fires once, mints an ODD token strictly
-        // greater than the previous.
-        let high1 = cross_watermark(&state, true).expect("HIGH crosses");
-        assert_eq!(high1 % 2, 1, "above crossing token is odd");
-        assert!(high1 > low1, "token strictly monotonic across crossings");
-
-        // Another full LOW→HIGH cycle keeps growing monotonically.
-        let low2 = cross_watermark(&state, false).expect("LOW crosses again");
-        let high2 = cross_watermark(&state, true).expect("HIGH crosses again");
-        assert!(
-            low2 > high1 && high2 > low2,
-            "tokens stay strictly monotonic: {low1} < {high1} < {low2} < {high2}"
-        );
+    fn a_watermark_crossing_is_told_once_and_in_order() {
+        use crate::server_native::source::WatermarkKind::{self, Pause, Resume};
+        let window = std::sync::atomic::AtomicU32::new(0);
+        let side = WatermarkSide::new(1);
+        let settle = |credit| {
+            window.store(credit, std::sync::atomic::Ordering::SeqCst);
+            let mut told = Vec::<(WatermarkKind, u64)>::new();
+            side.settle(&window, (1, 4), |kind, seq| told.push((kind, seq)));
+            told
+        };
+        assert_eq!(settle(8), [], "full from the start");
+        assert_eq!(settle(2), [], "between the marks");
+        assert_eq!(settle(1), [(Pause, 2)]);
+        assert_eq!(settle(0), [], "already low");
+        assert_eq!(settle(4), [], "between the marks");
+        assert_eq!(settle(5), [(Resume, 3)]);
+        assert_eq!(settle(8), [], "already high");
+        assert_eq!(settle(0), [(Pause, 4)]);
     }
 
     /// the withdraw-on-teardown finalizer
@@ -16275,15 +16269,15 @@ mod tests {
     /// slot per call, and `available()` reports the gate the emit arm reads.
     #[epics_macros_rs::epics_test]
     async fn monitor_pipeline_credit_take_decrements_window() {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU32, Ordering};
         let window = Arc::new(AtomicU32::new(2));
-        let wm_seq = Arc::new(AtomicU64::new(1));
+        let wm_side = WatermarkSide::new(1);
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
             wm_levels: None,
             window: Some(&window),
-            wm_seq: &wm_seq,
+            wm_side: &wm_side,
             monitor_op_id: 1,
             src: &src,
             pv_name: &RecordName::from("dut"),
@@ -16305,14 +16299,13 @@ mod tests {
     /// and touches no counter.
     #[epics_macros_rs::epics_test]
     async fn monitor_pipeline_credit_no_window_is_no_op() {
-        use std::sync::atomic::AtomicU64;
-        let wm_seq = Arc::new(AtomicU64::new(1));
+        let wm_side = WatermarkSide::new(1);
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
             wm_levels: None,
             window: None,
-            wm_seq: &wm_seq,
+            wm_side: &wm_side,
             monitor_op_id: 1,
             src: &src,
             pv_name: &RecordName::from("dut"),
@@ -19344,7 +19337,7 @@ mod tests {
                 mask: BitSet::new(),
                 monitor_window: Some(window),
                 monitor_wm: None,
-                monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                monitor_wm_side: WatermarkSide::new(1),
                 monitor_op_id: next_op_id(),
                 monitor_filters: Arc::new(
                     epics_base_rs::server::database::filters::FilterChain::new(),
@@ -19630,15 +19623,9 @@ mod tests {
         op.monitor_started = true;
         op.monitor_window = Some(window);
         op.monitor_wm = wm;
-        // even parity = "below high" (a drained window awaiting refill), odd =
-        // "above" (full window). `cross_watermark` fires HIGH only from the
-        // below state, so a watermark test seeds 0; without a watermark the
-        // seed is irrelevant (matches the production full-window seed of 1).
-        op.monitor_wm_seq = Arc::new(std::sync::atomic::AtomicU64::new(if wm.is_some() {
-            0
-        } else {
-            1
-        }));
+        // HIGH fires only from the low side, so a watermark test seeds 0;
+        // without a watermark the seed is irrelevant.
+        op.monitor_wm_side = WatermarkSide::new(if wm.is_some() { 0 } else { 1 });
         let ctl = Arc::new(MonitorStartControl::new(
             src.clone(),
             "dut".into(),
@@ -19697,7 +19684,7 @@ mod tests {
         struct Dut {
             src: DynSource,
             window: Arc<AtomicU32>,
-            wm_seq: Arc<std::sync::atomic::AtomicU64>,
+            wm_side: Arc<WatermarkSide>,
             channels: Arc<parking_lot::Mutex<ChannelTable>>,
         }
 
@@ -19741,7 +19728,7 @@ mod tests {
                 let credit = MonitorPipelineCredit {
                     window: Some(&self.window),
                     wm_levels: Some(LEVELS),
-                    wm_seq: &self.wm_seq,
+                    wm_side: &self.wm_side,
                     monitor_op_id: 1,
                     src: &self.src,
                     pv_name: &RecordName::from("dut"),
@@ -19767,7 +19754,7 @@ mod tests {
             let dut = Dut {
                 src,
                 window,
-                wm_seq: channels[&IDS.0].ops()[&IDS.1].monitor_wm_seq.clone(),
+                wm_side: channels[&IDS.0].ops()[&IDS.1].monitor_wm_side.clone(),
                 channels: Arc::new(parking_lot::Mutex::new(channels)),
             };
             dut.ack(FULL);
@@ -20691,7 +20678,7 @@ mod tests {
                 mask: BitSet::new(),
                 monitor_window: None,
                 monitor_wm: None,
-                monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                monitor_wm_side: WatermarkSide::new(1),
                 monitor_op_id: next_op_id(),
                 monitor_filters: Arc::new(
                     epics_base_rs::server::database::filters::FilterChain::new(),
@@ -24367,7 +24354,7 @@ mod tests {
                 mask: BitSet::new(),
                 monitor_window: None,
                 monitor_wm: None,
-                monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                monitor_wm_side: WatermarkSide::new(1),
                 monitor_op_id: next_op_id(),
                 monitor_filters: Arc::new(
                     epics_base_rs::server::database::filters::FilterChain::new(),
@@ -25480,7 +25467,7 @@ mod tests {
             window: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
-            wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            wm_side: WatermarkSide::new(0),
             monitor_op_id: 7,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
@@ -25551,7 +25538,7 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx: mpsc::unbounded_channel().0,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -25676,7 +25663,7 @@ mod tests {
             window: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
-            wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            wm_side: WatermarkSide::new(0),
             monitor_op_id: 7,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
@@ -25932,7 +25919,7 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -26045,7 +26032,7 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -26131,7 +26118,7 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -26226,7 +26213,7 @@ mod tests {
             window: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
-            wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            wm_side: WatermarkSide::new(0),
             monitor_op_id: 7,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
@@ -28913,7 +28900,7 @@ mod reply_order_tests {
             window: None,
             filters: Default::default(),
             monitor_options: Default::default(),
-            wm_seq: Default::default(),
+            wm_side: WatermarkSide::new(0),
             monitor_op_id: 1,
             mon_fin_tx: mpsc::unbounded_channel().0,
             out_order: Default::default(),

@@ -174,11 +174,12 @@ fn on_last_disconnect(pv: &SharedPV, work: Work) {
     pv.on_last_disconnect(move |_| work.run());
 }
 
-fn end_channel(stream: &mut TcpStream) {
+fn end_channel(stream: &mut TcpStream) -> u32 {
     let sid = create_channel(stream);
     stream
         .write_all(&PvaCodec::new().build_destroy_channel(sid, 1))
         .unwrap();
+    sid
 }
 
 fn on_start(pv: &SharedPV, work: Work) {
@@ -209,20 +210,17 @@ fn monitor(stream: &mut TcpStream) -> u32 {
     sid
 }
 
-fn start(stream: &mut TcpStream) {
-    monitor(stream);
-}
-
 fn on_high_mark(pv: &SharedPV, work: Work) {
     pv.set_on_high_mark(Arc::new(move |_| work.run()));
 }
 
-fn acknowledge(stream: &mut TcpStream) {
+fn acknowledge(stream: &mut TcpStream) -> u32 {
     let sid = monitor(stream);
     next(stream, Command::Monitor);
     stream
         .write_all(&PvaCodec::new().build_monitor_ack(sid, 1, 1))
         .unwrap();
+    sid
 }
 
 fn log_in(stream: &mut TcpStream) {
@@ -313,6 +311,111 @@ fn a_client_that_leaves(driver: Driver) {
     assert_eq!(told(), Ok("disconnected"));
 }
 
+/// What a program's callbacks were told; one that works ends when the test
+/// says so.
+#[derive(Clone)]
+struct Told {
+    say: mpsc::Sender<&'static str>,
+    end: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl Told {
+    fn say(&self, what: &'static str) {
+        self.say.send(what).unwrap();
+    }
+
+    fn work(&self, began: &'static str, ended: &'static str) {
+        self.say(began);
+        let end = self.end.lock().unwrap();
+        let _ = end.recv_timeout(fact_budget::FACT_BUDGET);
+        self.say(ended);
+    }
+}
+
+/// While the callback that says `told[0]` works, `meanwhile` lets the next
+/// one fall due: the program hears of it after the first has ended.
+fn told_in_turn(
+    driver: Driver,
+    install: fn(&SharedPV, Told),
+    ask: fn(&mut TcpStream) -> u32,
+    meanwhile: fn(&mut TcpStream, u32, &SharedPV),
+    told: [&str; 3],
+) {
+    let source = SharedSource::new();
+    let (say, says) = mpsc::channel();
+    let (end, ends) = mpsc::channel();
+    let dut = pv(&source, "dut");
+    let end_of = Arc::new(Mutex::new(ends));
+    install(&dut, Told { say, end: end_of });
+    let (_server, mut stream) = (driver.serve)(Arc::new(source), isolated_config());
+    let sid = ask(&mut stream);
+    let heard = || says.recv_timeout(fact_budget::FACT_BUDGET);
+    while heard().expect("the first callback runs") != told[0] {}
+    meanwhile(&mut stream, sid, &dut);
+    end.send(()).unwrap();
+    assert_eq!([heard(), heard()], [Ok(told[1]), Ok(told[2])]);
+}
+
+fn low_then_high(driver: Driver) {
+    let install = |pv: &SharedPV, told: Told| {
+        let high = told.clone();
+        pv.set_on_low_mark(Arc::new(move |_| told.work("low", "low ended")));
+        pv.set_on_high_mark(Arc::new(move |_| high.say("high")));
+    };
+    let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV| {
+        let codec = PvaCodec::new();
+        let get = codec.build_get_init(sid, 2, &build_pv_request_value_only(false));
+        let both = [codec.build_monitor_ack(sid, 1, 1), get].concat();
+        stream.write_all(&both).unwrap();
+        next(stream, Command::Get);
+    };
+    let told = ["low", "low ended", "high"];
+    told_in_turn(driver, install, monitor, meanwhile, told);
+}
+
+fn high_then_low(driver: Driver) {
+    let install = |pv: &SharedPV, told: Told| {
+        let low = told.clone();
+        pv.set_on_high_mark(Arc::new(move |_| told.work("high", "high ended")));
+        pv.set_on_low_mark(Arc::new(move |_| low.say("low")));
+    };
+    let meanwhile = |stream: &mut TcpStream, _, pv: &SharedPV| {
+        pv.try_post(nt_scalar(2.0));
+        next(stream, Command::Monitor);
+    };
+    let told = ["high", "high ended", "low"];
+    told_in_turn(driver, install, acknowledge, meanwhile, told);
+}
+
+fn last_then_first(driver: Driver) {
+    let install = |pv: &SharedPV, told: Told| {
+        let first = told.clone();
+        pv.on_last_disconnect(move |_| told.work("last", "last ended"));
+        pv.on_first_connect(move |_| first.say("first"));
+    };
+    let meanwhile = |stream: &mut TcpStream, _, _: &SharedPV| {
+        create_channel(&mut connect(stream.peer_addr().unwrap()));
+    };
+    let told = ["last", "last ended", "first"];
+    told_in_turn(driver, install, end_channel, meanwhile, told);
+}
+
+fn start_then_stop(driver: Driver) {
+    let install = |pv: &SharedPV, told: Told| {
+        pv.set_on_start(Arc::new(move |_, start| match start {
+            true => told.work("start", "start ended"),
+            false => told.say("stop"),
+        }));
+    };
+    let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV| {
+        stream
+            .write_all(&PvaCodec::new().build_monitor_pause(sid, 1))
+            .unwrap();
+    };
+    let told = ["start", "start ended", "stop"];
+    told_in_turn(driver, install, monitor, meanwhile, told);
+}
+
 /// The post is the program's own, right before the put that runs the handler.
 #[cfg(tokio_backend)]
 fn a_task_s_put(pv: &SharedPV, work: Work) {
@@ -389,13 +492,17 @@ on_every_driver! {
     a_put_handler: |driver| holds_nobody_else(driver, on_put, put);
     an_rpc_handler: |driver| holds_nobody_else(driver, on_rpc, rpc);
     a_first_connect_handler: |driver| holds_nobody_else(driver, on_first_connect, begin_channel);
-    a_last_disconnect_handler: |driver| holds_nobody_else(driver, on_last_disconnect, end_channel);
-    a_start_handler: |driver| holds_nobody_else(driver, on_start, start);
+    a_last_disconnect_handler: |driver| holds_nobody_else(driver, on_last_disconnect, |s| _ = end_channel(s));
+    a_start_handler: |driver| holds_nobody_else(driver, on_start, |s| _ = monitor(s));
     // The thread backend sends all clients' updates on one thread.
     #[cfg(tokio_backend)]
-    a_low_mark_handler: |driver| holds_nobody_else(driver, on_low_mark, start);
-    a_high_mark_handler: |driver| holds_nobody_else(driver, on_high_mark, acknowledge);
+    a_low_mark_handler: |driver| holds_nobody_else(driver, on_low_mark, |s| _ = monitor(s));
+    a_high_mark_handler: |driver| holds_nobody_else(driver, on_high_mark, |s| _ = acknowledge(s));
     an_auth_hook: an_auth_hook_holds_nobody_else;
     two_puts: puts_keep_their_order;
+    a_low_mark_then_a_high: low_then_high;
+    a_high_mark_then_a_low: high_then_low;
+    a_last_disconnect_then_a_first_connect: last_then_first;
+    a_start_then_a_stop: start_then_stop;
     a_disconnect: a_client_that_leaves;
 }

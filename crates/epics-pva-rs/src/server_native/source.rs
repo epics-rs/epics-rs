@@ -697,12 +697,10 @@ pub struct WatermarkEvent {
     /// Process-unique downstream monitor op id (one per subscriber task).
     /// The aggregation key: distinct ops voting on one shared upstream.
     pub op_id: u64,
-    /// Strictly-monotonic per-op ordering token minted in the SAME atomic
-    /// transition that decided this crossing (see `tcp.rs`
-    /// `cross_watermark`). Lets the consumer discard a [`WatermarkKind`]
-    /// re-ordered behind a newer one *for the same op* (the LOW fires
-    /// from the subscriber emission task, the HIGH from the ACK-dispatch
-    /// task, so they can arrive out of order). `0` for
+    /// Strictly-monotonic per-op number of this crossing. The server hands
+    /// over the crossings of one op one after the other, in this order; a
+    /// consumer that passes them on to a task of its own can discard by it
+    /// one that a newer one has overtaken. `0` for
     /// [`WatermarkKind::Withdraw`], which is terminal and not seq-gated.
     pub seq: u64,
     pub kind: WatermarkKind,

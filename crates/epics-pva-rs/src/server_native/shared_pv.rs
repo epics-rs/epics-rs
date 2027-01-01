@@ -128,6 +128,9 @@ pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 ///     PRODUCER_RATE.store(NORMAL_RATE, Ordering::Relaxed);
 /// }));
 /// ```
+///
+/// Of one monitor the two are called one at a time, in the order in which its
+/// window crossed the marks.
 pub type WatermarkFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 
 /// monitor start/stop callback. Fired with `true` when a

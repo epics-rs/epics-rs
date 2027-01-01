@@ -442,10 +442,8 @@ fn spawn_repeater() {
                 epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
                 None,
             );
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("repeater runtime");
+            let rt =
+                epics_base_rs::runtime::task::current_thread_runtime().expect("repeater runtime");
             let _ = rt.block_on(run_repeater());
         },
     );
@@ -460,7 +458,7 @@ fn spawn_repeater() {
 /// none does.
 fn spawn_daemon() -> bool {
     let exe = std::env::current_exe().unwrap_or_default();
-    repeater_candidates(&exe, std::env::var_os("PATH").as_deref())
+    repeater_candidates(&exe, epics_base_rs::runtime::env::get("PATH").as_deref())
         .iter()
         .any(|bin| spawn_detached(bin))
 }

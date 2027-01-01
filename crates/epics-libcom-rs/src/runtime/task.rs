@@ -6,6 +6,8 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(tokio_backend)]
+use std::sync::LazyLock;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use tokio::runtime::RuntimeFlavor;
@@ -1323,6 +1325,40 @@ pub fn main_worker_threads(default: usize) -> usize {
     }
 }
 
+/// The builders of the runtimes this port makes on threads of its own. Their
+/// `new` reads the environment, which [`env::hold`] has done where that is
+/// safe; `build` reads nothing.
+#[cfg(tokio_backend)]
+pub(super) struct RuntimeBuilders {
+    current_thread: tokio::runtime::Builder,
+    blocking: tokio::runtime::Builder,
+}
+
+#[cfg(tokio_backend)]
+pub(super) static RUNTIME_BUILDERS: LazyLock<std::sync::Mutex<RuntimeBuilders>> =
+    LazyLock::new(|| {
+        let mut current_thread = tokio::runtime::Builder::new_current_thread();
+        current_thread.enable_all();
+        let mut blocking = ioc_runtime_builder();
+        blocking.worker_threads(1).thread_name("blockingRt");
+        std::sync::Mutex::new(RuntimeBuilders {
+            current_thread,
+            blocking,
+        })
+    });
+
+#[cfg(tokio_backend)]
+fn runtime_builders() -> std::sync::MutexGuard<'static, RuntimeBuilders> {
+    RUNTIME_BUILDERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A runtime with I/O and time, driven by the thread that blocks on it.
+#[cfg(tokio_backend)]
+#[doc(hidden)]
+pub fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    runtime_builders().current_thread.build()
+}
+
 /// The runtime [`spawn_blocking`] uses from a thread with none entered, never
 /// one another owner can drop: tokio cancels the jobs still queued on a
 /// runtime when it is dropped, and the thread that queued them outlives it.
@@ -1338,10 +1374,7 @@ pub fn own_runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
     if let Some(own) = *own {
         return Ok(own);
     }
-    let built = ioc_runtime_builder()
-        .worker_threads(1)
-        .thread_name("blockingRt")
-        .build()?;
+    let built = runtime_builders().blocking.build()?;
     Ok(own.insert(Box::leak(Box::new(built))))
 }
 
@@ -3654,7 +3687,8 @@ fn probe_fifo_range() -> RtRange {
     // probe stack of its making would become some later thread's stack. A
     // caller-supplied stack is never cached.
     let bytes = StackSizeClass::Small.bytes();
-    let charge = crate::runtime::worker_pool::ThreadCharge::fixed(StackSizeClass::Small);
+    let charge =
+        crate::runtime::worker_pool::ThreadCharge::within_an_initialiser(StackSizeClass::Small);
     // SAFETY: an anonymous private mapping with no fixed address.
     let stack = unsafe {
         libc::mmap(

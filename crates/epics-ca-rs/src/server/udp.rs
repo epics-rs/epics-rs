@@ -865,7 +865,7 @@ fn log_partial_datagram(peer: SocketAddr, left: usize) {
     ));
     errlog_vprintf(format_args!(
         "CAS: message received at {}\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        epics_base_rs::runtime::env::local_now("%Y-%m-%d %H:%M:%S")
     ));
 }
 
@@ -1530,9 +1530,7 @@ impl SearchResponder {
             epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
             None,
         );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = epics_base_rs::runtime::task::current_thread_runtime()?;
         for used in [socket, &self.reply] {
             used.set_nonblocking(true)?;
         }

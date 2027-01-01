@@ -606,7 +606,7 @@ pub(super) fn queued_lines() {
 fn is_a_tty(stream: &impl std::io::IsTerminal) -> bool {
     // C's order: `$TERM` is read only for a terminal, so a piped console asks
     // nothing of the environment.
-    stream.is_terminal() && std::env::var_os("TERM").is_some_and(|t| !t.is_empty())
+    stream.is_terminal() && crate::runtime::env::get("TERM").is_some_and(|t| !t.is_empty())
 }
 
 /// A `tracing` subscriber that sends events to the console and nothing else.
@@ -2224,9 +2224,13 @@ impl Errlog {
 
 /// C `errlogFlush` (`errlog.c:614-622`): wait until the worker has handled
 /// every message logged so far. A console that takes no output is not waited
-/// for: the messages stay queued.
+/// for: the messages stay queued. Nor is the worker by the thread that is just
+/// starting it.
 pub fn errlog_flush() {
-    errlog_pvt().flush(None);
+    let errlog = errlog_pvt();
+    if errlog.started.is_completed() {
+        errlog.flush(None);
+    }
 }
 
 /// [`errlog_add_listener_bytes`] for a listener that wants text: a byte that

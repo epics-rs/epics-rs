@@ -13,36 +13,55 @@ use crate::server_native::config::ClientCredentials;
 use crate::server_native::source::ChannelContext;
 use crate::server_native::{SearchContext, SharedPV, SharedSource};
 
-type Serve<S> = fn(Arc<S>, PvaServerConfig) -> (Server, TcpStream);
+pub(super) type Serve<S> = fn(Arc<S>, PvaServerConfig) -> (Server, TcpStream);
 
 /// A driver, and how a test stops it and counts its connections.
-struct Driver<S = SharedSource> {
-    serve: Serve<S>,
-    stop: fn(&Server),
-    live: fn(&Server) -> usize,
+pub(super) struct Driver<S = SharedSource> {
+    pub(super) serve: Serve<S>,
+    pub(super) stop: fn(&Server),
+    pub(super) live: fn(&Server) -> usize,
+}
+
+/// What a runtime of these tests has beside its workers.
+pub(super) const BLOCKING_THREADS: usize = 8;
+
+/// The runtime of `N` workers.
+#[cfg(tokio_backend)]
+fn workers<const N: usize>() -> &'static tokio::runtime::Runtime {
+    static RTS: Mutex<Vec<(usize, &'static tokio::runtime::Runtime)>> = Mutex::new(Vec::new());
+    let mut rts = RTS.lock().unwrap();
+    if let Some((_, rt)) = rts.iter().find(|(n, _)| *n == N) {
+        return rt;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(N)
+        .max_blocking_threads(BLOCKING_THREADS)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let rt = Box::leak(Box::new(rt));
+    rts.push((N, rt));
+    rt
 }
 
 /// One runtime worker, as an IOC on a small machine has.
 #[cfg(tokio_backend)]
-fn one_worker() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime")
-    })
+fn tokio_on_one_worker<S: ChannelSource + 'static>() -> Driver<S> {
+    tokio_on::<1, S>()
+}
+
+fn reactor_on_one_worker<S: ChannelSource + 'static>() -> Driver<S> {
+    reactor_on::<1, S>()
 }
 
 #[cfg(tokio_backend)]
-fn tokio_on_one_worker<S: ChannelSource + 'static>() -> Driver<S> {
+pub(super) fn tokio_on<const N: usize, S: ChannelSource + 'static>() -> Driver<S> {
     fn server(server: &Server) -> &crate::server_native::PvaServer {
         server.downcast_ref().unwrap()
     }
     Driver {
         serve: |source, config| {
-            let _in = one_worker().enter();
+            let _in = workers::<N>().enter();
             tokio_serve(source, config)
         },
         stop: |s| server(s).stop(),
@@ -50,14 +69,14 @@ fn tokio_on_one_worker<S: ChannelSource + 'static>() -> Driver<S> {
     }
 }
 
-fn reactor_on_one_worker<S: ChannelSource + 'static>() -> Driver<S> {
+pub(super) fn reactor_on<const N: usize, S: ChannelSource + 'static>() -> Driver<S> {
     use crate::server_native::reactor::ReactorPvaServer;
-    fn serve<S: ChannelSource + 'static>(
+    fn serve<const N: usize, S: ChannelSource + 'static>(
         source: Arc<S>,
         config: PvaServerConfig,
     ) -> (Server, TcpStream) {
         #[cfg(tokio_backend)]
-        let _in = one_worker().enter();
+        let _in = workers::<N>().enter();
         let reactor = crate::test_reactor();
         let bound = ReactorPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, config);
         let server = Arc::new(bound.expect("bind"));
@@ -73,13 +92,13 @@ fn reactor_on_one_worker<S: ChannelSource + 'static>() -> Driver<S> {
         (Box::new(ReactorServed(server)), stream)
     }
     Driver {
-        serve,
+        serve: serve::<N, S>,
         stop: |s| s.downcast_ref::<ReactorServed>().unwrap().0.shutdown(),
         live: reactor_live,
     }
 }
 
-fn blocking<S: ChannelSource + 'static>() -> Driver<S> {
+pub(super) fn blocking<S: ChannelSource + 'static>() -> Driver<S> {
     fn server(server: &Server) -> &BlockingPvaServer {
         &server.downcast_ref::<Served>().unwrap().0
     }

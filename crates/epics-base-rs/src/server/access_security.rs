@@ -3145,7 +3145,7 @@ pub fn next_trap_write_event_id() -> u64 {
 /// dispatcher invokes it from arbitrary tokio worker tasks. No
 /// `async` — listeners that need to await must spawn their own task
 /// off the closure (matches C's synchronous-callback contract; long
-/// work in a listener blocks the wire path).
+/// work in a listener holds the client whose put it hears).
 pub type TrapWriteListener = std::sync::Arc<dyn Fn(&TrapWriteMessage<'_>) + Send + Sync>;
 
 /// Opaque handle returned by [`register_trap_write_listener`].
@@ -3175,7 +3175,22 @@ fn trap_write_registry() -> &'static std::sync::RwLock<Vec<(u64, TrapWriteListen
 /// Register a TRAPWRITE listener. The returned handle unregisters
 /// the listener when dropped — keep it alive for as long as you
 /// want events.
+///
+/// Until the listener returns, its client waits and the others are served.
+/// It can run for several clients at once. Where one thread serves all PVA
+/// clients, as by default on unix without tokio, they all wait for it.
 pub fn register_trap_write_listener(listener: TrapWriteListener) -> TrapWriteListenerHandle {
+    register_queueing_trap_write_listener(std::sync::Arc::new(move |msg: &TrapWriteMessage<'_>| {
+        crate::runtime::task::run_blocking(|| listener(msg))
+    }))
+}
+
+/// [`register_trap_write_listener`] for a listener that never blocks, such as
+/// one that only queues the put: it costs a put nothing more, and one that
+/// blocks after all holds every client of its thread.
+pub fn register_queueing_trap_write_listener(
+    listener: TrapWriteListener,
+) -> TrapWriteListenerHandle {
     let id = TRAP_WRITE_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut guard = trap_write_registry()
         .write()

@@ -11,6 +11,7 @@ use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
 use std::borrow::Cow;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::update_queue::{QueueBudget, held_bytes};
@@ -681,7 +682,7 @@ pub enum WatermarkKind {
     Pause,
     /// The op's window refilled above `high`: it no longer needs a pause.
     Resume,
-    /// The op's subscriber task ended (DESTROY / disconnect / completion):
+    /// The op has ended (DESTROY / disconnect / completion):
     /// withdraw its vote entirely so a torn-down op cannot strand the
     /// shared upstream paused for its co-subscribers. Terminal — not
     /// ordered by `seq`.
@@ -697,12 +698,10 @@ pub struct WatermarkEvent {
     /// Process-unique downstream monitor op id (one per subscriber task).
     /// The aggregation key: distinct ops voting on one shared upstream.
     pub op_id: u64,
-    /// Strictly-monotonic per-op ordering token minted in the SAME atomic
-    /// transition that decided this crossing (see `tcp.rs`
-    /// `cross_watermark`). Lets the consumer discard a [`WatermarkKind`]
-    /// re-ordered behind a newer one *for the same op* (the LOW fires
-    /// from the subscriber emission task, the HIGH from the ACK-dispatch
-    /// task, so they can arrive out of order). `0` for
+    /// Strictly-monotonic per-op number of this crossing. The server hands
+    /// over the crossings of one op one after the other, in this order; a
+    /// consumer that passes them on to a task of its own can discard by it
+    /// one that a newer one has overtaken. `0` for
     /// [`WatermarkKind::Withdraw`], which is terminal and not seq-gated.
     pub seq: u64,
     pub kind: WatermarkKind,
@@ -912,6 +911,8 @@ pub struct ChannelControl(Arc<ChannelControlInner>);
 
 struct ChannelControlInner {
     sid: u32,
+    /// Its CREATE_CHANNEL is answered once this is over.
+    opening: AtomicBool,
     monitors: Mutex<ChannelMonitors>,
 }
 
@@ -932,12 +933,36 @@ enum ChannelMonitors {
 
 impl ChannelControl {
     /// Channel `sid` of a connection that takes its [`Self::close`]
-    /// requests from `close`.
+    /// requests from `close`, and its source's word that an open it put off
+    /// is over.
     pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
         Self(Arc::new(ChannelControlInner {
             sid,
+            opening: AtomicBool::new(false),
             monitors: Mutex::new(ChannelMonitors::Open(Vec::new(), close)),
         }))
+    }
+
+    /// The source, in its [`ChannelSource::notify_channel_open`], puts the
+    /// answer to the channel's CREATE_CHANNEL off until [`Self::opened`].
+    pub(crate) fn hold_open(&self) {
+        self.0.opening.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends what [`Self::hold_open`] began. The connection answers a channel
+    /// closed before this for the close.
+    pub(crate) fn opened(&self) {
+        if !self.0.opening.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        if let ChannelMonitors::Open(_, changed) = &*monitors {
+            let _ = changed.send(self.clone());
+        }
+    }
+
+    pub(crate) fn is_opening(&self) -> bool {
+        self.0.opening.load(Ordering::Relaxed)
     }
 
     /// The source opened a monitor on the channel, which `queue` ends.
@@ -1190,6 +1215,11 @@ impl OwedPut {
 
 /// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
 /// set of named PVs.
+///
+/// Its methods run on threads that serve other clients too, and code in them
+/// that blocks holds those: put it in
+/// [`run_blocking`](epics_base_rs::runtime::task::run_blocking), or await a
+/// [`spawn_blocking`](epics_base_rs::runtime::task::spawn_blocking).
 pub trait ChannelSource: Send + Sync + 'static {
     /// Per-source access policy. Returns the [`AccessGate`] used by
     /// the wire layer to mint [`AccessChecked`] tokens for the typed
@@ -2032,8 +2062,8 @@ pub trait ChannelSource: Send + Sync + 'static {
 
     /// A downstream monitor op of `name` crossed a pipeline-window
     /// watermark (`ev.kind`: [`WatermarkKind::Pause`] on the LOW edge,
-    /// [`WatermarkKind::Resume`] on the HIGH edge) or its subscriber task
-    /// ended ([`WatermarkKind::Withdraw`]). Default no-op;
+    /// [`WatermarkKind::Resume`] on the HIGH edge) or ended
+    /// ([`WatermarkKind::Withdraw`]). Default no-op;
     /// [`crate::server_native::shared_pv::SharedSource`] overrides to fire
     /// its per-PV `on_high_mark`/`on_low_mark` callbacks. Mirrors pvxs
     /// `MonitorControlOp::onHighMark`/`onLowMark`, plus a teardown signal
@@ -2043,11 +2073,13 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// gateway routes per-credential upstreams into separate caches, so it
     /// must scope the resulting upstream resume/pause to the layer this
     /// subscription's upstream lives in rather than every layer.
-    /// `ev.op_id` + `ev.seq` let a fanout gateway reference-count pause
-    /// votes across the N downstream ops sharing one upstream entry (pause
-    /// only when every live op wants pause; a `Withdraw` removes a
-    /// torn-down op's vote) and order each op's transitions correctly even
-    /// though its LOW and HIGH fire from different tasks.
+    /// `ev.op_id` lets a fanout gateway reference-count pause votes across
+    /// the N downstream ops sharing one upstream entry (pause only when every
+    /// live op wants pause; a `Withdraw` removes a torn-down op's vote).
+    ///
+    /// Everything of one op is told one after the other, each call waiting for
+    /// the one before it: its marks between `notify_monitor_start(true)` and
+    /// its end, a `Withdraw` last.
     fn notify_watermark(&self, name: &[u8], ctx: &ChannelContext, ev: WatermarkEvent) {
         let _ = (name, ctx, ev);
     }

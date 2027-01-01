@@ -388,6 +388,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_put_log_listener_holds_its_own_client.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_put_the_task_cannot_send_is_dropped.rs",
     ),
     (

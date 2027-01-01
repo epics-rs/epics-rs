@@ -321,19 +321,27 @@ impl Drop for Holding {
         // an actor taken idle reaches the driver, and a call from there into
         // its own port is refused as one from inside a driver call is.
         let answer = if last { self.lend.give_back() } else { None };
-        HELD.with(|held| {
-            let mut held = held.borrow_mut();
-            if let Some(at) = held.iter().rposition(|a| *a == self.actor) {
-                held.remove(at);
-            }
-        });
-        if let Some(answer) = answer
-            && caller_scope() == SectionScope::default()
-        {
-            let (done_tx, done) = oneshot::channel::<()>();
-            answer.then(move || drop(done_tx));
-            let _ = block_on_prebounded_reply(done);
+        uncount(self.actor);
+        wait_for_answer(answer);
+    }
+}
+
+fn uncount(actor: ActorId) {
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(at) = held.iter().rposition(|a| *a == actor) {
+            held.remove(at);
         }
+    });
+}
+
+fn wait_for_answer(answer: Option<AnswerHold>) {
+    if let Some(answer) = answer
+        && caller_scope() == SectionScope::default()
+    {
+        let (done_tx, done) = oneshot::channel::<()>();
+        answer.then(move || drop(done_tx));
+        let _ = block_on_prebounded_reply(done);
     }
 }
 
@@ -380,11 +388,28 @@ pub struct DriverHold<D: PortDriver> {
     port: PortHandle,
     /// This hold's count of the port lent to this thread. `None` while
     /// [`Self::unlocked`] waits.
-    _holding: Option<Holding>,
+    _holding: Option<Locked>,
     /// Set once a re-take after [`Self::unlocked`] found the port gone.
     ended: bool,
     _driver: std::marker::PhantomData<fn(&mut D)>,
     _thread: std::marker::PhantomData<*const ()>,
+}
+
+/// The driver's `lock()` on a port this thread holds: `drvUserCreate` waits
+/// for it too, which a `lockPort` does not keep out.
+struct Locked(Holding);
+
+impl Locked {
+    fn enter(holding: Holding) -> Self {
+        holding.lend.lock_driver();
+        Self(holding)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.0.lend.unlock_driver();
+    }
 }
 
 impl<D: PortDriver> DriverHold<D> {
@@ -417,8 +442,8 @@ impl<D: PortDriver> DriverHold<D> {
         r
     }
 
-    fn enter(port: &PortHandle) -> AsynResult<Holding> {
-        let holding = port.hold("hold_driver_blocking")?;
+    fn enter(port: &PortHandle) -> AsynResult<Locked> {
+        let holding = Locked::enter(port.hold("hold_driver_blocking")?);
         port.lend
             .with_driver::<D, _>(|_| ())?
             .ok_or_else(|| port.wrong_driver::<D>())?;
@@ -1035,6 +1060,27 @@ impl PortHandle {
         Serving::enter(self.actor)
     }
 
+    /// [`Lend::create`], this thread counted as one that holds the port: a
+    /// call the driver makes back into it is refused.
+    fn create(&self, op: RequestOp, user: AsynUser) -> AsynResult<RequestResult> {
+        struct Inside(ActorId);
+        impl Drop for Inside {
+            fn drop(&mut self) {
+                uncount(self.0);
+            }
+        }
+        let scope = scope_of_caller(self.may_wait("drv_user_create_blocking")?);
+        // before this port is the one the thread holds
+        let serves = served_port();
+        let (result, answer) = run_blocking(|| {
+            HELD.with(|held| held.borrow_mut().push(self.actor));
+            let _inside = Inside(self.actor);
+            self.lend.create(op, user, scope, serves)
+        })?;
+        wait_for_answer(answer);
+        result
+    }
+
     /// This thread's hold of the port: a request that does nothing, lent.
     fn hold(&self, what: &str) -> AsynResult<Holding> {
         let (holding, ran) = self.lend_request(
@@ -1533,13 +1579,10 @@ impl PortHandle {
 
     // --- Sync convenience methods ---
 
-    /// The one round trip allowed under a record's hold, until the driver model
-    /// changes: asynRecord's DRVINFO resolution on a PORT/ADDR/DRVINFO put. C
-    /// calls `pasynDrvUser->create` directly under `dbScanLock`
-    /// (asynRecord.c:1249); here the driver lives on its actor, and a driver
-    /// may create the parameter in it, so there is no direct form.
-    /// A [`sync_driver_wait`](epics_base_rs::server::database::sync_driver_wait)
-    /// caller, until the post-stage-3 driver-model item.
+    /// asynRecord's DRVINFO resolution on a PORT/ADDR/DRVINFO/PCNCT put, under
+    /// the record's hold as C's `pasynDrvUser->create` is (asynRecord.c:1249):
+    /// it waits for the driver call the port is in, as there, and for no
+    /// record.
     #[cfg(feature = "epics")]
     pub(crate) fn drv_user_create_on_put(&self, req: &DrvUserRequest) -> AsynResult<DrvUserInfo> {
         epics_base_rs::server::database::sync_driver_wait(|| self.drv_user_create_blocking(req))
@@ -1547,7 +1590,14 @@ impl PortHandle {
 
     pub fn drv_user_create_blocking(&self, req: &DrvUserRequest) -> AsynResult<DrvUserInfo> {
         let user = AsynUser::default().with_addr(req.addr);
-        let result = self.submit_blocking(RequestOp::DrvUserCreate(req.clone()), user)?;
+        let op = RequestOp::DrvUserCreate(req.clone());
+        // C calls it on this thread, past the queue. A port that cannot block
+        // runs every request there, and so does a thread that holds the port.
+        let result = if self.can_block && !HELD.with(|held| held.borrow().contains(&self.actor)) {
+            self.create(op, user)
+        } else {
+            self.submit_blocking(op, user)
+        }?;
         let reason = result.reason.ok_or_else(|| AsynError::Status {
             status: AsynStatus::Error,
             message: "drv_user_create returned no reason".into(),
@@ -5968,7 +6018,7 @@ mod tests {
             "gated",
             2,
             PortFlags::default(),
-            InterfaceMask::INT32,
+            InterfaceMask::INT32 | InterfaceMask::DRV_USER,
             InterfaceMask::NONE,
         );
         let val = base.create_param("VAL", ParamType::Int32).unwrap();
@@ -6222,6 +6272,17 @@ mod tests {
             let answer = answers.recv_timeout(fact_budget::FACT_BUDGET);
             assert_eq!(answer.expect("kept back").unwrap(), 70);
         }
+        // The answers above show the section open: a creator that came before
+        // it would be let in whatever port it does the work of.
+        let mut creates = handle.clone();
+        creates.set_can_block(true);
+        std::thread::spawn(move || {
+            let _serving = other.serve();
+            let made = creates.drv_user_create_blocking(&DrvUserRequest::new("VAL", 0));
+            tx.send(made.map(|_| 70)).unwrap();
+        });
+        let made = answers.recv_timeout(fact_budget::FACT_BUDGET);
+        made.expect("the creator is kept back").unwrap();
 
         let mut waits = [outside, own];
         for wait in &mut waits {
@@ -7296,5 +7357,239 @@ mod tests {
         let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
         assert_eq!((answer.is_ok(), after), (true, true));
         port.join().unwrap();
+    }
+
+    type Calls = Arc<Mutex<Vec<&'static str>>>;
+    type During = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+
+    /// A blocking port that keeps the order of its calls and runs what is in
+    /// `during` inside a read, one for each.
+    struct Calling {
+        base: PortDriverBase,
+        calls: Calls,
+        during: During,
+    }
+
+    impl PortDriver for Calling {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn read_int32(&mut self, user: &AsynUser) -> AsynResult<i32> {
+            self.calls.lock().unwrap().push("read");
+            let during = self.during.lock().unwrap().pop();
+            if let Some(during) = during {
+                during();
+            }
+            self.base.read_int32_param(user)
+        }
+        fn drv_user_create(&mut self, req: &DrvUserRequest) -> AsynResult<DrvUserInfo> {
+            self.calls.lock().unwrap().push("create");
+            self.base.drv_user_create(req)
+        }
+    }
+
+    fn calling() -> (PortHandle, Calls, During) {
+        let mut base = PortDriverBase::new(
+            "calling",
+            1,
+            PortFlags {
+                can_block: true,
+                ..PortFlags::default()
+            },
+            InterfaceMask::INT32 | InterfaceMask::DRV_USER,
+            InterfaceMask::NONE,
+        );
+        let val = base.create_param("VAL", ParamType::Int32).unwrap();
+        base.set_int32_param(val, 0, 1).unwrap();
+        let (calls, during) = (Calls::default(), During::default());
+        let mut handle = make_handle(Calling {
+            base,
+            calls: Arc::clone(&calls),
+            during: Arc::clone(&during),
+        });
+        handle.set_can_block(true);
+        (handle, calls, during)
+    }
+
+    type Created = std::sync::mpsc::Receiver<AsynResult<DrvUserInfo>>;
+
+    /// `drvUserCreate` from a thread of its own, which waits when this
+    /// returns.
+    fn creator_waits(handle: &PortHandle) -> Created {
+        let before = handle.lend.creators();
+        let created = creator(handle);
+        let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+        while handle.lend.creators() == before {
+            assert!(Instant::now() < deadline, "the creator did not wait");
+            std::thread::yield_now();
+        }
+        created
+    }
+
+    fn creator(handle: &PortHandle) -> Created {
+        let (tx, created) = std::sync::mpsc::channel();
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.drv_user_create_blocking(&DrvUserRequest::new("VAL", 0)));
+        });
+        created
+    }
+
+    fn is_made(created: &Created) -> bool {
+        let created = created.recv_timeout(fact_budget::FACT_BUDGET);
+        created.expect("the creator still waits").is_ok()
+    }
+
+    /// Runs `0` as a request of the port's own thread.
+    struct OnThePort<F>(F, std::sync::mpsc::Sender<()>);
+
+    impl<F: Fn(&mut dyn PortCalls) + Send + Sync + 'static> crate::request::CellBody for OnThePort<F> {
+        fn process(&self, calls: &mut dyn PortCalls) {
+            (self.0)(calls);
+        }
+        fn unrun(&self, why: crate::request::Unrun) {
+            panic!("{why:?}");
+        }
+        fn done(self: Arc<Self>) {
+            let _ = self.1.send(());
+        }
+    }
+
+    fn on_the_port(
+        handle: &PortHandle,
+        run: impl Fn(&mut dyn PortCalls) + Send + Sync + 'static,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let (tx, done) = std::sync::mpsc::channel();
+        let cell = handle.new_cell(Arc::new(OnThePort(run, tx)));
+        handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
+        done
+    }
+
+    fn reads_three_times(calls: &mut dyn PortCalls) {
+        for _ in 0..3 {
+            let read = calls.call(&mut RequestOp::Int32Read, AsynUser::new(0));
+            assert_eq!(read.unwrap().int_val, Some(1));
+        }
+    }
+
+    /// C's creator waits for the driver's lock, which each call of a run takes
+    /// anew (asynPortDriver.cpp:3547-3549): it comes before the next call, on
+    /// the port's own thread and under a `lockPort`.
+    #[test]
+    fn a_creator_that_waits_for_a_call_comes_before_the_next() {
+        for locked in [false, true] {
+            let (handle, calls, during) = calling();
+            let (tx, creators) = std::sync::mpsc::channel();
+            let waits = handle.clone();
+            during.lock().unwrap().push(Box::new(move || {
+                let _ = tx.send([creator_waits(&waits), creator_waits(&waits)]);
+            }));
+            if locked {
+                handle
+                    .lock_port_blocking(AsynUser::default(), reads_three_times)
+                    .unwrap();
+            } else {
+                let done = on_the_port(&handle, reads_three_times);
+                done.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            }
+            assert!(creators.recv().unwrap().iter().all(is_made));
+            let order = ["read", "create", "create", "read", "read"];
+            assert_eq!(*calls.lock().unwrap(), order, "locked: {locked}");
+        }
+    }
+
+    /// C's driver `lock()` is the lock `drvUserCreate` takes.
+    #[test]
+    fn a_creator_waits_for_the_driver_s_unlock() {
+        let (handle, calls, _) = calling();
+        let mut hold = handle.hold_driver_blocking::<Calling>().unwrap();
+        let read = |driver: &mut Calling| driver.read_int32(&AsynUser::new(0)).unwrap();
+        hold.run(read).unwrap();
+        let created = creator_waits(&handle);
+        hold.run(read).unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["read", "read"]);
+        assert!(hold.unlocked(|| is_made(&created)));
+
+        let created = creator_waits(&handle);
+        hold.run(read).unwrap();
+        drop(hold);
+        assert!(is_made(&created));
+        let order = ["read", "read", "create", "read", "create"];
+        assert_eq!(*calls.lock().unwrap(), order);
+    }
+
+    /// C's plugin keeps the driver's lock from its sets to the callbacks
+    /// (NDPluginDriver.cpp:332, :539).
+    #[test]
+    fn a_creator_waits_for_a_section_s_end_but_for_the_section_s_own() {
+        let (handle, calls, _) = calling();
+        let mut gate = handle.callbacks_gate();
+        let section = gate
+            .open(0, None, Vec::new(), SectionScope::default())
+            .unwrap();
+        read_in(&handle, &section, 0).unwrap();
+        let created = creator_waits(&handle);
+        {
+            let _scope = section.scope().enter();
+            let own = handle.drv_user_create_blocking(&DrvUserRequest::new("VAL", 0));
+            assert_eq!(own.unwrap().reason, 0);
+        }
+        read_in(&handle, &section, 0).unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["read", "create", "read"]);
+        section.end().unwrap();
+        assert!(is_made(&created));
+    }
+
+    /// A driver that waited there for its own port would wait for itself.
+    #[test]
+    fn a_driver_call_that_creates_on_its_own_port_is_refused() {
+        let (handle, calls, during) = calling();
+        let (tx, created) = std::sync::mpsc::channel();
+        let own = handle.clone();
+        during.lock().unwrap().push(Box::new(move || {
+            let _ = tx.send(own.drv_user_create_blocking(&DrvUserRequest::new("VAL", 0)));
+        }));
+        assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 1);
+        assert!(!is_made(&created));
+        assert_eq!(*calls.lock().unwrap(), ["read"]);
+    }
+
+    #[test]
+    fn a_driver_call_that_panics_answers_the_creator_that_waits() {
+        let (handle, _, during) = calling();
+        let (tx, creators) = std::sync::mpsc::channel();
+        let waits = handle.clone();
+        during.lock().unwrap().push(Box::new(move || {
+            let _ = tx.send(creator_waits(&waits));
+            panic!("the driver panics");
+        }));
+        let _done = on_the_port(&handle, reads_three_times);
+        assert!(is_made(&creators.recv().unwrap()));
+        // The port goes with its thread.
+        assert!(handle.read_int32_blocking(0, 0).is_err());
+    }
+
+    #[test]
+    fn the_port_s_end_refuses_the_creator_that_waits() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut driver = TestDriver::new();
+        driver.base.flags.can_block = true;
+        // With no thread to put it down, the actor lies nowhere.
+        let actor = PortActor::new(Box::new(driver), rx);
+        let mut handle = PortHandle::new(
+            tx,
+            "handle_test".into(),
+            Arc::new(InterruptManager::new()),
+            actor.link(),
+            Arc::new(TraceManager::new()),
+        );
+        handle.set_can_block(true);
+        let created = creator_waits(&handle);
+        drop(actor);
+        assert!(!is_made(&created));
+        assert!(!is_made(&creator(&handle)));
     }
 }

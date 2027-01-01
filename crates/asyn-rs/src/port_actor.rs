@@ -354,15 +354,41 @@ impl PortEnd {
 /// synchronous port a caller whose request would be the next it runs takes
 /// it straight from the slot ([`Self::take_idle`]), as C's caller takes
 /// `synchronousLock` with no thread in between.
+///
+/// Whoever runs a request, the port's own thread too, has the actor out of
+/// the slot only for a driver call, as C takes the driver's lock for each
+/// (asynPortDriver.cpp:3547-3549) and never for the callback that makes them:
+/// that code may wait for a record whose own thread is in [`Self::create`].
 pub(crate) struct Lend {
     port: Arc<str>,
-    slot: std::sync::Mutex<LendSlot>,
+    slot: std::sync::Mutex<LendState>,
+    /// The actor was put down where a creator waits, a creator is done, or
+    /// the actor is gone.
+    turn: std::sync::Condvar,
     returned: tokio::sync::Notify,
     /// The requests of the threads that wait to have the port again
     /// ([`Self::take_again`]); `None` once the actor is gone.
     again: std::sync::Mutex<Option<Vec<ActorMessage>>>,
     /// Wakes the actor for `again`.
     cells: Arc<CellQueue>,
+}
+
+struct LendState {
+    at: LendSlot,
+    /// The threads that wait in [`Lend::create`]. They go first, or a request
+    /// that reads in a loop would keep them out.
+    creators: Vec<Creator>,
+    /// The holder's `lock()`s: until its `unlock()` it has the driver between
+    /// its steps too.
+    locked: usize,
+}
+
+/// A thread in [`Lend::create`], as a section that holds the port's callbacks
+/// tells it from its own.
+#[derive(Clone, Copy, PartialEq)]
+struct Creator {
+    scope: SectionScope,
+    serves: Option<ActorId>,
 }
 
 enum LendSlot {
@@ -377,6 +403,41 @@ enum LendSlot {
     Held(Option<Box<PortActor>>, Option<Parked>),
     /// Given back, for the actor to resume with.
     Back(Box<PortActor>),
+    /// Its own thread runs a request of the queue, or tells one that it does
+    /// not run; `None` while one of the request's steps is inside.
+    Running(Option<Box<PortActor>>),
+    /// This thread is in [`Lend::create`].
+    Creating(std::thread::ThreadId),
+    Gone,
+}
+
+impl LendSlot {
+    /// The actor where nobody is inside.
+    fn actor(&mut self) -> Option<&mut PortActor> {
+        match self {
+            Self::Idle(actor, _)
+            | Self::Offered(actor)
+            | Self::Held(Some(actor), _)
+            | Self::Back(actor)
+            | Self::Running(Some(actor)) => Some(actor),
+            _ => None,
+        }
+    }
+}
+
+impl LendState {
+    fn lets_in(&mut self, creator: Creator) -> bool {
+        self.locked == 0
+            && (self.at.actor())
+                .is_some_and(|actor| actor.section_lets_in(creator.scope, || creator.serves))
+    }
+
+    /// Whether everybody else waits: a creator is inside, or can go there.
+    #[inline]
+    fn creator_first(&mut self) -> bool {
+        matches!(self.at, LendSlot::Creating(_))
+            || (0..self.creators.len()).any(|i| self.lets_in(self.creators[i]))
+    }
 }
 
 /// The actor's idle wait while a caller holds the actor it parked.
@@ -393,23 +454,160 @@ impl Lend {
     pub(crate) fn new(port: Arc<str>, cells: Arc<CellQueue>) -> Arc<Self> {
         Arc::new(Self {
             port,
-            slot: std::sync::Mutex::new(LendSlot::Home),
+            slot: std::sync::Mutex::new(LendState {
+                at: LendSlot::Home,
+                creators: Vec::new(),
+                locked: 0,
+            }),
+            turn: std::sync::Condvar::new(),
             returned: tokio::sync::Notify::new(),
             again: std::sync::Mutex::new(Some(Vec::new())),
             cells,
         })
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, LendSlot> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LendState> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(
+        &self,
+        state: std::sync::MutexGuard<'a, LendState>,
+    ) -> std::sync::MutexGuard<'a, LendState> {
+        self.turn.wait(state).unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The slot as everybody but a creator takes it, once no creator is first.
+    #[inline]
+    fn slot(&self) -> std::sync::MutexGuard<'_, LendState> {
+        let mut state = self.lock();
+        while state.creator_first() {
+            state = self.wait(state);
+        }
+        state
+    }
+
+    /// The actor is put down in `state`: a creator that waits looks again.
+    #[inline]
+    fn put_down(&self, state: std::sync::MutexGuard<'_, LendState>) {
+        let waits = !state.creators.is_empty();
+        drop(state);
+        if waits {
+            self.turn.notify_all();
+        }
+    }
+
+    fn put(&self, at: LendSlot) {
+        let mut state = self.lock();
+        state.at = at;
+        self.put_down(state);
+    }
+
+    /// C `drvUserCreate`, which takes the driver's lock and waits for nothing
+    /// else (asynPortDriver.cpp:3547-3549), on its caller's thread: between two
+    /// driver calls of the request the port runs, where no other request gets
+    /// in, or on the actor wherever else it lies. The outer error is a port
+    /// that is gone; the [`AnswerHold`] is for the caller to wait for.
+    pub(crate) fn create(
+        &self,
+        mut op: RequestOp,
+        mut user: AsynUser,
+        scope: SectionScope,
+        serves: Option<ActorId>,
+    ) -> AsynResult<(AsynResult<RequestResult>, Option<AnswerHold>)> {
+        /// Puts the actor back where it lay.
+        struct Return<'a>(&'a Lend, LendSlot);
+        impl Drop for Return<'_> {
+            fn drop(&mut self) {
+                let Self(lend, at) = self;
+                let mut waker = None;
+                if let LendSlot::Idle(_, parked) = at {
+                    // What it caused, an exception or a connect, is for the
+                    // port's thread to go on with.
+                    parked.wanted = true;
+                    waker = parked.waker.take();
+                }
+                lend.lock().at = std::mem::replace(at, LendSlot::Home);
+                lend.turn.notify_all();
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        }
+        let me = Creator { scope, serves };
+        let mut state = self.lock();
+        state.creators.push(me);
+        while !matches!(state.at, LendSlot::Gone) && !state.lets_in(me) {
+            state = self.wait(state);
+        }
+        if let Some(i) = state.creators.iter().position(|c| *c == me) {
+            state.creators.swap_remove(i);
+        }
+        if let LendSlot::Gone = state.at {
+            return Err(AsynError::Status {
+                status: AsynStatus::Error,
+                message: format!("actor channel closed for port {}", self.port),
+            });
+        }
+        let inside = LendSlot::Creating(std::thread::current().id());
+        let mut back = Return(self, std::mem::replace(&mut state.at, inside));
+        drop(state);
+        let actor = back.1.actor().expect("a creator is let in to the actor");
+        // What holds back the answer of the request this comes between stays
+        // that request's.
+        let between = actor.answer.take();
+        let ran = contain(AssertUnwindSafe(|| {
+            actor.rescan_parked = true;
+            actor.link_user(&mut user);
+            actor.dispatch_io(&mut user, &mut op)
+        }));
+        let answer = std::mem::replace(&mut actor.answer, between);
+        drop(back);
+        let ran = ran.unwrap_or_else(|_| Err(panicked(&self.port)));
+        Ok((ran, answer))
+    }
+
+    /// Run `settled` on the port's own thread, the actor in the slot between
+    /// its driver calls.
+    fn run_here(&self, actor: Box<PortActor>, settled: Settled) -> Box<PortActor> {
+        /// Takes the actor home; unwinding, it goes with its thread.
+        struct Run<'a>(&'a Lend);
+        impl Run<'_> {
+            fn end(&self) -> Option<Box<PortActor>> {
+                let mut state = self.0.slot();
+                let LendSlot::Running(actor) = &mut state.at else {
+                    return None;
+                };
+                let actor = actor.take();
+                state.at = LendSlot::Home;
+                actor
+            }
+        }
+        impl Drop for Run<'_> {
+            fn drop(&mut self) {
+                drop(self.end());
+            }
+        }
+        self.put(LendSlot::Running(Some(actor)));
+        let run = Run(self);
+        match settled {
+            Settled::Run(request) => run_and_answer(&mut Access::Own(self), request),
+            Settled::Leave(msg, e) => msg.refuse(e),
+            Settled::Abandon(request, e) => request.abandon(e),
+        }
+        run.end().expect("each step puts the actor back")
     }
 
     /// The actor's side: park for `handoff`'s thread and wait to be given back.
     async fn hand_off(&self, actor: Box<PortActor>, handoff: Handoff) -> Box<PortActor> {
-        *self.slot() = LendSlot::Offered(actor);
         let sent = match handoff {
-            Handoff::Caller { claimed, reply } => reply.send(Ok(claimed)).is_ok(),
+            Handoff::Here(settled) => return self.run_here(actor, settled),
+            Handoff::Caller { claimed, reply } => {
+                self.put(LendSlot::Offered(actor));
+                reply.send(Ok(claimed)).is_ok()
+            }
             Handoff::Helper(worker, errand) => {
+                self.put(LendSlot::Offered(actor));
                 worker.run_detached(format!("port {}", self.port), move || errand.run());
                 true
             }
@@ -419,11 +617,11 @@ impl Lend {
             let mut returned = std::pin::pin!(returned);
             returned.as_mut().enable();
             {
-                let mut slot = self.slot();
-                match std::mem::replace(&mut *slot, LendSlot::Home) {
+                let mut state = self.slot();
+                match std::mem::replace(&mut state.at, LendSlot::Home) {
                     LendSlot::Back(actor) => return actor,
                     LendSlot::Offered(actor) if !sent => return actor,
-                    other => *slot = other,
+                    other => state.at = other,
                 }
             }
             returned.await;
@@ -432,12 +630,12 @@ impl Lend {
 
     /// The side of an [`Errand`] that never ran: the actor goes back unused.
     fn decline(&self) {
-        let mut slot = self.slot();
-        match std::mem::replace(&mut *slot, LendSlot::Home) {
-            LendSlot::Offered(actor) => *slot = LendSlot::Back(actor),
-            other => *slot = other,
+        let mut state = self.slot();
+        match std::mem::replace(&mut state.at, LendSlot::Home) {
+            LendSlot::Offered(actor) => state.at = LendSlot::Back(actor),
+            other => state.at = other,
         }
-        drop(slot);
+        self.put_down(state);
         self.returned.notify_one();
     }
 
@@ -493,20 +691,20 @@ impl Lend {
         wake: impl std::future::Future<Output = ()>,
     ) -> (Box<PortActor>, bool) {
         let retry = actor.driver.base().connect_retry_at;
-        *self.slot() = LendSlot::Idle(
+        self.put(LendSlot::Idle(
             actor,
             Parked {
                 waker: None,
                 wanted: false,
                 retry,
             },
-        );
+        ));
         let mut wake = std::pin::pin!(wake);
         let mut woke = false;
         let (mut actor, received) = std::future::poll_fn(|cx| {
             woke = woke || wake.as_mut().poll(cx).is_ready();
-            let mut slot = self.slot();
-            match &mut *slot {
+            let mut state = self.slot();
+            match &mut state.at {
                 LendSlot::Idle(actor, parked) => {
                     let received = match actor.rx.poll_recv(cx) {
                         // The put that is out still comes back.
@@ -519,7 +717,7 @@ impl Lend {
                         parked.waker = Some(cx.waker().clone());
                         return std::task::Poll::Pending;
                     }
-                    let LendSlot::Idle(actor, _) = std::mem::replace(&mut *slot, LendSlot::Home)
+                    let LendSlot::Idle(actor, _) = std::mem::replace(&mut state.at, LendSlot::Home)
                     else {
                         unreachable!()
                     };
@@ -545,8 +743,8 @@ impl Lend {
     /// A caller's side: take the idle actor if `op` would be the next
     /// request it runs.
     pub(crate) fn take_idle(&self, op: &RequestOp, scope: SectionScope) -> bool {
-        let mut slot = self.slot();
-        let LendSlot::Idle(actor, parked) = &mut *slot else {
+        let mut state = self.slot();
+        let LendSlot::Idle(actor, parked) = &mut state.at else {
             return false;
         };
         // The timer `autoConnect` started on its caller (asynManager.c:2324-2326)
@@ -556,18 +754,18 @@ impl Lend {
             return false;
         }
         actor.arrived(op);
-        let LendSlot::Idle(actor, parked) = std::mem::replace(&mut *slot, LendSlot::Home) else {
+        let LendSlot::Idle(actor, parked) = std::mem::replace(&mut state.at, LendSlot::Home) else {
             unreachable!()
         };
-        *slot = LendSlot::Held(Some(actor), Some(parked));
+        state.at = LendSlot::Held(Some(actor), Some(parked));
         true
     }
 
     /// The side of the thread the claimed request went to.
     pub(crate) fn take(&self) {
-        let mut slot = self.slot();
-        match std::mem::replace(&mut *slot, LendSlot::Home) {
-            LendSlot::Offered(actor) => *slot = LendSlot::Held(Some(actor), None),
+        let mut state = self.slot();
+        match std::mem::replace(&mut state.at, LendSlot::Home) {
+            LendSlot::Offered(actor) => state.at = LendSlot::Held(Some(actor), None),
             _ => unreachable!("the actor sends a lend its request only once it is parked"),
         }
     }
@@ -585,16 +783,17 @@ impl Lend {
         if self.with(PortActor::dequeue_at_release).is_err() {
             unreachable!("only the holder gives the actor back, between its steps");
         }
-        let mut slot = self.slot();
-        let LendSlot::Held(Some(mut actor), parked) = std::mem::replace(&mut *slot, LendSlot::Home)
+        let mut state = self.slot();
+        let LendSlot::Held(Some(mut actor), parked) =
+            std::mem::replace(&mut state.at, LendSlot::Home)
         else {
             unreachable!("only the holder gives the actor back, between its steps");
         };
         let held = actor.released();
         match parked {
             None => {
-                *slot = LendSlot::Back(actor);
-                drop(slot);
+                state.at = LendSlot::Back(actor);
+                self.put_down(state);
                 self.returned.notify_one();
             }
             Some(mut parked) => {
@@ -605,8 +804,8 @@ impl Lend {
                 } else {
                     None
                 };
-                *slot = LendSlot::Idle(actor, parked);
-                drop(slot);
+                state.at = LendSlot::Idle(actor, parked);
+                self.put_down(state);
                 if let Some(waker) = waker {
                     waker.wake();
                 }
@@ -615,15 +814,24 @@ impl Lend {
         held
     }
 
-    /// One step of the holder on the actor. A step made from inside another
-    /// — a driver calling back into its own port — finds it taken, and is
-    /// refused as it is on the port's own thread.
+    /// One step on the actor of the holder, or of the port's own thread in
+    /// [`Self::run_here`]. A step made from inside another, or from inside
+    /// [`Self::create`] — a driver calling back into its own port — finds it
+    /// taken, and is refused as it is on the port's own thread.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut PortActor) -> R) -> AsynResult<R> {
-        let actor = match &mut *self.slot() {
-            LendSlot::Held(actor, _) => actor.take(),
-            _ => None,
+        let mut state = self.lock();
+        while state.creator_first() {
+            if matches!(state.at, LendSlot::Creating(by) if by == std::thread::current().id()) {
+                break;
+            }
+            state = self.wait(state);
         }
-        .ok_or_else(|| AsynError::Status {
+        let actor = match &mut state.at {
+            LendSlot::Held(actor, _) | LendSlot::Running(actor) => actor.take(),
+            _ => None,
+        };
+        drop(state);
+        let actor = actor.ok_or_else(|| AsynError::Status {
             status: AsynStatus::Error,
             message: format!(
                 "a request on port {} from inside that port's own driver call: a driver \
@@ -636,9 +844,11 @@ impl Lend {
         struct PutBack<'a>(&'a Lend, Option<Box<PortActor>>);
         impl Drop for PutBack<'_> {
             fn drop(&mut self) {
-                if let LendSlot::Held(slot, _) = &mut *self.0.slot() {
-                    *slot = self.1.take();
+                let mut state = self.0.lock();
+                if let LendSlot::Held(actor, _) | LendSlot::Running(actor) = &mut state.at {
+                    *actor = self.1.take();
                 }
+                self.0.put_down(state);
             }
         }
         let mut back = PutBack(self, Some(actor));
@@ -646,20 +856,42 @@ impl Lend {
         Ok(f(actor))
     }
 
+    /// The holder's driver `lock()`: a creator waits for its
+    /// [`Self::unlock_driver`].
+    pub(crate) fn lock_driver(&self) {
+        self.slot().locked += 1;
+    }
+
+    pub(crate) fn unlock_driver(&self) {
+        let mut state = self.lock();
+        state.locked -= 1;
+        self.put_down(state);
+    }
+
     /// The actor is gone: nobody waiting has the port again.
     fn close(&self) {
         *self.again.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.put(LendSlot::Gone);
+    }
+
+    /// How many threads wait in [`Self::create`].
+    #[cfg(test)]
+    pub(crate) fn creators(&self) -> usize {
+        self.lock().creators.len()
     }
 
     #[cfg(test)]
     pub(crate) fn state(&self) -> &'static str {
-        match &*self.slot() {
+        match &self.lock().at {
             LendSlot::Home => "home",
             LendSlot::Idle(..) => "idle",
             LendSlot::Offered(_) => "offered",
             LendSlot::Held(_, Some(_)) => "held idle",
             LendSlot::Held(_, None) => "held",
             LendSlot::Back(_) => "back",
+            LendSlot::Running(_) => "running",
+            LendSlot::Creating(_) => "creating",
+            LendSlot::Gone => "gone",
         }
     }
 
@@ -705,8 +937,10 @@ impl Claimed {
     }
 }
 
-/// Which thread [`PortActor::process_one`] leaves the loop to lend the actor to.
+/// Which thread [`PortActor::process_one`] puts the actor down for.
 enum Handoff {
+    /// The port's own ([`Lend::run_here`]).
+    Here(Settled),
     /// The one that waits for the port to run its request itself.
     Caller {
         claimed: Claimed,
@@ -797,20 +1031,17 @@ pub(crate) fn runs_on_caller(op: &RequestOp) -> bool {
     PortActor::c_dispatch(op) == CDispatch::Direct
 }
 
-/// The actor as the code running a request reaches it: owned by its own
-/// thread, or lent ([`Lend`]) and borrowed for each step, so that a request
-/// the steps make back into their own port finds it free.
+/// The actor as the code running a request reaches it, out of the slot of its
+/// [`Lend`] for each step: on the port's own thread, or on one it is lent to.
 enum Access<'a> {
-    Owned(&'a mut PortActor),
+    Own(&'a Lend),
     Lent(&'a Lend),
 }
 
 impl Access<'_> {
     fn with<R>(&mut self, f: impl FnOnce(&mut PortActor) -> R) -> AsynResult<R> {
-        match self {
-            Access::Owned(actor) => Ok(f(actor)),
-            Access::Lent(lend) => lend.with(f),
-        }
+        let (Self::Own(lend) | Self::Lent(lend)) = self;
+        lend.with(f)
     }
 
     /// The port's own thread has none: with the port let go, what the work
@@ -839,11 +1070,12 @@ fn run_claimed(
     mut user: AsynUser,
 ) -> AsynResult<RequestResult> {
     let callback = PortActor::c_dispatch(&op) != CDispatch::Direct;
+    let calls = makes_calls(&op);
     user.leave_pass = access.leave_pass();
     // C runs a callback and a `lockPort` span under `synchronousLock`
     // (asynManager.c:830, :909, :1581, :1800); a direct manager call
     // takes no port lock.
-    let held = access.with(|actor| {
+    let start = |actor: &mut PortActor, user: &mut AsynUser| {
         // A request ran, so the queue state may have moved (it could have
         // enabled a device): C's `queueStateChange` rescan (:870). A *parked*
         // request does not set this — that is what keeps the loop from
@@ -855,39 +1087,55 @@ fn run_claimed(
         // trace config from (`findTracePvt`, asynManager.c:548-553). The actor
         // is the single owner of the linkage: an interpose has no other handle
         // on the port, and a user that never reached a port traces nothing.
-        actor.link_user(&mut user);
-        (callback || matches!(op, RequestOp::LockPort(_))).then(|| actor.sync_lock.hold())
-    })?;
-    let mut result = match op {
-        RequestOp::CallParamCallbacks {
-            addr,
-            updates,
-            time_stamp,
-            gate: Some(gate),
-        } => access.with(|actor| actor.post_section(addr, updates, time_stamp, gate))?,
-        mut op => dispatch(access, &mut user, &mut op),
+        actor.link_user(user);
+        (callback || calls).then(|| actor.sync_lock.hold())
     };
-    let left = access.with(|actor| {
-        let left = actor.left.take();
-        if callback && left.is_none() {
-            actor.settle_block(&user);
-        }
-        left
-    })?;
-    if let Some(work) = left {
-        result = finish_left(access, work, result);
-        if callback {
-            access.with(|actor| actor.settle_block(&user))?;
-        }
+    let _held;
+    let result = if calls {
+        _held = access.with(|actor| start(actor, &mut user))?;
+        let mut op = op;
+        dispatch(access, &mut user, &mut op)
+    } else {
+        // One step, with what its driver call leaves: a creator that comes
+        // after it must not find that.
+        let (held, result, left) = access.with(|actor| {
+            let held = start(actor, &mut user);
+            let result = match op {
+                RequestOp::CallParamCallbacks {
+                    addr,
+                    updates,
+                    time_stamp,
+                    gate: Some(gate),
+                } => actor.post_section(addr, updates, time_stamp, gate),
+                mut op => actor.dispatch_io(&mut user, &mut op),
+            };
+            let left = actor.left.take();
+            if callback && left.is_none() {
+                actor.settle_block(&user);
+            }
+            (held, result, left)
+        })?;
+        _held = held;
+        let Some(work) = left else { return result };
+        finish_left(access, work, result)
+    };
+    if callback {
+        access.with(|actor| actor.settle_block(&user))?;
     }
-    drop(held);
     result
 }
 
-/// One request on the port: the ops that make calls of their own (a cell's
-/// body, a `lockPort` span) make each as a step, every other op is one step.
-/// What that step's driver call leaves is the caller's to run
-/// ([`finish_left`]).
+/// Whether `op` makes calls of its own, each a step: a cell's body, or a
+/// `lockPort` span. Every other op is one step.
+fn makes_calls(op: &RequestOp) -> bool {
+    matches!(
+        op,
+        RequestOp::Cell(_) | RequestOp::CellInline(_) | RequestOp::LockPort(_)
+    )
+}
+
+/// One op on the port, with what its driver call leaves
+/// ([`crate::port::PortDriverBase::leave_port`]).
 fn dispatch(
     access: &mut Access<'_>,
     user: &mut AsynUser,
@@ -912,7 +1160,17 @@ fn dispatch(
             Ok(RequestResult::write_ok())
         }
         RequestOp::LockPort(call) => lock_port(access, user, call),
-        _ => access.with(|actor| actor.dispatch_io(user, op))?,
+        _ => {
+            let (result, left) = access.with(|actor| {
+                actor.link_user(user);
+                let result = actor.dispatch_io(user, op);
+                (result, actor.left.take())
+            })?;
+            match left {
+                Some(work) => finish_left(access, work, result),
+                None => result,
+            }
+        }
     }
 }
 
@@ -936,7 +1194,7 @@ fn finish_left(
 fn run_left(access: &mut Access<'_>, work: LeftWork) -> AsynResult<()> {
     let run = move || contain(AssertUnwindSafe(work));
     let ran = match access {
-        Access::Owned(_) => run(),
+        Access::Own(_) => run(),
         Access::Lent(lend) => off_port(lend, run)?,
     };
     access.with(|actor| {
@@ -1184,13 +1442,13 @@ impl ActorMessage {
 
     /// The device-not-connected exit, which C sends to the request's
     /// `timeoutUser` (asynManager.c:877-888).
-    fn time_out(self, port: String) {
+    fn time_out(self) -> Self {
         if !matches!(self.op, RequestOp::Cell(_))
             && let Some(cancel) = &self.cancel
         {
             cancel.time_out_if_queued();
         }
-        self.refuse(AsynError::QueueTimeout { port });
+        self
     }
 
     /// C `timeoutUser != 0` (asynManager.c:886): a waiter's reply channel
@@ -1255,6 +1513,16 @@ impl Taken {
             (_, Reply::Cell | Reply::Nobody) => {}
         }
     }
+}
+
+/// A request the scan is done with. Each of these runs a cell's code, so
+/// none is run by who has the actor in hand ([`Lend::run_here`]).
+enum Settled {
+    Run(Taken),
+    /// It leaves the queue without running.
+    Leave(ActorMessage, AsynError),
+    /// It was to run on a thread there is none for.
+    Abandon(Taken, AsynError),
 }
 
 /// Connect-retry timers the idle wait has armed, and the waits they ended,
@@ -1712,7 +1980,7 @@ impl Blocks {
 mod queue {
     use std::collections::BinaryHeap;
 
-    use super::{ActorMessage, Taken};
+    use super::{ActorMessage, Settled};
     use crate::request::SectionScope;
 
     /// C's port queue (asynManager.c:1615), split by why a queued request is
@@ -1746,10 +2014,10 @@ mod queue {
         /// What `hold` and `puts_out` keep out, in the heap again when either
         /// ends.
         back: Vec<ActorMessage>,
-        /// The request taken off the queue at a lend's give back, claimed and
+        /// The request taken off the queue at a lend's give back, settled and
         /// run next ([`super::PortActor::dequeue_at_release`]). C's port
         /// thread holds it at `synchronousLock`, no longer queued.
-        claimed: Option<Taken>,
+        claimed: Option<Settled>,
     }
 
     impl Queue {
@@ -1883,13 +2151,13 @@ mod queue {
         }
 
         /// Hold the request a release took, to run next.
-        pub(super) fn hold_claimed(&mut self, request: Taken) {
+        pub(super) fn hold_claimed(&mut self, request: Settled) {
             debug_assert!(self.claimed.is_none());
             self.claimed = Some(request);
         }
 
         #[inline]
-        pub(super) fn take_claimed(&mut self) -> Option<Taken> {
+        pub(super) fn take_claimed(&mut self) -> Option<Settled> {
             self.claimed.take()
         }
 
@@ -1905,7 +2173,7 @@ mod queue {
         }
 
         /// Empty the queue: the claimed request, then every queued one.
-        pub(super) fn close(&mut self) -> (Option<Taken>, impl Iterator<Item = ActorMessage>) {
+        pub(super) fn close(&mut self) -> (Option<Settled>, impl Iterator<Item = ActorMessage>) {
             let queued = std::mem::take(&mut self.heap)
                 .into_iter()
                 .chain(std::mem::take(&mut self.parked))
@@ -1995,15 +2263,20 @@ pub(crate) struct PortActor {
 /// outlives the queue, so the actor that held it settles it.
 impl Drop for PortActor {
     fn drop(&mut self) {
-        self.cells.close();
+        // Before a cell's code runs, which may wait for a record whose own
+        // thread waits in [`Lend::create`].
         self.lend.close();
+        self.cells.close();
         let refused = || AsynError::QueueRefused {
             status: AsynStatus::Error,
             message: "port shut down before the request ran".into(),
         };
         let (claimed, queued) = self.queue.close();
-        if let Some(taken) = claimed {
-            taken.abandon(refused());
+        match claimed {
+            Some(Settled::Run(request)) => request.abandon(refused()),
+            Some(Settled::Leave(msg, e)) => msg.refuse(e),
+            Some(Settled::Abandon(request, e)) => request.abandon(e),
+            None => {}
         }
         self.rx.close();
         // Before the driver goes: what it waits for may be among these.
@@ -2145,7 +2418,7 @@ impl PortActor {
         self.register();
         let lend = Arc::clone(&self.lend);
         let retry = self.driver.base().connect_retry_at;
-        *lend.slot() = LendSlot::Idle(
+        lend.slot().at = LendSlot::Idle(
             Box::new(self),
             Parked {
                 waker: None,
@@ -3115,12 +3388,17 @@ impl PortActor {
         serves: impl FnOnce() -> Option<ActorId>,
         op: &RequestOp,
     ) -> bool {
+        self.section_lets_in(scope, serves) || Self::runs_while_a_section_holds(op)
+    }
+
+    #[inline(always)]
+    fn section_lets_in(
+        &self,
+        scope: SectionScope,
+        serves: impl FnOnce() -> Option<ActorId>,
+    ) -> bool {
         match self.queue.holder() {
-            Some(holder) => {
-                scope == holder
-                    || serves().is_some_and(|port| port != self.id)
-                    || Self::runs_while_a_section_holds(op)
-            }
+            Some(holder) => scope == holder || serves().is_some_and(|port| port != self.id),
             None => true,
         }
     }
@@ -3171,6 +3449,8 @@ impl PortActor {
                 Scan::Settle(
                     settle @ (Settle::Gone | Settle::Back | Settle::Park | Settle::Take),
                 ) => {
+                    // A request that left the queue meanwhile is told so by
+                    // the port's thread too.
                     if let Some(claimed) = self.settle(msg, settle) {
                         self.queue.hold_claimed(claimed);
                     }
@@ -3203,10 +3483,10 @@ impl PortActor {
     }
 
     /// C `portThread` taking a request off its queue (asynManager.c:870-907):
-    /// the scan's connect attempts, then its verdict. `Some` is the claimed
-    /// request; `None`, one the scan left queued or that left the queue
-    /// another way.
-    fn take(&mut self, msg: ActorMessage) -> Option<Taken> {
+    /// the scan's connect attempts, then its verdict. `Some` is the request
+    /// the port's thread goes on with; `None`, one the scan left queued or
+    /// that left the queue another way.
+    fn take(&mut self, msg: ActorMessage) -> Option<Settled> {
         loop {
             match self.scan(&msg) {
                 // Each attempt restarts its throttle window (:720, :737), so
@@ -3323,8 +3603,9 @@ impl PortActor {
         Scan::Settle(Settle::Take)
     }
 
-    /// What [`Self::scan`] decided, done: `Some` is the claimed request.
-    fn settle(&mut self, msg: ActorMessage, settle: Settle) -> Option<Taken> {
+    /// What [`Self::scan`] decided, done but for the part that is the
+    /// request's own code.
+    fn settle(&mut self, msg: ActorMessage, settle: Settle) -> Option<Settled> {
         match settle {
             Settle::Take => {}
             Settle::Gone => return None,
@@ -3336,18 +3617,17 @@ impl PortActor {
                 self.queue.park(msg);
                 return None;
             }
-            Settle::Refuse(e) => {
-                msg.refuse(e);
-                return None;
-            }
+            Settle::Refuse(e) => return Some(Settled::Leave(msg, e)),
             Settle::TimeOut => {
-                msg.time_out(self.driver.base().port_name.to_string());
-                return None;
+                let port = self.driver.base().port_name.to_string();
+                return Some(Settled::Leave(
+                    msg.time_out(),
+                    AsynError::QueueTimeout { port },
+                ));
             }
             Settle::Synchronous(connect) => {
                 if let Err(e) = self.synchronous_gate(&msg.user, msg.priority, connect) {
-                    msg.refuse(e);
-                    return None;
+                    return Some(Settled::Leave(msg, e));
                 }
             }
         }
@@ -3361,7 +3641,7 @@ impl PortActor {
         // async path arms its own timer, `PortHandle::submit_cancellable`) — in
         // which case it must be dropped, reporting the outcome that won.
         match msg.claim() {
-            Claim::Run => Some(Taken(msg)),
+            Claim::Run => Some(Settled::Run(Taken(msg))),
             Claim::Gone => None,
             Claim::Left => {
                 let e = if msg.is_timed_out() {
@@ -3374,8 +3654,7 @@ impl PortActor {
                         message: "request cancelled".into(),
                     }
                 };
-                msg.refuse(e);
-                None
+                Some(Settled::Leave(msg, e))
             }
         }
     }
@@ -3392,12 +3671,15 @@ impl PortActor {
         // already in sync (its own `set_connected` published the edge), so this
         // is a no-op for them.
         self.driver.base_mut().sync_connection_edge();
-        let mut request = match self.queue.take_claimed() {
-            Some(request) => request,
+        let settled = match self.queue.take_claimed() {
+            Some(settled) => settled,
             None => {
                 let next = self.queue.pop()?;
                 self.take(next)?
             }
+        };
+        let Settled::Run(mut request) = settled else {
+            return Some(Handoff::Here(settled));
         };
         // A request that begins running is never aborted by a queue deadline
         // ([`Self::take`] is the only place one is read); from here `user.timeout` is
@@ -3434,9 +3716,8 @@ impl PortActor {
             });
         }
         if self.driver.base().runs_off_port(request.0.user.reason) {
-            return self.send_to_helper(request);
+            return Some(self.send_to_helper(request));
         }
-        run_and_answer(&mut Access::Owned(self), request);
 
         // The port-level auto-connect C's `portThread` runs after this
         // (asynManager.c:858-863) is not this function's — it is the actor
@@ -3445,12 +3726,12 @@ impl PortActor {
         // brings a dead line up on the new configuration a waived
         // `asynSetOption`/`asynSetEos`/HOSTINFO repoint just wrote, and equally
         // what brings a re-enabled port back up with no request at all (R15-46).
-        None
+        Some(Handoff::Here(Settled::Run(request)))
     }
 
     /// `request` for one of the port's helpers, or abandoned for want of a
     /// thread: run here, what it leaves could not reach the port.
-    fn send_to_helper(&mut self, request: Taken) -> Option<Handoff> {
+    fn send_to_helper(&mut self, request: Taken) -> Handoff {
         let priority = self.priority;
         let helpers = self.helpers.get_or_insert_with(|| {
             let role = WorkerRole {
@@ -3468,15 +3749,15 @@ impl PortActor {
                     request: Some(request),
                     _helper: lease,
                 };
-                Some(Handoff::Helper(worker, errand))
+                Handoff::Helper(worker, errand)
             }
-            Err(e) => {
-                request.abandon(AsynError::QueueRefused {
+            Err(e) => Handoff::Here(Settled::Abandon(
+                request,
+                AsynError::QueueRefused {
                     status: AsynStatus::Error,
                     message: format!("port {}: {e}", self.driver.base().port_name),
-                });
-                None
-            }
+                },
+            )),
         }
     }
 
@@ -4386,9 +4667,8 @@ impl PortActor {
                 result.data = Some(self.report_port(*level, *sync_locked).into_bytes());
                 Ok(result)
             }
-            // The ops that make calls of their own; [`dispatch`] owns them.
             RequestOp::Cell(_) | RequestOp::CellInline(_) | RequestOp::LockPort(_) => {
-                dispatch(&mut Access::Owned(self), user, op)
+                unreachable!("`dispatch` runs the ops that make calls of their own")
             }
             RequestOp::WithDriver(call) | RequestOp::WithDriverAfterQueue(call) => {
                 match call.take() {
@@ -4491,12 +4771,7 @@ impl PortCalls for ActorCalls<'_, '_> {
     fn call(&mut self, op: &mut RequestOp, mut user: AsynUser) -> AsynResult<RequestResult> {
         user.block_token = self.1;
         user.leave_pass = self.0.leave_pass();
-        self.0.with(|actor| actor.link_user(&mut user))?;
-        let result = dispatch(self.0, &mut user, op);
-        match self.0.with(|actor| actor.left.take())? {
-            Some(work) => finish_left(self.0, work, result),
-            None => result,
-        }
+        dispatch(self.0, &mut user, op)
     }
 
     fn calls_back_octets(&mut self) -> bool {
@@ -4788,6 +5063,18 @@ mod tests {
     }
 
     /// A caller takes the idle actor only with the request it would run next.
+    /// One pass of the port's thread, with the request it runs there.
+    fn pass(mut actor: Box<PortActor>) -> Box<PortActor> {
+        match actor.process_one() {
+            Some(Handoff::Here(settled)) => {
+                let lend = Arc::clone(&actor.lend);
+                lend.run_here(actor, settled)
+            }
+            Some(_) => panic!("a request for another thread"),
+            None => actor,
+        }
+    }
+
     #[test]
     fn a_caller_takes_the_idle_actor_only_for_what_runs_next() {
         use crate::request::{CellBody, Unrun};
@@ -4800,7 +5087,7 @@ mod tests {
         let op = RequestOp::Int32Read;
         let here = SectionScope::current();
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
+        let mut actor = Box::new(PortActor::new(Box::new(TestDriver::new()), rx));
         actor.register();
         assert!(actor.runs_next(&op, here));
 
@@ -4810,14 +5097,14 @@ mod tests {
         assert!(!actor.runs_next(&op, here), "past a message on the way");
         actor.drain_channel();
         assert!(!actor.runs_next(&op, here), "past a queued request");
-        assert!(actor.process_one().is_none());
+        actor = pass(actor);
         assert!(actor.runs_next(&op, here));
 
         let cell = actor.cells.new_cell(Arc::new(Nothing));
         cell.queue(&AsynUser::new(0)).unwrap();
         assert!(!actor.runs_next(&op, here), "past a queued cell");
         actor.drain_channel();
-        assert!(actor.process_one().is_none());
+        actor = pass(actor);
         assert!(actor.runs_next(&op, here));
 
         actor.driver.base_mut().connect_retry_at = Some(Instant::now());
@@ -4843,7 +5130,7 @@ mod tests {
         let lend = Arc::clone(&actor.lend);
         actor.parked();
         let want = |wanted| {
-            if let LendSlot::Idle(_, parked) = &mut *lend.slot() {
+            if let LendSlot::Idle(_, parked) = &mut lend.slot().at {
                 parked.wanted = wanted;
             }
         };
@@ -4892,7 +5179,7 @@ mod tests {
         let seen = Log::default();
         let cell = actor.cells.new_cell(Arc::new(Outcomes(Arc::clone(&seen))));
         let lend = Arc::clone(&actor.lend);
-        *lend.slot() = LendSlot::Held(Some(Box::new(actor)), None);
+        lend.slot().at = LendSlot::Held(Some(Box::new(actor)), None);
         cell.queue(user).unwrap();
         let _ = lend.give_back();
         (lend, cell, seen)
@@ -4934,12 +5221,16 @@ mod tests {
                 let handoff = actor.process_one();
                 let lend = Arc::clone(&actor.lend);
                 if limit == 0 {
-                    assert!(handoff.is_none(), "{what}");
+                    let Some(Handoff::Here(settled)) = handoff else {
+                        panic!("{what}: a thread was found");
+                    };
+                    let actor = lend.run_here(actor, settled);
+                    lend.slot().at = LendSlot::Back(actor);
                 } else {
-                    *lend.slot() = LendSlot::Offered(actor);
+                    lend.slot().at = LendSlot::Offered(actor);
                     drop(handoff);
-                    assert_eq!(lend.state(), "back", "{what}");
                 }
+                assert_eq!(lend.state(), "back", "{what}");
                 if waits {
                     let answer = answer.blocking_recv().expect("the waiter is told");
                     assert!(answer.is_err_and(|e| e.never_ran()), "{what}");
@@ -4954,10 +5245,10 @@ mod tests {
 
     /// The actor's own pass once the holder gave it back.
     fn next_pass(lend: &Lend) {
-        let LendSlot::Back(mut actor) = std::mem::replace(&mut *lend.slot(), LendSlot::Home) else {
+        let LendSlot::Back(actor) = std::mem::replace(&mut lend.slot().at, LendSlot::Home) else {
             panic!("the release gives the actor back");
         };
-        assert!(actor.process_one().is_none());
+        pass(actor);
     }
 
     /// The link dropped while the port was held: the request queued behind the
@@ -5037,7 +5328,7 @@ mod tests {
         let seen = Log::default();
         let cell = actor.cells.new_cell(Arc::new(Outcomes(Arc::clone(&seen))));
         let lend = Arc::clone(&actor.lend);
-        *lend.slot() = LendSlot::Held(Some(Box::new(actor)), None);
+        lend.slot().at = LendSlot::Held(Some(Box::new(actor)), None);
         cell.queue(&AsynUser::new(0)).unwrap();
 
         let (released_tx, released) = std::sync::mpsc::channel();
@@ -5151,7 +5442,8 @@ mod tests {
     #[test]
     fn a_request_the_release_took_is_refused_if_the_port_stops_before_it_runs() {
         let (lend, _cell, seen) = released_with_a_queued_request(&AsynUser::new(0));
-        drop(std::mem::replace(&mut *lend.slot(), LendSlot::Home));
+        let stopped = std::mem::replace(&mut lend.slot().at, LendSlot::Home);
+        drop(stopped);
         assert_eq!(*seen.lock(), ["refused", "done"]);
     }
 

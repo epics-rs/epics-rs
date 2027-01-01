@@ -337,6 +337,9 @@ pub enum ServerConnectionEvent {
 
 use super::LongStringMode;
 use crate::protocol::*;
+use crate::server::blocking::RunControl;
+#[cfg(tokio_backend)]
+use crate::server::blocking::StopsRun;
 use crate::server::outbox::{Credit, FrameSink, LastSent, Outbox};
 pub(crate) use epics_base_rs::server::database::dbr_delivery::prepare_read;
 // The accumulator is shared with the blocking driver, but this file's only
@@ -352,7 +355,7 @@ use crate::server::frame::{FrameBuf, PooledFrame, size_dbr_reply};
 use crate::server::outbox::OutboxDrain;
 #[cfg(tokio_backend)]
 use crate::server::pause;
-use crate::server::udp::{Asked, LookUp, Over, WaitingSearches};
+use crate::server::udp::{Asked, LookUp, Over};
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::channel_io::{
     CreateRefusal, get_full_snapshot, read_ack_state, try_get_read_snapshot_local,
@@ -641,7 +644,7 @@ fn posted_status(status: Result<(), epics_base_rs::error::DbStatus>) -> u32 {
 pub(crate) struct ServerWide {
     pub(crate) left_writes: Arc<LeftWrites>,
     /// Shared with the searches that come as datagrams.
-    pub(crate) waiting: Arc<WaitingSearches>,
+    pub(crate) run: Arc<RunControl>,
     /// Held by each circuit's writer while it runs; see
     /// [`ServerLeaves::all_sent`]. `None` only in tests.
     pub(crate) sending: Option<mpsc::Sender<std::convert::Infallible>>,
@@ -664,7 +667,7 @@ impl ServerWide {
         let (sending, all_sent) = mpsc::channel(1);
         let shared = Self {
             left_writes: Arc::new(left_writes),
-            waiting: Arc::default(),
+            run: Arc::new(RunControl::running()),
             sending: Some(sending),
         };
         let leaves = ServerLeaves {
@@ -1731,7 +1734,7 @@ impl ClientState {
             cap_token_verifier: None,
             #[cfg(feature = "cap-tokens")]
             tls_channel_binding: None,
-            searches: CircuitSearches::new(Arc::default()),
+            searches: CircuitSearches::new(Arc::new(RunControl::running())),
             parked_reads: ParkedReads::default(),
             own_writes: Arc::default(),
             circuit_monitors: None,
@@ -2402,6 +2405,8 @@ async fn accept_loop(
         None,
     );
     let mut backoff = AcceptBackoff::new();
+    // The last of them, so dropped before the circuits and the listener.
+    let _stops_run = StopsRun(shared.run.clone());
 
     loop {
         let (stream, peer) = tokio::select! {
@@ -3073,7 +3078,7 @@ where
     state.apply_connection_identity(peer, initial_hostname, tls_authority);
     state.audit = audit;
     state.left_writes = shared.left_writes.clone();
-    state.searches = CircuitSearches::new(shared.waiting.clone());
+    state.searches = CircuitSearches::new(shared.run.clone());
     state.audit("connect", "", "", "ok");
 
     // C `rsrv/caservertask.c::create_tcp_client:1525` calls
@@ -4507,7 +4512,9 @@ pub(crate) async fn dispatch_message(
                     }
                 }
             };
-            if let Some(frame) = search_answer_tcp(hdr, found, tcp_port, minor) {
+            if let Some(frame) = search_answer_tcp(hdr, found, tcp_port, minor)
+                && state.searches.run.is_running()
+            {
                 writer.push(frame);
             }
         }
@@ -8959,10 +8966,10 @@ fn search_answer_tcp(hdr: &CaHeader, found: bool, tcp_port: u16, minor: u16) -> 
 }
 
 /// A circuit's SEARCHes whose lookup did not answer at once, held in the
-/// server's [`WaitingSearches`]. Each resolves on a task of its own, so it
+/// server's [`WaitingSearches`](crate::server::udp::WaitingSearches). Each resolves on a task of its own, so it
 /// holds up no other request, and ends with the circuit.
 pub(crate) struct CircuitSearches {
-    waiting: Arc<WaitingSearches>,
+    run: Arc<RunControl>,
     circuit: usize,
     /// Closed with the circuit.
     #[cfg(tokio_backend)]
@@ -8970,10 +8977,10 @@ pub(crate) struct CircuitSearches {
 }
 
 impl CircuitSearches {
-    pub(crate) fn new(waiting: Arc<WaitingSearches>) -> Self {
+    pub(crate) fn new(run: Arc<RunControl>) -> Self {
         Self {
-            circuit: waiting.circuit(),
-            waiting,
+            circuit: run.waiting.circuit(),
+            run,
             #[cfg(tokio_backend)]
             open: tokio::sync::watch::Sender::default(),
         }
@@ -8996,7 +9003,7 @@ impl CircuitSearches {
             cid: hdr.available,
             name: name.into(),
         };
-        self.waiting.look_up(lookup, known, asked, None)
+        self.run.waiting.look_up(lookup, known, asked, None)
     }
 
     #[cfg(tokio_backend)]
@@ -9008,6 +9015,7 @@ impl CircuitSearches {
         outbox: Outbox,
     ) {
         let mut open = self.open.subscribe();
+        let run = self.run.clone();
         reactor.spawn(async move {
             tokio::select! {
                 biased;
@@ -9020,8 +9028,10 @@ impl CircuitSearches {
                         let credit = outbox.reserve().await;
                         // Before the answer, which the client may ask again on.
                         drop(place);
-                        outbox.push_with(frame, credit);
-                        outbox.flush();
+                        if run.is_running() {
+                            outbox.push_with(frame, credit);
+                            outbox.flush();
+                        }
                     }
                 } => {}
             }

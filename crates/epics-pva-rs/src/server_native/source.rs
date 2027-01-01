@@ -1190,6 +1190,11 @@ impl OwedPut {
 
 /// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
 /// set of named PVs.
+///
+/// Its methods run on threads that serve other clients too, and code in them
+/// that blocks holds those: put it in
+/// [`run_blocking`](epics_base_rs::runtime::task::run_blocking), or await a
+/// [`spawn_blocking`](epics_base_rs::runtime::task::spawn_blocking).
 pub trait ChannelSource: Send + Sync + 'static {
     /// Per-source access policy. Returns the [`AccessGate`] used by
     /// the wire layer to mint [`AccessChecked`] tokens for the typed

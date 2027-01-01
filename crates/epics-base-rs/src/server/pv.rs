@@ -164,6 +164,13 @@ impl From<EpicsValue> for PvWrite {
 /// "let the upstream-monitor update local state" contract — the
 /// reentrant `set` will be silently overwritten by the next
 /// upstream event.
+///
+/// ## Blocking
+///
+/// The future runs on a thread that serves other clients too, and code in it
+/// that blocks holds them: put it in
+/// [`run_blocking`](crate::runtime::task::run_blocking), or await a
+/// [`spawn_blocking`](crate::runtime::task::spawn_blocking).
 pub type WriteHook = Arc<
     dyn Fn(
             PvWrite,
@@ -547,6 +554,11 @@ pub type AccessHook = Arc<dyn Fn(&[u8], &[u8]) -> AccessDecision + Send + Sync>;
 /// fan-out, the initial monitor event, and access-rights re-posts keep
 /// serving the stored snapshot, so a no-cache PV still backs a downstream
 /// monitor with its upstream subscription's events.
+///
+/// The future runs on a thread that serves other clients too, and code in it
+/// that blocks holds them: put it in
+/// [`run_blocking`](crate::runtime::task::run_blocking), or await a
+/// [`spawn_blocking`](crate::runtime::task::spawn_blocking).
 ///
 /// `None` (the default) leaves the read path byte-for-byte unchanged for
 /// every record-backed and cached PV — the hook is purely additive.

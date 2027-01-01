@@ -81,7 +81,8 @@ impl PutPolicy {
 ///
 /// Until it returns, nothing more is read from its client; the other clients
 /// are served, and it can run for several of them at once. Where one thread
-/// serves all clients, as by default on unix without tokio, none is.
+/// serves all clients, as by default on unix without tokio, none is;
+/// `EPICS_PVA_RS_DRIVER=blocking` gives each client threads of its own there.
 pub type OnRpcFn =
     Arc<dyn Fn(&SharedPV, FieldDesc, PvField) -> Result<RpcReply, String> + Send + Sync>;
 
@@ -112,6 +113,9 @@ pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 /// left the window at or below `low`. They alternate, starting with the low
 /// one, and both levels are held below the monitor's `ackAny`. A monitor
 /// without `record._options.pipeline` has no window and fires neither.
+///
+/// Without tokio the low mark's callback runs where all clients' updates are
+/// sent, and holds them until it returns.
 ///
 /// Mirrors pvxs `MonitorControlOp::onHighMark` / `onLowMark` (`source.h`
 /// `setWatermarks`), for any monitor of the PV:
@@ -1651,8 +1655,9 @@ impl SharedPV {
     /// through `block_on`. Takes a closure that returns a future.
     ///
     /// From its first wait on, the future runs in a task of its own and the
-    /// connection is read again. Code in it that blocks can still hold what an
-    /// [`OnRpcFn`] holds, or other clients' updates: give it its own thread.
+    /// connection is read again. Code in it that blocks holds other clients
+    /// too: put it in [`run_blocking`], or await a
+    /// [`spawn_blocking`](epics_base_rs::runtime::task::spawn_blocking).
     pub fn on_rpc_async<F, Fut, R>(&self, handler: F)
     where
         F: Fn(SharedPV, FieldDesc, PvField) -> Fut + Send + Sync + 'static,

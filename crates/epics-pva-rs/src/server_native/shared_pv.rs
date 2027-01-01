@@ -91,6 +91,9 @@ impl PutPolicy {
 /// What a program hears of one client it hears one after the other. A handler
 /// that never returns is the last it hears of that client, whose monitors then
 /// never stop and whose PVs never lose it, also when it has disconnected.
+/// Dropping a [`BlockingPvaServer`](super::blocking::BlockingPvaServer), or a
+/// `ReactorPvaServer` where there is no tokio, waits for a handler still at
+/// work; `shutdown` and `PvaServer::stop` do not.
 pub type OnRpcFn =
     Arc<dyn Fn(&SharedPV, FieldDesc, PvField) -> Result<RpcReply, String> + Send + Sync>;
 
@@ -1693,7 +1696,8 @@ impl SharedPV {
     /// `SharedPV::onFirstConnect` (`sharedpv.cpp:299-313`): applications
     /// hook here to open the PV / start a producer on demand. Driven by [`Self::attach_channel`],
     /// NOT by monitor subscriptions — a GET/PUT/RPC/GET_FIELD-only client
-    /// triggers it just like a monitoring one.
+    /// triggers it just like a monitoring one. A client that opens the PV
+    /// while the hook runs is answered after it, see [`LifecycleFn`].
     pub fn on_first_connect<F>(&self, handler: F)
     where
         F: Fn(&SharedPV) + Send + Sync + 'static,
@@ -1705,7 +1709,9 @@ impl SharedPV {
     /// Hook fired when the *last client channel* detaches. Mirrors pvxs
     /// `SharedPV::onLastDisconnect` (`sharedpv.cpp:278-296`) — pair with `on_first_connect` to gate
     /// cost-of-production on actual channel interest. Driven by
-    /// [`Self::detach_channel`], NOT by monitor subscriptions.
+    /// [`Self::detach_channel`], NOT by monitor subscriptions. A client that
+    /// opens the PV while the hook runs is answered after it, see
+    /// [`LifecycleFn`].
     pub fn on_last_disconnect<F>(&self, handler: F)
     where
         F: Fn(&SharedPV) + Send + Sync + 'static,

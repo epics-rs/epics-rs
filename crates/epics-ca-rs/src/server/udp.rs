@@ -2056,7 +2056,11 @@ pub(in crate::server) mod waiting_search_tests {
 
     impl Circuit {
         fn to(server: &Served) -> Self {
-            let mut circuit = TcpStream::connect(server.circuits).unwrap();
+            Self::at(server.circuits)
+        }
+
+        fn at(circuits: SocketAddr) -> Self {
+            let mut circuit = TcpStream::connect(circuits).unwrap();
             circuit.set_read_timeout(Some(FACT_BUDGET)).unwrap();
             let mut version = CaHeader::new(CA_PROTO_VERSION);
             version.count = CA_MINOR_VERSION;
@@ -2570,6 +2574,8 @@ pub(in crate::server) mod waiting_search_tests {
             served(Tasks::start, WaitingSearches::default());
         let client = Client::on([127, 0, 0, 1], target);
         client.is_read();
+        // A task aborted before its first poll has made no guard.
+        Circuit::at(circuits).is_read();
         tasks.listening.abort();
         until_closed(circuits);
         client.search(1, &[(1, &long_name(KNOWN))]);

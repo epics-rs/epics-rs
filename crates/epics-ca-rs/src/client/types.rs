@@ -1225,12 +1225,7 @@ fn write_exception_context(out: &mut Vec<u8>, exc: &CaException) {
 /// C `epicsTime::strftime("%a %b %d %Y %H:%M:%S.%f")` — local time, and `%f`
 /// is nine digits of nanoseconds (`epicsTime.cpp:243-262`).
 fn exception_timestamp() -> String {
-    let now = chrono::Local::now();
-    format!(
-        "{}.{:09}",
-        now.format("%a %b %d %Y %H:%M:%S"),
-        now.timestamp_subsec_nanos()
-    )
+    epics_base_rs::runtime::env::local_now("%a %b %d %Y %H:%M:%S%.9f")
 }
 
 // --- Client identity (user / host advertised on circuit handshakes) ---

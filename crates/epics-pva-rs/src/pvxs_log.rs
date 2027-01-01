@@ -120,9 +120,7 @@ pub fn log(logger: &'static str, lvl: Level, message: fmt::Arguments<'_>) {
     if !enabled(logger, lvl) {
         return;
     }
-    let time = chrono::Local::now()
-        .format("%Y-%m-%dT%H:%M:%S%.9f")
-        .to_string();
+    let time = epics_base_rs::runtime::env::local_now("%Y-%m-%dT%H:%M:%S%.9f");
     let word = lvl.word();
     let wrap = if time.len() + 2 + word.len() + logger.len() > 60 {
         "\n    "

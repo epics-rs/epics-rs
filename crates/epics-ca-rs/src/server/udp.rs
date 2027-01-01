@@ -865,7 +865,7 @@ fn log_partial_datagram(peer: SocketAddr, left: usize) {
     ));
     errlog_vprintf(format_args!(
         "CAS: message received at {}\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        epics_base_rs::runtime::env::local_now("%Y-%m-%d %H:%M:%S")
     ));
 }
 

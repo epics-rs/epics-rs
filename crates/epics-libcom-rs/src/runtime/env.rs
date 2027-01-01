@@ -266,9 +266,11 @@ static HELD: RwLock<Option<HashMap<OsString, OsString>>> = RwLock::new(None);
 /// cannot run meanwhile (Python: with the GIL held), before starting what
 /// reads the environment. What that code sets later is not seen.
 ///
-/// libc's own reads stay as they are, above all the account lookup for each
-/// connection of a PVA server: such code best sets its names before the first
-/// server or client.
+/// What tokio and glibc read once in a process, they read here. Left to
+/// libc are the account lookup for each connection of a PVA server, a name
+/// lookup after `/etc/resolv.conf` changed, and the text of an error where the
+/// program has set `LC_MESSAGES`: such code best sets its names before the
+/// first server or client.
 pub fn hold() {
     let mut held = HELD.write();
     let mut copy = HashMap::new();
@@ -282,6 +284,8 @@ pub fn hold() {
     #[cfg(tokio_backend)]
     std::sync::LazyLock::force(&super::task::RUNTIME_BUILDERS);
     read_for_name_lookups();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    zone_of_libc(0);
     drop(held);
 }
 
@@ -296,6 +300,33 @@ fn read_for_name_lookups() {
             let _ = std::net::ToSocketAddrs::to_socket_addrs(&("x".repeat(64) + ".", 0));
         });
     }
+}
+
+/// The local zone at `time` by glibc, which reads `TZ` at the first call of a
+/// process only.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn zone_of_libc(time: i64) -> Option<chrono::FixedOffset> {
+    // SAFETY: a `tm` of zeros is one.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both are valid for the call.
+    if unsafe { libc::localtime_r(&(time as libc::time_t), &mut tm) }.is_null() {
+        return None;
+    }
+    chrono::FixedOffset::east_opt(tm.tm_gmtoff as i32)
+}
+
+/// The local time now in chrono's `format`, for a line that a thread of this
+/// port writes: chrono's `Local` reads `TZ` anew every second.
+#[doc(hidden)]
+pub fn local_now(format: &str) -> String {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if HELD.read().is_some() {
+        let now = chrono::Utc::now();
+        if let Some(zone) = zone_of_libc(now.timestamp()) {
+            return now.with_timezone(&zone).format(format).to_string();
+        }
+    }
+    chrono::Local::now().format(format).to_string()
 }
 
 /// Windows finds a variable whatever the case of its name.
@@ -1129,6 +1160,50 @@ mod tests {
         assert_eq!(get_lossy(LATER), some("after"));
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_local_time_of_a_held_environment_is_in_the_zone_of_the_hold() {
+        if own_process::rerun_with_env(&[("TZ", Some("XST-05:30"))]) {
+            return;
+        }
+        assert_eq!(local_now("%z"), "+0530");
+        hold();
+        // SAFETY: the only other thread is libtest's, waiting for this test.
+        unsafe { own_process::set_in_own_process("TZ", "YST-01") };
+        assert_eq!(local_now("%z"), "+0530");
+    }
+
+    /// glibc opens the file `TZ` names, a fifo here, so that `hold` is in
+    /// glibc for as long as this test wants.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn no_other_thread_sets_a_variable_while_hold_is_in_a_library() {
+        if own_process::rerun_holding(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("zone").to_str().unwrap().to_string();
+            let path = std::ffi::CString::new(fifo.as_str()).unwrap();
+            // SAFETY: the path is a C string.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            (dir, vec![("TZ", format!(":{fifo}"))])
+        }) {
+            return;
+        }
+        let zone = std::env::var("TZ").unwrap();
+        std::thread::scope(|s| {
+            s.spawn(hold);
+            // Returns when glibc has opened the other end; it reads until
+            // this one is closed.
+            let zone = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&zone[1..])
+                .unwrap();
+            assert!(HELD.try_write().is_none());
+            drop(zone);
+        });
+        super::set(SCRATCH.name(), "after");
+        assert_eq!(get_lossy(SCRATCH.name()).as_deref(), Some("after"));
+    }
+
     /// No walk of the environment survives the array this leaves in its
     /// place.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1152,6 +1227,7 @@ mod tests {
             super::super::task::own_runtime().unwrap();
         }
         let found = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0));
+        local_now("%z");
         // SAFETY: as above.
         unsafe { environ = whole };
         assert!(found.is_ok());

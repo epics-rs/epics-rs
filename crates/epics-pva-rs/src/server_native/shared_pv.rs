@@ -1697,7 +1697,10 @@ impl SharedPV {
     /// hook here to open the PV / start a producer on demand. Driven by [`Self::attach_channel`],
     /// NOT by monitor subscriptions — a GET/PUT/RPC/GET_FIELD-only client
     /// triggers it just like a monitoring one. A client that opens the PV
-    /// while the hook runs is answered after it, see [`LifecycleFn`].
+    /// while the hook runs is answered after it, see [`LifecycleFn`]: a hook
+    /// that opens its own PV through a client and waits for it never ends. It
+    /// has the [`SharedPV`] for that; another PV of the same server may be
+    /// opened.
     pub fn on_first_connect<F>(&self, handler: F)
     where
         F: Fn(&SharedPV) + Send + Sync + 'static,

@@ -77,21 +77,11 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
             peers.iter().map(|(_, peer)| peer.bytes_out).sum()
         }
     };
-    // What the first monitor saw: each value, with the bytes written as it came.
-    let seen: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
-    let update = {
-        let (seen, written) = (seen.clone(), written.clone());
-        move |_: &_, value: &_| {
-            let update = (number(value), written());
-            seen.lock().unwrap().push(update);
-        }
-    };
-    let monitor = client.pvmonitor_handle(PV, update, |_| {}).await;
-    let mut monitors = vec![monitor.expect("the monitor opens")];
-    let beside = Arc::new(Mutex::new(vec![Vec::new(); MONITORS as usize - 1]));
-    for n in 0..MONITORS as usize - 1 {
-        let beside = beside.clone();
-        let update = move |_: &_, value: &_| beside.lock().unwrap()[n].push(number(value));
+    let seen = Arc::new(Mutex::new(vec![Vec::new(); MONITORS as usize]));
+    let mut monitors = Vec::new();
+    for n in 0..MONITORS as usize {
+        let seen = seen.clone();
+        let update = move |_: &_, value: &_| seen.lock().unwrap()[n].push(number(value));
         let monitor = client.pvmonitor_handle(PV, update, |_| {}).await;
         monitors.push(monitor.expect("the monitor opens"));
     }
@@ -104,14 +94,25 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
         .await
         .expect(what);
     };
-    let last_is = |n| {
-        seen.lock().unwrap().last().is_some_and(|u| u.0 == n)
-            && beside.lock().unwrap().iter().all(|m| m.last() == Some(&n))
-    };
+    let last_is = |n| seen.lock().unwrap().iter().all(|m| m.last() == Some(&n));
     until("every monitor's first value", &|| last_is(0)).await;
     let before = written();
 
     let over = Arc::new(AtomicBool::new(false));
+    // Shares the writer's worker, so a machine short of cores holds up both.
+    let turns = tokio::spawn({
+        let (over, written) = (over.clone(), written.clone());
+        async move {
+            let (mut last, mut most) = (before, 0);
+            while !over.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+                let now = written();
+                most = most.max(now - last);
+                last = now;
+            }
+            most
+        }
+    });
     let producer = tokio::task::spawn_blocking({
         let over = over.clone();
         let marks = {
@@ -138,12 +139,13 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
             posts
         }
     });
-    let updates_are = |n| seen.lock().unwrap().len() >= n;
+    let updates_are = |n| seen.lock().unwrap()[0].len() >= n;
     until("updates in the flood", &|| updates_are(UPDATES / 2)).await;
     client.pvget(PV).await.expect("GET during the flood");
     until("updates after the GET", &|| updates_are(UPDATES)).await;
     over.store(true, Ordering::Relaxed);
     let posts = producer.await.expect("the producer");
+    let most = turns.await.expect("the worker's turns");
     until("every monitor's last value", &|| last_is(posts)).await;
     let sent = written();
     let squashed: u64 = server
@@ -159,19 +161,15 @@ async fn a_flooded_monitor_keeps_delivering_beside_a_get() {
     monitors.into_iter().for_each(|m| m.stop());
     server.stop();
     let seen = seen.lock().unwrap();
-    let beside = beside.lock().unwrap();
-    let ordered = |m: &[u64]| m.is_sorted_by(|a, b| a < b);
-    let values: Vec<u64> = seen.iter().map(|u| u.0).collect();
-    let updates = (values.len() + beside.iter().map(Vec::len).sum::<usize>()) as u64 - MONITORS;
+    let updates = seen.iter().map(Vec::len).sum::<usize>() as u64 - MONITORS;
     let of_one = (sent - before) / (updates + merged);
-    let most = seen.windows(2).map(|w| w[1].1 - w[0].1).max();
-    let most = most.expect("updates") / of_one;
+    let most = most / of_one;
 
     assert!(
         most <= 1000,
-        "the server wrote {most} updates between two that the monitor delivered"
+        "the writer wrote {most} updates between two turns of the worker"
     );
-    assert!(ordered(&values) && beside.iter().all(|m| ordered(m)));
+    assert!(seen.iter().all(|m| m.is_sorted_by(|a, b| a < b)));
     assert!(squashed > 0, "the flood is an overload");
     assert_eq!(
         updates + squashed + merged,

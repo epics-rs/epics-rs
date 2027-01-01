@@ -3669,7 +3669,12 @@ mod tests {
         const PARTS: usize = 16;
         const CONNACK_KEEP_ALIVE_2: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x02];
         for asked in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // A buffer of fixed size: one the kernel sizes takes more than this
+            // broker reads in the time it has, all of it ahead of the PINGREQ.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(256 << 10).unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = socket.listen(1).unwrap();
             let (runtime, ev, publish) = start_loop::<RuntimeTimer, PahoDial>(
                 if asked { "MQTAKEA" } else { "MQTAKE" },
                 listener.local_addr().unwrap().port(),

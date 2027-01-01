@@ -2927,15 +2927,24 @@ fn put_task(
     async move { send_put(&client, &pv_name, sending, claimed).await }
 }
 
-/// The channel's monitor saw a value: the first since it was down connects
+/// The channel's monitor saw `value`: the first since it was down connects
 /// the channel and sends what a disconnect kept ([`Connection::resend`]).
+/// Value and connection change in one hold of `latest`, as under the lock of
+/// pvxs's channel (`pvxs/ioc/pvalink_channel.cpp:325-357`).
 fn inp_connect(
     channel: &Arc<Connection>,
+    latest: &Mutex<Option<Arc<PvField>>>,
+    value: PvField,
     reactor: &epics_base_rs::runtime::task::Reactor,
     client: &PvaClient,
     pv_name: &str,
 ) {
-    spawn_put(reactor, client, pv_name, channel.connect());
+    let kept = {
+        let mut latest = latest.lock();
+        *latest = Some(Arc::new(value));
+        channel.connect()
+    };
+    spawn_put(reactor, client, pv_name, kept);
 }
 
 /// Drops the writes taken for a channel that then loses its server before a
@@ -3310,8 +3319,14 @@ impl PvaLink {
                 let on_event = move |ev: MonitorEvent| match ev {
                     MonitorEvent::Connected { .. } => {}
                     MonitorEvent::Data { value, .. } => {
-                        inp_connect(&connected_inner, &reactor_ev, &client_ev, &pv_ev);
-                        *latest_inner.lock() = Some(Arc::new(value));
+                        inp_connect(
+                            &connected_inner,
+                            &latest_inner,
+                            value,
+                            &reactor_ev,
+                            &client_ev,
+                            &pv_ev,
+                        );
                         owe_scan(&scans_ev);
                     }
                     // A clean end-of-stream is as much a loss of the
@@ -3445,9 +3460,6 @@ impl PvaLink {
                 self.latch_snapshot(field, v, |_| ());
                 Ok(select_link_value(v, field).clone())
             }
-            // Connected flag set but the first event has not yet
-            // written `latest` (the callback stores the flag before
-            // the value): not-yet-valid, surface a failed read.
             None => Err(PvaLinkError::Disconnected(self.config.pv_name.clone())),
         }
     }
@@ -4020,7 +4032,8 @@ impl PvaLink {
     /// (`pvxs/ioc/pvalink_channel.cpp:370-373`; the retention is pvxs's own comment
     /// at `:375-376`).
     fn monitor_disconnected_stale(&self) -> bool {
-        !self.is_connected() && self.latest.lock().is_some()
+        // In this order: the first value connects in the hold that caches it.
+        self.latest.lock().is_some() && !self.is_connected()
     }
 
     /// Severity to fold into the owning record's `LINK_ALARM`, after
@@ -4455,7 +4468,14 @@ impl PvaLink {
     pub(crate) fn connect_for_test(&self) {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("a test connects on its reactor");
-        inp_connect(&self.channel, &reactor, &self.client, &self.config.pv_name);
+        inp_connect(
+            &self.channel,
+            &self.latest,
+            PvField::Null,
+            &reactor,
+            &self.client,
+            &self.config.pv_name,
+        );
     }
 }
 
@@ -10311,6 +10331,88 @@ mod tests {
             !link.is_connected(),
             "a dead upstream must not keep reporting connected"
         );
+    }
+
+    /// pvxs connects a channel and takes the value doing it in one hold of the
+    /// channel's lock (`pvxs/ioc/pvalink_channel.cpp:325-357`). A link up with
+    /// its value still to be cached fails a read on its first connect, and
+    /// serves the value of before an outage on a later one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_connects_with_its_value_in_the_cache() {
+        use crate::pvdata::{FieldDesc, ScalarType};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let value = |n| PvField::Scalar(ScalarValue::Double(n));
+        let deadline =
+            || epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let pv = SharedPV::new();
+        let source = SharedSource::new();
+        source.add("CONN:PV", pv.clone());
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let cfg = PvaLinkConfig::defaults_for("CONN:PV", LinkDirection::Inp);
+        let link = Arc::new(PvaLink::open(cfg, client).await.expect("link opens"));
+        let until = async |connected| {
+            let deadline = deadline();
+            while link.is_connected() != connected {
+                assert!(std::time::Instant::now() < deadline, "up: {connected}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+        let mut early = Vec::new();
+        for n in [1.0, 2.0] {
+            let (link_held, pv_opened, first) = (link.clone(), pv.clone(), value(n));
+            let deadline = deadline();
+            let held = tokio::task::spawn_blocking(move || {
+                let cached = link_held.latest.lock();
+                let double = FieldDesc::Scalar(ScalarType::Double);
+                pv_opened.open(double, first).unwrap();
+                while pv_opened.subscriber_count() == 0 {
+                    assert!(std::time::Instant::now() < deadline, "no subscription");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // absence-window: the link connected while its value waits.
+                std::thread::sleep(Duration::from_millis(300));
+                link_held.is_connected().then(|| cached.clone())
+            });
+            early.push(held.await.unwrap());
+            until(true).await;
+            assert_eq!(link.try_read_cached(), Some(value(n)));
+            pv.close();
+            until(false).await;
+        }
+        assert_eq!(early, [None, None], "the cache it connected with");
+    }
+
+    /// The first value is no loss of the connection it makes, to an alarm
+    /// asked for as it comes.
+    #[epics_base_rs::epics_test]
+    async fn an_alarm_asked_for_as_the_first_value_comes_tells_no_disconnect() {
+        let cfg = PvaLinkConfig::defaults_for("CONN:PV", LinkDirection::Inp);
+        let (link, channel) = PvaLink::for_test_with_monitor_flag(cfg, None);
+        let (latest, client) = (&link.latest, &link.client);
+        let value = PvField::Scalar(ScalarValue::Double(1.0));
+        let reactor = crate::test_reactor();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let alarm = std::thread::scope(|threads| {
+            let outbox = channel.outbox.lock();
+            threads.spawn(|| inp_connect(&channel, latest, value, &reactor, client, "CONN:PV"));
+            while latest.try_lock().is_some_and(|latest| latest.is_none()) {
+                assert!(std::time::Instant::now() < deadline, "no value came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let asked = threads.spawn(|| (link.link_alarm_severity(), link.alarm_message()));
+            // absence-window: the alarm judged by the flag of before the value.
+            std::thread::sleep(Duration::from_millis(100));
+            drop(outbox);
+            asked.join().unwrap()
+        });
+        assert_eq!(alarm, (None, None));
     }
 
     #[cfg(tokio_backend)]

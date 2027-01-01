@@ -14,7 +14,11 @@
 //! `ENV_PARAM`s — C reads those with a plain `getenv` and its caller owns the
 //! fallback, so this port does too.
 
-use std::ffi::c_long;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString, c_long};
+
+use parking_lot::RwLock;
 
 use super::stdlib::{epics_parse_double, scanf_long};
 
@@ -242,7 +246,63 @@ pub enum EnvDoubleError {
 /// path, a record's VAL) keeps every byte, and one that parses it as text
 /// says so with [`get_lossy`].
 pub fn get(key: impl AsRef<std::ffi::OsStr>) -> Option<std::ffi::OsString> {
-    std::env::var_os(key)
+    // Held over the read, so that none is left in libc when `hold` returns.
+    let held = HELD.read();
+    match &*held {
+        Some(copy) => copy.get(&*copy_key(key.as_ref())).cloned(),
+        None => std::env::var_os(key),
+    }
+}
+
+/// What [`get`] answers from once [`hold`] was called.
+static HELD: RwLock<Option<HashMap<OsString, OsString>>> = RwLock::new(None);
+
+/// Copy the environment for every later [`get`], which then asks libc
+/// nothing; [`set`] and [`unset`] change the copy too. Each call copies anew.
+///
+/// For a process whose other code calls `setenv` beside this port's threads,
+/// as Python's `os.environ` does: libc's `getenv` may crash there, and
+/// `std::env`'s lock covers only Rust's own calls. Call it where that code
+/// cannot run meanwhile (Python: with the GIL held), before starting what
+/// reads the environment. What that code sets later is not seen.
+pub fn hold() {
+    let mut held = HELD.write();
+    let mut copy = HashMap::new();
+    for (name, value) in std::env::vars_os() {
+        // `getenv` finds the first of a name that stands twice.
+        copy.entry(copy_key(&name).into_owned()).or_insert(value);
+    }
+    *held = Some(copy);
+}
+
+/// Windows finds a variable whatever the case of its name.
+fn copy_key(name: &OsStr) -> Cow<'_, OsStr> {
+    if cfg!(windows) {
+        name.to_ascii_uppercase().into()
+    } else {
+        name.into()
+    }
+}
+
+/// The one writer of the environment and [`hold`]'s copy.
+///
+/// # Safety
+/// As `std::env::set_var` and `remove_var`.
+unsafe fn write(name: &OsStr, value: Option<&OsStr>) {
+    let mut held = HELD.write();
+    match value {
+        // SAFETY: the caller's.
+        Some(value) => unsafe { std::env::set_var(name, value) },
+        // SAFETY: the caller's.
+        None => unsafe { std::env::remove_var(name) },
+    }
+    if let Some(copy) = &mut *held {
+        let key = copy_key(name);
+        match value {
+            Some(value) => copy.insert(key.into_owned(), value.to_owned()),
+            None => copy.remove(&*key),
+        };
+    }
 }
 
 /// [`get`] for a caller that parses the value as text. A non-UTF-8 sequence
@@ -318,7 +378,7 @@ pub fn register_iocsh_env_vars() {
         for (name, value) in vars {
             // SAFETY: `Once`, and called from `IocShell::new` — C registers these
             // at the same point, before any script or record can read them.
-            unsafe { std::env::set_var(name, value) };
+            unsafe { write(name.as_ref(), Some(value.as_ref())) };
         }
     });
 }
@@ -346,7 +406,7 @@ pub fn set(name: impl AsRef<std::ffi::OsStr>, value: impl AsRef<std::ffi::OsStr>
         return;
     }
     // SAFETY: as documented — startup or a single owning thread.
-    unsafe { std::env::set_var(name, value) };
+    unsafe { write(name, Some(value)) };
 }
 
 /// Remove an environment variable — the environment half of C `epicsEnvUnset`
@@ -361,7 +421,7 @@ pub fn unset(name: impl AsRef<std::ffi::OsStr>) {
         return;
     }
     // SAFETY: as documented — startup or a single owning thread.
-    unsafe { std::env::remove_var(name) };
+    unsafe { write(name, None) };
 }
 
 /// How C ends its line about a refused name: 22 is EINVAL.
@@ -387,7 +447,7 @@ fn c_str(s: &std::ffi::OsStr) -> &std::ffi::OsStr {
 /// Uses `std::env::set_var` which is unsafe in multi-threaded programs.
 /// Call this early in main(), before spawning threads.
 pub fn set_default(name: &str, value: &str) {
-    if std::env::var_os(name).is_none() {
+    if get(name).is_none() {
         set(name, value);
     }
 }
@@ -1000,6 +1060,80 @@ mod tests {
         assert_eq!(std::env::var(SCRATCH.name()).as_deref(), Ok("v=w"));
         super::unset(&cut);
         assert_eq!(std::env::var_os(SCRATCH.name()), None);
+    }
+
+    #[test]
+    fn a_held_environment_answers_until_the_next_hold() {
+        const LATER: &str = "_EPICS_RT_TEST_LATER";
+        let p = SCRATCH.name();
+        if own_process::rerun_with_env(&[(p, Some("start")), (LATER, None)]) {
+            return;
+        }
+        let other = |name: &str, value: &str| {
+            // SAFETY: the only other thread is libtest's, waiting for this test.
+            unsafe { own_process::set_in_own_process(name, value) };
+        };
+        let live = |name| std::env::var(name).ok();
+        let some = |value: &str| Some(value.to_string());
+
+        other(p, "before");
+        assert_eq!(get_lossy(p), some("before"));
+        hold();
+        other(p, "after");
+        other(LATER, "after");
+        assert_eq!(get_lossy(p), some("before"));
+        assert_eq!(get(LATER), None);
+        #[cfg(windows)]
+        assert_eq!(get_lossy(p.to_ascii_lowercase()), some("before"));
+
+        super::set(p, "set");
+        assert_eq!((get_lossy(p), live(p)), (some("set"), some("set")));
+        super::set_default(p, "default");
+        assert_eq!(get_lossy(p), some("set"));
+        super::unset(p);
+        assert_eq!((get(p), live(p)), (None, None));
+        super::set_default(p, "default");
+        assert_eq!((get_lossy(p), live(p)), (some("default"), some("default")));
+        register_iocsh_env_vars();
+        assert_eq!(
+            get_lossy("EPICS_VERSION_FULL").as_deref(),
+            Some(crate::runtime::version::EPICS_VERSION_FULL)
+        );
+
+        other(p, "later");
+        hold();
+        assert_eq!(get_lossy(p), some("later"));
+        assert_eq!(get_lossy(LATER), some("after"));
+    }
+
+    /// `setenv` moves the table under a `getenv`: without the `hold`, glibc
+    /// before 2.41 ends this by SIGSEGV.
+    #[cfg(all(unix, not(epics_embedded_target)))]
+    #[test]
+    fn a_held_environment_is_read_beside_a_foreign_setenv() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if own_process::rerun_with_env(&[(SCRATCH.name(), Some("v"))]) {
+            return;
+        }
+        hold();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        assert_eq!(SCRATCH.get().as_deref(), Some("v"));
+                        assert_eq!(get("_EPICS_RT_NONEXISTENT_VAR_12345"), None);
+                    }
+                });
+            }
+            for i in 0..20_000 {
+                let name = std::ffi::CString::new(format!("_EPICS_RT_TEST_{i}")).unwrap();
+                // SAFETY: two NUL-terminated strings, and no thread of this
+                // process reads the environment through libc.
+                assert_eq!(unsafe { libc::setenv(name.as_ptr(), name.as_ptr(), 1) }, 0);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
     }
 
     #[cfg(all(unix, not(epics_embedded_target)))]

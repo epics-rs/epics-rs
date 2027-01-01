@@ -1471,8 +1471,6 @@ mod tests {
         }
         if change.intersects(EventMask::VALUE | EventMask::ALARM) {
             told.common.time = live.common.time;
-        }
-        if change.intersects(EventMask::ALARM) {
             told.common.sevr = live.common.sevr;
             told.common.stat = live.common.stat;
         }
@@ -2070,6 +2068,199 @@ mod tests {
         }
         assert_eq!(next().await, [Some(2.0), Some(1.0)]);
         assert_eq!(next().await, [Some(2.0), Some(3.0)]);
+    }
+
+    /// What a client that keeps only marked leaves holds of a group of `v`, a
+    /// scalar, `p`, a plain and `m`, a meta member.
+    #[derive(Debug, Default)]
+    struct Holds {
+        v: Option<f64>,
+        v_alarm: Option<(i32, String)>,
+        p: Option<f64>,
+        m_alarm: Option<(i32, String)>,
+        /// The marks of the last update.
+        marks: Vec<String>,
+    }
+
+    impl Holds {
+        fn take(&mut self, update: MonitorUpdate) {
+            use crate::qsrv::group::get_nested_field;
+            use epics_pva_rs::pvdata::ScalarValue;
+
+            let PvField::Structure(value) = &*update.value else {
+                panic!("a group's value is a structure");
+            };
+            let alarm = |member: &str| {
+                let leaf = |name| get_nested_field(value, &format!("{member}.alarm.{name}"));
+                let severity = match leaf("severity").as_deref() {
+                    Some(PvField::Scalar(ScalarValue::Int(s))) => *s,
+                    other => panic!("no severity: {other:?}"),
+                };
+                let message = match leaf("message").as_deref() {
+                    Some(PvField::Scalar(ScalarValue::String(m))) => m.to_string(),
+                    other => panic!("no message: {other:?}"),
+                };
+                Some((severity, message))
+            };
+            self.marks = update.marked.clone().expect("marks").into_vec();
+            for mark in &self.marks {
+                match &mark[..] {
+                    "v.value" => self.v = held(&update, "v.value"),
+                    "v.alarm" => self.v_alarm = alarm("v"),
+                    "p" => self.p = held(&update, "p"),
+                    "m.alarm" => self.m_alarm = alarm("m"),
+                    _ => {}
+                }
+            }
+        }
+
+        /// Take updates until `v` and `p` are `value`.
+        async fn to(&mut self, ring: &mut MonitorRing<MonitorUpdate>, value: f64) {
+            while (self.v, self.p) != (Some(value), Some(value)) {
+                let next = ring.recv();
+                let update = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, next)
+                    .await
+                    .unwrap_or_else(|_| panic!("{value} never came: {self:?}"))
+                    .expect("ring open");
+                self.take(update);
+            }
+        }
+
+        fn severity(&self) -> i32 {
+            self.v_alarm.as_ref().expect("an alarm was marked").0
+        }
+    }
+
+    /// A started group of a field of record `{prefix}:x` that is not its
+    /// value, 50 and above it MAJOR.
+    async fn group_of_a_field(prefix: &str, atomic: bool) -> (Arc<PvDatabase>, GroupMonitor) {
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                &format!(
+                    r#"record(ai, "{prefix}:x") {{ field(HIHI, "50") field(HHSV, "MAJOR") }}"#
+                ),
+                &Default::default(),
+            )
+            .expect("the record")
+            .build()
+            .await
+            .expect("the database");
+        let cfg = format!(
+            r#"{{ "{prefix}:G": {{ "+atomic": {atomic},
+                "v": {{"+channel": "{prefix}:x.HIHI", "+type": "scalar"}},
+                "p": {{"+channel": "{prefix}:x.HIHI", "+type": "plain"}},
+                "m": {{"+channel": "{prefix}:x.VAL", "+type": "meta"}}
+            }} }}"#
+        );
+        let def = parse_group_config(&cfg).unwrap().pop().unwrap();
+        let mut mon = GroupMonitor::new(db.clone(), def);
+        mon.start().await.expect("start");
+        (db, mon)
+    }
+
+    async fn put_from_ca(db: &PvDatabase, prefix: &str, field: &str, v: f64) {
+        db.put_record_field_from_ca_no_notify(&format!("{prefix}:x"), field, EpicsValue::Double(v))
+            .await
+            .expect("put");
+    }
+
+    /// A field's post carries the record's alarm and no DBE_ALARM: the alarm is
+    /// marked when it is not the one the member told last, and only then.
+    #[epics_base_rs::epics_test]
+    async fn a_member_of_a_field_tells_the_alarm_its_post_carries() {
+        for (prefix, atomic) in [("FA", true), ("FN", false)] {
+            let (db, mut mon) = group_of_a_field(prefix, atomic).await;
+            let mut ring = mon.take_updates().expect("the ring");
+            for h in mon.activation_handles() {
+                h.enable(&db).await;
+            }
+            let mut holds = Holds::default();
+            holds.to(&mut ring, 50.0).await;
+            assert_eq!(holds.severity(), 3, "{prefix}: INVALID at the connect");
+
+            put_from_ca(&db, prefix, "VAL", 1.0).await;
+            put_from_ca(&db, prefix, "HIHI", 70.0).await;
+            holds.to(&mut ring, 70.0).await;
+            assert_eq!(holds.severity(), 0, "{prefix}: processed since");
+
+            put_from_ca(&db, prefix, "VAL", 100.0).await;
+            put_from_ca(&db, prefix, "HIHI", 71.0).await;
+            holds.to(&mut ring, 71.0).await;
+            assert_eq!(holds.severity(), 2, "{prefix}: MAJOR since");
+
+            put_from_ca(&db, prefix, "HIHI", 72.0).await;
+            let mut marks = Vec::new();
+            while (holds.v, holds.p) != (Some(72.0), Some(72.0)) {
+                holds.take(ring.recv().await.expect("ring open"));
+                marks.append(&mut holds.marks);
+            }
+            assert!(
+                !marks.iter().any(|m| m.contains("alarm")),
+                "{prefix}: an alarm told already is not told again: {marks:?}"
+            );
+            let m_alarm = holds.m_alarm.expect("marked at the connect");
+            assert_eq!(m_alarm.0, 2, "{prefix}: a meta member hears alarms itself");
+        }
+    }
+
+    /// The same where the alarm changes while the monitor is stopped.
+    #[epics_base_rs::epics_test]
+    async fn a_member_stopped_over_an_alarm_tells_it_when_started() {
+        let (db, mut mon) = group_of_a_field("FS", true).await;
+        let mut ring = mon.take_updates().expect("the ring");
+        for h in mon.activation_handles() {
+            h.enable(&db).await;
+        }
+        let mut holds = Holds::default();
+        holds.to(&mut ring, 50.0).await;
+        for h in mon.activation_handles() {
+            h.set_active(false).await;
+        }
+        put_from_ca(&db, "FS", "VAL", 100.0).await;
+        put_from_ca(&db, "FS", "HIHI", 71.0).await;
+        for h in mon.activation_handles() {
+            h.enable(&db).await;
+        }
+        holds.to(&mut ring, 71.0).await;
+        assert_eq!(holds.severity(), 2);
+        put_from_ca(&db, "FS", "VAL", 1.0).await;
+        put_from_ca(&db, "FS", "HIHI", 72.0).await;
+        holds.to(&mut ring, 72.0).await;
+        assert_eq!(holds.severity(), 0);
+    }
+
+    /// A change of the message alone is a change of the alarm.
+    #[epics_base_rs::epics_test]
+    async fn a_member_tells_a_message_that_changed_alone() {
+        use epics_base_rs::server::snapshot::Snapshot;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("FM:x", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let cfg = r#"{ "FM:G": { "v": {"+channel": "FM:x.VAL", "+type": "scalar"} } }"#;
+        let (group, mut ring) = delivery(&db, cfg, 4).await;
+        deliver_property(&group, 0).await;
+        prime(&group, &mut ring).await;
+        for (said, marked) in [("low", true), ("low", false), ("lower", true)] {
+            let mut log =
+                Snapshot::new(EpicsValue::Double(1.0), 5, 2, std::time::SystemTime::now());
+            log.alarm.amsg = said.into();
+            let member = MemberDelivery {
+                group: group.clone(),
+                member_index: 0,
+                kind: MemberEventKind::Value,
+            };
+            let event = MonitorEvent::post_log(&log, 0, EventMask::VALUE);
+            member.deliver(event).await;
+            let marks = ring.try_recv().expect("a post").marked.expect("marks");
+            let marks = marks.into_vec();
+            assert_eq!(
+                marks.iter().any(|m| m == "v.alarm"),
+                marked,
+                "{said}: {marks:?}"
+            );
+        }
     }
 
     /// Nor does a property or an alarm event while the first post is awaited:

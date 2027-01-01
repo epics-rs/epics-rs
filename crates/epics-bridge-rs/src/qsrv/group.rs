@@ -19,6 +19,7 @@ use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
 use epics_base_rs::server::recgbl::EventMask as DbeMask;
 use epics_base_rs::server::snapshot::PropertySupport;
 use epics_base_rs::types::{DbFieldType, RecordName};
+use epics_pva_rs::nt::MarkedAlarm;
 use epics_pva_rs::pvdata::flat::{FlatType, FlatValue};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, VariantValue};
 use epics_pva_rs::server_native::source::RemoteLog;
@@ -929,6 +930,8 @@ pub(crate) struct KeptValue {
     support: Vec<Option<PropertySupport>>,
     /// The last read, at [`OWN`], of each member that has [`Overlaps`].
     own: Vec<Option<PvStructure>>,
+    /// Per member the alarm last marked.
+    alarms: Vec<MarkedAlarm>,
 }
 
 static OWN: [FieldNameComponent; 1] = [FieldNameComponent {
@@ -971,6 +974,12 @@ impl KeptValue {
     ) {
         let member = &group.def.channels[idx];
         let def = &member.def;
+        let change = match pvif::alarm_of(&read) {
+            Some((severity, status, message)) => {
+                self.alarms[idx].widen(change, severity, status, &message)
+            }
+            None => change,
+        };
         if self.marks_little && Arc::get_mut(&mut self.value).is_none() {
             updates.release(&self.value);
         }
@@ -1987,6 +1996,7 @@ impl GroupChannel {
             marks_little: false,
             support,
             own,
+            alarms: vec![MarkedAlarm::default(); channels.len()],
         };
         (kept, unread)
     }

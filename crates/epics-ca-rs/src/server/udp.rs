@@ -1927,7 +1927,7 @@ pub(in crate::server) mod waiting_search_tests {
     use epics_base_rs::server::database::SearchResolver;
     use epics_base_rs::types::EpicsValue;
     use fact_budget::FACT_BUDGET;
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::net::{TcpStream, UdpSocket};
     use std::sync::mpsc;
     use tokio::sync::oneshot;
@@ -2003,6 +2003,18 @@ pub(in crate::server) mod waiting_search_tests {
             Self { socket, target }
         }
 
+        /// What `call` comes to on this socket. On Windows a search sent to a
+        /// closed port comes back as an error of a later call (KB263823), which
+        /// is no reply.
+        fn past_resets<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+            loop {
+                match call() {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    done => return done,
+                }
+            }
+        }
+
         /// One datagram, numbered `seq`, of a search for each name.
         pub(in crate::server) fn search(&self, seq: u32, asked: &[(u32, &[u8])]) {
             let mut version = CaHeader::new(CA_PROTO_VERSION);
@@ -2011,13 +2023,13 @@ pub(in crate::server) mod waiting_search_tests {
             for (cid, name) in asked {
                 dg.extend(search_frame(*cid, name, 0));
             }
-            self.socket.send_to(&dg, self.target).unwrap();
+            Self::past_resets(|| self.socket.send_to(&dg, self.target)).unwrap();
         }
 
         /// The next reply's `seq` and `cid`.
         fn reply(&self) -> (u32, u32) {
             let mut buf = [0; 1024];
-            let len = self.socket.recv(&mut buf).expect("a reply");
+            let len = Self::past_resets(|| self.socket.recv(&mut buf)).expect("a reply");
             assert_eq!(len, CaHeader::SIZE + SEARCH_REPLY_LEN);
             let (version, at) = CaHeader::from_bytes_extended(&buf[..len]).unwrap();
             let (search, _) = CaHeader::from_bytes_extended(&buf[at..len]).unwrap();
@@ -2031,9 +2043,10 @@ pub(in crate::server) mod waiting_search_tests {
         /// How many more replies have arrived.
         pub(in crate::server) fn arrived(&self) -> usize {
             let here = self.socket.local_addr().unwrap();
-            self.socket.send_to(b"last", here).unwrap();
+            Self::past_resets(|| self.socket.send_to(b"last", here)).unwrap();
             let mut buf = [0; 1024];
-            let all = std::iter::repeat_with(|| self.socket.recv(&mut buf).expect("its own"));
+            let next = || Self::past_resets(|| self.socket.recv(&mut buf)).expect("its own");
+            let all = std::iter::repeat_with(next);
             all.take_while(|len| *len != 4).count()
         }
 

@@ -130,7 +130,10 @@ pub fn change_leaves(
     match mapping {
         FieldMapping::Scalar => {
             if change.intersects(EventMask::PROPERTY) {
-                leaves.extend(property_leaves(props));
+                let properties = property_leaves(props);
+                // And `timeStamp`, `alarm` and `value`.
+                leaves.reserve(properties.len() + 3);
+                leaves.extend(properties);
             }
             if change.intersects(EventMask::VALUE | EventMask::ALARM) {
                 leaves.push("timeStamp");
@@ -2770,6 +2773,17 @@ mod tests {
             !narrowed.contains(&"state.value".to_string()),
             "bare enum `value` leaf (expands to choices) must not survive: {narrowed:?}"
         );
+    }
+
+    #[test]
+    fn the_list_of_a_whole_read_does_not_grow() {
+        let props = PropertySupport {
+            enum_strs: true,
+            ..PropertySupport::NUMERIC
+        };
+        let everything = EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY;
+        let leaves = change_leaves(FieldMapping::Scalar, everything, props);
+        assert_eq!(leaves.capacity(), leaves.len());
     }
 
     /// R15-33 — a READ (GET reply, PUT readback, monitor seed) frames

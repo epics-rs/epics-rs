@@ -511,6 +511,9 @@ impl PvDatabaseSource {
             },
             || {
                 let mut ring = PostRing::new(opts.queue_size, door.read()?);
+                if opts.dbe & epics_base_rs::server::recgbl::EventMask::ALARM.bits() == 0 {
+                    ring.alarm = None;
+                }
                 // Only a stream the gate seeds has a first post to wait for; the
                 // ungated one carries updates alone (`subscribe_checked_opts_marked`).
                 let mut prime = gate_seeds.then(|| Prime::new(is_value_field));
@@ -2591,6 +2594,8 @@ where
 /// from an event: a slot rewrites them only when it last held an older read.
 struct PostRing {
     meta: Snapshot,
+    /// `None` for a client whose `DBE` leaves the alarm class out.
+    alarm: Option<crate::nt::MarkedAlarm>,
     /// The leaf set of each event class, for `meta`'s properties and the
     /// last event's value kind.
     marks: Arc<crate::nt::EventMarks>,
@@ -2611,6 +2616,7 @@ impl PostRing {
                 matches!(meta.value, EpicsValue::Enum(_)),
             ),
             meta,
+            alarm: Some(Default::default()),
             meta_gen: 1,
             layout: None,
             slots: Vec::new(),
@@ -2727,24 +2733,27 @@ impl MetaDoor {
 struct Prime {
     value: bool,
     property: bool,
-    marked: Vec<String>,
+    form: Vec<String>,
+    held: Option<crate::server_native::source::MonitorUpdate>,
 }
 
 impl Prime {
     fn new(is_value_field: bool) -> Self {
-        let mut marked = vec!["display.form.choices".to_string()];
+        let mut form = vec!["display.form.choices".to_string()];
         if is_value_field {
-            marked.push("display.form.index".into());
+            form.push("display.form.index".into());
         }
         Self {
             value: false,
             property: false,
-            marked,
+            form,
+            held: None,
         }
     }
 
-    /// `update` as the client sees it: held back, with its leaves kept,
-    /// until both halves have delivered; then the first post with them all.
+    /// `update` as the client sees it: held back until both halves have
+    /// delivered, then the first post, each leaf from the last event that
+    /// marked it.
     fn gate(
         prime: &mut Option<Self>,
         property: bool,
@@ -2758,22 +2767,20 @@ impl Prime {
         } else {
             p.value = true;
         }
-        let mut update = update?;
-        for leaf in update
-            .marked
-            .take()
-            .map(crate::server_native::source::Marks::into_vec)
-            .unwrap_or_default()
-        {
-            if !p.marked.contains(&leaf) {
-                p.marked.push(leaf);
-            }
+        let mut first = update?;
+        if let Some(mut held) = p.held.take() {
+            crate::server_native::SquashTail::squash(&mut held, first);
+            first = held;
         }
         if !(p.value && p.property) {
+            p.held = Some(first);
             return None;
         }
-        update.marked = prime.take().map(|p| p.marked.into());
-        Some(update)
+        let mut marked = first.marked.take().map_or_else(Vec::new, |m| m.into_vec());
+        marked.extend(prime.take().into_iter().flat_map(|p| p.form));
+        first.marked = Some(marked.into());
+        first.overrun.clear();
+        Some(first)
     }
 }
 
@@ -2799,7 +2806,12 @@ fn marked_update(
     }
     let mut held = None;
     let value = logged_value(&ev, &mut held, &mut read_meta)?;
-    let marked = ring.marks(ev.mask(), value)?;
+    let (severity, status) = (ev.sevr().into(), ev.stat().into());
+    let mask = match &mut ring.alarm {
+        Some(alarm) => alarm.widen(ev.mask(), severity, status, ev.amsg()),
+        None => ev.mask(),
+    };
+    let marked = ring.marks(mask, value)?;
     Some(crate::server_native::source::MonitorUpdate {
         value: ring.post(&LogLeaves::of_event(&ev, value, nsec_mask)),
         marked: Some(marked),
@@ -7200,6 +7212,240 @@ ASG(LOCKED) {
             .await
             .expect("a resumed monitor posts");
         assert_eq!(value(u.expect("open")), double(3.0));
+    }
+
+    /// A started monitor of a field of `ALM:X`, MAJOR from 50, and what a client
+    /// that keeps only marked leaves holds of it.
+    struct FieldClient {
+        db: Arc<PvDatabase>,
+        gate: crate::server_native::source::MonitorGate,
+        updates: MonitorStream<crate::server_native::source::MonitorUpdate>,
+        value: Option<PvField>,
+        alarm: Option<(i32, String)>,
+        /// The marks of the last update.
+        marks: Vec<String>,
+    }
+
+    impl FieldClient {
+        async fn start(field: &str, queue_size: u32) -> Self {
+            let opts = crate::server_native::source::MonitorOptions {
+                queue_size,
+                ..Default::default()
+            };
+            Self::with_options(field, opts).await
+        }
+
+        async fn with_options(
+            field: &str,
+            opts: crate::server_native::source::MonitorOptions,
+        ) -> Self {
+            let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+                .db_string(
+                    r#"record(ai, "ALM:X") { field(HIHI, "50") field(HHSV, "MAJOR") }"#,
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let source = PvDatabaseSource::new(db.clone());
+            let ctx = make_ctx("localhost", "op", "ca");
+            let (host, account, method) = (&ctx.creds.host, &ctx.creds.account, &ctx.creds.method);
+            let name = format!("ALM:X.{field}");
+            let checked = source
+                .access()
+                .check(name.as_str(), host, account, method, "")
+                .await;
+            let seed = source
+                .subscribe_seeded(checked, ctx, opts)
+                .await
+                .ok()
+                .flatten()
+                .expect("record subscribe");
+            let mut client = Self {
+                db,
+                gate: seed.on_start.expect("a record monitor carries a STOP gate"),
+                updates: seed.updates,
+                value: None,
+                alarm: None,
+                marks: Vec::new(),
+            };
+            client.gate.set_active(true).await;
+            client.take().await;
+            client
+        }
+
+        async fn put(&self, field: &str, v: f64) {
+            self.db
+                .put_record_field_from_ca_no_notify("ALM:X", field, EpicsValue::Double(v))
+                .await
+                .expect("put");
+        }
+
+        async fn take(&mut self) {
+            let next = self.updates.recv();
+            let update = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, next)
+                .await
+                .unwrap_or_else(|_| panic!("no update after {:?}", self.value))
+                .expect("stream open");
+            let PvField::Structure(top) = &*update.value else {
+                panic!("an NTScalar");
+            };
+            self.marks = update.marked.expect("marks").into_vec();
+            for mark in &self.marks {
+                match &mark[..] {
+                    "value" => self.value = top.get_field("value").cloned(),
+                    "alarm" => {
+                        let Some(PvField::Structure(alarm)) = top.get_field("alarm") else {
+                            panic!("no alarm");
+                        };
+                        match (alarm.get_field("severity"), alarm.get_field("message")) {
+                            (
+                                Some(PvField::Scalar(ScalarValue::Int(s))),
+                                Some(PvField::Scalar(ScalarValue::String(m))),
+                            ) => self.alarm = Some((*s, m.to_string())),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// The severity held once the value is `v`.
+        async fn reach(&mut self, v: f64) {
+            while self.value != Some(PvField::Scalar(ScalarValue::Double(v))) {
+                self.take().await;
+            }
+        }
+
+        async fn severity_at(&mut self, v: f64) -> i32 {
+            self.reach(v).await;
+            self.alarm.as_ref().expect("an alarm was marked").0
+        }
+
+        fn tells_an_alarm(&self) -> bool {
+            self.marks.iter().any(|m| m == "alarm")
+        }
+    }
+
+    /// A post of a field that is not the record's value carries the record's
+    /// alarm and no DBE_ALARM: the alarm is marked when the client does not
+    /// hold it, and only then.
+    #[epics_macros_rs::epics_test]
+    async fn a_field_monitor_tells_the_alarm_its_post_carries() {
+        let mut client = FieldClient::start("HIHI", 4).await;
+        assert_eq!(client.severity_at(50.0).await, 3, "INVALID at the connect");
+
+        client.put("VAL", 1.0).await;
+        client.put("HIHI", 70.0).await;
+        assert_eq!(client.severity_at(70.0).await, 0, "processed since");
+
+        client.put("VAL", 100.0).await;
+        client.put("HIHI", 71.0).await;
+        assert_eq!(client.severity_at(71.0).await, 2, "MAJOR since");
+
+        client.put("HIHI", 72.0).await;
+        client.severity_at(72.0).await;
+        assert!(!client.tells_an_alarm(), "told already: {:?}", client.marks);
+    }
+
+    /// The value's posts mark what they did: the alarm with a DBE_ALARM.
+    #[epics_macros_rs::epics_test]
+    async fn a_value_monitor_tells_the_alarm_when_it_changes() {
+        let mut client = FieldClient::start("VAL", 4).await;
+        for (v, severity, told) in [
+            (1.0, 0, true),
+            (2.0, 0, false),
+            (60.0, 2, true),
+            (61.0, 2, false),
+            (3.0, 0, true),
+        ] {
+            client.put("VAL", v).await;
+            assert_eq!(client.severity_at(v).await, severity);
+            assert_eq!(client.tells_an_alarm(), told, "{v}: {:?}", client.marks);
+        }
+    }
+
+    /// A monitor that leaves `DBE_ALARM` out is told no alarm, as by pvxs.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_that_asks_for_no_alarm_is_told_none() {
+        use epics_base_rs::server::recgbl::EventMask;
+        for (field, asked) in [
+            ("VAL", EventMask::VALUE),
+            ("VAL", EventMask::LOG),
+            ("HIHI", EventMask::VALUE),
+        ] {
+            let opts = crate::server_native::source::MonitorOptions {
+                dbe: asked.bits(),
+                ..Default::default()
+            };
+            let mut client = FieldClient::with_options(field, opts).await;
+            client.put("VAL", 100.0).await;
+            client.put(field, 101.0).await;
+            client.reach(101.0).await;
+            assert_eq!(client.alarm, None, "{field}, {asked:?}");
+        }
+    }
+
+    /// An alarm that changed while the monitor was stopped is held after the
+    /// START, and one that changes back is told again.
+    #[epics_macros_rs::epics_test]
+    async fn a_field_monitor_stopped_over_an_alarm_tells_it_when_started() {
+        let mut client = FieldClient::start("HIHI", 4).await;
+        client.gate.set_active(false).await;
+        client.put("VAL", 100.0).await;
+        client.put("HIHI", 71.0).await;
+        client.gate.set_active(true).await;
+        assert_eq!(client.severity_at(71.0).await, 2);
+        client.put("VAL", 1.0).await;
+        client.put("HIHI", 72.0).await;
+        assert_eq!(client.severity_at(72.0).await, 0);
+    }
+
+    /// The first post has value and alarm of the value's half, whichever half
+    /// is the last, and the next tells an alarm that is another.
+    #[test]
+    fn the_first_post_takes_no_alarm_from_its_property_half() {
+        use epics_base_rs::server::recgbl::EventMask;
+        use epics_base_rs::server::snapshot::Snapshot;
+
+        let snap =
+            |v, severity| Snapshot::new(EpicsValue::Double(v), 3, severity, std::time::UNIX_EPOCH);
+        for value_first in [true, false] {
+            let mut ring = PostRing::new(4, snap(1.0, 0));
+            let mut prime = Some(Prime::new(true));
+            let mut post = |v, severity, mask: EventMask| {
+                let log = &mut snap(v, severity);
+                let ev = epics_base_rs::server::pv::MonitorEvent::read_log(log, mask);
+                let update = marked_update(&mut ring, ev, 0, || None);
+                Prime::gate(&mut prime, mask.intersects(EventMask::PROPERTY), update)
+            };
+            let value = (2.0, 2, EventMask::VALUE);
+            let property = (1.0, 0, EventMask::PROPERTY);
+            let halves = if value_first {
+                [value, property]
+            } else {
+                [property, value]
+            };
+            let [none, first] = halves.map(|(v, severity, mask)| post(v, severity, mask));
+            assert!(none.is_none());
+            let first = first.expect("the first post");
+            assert_eq!(monitor_double(&first.value), Some(2.0), "{value_first}");
+            let PvField::Structure(first) = &*first.value else {
+                panic!("an NTScalar");
+            };
+            let Some(PvField::Structure(alarm)) = first.get_field("alarm") else {
+                panic!("no alarm");
+            };
+            let major = PvField::Scalar(ScalarValue::Int(2));
+            assert_eq!(alarm.get_field("severity"), Some(&major), "{value_first}");
+            for (severity, told) in [(2, false), (0, true)] {
+                let next = post(3.0, severity, EventMask::VALUE).expect("an update");
+                let marked = next.marked.expect("marks").into_vec();
+                assert_eq!(marked.iter().any(|m| m == "alarm"), told, "{severity}");
+            }
+        }
     }
 
     /// The record's post carries its raw stamp (`dbEvent.c:710`); the PVA

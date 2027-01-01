@@ -93,6 +93,39 @@ fn normalized(mask: EventMask) -> EventMask {
     change
 }
 
+/// The alarm a monitor's stream marked last, `None` before the first: every
+/// post carries the record's alarm, and one without `DBE_ALARM` marks it when
+/// it is not that one.
+///
+/// pvxs marks it under `DBE_ALARM` only, which the post of a field other than
+/// the record's value never has: a monitor of `X.HIHI` keeps the alarm of its
+/// connect there.
+#[derive(Debug, Clone, Default)]
+pub struct MarkedAlarm {
+    severity_status: Option<(i32, i32)>,
+    message: String,
+}
+
+impl MarkedAlarm {
+    /// The classes that the post of `mask` with this alarm marks.
+    pub fn widen(
+        &mut self,
+        mask: EventMask,
+        severity: i32,
+        status: i32,
+        message: &str,
+    ) -> EventMask {
+        let told = self.severity_status == Some((severity, status)) && self.message == message;
+        if told || !mask.intersects(EventMask::VALUE | EventMask::LOG | EventMask::ALARM) {
+            return mask;
+        }
+        self.severity_status = Some((severity, status));
+        self.message.clear();
+        self.message.push_str(message);
+        mask | EventMask::ALARM
+    }
+}
+
 /// The three classes [`event_leaves`] reads, after normalization, as an
 /// index into [`EventMarks`].
 const CLASSES: [EventMask; 3] = [EventMask::VALUE, EventMask::ALARM, EventMask::PROPERTY];

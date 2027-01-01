@@ -1374,6 +1374,26 @@ fn build_alarm(snapshot: &Snapshot) -> PvStructure {
     alarm
 }
 
+/// Severity, status and message of a read whose mapping has an `alarm`.
+pub(crate) fn alarm_of(read: &PvField) -> Option<(i32, i32, std::borrow::Cow<'_, str>)> {
+    let PvField::Structure(read) = read else {
+        return None;
+    };
+    let PvField::Structure(alarm) = read.get_field("alarm")? else {
+        return None;
+    };
+    let int = |name| match alarm.get_field(name) {
+        Some(PvField::Scalar(ScalarValue::Int(v))) => Some(*v),
+        _ => None,
+    };
+    match alarm.get_field("message") {
+        Some(PvField::Scalar(ScalarValue::String(message))) => {
+            Some((int("severity")?, int("status")?, message.as_str_lossy()))
+        }
+        _ => None,
+    }
+}
+
 /// pvxs `iocsource.cpp:230-236`, exactly: a non-empty carried amsg (the
 /// record's `common.amsg`) wins; else the alarm condition string for a
 /// non-zero `status`; else "". Only mbboDirect sets a UDF amsg ("UDFS",

@@ -606,7 +606,7 @@ pub(super) fn queued_lines() {
 fn is_a_tty(stream: &impl std::io::IsTerminal) -> bool {
     // C's order: `$TERM` is read only for a terminal, so a piped console asks
     // nothing of the environment.
-    stream.is_terminal() && std::env::var_os("TERM").is_some_and(|t| !t.is_empty())
+    stream.is_terminal() && crate::runtime::env::get("TERM").is_some_and(|t| !t.is_empty())
 }
 
 /// A `tracing` subscriber that sends events to the console and nothing else.

@@ -460,7 +460,7 @@ fn spawn_repeater() {
 /// none does.
 fn spawn_daemon() -> bool {
     let exe = std::env::current_exe().unwrap_or_default();
-    repeater_candidates(&exe, std::env::var_os("PATH").as_deref())
+    repeater_candidates(&exe, epics_base_rs::runtime::env::get("PATH").as_deref())
         .iter()
         .any(|bin| spawn_detached(bin))
 }

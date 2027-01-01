@@ -93,6 +93,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::runtime::background::facility::contain;
+use crate::runtime::env;
 use crate::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use crate::runtime::task::{
     InheritedRuntime, StackSizeClass, StackSpec, ThreadPriority, enter_ioc_thread,
@@ -964,8 +965,8 @@ impl Reservation {
 /// land before the first client, not on the first client.
 static PROCESS_RESERVATION: LazyLock<Reservation> = LazyLock::new(|| {
     let default = default_reservation_budget(ThreadMemoryTarget::current());
-    let requested =
-        resolve_reservation_budget(std::env::var(POOL_RESERVATION_ENV).ok().as_deref(), default);
+    let raw = env::get(POOL_RESERVATION_ENV).and_then(|v| v.into_string().ok());
+    let requested = resolve_reservation_budget(raw.as_deref(), default);
     Reservation::new(announce_reservation_budget(decide_reservation_budget(
         requested,
         requested != default,
@@ -2134,6 +2135,20 @@ mod tests {
     /// keeping the process below the wall.
     ///
     /// One case per boundary of the descent, not per story.
+    #[test]
+    fn the_process_budget_is_read_through_env_get() {
+        if own_process::rerun_with_env(&[(POOL_RESERVATION_ENV, None::<&str>)]) {
+            return;
+        }
+        env::hold();
+        // SAFETY: the only other thread is libtest's, waiting for this test.
+        unsafe { own_process::set_in_own_process(POOL_RESERVATION_ENV, "64") };
+        assert_eq!(
+            PROCESS_RESERVATION.budget,
+            default_reservation_budget(ThreadMemoryTarget::current())
+        );
+    }
+
     #[test]
     fn a_configured_budget_is_confirmed_clamped_or_declared_unverifiable() {
         // Host: no wall, and `usize::MAX` is not a size anyone can ask about,

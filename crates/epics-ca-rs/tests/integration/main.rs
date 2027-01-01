@@ -4,6 +4,7 @@
 
 mod a_bad_channel_name_is_refused_at_create;
 mod a_bad_native_type_refuses_only_its_channel;
+mod a_bare_pv_s_time_is_its_writes;
 mod a_blocked_user_callback_leaves_other_clients_answering;
 mod a_build_without_tls_refuses_a_tls_setup;
 mod a_builder_reads_the_environment_at_build;

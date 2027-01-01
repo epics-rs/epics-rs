@@ -122,7 +122,7 @@ in a tight loop.
 Each circuit has one event user (`EventUser`, C `event_user`) and its
 ring (`EvQue`, C `event_que`); a monitor attaches to it, and the PV or
 record holds the producer half as `Subscriber::sink`, an `EventSink`.
-`notify_subscribers` posts through the sink (`EventSink::post` and its
+A post goes through the sink (`EventSink::post` and its
 `post_in` / `post_parts` forms), the only way into the ring, and the
 circuit's consumer (`run_circuit_monitors`, or `run_event_task` on the
 blocking backend) is the only way out. The ring is bounded by

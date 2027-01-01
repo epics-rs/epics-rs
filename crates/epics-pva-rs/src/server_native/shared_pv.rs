@@ -77,6 +77,10 @@ impl PutPolicy {
 /// error message. The reply is an [`RpcReply`], covering both pvxs
 /// `ExecOp::reply()` overloads: a `(FieldDesc, PvField)` pair converts
 /// into `RpcReply::Value`, and `RpcReply::Empty` is the no-value reply.
+///
+/// Until it returns, nothing more is read from its client. On tokio it takes a
+/// worker, and a post made in it can hold up one other client too. Where one
+/// thread reads all clients, as by default on unix without tokio, none is read.
 pub type OnRpcFn =
     Arc<dyn Fn(&SharedPV, FieldDesc, PvField) -> Result<RpcReply, String> + Send + Sync>;
 
@@ -1601,6 +1605,7 @@ impl SharedPV {
     /// its type's default, not the PV's current value. Store and post it
     /// with [`Self::post_value`], which assigns the marked fields only, so
     /// that puts of different fields handled at the same time all land.
+    /// The handler holds the connection while it runs, as an [`OnRpcFn`] does.
     ///
     /// ```
     /// # use epics_pva_rs::server_native::SharedPV;
@@ -1626,6 +1631,10 @@ impl SharedPV {
     /// [`RpcReply::Empty`] emits pvxs's no-value reply
     /// (`ExecOp::reply()`), a bare NULL type code with no body
     /// (serverget.cpp:104-112).
+    ///
+    /// The handler holds the connection while it runs ([`OnRpcFn`]), and a
+    /// client that gets nothing for its timeout, 40 s by default, closes it.
+    /// Work that may take long belongs in [`Self::on_rpc_async`].
     pub fn on_rpc<F, R>(&self, handler: F)
     where
         F: Fn(&SharedPV, FieldDesc, PvField) -> Result<R, String> + Send + Sync + 'static,
@@ -1637,9 +1646,11 @@ impl SharedPV {
 
     /// Install an async RPC handler. Used by `#[pva_service]` so the
     /// generated dispatch can `await` user code without bouncing
-    /// through `block_on`. Takes a closure that returns a future;
-    /// the dispatch path awaits the future on the same tokio task
-    /// that delivered the RPC frame.
+    /// through `block_on`. Takes a closure that returns a future.
+    ///
+    /// From its first wait on, the future runs in a task of its own and the
+    /// connection is read again. Code in it that blocks can still hold what an
+    /// [`OnRpcFn`] holds, or other clients' updates: give it its own thread.
     pub fn on_rpc_async<F, Fut, R>(&self, handler: F)
     where
         F: Fn(SharedPV, FieldDesc, PvField) -> Fut + Send + Sync + 'static,

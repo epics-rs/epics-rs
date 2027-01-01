@@ -30,6 +30,7 @@ mod seeded;
 mod a_band_blocks_on_the_seams_own_runtime;
 mod a_bare_ca_link_reads_only_the_ca_link_set;
 mod a_bare_ioc_s_banner_follows_the_thread_stdout;
+mod a_bare_pv_keeps_the_time_of_its_write;
 mod a_bare_shell_ioc_init_runs_scan_init;
 mod a_bare_shell_ioc_init_runs_the_after_ioc_running_queue;
 mod a_bare_shell_s_ioc_init_runs_as_init;

@@ -3663,14 +3663,9 @@ impl PvDatabase {
         self.put_pv_and_post_with_origin(name, value, 0).await
     }
 
-    /// Push a monitor event holding the simple PV's *current* value
-    /// but with explicit alarm severity/status. Used by the gateway
-    /// to surface upstream-disconnect to downstream monitor
-    /// subscribers without dropping the shadow PV (which would force
-    /// downstream clients into ECA_DISCONN reconnect storms on every
-    /// transient hiccup). Returns `ChannelNotFound` for record-backed
-    /// PVs — those carry their own `common.sevr/stat` in record
-    /// processing.
+    /// [`ProcessVariable::post_alarm`](crate::server::pv::ProcessVariable::post_alarm)
+    /// of a simple PV. `ChannelNotFound` for a record's: its alarm is its
+    /// processing's.
     pub fn post_alarm(&self, name: impl AsRef<[u8]>, severity: u16, status: u16) -> CaResult<()> {
         let name = name.as_ref();
         let simple = self.inner.simple_pvs.lock().get(name).cloned();

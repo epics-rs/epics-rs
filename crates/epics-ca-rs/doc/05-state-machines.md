@@ -228,7 +228,7 @@ EVENT_ADD(sid, dbr, n, sub_id, mask) ──▶ on_event_add
                                          initial snapshot
 EVENT_ADD(ECA_NORMAL, payload)     ◀──── (initial, run_circuit_monitors)
    │
-   │ ... time passes ...                  pv.set(...) → notify_subscribers
+   │ ... time passes ...                  pv.set(...) → its post
                                          → EventSink::post
 EVENT_ADD(ECA_NORMAL, payload)     ◀──── (per change)
 
@@ -254,7 +254,7 @@ consumer has caught up, so does a post to a monitor that has its share
 of the ring queued (`07-flow-control.md`, Layer 2):
 
 ```
-producer notify_subscribers → EventSink::post:
+producer post → EventSink::post:
     if monitor has an entry queued && (flow control on || space <= EVENTSPERQUE
                                        || circuit behind && monitor at its share):
         replace that entry in place

@@ -3177,7 +3177,8 @@ fn trap_write_registry() -> &'static std::sync::RwLock<Vec<(u64, TrapWriteListen
 /// want events.
 ///
 /// Until the listener returns, its client waits and the others are served.
-/// It can run for several clients at once.
+/// It can run for several clients at once. Where one thread serves all PVA
+/// clients, as by default on unix without tokio, they all wait for it.
 pub fn register_trap_write_listener(listener: TrapWriteListener) -> TrapWriteListenerHandle {
     register_queueing_trap_write_listener(std::sync::Arc::new(move |msg: &TrapWriteMessage<'_>| {
         crate::runtime::task::run_blocking(|| listener(msg))

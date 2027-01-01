@@ -327,7 +327,8 @@ pub struct PvaServerConfig {
     /// (serverconn.cpp:181). Use this to integrate per-peer ACF
     /// state — e.g., look up `cred.account` + `cred.roles` against a
     /// rule database and stash the decision somewhere the per-op
-    /// path can consult.
+    /// path can consult. It holds its client while it runs, as an
+    /// [`OnRpcFn`](super::shared_pv::OnRpcFn) does.
     ///
     /// Stored as `Arc<dyn Fn>` so the closure can be cloned across
     /// per-connection tasks. Default: `None` (no-op).

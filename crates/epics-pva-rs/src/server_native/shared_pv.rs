@@ -80,9 +80,13 @@ impl PutPolicy {
 /// into `RpcReply::Value`, and `RpcReply::Empty` is the no-value reply.
 ///
 /// Until it returns, nothing more is read from its client; the other clients
-/// are served, and it can run for several of them at once. Where one thread
-/// serves all clients, as by default on unix without tokio, none is;
-/// `EPICS_PVA_RS_DRIVER=blocking` gives each client threads of its own there.
+/// are served, and it can run for several of them at once, in a program with
+/// one worker thread too: one that reads a value, changes it and writes it
+/// back needs a lock of its own. Above 512 handlers standing at once, tokio's
+/// limit of blocking threads, other clients wait again. Where one thread
+/// serves all clients, as by default on unix without tokio, they wait for
+/// each handler; `EPICS_PVA_RS_DRIVER=blocking` gives each client threads of
+/// its own there.
 pub type OnRpcFn =
     Arc<dyn Fn(&SharedPV, FieldDesc, PvField) -> Result<RpcReply, String> + Send + Sync>;
 
@@ -103,7 +107,8 @@ pub type OnRpcAsyncFn = Arc<
 
 /// Lifecycle callback fired when the first subscriber connects or the
 /// last one disappears. pvxs `SharedPV::onFirstConnect` /
-/// `SharedPV::onLastDisconnect` (sharedpv.cpp:303-323).
+/// `SharedPV::onLastDisconnect` (sharedpv.cpp:303-323). It holds its client
+/// while it runs, as an [`OnRpcFn`] does.
 pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 
 /// Callback for a pipelined monitor's window, the number of updates that may
@@ -148,7 +153,8 @@ pub type WatermarkFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 ///
 /// The wire layer fires it exactly once per Executing<->Idle edge per
 /// op (one `MonitorStartControl` per op), so a handler never sees a
-/// duplicate `true`/`false` or a `false` without a preceding `true`.
+/// duplicate `true`/`false` or a `false` without a preceding `true`. It holds
+/// its client while it runs, as an [`OnRpcFn`] does.
 pub type OnStartFn = Arc<dyn Fn(&SharedPV, bool) + Send + Sync>;
 
 // ── Per-subscriber bounded queue with squash-to-tail semantics ──────────────
@@ -1614,6 +1620,7 @@ impl SharedPV {
     /// with [`Self::post_value`], which assigns the marked fields only, so
     /// that puts of different fields handled at the same time all land.
     /// The handler holds the connection while it runs, as an [`OnRpcFn`] does.
+    /// A value it posts can reach the subscribers before the put is answered.
     ///
     /// ```
     /// # use epics_pva_rs::server_native::SharedPV;

@@ -10050,6 +10050,7 @@ ASG(NewGroup) {
             .build()
             .await
             .expect("CA server");
+        let sent = server.database().find_pv(name).expect("added").snapshot();
         let _server = tokio::spawn(async move { server.run().await });
 
         let db = Arc::new(PvDatabase::new());
@@ -10064,14 +10065,14 @@ ASG(NewGroup) {
         let mut get = Box::pin(pv.read_snapshot(DBR_TIME_DOUBLE));
         let early = std::future::poll_fn(|cx| std::task::Poll::Ready(get.as_mut().poll(cx))).await;
         assert!(early.is_pending(), "answered before the first event");
+        let mut monitor = PvSubscription::open(pv.clone()).expect("a monitor");
+        assert!(monitor.try_recv_snapshot().is_err(), "a first event early");
 
         // Anything that answers it before the first event has only the
         // placeholder or a control get to give: neither is 6.0 at IOC time.
         let _ = release_value.send(());
-        let first_event = |got: &Snapshot| {
-            got.value == EpicsValue::Double(6.0)
-                && got.timestamp != std::time::SystemTime::UNIX_EPOCH.into()
-        };
+        let first_event =
+            |got: &Snapshot| got.value == sent.value && got.timestamp == sent.timestamp;
         fact_budget::barrier::until_async(
             "the GET is answered with the first event",
             |got: &Snapshot| !first_event(got),
@@ -10082,6 +10083,11 @@ ASG(NewGroup) {
             },
         )
         .await;
+        let event = tokio::time::timeout(fact_budget::FACT_BUDGET, monitor.recv_snapshot())
+            .await
+            .expect("the monitor's first event")
+            .expect("the PV serves");
+        assert!(first_event(&event), "{event:?}");
 
         mgr.shutdown().await;
     }

@@ -2394,7 +2394,7 @@ impl PvDatabaseSource {
 /// The updates after a subscribe to the mailbox `pv`: pvxs
 /// `SharedPV::post()` fans every later value out to its stored subscribers
 /// (`sharedpv.cpp:417-440`), and the simple PV's `PvSubscription` is the same
-/// mechanism (`ProcessVariable::set` -> `notify_subscribers`).
+/// mechanism (`ProcessVariable::set`).
 async fn mailbox_updates(
     pv: Arc<epics_base_rs::server::pv::ProcessVariable>,
 ) -> MonitorStream<PvField> {

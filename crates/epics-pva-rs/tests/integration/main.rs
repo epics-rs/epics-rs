@@ -11,6 +11,7 @@ mod interop_helpers_raw_client;
 #[cfg(all(tokio_backend, feature = "client"))]
 mod served_client;
 
+mod a_bare_pv_s_time_is_its_writes;
 mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;
 mod a_channel_belongs_to_the_owner_create_found;

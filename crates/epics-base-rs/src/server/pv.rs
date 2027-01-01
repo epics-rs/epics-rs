@@ -10,7 +10,7 @@ use crate::server::event_queue::{
 };
 use crate::server::record::{AlarmAck, ProcessCompletion};
 use crate::server::snapshot::{
-    Contract, ControlInfo, DisplayInfo, EnumInfo, PropertySupport, PutShape, Snapshot,
+    AlarmInfo, Contract, ControlInfo, DisplayInfo, EnumInfo, PropertySupport, PutShape, Snapshot,
     put_converted, retyped, told_type,
 };
 use crate::types::{DbFieldType, EpicsValue, RecordName, WallTime};
@@ -1568,24 +1568,19 @@ struct ShadowMetadata {
     precision_seeded: bool,
 }
 
-/// Metadata of the most recent full-snapshot write to a bare PV:
-/// alarm + acquisition timestamp + userTag. A bare `ProcessVariable`
-/// has no alarm engine, so without this it would forget everything a
-/// full-value write carried beyond the raw value. pvxs mailbox
-/// `SharedPV::post()` assigns the *whole* posted value to the current
-/// value (`sharedpv.cpp:417-432`); to match that, a PV that received a
-/// full posted Value must reflect its alarm/time on every later GET,
-/// not just to the monitor subscribers that saw the post live.
+/// Alarm, time and user tag of a bare PV's last write, or of its creation
+/// before the first: made once with the value, never by a read, as pvxs
+/// mailbox `SharedPV::post()` assigns the *whole* posted value to the current
+/// one (`sharedpv.cpp:417-432`).
 struct Stamp {
-    alarm: crate::server::snapshot::AlarmInfo,
+    alarm: AlarmInfo,
     timestamp: WallTime,
     user_tag: i32,
 }
 
 /// What a write leaves beside the value. Every write replaces it whole.
-#[derive(Default)]
 struct PostedMeta {
-    stamp: Option<Stamp>,
+    stamp: Stamp,
     /// [`ProcessVariable::show_read`]'s.
     read_ahead: Option<Box<Snapshot>>,
 }
@@ -1593,28 +1588,21 @@ struct PostedMeta {
 impl PostedMeta {
     fn of(snapshot: &Snapshot) -> Self {
         Self {
-            stamp: Some(Stamp {
+            stamp: Stamp {
                 alarm: snapshot.alarm.clone(),
                 timestamp: snapshot.timestamp,
                 user_tag: snapshot.user_tag,
-            }),
+            },
             read_ahead: None,
         }
     }
 
-    /// `value` with the metadata of its write (pvxs mailbox parity: a posted
-    /// full Value stays the current value, alarm/time included), or without
-    /// one the bare-PV default of NO_ALARM + wall-clock-now.
+    /// `value` with its stamp.
     fn stamped(&self, value: EpicsValue) -> Snapshot {
-        match &self.stamp {
-            Some(stamp) => {
-                let mut snap = Snapshot::new(value, 0, 0, stamp.timestamp);
-                snap.alarm = stamp.alarm.clone();
-                snap.user_tag = stamp.user_tag;
-                snap
-            }
-            None => Snapshot::new(value, 0, 0, crate::runtime::time::now_wall()),
-        }
+        let mut snap = Snapshot::new(value, 0, 0, self.stamp.timestamp);
+        snap.alarm = self.stamp.alarm.clone();
+        snap.user_tag = self.stamp.user_tag;
+        snap
     }
 }
 
@@ -1638,10 +1626,9 @@ pub struct ProcessVariable {
     subscribers: SubscriberList<Subscriber>,
     /// The last [`Snapshot::place`] given.
     places: AtomicU64,
-    /// The `stamp` is the sticky metadata of the last full-snapshot write:
-    /// `None` until a [`Self::set_snapshot`] lands and after a value-only
-    /// [`Self::set`], which carries no alarm/time. A `read_ahead` is what the
-    /// GETs are shown instead of `value` ([`Self::show_read`]).
+    /// The `stamp` is replaced with `value`, in one write hold of it. A
+    /// `read_ahead` is what the GETs are shown instead of `value`
+    /// ([`Self::show_read`]).
     posted_meta: parking_lot::RwLock<PostedMeta>,
     /// Shadow DBR_GR_*/DBR_CTRL_*/enum metadata, installed by a proxy
     /// (CA / PVA gateway) via [`Self::set_metadata`]. Empty for a plain
@@ -1810,19 +1797,26 @@ enum Elements {
 }
 
 impl ProcessVariable {
+    /// A PV starting from `initial` with no alarm and the time now.
     pub fn new(name: impl Into<RecordName>, initial: EpicsValue) -> Self {
+        let now = crate::runtime::time::now_wall();
+        Self::from_snapshot(name, Snapshot::new(initial, 0, 0, now))
+    }
+
+    /// A PV starting from `snapshot`: its value, alarm, time and user tag.
+    pub fn from_snapshot(name: impl Into<RecordName>, snapshot: Snapshot) -> Self {
         Self {
-            elements: Elements::AtLeast(initial.count() as u32),
+            elements: Elements::AtLeast(snapshot.value.count() as u32),
             whole_name: false,
             relay: false,
             either_shape: false,
             typed_by_ca: None,
             name: name.into(),
-            value: parking_lot::RwLock::new(initial),
+            posted_meta: parking_lot::RwLock::new(PostedMeta::of(&snapshot)),
+            value: parking_lot::RwLock::new(snapshot.value),
             subscribers: SubscriberList::default(),
             places: AtomicU64::new(0),
             metadata: parking_lot::RwLock::new(ShadowMetadata::default()),
-            posted_meta: Default::default(),
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
             read_source: parking_lot::RwLock::new(None),
@@ -1839,14 +1833,6 @@ impl ProcessVariable {
                 unblocked: tokio::sync::watch::Sender::new(()),
             }),
         }
-    }
-
-    /// A PV starting from `snapshot`: its value, alarm, time and user tag.
-    pub fn from_snapshot(name: impl Into<RecordName>, snapshot: Snapshot) -> Self {
-        let posted = PostedMeta::of(&snapshot);
-        let pv = Self::new(name, snapshot.value);
-        *pv.posted_meta.write() = posted;
-        pv
     }
 
     /// This PV declaring `n` elements, where the value it starts with holds
@@ -2340,14 +2326,12 @@ impl ProcessVariable {
         self.write_hook.read().clone()
     }
 
-    /// The time [`Self::snapshot`] gives: the posted one, or now while none
-    /// is posted.
+    /// The time [`Self::snapshot`] gives.
     pub(crate) fn time(&self) -> WallTime {
         let posted = self.posted_meta.read();
-        match (&posted.read_ahead, &posted.stamp) {
-            (Some(read), _) => read.timestamp,
-            (None, Some(stamp)) => stamp.timestamp,
-            (None, None) => crate::runtime::time::now_wall(),
+        match &posted.read_ahead {
+            Some(read) => read.timestamp,
+            None => posted.stamp.timestamp,
         }
     }
 
@@ -2383,18 +2367,16 @@ impl ProcessVariable {
 
     /// Build a Snapshot for this bare PV.
     ///
-    /// A `ProcessVariable` is a non-record-backed channel: it has no
-    /// alarm engine, no DESC/EGU/PREC metadata and no timestamp user
-    /// tag of its own. The snapshot is therefore value + `NO_ALARM` +
-    /// wall-clock now, with `user_tag` = 0. Display / control / enum
+    /// The value with the alarm, time and user tag of the write that stored
+    /// it, or of the PV's creation: a read makes none of them, so two reads
+    /// of one write are the same. A `ProcessVariable` is a non-record-backed
+    /// channel with no DESC/EGU/PREC of its own: display / control / enum
     /// metadata is `None` *unless* a proxy installed it via
     /// [`Self::set_metadata`] (the CA / PVA gateway shadowing an
     /// upstream IOC) — see `Self::apply_metadata`. Record-backed
     /// channels build their snapshot via
     /// `RecordInstance::snapshot_for_field`, which carries the record's
-    /// own alarm/metadata. The only path that injects a non-zero alarm
-    /// onto a bare PV is [`Self::post_alarm`] (used by the gateway
-    /// adapter to surface upstream disconnect).
+    /// own alarm/metadata.
     pub fn snapshot(&self) -> Snapshot {
         let value = self.value.read();
         let posted = self.posted_meta.read();
@@ -2444,10 +2426,10 @@ impl ProcessVariable {
             _ => EpicsValue::Long(0),
         };
         let mut snap = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
-        if let Some(stamp) = &self.posted_meta.read().stamp {
-            snap.alarm.ackt = stamp.alarm.ackt;
-            snap.alarm.acks = stamp.alarm.acks;
-        }
+        let posted = self.posted_meta.read();
+        snap.alarm.ackt = posted.stamp.alarm.ackt;
+        snap.alarm.acks = posted.stamp.alarm.acks;
+        drop(posted);
         event.write_log_over(&mut snap);
         // Properties narrow to the value's type, so the log goes in first.
         self.apply_metadata(&mut snap);
@@ -2485,7 +2467,7 @@ impl ProcessVariable {
                 answered.await?
             }
             // Never graft the fresh value onto the stored snapshot's
-            // alarm/time, which may be stale or the bare-PV default.
+            // alarm/time, which are an older value's.
             Some(ReadSource::Fetch(hook)) => hook(dbr_type).await?,
             Some(ReadSource::Forward(forward)) => {
                 let (done, answered) = ReadDone::to_wait_for();
@@ -2637,10 +2619,12 @@ impl ProcessVariable {
     }
 
     /// The owner's write: store `new_value` in the type and shape the PV has
-    /// ([`Snapshot::put_value`]) and notify all subscribers. On `Err` it has no
-    /// conversion, or the PV is a whole number with no room for it
-    /// ([`EpicsValue::first_without_room`]: 70000 for a `Short`, NaN), and the
-    /// PV keeps what it holds and posts nothing. To give a PV another type,
+    /// ([`Snapshot::put_value`]), with no alarm and the time now, and post it
+    /// to the value and log monitors, and to the alarm monitors when the alarm
+    /// before it ends. On `Err` it has no conversion, or the PV is a whole
+    /// number with no room for it ([`EpicsValue::first_without_room`]: 70000
+    /// for a `Short`, NaN), and the PV keeps what it holds and posts nothing.
+    /// To give a PV another type,
     /// [`PvDatabase::reopen_simple_pv`](crate::server::database::PvDatabase::reopen_simple_pv).
     pub fn set(&self, new_value: EpicsValue) -> DbResult {
         self.set_with_origin(new_value, 0)
@@ -2652,16 +2636,10 @@ impl ProcessVariable {
     /// `put_pv_and_post_with_origin` self-write contract. Origin 0 is the
     /// untagged default (never filtered).
     pub fn set_with_origin(&self, new_value: EpicsValue, origin: u64) -> DbResult {
-        let mut value = self.value.write();
-        let new_value = self.fitted(&value, new_value, Contract::Owners)?;
-        *value = new_value;
-        self.current.store(true, Ordering::Release);
-        // A plain value write carries no explicit alarm/time — revert to
-        // the bare-PV default so a stale full-snapshot's metadata does
-        // not linger on a value the client never stamped.
-        *self.posted_meta.write() = PostedMeta::default();
-        self.notify_subscribers(&value, origin);
-        Ok(())
+        let value = self.value.write();
+        let snapshot = Snapshot::new(new_value, 0, 0, crate::runtime::time::now_wall());
+        let post = self.value_post(&snapshot.alarm);
+        self.store(value, snapshot, post, origin, Contract::Owners)
     }
 
     /// A client's put: [`Self::set`], storing no alarm and the time now. A
@@ -2695,7 +2673,7 @@ impl ProcessVariable {
         snapshot: Snapshot,
         post: crate::server::recgbl::EventMask,
     ) -> DbResult {
-        self.store(self.value.write(), snapshot, post, Contract::Owners)
+        self.store(self.value.write(), snapshot, post, 0, Contract::Owners)
     }
 
     /// [`Self::set_snapshot`] of what `change` makes of the stored snapshot,
@@ -2708,17 +2686,23 @@ impl ProcessVariable {
         &self,
         change: impl FnOnce(&mut Snapshot) -> Result<(), E>,
     ) -> Result<(), E> {
-        use crate::server::recgbl::EventMask;
         let value = self.value.write();
         let mut snapshot = self.snapshot_of(value.clone());
-        let alarm = snapshot.alarm.clone();
         change(&mut snapshot)?;
+        let post = self.value_post(&snapshot.alarm);
+        self.store(value, snapshot, post, 0, Contract::Put)?;
+        Ok(())
+    }
+
+    /// What a write of a value with `alarm` posts, in the caller's hold of
+    /// `value`: to the alarm monitors only a changed alarm.
+    fn value_post(&self, alarm: &AlarmInfo) -> crate::server::recgbl::EventMask {
+        use crate::server::recgbl::EventMask;
         let mut post = EventMask::VALUE | EventMask::LOG;
-        if snapshot.alarm != alarm {
+        if self.posted_meta.read().stamp.alarm != *alarm {
             post |= EventMask::ALARM;
         }
-        self.store(value, snapshot, post, Contract::Put)?;
-        Ok(())
+        post
     }
 
     /// Store `snapshot` and post it in one `value` hold, as every write of
@@ -2730,6 +2714,7 @@ impl ProcessVariable {
         mut value: parking_lot::RwLockWriteGuard<'_, EpicsValue>,
         mut snapshot: Snapshot,
         post: crate::server::recgbl::EventMask,
+        origin: u64,
         contract: Contract,
     ) -> DbResult {
         snapshot.value = self.fitted(&value, snapshot.value, contract)?;
@@ -2740,7 +2725,7 @@ impl ProcessVariable {
         if !post.is_empty() {
             self.current.store(true, Ordering::Release);
         }
-        self.deliver(&value, post, snapshot, 0, Posted::Stored);
+        self.deliver(&value, post, snapshot, origin, Posted::Stored);
         Ok(())
     }
 
@@ -2793,9 +2778,9 @@ impl ProcessVariable {
     /// Single delivery owner: emit `snapshot` to every live subscriber
     /// that `takes` it and whose `DBE_*` mask intersects `post`.
     ///
-    /// Every emission path ([`Self::notify_subscribers`] value posts,
-    /// [`Self::post_alarm`], [`Self::set_snapshot_as`] and
-    /// [`Self::post_snapshot`] gateway posts, [`Self::post_property`])
+    /// Every emission path ([`Self::store`]'s value posts,
+    /// [`Self::post_alarm`], [`Self::post_snapshot`] and
+    /// [`Self::post_property`] gateway posts)
     /// routes through here so the mask gate (`caEventMask &
     /// pevent->select`, `dbEvent.c:896-900`), the per-subscriber
     /// channel-filter chain, and the slow-consumer
@@ -2957,21 +2942,6 @@ impl ProcessVariable {
             )?;
         }
         Ok(snapshot)
-    }
-
-    /// Notify all subscribers of a new value, tagged with the writer's
-    /// `origin` (0 = untagged).
-    fn notify_subscribers(&self, value: &EpicsValue, origin: u64) {
-        use crate::server::recgbl::EventMask;
-        let snapshot = Snapshot::new(value.clone(), 0, 0, crate::runtime::time::now_wall());
-        // VALUE|LOG so DBE_LOG (archiver) subscribers receive value events.
-        self.deliver(
-            value,
-            EventMask::VALUE | EventMask::LOG,
-            snapshot,
-            origin,
-            Posted::Stored,
-        );
     }
 
     /// Add an in-process subscriber, attached to an event queue of its own.
@@ -3306,9 +3276,8 @@ fn next_pv_sub_sid() -> u32 {
 /// In-process value-change monitor on a simple [`ProcessVariable`], the
 /// counterpart of the record-side `DbSubscription`.
 ///
-/// The PUT path (`ProcessVariable::set` / `set_snapshot`) calls
-/// `notify_subscribers`, which fans the new value out to every registered
-/// subscriber, so a consumer holding a `PvSubscription` observes every
+/// Every write (`ProcessVariable::set` / `set_snapshot`) fans the new value
+/// out to every registered subscriber, so a consumer holding a `PvSubscription` observes every
 /// later PUT — not just the connect-time snapshot. This mirrors pvxs
 /// `SharedPV::post()` delivering a cloned update to each stored subscriber
 /// (`sharedpv.cpp:417-440`).
@@ -3417,7 +3386,7 @@ impl Drop for PvSubscription {
     /// to do the removal at all, and that predicate answers a question
     /// nobody asked: it is false on every callback-band worker and on every
     /// blocking CA connection thread, so a monitor dropped there kept its
-    /// row for the life of the IOC and every later `notify_subscribers`
+    /// row for the life of the IOC and every later post
     /// paid to build an event for a reader that was gone.
     fn drop(&mut self) {
         self.pv.remove_subscriber(self.reader.id());
@@ -3480,7 +3449,7 @@ mod mask_gate_tests {
     /// A full-snapshot write must persist alarm + timestamp + userTag so
     /// a later `snapshot()` (the GET path) reflects them — not just the
     /// live monitor fan-out. A subsequent value-only `set()` carries no
-    /// explicit metadata and must revert the snapshot to NO_ALARM.
+    /// explicit metadata and must revert the snapshot to NO_ALARM at its time.
     #[epics_macros_rs::epics_test]
     async fn set_snapshot_metadata_persists_then_value_set_clears() {
         let pv = pv();
@@ -3500,7 +3469,7 @@ mod mask_gate_tests {
         assert_eq!(got.user_tag, 9, "userTag persisted to GET");
         assert_eq!(got.timestamp, posted_time, "timestamp persisted to GET");
 
-        // A plain value write reverts to the bare-PV default.
+        // A plain value write has no alarm, and its own time.
         pv.set(EpicsValue::Double(8.0))
             .expect("a value of the PV's type");
         let after = pv.snapshot();

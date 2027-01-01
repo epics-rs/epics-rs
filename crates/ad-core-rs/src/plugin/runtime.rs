@@ -7813,6 +7813,17 @@ mod tests {
         }
     }
 
+    /// Keeps what is queued on the plugin's port waiting until the sender
+    /// goes. A create still gets in: no driver call runs meanwhile.
+    fn hold_queue(handle: &PluginRuntimeHandle) -> std::sync::mpsc::Sender<()> {
+        let (parks, held, release) = Parks::new();
+        let port = handle.port_runtime().port_handle().clone();
+        thread::spawn(move || port.lock_port_blocking(AsynUser::default(), move |_| parks.wait()));
+        held.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the lock of the port");
+        release
+    }
+
     /// A write on a thread of its own.
     struct Put {
         ended: Arc<AtomicBool>,
@@ -7856,9 +7867,11 @@ mod tests {
 
     /// C runs `driverCallback` for the held array inside the write
     /// (NDPluginDriver.cpp:750-762), and with BlockingCallbacks that ends
-    /// with the frame's `callParamCallbacks` (:539).
-    fn a_process_plugin_put_waits_for_the_callbacks<const LENT: bool>(name: &str) {
+    /// with the frame's `callParamCallbacks` (:539). With `behind` the first
+    /// frame's callbacks fire after the binding.
+    fn a_process_plugin_put_waits_for_the_callbacks<const LENT: bool>(name: &str, behind: bool) {
         let handle = runs_per_frame::<LENT>(name, 1, NDArrayOutput::new(), |_| ());
+        let held = behind.then(|| hold_queue(&handle));
         send_array(handle.array_sender(), make_test_array(1));
         let port = handle.port_runtime().port_handle();
         let stamp = port
@@ -7873,11 +7886,17 @@ mod tests {
                     reason: Some(stamp),
                     ..Default::default()
                 },
-                move |_| parks.wait(),
+                // Without `behind` too, the first frame's post may come here.
+                move |iv| {
+                    if matches!(iv.value, ParamValue::Int32(2)) {
+                        parks.wait();
+                    }
+                },
             )
             .unwrap();
         // Goes before the binding, which waits for a running callback.
         let go = release;
+        drop(held);
         let put = Put::process_plugin(&handle);
         let fired = firing.recv_timeout(fact_budget::FACT_BUDGET);
         fired.expect("the frame's callback");
@@ -7890,8 +7909,13 @@ mod tests {
 
     #[test]
     fn a_blocking_process_plugin_put_is_answered_after_its_callbacks() {
-        a_process_plugin_put_waits_for_the_callbacks::<false>("PPDONE");
-        a_process_plugin_put_waits_for_the_callbacks::<true>("PPDONEL");
+        a_process_plugin_put_waits_for_the_callbacks::<false>("PPDONE", false);
+        a_process_plugin_put_waits_for_the_callbacks::<true>("PPDONEL", false);
+    }
+
+    #[test]
+    fn a_process_plugin_put_waits_for_its_own_frames_callbacks() {
+        a_process_plugin_put_waits_for_the_callbacks::<false>("PPBEHIND", true);
     }
 
     /// With callback threads C's write only queues the array.

@@ -273,16 +273,18 @@ pub use crate::config::env::tls_disabled;
 fn ssl_key_log() -> Option<Arc<dyn rustls::KeyLog>> {
     static KEYLOG: OnceLock<Option<Arc<dyn rustls::KeyLog>>> = OnceLock::new();
     KEYLOG
-        .get_or_init(|| match std::env::var_os("SSLKEYLOGFILE") {
-            Some(path) if !path.is_empty() => {
-                epics_libcom_rs::stderr_println!(
-                    "NOTICE: debug logging TLS SECRETS to SSLKEYLOGFILE={}",
-                    path.to_string_lossy()
-                );
-                Some(Arc::new(rustls::KeyLogFile::new()) as Arc<dyn rustls::KeyLog>)
-            }
-            _ => None,
-        })
+        .get_or_init(
+            || match epics_libcom_rs::runtime::env::get("SSLKEYLOGFILE") {
+                Some(path) if !path.is_empty() => {
+                    epics_libcom_rs::stderr_println!(
+                        "NOTICE: debug logging TLS SECRETS to SSLKEYLOGFILE={}",
+                        path.to_string_lossy()
+                    );
+                    Some(Arc::new(rustls::KeyLogFile::new()) as Arc<dyn rustls::KeyLog>)
+                }
+                _ => None,
+            },
+        )
         .clone()
 }
 

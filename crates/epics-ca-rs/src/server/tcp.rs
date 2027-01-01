@@ -2191,11 +2191,7 @@ pub(crate) fn announce_tcp_port(configured: u16, bound: u16) {
     // C `caservertask.c:594`: `epicsEnvSet("RSRV_SERVER_PORT", buf)`,
     // unconditional — the variable always names the port the server ended up
     // on, which is the only reason a startup script can find a `--port 0` IOC.
-    //
-    // SAFETY: C's `epicsEnvSet` is the same process-wide `putenv`, called from
-    // `rsrv_init` during IOC startup. This runs on the same startup path,
-    // before the server has spawned the tasks that read the environment.
-    unsafe { std::env::set_var("RSRV_SERVER_PORT", bound.to_string()) };
+    epics_base_rs::runtime::env::set("RSRV_SERVER_PORT", bound.to_string());
 }
 
 /// Serve CA connections on listeners already bound by
@@ -11752,10 +11748,13 @@ mod multi_nic_listener_tests {
         if own_process::rerun_with_env(&[("RSRV_SERVER_PORT", None::<&str>)]) {
             return;
         }
+        epics_base_rs::runtime::env::hold();
         let bound = bind_tcp_listeners(0).await.expect("listener bound");
+        let port = Some(bound.port().to_string());
+        assert_eq!(std::env::var("RSRV_SERVER_PORT").ok(), port);
         assert_eq!(
-            std::env::var("RSRV_SERVER_PORT").ok(),
-            Some(bound.port().to_string())
+            epics_base_rs::runtime::env::get_lossy("RSRV_SERVER_PORT"),
+            port
         );
     }
 

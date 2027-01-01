@@ -100,9 +100,10 @@ VictoriaMetrics, etc.
 ## Bringing your own stack
 
 When the `observability` feature is **off** (default), `epics-ca-rs`
-only depends on the bare `tracing = "0.1"` and `metrics = "0.23"`
+only depends on the bare `tracing = "0.1"` and `metrics = "0.24"`
 facade crates. You install whichever subscriber/recorder fits your
-infrastructure:
+infrastructure. The recorder must be one for `metrics` 0.24: one for
+another minor version is accepted but sees none of the counters.
 
 ```rust
 // Custom subscriber

@@ -163,7 +163,7 @@ enum Wait {
     /// The `timer` is, which goes off then.
     Timed(Instant),
     /// As well, for the rest of a line that came in a read the run did not
-    /// ask for: its next may be the first to find that rest.
+    /// ask for.
     Unread(Instant),
 }
 
@@ -2561,23 +2561,6 @@ impl Inner {
                 // crossed with parasitic input
                 return self.wind(&state);
             }
-            if let Wait::Unread(due) = state.wait
-                && state.open
-            {
-                state.wait = Wait::Open(Some(due));
-                self.wind(&state);
-                let queue_timeout = Duration::from_millis(state.read_timeout_ms.max(1));
-                // a poll still queued has no end of its own to wait for
-                self.cell().unqueue();
-                drop(state);
-                if self
-                    .queue_request(QueuePriority::High, queue_timeout)
-                    .is_err()
-                {
-                    self.poll_later(&mut self.state.lock());
-                }
-                return;
-            }
             let io_action = state.io_action;
             match io_action {
                 IoAction::ReceiveEvent => {
@@ -2738,22 +2721,18 @@ impl Inner {
         if self.released.load(Ordering::Relaxed) || reads && !accepts {
             return;
         }
-        let mut state = self.state.lock();
+        let state = self.state.lock();
         let early = |last: Instant| asked.saturating_duration_since(last) < state.silence;
         if state.last_input.map_or(!state.polls(), early) {
             return self.ask_later(&state);
         }
-        let line = match (state.io_action, state.wait) {
-            (IoAction::AsyncReadMore, Wait::Unread(due)) => Some(due),
+        match (state.io_action, state.wait) {
             // an answer the run asked for owes no proof
-            (IoAction::AsyncReadMore, Wait::Timed(due)) if accepts => Some(due),
-            // the timer has ended the line
-            (IoAction::AsyncReadMore, Wait::Closed) => None,
-            (IoAction::None | IoAction::AsyncRead | IoAction::ReceiveEvent, _) => None,
+            (IoAction::AsyncReadMore, Wait::Timed(_)) if accepts => {}
+            // the timer goes on beside the read, and may have ended the line
+            (IoAction::AsyncReadMore, Wait::Unread(_) | Wait::Closed) => {}
+            (IoAction::None | IoAction::AsyncRead | IoAction::ReceiveEvent, _) => {}
             _ => return,
-        };
-        if line.is_some() {
-            state.wait = Wait::Open(line); // the timer does not ask beside this
         }
         let (buf_size, open) = (state.input_buffer.capacity(), state.open);
         drop(state);
@@ -2766,13 +2745,6 @@ impl Inner {
             state.finds_nothing(asked);
             true
         };
-        if let Some(due) = line
-            && state.wait == Wait::Open(line)
-        {
-            let ends = state.last_input.is_none() && !state.heard();
-            let wait = if ends { Wait::Timed } else { Wait::Unread };
-            self.start_timer_at(&mut state, due, wait);
-        }
         if answers {
             self.ask_later(&state);
         }

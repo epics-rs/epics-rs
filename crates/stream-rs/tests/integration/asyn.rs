@@ -2919,8 +2919,8 @@ fn input_wanting_more_times_out_behind_a_slow_callback() {
     );
 }
 
-/// Input in time that a busy record has still to take is the rest of the line,
-/// also where the end of the line's time is told first.
+/// Input in time that a busy record has still to take is the rest of the line:
+/// the gate lands it before it tells of the end of the line's time.
 #[test]
 fn input_wanting_more_has_what_waits_for_the_record() {
     if crate::common::ran_in_own_process() {
@@ -2940,13 +2940,6 @@ fn input_wanting_more_has_what_waits_for_the_record() {
     until("no end of the time", || {
         calls.behind.lock().unwrap().as_ref().unwrap().len() > 1
     });
-    let mut kept = calls.kept();
-    for mut end in kept.split_off(1) {
-        while end.run() {}
-    }
-    idle(&handle);
-    while kept[0].run() {}
-    drop(kept);
     calls.go_on();
     assert_eq!(
         reads_then_timeout(&calls),

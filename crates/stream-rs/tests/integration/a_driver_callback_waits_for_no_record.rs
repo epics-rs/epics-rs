@@ -72,7 +72,6 @@ pub(super) const LONG: usize = 96 << 20;
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
-    longest_hold: Arc<Mutex<Duration>>,
     asked: bool,
     base: PortDriverBase,
     called_back: bool,
@@ -441,10 +440,7 @@ impl Dev {
     fn wait_to_go(&self) {
         let go = self.go.lock().unwrap().take();
         if let Some(go) = go {
-            let since = Instant::now();
             let _ = go.recv();
-            let mut longest = self.longest_hold.lock().unwrap();
-            *longest = since.elapsed().max(*longest);
         }
     }
 }
@@ -466,8 +462,6 @@ pub(super) struct Ioc {
     pub(super) db: Arc<PvDatabase>,
     pub(super) port: PortHandle,
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
-    /// How long the driver has waited for `go` at most.
-    pub(super) longest_hold: Arc<Mutex<Duration>>,
     /// When the last read that brought something ended.
     pub(super) gave: Arc<Mutex<Instant>>,
     /// What the last read had.
@@ -535,7 +529,6 @@ pub(super) async fn ioc_on(
     }
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
-    let longest_hold = Arc::new(Mutex::new(Duration::ZERO));
     let gave = Arc::new(Mutex::new(Instant::now()));
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
     let read_at = Arc::new(Mutex::new(Instant::now()));
@@ -546,7 +539,6 @@ pub(super) async fn ioc_on(
     let dev = Dev {
         db: db.clone(),
         go: go.clone(),
-        longest_hold: longest_hold.clone(),
         asked: false,
         base,
         called_back: false,
@@ -600,7 +592,6 @@ pub(super) async fn ioc_on(
         db,
         port,
         go,
-        longest_hold,
         gave,
         read_time,
         read_at,

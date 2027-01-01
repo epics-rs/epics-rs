@@ -10,7 +10,9 @@ use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
+use super::an_init_waits_for_the_next_poll::in_the_pause;
 use super::the_end_of_init_brings_io_intr_back::{RECORDS, input, polls, takes_input};
+use super::the_port_is_looked_at_beside_the_record::{another_reads, busy};
 
 const ASK: &str = r#"
 record(stringin, "ASK") { field(DTYP, "stream") field(INP, "@p.proto ask DEV 0") }
@@ -66,10 +68,11 @@ fn behind_a_whole_line() {
 }
 
 /// The rest of a line whose first half came in `ASK`'s read is in the device
-/// until `REC` reads.
-fn halves(timeouts: &str) {
+/// until `rest` or `REC` reads.
+fn halves(timeouts: &str, rest: fn(&Ioc)) {
     with_ioc(b"\n", timeouts, "POK\\nE10|0|3\\nE11\\n", async |ioc| {
         asked(ioc, "0", "OK");
+        rest(ioc);
         ioc.until("BEFORE", "E1003").await;
         let rec = ["N", "REC", "REC.SEVR"].map(|pv| ioc.get(pv));
         assert_eq!(rec, ["3", "E11", "0"]);
@@ -81,7 +84,12 @@ fn behind_the_half_of_a_line_whose_rest_comes() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("ReadTimeout = 500;");
+    halves("ReadTimeout = 500;", |ioc| {
+        let begun = Instant::now();
+        another_reads(ioc);
+        another_reads(ioc);
+        in_the_pause(begun, Duration::from_millis(500));
+    });
 }
 
 #[test]
@@ -89,15 +97,28 @@ fn behind_the_half_of_a_line_with_an_in_terminator() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("InTerminator = LF; PollPeriod = 3600000; ReadTimeout = 20;");
+    let timeouts = "InTerminator = LF; PollPeriod = 3600000; ReadTimeout = 20;";
+    halves(timeouts, |_| {});
 }
 
+/// No poll comes within `ReadTimeout` and the port is busy: the first half is a
+/// line, as in C, and the next poll has the rest.
 #[test]
 fn behind_the_half_of_a_line_with_the_next_poll_far_away() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    halves("PollPeriod = 3600000; ReadTimeout = 500;");
+    let timeouts = "PollPeriod = 3600000; ReadTimeout = 500;";
+    with_ioc(b"\n", timeouts, "POK\\nE10|03\\nE11\\n", async |ioc| {
+        asked(ioc, "0", "OK");
+        let go = busy(ioc);
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "E10");
+        drop(go);
+        ioc.until("N", "4").await;
+        let rec = ["BEFORE", "REC", "REC.SEVR"].map(|pv| ioc.get(pv));
+        assert_eq!(rec, ["03", "E11", "0"]);
+    });
 }
 
 #[test]

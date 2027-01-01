@@ -631,28 +631,31 @@ const fn default_reservation_budget(target: ThreadMemoryTarget) -> usize {
     }
 }
 
+/// A line for the operator.
+type Notice = (ErrlogSevEnum, String);
+
 /// Parse [`POOL_RESERVATION_ENV`] (`None` = unset ⇒ `default`), with the
 /// default injected so a host test can ask what an embedded process would do
 /// with the same input.
 ///
-/// A value that is not a positive whole number of MiB is ignored, with a record,
+/// A value that is not a positive whole number of MiB is ignored, with a notice,
 /// rather than silently becoming a bound nobody chose.
-fn resolve_reservation_budget(raw: Option<&str>, default: usize) -> usize {
+fn resolve_reservation_budget(raw: Option<&str>, default: usize) -> (usize, Option<Notice>) {
     let Some(raw) = raw else {
-        return default;
+        return (default, None);
     };
     match raw.trim().parse::<usize>() {
-        Ok(mb) if mb > 0 => mb.saturating_mul(1 << 20),
-        _ => {
-            errlog_sev_vprintf(
+        Ok(mb) if mb > 0 => (mb.saturating_mul(1 << 20), None),
+        _ => (
+            default,
+            Some((
                 ErrlogSevEnum::Minor,
-                format_args!(
+                format!(
                     "{POOL_RESERVATION_ENV}={raw:?} is not a positive whole number of MiB; \
-                     keeping the built-in worker-pool reservation budget\n"
+                     keeping the built-in worker-pool reservation budget"
                 ),
-            );
-            default
-        }
+            )),
+        ),
     }
 }
 
@@ -725,7 +728,7 @@ fn target_admits(_bytes: usize) -> Option<TargetAnswer> {
 /// separate functions: the defect being closed here is a budget that kills the
 /// process without a word, and a decision that carries its own announcement can
 /// be asserted by a test without a `tracing` subscriber. A verdict that reaches
-/// [`announce_reservation_budget`] cannot arrive silently by accident — silence
+/// [`process_reservation`] cannot arrive silently by accident — silence
 /// is one named variant, [`BudgetVerdict::Confirmed`], and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BudgetVerdict {
@@ -769,7 +772,7 @@ impl BudgetVerdict {
     /// the target cannot check and nobody configured anything — the built-in
     /// default carries its own measurement (see [`default_reservation_budget`])
     /// and a warning on every boot would be noise.
-    fn notice(self) -> Option<(ErrlogSevEnum, String)> {
+    fn notice(self) -> Option<Notice> {
         match self {
             BudgetVerdict::Confirmed(_) => None,
             BudgetVerdict::Unverifiable {
@@ -874,14 +877,6 @@ fn decide_reservation_budget(
     }
 }
 
-/// Say what the boot-time check concluded, and hand back the budget it adopts.
-fn announce_reservation_budget(verdict: BudgetVerdict) -> usize {
-    if let Some((severity, message)) = verdict.notice() {
-        errlog_sev_vprintf(severity, format_args!("{message}\n"));
-    }
-    verdict.budget()
-}
-
 /// One account of thread memory: a fixed budget and what is held against it.
 ///
 /// A type rather than a pair of free functions so the budget can be *named* at
@@ -963,16 +958,38 @@ impl Reservation {
 /// this workspace is a fixed facility thread created during start-up — so the
 /// boot-time check in [`decide_reservation_budget`] and whatever it has to say
 /// land before the first client, not on the first client.
-static PROCESS_RESERVATION: LazyLock<Reservation> = LazyLock::new(|| {
+///
+/// Its initialiser MUST NOT log or start a thread: a thread's start waits for
+/// this value, errlog's own included. What it has to say waits in `notices`.
+static PROCESS_RESERVATION: LazyLock<ProcessReservation> = LazyLock::new(|| {
     let default = default_reservation_budget(ThreadMemoryTarget::current());
     let raw = env::get(POOL_RESERVATION_ENV).and_then(|v| v.into_string().ok());
-    let requested = resolve_reservation_budget(raw.as_deref(), default);
-    Reservation::new(announce_reservation_budget(decide_reservation_budget(
-        requested,
-        requested != default,
-        target_admits,
-    )))
+    let (requested, ignored) = resolve_reservation_budget(raw.as_deref(), default);
+    let verdict = decide_reservation_budget(requested, requested != default, target_admits);
+    ProcessReservation {
+        account: Reservation::new(verdict.budget()),
+        notices: ignored.into_iter().chain(verdict.notice()).collect(),
+        told: AtomicBool::new(false),
+    }
 });
+
+struct ProcessReservation {
+    account: Reservation,
+    notices: Vec<Notice>,
+    told: AtomicBool,
+}
+
+/// The process's account, for a caller that may log: the first tells the
+/// operator what the boot-time check concluded.
+fn process_reservation() -> &'static Reservation {
+    let process = &*PROCESS_RESERVATION;
+    if !process.told.swap(true, Ordering::Relaxed) {
+        for (severity, message) in &process.notices {
+            errlog_sev_vprintf(*severity, format_args!("{message}\n"));
+        }
+    }
+    &process.account
+}
 
 /// What one thread of `stack` reserves — the whole per-thread formula, in one
 /// place, so a pool worker and a fixed IOC thread cost the account the same.
@@ -1023,15 +1040,22 @@ impl ThreadCharge {
     /// Charge one fixed thread of `stack`. Never refuses — see
     /// `Reservation::charge`.
     pub fn fixed(stack: impl Into<StackSpec>) -> Self {
+        process_reservation();
+        Self::within_an_initialiser(stack)
+    }
+
+    /// [`fixed`](Self::fixed) for a thread that an initialiser starts which
+    /// errlog's own start waits for. It tells nothing: the next `fixed` does.
+    pub(crate) fn within_an_initialiser(stack: impl Into<StackSpec>) -> Self {
         let bytes = thread_reservation_bytes(stack);
-        PROCESS_RESERVATION.charge(bytes);
+        PROCESS_RESERVATION.account.charge(bytes);
         Self { bytes }
     }
 }
 
 impl Drop for ThreadCharge {
     fn drop(&mut self) {
-        PROCESS_RESERVATION.release(self.bytes);
+        PROCESS_RESERVATION.account.release(self.bytes);
     }
 }
 
@@ -1175,7 +1199,7 @@ impl<const N: usize> WorkerPool<N> {
     /// pool owns heap state; a process-lifetime pool is a `LazyLock<WorkerPool>`,
     /// a server-lifetime pool is a field dropped with the server.
     pub fn new(name_prefix: &'static str, roster: [WorkerRole; N], capacity: usize) -> Self {
-        Self::with_reservation(name_prefix, roster, capacity, &PROCESS_RESERVATION)
+        Self::with_reservation(name_prefix, roster, capacity, process_reservation())
     }
 
     /// [`Self::new`] against a named account, so a test can bound a pool by a
@@ -1461,6 +1485,7 @@ impl<const N: usize> Drop for WorkerPool<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::task::MandatoryThread;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -2090,14 +2115,18 @@ mod tests {
         );
 
         let default = default_reservation_budget(ThreadMemoryTarget::Rtems);
-        assert_eq!(resolve_reservation_budget(None, default), default);
-        assert_eq!(resolve_reservation_budget(Some("8"), default), 8 << 20);
-        assert_eq!(resolve_reservation_budget(Some(" 12 "), default), 12 << 20);
+        let resolved = |raw| {
+            let (budget, notice) = resolve_reservation_budget(raw, default);
+            (budget, notice.is_some())
+        };
+        assert_eq!(resolved(None), (default, false));
+        assert_eq!(resolved(Some("8")), (8 << 20, false));
+        assert_eq!(resolved(Some(" 12 ")), (12 << 20, false));
         // A value that is not a budget leaves the default standing rather than
         // becoming a bound nobody chose.
-        assert_eq!(resolve_reservation_budget(Some("0"), default), default);
-        assert_eq!(resolve_reservation_budget(Some("lots"), default), default);
-        assert_eq!(resolve_reservation_budget(Some(""), default), default);
+        assert_eq!(resolved(Some("0")), (default, true));
+        assert_eq!(resolved(Some("lots")), (default, true));
+        assert_eq!(resolved(Some("")), (default, true));
     }
 
     /// The words a stand-in target answers with, so a test can assert that the
@@ -2123,6 +2152,85 @@ mod tests {
         }
     }
 
+    /// What a child process with `value` for its budget is told of it, once it
+    /// has done `first` and ended. `None` in that child.
+    fn told_of_a_budget_of(value: &str, first: impl FnOnce()) -> Option<Vec<String>> {
+        if own_process::is_child() {
+            first();
+            crate::runtime::log::errlog_flush();
+            return None;
+        }
+        let mut child = own_process::Child::of_this_test();
+        child.command().env(POOL_RESERVATION_ENV, value);
+        let mut child = child.spawn();
+        let stderr = child.process().stderr.take().expect("the child's stderr");
+        let (tx, rx) = channel();
+        thread::spawn(move || tx.send(io::read_to_string(stderr)));
+        let stderr = rx
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the child ends")
+            .expect("text");
+        let status = child.wait_with_output().status;
+        assert!(status.success(), "{status}: {stderr}");
+        let told = stderr.lines().filter(|l| l.contains(POOL_RESERVATION_ENV));
+        Some(told.map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn a_process_that_starts_with_a_thread_is_told_of_its_budget_once() {
+        let start = || {
+            MandatoryThread::new("first", ThreadPriority::Low, StackSizeClass::Small)
+                .spawn(|| ())
+                .join()
+                .expect("join")
+        };
+        let Some(told) = told_of_a_budget_of("64", || {
+            start();
+            start();
+        }) else {
+            return;
+        };
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("budget to 64 MiB"), "{told:?}");
+    }
+
+    /// The first thread is errlog's own, started by a thread that waits for
+    /// what it logs.
+    #[test]
+    fn a_process_that_starts_with_a_log_line_is_told_of_its_budget_once() {
+        let Some(told) = told_of_a_budget_of("64", || {
+            crate::runtime::task::set_thread_ok_to_block(true);
+            crate::runtime::log::errlog_printf("a line\n");
+        }) else {
+            return;
+        };
+        assert_eq!(told.len(), 1, "{told:?}");
+    }
+
+    #[test]
+    fn a_process_that_starts_with_a_pool_is_told_that_its_budget_is_no_number() {
+        let Some(told) = told_of_a_budget_of("lots", || drop(WorkerPool::new("p", roster2(), 1)))
+        else {
+            return;
+        };
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("keeping the built-in"), "{told:?}");
+    }
+
+    #[test]
+    fn the_process_budget_is_read_through_env_get() {
+        if own_process::rerun_with_env(&[(POOL_RESERVATION_ENV, None::<&str>)]) {
+            return;
+        }
+        env::hold();
+        // SAFETY: the only other thread is libtest's, waiting for this test.
+        unsafe { own_process::set_in_own_process(POOL_RESERVATION_ENV, "64") };
+        assert_eq!(
+            PROCESS_RESERVATION.account.budget,
+            default_reservation_budget(ThreadMemoryTarget::current())
+        );
+    }
+
     /// # Invariant
     ///
     /// MUST: the adopted reservation budget be one the target answered for, or
@@ -2135,20 +2243,6 @@ mod tests {
     /// keeping the process below the wall.
     ///
     /// One case per boundary of the descent, not per story.
-    #[test]
-    fn the_process_budget_is_read_through_env_get() {
-        if own_process::rerun_with_env(&[(POOL_RESERVATION_ENV, None::<&str>)]) {
-            return;
-        }
-        env::hold();
-        // SAFETY: the only other thread is libtest's, waiting for this test.
-        unsafe { own_process::set_in_own_process(POOL_RESERVATION_ENV, "64") };
-        assert_eq!(
-            PROCESS_RESERVATION.budget,
-            default_reservation_budget(ThreadMemoryTarget::current())
-        );
-    }
-
     #[test]
     fn a_configured_budget_is_confirmed_clamped_or_declared_unverifiable() {
         // Host: no wall, and `usize::MAX` is not a size anyone can ask about,
@@ -2379,18 +2473,18 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let before = PROCESS_RESERVATION.held();
+        let before = PROCESS_RESERVATION.account.held();
         let expect = thread_reservation_bytes(StackSizeClass::Small);
         {
             let _charge = ThreadCharge::fixed(StackSizeClass::Small);
             assert_eq!(
-                PROCESS_RESERVATION.held(),
+                PROCESS_RESERVATION.account.held(),
                 before + expect,
                 "a fixed thread must appear in the account the pool divides"
             );
         }
         assert_eq!(
-            PROCESS_RESERVATION.held(),
+            PROCESS_RESERVATION.account.held(),
             before,
             "the charge is released by the guard's `Drop`, not by a caller"
         );
@@ -2409,7 +2503,7 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let before = PROCESS_RESERVATION.held();
+        let before = PROCESS_RESERVATION.account.held();
         let expect = thread_reservation_bytes(StackSizeClass::Small);
         let (release, wait) = channel::<()>();
         let (started, running) = channel::<()>();
@@ -2427,7 +2521,7 @@ mod tests {
 
         running.recv().expect("the thread starts");
         assert_eq!(
-            PROCESS_RESERVATION.held(),
+            PROCESS_RESERVATION.account.held(),
             before + expect,
             "the account must hold the stack while the thread runs"
         );
@@ -2435,7 +2529,7 @@ mod tests {
         drop(release);
         handle.join().expect("the thread ends cleanly");
         assert_eq!(
-            PROCESS_RESERVATION.held(),
+            PROCESS_RESERVATION.account.held(),
             before,
             "and must be back where it started once the thread is gone"
         );
@@ -2450,14 +2544,14 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let before = PROCESS_RESERVATION.held();
+        let before = PROCESS_RESERVATION.account.held();
         let spec = StackSpec::Bytes(500_000);
         let expect = thread_reservation_bytes(spec);
         assert_ne!(expect, thread_reservation_bytes(StackSizeClass::Small));
         let (tx, rx) = channel();
         MandatoryThread::new("charged-sized", ThreadPriority::Low, StackSizeClass::Small)
             .try_spawn_sized(spec, move || {
-                let _ = tx.send(PROCESS_RESERVATION.held());
+                let _ = tx.send(PROCESS_RESERVATION.account.held());
             })
             .expect("the host can create one thread")
             .join()
@@ -2467,6 +2561,6 @@ mod tests {
             before + expect,
             "a Bytes spawn charges its bytes"
         );
-        assert_eq!(PROCESS_RESERVATION.held(), before);
+        assert_eq!(PROCESS_RESERVATION.account.held(), before);
     }
 }

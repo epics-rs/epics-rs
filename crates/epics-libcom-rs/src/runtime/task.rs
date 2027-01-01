@@ -3654,7 +3654,8 @@ fn probe_fifo_range() -> RtRange {
     // probe stack of its making would become some later thread's stack. A
     // caller-supplied stack is never cached.
     let bytes = StackSizeClass::Small.bytes();
-    let charge = crate::runtime::worker_pool::ThreadCharge::fixed(StackSizeClass::Small);
+    let charge =
+        crate::runtime::worker_pool::ThreadCharge::within_an_initialiser(StackSizeClass::Small);
     // SAFETY: an anonymous private mapping with no fixed address.
     let stack = unsafe {
         libc::mmap(

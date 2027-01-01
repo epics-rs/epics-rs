@@ -2224,9 +2224,13 @@ impl Errlog {
 
 /// C `errlogFlush` (`errlog.c:614-622`): wait until the worker has handled
 /// every message logged so far. A console that takes no output is not waited
-/// for: the messages stay queued.
+/// for: the messages stay queued. Nor is the worker by the thread that is just
+/// starting it.
 pub fn errlog_flush() {
-    errlog_pvt().flush(None);
+    let errlog = errlog_pvt();
+    if errlog.started.is_completed() {
+        errlog.flush(None);
+    }
 }
 
 /// [`errlog_add_listener_bytes`] for a listener that wants text: a byte that

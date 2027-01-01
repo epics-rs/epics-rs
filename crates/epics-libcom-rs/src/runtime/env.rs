@@ -265,6 +265,10 @@ static HELD: RwLock<Option<HashMap<OsString, OsString>>> = RwLock::new(None);
 /// `std::env`'s lock covers only Rust's own calls. Call it where that code
 /// cannot run meanwhile (Python: with the GIL held), before starting what
 /// reads the environment. What that code sets later is not seen.
+///
+/// libc's own reads stay as they are, above all the account lookup for each
+/// connection of a PVA server: such code best sets its names before the first
+/// server or client.
 pub fn hold() {
     let mut held = HELD.write();
     let mut copy = HashMap::new();
@@ -273,6 +277,21 @@ pub fn hold() {
         copy.entry(copy_key(&name).into_owned()).or_insert(value);
     }
     *held = Some(copy);
+    drop(held);
+    read_for_name_lookups();
+}
+
+/// glibc reads `RES_OPTIONS` and others at a process's first name lookup,
+/// else on a thread of this port. No DNS query can carry a label of 64 bytes,
+/// so this lookup asks nobody, and fails.
+fn read_for_name_lookups() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = std::net::ToSocketAddrs::to_socket_addrs(&("x".repeat(64) + ".", 0));
+        });
+    }
 }
 
 /// Windows finds a variable whatever the case of its name.

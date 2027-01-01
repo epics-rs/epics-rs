@@ -1608,9 +1608,7 @@ fn keep_in_dns(
     attempted: tokio::sync::oneshot::Sender<()>,
     ended: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = epics_base_rs::runtime::task::current_thread_runtime()?;
     runtime.block_on(async {
         let updater = crate::discovery::DnsUpdater::start(reg, attempted)?;
         let _ = ended.await;

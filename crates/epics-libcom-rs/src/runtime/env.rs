@@ -277,8 +277,12 @@ pub fn hold() {
         copy.entry(copy_key(&name).into_owned()).or_insert(value);
     }
     *held = Some(copy);
-    drop(held);
+    // Under the lock, which keeps `set` out of libc meanwhile; so nothing
+    // here may call `get`.
+    #[cfg(tokio_backend)]
+    std::sync::LazyLock::force(&super::task::RUNTIME_BUILDERS);
     read_for_name_lookups();
+    drop(held);
 }
 
 /// glibc reads `RES_OPTIONS` and others at a process's first name lookup,
@@ -1123,6 +1127,34 @@ mod tests {
         hold();
         assert_eq!(get_lossy(p), some("later"));
         assert_eq!(get_lossy(LATER), some("after"));
+    }
+
+    /// No walk of the environment survives the array this leaves in its
+    /// place.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_held_environment_leaves_the_libraries_nothing_to_read() {
+        unsafe extern "C" {
+            static mut environ: *const *const libc::c_char;
+        }
+        if own_process::rerun_with_env(&[(SCRATCH.name(), Some("v"))]) {
+            return;
+        }
+        hold();
+        // SAFETY: as in the test above; a walk faults, which is the test.
+        let whole = unsafe { environ };
+        // SAFETY: as above.
+        unsafe { environ = std::ptr::dangling() };
+        assert_eq!(get_lossy(SCRATCH.name()).as_deref(), Some("v"));
+        #[cfg(tokio_backend)]
+        {
+            super::super::task::current_thread_runtime().unwrap();
+            super::super::task::own_runtime().unwrap();
+        }
+        let found = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0));
+        // SAFETY: as above.
+        unsafe { environ = whole };
+        assert!(found.is_ok());
     }
 
     /// `setenv` moves the table under a `getenv`: without the `hold`, glibc

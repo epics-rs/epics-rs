@@ -1530,9 +1530,7 @@ impl SearchResponder {
             epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
             None,
         );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = epics_base_rs::runtime::task::current_thread_runtime()?;
         for used in [socket, &self.reply] {
             used.set_nonblocking(true)?;
         }

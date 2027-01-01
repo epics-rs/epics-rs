@@ -442,10 +442,8 @@ fn spawn_repeater() {
                 epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
                 None,
             );
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("repeater runtime");
+            let rt =
+                epics_base_rs::runtime::task::current_thread_runtime().expect("repeater runtime");
             let _ = rt.block_on(run_repeater());
         },
     );

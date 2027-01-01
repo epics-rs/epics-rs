@@ -4,27 +4,32 @@
 //! makes the calls. That code may itself wait for the caller, a record under
 //! the lock the code is after.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use asyn_rs::error::{AsynError, AsynResult};
-use asyn_rs::param::ParamType;
+use asyn_rs::interrupt::InterruptFilter;
+use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::{
     DrvUserInfo, DrvUserRequest, InterfaceMask, LeftFinish, PortDriver, PortDriverBase, PortFlags,
 };
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::{CellBody, PortCalls, RequestCell, RequestOp, Unrun};
+use asyn_rs::request::{AnswerHold, CellBody, PortCalls, RequestCell, RequestOp, Unrun};
 use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use fact_budget::FACT_BUDGET;
 
 /// A write to it leaves its work to do without the port.
 const PUT: usize = 0;
 const VAL: usize = 1;
+/// A write to it keeps its answer until the test drops it.
+const KEEP: usize = 2;
 
 struct Device {
     base: PortDriverBase,
     own: Arc<OnceLock<PortHandle>>,
+    keeps: Sender<AnswerHold>,
 }
 
 impl PortDriver for Device {
@@ -44,6 +49,10 @@ impl PortDriver for Device {
                 return Ok(());
             }
             return work()(self);
+        }
+        if user.reason == KEEP {
+            self.keeps.send(self.base.hold_answer()).unwrap();
+            return Ok(());
         }
         self.base.write_int32_param(user, value)
     }
@@ -70,6 +79,7 @@ impl PortDriver for Device {
 struct Port {
     handle: PortHandle,
     runtime: PortRuntimeHandle,
+    kept: Receiver<AnswerHold>,
 }
 
 fn port(name: &str, flags: PortFlags) -> Port {
@@ -82,18 +92,27 @@ fn port(name: &str, flags: PortFlags) -> Port {
     );
     assert_eq!(base.create_param("PUT", ParamType::Int32).unwrap(), PUT);
     assert_eq!(base.create_param("VAL", ParamType::Int32).unwrap(), VAL);
+    assert_eq!(base.create_param("KEEP", ParamType::Int32).unwrap(), KEEP);
     base.set_int32_param(VAL, 0, 0).unwrap();
     base.run_off_port(&[PUT]);
+    // Callbacks fire, as after iocInit.
+    base.own_interrupts(InterruptGate::opened());
     let own = Arc::new(OnceLock::new());
+    let (keeps, kept) = channel();
     let device = Device {
         base,
         own: Arc::clone(&own),
+        keeps,
     };
     let (runtime, _thread) =
         create_port_runtime_unclaimed(device, RuntimeConfig::default()).unwrap();
     let handle = runtime.port_handle().clone();
     assert!(own.set(handle.clone()).is_ok());
-    Port { handle, runtime }
+    Port {
+        handle,
+        runtime,
+        kept,
+    }
 }
 
 fn blocking(name: &str) -> Port {
@@ -366,6 +385,50 @@ fn a_creator_leaves_a_writes_work_to_it() {
             })
         });
         assert_eq!(read_back, [7, 8], "for reason {reason}");
+    }
+}
+
+/// An answer kept for work another thread still does stays the write's, past a
+/// creator: it goes out once that work, here VAL's callbacks, is done.
+#[test]
+fn a_creator_leaves_a_writes_kept_answer_to_it() {
+    let port = blocking("CREATEKEPT");
+    let (tx, fired) = channel();
+    let of_val = InterruptFilter {
+        reason: Some(VAL),
+        ..InterruptFilter::default()
+    };
+    let _listens = port
+        .handle
+        .interrupts()
+        .register_sync_callback(of_val, move |heard| drop(tx.send(heard.value.clone())))
+        .unwrap();
+    // On the port's own thread, and on a helper's.
+    for (reason, value) in [(VAL, 7), (PUT, 8)] {
+        let handle = port.handle.clone();
+        let (_cell, ended) = port.queue(
+            AsynUser::new(reason),
+            move |port| {
+                write(port, KEEP, value).unwrap();
+                answer(&create(&handle, "AFTER", 0)).unwrap();
+            },
+            |why| panic!("the request did not run: {why:?}"),
+        );
+        let kept = answer(&port.kept);
+        // It has the port after the whole request, creator included.
+        port.handle.write_int32_blocking(VAL, 0, value).unwrap();
+        let heard = fired.try_recv();
+        assert!(
+            matches!(heard, Ok(ParamValue::Int32(v)) if v == value),
+            "{heard:?}"
+        );
+        let early = ended.try_recv();
+        assert_eq!(early, Err(TryRecvError::Empty), "for reason {reason}");
+        drop(kept);
+        answer(&ended);
+        port.handle.read_int32_blocking(VAL, 0).unwrap();
+        let again = ended.try_recv();
+        assert_eq!(again, Err(TryRecvError::Empty), "for reason {reason}");
     }
 }
 

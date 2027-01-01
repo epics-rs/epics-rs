@@ -1568,10 +1568,10 @@ struct ShadowMetadata {
     precision_seeded: bool,
 }
 
-/// Alarm, time and user tag of a bare PV's last write, or of its creation
-/// before the first: made once with the value, never by a read, as pvxs
-/// mailbox `SharedPV::post()` assigns the *whole* posted value to the current
-/// one (`sharedpv.cpp:417-432`).
+/// Alarm, time and user tag of a bare PV's last write or
+/// [`ProcessVariable::post_alarm`], or of its creation before the first: made
+/// then, never by a read, as pvxs mailbox `SharedPV::post()` assigns the
+/// *whole* posted value to the current one (`sharedpv.cpp:417-432`).
 struct Stamp {
     alarm: AlarmInfo,
     timestamp: WallTime,
@@ -1951,7 +1951,7 @@ impl ProcessVariable {
     /// The metadata stays good.
     pub fn outdate(&self) {
         let _value = self.value.write();
-        self.end_read_ahead();
+        self.posted_meta.write().read_ahead = None;
         self.current.store(false, Ordering::Release);
     }
 
@@ -2360,11 +2360,6 @@ impl ProcessVariable {
         Ok(read)
     }
 
-    /// In a hold of `value`, by a loss of the source.
-    fn end_read_ahead(&self) {
-        self.posted_meta.write().read_ahead = None;
-    }
-
     /// Build a Snapshot for this bare PV.
     ///
     /// The value with the alarm, time and user tag of the write that stored
@@ -2719,14 +2714,25 @@ impl ProcessVariable {
     ) -> DbResult {
         snapshot.value = self.fitted(&value, snapshot.value, contract)?;
         *value = snapshot.value.clone();
-        // Persist the posted alarm/time/userTag so a later GET reflects
-        // the full posted value, not just the live monitor fan-out.
-        *self.posted_meta.write() = PostedMeta::of(&snapshot);
         if !post.is_empty() {
             self.current.store(true, Ordering::Release);
         }
-        self.deliver(&value, post, snapshot, origin, Posted::Stored);
+        self.stamp_and_post(&value, snapshot, post, origin);
         Ok(())
+    }
+
+    /// Make the alarm, time and user tag of `snapshot`, whose value is the one
+    /// in `held`, the PV's own and post them: what a monitor is told is what a
+    /// read after it gives.
+    fn stamp_and_post(
+        &self,
+        held: &parking_lot::RwLockWriteGuard<'_, EpicsValue>,
+        snapshot: Snapshot,
+        post: crate::server::recgbl::EventMask,
+        origin: u64,
+    ) {
+        *self.posted_meta.write() = PostedMeta::of(&snapshot);
+        self.deliver(held, post, snapshot, origin, Posted::Stored);
     }
 
     /// Post `snapshot` to the monitors that select `post`, leaving the
@@ -2854,28 +2860,21 @@ impl ProcessVariable {
         }
     }
 
-    /// Push a fresh monitor event holding the current value but with
-    /// the supplied alarm severity/status. Used by the PVA / CA
-    /// gateway adapter to surface upstream-disconnect to downstream
-    /// monitor subscribers without dropping the simple PV (which
-    /// would force every downstream client into ECA_DISCONN +
-    /// reconnect storms when the upstream is just briefly
-    /// unreachable). Mirrors gatePvData::death's "alarm-post"
-    /// alternative discussed in the C++ ca-gateway audit.
+    /// Give the stored value the alarm `severity` and `status` and the time
+    /// now, and post it to the alarm and log monitors: a source's trouble,
+    /// told without ending the clients' channels. The next write ends it. It
+    /// is no value of the source, so it ends no [`Self::pending`] or
+    /// [`Self::outdate`].
     pub fn post_alarm(&self, severity: u16, status: u16) {
         use crate::server::recgbl::EventMask;
-        let value = self.value.read();
-        self.end_read_ahead();
+        let value = self.value.write();
         let now = crate::runtime::time::now_wall();
-        let snapshot = Snapshot::new(value.clone(), status, severity, now);
-        // ALARM|LOG so DBE_LOG (archiver) subscribers receive alarm events.
-        self.deliver(
-            &value,
-            EventMask::ALARM | EventMask::LOG,
-            snapshot,
-            0,
-            Posted::Stored,
-        );
+        let mut snapshot = Snapshot::new(value.clone(), status, severity, now);
+        {
+            let before = &self.posted_meta.read().stamp.alarm;
+            (snapshot.alarm.ackt, snapshot.alarm.acks) = (before.ackt, before.acks);
+        }
+        self.stamp_and_post(&value, snapshot, EventMask::ALARM | EventMask::LOG, 0);
     }
 
     /// Post a `DBE_PROPERTY` monitor event carrying the decoded upstream

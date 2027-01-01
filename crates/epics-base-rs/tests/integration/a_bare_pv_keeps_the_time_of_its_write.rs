@@ -161,6 +161,49 @@ fn a_set_that_clears_an_alarm_tells_the_alarm_monitors() {
     assert!(alarms.try_recv().is_err(), "no alarm changed");
 }
 
+/// The alarm a PV's open monitors are told of is the one a GET and a monitor
+/// opened after it read, at its time.
+#[test]
+fn an_alarm_posted_alone_is_read_after_it() {
+    let (db, pv) = db_and_pv();
+    let mut alarms = monitor(&pv, EventMask::ALARM);
+    let mut values = monitor(&pv, EventMask::VALUE);
+    let mut acked = Snapshot::new(EpicsValue::Double(1.0), 3, 1, passed());
+    (acked.alarm.ackt, acked.alarm.acks) = (Some(1), Some(2));
+    acked.alarm.amsg = "old".into();
+    pv.set_snapshot(acked).expect("the alarm before");
+    for reader in [&mut alarms, &mut values] {
+        assert_eq!(reader.try_recv().expect("the write's event").sevr(), 1);
+    }
+    passed();
+    db.post_alarm(PV, 3, 9).expect("a bare PV");
+    let event = alarms.try_recv().expect("the alarm's event");
+    assert!(values.try_recv().is_err(), "no value changed");
+    assert_eq!((event.sevr(), event.stat()), (3, 9));
+    for read in views(&pv) {
+        assert_eq!(read.value, EpicsValue::Double(1.0));
+        assert_eq!((read.alarm.severity, read.alarm.status), (3, 9));
+        assert_eq!((read.alarm.ackt, read.alarm.acks), (Some(1), Some(2)));
+        assert_eq!((read.alarm.amsg.as_str(), read.user_tag), ("", 0));
+        assert_eq!(read.timestamp, event.time());
+    }
+    pv.set(EpicsValue::Double(2.0)).expect("set");
+    assert_eq!(alarms.try_recv().expect("the alarm's end").sevr(), 0);
+}
+
+/// An alarm is no value of the source: what waits for one still does.
+#[test]
+fn an_alarm_makes_no_pv_current() {
+    let outdated = ProcessVariable::new(PV, EpicsValue::Double(1.0));
+    outdated.outdate();
+    let pending = ProcessVariable::new(PV, EpicsValue::Double(1.0)).pending();
+    for pv in [outdated, pending] {
+        pv.post_alarm(3, 9);
+        assert!(!pv.is_current());
+        assert!(pv.read_snapshot_local().is_none());
+    }
+}
+
 /// Reads beside 1,000 writes: no value has two times, and the times follow
 /// the order of the writes.
 #[test]

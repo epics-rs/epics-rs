@@ -681,7 +681,7 @@ pub enum WatermarkKind {
     Pause,
     /// The op's window refilled above `high`: it no longer needs a pause.
     Resume,
-    /// The op's subscriber task ended (DESTROY / disconnect / completion):
+    /// The op has ended (DESTROY / disconnect / completion):
     /// withdraw its vote entirely so a torn-down op cannot strand the
     /// shared upstream paused for its co-subscribers. Terminal — not
     /// ordered by `seq`.
@@ -2035,8 +2035,8 @@ pub trait ChannelSource: Send + Sync + 'static {
 
     /// A downstream monitor op of `name` crossed a pipeline-window
     /// watermark (`ev.kind`: [`WatermarkKind::Pause`] on the LOW edge,
-    /// [`WatermarkKind::Resume`] on the HIGH edge) or its subscriber task
-    /// ended ([`WatermarkKind::Withdraw`]). Default no-op;
+    /// [`WatermarkKind::Resume`] on the HIGH edge) or ended
+    /// ([`WatermarkKind::Withdraw`]). Default no-op;
     /// [`crate::server_native::shared_pv::SharedSource`] overrides to fire
     /// its per-PV `on_high_mark`/`on_low_mark` callbacks. Mirrors pvxs
     /// `MonitorControlOp::onHighMark`/`onLowMark`, plus a teardown signal
@@ -2046,11 +2046,13 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// gateway routes per-credential upstreams into separate caches, so it
     /// must scope the resulting upstream resume/pause to the layer this
     /// subscription's upstream lives in rather than every layer.
-    /// `ev.op_id` + `ev.seq` let a fanout gateway reference-count pause
-    /// votes across the N downstream ops sharing one upstream entry (pause
-    /// only when every live op wants pause; a `Withdraw` removes a
-    /// torn-down op's vote) and order each op's transitions correctly even
-    /// though its LOW and HIGH fire from different tasks.
+    /// `ev.op_id` lets a fanout gateway reference-count pause votes across
+    /// the N downstream ops sharing one upstream entry (pause only when every
+    /// live op wants pause; a `Withdraw` removes a torn-down op's vote).
+    ///
+    /// Everything of one op is told one after the other, each call waiting for
+    /// the one before it: its marks between `notify_monitor_start(true)` and
+    /// its end, a `Withdraw` last.
     fn notify_watermark(&self, name: &[u8], ctx: &ChannelContext, ev: WatermarkEvent) {
         let _ = (name, ctx, ev);
     }

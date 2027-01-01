@@ -87,6 +87,10 @@ impl PutPolicy {
 /// serves all clients, as by default on unix without tokio, they wait for
 /// each handler; `EPICS_PVA_RS_DRIVER=blocking` gives each client threads of
 /// its own there.
+///
+/// What a program hears of one client it hears one after the other. A handler
+/// that never returns is the last it hears of that client, whose monitors then
+/// never stop and whose PVs never lose it, also when it has disconnected.
 pub type OnRpcFn =
     Arc<dyn Fn(&SharedPV, FieldDesc, PvField) -> Result<RpcReply, String> + Send + Sync>;
 
@@ -119,8 +123,8 @@ pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 /// one, and both levels are held below the monitor's `ackAny`. A monitor
 /// without `record._options.pipeline` has no window and fires neither.
 ///
-/// Without tokio the low mark's callback runs where all clients' updates are
-/// sent, and holds them until it returns.
+/// Each holds its client while it runs, as an [`OnRpcFn`] does; updates are
+/// still sent to it then, up to its window.
 ///
 /// Mirrors pvxs `MonitorControlOp::onHighMark` / `onLowMark` (`source.h`
 /// `setWatermarks`), for any monitor of the PV:

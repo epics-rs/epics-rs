@@ -63,7 +63,8 @@ use super::search_engine::{Transport, Transports};
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, OwedPut,
-    PutStarted, ReadJudge, RightsChanges, SourceRead, SubscriptionSeed,
+    PutStarted, ReadJudge, RightsChanges, SourceRead, SubscriptionSeed, WatermarkEvent,
+    WatermarkKind,
 };
 use super::update_queue::{QueueBudget, ReplyMarks, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
@@ -285,10 +286,9 @@ fn ack_at_from(
 
 /// pvxs `servermon.cpp:332-333` — the pipeline ACK threshold `ack_at`
 /// caps the source-provided monitor watermarks at `ack_at - 1`. The
-/// single owner of this clamp: both the LOW crossing (subscriber loop)
-/// and the HIGH crossing (ACK dispatch) read the level it produces, so
-/// `ackAny` is honored identically on both. Levels are returned
-/// unchanged for a non-pipelined monitor (`ack_at` `None`).
+/// single owner of this clamp: the LOW and the HIGH crossing both read the
+/// level it produces, so `ackAny` is honored identically on both. Levels are
+/// returned unchanged for a non-pipelined monitor (`ack_at` `None`).
 fn clamp_watermarks(levels: Option<(usize, usize)>, ack_at: Option<u32>) -> Option<(usize, usize)> {
     match (levels, ack_at) {
         (Some((low, high)), Some(a)) => {
@@ -1427,7 +1427,7 @@ async fn answer_intro_waiters(
     tx: &SrvTx,
     mut enc: ReplyEncoding<'_>,
     out_order: &Arc<std::sync::atomic::AtomicBool>,
-    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorSignal>,
     park: &ParkCtx<'_>,
 ) -> PvaResult<()> {
     let IntroReady { sid, wait, desc } = ready;
@@ -1548,12 +1548,22 @@ fn finish_exec_data_task(ch: &mut ChannelMut<'_>, ioid: u32, subcmd: u8, run: Ex
 /// aborted task whose future is dropped only after its ioid was already
 /// removed and re-INIT'd — cannot evict the *fresh* op that reused the
 /// ioid. The owner removes only when the live op's id still matches
-/// ([`apply_monitor_finish`]).
+/// ([`apply_monitor_signal`]).
 #[derive(Debug, Clone, Copy)]
-struct MonitorFinished {
+struct MonitorId {
     sid: u32,
     ioid: u32,
     op_id: u64,
+}
+
+/// What a MONITOR subscriber leaves to the read loop, in the order it came to
+/// it. The subscriber never waits for the loop, which may be in a program's
+/// callback.
+#[derive(Debug, Clone, Copy)]
+enum MonitorSignal {
+    /// It took the window to the low mark.
+    LowMark(MonitorId),
+    Finished(MonitorId),
 }
 
 /// Reports the end of a MONITOR op to the read loop as it drops, once what the
@@ -1563,28 +1573,43 @@ struct MonitorFinished {
 /// the IOID finds the op gone (`servermon.cpp:149` ahead of `:185`).
 #[derive(Debug)]
 struct MonitorFinishGuard {
-    tx: mpsc::UnboundedSender<MonitorFinished>,
-    fin: MonitorFinished,
+    tx: mpsc::UnboundedSender<MonitorSignal>,
+    fin: MonitorId,
 }
 
 impl Drop for MonitorFinishGuard {
     fn drop(&mut self) {
-        let _ = self.tx.send(self.fin);
+        let _ = self.tx.send(MonitorSignal::Finished(self.fin));
     }
 }
 
-/// read-loop owner side of a MONITOR subscriber's terminal
-/// signal. Mirrors [`handle_destroy_request`]'s removal — dropping the
-/// `OpState` drops `monitor_start_ctl` (terminal
+/// read-loop owner side of a MONITOR subscriber's signals. A low mark is told
+/// to the source. The terminal one mirrors [`handle_destroy_request`]'s
+/// removal — dropping the `OpState` drops `monitor_start_ctl` (terminal
 /// `notify_monitor_start(false)`) and `monitor_end` (subscriber end,
-/// already a no-op for a task that ended on its own) — but gated on the
-/// op-instance id so a stale signal cannot evict a re-INIT'd op that
-/// reused the ioid (the ABA guard described on [`MonitorFinished`]).
-fn apply_monitor_finish(channels: &mut ChannelTable, fin: MonitorFinished) {
-    if let Some(mut ch) = channels.get_mut(&fin.sid)
-        && ch.ops().get(&fin.ioid).map(|op| op.monitor_op_id) == Some(fin.op_id)
-    {
-        ch.remove_op(fin.ioid);
+/// already a no-op for a task that ended on its own). Both are gated on the
+/// op-instance id so a stale signal cannot reach a re-INIT'd op that
+/// reused the ioid (the ABA guard described on [`MonitorId`]).
+fn apply_monitor_signal(channels: &mut ChannelTable, signal: MonitorSignal) {
+    let (MonitorSignal::LowMark(id) | MonitorSignal::Finished(id)) = signal;
+    let Some(mut ch) = channels.get_mut(&id.sid) else {
+        return;
+    };
+    let Some(op) = ch.ops().get(&id.ioid) else {
+        return;
+    };
+    if op.monitor_op_id != id.op_id {
+        return;
+    }
+    match signal {
+        MonitorSignal::LowMark(_) => {
+            if let Some(ctl) = &op.monitor_start_ctl {
+                ctl.tell_low();
+            }
+        }
+        MonitorSignal::Finished(_) => {
+            ch.remove_op(id.ioid);
+        }
     }
 }
 
@@ -1625,7 +1650,7 @@ fn begin_exec(ch: &mut ChannelState, ioid: u32, replies: &ReplyLine) -> Option<u
 }
 
 /// terminal signal a spawned data-phase task sends to its read-loop
-/// owner when the task ends (mirrors [`MonitorFinished`] for the
+/// owner when the task ends (mirrors [`MonitorSignal::Finished`] for the
 /// non-monitor lifecycle). The spawned task owns no handle to `channels`, so
 /// it cannot return its own op to `Idle` when its response is sent; it
 /// reports its identity here and the read-loop owner — the single actor that
@@ -1713,7 +1738,7 @@ impl ExecFinishGuard {
     /// Here the body travels on the writer mpsc while the transition travels
     /// on `exec_fin_tx`, so the same order has to be built rather than
     /// inherited: queue the transition first, and let the read loop apply it
-    /// before it dispatches the client's next frame ([`FinishedOps`]).
+    /// before it dispatches the client's next frame ([`OpSignals`]).
     ///
     /// The reservation is what makes that safe to do from a *spawned* task.
     /// [`poll_inline_or_spawn`] promotes this body to a task the moment any
@@ -3748,42 +3773,15 @@ struct OpState {
     /// many events before pausing until the client sends a
     /// MONITOR_ACK (subcmd 0x80) refilling the window. `None` when
     /// pipeline=false (no flow control on this op). Shared with the
-    /// spawned subscriber via `Arc<AtomicU32>` so ACK messages can
-    /// refill from the per-conn dispatch path.
-    monitor_window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    /// Per-PV pipeline-window watermark levels
-    /// `(low, high)` for this monitor op (from
-    /// [`crate::server_native::ChannelSource::monitor_watermarks`]), or
-    /// `None` when the source exposes none. Captured at INIT so both the
-    /// subscriber loop (LOW, on DATA drain) and the per-connection ACK
-    /// dispatch (HIGH, on credit refill) read the same levels.
-    monitor_wm: Option<(usize, usize)>,
-    /// The side of `monitor_wm` the window is on, shared between the
-    /// subscriber loop and the ACK dispatch so the HIGH (resume) and LOW
-    /// (pause) watermark callbacks fire once per crossing. Starts above high:
-    /// the window begins full.
-    ///
-    /// HIGH MUST fire from the ACK path. A gateway source
-    /// pauses its single upstream monitor on LOW; while paused no further
-    /// events arrive, so firing HIGH from the event loop (the pre-FR-11
-    /// behaviour) could never re-fire — the upstream would stay paused
-    /// forever. pvxs fires `onHighMark` from the ACK handler
-    /// (`servermon.cpp:653-666`).
-    ///
-    /// the value is also threaded to the source's
-    /// `notify_watermark` as an ordering token so a gateway applying
-    /// pause/resume out of process can discard a re-ordered command —
-    /// closing a residual race where a resume could be lost behind a
-    /// stale pause across the two firing tasks.
-    monitor_wm_side: Arc<WatermarkSide>,
+    /// spawned subscriber so ACK messages can refill from the per-conn
+    /// dispatch path.
+    monitor_window: Option<Arc<MonitorWindow>>,
     /// process-unique id for THIS monitor
     /// op, minted once at INIT via [`next_op_id`]. A fanout gateway shares
     /// one upstream monitor across N downstream ops of the same
     /// PV+credential; it reference-counts their pause votes keyed on this
     /// id so a fast co-subscriber's crossings cannot shadow a slow one's
-    /// pause, and a torn-down op's vote is withdrawn by id. Read by BOTH
-    /// the ACK-dispatch HIGH and the subscriber-loop LOW so both votes
-    /// carry the same op identity.
+    /// pause, and a torn-down op's vote is withdrawn by id.
     monitor_op_id: u64,
     /// Server-side filter chain decoded from
     /// `record._options._filter` (a JSON string carrying the same
@@ -3854,17 +3852,22 @@ impl OpState {
     /// A MONITOR ACK's `count` added to the pipeline window, which gives the
     /// subscriber its reply due again when the window was spent.
     fn refill_window(&self, count: u32) {
-        use std::sync::atomic::Ordering;
         let Some(w) = &self.monitor_window else {
             return;
         };
-        let before = w.update(Ordering::SeqCst, Ordering::Relaxed, |cur| {
-            cur.saturating_add(count)
-        });
-        if before == 0
-            && let Some(ctl) = &self.monitor_start_ctl
-        {
+        let marks = self
+            .monitor_start_ctl
+            .as_ref()
+            .and_then(|ctl| ctl.marks.as_ref());
+        let refilled = w.refill(count, marks.map(|marks| marks.high));
+        let Some(ctl) = &self.monitor_start_ctl else {
+            return;
+        };
+        if refilled.was_spent {
             ctl.end.turn.apply(TurnInput::Refill);
+        }
+        if refilled.crossed_high {
+            ctl.tell_high();
         }
     }
 
@@ -3923,87 +3926,59 @@ impl std::fmt::Debug for OpPutSink {
     }
 }
 
-/// Which side of its watermarks a monitor op's window is on, as its source was
-/// told ([`Self::settle`]).
+/// A pipelined monitor's credit, and the side of its watermarks it is on. Both
+/// in one word: each crossing belongs to one change of the credit, whichever
+/// task makes it. Only the subscriber takes the side below, and only an ACK
+/// takes it above again.
 #[derive(Debug)]
-struct WatermarkSide {
-    /// Odd = above `high` (resumed), even = at or below `low` (paused). Each
-    /// crossing adds one, so it is also the crossing's ordering token
-    /// ([`WatermarkEvent::seq`](crate::server_native::source::WatermarkEvent::seq)).
-    /// Only the task that settles writes it.
-    seq: std::sync::atomic::AtomicU64,
-    /// [`Self::IDLE`], [`Self::SETTLING`] or [`Self::AGAIN`].
-    settling: std::sync::atomic::AtomicU8,
+struct MonitorWindow(AtomicU64);
+
+/// What an ACK did to a [`MonitorWindow`].
+struct Refilled {
+    was_spent: bool,
+    crossed_high: bool,
 }
 
-impl WatermarkSide {
-    const IDLE: u8 = 0;
-    const SETTLING: u8 = 1;
-    /// A crossing fell due while a task was settling: that task makes it.
-    const AGAIN: u8 = 2;
+impl MonitorWindow {
+    const BELOW: u64 = 1 << 32;
 
-    fn new(seq: u64) -> Arc<Self> {
-        Arc::new(Self {
-            seq: seq.into(),
-            settling: Self::IDLE.into(),
-        })
+    fn new(credit: u32) -> Arc<Self> {
+        Arc::new(Self(u64::from(credit).into()))
     }
 
-    /// The crossing `window` calls for.
-    fn due(
-        &self,
-        window: &std::sync::atomic::AtomicU32,
-        (low, high): (usize, usize),
-    ) -> Option<crate::server_native::source::WatermarkKind> {
-        use crate::server_native::source::WatermarkKind;
-        use std::sync::atomic::Ordering::SeqCst;
-        // SeqCst with the window's writers and `settle`: of two tasks that
-        // each change one of the pair and then read the other, one sees the
-        // other's change.
-        let window = window.load(SeqCst) as usize;
-        let above = self.seq.load(SeqCst) % 2 == 1;
-        match above {
-            true if window <= low => Some(WatermarkKind::Pause),
-            false if window > high => Some(WatermarkKind::Resume),
-            _ => None,
-        }
+    fn credit(&self) -> u32 {
+        self.0.load(Ordering::Relaxed) as u32
     }
 
-    /// Bring the side in step with `window`, handing `fire` each crossing.
-    /// Whoever changes the window calls this after the change: the subscriber
-    /// takes from it on one task and the ACK dispatch adds to it on another.
-    ///
-    /// One task settles at a time, and reads the window again after every
-    /// crossing. So a source hears one crossing after the other, however long
-    /// it takes over one, and the last it hears is the one the last change
-    /// calls for: it is never left paused over a refilled window.
-    fn settle(
-        &self,
-        window: &std::sync::atomic::AtomicU32,
-        levels: (usize, usize),
-        mut fire: impl FnMut(crate::server_native::source::WatermarkKind, u64),
-    ) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.due(window, levels).is_none()
-            || self.settling.swap(Self::AGAIN, SeqCst) != Self::IDLE
-        {
-            return;
-        }
-        loop {
-            self.settling.store(Self::SETTLING, SeqCst);
-            while let Some(kind) = self.due(window, levels) {
-                #[cfg(test)]
-                if let Some(race) = WATERMARK_RACE.take() {
-                    race();
-                }
-                fire(kind, self.seq.fetch_add(1, SeqCst) + 1);
-            }
-            let done = self
-                .settling
-                .compare_exchange(Self::SETTLING, Self::IDLE, SeqCst, SeqCst);
-            if done.is_ok() {
-                return;
-            }
+    fn is_below(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & Self::BELOW != 0
+    }
+
+    /// Take one credit, if there is one; whether that crossed `low`.
+    fn take(&self, low: Option<usize>) -> bool {
+        let took = |cur: u64| match cur as u32 {
+            0 => cur,
+            credit if low.is_some_and(|low| credit as usize - 1 <= low) => (cur - 1) | Self::BELOW,
+            _ => cur - 1,
+        };
+        let before = self.0.update(Ordering::SeqCst, Ordering::Relaxed, took);
+        (took(before) ^ before) & Self::BELOW != 0
+    }
+
+    /// Add `count` credits. A window above `high` is above its marks.
+    fn refill(&self, count: u32, high: Option<usize>) -> Refilled {
+        let refill = |cur: u64| {
+            let credit = (cur as u32).saturating_add(count);
+            let side = match high {
+                Some(high) if credit as usize > high => 0,
+                _ => cur & Self::BELOW,
+            };
+            side | u64::from(credit)
+        };
+        let before = self.0.update(Ordering::SeqCst, Ordering::Relaxed, refill);
+        Refilled {
+            was_spent: before as u32 == 0,
+            crossed_high: (refill(before) ^ before) & Self::BELOW != 0,
         }
     }
 }
@@ -4014,7 +3989,7 @@ impl WatermarkSide {
 ///
 /// pvxs `servermon.cpp:192` decrements `window` after every enqueued
 /// DATA frame — the initial snapshot included (it is the first post
-/// delivered once `state==Executing`) — and fires `onLowMark` on the
+/// delivered once `state==Executing`) — and has `onLowMark` called on the
 /// above→below crossing. Splitting that accounting across the
 /// initial-snapshot send and the update loop (where only the loop
 /// decremented) let the client's window drift to `queueSize + 1`: the
@@ -4025,15 +4000,17 @@ impl WatermarkSide {
 struct MonitorPipelineCredit<'a> {
     /// `None` for a non-pipeline monitor — [`Self::take`] is then a
     /// no-op (mpsc backpressure stays the only gate, as before).
-    window: Option<&'a Arc<std::sync::atomic::AtomicU32>>,
-    /// INIT-clamped `(low, high)` watermark levels, or `None` when the
-    /// source declares no pipeline watermarks.
-    wm_levels: Option<(usize, usize)>,
-    wm_side: &'a WatermarkSide,
-    monitor_op_id: u64,
-    src: &'a DynSource,
+    window: Option<&'a Arc<MonitorWindow>>,
+    low_mark: Option<&'a LowMark>,
+    #[cfg(test)]
     pv_name: &'a RecordName,
-    mon_ctx: &'a crate::server_native::source::ChannelContext,
+}
+
+/// The low mark of a monitor whose source declares marks.
+struct LowMark {
+    level: usize,
+    tx: mpsc::UnboundedSender<MonitorSignal>,
+    op: MonitorId,
 }
 
 impl MonitorPipelineCredit<'_> {
@@ -4052,7 +4029,7 @@ impl MonitorPipelineCredit<'_> {
         let Some(w) = self.window else {
             return true;
         };
-        let ok = w.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let ok = w.credit() > 0;
         #[cfg(test)]
         if !ok {
             AFTER_SPENT_WINDOW_READ.run_for(self.pv_name);
@@ -4060,9 +4037,10 @@ impl MonitorPipelineCredit<'_> {
         ok
     }
 
-    /// Consume one credit for the DATA frame about to be sent and fire the LOW
-    /// watermark on the above→below crossing. A no-op for a non-pipeline
-    /// monitor (`window` is `None`).
+    /// Consume one credit for the DATA frame about to be sent and signal the
+    /// LOW watermark on the above→below crossing to the read loop, which tells
+    /// the source ([`MonitorStartControl`]). A no-op for a non-pipeline monitor
+    /// (`window` is `None`).
     ///
     /// Must be called exactly once per monitor DATA frame, AFTER the pause /
     /// filter gates (a held or filtered event produces no wire frame, so it
@@ -4072,34 +4050,12 @@ impl MonitorPipelineCredit<'_> {
     /// monitor sends without credit finds the window at 0 and leaves it, and
     /// the watermark, alone: pvxs `if(window) { window--; ... }`.
     fn take(&self) {
-        use std::sync::atomic::Ordering;
         let Some(w) = self.window else {
             return;
         };
-        // Saturating decrement through `update` (`atomic_try_update`,
-        // rust#135894, stable since 1.98). `fetch_sub` is not the answer:
-        // it wraps to `u32::MAX` at zero, which would hand the emit gate
-        // four billion credits at exactly the moment the window is empty.
-        if w.update(Ordering::SeqCst, Ordering::Relaxed, |cur| {
-            cur.saturating_sub(1)
-        }) == 0
-        {
-            return;
-        }
-        // LOW fires when consuming this credit drained the window to `<= low`
-        // (pvxs `onLowMark`).
-        if let Some(levels) = self.wm_levels {
-            self.wm_side.settle(w, levels, |kind, seq| {
-                self.src.notify_watermark(
-                    self.pv_name,
-                    self.mon_ctx,
-                    crate::server_native::source::WatermarkEvent {
-                        op_id: self.monitor_op_id,
-                        seq,
-                        kind,
-                    },
-                );
-            });
+        let crossed = w.take(self.low_mark.map(|low| low.level));
+        if crossed && let Some(low) = self.low_mark {
+            let _ = low.tx.send(MonitorSignal::LowMark(low.op));
         }
     }
 }
@@ -4132,14 +4088,6 @@ impl AfterSpentWindowRead {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The window change a test lands between [`WatermarkSide::settle`]'s
-    /// reading of the window and the crossing it makes from it, on this thread.
-    static WATERMARK_RACE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// Process-unique monitor-op id. A fanout gateway shares one upstream
 /// monitor across N downstream ops and reference-counts their pause votes
 /// keyed on this id; a global monotonic counter keeps ids distinct across
@@ -4148,54 +4096,6 @@ thread_local! {
 fn next_op_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// finalizer that withdraws this monitor op's
-/// upstream pause vote when its subscriber task ends — for ANY reason
-/// (normal completion, early `return`, or [`OpEnd`] ending the
-/// task on DESTROY_REQUEST / channel teardown / disconnect).
-///
-/// Invariant (MUST): a torn-down op casts no pause vote on the shared
-/// upstream. The LOW vote fires from the subscriber emission loop; the
-/// matching HIGH (release) fires from the ACK-dispatch path on the
-/// *connection* task. When the op is destroyed the subscriber task is
-/// aborted and that ACK path stops servicing the now-removed ioid, so a
-/// HIGH that would have released the op's last pause vote can never run.
-/// Absent this finalizer the gateway's *shared* `UpstreamEntry` (one
-/// upstream monitor fanned to N downstream subscribers of the same
-/// PV+credential) reference-counts a pause vote with no live owner to
-/// withdraw it — if it was the last op holding data flowing, every
-/// co-subscriber is starved permanently. This is the single owner of the
-/// "withdraw-on-exit" transition: it lives in the subscriber task and so
-/// covers every exit path by construction, rather than scattering a
-/// withdraw at each teardown site.
-///
-/// On drop it fires [`WatermarkKind::Withdraw`](crate::server_native::source::WatermarkKind::Withdraw) unconditionally for this
-/// op_id. The gateway removes the op's vote and recomputes the aggregate:
-/// if this op's vote was the only thing keeping the upstream paused (or
-/// keeping it from pausing), the aggregate edge fires the corresponding
-/// resume/pause; otherwise it is a no-op. A non-gateway source's
-/// `notify_watermark` default ignores it. Idempotent and cheap (sync mpsc
-/// send), so it is safe to run from `Drop`.
-struct WatermarkWithdrawOnDrop {
-    src: DynSource,
-    pv_name: RecordName,
-    ctx: crate::server_native::source::ChannelContext,
-    op_id: u64,
-}
-
-impl Drop for WatermarkWithdrawOnDrop {
-    fn drop(&mut self) {
-        self.src.notify_watermark(
-            &self.pv_name,
-            &self.ctx,
-            crate::server_native::source::WatermarkEvent {
-                op_id: self.op_id,
-                seq: 0,
-                kind: crate::server_native::source::WatermarkKind::Withdraw,
-            },
-        );
-    }
 }
 
 /// A MONITOR subscriber's side of its op's [`MonitorTurn`]. Every check of
@@ -4331,7 +4231,8 @@ impl MonitorGateDriver {
     }
 }
 
-/// single owner of one MONITOR op's Executing<->Idle edge.
+/// single owner of one MONITOR op's Executing<->Idle edge, and of all its
+/// source hears of the op: start, the marks, stop, and the end of its vote.
 /// pvxs fires `MonitorControlOp::onStart(bool)` once when a monitor
 /// begins producing and once when it stops (`servermon.cpp:677-683`); we
 /// mirror that through [`ChannelSource::notify_monitor_start`](crate::server_native::ChannelSource::notify_monitor_start), firing
@@ -4356,6 +4257,12 @@ impl MonitorGateDriver {
 /// source::MonitorGate`] (QSRV `db_event_enable`/`db_event_disable` on
 /// STOP/RESUME) follow, so the source-level pause vote and the per-op
 /// subscription gate stay in lockstep.
+///
+/// INVARIANT: only the connection's read loop calls in here (and, of a channel
+/// its server ends, the task the loop hands it to), so a source hears one thing
+/// of an op after the other, however long it takes over one, and nothing after
+/// its end. The subscriber, on the connection's writer, only signals a low mark
+/// ([`MonitorSignal::LowMark`]).
 struct MonitorStartControl {
     src: DynSource,
     pv_name: RecordName,
@@ -4363,6 +4270,39 @@ struct MonitorStartControl {
     end: Arc<MonitorOpEnd>,
     /// The last `notify_monitor_start` told the source to start.
     started: std::sync::atomic::AtomicBool,
+    /// `None` when the monitor is not pipelined or its source declares no marks.
+    marks: Option<MonitorMarks>,
+}
+
+/// The marks of a monitor's window, and how far its source has been told.
+struct MonitorMarks {
+    op_id: u64,
+    window: Arc<MonitorWindow>,
+    high: usize,
+    /// Odd = the source was last told the window is above `high` (as it
+    /// begins), even = at or below `low`. Each crossing told adds one, so it is
+    /// also its ordering token
+    /// ([`WatermarkEvent::seq`](crate::server_native::source::WatermarkEvent::seq)).
+    told: AtomicU64,
+}
+
+impl MonitorMarks {
+    fn new(op_id: u64, window: Arc<MonitorWindow>, high: usize) -> Self {
+        Self {
+            op_id,
+            window,
+            high,
+            told: 1.into(),
+        }
+    }
+
+    fn told_above(&self) -> bool {
+        self.told.load(Ordering::Relaxed) % 2 == 1
+    }
+
+    fn owes_low(&self) -> bool {
+        self.told_above() && self.window.is_below()
+    }
 }
 
 impl std::fmt::Debug for MonitorStartControl {
@@ -4380,6 +4320,7 @@ impl MonitorStartControl {
         pv_name: RecordName,
         ctx: crate::server_native::source::ChannelContext,
         end: Arc<MonitorOpEnd>,
+        marks: Option<MonitorMarks>,
     ) -> Self {
         Self {
             src,
@@ -4387,6 +4328,7 @@ impl MonitorStartControl {
             ctx,
             end,
             started: false.into(),
+            marks,
         }
     }
 
@@ -4415,14 +4357,45 @@ impl MonitorStartControl {
     /// was last told: a close moves the op's turn at the source's own call,
     /// where the source may hold its locks and is not called back.
     fn tell_source(&self, started: bool) {
-        if self
-            .started
-            .swap(started, std::sync::atomic::Ordering::Relaxed)
-            != started
-        {
+        self.tell_low();
+        if self.started.swap(started, Ordering::Relaxed) != started {
             self.src
                 .notify_monitor_start(&self.pv_name, &self.ctx, started);
         }
+        self.tell_low();
+    }
+
+    /// Tell the source of a low mark it has not heard of. One that the reply
+    /// still due at a STOP passed waits for the next START.
+    fn tell_low(&self) {
+        if self.started.load(Ordering::Relaxed)
+            && let Some(marks) = &self.marks
+            && marks.owes_low()
+        {
+            self.tell_crossing(marks, WatermarkKind::Pause);
+        }
+    }
+
+    /// An ACK took the window above its high mark: told now, behind the low
+    /// mark it passed before.
+    fn tell_high(&self) {
+        let Some(marks) = &self.marks else {
+            return;
+        };
+        if marks.told_above() {
+            self.tell_crossing(marks, WatermarkKind::Pause);
+        }
+        self.tell_crossing(marks, WatermarkKind::Resume);
+    }
+
+    fn tell_crossing(&self, marks: &MonitorMarks, kind: WatermarkKind) {
+        let seq = marks.told.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tell_mark(marks.op_id, seq, kind);
+    }
+
+    fn tell_mark(&self, op_id: u64, seq: u64, kind: WatermarkKind) {
+        let event = WatermarkEvent { op_id, seq, kind };
+        self.src.notify_watermark(&self.pv_name, &self.ctx, event);
     }
 
     #[cfg(test)]
@@ -4435,8 +4408,15 @@ impl Drop for MonitorStartControl {
     /// An end the client did not ask for (a source's close, the
     /// connection's) leaves the op what its queue held then
     /// ([`Turn::outlives_op`]).
+    ///
+    /// An op that is gone casts no pause vote: no ACK can release it any more,
+    /// and a source that shares one upstream monitor among its clients would
+    /// stay paused for the others.
     fn drop(&mut self) {
         self.end(TurnInput::End);
+        if let Some(marks) = &self.marks {
+            self.tell_mark(marks.op_id, 0, WatermarkKind::Withdraw);
+        }
     }
 }
 
@@ -5019,12 +4999,11 @@ struct MonitorSubscriberArgs {
     src: DynSource,
     /// Credential + INIT-pvRequest context for subscribe / get / ACL.
     mon_ctx: crate::server_native::source::ChannelContext,
-    window: Option<Arc<std::sync::atomic::AtomicU32>>,
+    window: Option<Arc<MonitorWindow>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
-    wm_side: Arc<WatermarkSide>,
     monitor_op_id: u64,
-    mon_fin_tx: mpsc::UnboundedSender<MonitorFinished>,
+    mon_fin_tx: mpsc::UnboundedSender<MonitorSignal>,
     /// Connection's live outbound byte-order cell.
     out_order: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -5161,15 +5140,14 @@ fn monitor_subscriber(
         window,
         filters,
         monitor_options,
-        wm_side,
         monitor_op_id,
         mon_fin_tx,
         out_order,
     } = args;
 
-    // Credential-scoped context (no pv_request) for the start-control /
-    // watermark paths — a fanout gateway scopes the upstream suspend/resume to
-    // the firing credential's cache layer.
+    // Credential-scoped context (no pv_request) for the start-control — a
+    // fanout gateway scopes the upstream suspend/resume to the firing
+    // credential's cache layer.
     let credential_ctx = crate::server_native::source::ChannelContext {
         pv_request: None,
         ..mon_ctx.clone()
@@ -5181,15 +5159,25 @@ fn monitor_subscriber(
         pv_name.clone(),
         credential_ctx,
         opened.end.clone(),
+        window
+            .clone()
+            .zip(opened.wm_levels)
+            .map(|(window, (_, high))| MonitorMarks::new(monitor_op_id, window, high)),
     ));
 
+    let op = MonitorId {
+        sid,
+        ioid,
+        op_id: monitor_op_id,
+    };
+    let low_mark = opened.wm_levels.map(|(level, _)| LowMark {
+        level,
+        tx: mon_fin_tx.clone(),
+        op,
+    });
     let finish = tx.tx.finish_with(MonitorFinishGuard {
         tx: mon_fin_tx,
-        fin: MonitorFinished {
-            sid,
-            ioid,
-            op_id: monitor_op_id,
-        },
+        fin: op,
     });
     let env = MonitorEnv {
         ioid,
@@ -5202,9 +5190,7 @@ fn monitor_subscriber(
         window,
         filters,
         monitor_options,
-        wm_side,
-        monitor_op_id,
-        wm_levels: opened.wm_levels,
+        low_mark,
         out_order,
     };
     let exec = SubscriberTurn::new(turn);
@@ -5238,12 +5224,10 @@ struct MonitorEnv {
     tx: ChannelTx,
     src: DynSource,
     mon_ctx: crate::server_native::source::ChannelContext,
-    window: Option<Arc<std::sync::atomic::AtomicU32>>,
+    window: Option<Arc<MonitorWindow>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
-    wm_side: Arc<WatermarkSide>,
-    monitor_op_id: u64,
-    wm_levels: Option<(usize, usize)>,
+    low_mark: Option<LowMark>,
     out_order: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -5493,8 +5477,6 @@ async fn decoded_monitor(
     } = opening;
     let &MonitorEnv {
         ioid,
-        monitor_op_id,
-        wm_levels,
         ref pv_name,
         ref intro,
         ref mask,
@@ -5504,7 +5486,7 @@ async fn decoded_monitor(
         ref window,
         ref filters,
         ref monitor_options,
-        ref wm_side,
+        ref low_mark,
         ..
     } = env;
     let request = RequestMask::new(intro.clone(), Arc::new(mask.clone()));
@@ -5523,23 +5505,10 @@ async fn decoded_monitor(
     let mut frame_size = 0;
     let credit = MonitorPipelineCredit {
         window: window.as_ref(),
-        wm_levels,
-        wm_side,
-        monitor_op_id,
-        src,
+        low_mark: low_mark.as_ref(),
+        #[cfg(test)]
         pv_name,
-        mon_ctx,
     };
-    let _wm_withdraw_guard = wm_levels.is_some().then(|| {
-        let mut ctx = mon_ctx.clone();
-        ctx.pv_request = None;
-        WatermarkWithdrawOnDrop {
-            src: src.clone(),
-            pv_name: pv_name.clone(),
-            ctx,
-            op_id: monitor_op_id,
-        }
-    });
     {
         // ACL-deny FINISH is prompt (not Executing-gated) — see the raw path's
         // pre-loop revalidate: a security revocation closes the monitor even
@@ -9009,7 +8978,7 @@ const OP_DEADLINE_TICK_FLOOR: Period = Period::from_millis(std::num::NonZeroU64:
 enum Arm {
     WriterClosed,
     Created,
-    MonitorFinished,
+    MonitorSignal,
     ExecFinished,
     ParkReady,
     Invalidated,
@@ -9106,22 +9075,23 @@ impl ArmWakers {
     }
 }
 
-/// The end of an operation, queued by the task that sent its last reply.
-enum OpFinished {
-    Monitor(MonitorFinished),
+/// What an operation's task leaves to the read loop: its end, queued by the
+/// task that sent its last reply, or a MONITOR's low mark.
+enum OpSignal {
+    Monitor(MonitorSignal),
     Exec(ExecFinished),
 }
 
-impl OpFinished {
+impl OpSignal {
     async fn apply(self, channels: &mut ChannelTable) {
         match self {
-            Self::Monitor(fin) => apply_monitor_finish(channels, fin),
+            Self::Monitor(signal) => apply_monitor_signal(channels, signal),
             Self::Exec(fin) => apply_exec_finish(channels, fin).await,
         }
     }
 }
 
-/// The ends queued for the read loop, their only consumer.
+/// The signals queued for the read loop, their only consumer.
 ///
 /// Every end queued before a frame was read is applied before that frame is
 /// dispatched. A task's guard queues its op's end ahead of the reply
@@ -9129,30 +9099,31 @@ impl OpFinished {
 /// the op idle, or its IOID free. Polling these queues ahead of the socket
 /// does not give that: a task on another thread can queue the end, and the
 /// client answer its reply, between the two polls of one pass.
-struct FinishedOps {
-    monitor: mpsc::UnboundedReceiver<MonitorFinished>,
+struct OpSignals {
+    monitor: mpsc::UnboundedReceiver<MonitorSignal>,
     exec: mpsc::UnboundedReceiver<ExecFinished>,
 }
 
-impl FinishedOps {
-    fn poll(&mut self, arms: &ArmWakers) -> std::task::Poll<OpFinished> {
+impl OpSignals {
+    fn poll(&mut self, arms: &ArmWakers) -> std::task::Poll<OpSignal> {
         use std::task::Poll::{Pending, Ready};
-        if let Ready(Some(fin)) = arms.poll(Arm::MonitorFinished, |cx| self.monitor.poll_recv(cx)) {
-            return Ready(OpFinished::Monitor(fin));
+        if let Ready(Some(signal)) = arms.poll(Arm::MonitorSignal, |cx| self.monitor.poll_recv(cx))
+        {
+            return Ready(OpSignal::Monitor(signal));
         }
         if let Ready(Some(fin)) = arms.poll(Arm::ExecFinished, |cx| self.exec.poll_recv(cx)) {
-            return Ready(OpFinished::Exec(fin));
+            return Ready(OpSignal::Exec(fin));
         }
         Pending
     }
 
     /// Call between reading a frame and dispatching it.
     async fn apply_queued(&mut self, channels: &mut ChannelTable) {
-        while let Ok(fin) = self.monitor.try_recv() {
-            OpFinished::Monitor(fin).apply(channels).await;
+        while let Ok(signal) = self.monitor.try_recv() {
+            OpSignal::Monitor(signal).apply(channels).await;
         }
         while let Ok(fin) = self.exec.try_recv() {
-            OpFinished::Exec(fin).apply(channels).await;
+            OpSignal::Exec(fin).apply(channels).await;
         }
     }
 }
@@ -9161,7 +9132,7 @@ impl FinishedOps {
 enum LoopWake<'a> {
     WriterClosed,
     Created(Option<CreateChannelCompletion>),
-    Finished(OpFinished),
+    Finished(OpSignal),
     ParkReady(Option<ParkReady>),
     Permit(Result<mpsc::Permit<'a, CreateChannelRequest>, mpsc::error::SendError<()>>),
     Invalidated(Option<Arc<[RecordName]>>),
@@ -9481,15 +9452,16 @@ pub(super) async fn handle_connection_io(
     // `(sid, ioid, op_id)` here via `MonitorFinishGuard`; the arm
     // below removes the op through the owner, running the same
     // start-control / abort finalizers `DESTROY_REQUEST` runs. Unbounded
-    // so the guard's sync `Drop` never loses a signal; the queue holds at
-    // most one entry per live op.
-    let (mon_fin_tx, mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+    // so the guard's sync `Drop` never loses a signal; a low mark needs an ACK
+    // that this loop dispatched after the queue, so at most three entries per
+    // live op wait here.
+    let (mon_fin_tx, mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
     // a spawned GET/PUT/RPC data-phase task signals
     // here when its response is sent so the owner can return the op to `Idle`
     // (see [`ExecFinished`]/[`apply_exec_finish`]). Same unbounded-so-Drop-
     // never-loses rationale as `mon_fin_tx`.
     let (exec_fin_tx, exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
-    let mut finished = FinishedOps {
+    let mut finished = OpSignals {
         monitor: mon_fin_rx,
         exec: exec_fin_rx,
     };
@@ -10474,8 +10446,6 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         monitor_end: None,
         mask,
         monitor_window: None,
-        monitor_wm: None,
-        monitor_wm_side: WatermarkSide::new(1),
         monitor_op_id: next_op_id(),
         monitor_filters: Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
         pv_request: None,
@@ -11554,7 +11524,7 @@ struct MonitorHost<'a> {
     chan_tx: ChannelTx,
     peer: std::net::SocketAddr,
     cred: &'a Arc<ClientCredentials>,
-    mon_fin_tx: &'a mpsc::UnboundedSender<MonitorFinished>,
+    mon_fin_tx: &'a mpsc::UnboundedSender<MonitorSignal>,
     out_order: &'a Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -11587,7 +11557,6 @@ impl MonitorHost<'_> {
             window: op.monitor_window.clone(),
             filters: op.monitor_filters.clone(),
             monitor_options: op.monitor_options.clone(),
-            wm_side: op.monitor_wm_side.clone(),
             monitor_op_id: op.monitor_op_id,
             mon_fin_tx: self.mon_fin_tx.clone(),
             out_order: self.out_order.clone(),
@@ -11619,10 +11588,6 @@ async fn answer_monitor_open(
             }
             return Ok(());
         }
-    };
-    let op = OpState {
-        monitor_wm: opened.wm_levels,
-        ..op
     };
     let Some(mut buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
         return Ok(());
@@ -11712,7 +11677,7 @@ async fn open_op(
     chan_tx: &ChannelTx,
     mut enc: ReplyEncoding<'_>,
     out_order: &Arc<std::sync::atomic::AtomicBool>,
-    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorSignal>,
     park: &ParkCtx<'_>,
 ) -> PvaResult<()> {
     let OpInit {
@@ -11909,7 +11874,7 @@ async fn open_op(
             initial_nack = initial,
             "MONITOR INIT pipeline negotiated"
         );
-        Some(Arc::new(std::sync::atomic::AtomicU32::new(initial)))
+        Some(MonitorWindow::new(initial))
     } else {
         None
     };
@@ -11986,8 +11951,6 @@ async fn open_op(
         monitor_end: None,
         mask,
         monitor_window,
-        monitor_wm: None,
-        monitor_wm_side: WatermarkSide::new(1),
         monitor_op_id: next_op_id(),
         monitor_filters,
         pv_request: request,
@@ -12154,7 +12117,7 @@ async fn handle_op(
     // spawned subscriber task installs a `MonitorFinishGuard` cloned from
     // this so its terminal op removal is routed back to the owner. Only the
     // MONITOR branch uses it.
-    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorSignal>,
     // read-loop owner's data-phase-completion sender. Each spawned
     // GET/PUT/RPC data task installs an `ExecFinishGuard` cloned from this so
     // the owner returns the op to `Idle` when the response is sent.
@@ -12730,45 +12693,15 @@ async fn handle_op(
             };
 
             // ACK refill — applied BEFORE START/STOP to match pvxs order
-            // (servermon.cpp:643-689 applies ACK refill then START/STOP, so
-            // `onHighMark` precedes `onStart` for a well-formed combined
-            // frame). The ACK count was validated above. ACKs can arrive
-            // before OR after the START — we always honour them.
-            if let Some(ack_count) = ack_count {
-                // HIGH (resume) fires from the ACK path — pvxs
-                // `servermon.cpp:653-666` fires `onHighMark` when ACKs add
-                // enough credit. A gateway source that paused its single
-                // upstream monitor on LOW receives no further events while
-                // paused, so the subscriber could never fire it.
-                if let Some(op) = ch.ops().get(&ioid)
-                    && let Some(w) = op.monitor_window.as_ref()
-                {
-                    op.refill_window(ack_count);
-                    if let Some(levels) = op.monitor_wm {
-                        op.monitor_wm_side.settle(w, levels, |kind, seq| {
-                            // This connection's credential context, so a
-                            // gateway scopes the resume to the firing
-                            // credential's own upstream cache layer.
-                            // `pv_request` is irrelevant to cache selection,
-                            // so it is omitted.
-                            let wm_ctx = crate::server_native::source::ChannelContext {
-                                peer,
-                                creds: cred.clone(),
-                                pv_request: None,
-                                log: Default::default(),
-                            };
-                            source.notify_watermark(
-                                &ch.name,
-                                &wm_ctx,
-                                crate::server_native::source::WatermarkEvent {
-                                    op_id: op.monitor_op_id,
-                                    seq,
-                                    kind,
-                                },
-                            );
-                        });
-                    }
-                }
+            // (servermon.cpp:643-689). The ACK count was validated above.
+            // ACKs can arrive before OR after the START — we always honour
+            // them. HIGH (resume) fires from here: a source that paused its
+            // upstream monitor on LOW receives no further events while
+            // paused, so the subscriber could never fire it.
+            if let Some(ack_count) = ack_count
+                && let Some(op) = ch.ops().get(&ioid)
+            {
+                op.refill_window(ack_count);
             }
 
             // START / STOP — applied AFTER ACK refill (pvxs
@@ -13645,9 +13578,9 @@ mod tests {
     /// arm. The receiver is dropped immediately, so the spawned subscriber
     /// task's `MonitorFinishGuard::drop` `send` is a harmless no-op (the
     /// op stays in `ch.ops` exactly as before this fix, since these tests
-    /// never call [`apply_monitor_finish`]). Tests that DO assert the
+    /// never call [`apply_monitor_signal`]). Tests that DO assert the
     /// cleanup build a real channel and keep the receiver.
-    fn discard_mon_fin() -> mpsc::UnboundedSender<MonitorFinished> {
+    fn discard_mon_fin() -> mpsc::UnboundedSender<MonitorSignal> {
         mpsc::unbounded_channel().0
     }
 
@@ -13662,128 +13595,125 @@ mod tests {
         mpsc::unbounded_channel().0
     }
 
-    /// Each crossing is told once, with a token greater than the last.
-    #[test]
-    fn a_watermark_crossing_is_told_once_and_in_order() {
-        use crate::server_native::source::WatermarkKind::{self, Pause, Resume};
-        let window = std::sync::atomic::AtomicU32::new(0);
-        let side = WatermarkSide::new(1);
-        let settle = |credit| {
-            window.store(credit, std::sync::atomic::Ordering::SeqCst);
-            let mut told = Vec::<(WatermarkKind, u64)>::new();
-            side.settle(&window, (1, 4), |kind, seq| told.push((kind, seq)));
-            told
-        };
-        assert_eq!(settle(8), [], "full from the start");
-        assert_eq!(settle(2), [], "between the marks");
-        assert_eq!(settle(1), [(Pause, 2)]);
-        assert_eq!(settle(0), [], "already low");
-        assert_eq!(settle(4), [], "between the marks");
-        assert_eq!(settle(5), [(Resume, 3)]);
-        assert_eq!(settle(8), [], "already high");
-        assert_eq!(settle(0), [(Pause, 4)]);
+    type MarksTold = Arc<parking_lot::Mutex<Vec<(u64, u64, WatermarkKind)>>>;
+
+    struct MarksSource(MarksTold);
+
+    impl crate::server_native::source::ChannelSource for MarksSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["WM:PV".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"WM:PV"
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            Some(FieldDesc::Variant)
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            Some(PvField::Scalar(ScalarValue::Double(1.0)))
+        }
+        async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+            Ok(())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+        fn notify_watermark(
+            &self,
+            _name: &[u8],
+            _ctx: &crate::server_native::source::ChannelContext,
+            ev: WatermarkEvent,
+        ) {
+            self.0.lock().push((ev.op_id, ev.seq, ev.kind));
+        }
     }
 
-    /// the withdraw-on-teardown finalizer
-    /// ([`WatermarkWithdrawOnDrop`]) closes the cross-op strand — a monitor
-    /// op destroyed while it held its *shared* upstream paused must
-    /// withdraw its vote when its subscriber task drops, or it can starve
-    /// co-subscribers that share the upstream entry. Tested by the
-    /// invariant: dropping the guard fires exactly one
-    /// [`WatermarkKind::Withdraw`](crate::server_native::source::WatermarkKind::Withdraw) carrying this op's `op_id` (the gateway
-    /// then removes the op's vote and recomputes the aggregate). Firing is
-    /// unconditional — a torn-down op always withdraws — and op-scoped, so
-    /// it cannot disturb a co-subscriber's vote.
+    /// The start control of a started monitor `op_id` with an empty window and
+    /// the mark `high`, its source telling `told`.
+    fn marked_monitor(
+        op_id: u64,
+        high: usize,
+        told: &MarksTold,
+    ) -> (Arc<MonitorWindow>, MonitorStartControl) {
+        let window = MonitorWindow::new(0);
+        let control = MonitorStartControl::new(
+            Arc::new(MarksSource(told.clone())),
+            "WM:PV".into(),
+            test_channel_ctx(),
+            MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
+            Some(MonitorMarks::new(op_id, window.clone(), high)),
+        );
+        control.set(true);
+        (window, control)
+    }
+
+    /// Each crossing is told once, with a token greater than the last, and the
+    /// two sides alternate also when the ACK is read before the subscriber's
+    /// signal.
     #[test]
-    fn fr11_withdraw_on_drop_fires_op_scoped_withdraw() {
-        use crate::server_native::source::{WatermarkEvent, WatermarkKind};
-
-        struct RecordingWmSource {
-            events: Arc<parking_lot::Mutex<Vec<(u64, WatermarkKind)>>>,
-        }
-        impl crate::server_native::source::ChannelSource for RecordingWmSource {
-            fn list_pvs(&self) -> Vec<RecordName> {
-                vec!["WM:PV".into()]
+    fn a_watermark_crossing_is_told_once_and_in_order() {
+        use WatermarkKind::{Pause, Resume};
+        const LEVELS: (usize, usize) = (1, 4);
+        let log = MarksTold::default();
+        let (window, control) = marked_monitor(7, LEVELS.1, &log);
+        let told = || {
+            std::mem::take(&mut *log.lock())
+                .into_iter()
+                .map(|(_, seq, kind)| (seq, kind))
+                .collect::<Vec<_>>()
+        };
+        let take = |n: u32| (0..n).filter(|_| window.take(Some(LEVELS.0))).count();
+        let ack = |n: u32| {
+            if window.refill(n, Some(LEVELS.1)).crossed_high {
+                control.tell_high();
             }
-            async fn has_pv(&self, name: &[u8]) -> bool {
-                name == b"WM:PV"
-            }
-            async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
-                Some(FieldDesc::Variant)
-            }
-            async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
-                Some(PvField::Scalar(ScalarValue::Double(1.0)))
-            }
-            async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
-                Ok(())
-            }
-            async fn is_writable(&self, _name: &[u8]) -> bool {
-                false
-            }
-            async fn subscribe(
-                &self,
-                _name: &[u8],
-            ) -> Option<crate::server_native::MonitorStream<PvField>> {
-                None
-            }
-            fn notify_watermark(
-                &self,
-                _name: &[u8],
-                _ctx: &crate::server_native::source::ChannelContext,
-                ev: WatermarkEvent,
-            ) {
-                self.events.lock().push((ev.op_id, ev.kind));
-            }
-        }
-
-        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let src: DynSource = Arc::new(RecordingWmSource {
-            events: events.clone(),
-        });
-        let ctx = crate::server_native::source::ChannelContext {
-            peer: "127.0.0.1:9001".parse().unwrap(),
-            creds: Arc::new(ClientCredentials {
-                account: Default::default(),
-                method: "anonymous".into(),
-                host: String::new(),
-                authority: String::new(),
-                roles: Vec::new(),
-            }),
-            pv_request: None,
-            log: Default::default(),
         };
 
-        // Dropping the guard fires exactly one Withdraw scoped to op 42.
-        {
-            let _g = WatermarkWithdrawOnDrop {
-                src: src.clone(),
-                pv_name: "WM:PV".into(),
-                ctx: ctx.clone(),
-                op_id: 42,
-            };
-        }
-        assert_eq!(
-            *events.lock(),
-            vec![(42, WatermarkKind::Withdraw)],
-            "teardown fires one op-scoped Withdraw, unconditionally"
-        );
+        ack(8);
+        assert_eq!(told(), [], "full from the start");
+        assert_eq!(take(6), 0, "between the marks");
+        assert_eq!(take(1), 1);
+        control.tell_low();
+        assert_eq!(told(), [(2, Pause)]);
+        assert_eq!(take(1), 0, "already low");
+        ack(4);
+        assert_eq!(told(), [], "between the marks");
+        ack(1);
+        assert_eq!(told(), [(3, Resume)]);
+        ack(3);
+        assert_eq!(told(), [], "already high");
 
-        // A second op's guard withdraws its OWN id only — votes never
-        // cross between co-subscribers.
-        events.lock().clear();
-        {
-            let _g = WatermarkWithdrawOnDrop {
-                src: src.clone(),
-                pv_name: "WM:PV".into(),
-                ctx: ctx.clone(),
-                op_id: 99,
-            };
-        }
-        assert_eq!(
-            *events.lock(),
-            vec![(99, WatermarkKind::Withdraw)],
-            "each op withdraws only its own vote"
-        );
+        assert_eq!(take(8), 1);
+        ack(8);
+        assert_eq!(told(), [(4, Pause), (5, Resume)], "the ACK came first");
+        control.tell_low();
+        assert_eq!(told(), [], "the signal came after it");
+
+        assert_eq!(take(8), 1);
+        let refilled = window.refill(8, Some(LEVELS.1));
+        assert_eq!((refilled.was_spent, refilled.crossed_high), (true, true));
+        assert_eq!(take(8), 1, "drained before the high mark is told");
+        control.tell_high();
+        control.tell_low();
+        control.tell_low();
+        assert_eq!(told(), [(6, Pause), (7, Resume), (8, Pause)]);
+    }
+
+    /// A monitor op destroyed while it held its *shared* upstream paused must
+    /// withdraw its vote, or it can starve co-subscribers that share the
+    /// upstream entry. Op-scoped: it cannot disturb a co-subscriber's vote.
+    #[test]
+    fn fr11_withdraw_on_drop_fires_op_scoped_withdraw() {
+        let told = MarksTold::default();
+        let (_, first) = marked_monitor(42, 4, &told);
+        let (_, second) = marked_monitor(99, 4, &told);
+        drop(first);
+        assert_eq!(*told.lock(), [(42, 0, WatermarkKind::Withdraw)]);
+        drop(second);
+        assert_eq!(told.lock().last(), Some(&(99, 0, WatermarkKind::Withdraw)));
     }
 
     /// R12-32 — the `testmask` gate. pvxs `doPost` decides `real` BEFORE
@@ -16269,26 +16199,18 @@ mod tests {
     /// slot per call, and `available()` reports the gate the emit arm reads.
     #[epics_macros_rs::epics_test]
     async fn monitor_pipeline_credit_take_decrements_window() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let window = Arc::new(AtomicU32::new(2));
-        let wm_side = WatermarkSide::new(1);
-        let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
-        let ctx = test_channel_ctx();
+        let window = MonitorWindow::new(2);
         let credit = MonitorPipelineCredit {
-            wm_levels: None,
             window: Some(&window),
-            wm_side: &wm_side,
-            monitor_op_id: 1,
-            src: &src,
+            low_mark: None,
             pv_name: &RecordName::from("dut"),
-            mon_ctx: &ctx,
         };
         assert!(credit.available());
         credit.take();
-        assert_eq!(window.load(Ordering::Relaxed), 1);
+        assert_eq!(window.credit(), 1);
         assert!(credit.available());
         credit.take();
-        assert_eq!(window.load(Ordering::Relaxed), 0);
+        assert_eq!(window.credit(), 0);
         assert!(
             !credit.available(),
             "an exhausted window closes the emit gate"
@@ -16299,17 +16221,10 @@ mod tests {
     /// and touches no counter.
     #[epics_macros_rs::epics_test]
     async fn monitor_pipeline_credit_no_window_is_no_op() {
-        let wm_side = WatermarkSide::new(1);
-        let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
-        let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
-            wm_levels: None,
             window: None,
-            wm_side: &wm_side,
-            monitor_op_id: 1,
-            src: &src,
+            low_mark: None,
             pv_name: &RecordName::from("dut"),
-            mon_ctx: &ctx,
         };
         assert!(
             credit.available(),
@@ -16555,7 +16470,7 @@ mod tests {
         encode_cache: &mut crate::pvdata::encode::EncodeTypeCache,
         peer: SocketAddr,
         cred: &Arc<ClientCredentials>,
-        mon_fin: &mpsc::UnboundedSender<MonitorFinished>,
+        mon_fin: &mpsc::UnboundedSender<MonitorSignal>,
     ) -> PvaResult<()> {
         handle_op(
             &crate::test_reactor(),
@@ -17067,7 +16982,7 @@ mod tests {
     /// DESTROY before START tears the upstream down. The subscriber
     /// task is spawned at INIT with its end guard installed in the same
     /// synchronous step, so a DESTROY arriving before any START removes
-    /// the op, drops the end guard, and fires the terminal `MonitorFinished`.
+    /// the op, drops the end guard, and fires the terminal [`MonitorSignal::Finished`].
     #[epics_macros_rs::epics_test]
     async fn pvx61_destroy_before_start_tears_down() {
         let order = ByteOrder::Little;
@@ -17079,7 +16994,7 @@ mod tests {
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
 
         pvx61_drive(
             &pvx61_init_frame(sid, ioid, 8, order),
@@ -17117,8 +17032,10 @@ mod tests {
 
         let fin = epics_base_rs::runtime::task::timeout(PVX61_WAIT, mon_fin_rx.recv())
             .await
-            .expect("teardown fires")
-            .expect("MonitorFinished");
+            .expect("teardown fires");
+        let Some(MonitorSignal::Finished(fin)) = fin else {
+            panic!("not the end: {fin:?}");
+        };
         assert_eq!(fin.ioid, ioid, "the torn-down op is the DESTROYed one");
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
@@ -17129,7 +17046,7 @@ mod tests {
     /// Never-START tears down on connection drop. INIT spawns the
     /// subscriber; dropping the channels map (connection teardown) before
     /// any START drops the op's end guard, ending the task and firing
-    /// the terminal `MonitorFinished`.
+    /// the terminal [`MonitorSignal::Finished`].
     #[epics_macros_rs::epics_test]
     async fn pvx61_never_start_tears_down_on_drop() {
         let order = ByteOrder::Little;
@@ -17141,7 +17058,7 @@ mod tests {
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
 
         pvx61_drive(
             &pvx61_init_frame(sid, ioid, 8, order),
@@ -17163,8 +17080,10 @@ mod tests {
 
         let fin = epics_base_rs::runtime::task::timeout(PVX61_WAIT, mon_fin_rx.recv())
             .await
-            .expect("teardown fires")
-            .expect("MonitorFinished");
+            .expect("teardown fires");
+        let Some(MonitorSignal::Finished(fin)) = fin else {
+            panic!("not the end: {fin:?}");
+        };
         assert_eq!(fin.ioid, ioid, "the never-started op is torn down on drop");
     }
 
@@ -18759,7 +18678,7 @@ mod tests {
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
 
         pvx61_drive(
             &pvx61_init_frame(sid, ioid, 8, order),
@@ -19323,7 +19242,7 @@ mod tests {
     fn ack_test_channels(
         sid: u32,
         ioid: u32,
-        window: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        window: Arc<MonitorWindow>,
         source: DynSource,
     ) -> ChannelTable {
         let mut ops = HashMap::new();
@@ -19336,8 +19255,6 @@ mod tests {
                 monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: Some(window),
-                monitor_wm: None,
-                monitor_wm_side: WatermarkSide::new(1),
                 monitor_op_id: next_op_id(),
                 monitor_filters: Arc::new(
                     epics_base_rs::server::database::filters::FilterChain::new(),
@@ -19376,12 +19293,11 @@ mod tests {
     /// monitor, silently corrupting the flow-control window.
     #[epics_macros_rs::epics_test]
     async fn monitor_ack_truncated_payload_is_fatal() {
-        use std::sync::atomic::AtomicU32;
         let order = ByteOrder::Little;
         let sid: u32 = 3;
         let ioid: u32 = 88;
 
-        let window = Arc::new(AtomicU32::new(0));
+        let window = MonitorWindow::new(0);
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut channels = ack_test_channels(sid, ioid, window.clone(), source.clone());
         let (tx, _rx) = test_srv_tx(8);
@@ -19424,7 +19340,7 @@ mod tests {
             "expected a Decode (connection-reset) error, got {err:?}"
         );
         assert_eq!(
-            window.load(std::sync::atomic::Ordering::Relaxed),
+            window.credit(),
             0,
             "a malformed ACK must NOT fabricate credits"
         );
@@ -19435,12 +19351,11 @@ mod tests {
     /// the decoded count — no fabricated default.
     #[epics_macros_rs::epics_test]
     async fn monitor_ack_well_formed_refills_window_by_count() {
-        use std::sync::atomic::{AtomicU32, Ordering};
         let order = ByteOrder::Little;
         let sid: u32 = 3;
         let ioid: u32 = 88;
 
-        let window = Arc::new(AtomicU32::new(0));
+        let window = MonitorWindow::new(0);
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut channels = ack_test_channels(sid, ioid, window.clone(), source.clone());
 
@@ -19480,7 +19395,7 @@ mod tests {
         .await
         .expect("well-formed MONITOR ACK ok");
         assert_eq!(
-            window.load(Ordering::Relaxed),
+            window.credit(),
             3,
             "window must refill by exactly the decoded ack-count"
         );
@@ -19494,13 +19409,12 @@ mod tests {
     /// `usize` — the divergence pvxs avoids with a `size_t` window.
     #[epics_macros_rs::epics_test]
     async fn monitor_ack_refill_saturates_instead_of_wrapping() {
-        use std::sync::atomic::{AtomicU32, Ordering};
         let order = ByteOrder::Little;
         let sid: u32 = 3;
         let ioid: u32 = 88;
 
         // Window already near the cap; a large ACK would wrap a raw u32.
-        let window = Arc::new(AtomicU32::new(u32::MAX - 1));
+        let window = MonitorWindow::new(u32::MAX - 1);
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut channels = ack_test_channels(sid, ioid, window.clone(), source.clone());
 
@@ -19540,7 +19454,7 @@ mod tests {
         .await
         .expect("well-formed MONITOR ACK ok");
         assert_eq!(
-            window.load(Ordering::Relaxed),
+            window.credit(),
             u32::MAX,
             "refill must saturate at u32::MAX, not wrap to a tiny value"
         );
@@ -19603,14 +19517,13 @@ mod tests {
     /// Build a single started MONITOR op for the ACK validate-order tests.
     /// `executing` fires the initial Idle->Executing
     /// edge on `monitor_start_ctl` (recording "start:true" — callers clear the
-    /// log after build when they need a clean slate); `wm`, when set, also
-    /// seeds the watermark sequence to the "below high" (drained) parity so an
-    /// ACK refill can cross HIGH.
+    /// log after build when they need a clean slate); `high`, when set, is the
+    /// high mark of a monitor that has been drained.
     fn ack_order_channels(
         ids: (u32, u32),
         executing: bool,
-        window: Arc<std::sync::atomic::AtomicU32>,
-        wm: Option<(usize, usize)>,
+        window: Arc<MonitorWindow>,
+        high: Option<usize>,
         src: &DynSource,
         intro: &FieldDesc,
     ) -> ChannelTable {
@@ -19621,16 +19534,17 @@ mod tests {
             BitSet::all_set(intro.total_bits()),
         );
         op.monitor_started = true;
+        let marks = high.map(|high| MonitorMarks {
+            told: 2.into(),
+            ..MonitorMarks::new(1, window.clone(), high)
+        });
         op.monitor_window = Some(window);
-        op.monitor_wm = wm;
-        // HIGH fires only from the low side, so a watermark test seeds 0;
-        // without a watermark the seed is irrelevant.
-        op.monitor_wm_side = WatermarkSide::new(if wm.is_some() { 0 } else { 1 });
         let ctl = Arc::new(MonitorStartControl::new(
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
+            marks,
         ));
         if executing {
             ctl.set(true); // Idle->Executing edge (records "start:true")
@@ -19664,121 +19578,6 @@ mod tests {
             .is_executing()
     }
 
-    /// The window is drained by the subscriber and refilled by the ACK
-    /// dispatch, on two tasks. Whichever change comes last decides whether
-    /// the source is left paused, also when it lands while the other task is
-    /// still acting on the window it read before.
-    #[cfg(tokio_backend)]
-    #[epics_macros_rs::epics_test]
-    async fn the_last_window_change_decides_whether_the_source_stays_paused() {
-        use std::sync::atomic::AtomicU32;
-
-        use futures_util::FutureExt;
-
-        const IDS: (u32, u32) = (3, 88);
-        const LEVELS: (usize, usize) = (1, 4);
-        const FULL: u32 = 8;
-
-        /// The op's window, and the two tasks that change it.
-        #[derive(Clone)]
-        struct Dut {
-            src: DynSource,
-            window: Arc<AtomicU32>,
-            wm_side: Arc<WatermarkSide>,
-            channels: Arc<parking_lot::Mutex<ChannelTable>>,
-        }
-
-        impl Dut {
-            fn ack(&self, count: u32) {
-                let order = ByteOrder::Little;
-                let mut payload = Vec::new();
-                payload.put_u32(IDS.0, order);
-                payload.put_u32(IDS.1, order);
-                payload.put_u8(0x80);
-                payload.put_u32(count, order);
-                let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
-                let cred = Arc::new(ClientCredentials::anonymous(peer));
-                handle_op(
-                    &crate::test_reactor(),
-                    &synth_frame(Command::Monitor, order, payload),
-                    &test_srv_tx(8).0,
-                    &mut self.channels.lock(),
-                    order,
-                    &fixed_out_order(order),
-                    OpKind::Monitor,
-                    &crate::server_native::runtime::PvaServerConfig::default(),
-                    &mut crate::pvdata::encode::EncodeTypeCache::new(),
-                    &mut TypeCache::new(),
-                    peer,
-                    &cred,
-                    &discard_mon_fin(),
-                    &discard_exec_fin(),
-                    &ParkCtx {
-                        peer,
-                        cred: &cred,
-                        ready_tx: &discard_park_ready(),
-                    },
-                )
-                .now_or_never()
-                .expect("an ACK is applied without a wait")
-                .expect("a well-formed ACK");
-            }
-
-            fn send(&self, updates: u32) {
-                let credit = MonitorPipelineCredit {
-                    window: Some(&self.window),
-                    wm_levels: Some(LEVELS),
-                    wm_side: &self.wm_side,
-                    monitor_op_id: 1,
-                    src: &self.src,
-                    pv_name: &RecordName::from("dut"),
-                    mon_ctx: &test_channel_ctx(),
-                };
-                (0..updates).for_each(|_| credit.take());
-            }
-        }
-
-        // The last watermark `change` fires, with `race` landing between its
-        // reading of a window `sent` updates below full and the mark it makes.
-        let last_mark = |sent: u32, change: fn(&Dut), race: fn(&Dut)| {
-            let log = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
-            let intro = three_field_intro();
-            let src: DynSource = Arc::new(AckOrderSource {
-                intro: intro.clone(),
-                value: three_field_value(0, 0, 0),
-                log: log.clone(),
-            });
-            let window = Arc::new(AtomicU32::new(0));
-            let channels =
-                ack_order_channels(IDS, true, window.clone(), Some(LEVELS), &src, &intro);
-            let dut = Dut {
-                src,
-                window,
-                wm_side: channels[&IDS.0].ops()[&IDS.1].monitor_wm_side.clone(),
-                channels: Arc::new(parking_lot::Mutex::new(channels)),
-            };
-            dut.ack(FULL);
-            dut.send(sent);
-            log.lock().clear();
-            let racer = dut.clone();
-            WATERMARK_RACE.set(Some(Box::new(move || race(&racer))));
-            change(&dut);
-            assert!(WATERMARK_RACE.take().is_none(), "the race landed");
-            log.lock().pop()
-        };
-
-        assert_eq!(
-            last_mark(FULL - 2, |dut| dut.send(1), |dut| dut.ack(FULL)).as_deref(),
-            Some("watermark:Resume"),
-            "refilled while the subscriber marked it drained"
-        );
-        assert_eq!(
-            last_mark(FULL, |dut| dut.ack(FULL), |dut| dut.send(FULL)).as_deref(),
-            Some("watermark:Pause"),
-            "drained while the ACK dispatch marked it refilled"
-        );
-    }
-
     #[cfg(tokio_backend)]
     /// A truncated `0xC4` (ACK|START) frame with no ACK `u32` must be a
     /// connection-fatal Decode error with NO START side effect: the monitor
@@ -19787,7 +19586,6 @@ mod tests {
     /// lookup or `onStart`.
     #[epics_macros_rs::epics_test]
     async fn monitor_combined_ack_start_truncated_no_side_effect() {
-        use std::sync::atomic::AtomicU32;
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 88u32);
         let intro = three_field_intro();
@@ -19797,7 +19595,7 @@ mod tests {
             value: three_field_value(0, 0, 0),
             log: log.clone(),
         });
-        let window = Arc::new(AtomicU32::new(0));
+        let window = MonitorWindow::new(0);
         // ctl Idle (executing=false) so a real START would fire
         // notify_monitor_start.
         let mut channels =
@@ -19860,7 +19658,6 @@ mod tests {
     /// stays Executing and `notify_monitor_start(false)` never fires.
     #[epics_macros_rs::epics_test]
     async fn monitor_combined_ack_stop_truncated_no_side_effect() {
-        use std::sync::atomic::AtomicU32;
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 88u32);
         let intro = three_field_intro();
@@ -19870,7 +19667,7 @@ mod tests {
             value: three_field_value(0, 0, 0),
             log: log.clone(),
         });
-        let window = Arc::new(AtomicU32::new(0));
+        let window = MonitorWindow::new(0);
         // ctl Executing (executing=true) so a real STOP would pause and fire
         // notify_monitor_start(false).
         let mut channels =
@@ -19933,7 +19730,6 @@ mod tests {
     /// `onHighMark` (Resume watermark) precedes `onStart`.
     #[epics_macros_rs::epics_test]
     async fn monitor_combined_ack_start_wellformed_acks_before_start() {
-        use std::sync::atomic::{AtomicU32, Ordering};
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 88u32);
         let intro = three_field_intro();
@@ -19945,15 +19741,10 @@ mod tests {
         });
         // Drained window (0) with high=0 so any refill crosses HIGH; ctl Idle
         // so START is a real resume and fires onStart(true).
-        let window = Arc::new(AtomicU32::new(0));
-        let mut channels = ack_order_channels(
-            (sid, ioid),
-            false,
-            window.clone(),
-            Some((0, 0)),
-            &src,
-            &intro,
-        );
+        let window = MonitorWindow::new(1);
+        assert!(window.take(Some(0)));
+        let mut channels =
+            ack_order_channels((sid, ioid), false, window.clone(), Some(0), &src, &intro);
         log.lock().clear();
 
         let (tx, _rx) = test_srv_tx(8);
@@ -19993,7 +19784,7 @@ mod tests {
         .await
         .expect("well-formed ACK|START ok");
         assert_eq!(
-            window.load(Ordering::Relaxed),
+            window.credit(),
             3,
             "ACK must refill the window by the decoded count"
         );
@@ -20664,6 +20455,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
+            None,
         ));
         ctl.set(true);
         let mut channels = ChannelTable::new();
@@ -20677,8 +20469,6 @@ mod tests {
                 monitor_end: Some(abort.clone()),
                 mask: BitSet::new(),
                 monitor_window: None,
-                monitor_wm: None,
-                monitor_wm_side: WatermarkSide::new(1),
                 monitor_op_id: next_op_id(),
                 monitor_filters: Arc::new(
                     epics_base_rs::server::database::filters::FilterChain::new(),
@@ -21719,13 +21509,12 @@ mod tests {
     /// the credit window was never refilled.
     #[epics_macros_rs::epics_test]
     async fn monitor_ack_decodes_with_frame_header_order_not_config() {
-        use std::sync::atomic::{AtomicU32, Ordering};
         let config_order = ByteOrder::Little;
         let inbound_order = ByteOrder::Big;
         let sid: u32 = 3;
         let ioid: u32 = 88;
 
-        let window = Arc::new(AtomicU32::new(0));
+        let window = MonitorWindow::new(0);
         let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let mut channels = ack_test_channels(sid, ioid, window.clone(), source.clone());
 
@@ -21765,7 +21554,7 @@ mod tests {
         .await
         .expect("well-formed BE MONITOR ACK ok");
         assert_eq!(
-            window.load(Ordering::Relaxed),
+            window.credit(),
             3,
             "BE ack-count must decode via the frame header order and refill the window"
         );
@@ -24353,8 +24142,6 @@ mod tests {
                 monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: None,
-                monitor_wm: None,
-                monitor_wm_side: WatermarkSide::new(1),
                 monitor_op_id: next_op_id(),
                 monitor_filters: Arc::new(
                     epics_base_rs::server::database::filters::FilterChain::new(),
@@ -25227,7 +25014,7 @@ mod tests {
     // read-loop OWNER removes the op — dropping `monitor_start_ctl`
     // (terminal `notify_monitor_start(false)`) and `monitor_end`. The
     // task reports its identity via `MonitorFinishGuard`; the owner
-    // applies it via `apply_monitor_finish`, gated on the op-instance id
+    // applies it via `apply_monitor_signal`, gated on the op-instance id
     // so a stale signal cannot evict a re-INIT'd op that reused the ioid.
 
     /// Minimal source: serves one PV, records every
@@ -25323,6 +25110,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
+            None,
         );
         // The Idle->Executing edge, so the terminal edge has something to
         // undo and `drop` really calls the callback.
@@ -25373,6 +25161,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
+            None,
         ));
         ctl.set(true); // record the Idle→Executing edge
         op.monitor_start_ctl = Some(ctl); // op now holds the only Arc ref
@@ -25415,6 +25204,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorOpEnd::new(turn.clone(), Arc::new(())),
+            None,
         ));
         ctl.set(true);
         let (end, state) = OpEnd::new();
@@ -25451,7 +25241,7 @@ mod tests {
         let mut mask = BitSet::with_capacity(intro.total_bits());
         (1..intro.total_bits()).for_each(|b| mask.set(b));
         let (wire_tx, mut wire_rx) = test_srv_tx(64);
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let args = MonitorSubscriberArgs {
             sid: 1,
             ioid: 2,
@@ -25467,7 +25257,6 @@ mod tests {
             window: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
-            wm_side: WatermarkSide::new(0),
             monitor_op_id: 7,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
@@ -25538,7 +25327,6 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx: mpsc::unbounded_channel().0,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -25646,7 +25434,7 @@ mod tests {
         let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 4096);
         let host = subscribers.host.clone();
         let mut queues = WriterQueues::new(rx, subscribers);
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let chan_tx = ChannelTx::new(
             tx.clone(),
             crate::server_native::peers::ChannelStat::new("dut".into()),
@@ -25663,7 +25451,6 @@ mod tests {
             window: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
-            wm_side: WatermarkSide::new(0),
             monitor_op_id: 7,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
@@ -25776,6 +25563,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorOpEnd::new(turn.clone(), Arc::new(())),
+            None,
         );
         let mut gate_driver = MonitorGateDriver::new(Some(gate));
         let exec = SubscriberTurn::new(turn);
@@ -25901,7 +25689,7 @@ mod tests {
         });
 
         let (wire_tx, _wire_rx) = test_srv_tx(64);
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let (_join, start_ctl) = spawn_monitor_subscriber(
             &crate::test_reactor(),
             MonitorSubscriberArgs {
@@ -25919,7 +25707,6 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -26014,7 +25801,7 @@ mod tests {
             (0..intro.total_bits()).for_each(|b| mask.set(b));
         }
         let (wire_tx, _wire_rx) = test_srv_tx(64);
-        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let (_join, start_ctl) = spawn_monitor_subscriber(
             &crate::test_reactor(),
             MonitorSubscriberArgs {
@@ -26032,7 +25819,6 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -26103,7 +25889,7 @@ mod tests {
         (1..intro.total_bits()).for_each(|b| mask.set(b));
         let chan = crate::server_native::peers::ChannelStat::new("dut".into());
         let (wire_tx, _wire_rx) = test_srv_tx(64);
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let (join, _start_ctl) = spawn_monitor_subscriber(
             &crate::test_reactor(),
             MonitorSubscriberArgs {
@@ -26118,7 +25904,6 @@ mod tests {
                 window: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
-                wm_side: WatermarkSide::new(0),
                 monitor_op_id: 7,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
@@ -26197,7 +25982,7 @@ mod tests {
         (1..intro.total_bits()).for_each(|b| mask.set(b));
         const WIRE_DEPTH: usize = 4;
         let (wire_tx, wire_rx) = test_srv_tx(WIRE_DEPTH);
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let args = MonitorSubscriberArgs {
             sid: 1,
             ioid: 2,
@@ -26213,7 +25998,6 @@ mod tests {
             window: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
-            wm_side: WatermarkSide::new(0),
             monitor_op_id: 7,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
@@ -26289,13 +26073,13 @@ mod tests {
         let mut channels = bfr12_started_monitor_channels(sid, ioid, op_id, &src, &intro);
 
         // Stale signal: same (sid, ioid) but a DIFFERENT instance id.
-        apply_monitor_finish(
+        apply_monitor_signal(
             &mut channels,
-            MonitorFinished {
+            MonitorSignal::Finished(MonitorId {
                 sid,
                 ioid,
                 op_id: op_id + 999,
-            },
+            }),
         );
         assert!(
             channels[&sid].ops().contains_key(&ioid),
@@ -26308,7 +26092,10 @@ mod tests {
         );
 
         // Matching signal removes the op and fires the terminal edge once.
-        apply_monitor_finish(&mut channels, MonitorFinished { sid, ioid, op_id });
+        apply_monitor_signal(
+            &mut channels,
+            MonitorSignal::Finished(MonitorId { sid, ioid, op_id }),
+        );
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "a matching op_id removes the op from ch.ops"
@@ -26340,7 +26127,10 @@ mod tests {
             channels[&sid].ops().contains_key(&ioid),
             "precondition: a started monitor op trips the duplicate-INIT gate"
         );
-        apply_monitor_finish(&mut channels, MonitorFinished { sid, ioid, op_id });
+        apply_monitor_signal(
+            &mut channels,
+            MonitorSignal::Finished(MonitorId { sid, ioid, op_id }),
+        );
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "after FINISH the ioid is free → a re-INIT is accepted as fresh, not duplicate"
@@ -26383,7 +26173,7 @@ mod tests {
         );
 
         let (tx, mut rx) = test_srv_tx(64);
-        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
@@ -26478,8 +26268,11 @@ mod tests {
             .await
             .expect("subscriber task must signal completion to the read-loop owner")
             .expect("completion channel stays open");
+        let MonitorSignal::Finished(ended) = fin else {
+            panic!("not the end: {fin:?}");
+        };
         assert_eq!(
-            (fin.sid, fin.ioid, fin.op_id),
+            (ended.sid, ended.ioid, ended.op_id),
             (sid, ioid, op_id),
             "the signal identifies the exact op instance that ended"
         );
@@ -26508,7 +26301,7 @@ mod tests {
         assert!(saw_finish, "source close emits a MONITOR FINISH frame");
 
         // Owner applies the signal: op removed, terminal Executing→Idle.
-        apply_monitor_finish(&mut channels, fin);
+        apply_monitor_signal(&mut channels, fin);
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "owner removes the op from ch.ops on monitor finish"
@@ -28900,7 +28693,6 @@ mod reply_order_tests {
             window: None,
             filters: Default::default(),
             monitor_options: Default::default(),
-            wm_side: WatermarkSide::new(0),
             monitor_op_id: 1,
             mon_fin_tx: mpsc::unbounded_channel().0,
             out_order: Default::default(),
@@ -31531,7 +31323,7 @@ mod autoexec_tests {
         }
     }
 
-    fn discard_mon_fin() -> mpsc::UnboundedSender<MonitorFinished> {
+    fn discard_mon_fin() -> mpsc::UnboundedSender<MonitorSignal> {
         mpsc::unbounded_channel().0
     }
 
@@ -31835,7 +31627,7 @@ mod r14_tests {
         // guard, so a throwaway completion sender with its receiver dropped
         // is sufficient. (`r14_tests` is a sibling module and cannot reach
         // `tests::discard_mon_fin`.)
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let (exec_fin_tx, _exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
         handle_op(
             &crate::test_reactor(),
@@ -32015,7 +31807,7 @@ mod flat_get_tests {
             ),
             payload: payload.into(),
         };
-        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorSignal>();
         let (exec_fin_tx, _exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
         handle_op(
@@ -32353,7 +32145,7 @@ mod bfr15_tests {
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let mon = mpsc::unbounded_channel::<MonitorFinished>().0;
+        let mon = mpsc::unbounded_channel::<MonitorSignal>().0;
         let (exec_tx, _exec_rx) = mpsc::unbounded_channel::<ExecFinished>();
 
         // First EXEC: op was Idle → accepted, now Executing, source read spawned.
@@ -32450,7 +32242,7 @@ mod bfr15_tests {
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let mon = mpsc::unbounded_channel::<MonitorFinished>().0;
+        let mon = mpsc::unbounded_channel::<MonitorSignal>().0;
         let (exec_tx, _exec_rx) = mpsc::unbounded_channel::<ExecFinished>();
 
         handle_op(
@@ -32542,7 +32334,7 @@ mod bfr15_tests {
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let mon = mpsc::unbounded_channel::<MonitorFinished>().0;
+        let mon = mpsc::unbounded_channel::<MonitorSignal>().0;
         let (exec_tx, _exec_rx) = mpsc::unbounded_channel::<ExecFinished>();
 
         handle_op(
@@ -32678,7 +32470,7 @@ mod bfr15_tests {
             &mut TypeCache::new(),
             peer,
             &cred,
-            &mpsc::unbounded_channel::<MonitorFinished>().0,
+            &mpsc::unbounded_channel::<MonitorSignal>().0,
             &exec_tx,
             &ParkCtx {
                 peer,
@@ -32756,7 +32548,7 @@ mod bfr15_tests {
                 &mut TypeCache::new(),
                 peer,
                 &cred,
-                &mpsc::unbounded_channel::<MonitorFinished>().0,
+                &mpsc::unbounded_channel::<MonitorSignal>().0,
                 &exec_tx,
                 &ParkCtx {
                     peer,
@@ -32849,7 +32641,7 @@ mod bfr15_tests {
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        let mon = mpsc::unbounded_channel::<MonitorFinished>().0;
+        let mon = mpsc::unbounded_channel::<MonitorSignal>().0;
         let exec_tx = mpsc::unbounded_channel::<ExecFinished>().0;
 
         handle_op(
@@ -34370,7 +34162,7 @@ mod tx_byte_budget_tests {
             .send_hosting(1, b"i".to_vec(), |tx| {
                 let none = tx.tx.finish_with(MonitorFinishGuard {
                     tx: fin_tx,
-                    fin: MonitorFinished { sid, ioid, op_id },
+                    fin: MonitorId { sid, ioid, op_id },
                 });
                 assert!(none.is_none());
                 let exec = SubscriberTurn::new(MonitorTurn::new());
@@ -34400,7 +34192,7 @@ mod tx_byte_budget_tests {
         queues.fill(None, &mut batch).await;
         assert_eq!(batch.frames(), vec![b"i".to_vec(), vec![2u8; 30]]);
         let fin = fin_rx.try_recv().expect("the finish rides with the FINISH");
-        apply_monitor_finish(&mut channels, fin);
+        apply_monitor_signal(&mut channels, fin);
         assert!(channels[&sid].ops().get(&ioid).is_none());
     }
 
@@ -35409,7 +35201,7 @@ mod hosted_subscriber_tests {
         let arm_list = [
             super::Arm::WriterClosed,
             super::Arm::Created,
-            super::Arm::MonitorFinished,
+            super::Arm::MonitorSignal,
             super::Arm::ExecFinished,
             super::Arm::ParkReady,
             super::Arm::Invalidated,
@@ -35484,6 +35276,8 @@ mod hosted_subscriber_tests {
         mod held_handlers;
         #[cfg(local_account_db)]
         mod slow_roles;
+        #[cfg(local_account_db)]
+        mod told_in_order;
 
         const BATCH: u32 = 8;
 

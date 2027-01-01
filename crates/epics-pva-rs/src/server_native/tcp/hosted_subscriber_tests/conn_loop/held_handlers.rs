@@ -11,7 +11,7 @@ use super::*;
 use crate::pv_request::build_pv_request_pipeline;
 use crate::server_native::{SharedPV, SharedSource};
 
-fn desc() -> FieldDesc {
+pub(super) fn desc() -> FieldDesc {
     FieldDesc::Structure {
         struct_id: "epics:nt/NTScalar:1.0".into(),
         fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
@@ -190,7 +190,6 @@ fn on_start(pv: &SharedPV, work: Work) {
     }));
 }
 
-#[cfg(tokio_backend)]
 fn on_low_mark(pv: &SharedPV, work: Work) {
     pv.set_on_low_mark(Arc::new(move |_| work.run()));
 }
@@ -353,6 +352,7 @@ fn told_in_turn(
     while heard().expect("the first callback runs") != told[0] {}
     meanwhile(&mut stream, sid, &dut);
     end.send(()).unwrap();
+    drop(end);
     assert_eq!([heard(), heard()], [Ok(told[1]), Ok(told[2])]);
 }
 
@@ -363,11 +363,9 @@ fn low_then_high(driver: Driver) {
         pv.set_on_high_mark(Arc::new(move |_| high.say("high")));
     };
     let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV| {
-        let codec = PvaCodec::new();
-        let get = codec.build_get_init(sid, 2, &build_pv_request_value_only(false));
-        let both = [codec.build_monitor_ack(sid, 1, 1), get].concat();
-        stream.write_all(&both).unwrap();
-        next(stream, Command::Get);
+        stream
+            .write_all(&PvaCodec::new().build_monitor_ack(sid, 1, 1))
+            .unwrap();
     };
     let told = ["low", "low ended", "high"];
     told_in_turn(driver, install, monitor, meanwhile, told);
@@ -487,6 +485,7 @@ macro_rules! on_every_driver {
         }
     )*};
 }
+pub(super) use on_every_driver;
 
 on_every_driver! {
     a_put_handler: |driver| holds_nobody_else(driver, on_put, put);
@@ -494,8 +493,6 @@ on_every_driver! {
     a_first_connect_handler: |driver| holds_nobody_else(driver, on_first_connect, begin_channel);
     a_last_disconnect_handler: |driver| holds_nobody_else(driver, on_last_disconnect, |s| _ = end_channel(s));
     a_start_handler: |driver| holds_nobody_else(driver, on_start, |s| _ = monitor(s));
-    // The thread backend sends all clients' updates on one thread.
-    #[cfg(tokio_backend)]
     a_low_mark_handler: |driver| holds_nobody_else(driver, on_low_mark, |s| _ = monitor(s));
     a_high_mark_handler: |driver| holds_nobody_else(driver, on_high_mark, |s| _ = acknowledge(s));
     an_auth_hook: an_auth_hook_holds_nobody_else;

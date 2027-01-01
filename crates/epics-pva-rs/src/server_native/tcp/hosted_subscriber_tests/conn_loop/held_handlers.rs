@@ -337,7 +337,7 @@ fn told_in_turn(
     driver: Driver,
     install: fn(&SharedPV, Told),
     ask: fn(&mut TcpStream) -> u32,
-    meanwhile: fn(&mut TcpStream, u32, &SharedPV),
+    meanwhile: fn(&mut TcpStream, u32, &SharedPV, &mut TcpStream),
     told: [&str; 3],
 ) {
     let source = SharedSource::new();
@@ -347,10 +347,11 @@ fn told_in_turn(
     let end_of = Arc::new(Mutex::new(ends));
     install(&dut, Told { say, end: end_of });
     let (_server, mut stream) = (driver.serve)(Arc::new(source), isolated_config());
+    let mut other = connect(stream.peer_addr().unwrap());
     let sid = ask(&mut stream);
     let heard = || says.recv_timeout(fact_budget::FACT_BUDGET);
     while heard().expect("the first callback runs") != told[0] {}
-    meanwhile(&mut stream, sid, &dut);
+    meanwhile(&mut stream, sid, &dut, &mut other);
     end.send(()).unwrap();
     drop(end);
     assert_eq!([heard(), heard()], [Ok(told[1]), Ok(told[2])]);
@@ -362,7 +363,7 @@ fn low_then_high(driver: Driver) {
         pv.set_on_low_mark(Arc::new(move |_| told.work("low", "low ended")));
         pv.set_on_high_mark(Arc::new(move |_| high.say("high")));
     };
-    let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV| {
+    let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV, _: &mut TcpStream| {
         stream
             .write_all(&PvaCodec::new().build_monitor_ack(sid, 1, 1))
             .unwrap();
@@ -377,7 +378,7 @@ fn high_then_low(driver: Driver) {
         pv.set_on_high_mark(Arc::new(move |_| told.work("high", "high ended")));
         pv.set_on_low_mark(Arc::new(move |_| low.say("low")));
     };
-    let meanwhile = |stream: &mut TcpStream, _, pv: &SharedPV| {
+    let meanwhile = |stream: &mut TcpStream, _, pv: &SharedPV, _: &mut TcpStream| {
         pv.try_post(nt_scalar(2.0));
         next(stream, Command::Monitor);
     };
@@ -391,8 +392,14 @@ fn last_then_first(driver: Driver) {
         pv.on_last_disconnect(move |_| told.work("last", "last ended"));
         pv.on_first_connect(move |_| first.say("first"));
     };
-    let meanwhile = |stream: &mut TcpStream, _, _: &SharedPV| {
-        create_channel(&mut connect(stream.peer_addr().unwrap()));
+    // The answer to the first says that the server is at the second.
+    let meanwhile = |_: &mut TcpStream, _, _: &SharedPV, other: &mut TcpStream| {
+        let codec = PvaCodec::new();
+        let create = |cid, name| codec.build_create_channel(cid, name);
+        other
+            .write_all(&[create(1, "none"), create(2, "dut")].concat())
+            .unwrap();
+        next(other, Command::CreateChannel);
     };
     let told = ["last", "last ended", "first"];
     told_in_turn(driver, install, end_channel, meanwhile, told);
@@ -405,7 +412,7 @@ fn start_then_stop(driver: Driver) {
             false => told.say("stop"),
         }));
     };
-    let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV| {
+    let meanwhile = |stream: &mut TcpStream, sid, _: &SharedPV, _: &mut TcpStream| {
         stream
             .write_all(&PvaCodec::new().build_monitor_pause(sid, 1))
             .unwrap();

@@ -194,7 +194,7 @@ pub const FORM_CHOICES: [&str; 7] = [
 /// read but never by a property event. See [`FORM_CHOICES`] and the callers'
 /// read-leaf assembly.
 pub fn property_leaves(props: PropertySupport) -> Vec<&'static str> {
-    let mut leaves = Vec::new();
+    let mut leaves = Vec::with_capacity(12);
     if props.units {
         leaves.push("display.units");
     }
@@ -299,6 +299,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every GET builds this list, and a `realloc` passes malloc's thread cache.
+    #[test]
+    fn the_longest_list_is_allocated_once() {
+        let props = PropertySupport {
+            enum_strs: true,
+            ..PropertySupport::NUMERIC
+        };
+        let before = crate::test_alloc::this_thread();
+        let leaves = property_leaves(props);
+        assert_eq!(crate::test_alloc::this_thread() - before, 1, "{leaves:?}");
     }
 
     /// `ai`/`ao`/`calc`: every rset slot, `DBF_DOUBLE` VAL. Pinned against the

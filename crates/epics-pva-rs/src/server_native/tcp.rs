@@ -3447,6 +3447,10 @@ mod chan_table {
 
     pub(super) struct ChannelTable {
         by_sid: HashMap<u32, ChannelState>,
+        /// The channels whose source [holds them
+        /// open](ChannelControl::hold_open), and the CREATE_CHANNEL answer
+        /// that tells the client their SID.
+        opening: HashMap<u32, (ChannelState, Vec<u8>)>,
         /// IOID → SID of the channel holding it in `ops` or `parked`.
         owner_by_ioid: HashMap<u32, u32>,
         /// pvxs `ServerConn::nextSID` (`serverconn.h:141`).
@@ -3462,6 +3466,7 @@ mod chan_table {
         pub(super) fn starting_at(next_sid: u32) -> Self {
             Self {
                 by_sid: HashMap::new(),
+                opening: HashMap::new(),
                 owner_by_ioid: HashMap::new(),
                 next_sid,
                 ended_puts: EndedPuts::default(),
@@ -3475,13 +3480,13 @@ mod chan_table {
         pub(super) fn alloc_sid(&mut self) -> Option<u32> {
             // A table holding every value but the sentinel has no free SID,
             // and the skip loop below would never end.
-            if self.by_sid.len() >= u32::MAX as usize {
+            if self.by_sid.len() + self.opening.len() >= u32::MAX as usize {
                 return None;
             }
             loop {
                 let sid = self.next_sid;
                 self.next_sid = sid.wrapping_add(1);
-                if sid != CREATE_CHANNEL_NO_SID && !self.by_sid.contains_key(&sid) {
+                if sid != CREATE_CHANNEL_NO_SID && !self.is_taken(sid) {
                     return Some(sid);
                 }
             }
@@ -3490,7 +3495,35 @@ mod chan_table {
         /// Whether `sid` named a channel of this connection that is gone.
         pub(super) fn sid_is_spent(&self, sid: u32) -> bool {
             sid.wrapping_sub(FIRST_SID) < self.next_sid.wrapping_sub(FIRST_SID)
-                && !self.by_sid.contains_key(&sid)
+                && !self.is_taken(sid)
+        }
+
+        fn is_taken(&self, sid: u32) -> bool {
+            self.by_sid.contains_key(&sid) || self.opening.contains_key(&sid)
+        }
+
+        /// Keep `answer`, and the client from channel `sid`, until
+        /// [`Self::answer_kept`].
+        pub(super) fn keep_answer(&mut self, sid: u32, answer: Vec<u8>) {
+            if let Some(ch) = self.remove(&sid) {
+                self.opening.insert(sid, (ch, answer));
+            }
+        }
+
+        /// Open the channel `control` is of to the client, with the answer to
+        /// send, if one was kept.
+        pub(super) fn answer_kept(&mut self, control: &ChannelControl) -> Option<Vec<u8>> {
+            let sid = control.sid();
+            let kept = self.opening.get(&sid);
+            kept.filter(|(ch, _)| ch.control == *control)?;
+            let (ch, answer) = self.opening.remove(&sid)?;
+            self.insert(sid, ch);
+            Some(answer)
+        }
+
+        /// The channels [`Self::keep_answer`] keeps.
+        pub(super) fn opening(&self) -> impl Iterator<Item = &ChannelState> {
+            self.opening.values().map(|(ch, _)| ch)
         }
 
         /// Open `ch` under `sid`, indexing every op it already holds. A
@@ -3528,9 +3561,10 @@ mod chan_table {
             self.ended_puts.type_of(sid, ioid)
         }
 
-        pub(super) fn drain(&mut self) -> std::collections::hash_map::Drain<'_, u32, ChannelState> {
+        pub(super) fn drain(&mut self) -> impl Iterator<Item = (u32, ChannelState)> {
             self.owner_by_ioid.clear();
-            self.by_sid.drain()
+            let opening = self.opening.drain().map(|(sid, (ch, _))| (sid, ch));
+            self.by_sid.drain().chain(opening)
         }
 
         pub(super) fn get_mut(&mut self, sid: &u32) -> Option<ChannelMut<'_>> {
@@ -9386,7 +9420,8 @@ pub(super) async fn handle_connection_io(
     // (server shutdown). Without the guard a closed mpsc `recv()` resolves
     // `None` immediately and forever, busy-looping the read loop.
     let mut inv_closed = false;
-    // Out-of-band closes of one channel each, from its `ChannelControl`.
+    // Channels whose source closed them, or is done opening them, each from
+    // its `ChannelControl`.
     // This connection keeps a sender to mint controls with, so the arm
     // never sees the queue end.
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<ChannelControl>();
@@ -9672,8 +9707,7 @@ pub(super) async fn handle_connection_io(
                     // newly-created channel (pvxs serverchan.cpp:151-152
                     // `ch->statTx += 16u`); the failure reply belongs to no
                     // channel and stays connection-level.
-                    let mut reply_stat: Option<Arc<crate::server_native::peers::ChannelStat>> =
-                        None;
+                    let mut opened = None;
                     // A resolved name still needs a SID, allocated here at the
                     // insert — the one place that hands them out.
                     let admitted = cc.resolved.map(|resolved| (channels.alloc_sid(), resolved));
@@ -9693,7 +9727,7 @@ pub(super) async fn handle_connection_io(
                             // (pvxs copies `chan->reportInfo` into the report at
                             // `server.cpp`).
                             stat.set_report_info(resolved.report_info);
-                            reply_stat = Some(stat.clone());
+                            opened = Some(sid);
                             channels.insert(
                                 sid,
                                 ChannelState::new(
@@ -9771,8 +9805,14 @@ pub(super) async fn handle_connection_io(
                     let mut buf = Vec::new();
                     h.write_into(&mut buf);
                     buf.extend_from_slice(&payload);
-                    if let Some(stat) = &reply_stat {
-                        stat.add_tx(buf.len());
+                    if let Some(sid) = opened
+                        && let Some(ch) = channels.get(&sid)
+                    {
+                        if ch.control.is_opening() {
+                            channels.keep_answer(sid, buf);
+                            continue;
+                        }
+                        ch.stat.add_tx(buf.len());
                     }
                     tx.reply_out_of_turn(buf).await;
                     continue;
@@ -9922,12 +9962,21 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::Closed(control) => {
-                    if let Some(control) = control {
-                        if control.is_answering()
-                            && let Some(ch) = channels.controlled(&control)
-                        {
-                            ch.end_monitors();
+                    let Some(control) = control else {
+                        continue;
+                    };
+                    if let Some(answer) = channels.answer_kept(&control) {
+                        if let Some(ch) = channels.controlled(&control) {
+                            ch.stat.add_tx(answer.len());
                         }
+                        tx.reply_out_of_turn(answer).await;
+                    }
+                    if control.is_answering()
+                        && let Some(ch) = channels.controlled(&control)
+                    {
+                        ch.end_monitors();
+                    }
+                    if control.is_closed() {
                         closing.push(control);
                     }
                     continue;
@@ -10964,6 +11013,9 @@ async fn invalidate_named_channels(
     channels: &mut ChannelTable,
     ctx: &ChannelTeardownCtx<'_>,
 ) -> usize {
+    // The client of one that is not open to it yet has to be told both.
+    let opening = channels.opening().filter(|ch| ch.name == *pv);
+    opening.for_each(|ch| ch.control.close());
     let victims: Vec<(u32, u32)> = channels
         .iter()
         .filter(|(_, ch)| ch.name == *pv)
@@ -22125,6 +22177,24 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             2
         );
+        let waits = |sid, name: &str| {
+            let ch = ChannelState::detached(ChannelOpen {
+                name: name.into(),
+                cid: sid,
+                sid,
+                introspection: None,
+                source: source.clone(),
+                stat: crate::server_native::peers::ChannelStat::new(name.into()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            });
+            (sid, ch)
+        };
+        let waiting = [waits(3, "X"), waits(4, "Y")].map(|(sid, ch)| {
+            let control = ch.control.clone();
+            channels.insert(sid, ch);
+            channels.keep_answer(sid, vec![sid as u8]);
+            control
+        });
 
         let (tx, mut rx) = test_srv_tx(8);
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
@@ -22139,6 +22209,8 @@ mod tests {
         let torn =
             invalidate_named_channels(&RecordName::from("X"), &mut channels, &teardown).await;
 
+        assert_eq!(waiting.each_ref().map(|c| c.is_closed()), [true, false]);
+        assert_eq!(channels.answer_kept(&waiting[0]), Some(vec![3]));
         assert_eq!(torn, 1, "exactly the one channel named X is torn down");
         assert!(!channels.contains_key(&1), "X (sid 1) removed");
         assert!(channels.contains_key(&2), "Y (sid 2) survives a drop of X");

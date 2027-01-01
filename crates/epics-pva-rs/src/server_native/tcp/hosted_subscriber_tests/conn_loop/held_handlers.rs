@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-use super::slow_roles::{Driver, blocking};
+use super::slow_roles::{BLOCKING_THREADS, Driver, blocking};
 #[cfg(tokio_backend)]
 use super::slow_roles::{reactor_on, tokio_on};
 use super::*;
@@ -421,6 +421,183 @@ fn start_then_stop(driver: Driver) {
     told_in_turn(driver, install, monitor, meanwhile, told);
 }
 
+/// `dut`, whose first client is at its first-connect callback, and `news`.
+struct Opening {
+    dut: SharedPV,
+    server: Server,
+    _first: TcpStream,
+    says: mpsc::Receiver<&'static str>,
+    end: mpsc::Sender<()>,
+}
+
+impl Opening {
+    fn begin(driver: &Driver) -> Self {
+        let source = SharedSource::new();
+        pv(&source, "news").on_put(|_, _| Ok(()));
+        let dut = pv(&source, "dut");
+        let (say, says) = mpsc::channel();
+        let (end, ends) = mpsc::channel();
+        let end_of = Arc::new(Mutex::new(ends));
+        let told = Told { say, end: end_of };
+        let last = told.clone();
+        dut.on_first_connect(move |_| told.work("first", "first ended"));
+        dut.on_last_disconnect(move |_| last.say("last"));
+        let (server, mut first) = (driver.serve)(Arc::new(source), isolated_config());
+        begin_channel(&mut first);
+        let opening = Self {
+            dut,
+            server,
+            _first: first,
+            says,
+            end,
+        };
+        assert_eq!(opening.hear(), "first");
+        opening
+    }
+
+    fn hear(&self) -> &'static str {
+        let said = self.says.recv_timeout(fact_budget::FACT_BUDGET);
+        said.expect("the next callback runs")
+    }
+
+    fn client(&self) -> TcpStream {
+        connect(self._first.peer_addr().unwrap())
+    }
+
+    /// One more client, whose open of `dut`, its channel 2, has arrived.
+    fn opener(&self) -> TcpStream {
+        let (mut opener, attached) = (self.client(), self.dut.channel_count());
+        opener
+            .write_all(&PvaCodec::new().build_create_channel(2, "dut"))
+            .unwrap();
+        self.until("an open", || self.dut.channel_count() > attached);
+        opener
+    }
+
+    fn assert_works(&self, what: &str) {
+        assert!(self.says.try_recv().is_err(), "{what} waited");
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        while !done() {
+            self.assert_works(what);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.assert_works(what);
+    }
+
+    fn end(&self) {
+        self.end.send(()).unwrap();
+    }
+}
+
+/// The sid of channel `cid`, which the next answer opens.
+fn opened(stream: &mut TcpStream, cid: u32) -> u32 {
+    let (hdr, body) = next(stream, Command::CreateChannel);
+    assert_eq!((u32_at(&hdr, &body, 0), body[8]), (cid, 0xFF));
+    u32_at(&hdr, &body, 4)
+}
+
+fn search(stream: &mut TcpStream) {
+    let search = PvaCodec::new().build_search(1, 1, "news", [0; 4], 5076, false);
+    stream.write_all(&search).unwrap();
+    next(stream, Command::SearchResponse);
+}
+
+fn get(stream: &mut TcpStream, sid: u32, ioid: u32) {
+    let codec = PvaCodec::new();
+    let init = codec.build_get_init(sid, ioid, &build_pv_request_value_only(false));
+    stream
+        .write_all(&[init, codec.build_get(sid, ioid)].concat())
+        .unwrap();
+    for _ in 0..2 {
+        let (hdr, body) = next(stream, Command::Get);
+        assert!(op_reply(&hdr, &body).3);
+    }
+}
+
+fn open_news(stream: &mut TcpStream) -> u32 {
+    stream
+        .write_all(&PvaCodec::new().build_create_channel(3, "news"))
+        .unwrap();
+    opened(stream, 3)
+}
+
+/// An open waits for the first-connect callback, its client's other requests
+/// do not.
+fn an_open_waits_alone(driver: Driver) {
+    let opening = Opening::begin(&driver);
+    let mut stream = opening.client();
+    stream
+        .write_all(&PvaCodec::new().build_create_channel(2, "dut"))
+        .unwrap();
+    let news = open_news(&mut stream);
+    get(&mut stream, news, 1);
+    opening.assert_works("a GET");
+    stream.write_all(&whole_put(news, 2)).unwrap();
+    for _ in 0..2 {
+        let (hdr, body) = next(&mut stream, Command::Put);
+        assert!(op_reply(&hdr, &body).3);
+    }
+    opening.assert_works("a PUT");
+
+    opening.end();
+    let dut = opened(&mut stream, 2);
+    assert_eq!(opening.says.try_recv(), Ok("first ended"));
+    get(&mut stream, dut, 3);
+}
+
+/// More clients than the runtime has threads to wait with open a PV whose
+/// first-connect callback works: the others are served.
+fn many_opens_wait(driver: Driver) {
+    let opening = Opening::begin(&driver);
+    let mut openers: Vec<_> = (0..BLOCKING_THREADS + 4)
+        .map(|_| opening.opener())
+        .collect();
+    let mut other = opening.client();
+    search(&mut other);
+    let news = open_news(&mut other);
+    get(&mut other, news, 1);
+    opening.assert_works("another client");
+
+    opening.end();
+    for opener in &mut openers {
+        let dut = opened(opener, 2);
+        get(opener, dut, 1);
+    }
+}
+
+/// An open that waits keeps neither its client, nor the server, nor the PV.
+fn an_open_that_waits_leaves(driver: Driver) {
+    let opening = Opening::begin(&driver);
+    drop(opening.opener());
+    let one_left = || (driver.live)(&opening.server) == 1;
+    opening.until("a client's end", one_left);
+    let _opener = opening.opener();
+    (driver.stop)(&opening.server);
+    opening.until("the server's stop", one_left);
+
+    opening.end();
+    assert_eq!(opening.hear(), "first ended");
+    assert_eq!(opening.hear(), "last");
+}
+
+/// A PV closed while an open waits ends that channel, which its client has to
+/// know to open it again.
+fn a_close_ends_an_open_that_waits(driver: Driver) {
+    let opening = Opening::begin(&driver);
+    let mut opener = opening.opener();
+    opening.dut.close();
+    let dut = opened(&mut opener, 2);
+    let (hdr, body) = next(&mut opener, Command::DestroyChannel);
+    assert_eq!(u32_at(&hdr, &body, 0), dut);
+    opening.assert_works("the channel's end");
+
+    opening.end();
+    assert_eq!(opening.hear(), "first ended");
+    assert_eq!(opening.hear(), "last");
+}
+
 /// The post is the program's own, right before the put that runs the handler.
 #[cfg(tokio_backend)]
 fn a_task_s_put(pv: &SharedPV, work: Work) {
@@ -509,4 +686,8 @@ on_every_driver! {
     a_last_disconnect_then_a_first_connect: last_then_first;
     a_start_then_a_stop: start_then_stop;
     a_disconnect: a_client_that_leaves;
+    an_open: an_open_waits_alone;
+    many_opens: many_opens_wait;
+    an_open_that_leaves: an_open_that_waits_leaves;
+    an_open_of_a_closed_pv: a_close_ends_an_open_that_waits;
 }

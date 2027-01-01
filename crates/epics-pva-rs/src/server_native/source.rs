@@ -11,6 +11,7 @@ use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
 use std::borrow::Cow;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::update_queue::{QueueBudget, held_bytes};
@@ -910,6 +911,8 @@ pub struct ChannelControl(Arc<ChannelControlInner>);
 
 struct ChannelControlInner {
     sid: u32,
+    /// Its CREATE_CHANNEL is answered once this is over.
+    opening: AtomicBool,
     monitors: Mutex<ChannelMonitors>,
 }
 
@@ -930,12 +933,36 @@ enum ChannelMonitors {
 
 impl ChannelControl {
     /// Channel `sid` of a connection that takes its [`Self::close`]
-    /// requests from `close`.
+    /// requests from `close`, and its source's word that an open it put off
+    /// is over.
     pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
         Self(Arc::new(ChannelControlInner {
             sid,
+            opening: AtomicBool::new(false),
             monitors: Mutex::new(ChannelMonitors::Open(Vec::new(), close)),
         }))
+    }
+
+    /// The source, in its [`ChannelSource::notify_channel_open`], puts the
+    /// answer to the channel's CREATE_CHANNEL off until [`Self::opened`].
+    pub(crate) fn hold_open(&self) {
+        self.0.opening.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends what [`Self::hold_open`] began. The connection answers a channel
+    /// closed before this for the close.
+    pub(crate) fn opened(&self) {
+        if !self.0.opening.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        if let ChannelMonitors::Open(_, changed) = &*monitors {
+            let _ = changed.send(self.clone());
+        }
+    }
+
+    pub(crate) fn is_opening(&self) -> bool {
+        self.0.opening.load(Ordering::Relaxed)
     }
 
     /// The source opened a monitor on the channel, which `queue` ends.

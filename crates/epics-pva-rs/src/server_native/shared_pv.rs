@@ -26,13 +26,12 @@ use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use std::thread::ThreadId;
 
 use epics_base_rs::runtime::background::facility;
 use epics_base_rs::runtime::sync::mpsc::error::TryRecvError;
 use epics_base_rs::runtime::task::run_blocking;
 use epics_base_rs::types::RecordName;
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use super::update_queue::{Posted, QueueBudget, UpdateQueue, held_bytes};
@@ -113,7 +112,9 @@ pub type OnRpcAsyncFn = Arc<
 /// Lifecycle callback fired when the first subscriber connects or the
 /// last one disappears. pvxs `SharedPV::onFirstConnect` /
 /// `SharedPV::onLastDisconnect` (sharedpv.cpp:303-323). It holds its client
-/// while it runs, as an [`OnRpcFn`] does, and those that open the PV meanwhile.
+/// while it runs, as an [`OnRpcFn`] does. Another client that opens the PV
+/// meanwhile has that one answer after it, and the rest at once: a callback
+/// must not wait for such a client to be connected.
 pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 
 /// Callback for a pipelined monitor's window, the number of updates that may
@@ -866,6 +867,11 @@ impl AttachedChannels {
             self.closing.insert(channel);
         }
     }
+
+    /// The first connection of those open was told.
+    fn opened(&self) {
+        self.open.iter().for_each(ChannelControl::opened);
+    }
 }
 
 /// A change of [`AttachedChannels`] that has a callback.
@@ -873,26 +879,6 @@ impl AttachedChannels {
 enum LifecycleEdge {
     FirstConnect,
     LastDisconnect,
-}
-
-/// The edges whose callbacks have not returned yet, in the order the channel
-/// set changed. One thread runs them at a time, as pvxs's one server worker
-/// does.
-#[derive(Default)]
-struct LifecycleEdges {
-    untold: VecDeque<LifecycleEdge>,
-    /// The one that runs them.
-    teller: Option<ThreadId>,
-    told: Arc<Condvar>,
-}
-
-impl LifecycleEdges {
-    /// A callback that attaches a channel itself does not wait for its own end.
-    fn first_connect_told_elsewhere(&self) -> bool {
-        self.teller
-            .is_some_and(|teller| teller != std::thread::current().id())
-            && self.untold.contains(&LifecycleEdge::FirstConnect)
-    }
 }
 
 /// Per-PV state stored inside [`SharedPV`].
@@ -919,7 +905,10 @@ struct Inner {
     /// Driven by the server's CREATE_CHANNEL / channel-teardown owner, NOT
     /// by monitor subscriptions.
     channels: AttachedChannels,
-    lifecycle: LifecycleEdges,
+    /// The edges whose callbacks have not returned yet, in the order the
+    /// channel set changed. While there are any, one thread runs them, as
+    /// pvxs's one server worker does.
+    untold: VecDeque<LifecycleEdge>,
     /// First-channel-attached hook (pvxs `onFirstConnect`). Fires when
     /// the first channel attaches, independent of monitor subscribers.
     on_first_connect: Option<LifecycleFn>,
@@ -944,7 +933,7 @@ impl Default for Inner {
             on_rpc: None,
             on_rpc_async: None,
             channels: AttachedChannels::default(),
-            lifecycle: LifecycleEdges::default(),
+            untold: VecDeque::new(),
             on_first_connect: None,
             on_last_disconnect: None,
             on_high_mark: None,
@@ -1731,28 +1720,21 @@ impl SharedPV {
     /// a source that wraps a `SharedPV` itself calls it from
     /// [`ChannelSource::notify_channel_open`](super::source::ChannelSource::notify_channel_open).
     ///
-    /// The callback may re-enter `open`/`post`/`current`/`close`. When an
-    /// `on_last_disconnect` is still running on another thread, that thread
-    /// runs this one after it. Either way it has returned when this does, for
-    /// any channel: a program hears of a PV's first connection before anything
-    /// else of one.
+    /// The callback may re-enter `open`/`post`/`current`/`close`. A program
+    /// hears of a PV's first connection before anything else of one: while a
+    /// callback of this PV runs for another channel, this one is not open to
+    /// its client, which hears that it is once its first connection was told.
+    /// This call does not wait for that.
     pub fn attach_channel(&self, channel: &ChannelControl) {
-        {
-            let mut g = self.inner.lock();
-            if g.channels.attach(channel) {
-                g.lifecycle.untold.push_back(LifecycleEdge::FirstConnect);
-            }
-            if g.lifecycle.untold.is_empty() {
-                return;
-            }
+        let mut g = self.inner.lock();
+        let telling = !g.untold.is_empty();
+        if g.channels.attach(channel) {
+            g.untold.push_back(LifecycleEdge::FirstConnect);
         }
-        self.run_lifecycle_callbacks();
-        if self.inner.lock().lifecycle.first_connect_told_elsewhere() {
-            run_blocking(|| {
-                let mut g = self.inner.lock();
-                let told = g.lifecycle.told.clone();
-                told.wait_while(&mut g, |g| g.lifecycle.first_connect_told_elsewhere());
-            });
+        if telling {
+            channel.hold_open();
+        } else {
+            self.tell_lifecycle(g);
         }
     }
 
@@ -1762,27 +1744,22 @@ impl SharedPV {
     /// [`ChannelSource::notify_channel_close`](super::source::ChannelSource::notify_channel_close);
     /// a channel that is not attached changes nothing.
     pub fn detach_channel(&self, channel: &ChannelControl) {
-        {
-            let mut g = self.inner.lock();
-            if !g.channels.detach(channel) {
-                return;
-            }
-            g.lifecycle.untold.push_back(LifecycleEdge::LastDisconnect);
+        let mut g = self.inner.lock();
+        let telling = !g.untold.is_empty();
+        if g.channels.detach(channel) {
+            g.untold.push_back(LifecycleEdge::LastDisconnect);
         }
-        self.run_lifecycle_callbacks();
+        if !telling {
+            self.tell_lifecycle(g);
+        }
     }
 
-    /// Run the untold edges' callbacks, unless a thread is at it: it takes
-    /// what is added meanwhile. A callback's panic goes on once there is none
-    /// left, so it costs no other edge its callback.
-    fn run_lifecycle_callbacks(&self) {
-        let mut g = self.inner.lock();
-        if g.lifecycle.teller.is_some() {
-            return;
-        }
+    /// Run the untold edges' callbacks, and what is added meanwhile. A
+    /// callback's panic goes on once there is none left, so it costs no other
+    /// edge its callback.
+    fn tell_lifecycle(&self, mut g: MutexGuard<'_, Inner>) {
         let mut panicked = None;
-        while let Some(&edge) = g.lifecycle.untold.front() {
-            g.lifecycle.teller = Some(std::thread::current().id());
+        while let Some(&edge) = g.untold.front() {
             let callback = match edge {
                 LifecycleEdge::FirstConnect => g.on_first_connect.clone(),
                 LifecycleEdge::LastDisconnect => g.on_last_disconnect.clone(),
@@ -1795,10 +1772,11 @@ impl SharedPV {
                     panicked.get_or_insert(panic);
                 }
             }
-            g.lifecycle.untold.pop_front();
-            g.lifecycle.told.notify_all();
+            g.untold.pop_front();
+            if !g.untold.contains(&LifecycleEdge::FirstConnect) {
+                g.channels.opened();
+            }
         }
-        g.lifecycle.teller = None;
         drop(g);
         if let Some(panic) = panicked {
             facility::resume(panic);
@@ -1827,6 +1805,11 @@ impl SharedPV {
     #[cfg(test)]
     pub(crate) fn subscriber_count(&self) -> usize {
         self.inner.lock().subscribers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_count(&self) -> usize {
+        self.inner.lock().channels.open.len()
     }
 
     /// Set the window level at or below which [`Self::set_on_low_mark`]'s
@@ -2792,23 +2775,14 @@ mod tests {
     }
 
     impl HeldDisconnect {
-        /// The last disconnect is worked on while each of `channels` attaches
-        /// from a thread of its own, and ends when all have.
-        fn attach_meanwhile(&self, a: &ChannelControl, channels: &[&ChannelControl]) -> bool {
-            let (pv, ran) = (&self.pv, &self.ran);
+        /// `a` leaves as the last one, and its callback works during
+        /// `meanwhile`.
+        fn leave(&self, a: &ChannelControl, meanwhile: impl FnOnce(&SharedPV)) -> bool {
+            let pv = &self.pv;
             std::thread::scope(|s| {
                 let detach = s.spawn(|| pv.detach_channel(a));
                 self.entered.recv().unwrap();
-                for channel in channels {
-                    s.spawn(|| {
-                        pv.attach_channel(channel);
-                        ran.lock().push("attached");
-                    });
-                }
-                let attached = |c: &&ChannelControl| pv.inner.lock().channels.open.contains(c);
-                while !channels.iter().all(attached) {
-                    std::thread::yield_now();
-                }
+                meanwhile(pv);
                 self.go.send(()).unwrap();
                 detach.join().is_ok()
             })
@@ -2822,12 +2796,54 @@ mod tests {
         let (b, _closed) = channel(2);
         let (c, _closed) = channel(3);
         held.pv.attach_channel(&a);
-        assert!(held.attach_meanwhile(&a, &[&b, &c]));
-        assert_eq!(
-            *held.ran.lock(),
-            ["first", "last", "first", "attached", "attached"]
-        );
+        assert!(held.leave(&a, |pv| {
+            pv.attach_channel(&b);
+            pv.attach_channel(&c);
+        }));
+        assert_eq!(*held.ran.lock(), ["first", "last", "first"]);
         assert!(held.pv.is_open(), "`b` and `c` are attached to a closed PV");
+    }
+
+    #[test]
+    fn a_channel_that_waits_is_opened_once_or_forgotten() {
+        let held = held_disconnect(|_| ());
+        let (a, _closed) = channel(1);
+        let (b, mut told_b) = channel(2);
+        let (c, mut told_c) = channel(3);
+        held.pv.attach_channel(&a);
+        assert!(!a.is_opening(), "nothing is told for another channel");
+        assert!(held.leave(&a, |pv| {
+            pv.attach_channel(&b);
+            pv.attach_channel(&c);
+            pv.detach_channel(&b);
+            assert!(c.is_opening() && told_c.try_recv().is_err());
+        }));
+        assert_eq!(*held.ran.lock(), ["first", "last", "first"]);
+        assert_eq!(told_c.try_recv(), Ok(c.clone()));
+        assert!(!c.is_opening() && told_c.try_recv().is_err());
+        assert!(told_b.try_recv().is_err());
+        assert_eq!(held.pv.inner.lock().channels.open, HashSet::from([c]));
+    }
+
+    /// A close moves the first connection to the next channel, which its own
+    /// callback opens.
+    #[test]
+    fn a_channel_that_waits_is_not_opened_by_an_earlier_first_connect() {
+        let pv = SharedPV::new();
+        let (a, _closed) = channel(1);
+        let (b, mut told) = channel(2);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (log, next) = (ran.clone(), b.clone());
+        pv.on_first_connect(move |pv| {
+            log.lock().push(next.is_opening());
+            if log.lock().len() == 1 {
+                pv.close();
+                pv.attach_channel(&next);
+            }
+        });
+        pv.attach_channel(&a);
+        assert_eq!(*ran.lock(), [false, true]);
+        assert_eq!(told.try_recv(), Ok(b));
     }
 
     /// The first connection's callback attaches one more channel itself.
@@ -2835,12 +2851,13 @@ mod tests {
     fn a_lifecycle_callback_does_not_wait_for_its_own_end() {
         let pv = SharedPV::new();
         let (a, _closed) = channel(1);
-        let (b, _closed) = channel(2);
+        let (b, mut opened) = channel(2);
         let own = b.clone();
         pv.on_first_connect(move |pv| pv.attach_channel(&own));
         pv.attach_channel(&a);
         pv.detach_channel(&a);
         assert!(pv.inner.lock().channels.open.contains(&b));
+        assert_eq!(opened.try_recv(), Ok(b));
     }
 
     #[test]
@@ -2853,15 +2870,15 @@ mod tests {
         let (b, _closed) = channel(2);
         held.pv.attach_channel(&a);
         assert!(
-            !held.attach_meanwhile(&a, &[&b]),
+            !held.leave(&a, |pv| pv.attach_channel(&b)),
             "the panic reaches the server"
         );
-        assert_eq!(*held.ran.lock(), ["first", "last", "first", "attached"]);
+        assert_eq!(*held.ran.lock(), ["first", "last", "first"]);
 
         held.go.send(()).unwrap();
         let detached = facility::contain(AssertUnwindSafe(|| held.pv.detach_channel(&b)));
         assert!(detached.is_err());
-        assert_eq!(held.ran.lock()[4..], ["last"]);
+        assert_eq!(held.ran.lock()[3..], ["last"]);
     }
 
     #[test]

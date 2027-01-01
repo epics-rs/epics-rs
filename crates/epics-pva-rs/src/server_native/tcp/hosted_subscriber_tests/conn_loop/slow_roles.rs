@@ -18,9 +18,12 @@ pub(super) type Serve<S> = fn(Arc<S>, PvaServerConfig) -> (Server, TcpStream);
 /// A driver, and how a test stops it and counts its connections.
 pub(super) struct Driver<S = SharedSource> {
     pub(super) serve: Serve<S>,
-    stop: fn(&Server),
-    live: fn(&Server) -> usize,
+    pub(super) stop: fn(&Server),
+    pub(super) live: fn(&Server) -> usize,
 }
+
+/// What a runtime of these tests has beside its workers.
+pub(super) const BLOCKING_THREADS: usize = 8;
 
 /// The runtime of `N` workers.
 #[cfg(tokio_backend)]
@@ -32,6 +35,7 @@ fn workers<const N: usize>() -> &'static tokio::runtime::Runtime {
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(N)
+        .max_blocking_threads(BLOCKING_THREADS)
         .enable_all()
         .build()
         .expect("runtime");

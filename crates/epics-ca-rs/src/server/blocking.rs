@@ -434,7 +434,10 @@ pub(crate) struct RunControl {
     /// that ends the run opens nothing to wake its `accept`.
     wakers: Mutex<Vec<AcceptWaker>>,
     /// Shared by its search threads and its circuits.
-    waiting: Arc<WaitingSearches>,
+    pub(crate) waiting: Arc<WaitingSearches>,
+    /// `changed`, for a task.
+    #[cfg(tokio_backend)]
+    pub(crate) stopped: tokio::sync::Notify,
 }
 
 impl RunControl {
@@ -443,8 +446,16 @@ impl RunControl {
         Self::new(Run::Held)
     }
 
-    fn running() -> Self {
+    pub(crate) fn running() -> Self {
         Self::new(Run::Running)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sharing(waiting: Arc<WaitingSearches>) -> Self {
+        Self {
+            waiting,
+            ..Self::running()
+        }
     }
 
     fn new(state: Run) -> Self {
@@ -453,6 +464,8 @@ impl RunControl {
             changed: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
             waiting: Arc::default(),
+            #[cfg(tokio_backend)]
+            stopped: tokio::sync::Notify::new(),
         }
     }
 
@@ -462,6 +475,13 @@ impl RunControl {
 
     fn state(&self) -> Run {
         *self.lock()
+    }
+
+    /// Looked at before each answer to a search. One sent later than this
+    /// tells its client to dial a port that is closed, and the client then
+    /// passes over this address, also for the server started next on it.
+    pub(crate) fn is_running(&self) -> bool {
+        self.state() == Run::Running
     }
 
     /// C `rsrv_run`.
@@ -483,6 +503,8 @@ impl RunControl {
             let was = *state;
             *state = Run::Stopped;
             self.changed.notify_all();
+            #[cfg(tokio_backend)]
+            self.stopped.notify_waiters();
             was
         };
         if was == Run::Running {
@@ -520,6 +542,24 @@ impl RunControl {
             .wait_timeout_while(self.lock(), period, |s| !s.is_stopped())
             .unwrap_or_else(|e| e.into_inner());
         state.is_stopped()
+    }
+}
+
+#[cfg(test)]
+impl Default for RunControl {
+    fn default() -> Self {
+        Self::running()
+    }
+}
+
+/// Stops its run when dropped.
+#[cfg(tokio_backend)]
+pub(crate) struct StopsRun(pub(crate) Arc<RunControl>);
+
+#[cfg(tokio_backend)]
+impl Drop for StopsRun {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -710,7 +750,7 @@ impl BlockingCaServer {
                     let caps = self.caps;
                     let stats = self.stats.clone();
                     let left_writes = left_writes.clone();
-                    let waiting = self.run.waiting.clone();
+                    let run = self.run.clone();
                     // The single admission point. A client costs two threads,
                     // and it borrows both *together* — a client that could take
                     // the receiver and then wait for the event sender would, at
@@ -758,7 +798,7 @@ impl BlockingCaServer {
                         let mut state =
                             ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
                         state.left_writes = left_writes;
-                        state.searches = CircuitSearches::new(waiting);
+                        state.searches = CircuitSearches::new(run);
                         if let Err(e) =
                             handle_client_blocking(event_worker, stream, peer, state, db, stats)
                         {
@@ -1122,9 +1162,12 @@ fn bind_udp_search_socket(addr: SocketAddrV4) -> std::io::Result<UdpSocket> {
 }
 
 /// Send one already-shaped SEARCH-reply datagram to `dst` over the blocking
-/// socket. A send failure is logged, never fatal — C `cast_server` keeps
-/// serving after a send error (`caserverio.c:214-222`).
-fn send_udp_reply(socket: &UdpSocket, dst: SocketAddr, payload: &[u8]) {
+/// socket, while `run` runs. A send failure is logged, never fatal — C
+/// `cast_server` keeps serving after a send error (`caserverio.c:214-222`).
+fn send_udp_reply(run: &RunControl, socket: &UdpSocket, dst: SocketAddr, payload: &[u8]) {
+    if !run.is_running() {
+        return;
+    }
     if let Err(e) = socket.send_to(payload, dst) {
         tracing::warn!(
             target: "epics_ca_rs::server::blocking",
@@ -1135,17 +1178,18 @@ fn send_udp_reply(socket: &UdpSocket, dst: SocketAddr, payload: &[u8]) {
 
 /// Flush the held coalescing batch (if any) to the peer it was accumulated
 /// for, clearing both the batch and its owner address. Called at a recv-queue
-/// drain, on idle, and at shutdown. `batch_addr` is `Some` exactly when the
+/// drain and on idle. `batch_addr` is `Some` exactly when the
 /// batch may hold replies, so gating on it keeps "held replies ⟹ known owner"
 /// true by construction.
 fn flush_held_batch(
+    run: &RunControl,
     socket: &UdpSocket,
     batch: &mut SearchReplyBatch,
     batch_addr: &mut Option<SocketAddr>,
 ) {
     if let Some(dst) = batch_addr.take() {
         if let Some(dg) = batch.take_reply() {
-            send_udp_reply(socket, dst, &dg);
+            send_udp_reply(run, socket, dst, &dg);
         }
     }
 }
@@ -1162,8 +1206,7 @@ fn flush_held_batch(
 /// held across datagrams and flushed only when the recv queue drains
 /// (FIONREAD == 0 or errors); a same-source search burst thus coalesces into
 /// one reply datagram. A held batch is flushed early when the next datagram
-/// arrives from a different peer (`cast_server.c:205-214`), and on idle /
-/// shutdown so a buffered reply is never stranded.
+/// arrives from a different peer (`cast_server.c:205-214`), and on idle.
 fn handle_udp_search_blocking(
     socket: &UdpSocket,
     reply: &UdpSocket,
@@ -1218,7 +1261,7 @@ fn handle_udp_search_blocking(
         {
             if let Some((true, place)) = found {
                 let (peer, dg) = WaitingPlace::reply(&place, tcp_port);
-                send_udp_reply(reply, peer, &dg);
+                send_udp_reply(run, reply, peer, &dg);
             }
         }
         // Cap each read so the loop can observe a stop, and an answered
@@ -1235,7 +1278,7 @@ fn handle_udp_search_blocking(
             // Idle cap fired: the recv queue is drained, so flush any held
             // batch (C flushes on FIONREAD == 0) and re-check `run`.
             Ok(None) => {
-                flush_held_batch(reply, &mut batch, &mut batch_addr);
+                flush_held_batch(run, reply, &mut batch, &mut batch_addr);
                 continue;
             }
             // C `cast_server.c:170-178`: any recv error but EINTR is printed,
@@ -1251,14 +1294,14 @@ fn handle_udp_search_blocking(
         // then is dropped, as is one during an `iocPause` (`cast_server.c:192`)
         // or from a `casIgnoreAddrs` source (`cast_server.c:182-189`); both still reach the FIONREAD flush.
         let ignored = matches!(src, SocketAddr::V4(v4) if ignore.contains(v4.ip()));
-        if !ignored && run.state() == Run::Running && !pause::paused() {
+        if !ignored && run.is_running() && !pause::paused() {
             // Peer-change flush (C `cast_server.c:205-214`): a held batch belongs
             // to its source; if this datagram is from a different peer, flush the
             // held batch to the old peer before adopting the new one.
             if let Some(prev) = batch_addr {
                 if prev != src {
                     if let Some(dg) = batch.take_reply() {
-                        send_udp_reply(reply, prev, &dg);
+                        send_udp_reply(run, reply, prev, &dg);
                     }
                 }
             }
@@ -1279,7 +1322,7 @@ fn handle_udp_search_blocking(
                 &mut deferred,
             );
             for dg in &ready {
-                send_udp_reply(reply, src, dg);
+                send_udp_reply(run, reply, src, dg);
             }
             lookups.extend(deferred.drain().map(DeferredSearch::resolve));
         }
@@ -1288,12 +1331,10 @@ fn handle_udp_search_blocking(
         // batch only when the recv queue is drained (or FIONREAD errors);
         // otherwise hold so the next same-source datagram coalesces into it.
         match blocking_io::pending_bytes(socket) {
-            Ok(0) | Err(_) => flush_held_batch(reply, &mut batch, &mut batch_addr),
+            Ok(0) | Err(_) => flush_held_batch(run, reply, &mut batch, &mut batch_addr),
             Ok(_) => { /* more datagrams pending: hold to coalesce */ }
         }
     }
-    // Stopped: flush any held batch so a buffered reply is not lost.
-    flush_held_batch(reply, &mut batch, &mut batch_addr);
     Ok(())
 }
 
@@ -4066,10 +4107,7 @@ mod tests {
     ) -> udp::waiting_search_tests::Served {
         let resp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let target = resp.local_addr().unwrap();
-        let run = Arc::new(RunControl {
-            waiting,
-            ..RunControl::running()
-        });
+        let run = Arc::new(RunControl::sharing(waiting));
         let server = BlockingCaServer::with_run(
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
             db.clone(),
@@ -4118,6 +4156,16 @@ mod tests {
     #[test]
     fn a_blocking_responder_stopped_while_full_ends_every_lookup() {
         udp::waiting_search_tests::a_stop_while_full_ends_every_lookup(serve_searches);
+    }
+
+    #[test]
+    fn a_closed_blocking_responder_answers_no_search() {
+        udp::waiting_search_tests::a_closed_server_answers_no_search(serve_searches);
+    }
+
+    #[test]
+    fn a_closed_blocking_servers_circuits_answer_no_search() {
+        udp::waiting_search_tests::a_closed_servers_circuits_answer_no_search(serve_searches);
     }
 
     #[test]

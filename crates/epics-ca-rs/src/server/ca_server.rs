@@ -1172,7 +1172,7 @@ impl CaServer {
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
-        let waiting = shared.waiting.clone();
+        let run = shared.run.clone();
         let tcp_handle = started.spawn(async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
@@ -1295,15 +1295,7 @@ impl CaServer {
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
         let udp_handle = started.spawn(async move {
-            udp::serve_searches(
-                waiting,
-                &udp_reactor,
-                db_udp,
-                bound_udp,
-                tcp_port,
-                ignore_addrs,
-            )
-            .await
+            udp::serve_searches(run, &udp_reactor, db_udp, bound_udp, tcp_port, ignore_addrs).await
         });
 
         // C's `rsrv_run` returns having started the accept loop, so `iocRun`
@@ -1372,6 +1364,8 @@ struct Started {
 /// What a run has going, taken by whoever ends it.
 struct Going {
     runtime: tokio::runtime::Handle,
+    /// What its searches look at before they answer.
+    searches: Arc<super::blocking::RunControl>,
     /// Closes when the exit callbacks end the run, which may be going on in
     /// another thread.
     running: tokio::sync::oneshot::Sender<std::convert::Infallible>,
@@ -1383,6 +1377,8 @@ impl Going {
     /// Stop it all. The leaving goes on by itself, so whoever gives up on the
     /// run does not cut it short.
     fn end(self) {
+        // Before anything closes that an answer tells a client to dial.
+        self.searches.stop();
         // Before the tasks, or the run would report them as failed.
         drop(self.running);
         for task in self.tasks {
@@ -1410,6 +1406,7 @@ impl Started {
         let (left_run, left) = epics_base_rs::runtime::sync::mpsc::channel(1);
         let going = Arc::new(Mutex::new(Some(Going {
             runtime: runtime.clone(),
+            searches: shared.run.clone(),
             running,
             tasks: Vec::new(),
             leaving: Leaving {
@@ -1932,7 +1929,9 @@ mod bind_sockets_tests {
 mod told_to_stop_tests {
     use super::*;
     use crate::audit::{AuditEvent, AuditLogger, AuditSink, AuditWriter};
+    use crate::server::udp::waiting_search_tests::Client;
     use epics_base_rs::server::db_server::{serving_mark, serving_or_ended};
+    use futures_util::FutureExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Run `server`, and tell it to stop as the exit callbacks run.
@@ -1955,6 +1954,94 @@ mod told_to_stop_tests {
             return;
         }
         stop_at_exit(CaServer::builder()).await;
+    }
+
+    type Stop = tokio::sync::oneshot::Sender<std::convert::Infallible>;
+    type Run<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = CaResult<()>> + 'a>>;
+
+    /// Have `then` go on with a server that answers `client`. Its runtime does
+    /// nothing while `then` does, so what a run has spawned outlives it.
+    fn while_it_serves(then: impl AsyncFnOnce(&CaServer, Client, Run<'_>, Stop)) {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(async {
+            let server = CaServer::builder().port(0).tcp_port(0);
+            let server = server.pv("PV", EpicsValue::Long(0)).build().await.unwrap();
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], server.udp_port()));
+            let client = Client::on([127, 0, 0, 1], addr);
+            let (run, stop) = run(&server).await;
+            is_answered(&client).await;
+            then(&server, client, run, stop).await;
+        });
+    }
+
+    async fn is_answered(client: &Client) {
+        client.search(1, &[(1, b"PV")]);
+        let answered = async {
+            while client.arrived() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let answered = tokio::time::timeout(fact_budget::FACT_BUDGET, answered).await;
+        answered.expect("an answer");
+    }
+
+    async fn run(server: &CaServer) -> (Run<'_>, Stop) {
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let stopped = async { drop(stopped.await) };
+        let mut run: Run = Box::pin(server.run_until(ShutdownSignal::BOTH, stopped));
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+        (run, stop)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn no_search_is_answered(client: &Client) {
+        client.search(2, &[(2, b"PV")]);
+        let left = fact_budget::threads_named(std::process::id(), "CAS-UDP", 0);
+        assert_eq!((client.arrived(), left), (0, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropped_it_answers_no_search() {
+        while_it_serves(async |_, client, run, _stop| {
+            drop(run);
+            no_search_is_answered(&client);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn told_to_stop_it_answers_no_search() {
+        while_it_serves(async |_, client, mut run, stop| {
+            drop(stop);
+            assert!(run.as_mut().now_or_never().is_none());
+            no_search_is_answered(&client);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn once_the_exit_callbacks_have_run_it_answers_no_search() {
+        while_it_serves(async |_, client, _run, _stop| {
+            epics_base_rs::runtime::exit::call_at_exits();
+            no_search_is_answered(&client);
+        });
+    }
+
+    #[test]
+    fn stopped_and_run_again_it_answers() {
+        while_it_serves(async |server, client, ended, stop| {
+            drop(stop);
+            ended.await.unwrap();
+            let (_run, _stop) = run(server).await;
+            is_answered(&client).await;
+        });
     }
 
     #[cfg(feature = "discovery-dns-update")]

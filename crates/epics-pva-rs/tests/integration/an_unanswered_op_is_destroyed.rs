@@ -51,6 +51,8 @@ pub(crate) enum Seen {
 
 pub(crate) enum Poke {
     Send(Vec<u8>),
+    /// Reads nothing more, or reads on.
+    Read(bool),
     CloseCircuit,
 }
 
@@ -98,12 +100,17 @@ async fn serve_conn(
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut reads = true;
     loop {
         let got = tokio::select! {
-            got = sock.read(&mut chunk) => got?,
+            got = sock.read(&mut chunk), if reads => got?,
             Some(poke) = pokes.recv() => match poke {
                 Poke::Send(out) => {
                     sock.write_all(&out).await?;
+                    continue;
+                }
+                Poke::Read(on) => {
+                    reads = on;
                     continue;
                 }
                 Poke::CloseCircuit => return Ok(()),

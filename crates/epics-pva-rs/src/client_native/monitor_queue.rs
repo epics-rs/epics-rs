@@ -61,6 +61,10 @@ use super::server_conn::Reply;
 /// application frame payload: `ioid` (4) + `subcmd` (1).
 const BODY_AT: usize = 5;
 
+/// The payload bytes that may wait in a backlog longer than its `queueSize`.
+/// Without it a slow reader of 8 MB images would hold as many as its depth.
+const LONG_BACKLOG_BYTES: usize = 1 << 20;
+
 /// Is this a MONITOR **DATA** frame — the only squashable kind?
 ///
 /// Subcmd `0x00`. INIT (`0x08`), FINISH (`0x10`) and any subcmd a server
@@ -115,6 +119,10 @@ struct Inner {
     /// pvxs `MonitorOp::queueSize` (`clientmon.cpp:52`, set from
     /// `record._options.queueSize` at `:763-766`).
     limit: usize,
+    /// How long the queue may get while all that waits is within
+    /// [`LONG_BACKLOG_BYTES`]; no more than `limit` unless the subscriber
+    /// asked for it ([`MonitorBacklog::lengthen`]). The server never learns it.
+    depth: usize,
     /// pvxs `MonitorOp::pipeline`. See rule 2 in the module docs.
     pipeline: bool,
     /// Introspection from the MONITOR INIT reply and the subscription's
@@ -171,7 +179,11 @@ impl Inner {
     /// nothing merges for it.
     fn push(&mut self, at: u64, frame: Frame, waits: bool, replies: &Replies) -> bool {
         let last = self.q.len();
-        let full = last >= self.limit && is_data(&frame) && !self.pipeline && !waits;
+        let full = last >= self.limit
+            && is_data(&frame)
+            && !self.pipeline
+            && !waits
+            && !self.may_lengthen(&frame);
         self.q.push_back((at, frame));
         if !full {
             return true;
@@ -183,6 +195,14 @@ impl Inner {
             replies.range(parted).next().is_none()
         });
         !pair.is_some_and(|i| self.merge_into(i - 1) && i == last)
+    }
+
+    /// Whether `frame` has a place past `limit`.
+    fn may_lengthen(&self, frame: &Frame) -> bool {
+        self.q.len() < self.depth && {
+            let waiting: usize = self.q.iter().map(|(_, f)| f.payload.len()).sum();
+            waiting + frame.payload.len() <= LONG_BACKLOG_BYTES
+        }
     }
 
     /// Merges the frame behind `i` into the one at `i`.
@@ -274,6 +294,7 @@ impl MonitorBacklog {
             inner: Mutex::new(Inner {
                 q: VecDeque::new(),
                 limit: limit.max(1),
+                depth: limit,
                 pipeline,
                 armed: None,
                 taker: Taker::Cycle,
@@ -282,6 +303,11 @@ impl MonitorBacklog {
             notify: Notify::new(),
             step: Mutex::new(None),
         }
+    }
+
+    /// Lets small updates wait `depth` deep, if that is more than `limit`.
+    pub(crate) fn lengthen(&self, depth: usize) {
+        self.inner.lock().depth = depth;
     }
 
     /// Install the INIT reply's introspection and the counters this cycle
@@ -948,7 +974,7 @@ mod tests {
         changed_bitset_paths, decode_pv_field_with_bitset, encode_pv_field_with_bitset,
         marked_changed_bitset,
     };
-    use crate::pvdata::{PvField, PvStructure, ScalarType, ScalarValue};
+    use crate::pvdata::{PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 
     const IOID: u32 = 77;
     const ORDER: ByteOrder = ByteOrder::Little;
@@ -1105,6 +1131,85 @@ mod tests {
         assert_eq!(n_queue, 4, "the backlog must stop at queueSize");
         assert_eq!(max_queue, 4, "and must never have been deeper");
         assert_eq!(n_squash, 16, "every frame past the bound is one squash");
+    }
+
+    /// The frames left after `updates` reached a lagging consumer.
+    fn left_of(
+        intro: &FieldDesc,
+        limit: usize,
+        depth: usize,
+        updates: &[Frame],
+    ) -> (Vec<bytes::Bytes>, (u64, u32, u32)) {
+        let (sink, q) = MonitorSink::new(limit, false, &DeliveryFence::new());
+        q.lengthen(depth);
+        q.arm(Arc::new(intro.clone()), Arc::default());
+        for update in updates {
+            sink.push(update.clone());
+        }
+        let counted = q.counters();
+        let left = std::mem::take(&mut q.inner.lock().q);
+        (left.into_iter().map(|(_, f)| f.payload).collect(), counted)
+    }
+
+    /// Small updates wait as deep as the subscriber asked and then merge as
+    /// in a queue of that `queueSize`, overrun marks included; a depth within
+    /// `queueSize` changes nothing.
+    #[test]
+    fn small_updates_wait_to_the_local_depth_and_merge_there() {
+        let updates: Vec<Frame> = (1..=70)
+            .map(|i| {
+                let own = ["a", "b", "c"][i as usize % 3];
+                let mut body = data(&["a", own], (i, 2 * i, 3 * i)).payload[BODY_AT..].to_vec();
+                assert_eq!(body.pop(), Some(0), "no overrun");
+                marked_changed_bitset(&intro(), &[own.to_string()]).write_into(ORDER, &mut body);
+                frame(0x00, body)
+            })
+            .collect();
+        for n in [4, 5, 63, 64, 65, 70] {
+            let long = left_of(&intro(), 4, 64, &updates[..n]);
+            assert_eq!(long, left_of(&intro(), 64, 0, &updates[..n]), "{n} updates");
+            assert_eq!(long.0.len(), n.min(64));
+            for depth in [0, 3, 4] {
+                let plain = left_of(&intro(), 4, depth, &updates[..n]);
+                assert_eq!(plain, left_of(&intro(), 4, 4, &updates[..n]));
+                assert_eq!(plain.0.len(), 4);
+            }
+        }
+    }
+
+    /// Past `queueSize` an update has its own place only while all that
+    /// waits, itself included, is at most [`LONG_BACKLOG_BYTES`].
+    #[test]
+    fn large_updates_wait_no_deeper_than_queue_size() {
+        let image = FieldDesc::ScalarArray(ScalarType::Byte);
+        let holding = |elements: usize| {
+            let array = PvField::ScalarArrayTyped(TypedScalarArray::Byte(vec![7; elements].into()));
+            let mut changed = BitSet::new();
+            changed.set(0);
+            let mut body = Vec::new();
+            changed.write_into(ORDER, &mut body);
+            encode_pv_field_with_bitset(&array, &image, &changed, 0, ORDER, &mut body).unwrap();
+            BitSet::new().write_into(ORDER, &mut body);
+            frame(0x00, body)
+        };
+        let around = holding(1000).payload.len() - 1000;
+        let sized = |bytes: usize| holding(bytes - around);
+        let places = |updates: &[Frame]| left_of(&image, 4, 64, updates).0.len();
+
+        let camera = vec![sized(8 << 20); 7];
+        let held = left_of(&image, 4, 64, &camera);
+        assert!(held == left_of(&image, 4, 0, &camera));
+        assert_eq!(held.0.len(), 4);
+
+        let (quarter, eighth) = (LONG_BACKLOG_BYTES / 4, LONG_BACKLOG_BYTES / 8);
+        let mut updates = [quarter, quarter, quarter, eighth, eighth].map(sized);
+        assert_eq!(places(&updates), 5, "the bound itself");
+        updates[4] = sized(eighth + 1);
+        assert_eq!(places(&updates), 4, "a byte more");
+
+        let mut behind_small = vec![sized(1000); 10];
+        behind_small.push(sized(8 << 20));
+        assert_eq!(places(&behind_small), 10, "a large one behind small ones");
     }
 
     /// The squash is `Value::assign`: the surviving tail carries the union

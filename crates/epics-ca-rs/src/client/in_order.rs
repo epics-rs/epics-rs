@@ -317,13 +317,20 @@ impl CaChannel {
     /// while it waits there for the send backlog, it is not sent, and `done`
     /// is dropped uncalled unless the circuit ended first; dropped later, it
     /// is sent, and `done` hears its end.
+    ///
+    /// Which of the two it was `sent` tells, given as false and final once
+    /// this has returned or has been dropped: true if the put is queued on its
+    /// circuit, to be sent, and false if it never is, as with an `Ok` whose
+    /// circuit was lost first. Text that waits for an ENUM's states, as only
+    /// text under `None` does, leaves it false though it may be sent later.
     #[doc(hidden)]
     pub async fn put_in_order_unstable(
         &self,
         dbr_type: Option<u16>,
         value: &EpicsValue,
+        sent: &AtomicBool,
         done: impl FnOnce(CaResult<()>) + Send + 'static,
     ) -> CaResult<()> {
-        self.put_direct(dbr_type, value, done).await
+        self.put_direct(dbr_type, value, Some(sent), done).await
     }
 }

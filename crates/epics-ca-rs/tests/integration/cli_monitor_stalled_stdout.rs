@@ -237,7 +237,7 @@ fn lines_of_several_pvs_stand_in_the_order_the_ioc_sent() {
     let mut before = 0;
     for line in text.lines() {
         let number = number(line).expect("a number");
-        assert!(number > before, "{text}");
+        assert_eq!(number, before + 1, "{text}");
         assert!(
             line.starts_with(CHAIN[(number as usize - 1) % CHAIN.len()]),
             "{text}"

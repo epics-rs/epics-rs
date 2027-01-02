@@ -238,7 +238,7 @@ use link_sets::LinkSets;
 use state::{ChannelInner, Link};
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Type of diagnostic event recorded in the event history.
 #[derive(Debug, Clone)]
@@ -1598,15 +1598,15 @@ impl Drop for PendingRead {
 
 /// A get or a put no future waits on, until it is sent: dropped before, it
 /// takes the waiter out, for `dropped` to end.
-struct Unsent<W> {
+struct Unsent<'a, W> {
     io: Arc<CircuitIo>,
     ioid: Option<u32>,
     claim: fn(&CircuitIo, u32) -> Option<W>,
     dropped: fn(W),
-    line: Option<LinePlace>,
+    settling: types::Settling<'a>,
 }
 
-impl<W> Unsent<W> {
+impl<W> Unsent<'_, W> {
     fn new(
         io: &Arc<CircuitIo>,
         ioid: u32,
@@ -1618,7 +1618,7 @@ impl<W> Unsent<W> {
             ioid: Some(ioid),
             claim,
             dropped,
-            line: None,
+            settling: types::Settling::default(),
         }
     }
 
@@ -1629,7 +1629,7 @@ impl<W> Unsent<W> {
     /// One whose turn in the line does not come has its `waiter` back, unless
     /// its circuit's end has answered it.
     async fn sent(mut self, waiter: &mut Option<W>) -> CaResult<()> {
-        if let Some(line) = &mut self.line
+        if let Some(line) = &mut self.settling.line
             && let Err(refused) = line.reached().await
         {
             *waiter = self.take();
@@ -1640,10 +1640,11 @@ impl<W> Unsent<W> {
     }
 }
 
-impl<W> Drop for Unsent<W> {
+impl<W> Drop for Unsent<'_, W> {
     fn drop(&mut self) {
-        let waiter = match self.line.take() {
-            Some(mut line) => line.leave(|| self.take()).flatten(),
+        let mut settling = std::mem::take(&mut self.settling);
+        let waiter = match &mut settling.line {
+            Some(line) => line.leave(|| self.take()).flatten(),
             None => self.take(),
         };
         if let Some(waiter) = waiter {
@@ -3507,7 +3508,7 @@ impl CaChannel {
                 .inspect_err(|_| *waiter = io.take_read(ioid))?;
             Ok(Unsent::new(io, ioid, CircuitIo::take_read, dropped))
         })?;
-        read.line = line;
+        read.settling.line = line;
         read.sent(waiter).await
     }
 
@@ -3668,10 +3669,12 @@ impl CaChannel {
     /// place of the completion among everything the circuit delivers. `Ok` is
     /// a put its circuit took, of which `done` hears the end; `Err` is one
     /// never sent, of which it hears nothing, as of one dropped before it is.
+    /// `sent` is as [`Self::put_in_order_unstable`]'s.
     pub(crate) async fn put_direct(
         &self,
         dbr_type: Option<u16>,
         value: &EpicsValue,
+        sent: Option<&AtomicBool>,
         done: impl FnOnce(CaResult<()>) + Send + 'static,
     ) -> CaResult<()> {
         let mut waiter = Some(WriteWaiter::ordered(types::OrderedReply::direct(done)));
@@ -3690,10 +3693,12 @@ impl CaChannel {
         });
         let sent = match taken {
             Ok((mut put, held)) => {
+                // What goes now for a held one is the read of its states.
+                let sent = sent.filter(|_| held.is_none());
                 if let Some(held) = held {
                     held.start(HeldPutReport::Completion);
                 }
-                put.line = line;
+                put.settling = types::Settling { line, sent };
                 put.sent(&mut waiter).await
             }
             Err(e) => Err(e),
@@ -3985,6 +3990,41 @@ impl CaChannel {
             Some(sent) => sent.await,
             None => Ok(()),
         }
+    }
+
+    /// [`Self::put_nowait`] under `dbr_type`, `None` for the channel's own, for
+    /// a caller that may drop it and must know whether the put goes all the
+    /// same. `sent`, given as false, is final once this has returned or has
+    /// been dropped: true if the put is queued on its circuit, to be sent, and
+    /// false if it never is. It tells nothing of a drop while the put waits for
+    /// an ENUM's states, as only text under `None` does.
+    #[doc(hidden)]
+    pub async fn put_nowait_unstable(
+        &self,
+        dbr_type: Option<u16>,
+        value: &EpicsValue,
+        sent: &AtomicBool,
+    ) -> CaResult<()> {
+        let mut line = None;
+        let held = self.taken(&mut line, |snap| match dbr_type {
+            Some(dbr_type) => self
+                .send_write_nowait_fast(snap, dbr_type, admit_write(snap, value)?)
+                .map(|()| None),
+            None => self.write_native(snap, value),
+        })?;
+        let mut settling = types::Settling {
+            line,
+            sent: held.is_none().then_some(sent),
+        };
+        let held = held.map(HeldPut::sent);
+        if let Some(line) = &mut settling.line {
+            line.reached().await?;
+        }
+        if let Some(held) = held {
+            held.await?;
+            sent.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
@@ -9453,12 +9493,18 @@ mod deadline_tests {
             ("native put", |ch, tx| {
                 let done = move |got: CaResult<()>| tx.send(got.err()).unwrap();
                 let value = EpicsValue::Double(1.0);
-                Box::pin(async move { ch.put_in_order_unstable(None, &value, done).await })
+                Box::pin(async move {
+                    ch.put_in_order_unstable(None, &value, &AtomicBool::default(), done)
+                        .await
+                })
             }),
             ("typed put", |ch, tx| {
                 let done = move |got: CaResult<()>| tx.send(got.err()).unwrap();
                 let value = EpicsValue::Double(1.0);
-                Box::pin(async move { ch.put_in_order_unstable(Some(6), &value, done).await })
+                Box::pin(async move {
+                    ch.put_in_order_unstable(Some(6), &value, &AtomicBool::default(), done)
+                        .await
+                })
             }),
         ];
         type End = fn(&types::CircuitIo);
@@ -9508,6 +9554,107 @@ mod deadline_tests {
                 matches!(told[..], [Some(CaError::Disconnected)]),
                 "{what}: {told:?}"
             );
+        }
+    }
+
+    type Telling = fn(CaChannel, Arc<AtomicBool>) -> Waiting;
+    type Waiting = futures_util::future::BoxFuture<'static, CaResult<()>>;
+
+    /// The puts that tell whether they are sent.
+    const TELLING: [(&str, Telling); 4] = [
+        ("native", |ch, sent| ordered_put(ch, None, sent)),
+        ("typed", |ch, sent| ordered_put(ch, Some(6), sent)),
+        ("native nowait", |ch, sent| nowait_put(ch, None, sent)),
+        ("typed nowait", |ch, sent| nowait_put(ch, Some(6), sent)),
+    ];
+
+    fn ordered_put(ch: CaChannel, dbr_type: Option<u16>, sent: Arc<AtomicBool>) -> Waiting {
+        let value = EpicsValue::Double(1.0);
+        Box::pin(async move {
+            ch.put_in_order_unstable(dbr_type, &value, &sent, drop)
+                .await
+        })
+    }
+
+    fn nowait_put(ch: CaChannel, dbr_type: Option<u16>, sent: Arc<AtomicBool>) -> Waiting {
+        let value = EpicsValue::Double(1.0);
+        Box::pin(async move { ch.put_nowait_unstable(dbr_type, &value, &sent).await })
+    }
+
+    /// However a put ends, its caller is told whether it is on its circuit:
+    /// dropped on either side of the drain, returned, or lost in the line.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_tells_whether_it_is_sent_however_it_ends() {
+        type End = fn(&types::CircuitIo);
+        let drains: End = |io| io.sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+        let ends: [(&str, Option<End>, bool); 4] = [
+            ("waits", None, false),
+            ("drained", Some(drains), true),
+            ("closed", Some(|io| io.close(FencePoint::none())), false),
+            ("unresponsive", Some(|io| io.set_unresponsive(true)), false),
+        ];
+        for (what, put) in TELLING {
+            for (how, end, goes) in ends {
+                for dropped in [true, false] {
+                    if end.is_none() && !dropped {
+                        continue;
+                    }
+                    let (ch, mut frames) = connected();
+                    congest(&ch, &mut frames);
+                    let sent = Arc::new(AtomicBool::new(false));
+                    let mut call = put(ch.clone(), sent.clone());
+                    in_its_backlog_wait(call.as_mut());
+                    assert!(!sent.load(Ordering::Relaxed), "{what} {how}");
+                    if let Some(end) = end {
+                        end(&circuit(&ch));
+                    }
+                    match dropped {
+                        true => drop(call),
+                        false => assert!(call.await.is_ok() >= goes, "{what} {how}"),
+                    }
+                    drains(&circuit(&ch));
+                    let told = sent.load(Ordering::Relaxed);
+                    let queued = next_command(&mut frames).is_some();
+                    assert_eq!((told, queued), (goes, goes), "{what} {how} {dropped}");
+                }
+            }
+
+            let (ch, mut frames) = connected();
+            let sent = Arc::new(AtomicBool::new(false));
+            drop(put(ch.clone(), sent.clone()));
+            assert!(!sent.load(Ordering::Relaxed), "{what} never begun");
+            put(ch.clone(), sent.clone()).await.unwrap();
+            assert!(next_command(&mut frames).is_some(), "{what} at once");
+            assert!(sent.swap(false, Ordering::Relaxed), "{what} at once");
+            circuit(&ch).close(FencePoint::none());
+            put(ch, sent.clone()).await.unwrap_err();
+            assert!(!sent.load(Ordering::Relaxed), "{what} refused");
+        }
+    }
+
+    /// A put dropped as another thread drains the circuit tells what the
+    /// circuit did with it.
+    #[tokio::test]
+    async fn a_put_dropped_against_the_drain_tells_what_the_circuit_did() {
+        for round in 0..2000 {
+            let (what, put) = TELLING[round % TELLING.len()];
+            let (ch, mut frames) = connected();
+            congest(&ch, &mut frames);
+            let sent = Arc::new(AtomicBool::new(false));
+            let mut call = put(ch.clone(), sent.clone());
+            in_its_backlog_wait(call.as_mut());
+            let io = circuit(&ch);
+            let met = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    met.wait();
+                    io.sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+                });
+                met.wait();
+                drop(call);
+            });
+            let queued = next_command(&mut frames).is_some();
+            assert_eq!(sent.load(Ordering::Relaxed), queued, "{what}");
         }
     }
 
@@ -10111,10 +10258,11 @@ mod held_put_tests {
         frames.try_recv().expect("the backlog");
         let (tx, ended) = std::sync::mpsc::channel();
         let text = EpicsValue::String("010".into());
-        let asked = ch.clone();
+        let (asked, sent) = (ch.clone(), Arc::new(AtomicBool::new(false)));
+        let tells = sent.clone();
         let mut put: Put = Box::pin(async move {
             let done = move |got: CaResult<()>| tx.send(got.err()).unwrap();
-            asked.put_in_order_unstable(None, &text, done).await
+            asked.put_in_order_unstable(None, &text, &tells, done).await
         });
         assert!(start(&mut put).is_pending());
         drop(put);
@@ -10122,10 +10270,37 @@ mod held_put_tests {
         assert_eq!(ended.try_recv().unwrap_err(), uncalled);
         circuit(&ch).sent(backlog);
         task::yield_now().await;
-        assert!(frames.try_recv().is_err());
+        assert!(frames.try_recv().is_err() && !sent.load(Ordering::Relaxed));
         ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
         assert_eq!(next_sent(&mut frames).await, "state 6");
         assert!(circuit(&ch).pending_writes().is_empty());
+    }
+
+    /// The read of an ENUM's states is not the put: a put that returned tells
+    /// of its value alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_put_is_not_told_as_sent_for_the_read_of_its_states() {
+        for ordered in [false, true] {
+            let (ch, mut frames) = connected();
+            let text = EpicsValue::String("010".into());
+            let sent = Arc::new(AtomicBool::new(false));
+            let (asked, tells) = (ch.clone(), sent.clone());
+            let mut put: Put = Box::pin(async move {
+                match ordered {
+                    true => asked.put_in_order_unstable(None, &text, &tells, drop).await,
+                    false => asked.put_nowait_unstable(None, &text, &tells).await,
+                }
+            });
+            assert_eq!(start(&mut put).is_ready(), ordered);
+            let reads = states_reads(&mut frames);
+            assert!(!sent.load(Ordering::Relaxed), "ordered {ordered}");
+            answer(&ch, reads[0], states());
+            assert_eq!(next_sent(&mut frames).await, "state 10");
+            if !ordered {
+                put.await.unwrap();
+            }
+            assert_eq!(sent.load(Ordering::Relaxed), !ordered);
+        }
     }
 
     /// A completion handed over is dropped without taking the put back.
@@ -12910,7 +13085,7 @@ mod review_race_tests {
                 let sees = seen.clone();
                 let done = move |ended| sees.lock().push(format!("{name} {ended:?}"));
                 let value = EpicsValue::Double(7.0);
-                at_once(s.ch.put_in_order_unstable(dbr_type, &value, done))
+                at_once(s.ch.put_in_order_unstable(dbr_type, &value, &AtomicBool::default(), done))
             };
             put(None, "native").unwrap();
             put(Some(epics_base_rs::types::DBR_DOUBLE), "typed").unwrap();
@@ -13718,7 +13893,13 @@ mod review_race_tests {
                     let done = done(name);
                     let done = move |put: CaResult<()>| done(put.err());
                     let value = EpicsValue::Double(0.0);
-                    at_once(channels[1].put_in_order_unstable(None, &value, done)).unwrap();
+                    at_once(channels[1].put_in_order_unstable(
+                        None,
+                        &value,
+                        &AtomicBool::default(),
+                        done,
+                    ))
+                    .unwrap();
                 };
                 get("get");
                 put("put");
@@ -14094,6 +14275,7 @@ mod review_race_tests {
                     owner.join().unwrap();
                     let under_way = if loss { "Disconnected" } else { "Double(1.0)" };
                     assert_eq!(take(&seen), ["dropped", under_way]);
+                    one.r.read_requests().await;
                     assert_eq!(one.r.subids.live_len(), 0);
                 }
             }

@@ -6783,6 +6783,8 @@ pub(crate) mod tests {
             .unwrap();
         let _server = answers.await.unwrap();
         conn.circuit.chan_stats.insert(SID, ChanStat::new("X"));
+        // One worker, one queue: the reader, spawned before this, is idle now.
+        reactor.spawn(async {}).await.unwrap();
 
         let release = std::thread::spawn(move || exec.release());
         held.recv_timeout(fact_budget::FACT_BUDGET).unwrap();

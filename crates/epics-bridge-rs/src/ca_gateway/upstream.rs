@@ -12715,7 +12715,7 @@ ASG(NewGroup) {
         let mut probe = subscribe(DBE_LOG).await.expect("probe");
         taken(&mut both);
 
-        let core = station.set_aside().expect("live");
+        let core = station.hold();
         for v in 1..=11 {
             channel
                 .put_with_timeout(&EpicsValue::Double(f64::from(v)), fact_budget::FACT_BUDGET)

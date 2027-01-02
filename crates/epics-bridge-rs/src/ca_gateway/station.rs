@@ -146,19 +146,30 @@ impl<C: Core> Station<C> {
         }
     }
 
-    /// For the task: set the PV aside and wait with its state. `None`: closed.
+    /// For the task: set the PV aside and wait with its state. `None` when no
+    /// event is to be waited with: a live PV off its place for nothing would
+    /// post behind the circuit's others.
     pub(super) fn set_aside(&self) -> Option<Box<C>> {
         let mut place = self.place.lock();
-        let (core, line) = match std::mem::replace(&mut *place, Place::Closed) {
-            Place::Live(core) => (core, Line::new()),
-            Place::Called(core, line) => (core, line),
+        match std::mem::replace(&mut *place, Place::Closed) {
+            Place::Called(core, line) => {
+                *place = Place::Aside(line);
+                Some(core)
+            }
             other => {
                 *place = other;
-                return None;
+                None
             }
-        };
-        *place = Place::Aside(line);
-        Some(core)
+        }
+    }
+
+    /// The state of a live PV, which then stands aside.
+    #[cfg(test)]
+    pub(super) fn hold(&self) -> Box<C> {
+        match std::mem::replace(&mut *self.place.lock(), Place::Aside(Line::new())) {
+            Place::Live(core) => core,
+            _ => panic!("not live"),
+        }
     }
 
     /// For the task: work the line off, and with its last event the PV is live,
@@ -339,9 +350,9 @@ mod tests {
             Ok(())
         }
 
-        /// The next thing the PV's task does; of itself it sets a live PV
-        /// aside only if it `reaches` for it.
-        fn step(&mut self, reaches: bool) {
+        /// The next thing the PV's task does. It may wake with no event
+        /// there, which leaves a live PV live.
+        fn step(&mut self) {
             match self.held.take() {
                 Some((pv, event)) => {
                     if let Some(event) = event {
@@ -350,10 +361,11 @@ mod tests {
                     let back = self.station.set_live(pv);
                     self.held = back.map(|(pv, event)| (pv, Some(event)));
                 }
-                None if reaches || !self.is_live() => {
+                None => {
+                    let live = self.is_live();
                     self.held = self.station.set_aside().map(|pv| (pv, None));
+                    assert_eq!(self.is_live(), live, "set aside for nothing");
                 }
-                None => {}
             }
         }
 
@@ -381,7 +393,7 @@ mod tests {
         /// The circuit brings a PV its next event.
         Read(usize, Kind),
         /// A PV's task goes on.
-        Task(usize, bool),
+        Task(usize),
     }
 
     fn steps() -> impl Strategy<Value = Vec<Step>> {
@@ -393,7 +405,7 @@ mod tests {
         ];
         let step = prop_oneof![
             3 => (0..PVS, kind).prop_map(|(pv, kind)| Step::Read(pv, kind)),
-            2 => (0..PVS, prop::bool::weighted(0.1)).prop_map(|(pv, of_itself)| Step::Task(pv, of_itself)),
+            2 => (0..PVS).prop_map(Step::Task),
         ];
         prop::collection::vec(step, 0..120)
     }
@@ -412,12 +424,12 @@ mod tests {
             for (place, step) in steps.into_iter().enumerate() {
                 match step {
                     Step::Read(pv, kind) => pvs[pv].deliver(Read { place, kind })?,
-                    Step::Task(pv, of_itself) => pvs[pv].step(of_itself),
+                    Step::Task(pv) => pvs[pv].step(),
                 }
             }
             for pv in &mut pvs {
                 while pv.held.is_some() || !pv.is_live() {
-                    pv.step(false);
+                    pv.step();
                 }
                 pv.check_order()?;
                 prop_assert!(pv.beside.lock().is_empty());
@@ -457,7 +469,7 @@ mod tests {
     fn a_closed_pv_takes_nothing_and_lets_its_state_go() {
         let posts = Posts::default();
         let mut pv = Driven::new(0, &posts);
-        pv.step(false);
+        pv.step();
         let beside = Arc::downgrade(&pv.beside);
         pv.beside = Beside::default();
         pv.station.close();
@@ -481,7 +493,7 @@ mod tests {
         })
         .expect("it waits");
         pv.station.close();
-        pv.step(false);
+        pv.step();
         assert!(matches!(&*pv.station.place.lock(), Place::Closed));
         assert!(posts.lock().is_empty());
     }

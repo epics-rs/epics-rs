@@ -4,7 +4,6 @@
 // driver its own (`server::blocking_serving`). The decode/shape logic
 // (`SearchReplyBatch`, `parse_search_datagram`, `shape_search_reply_dg`)
 // further down is shared the same way.
-use futures_util::FutureExt;
 #[cfg(tokio_backend)]
 use futures_util::future::select_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -12,7 +11,8 @@ use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 #[cfg(tokio_backend)]
 use tokio::net::UdpSocket;
@@ -1204,14 +1204,34 @@ pub(crate) async fn next_found<F>(lookups: &mut FuturesUnordered<F>) -> Option<V
 where
     F: Future<Output = Option<(bool, WaitingPlace)>>,
 {
-    let mut end = Some(lookups.next().await?);
     let mut found = Vec::new();
-    while let Some(ended) = end {
+    let mut add = |ended: Option<(bool, WaitingPlace)>| {
         found.extend(ended.and_then(|(exists, place)| exists.then_some(place)));
-        end = lookups.next().now_or_never().flatten();
+    };
+    add(lookups.next().await?);
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    // `Pending` with a wake leaves lookups unpolled. Each look polls at least
+    // one, so these reach them all, and one that always wakes itself ends them.
+    for _ in 0..=lookups.len() {
+        match lookups.poll_next_unpin(&mut cx) {
+            Poll::Ready(Some(ended)) => add(ended),
+            Poll::Pending if woken.0.swap(false, Ordering::AcqRel) => {}
+            _ => break,
+        }
     }
     found.sort_unstable_by_key(|place| place.number);
     Some(found)
+}
+
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// The searches read off one interface's sockets that wait, for the caller of
@@ -1963,6 +1983,7 @@ pub(in crate::server) mod waiting_search_tests {
     use epics_base_rs::server::database::SearchResolver;
     use epics_base_rs::types::EpicsValue;
     use fact_budget::FACT_BUDGET;
+    use futures_util::FutureExt;
     use std::io::{self, Read, Write};
     use std::net::{TcpStream, UdpSocket};
     use std::sync::mpsc;
@@ -2372,27 +2393,32 @@ pub(in crate::server) mod waiting_search_tests {
         (server.stop)();
     }
 
+    fn waits(
+        waiting: &Arc<WaitingSearches>,
+        cid: u32,
+        lookup: impl Future<Output = bool> + Send + 'static,
+    ) -> DeferredSearch {
+        let asked = Asked {
+            over: Over::Datagram {
+                bind_ip: Ipv4Addr::UNSPECIFIED.into(),
+            },
+            peer: SocketAddr::from(([127, 0, 0, 1], 1)),
+            cid,
+            name: Box::default(),
+        };
+        let place = waiting.enter(asked, None).expect("room");
+        let lookup = NameSearch::Deciding(Box::pin(lookup));
+        DeferredSearch { lookup, place }
+    }
+
     /// Polled before it is found, a name keeps its place before the next one,
     /// which is found at the same time but polled after.
     #[test]
     fn a_name_found_while_the_lookups_are_polled_is_answered_in_its_turn() {
         let waiting = Arc::new(WaitingSearches::default());
-        let waits = |cid, lookup| {
-            let asked = Asked {
-                over: Over::Datagram {
-                    bind_ip: Ipv4Addr::UNSPECIFIED.into(),
-                },
-                peer: SocketAddr::from(([127, 0, 0, 1], 1)),
-                cid,
-                name: Box::default(),
-            };
-            let (lookup, place) = (NameSearch::Deciding(lookup), waiting.enter(asked, None));
-            let place = place.expect("room");
-            DeferredSearch { lookup, place }
-        };
         let (tell, told) = oneshot::channel();
-        let first = waits(1, Box::pin(async { told.await.unwrap_or(false) }));
-        let next = waits(2, Box::pin(async { tell.send(true).is_ok() }));
+        let first = waits(&waiting, 1, async { told.await.unwrap_or(false) });
+        let next = waits(&waiting, 2, async { tell.send(true).is_ok() });
         let mut lookups = FuturesUnordered::new();
         lookups.extend([first, next].map(DeferredSearch::resolve));
 
@@ -2401,6 +2427,28 @@ pub(in crate::server) mod waiting_search_tests {
         assert_eq!(
             found.iter().map(|p| p.asked.cid).collect::<Vec<_>>(),
             [1, 2]
+        );
+    }
+
+    /// Two lookups that yield in their polls make the set of them return before
+    /// it has polled the others that are ready.
+    #[test]
+    fn names_found_behind_lookups_that_yield_are_taken_with_the_rest() {
+        let waiting = Arc::new(WaitingSearches::default());
+        let yields = || async {
+            epics_base_rs::runtime::task::yield_now().await;
+            true
+        };
+        let [first, second] = [1, 2].map(|cid| waits(&waiting, cid, yields()));
+        let [third, last] = [3, 4].map(|cid| waits(&waiting, cid, async { true }));
+        let mut lookups = FuturesUnordered::new();
+        lookups.extend([last, first, second, third].map(DeferredSearch::resolve));
+
+        let found = next_found(&mut lookups).now_or_never().flatten();
+        let found = found.expect("all are found");
+        assert_eq!(
+            found.iter().map(|p| p.asked.cid).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
         );
     }
 

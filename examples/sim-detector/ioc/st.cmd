@@ -34,7 +34,7 @@ dbLoadRecords("NDStdArrays.template", "P=$(PREFIX),R=image1:,PORT=IMAGE1,NDARRAY
 
 # HDF2, a second HDF5 writer for two file streams from one detector
 NDFileHDF5Configure("FileHDF2", $(QSIZE), 0, "$(PORT)", 0)
-dbLoadRecords("NDFileHDF5.template", "P=$(PREFIX),R=HDF2:,PORT=FileHDF2,NDARRAY_PORT=$(PORT)")
+dbLoadRecords("NDFileHDF5.template", "P=$(PREFIX),R=HDF2:,PORT=FileHDF2,NDARRAY_PORT=$(PORT),ZSTD=$(ZSTD=#)")
 
 # Autosave configuration, after commonPlugins.cmd, whose C autosave block
 # sets the save path to ./autosave

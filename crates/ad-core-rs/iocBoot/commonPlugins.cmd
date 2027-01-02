@@ -11,6 +11,9 @@
 #   $(YSIZE)     - Max image height
 #   $(NCHANS)    - Max time series points
 #   $(CBUFFS)    - Maximum frames buffered in NDPluginCircularBuff (default 500)
+# Optional:
+#   $(ZSTD)      - Set empty, epicsEnvSet("ZSTD", ""), to offer the zstd codecs in
+#                  the HDF5 and codec menus, which C's do not have
 #
 # As in C, no NDStdArrays here: each st.cmd creates its own image1 with
 # its detector's waveform type and size.
@@ -30,7 +33,7 @@ NDFileNexusConfigure("FileNexus1", $(QSIZE), 0, "$(PORT)", 0)
 dbLoadRecords("NDFileNexus.template", "P=$(PREFIX),R=Nexus1:,PORT=FileNexus1,NDARRAY_PORT=$(PORT)")
 
 NDFileHDF5Configure("FileHDF1", $(QSIZE), 0, "$(PORT)", 0)
-dbLoadRecords("NDFileHDF5.template", "P=$(PREFIX),R=HDF1:,PORT=FileHDF1,NDARRAY_PORT=$(PORT)")
+dbLoadRecords("NDFileHDF5.template", "P=$(PREFIX),R=HDF1:,PORT=FileHDF1,NDARRAY_PORT=$(PORT),ZSTD=$(ZSTD=#)")
 
 # Create a Magick file saving plugin
 #NDFileMagickConfigure("FileMagick1", $(QSIZE), 0, "$(PORT)", 0)
@@ -168,10 +171,10 @@ dbLoadRecords("NDFFT.template", "P=$(PREFIX),R=FFT1:,PORT=FFT1,NAME=FFT1,NCHANS=
 # ===== Codec plugins (2 instances) =====
 
 NDCodecConfigure("CODEC1", $(QSIZE), 0, "$(PORT)", 0, 0, 0, 0, 0, 5)
-dbLoadRecords("NDCodec.template", "P=$(PREFIX),R=Codec1:,PORT=CODEC1,NDARRAY_PORT=$(PORT)")
+dbLoadRecords("NDCodec.template", "P=$(PREFIX),R=Codec1:,PORT=CODEC1,NDARRAY_PORT=$(PORT),ZSTD=$(ZSTD=#)")
 
 NDCodecConfigure("CODEC2", $(QSIZE), 0, "$(PORT)", 0, 0, 0, 0, 0, 5)
-dbLoadRecords("NDCodec.template", "P=$(PREFIX),R=Codec2:,PORT=CODEC2,NDARRAY_PORT=$(PORT)")
+dbLoadRecords("NDCodec.template", "P=$(PREFIX),R=Codec2:,PORT=CODEC2,NDARRAY_PORT=$(PORT),ZSTD=$(ZSTD=#)")
 
 # ===== Bad pixel =====
 

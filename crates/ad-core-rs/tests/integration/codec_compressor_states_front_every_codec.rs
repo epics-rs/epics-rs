@@ -1,4 +1,6 @@
-//! The `Compressor` records must front every codec the port implements.
+//! The `Compressor` records must front every codec the port implements when the
+//! template is loaded with `ZSTD=`; without it they keep to C's choices
+//! (`reference_area_detector_menus.rs`).
 //!
 //! `ad-plugins-rs/src/codec.rs` writes `COMPRESSOR = CodecName::ordinal()` on
 //! every decompress, and reads the operator's write back through
@@ -25,6 +27,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ad_core_rs::codec::CodecName;
+use epics_base_rs::server::db_loader::{DbLoadConfig, parse_db_file};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::mbbi::MbbiRecord;
 use epics_base_rs::server::records::mbbo::MbboRecord;
@@ -41,34 +44,27 @@ const VL: [&str; 16] = [
     "TVVL", "TTVL", "FTVL", "FFVL",
 ];
 
-/// The state fields of the `NDCodec.template` record called `name`, read from
-/// the template the crate actually ships rather than from a copy in the test —
-/// a hand-copied state table would keep passing after the template regressed.
+/// The state fields of the `NDCodec.template` record called `name`, loaded with
+/// `ZSTD=` from the template the crate actually ships rather than from a copy in
+/// the test — a hand-copied state table would keep passing after the template
+/// regressed.
 fn shipped_states(name: &str) -> HashMap<String, String> {
-    let path = Path::new(ad_core_rs::AD_CORE_DIR)
-        .join("db")
-        .join("NDCodec.template");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{} must be readable: {e}", path.display()));
-
-    let head = format!("\"{name}\")");
-    let start = text
-        .find(&head)
-        .unwrap_or_else(|| panic!("{} declares no record {name}", path.display()));
-    let body = &text[start..];
-    let end = body
-        .find("\n}")
-        .unwrap_or_else(|| panic!("record {name} is unterminated"));
-
-    body[..end]
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let inner = line.strip_prefix("field(")?.strip_suffix(')')?;
-            let (field, value) = inner.split_once(',')?;
-            let value = value.trim().trim_matches('"');
-            Some((field.trim().to_string(), value.to_string()))
-        })
+    let db = Path::new(ad_core_rs::AD_CORE_DIR).join("db");
+    let macros: HashMap<String, String> = [("P", "T:"), ("R", "R:"), ("PORT", "C"), ("ZSTD", "")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+    let config = DbLoadConfig {
+        include_paths: vec![db.clone()],
+        ..DbLoadConfig::default()
+    };
+    parse_db_file(&db.join("NDCodec.template"), &macros, &config)
+        .expect("load NDCodec.template")
+        .iter()
+        .find(|def| def.name == *name)
+        .unwrap_or_else(|| panic!("NDCodec.template declares no record {name}"))
+        .fields
+        .iter()
+        .map(|f| (f.name.to_string(), f.value.to_string()))
         .collect()
 }
 
@@ -116,9 +112,9 @@ fn compressor_records_front_every_codec_the_port_implements() {
     }
 
     let mut mbbo = MbboRecord::default();
-    load_states(&mut mbbo, &shipped_states("$(P)$(R)Compressor"));
+    load_states(&mut mbbo, &shipped_states("T:R:Compressor"));
     let mut mbbi = MbbiRecord::default();
-    load_states(&mut mbbi, &shipped_states("$(P)$(R)Compressor_RBV"));
+    load_states(&mut mbbi, &shipped_states("T:R:Compressor_RBV"));
 
     let out_labels = labels(&mbbo);
     let rbv_labels = labels(&mbbi);

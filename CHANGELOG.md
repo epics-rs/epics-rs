@@ -107,6 +107,7 @@ areaDetector
 - HDF5 plugin: `RunTime` is the time from a file's open to its close, and `IOSpeed` the Mbit/s over that time, set at the close of every file, as in C. They were the sum of the write times and MB/s, with `StorePerform` only. The speed columns of the file's `timestamp` table are Mbit/s as well, where they were bytes/s. Change scripts that read them.
 - A file that a PV names (HDF5 layout, NeXus template, positions, bad pixels, a TIFF to read) must be a regular file, of 1 GiB at most unless it is a TIFF. Where a named pipe delivered it, write it to a file first.
 - An IOC that loads its own copy of `NDArrayBase.template`, or C's, must take `ClearAcquireBusy` from the new one: with the old record a put to Acquire with callback can still end before its exposure, or never.
+- HDF5 and codec plugins: `Compression` and `Compressor` offer C's choices and no longer `ZSTD`, `BSZSTD`, `Zstd` and `BSZstd`. To pick one of them by name, load `NDFileHDF5.template` and `NDCodec.template` with `ZSTD=`, or write `epicsEnvSet("ZSTD", "")` before `commonPlugins.cmd`. Without it a client still puts them by number (8 and 9, codec 7 and 8), and autosave restores a saved one at the boot; `dbpf` and `fdbrestore` refuse the number.
 - A put that a callback of another port makes to a file plugin is refused with an error while a captured series is written, where it waited. A client's put waits its turn.
 
 Command lines
@@ -565,6 +566,7 @@ Command lines
 - areaDetector: a file name that leads to a device or a pipe is refused; `/dev/zero` filled the memory of the IOC, and a pipe without a writer stopped the port. A bad pixel file with a UTF-8 byte order mark is loaded, as in C.
 - NeXus plugin: a file that cannot be finished at its close, as on a full disk, shows in `WriteStatus` and `WriteMessage`; the status was 0 over a file nothing can open.
 - netCDF plugin: after a frame that could not be written, the image, the times and the attributes of every later frame stand at the same record; the times ran ahead of the images for the rest of the file.
+- areaDetector: the detectors of ophyd-async that have an HDF5 writer connect; they refused the whole device over the two zstd choices its `Compression` menu had beside C's, since 0.37.0.
 - HDF5 plugin: attribute values that a flush of a SWMR file could not write go out with the next flush or the close; they were lost.
 - HDF5 plugin: a long capture no longer grows by some 600 bytes a frame; attribute values and performance rows go to the file as they come. The performance rows of a SWMR file wait for its close, as in C.
 - HDF5 plugin: a SWMR capture that runs past the extra dimensions refuses the frame, as a standard file does; it went round and wrote over the first frames.

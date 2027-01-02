@@ -22,6 +22,9 @@ const C_MACROS: &[&str] = &[
     "CALC",
 ];
 
+/// Ours alone, and read with a default, which macLib takes without a word.
+const DEFAULTED: &str = "ZSTD=";
+
 #[test]
 fn common_plugins_reads_only_the_macros_c_does() {
     let path = Path::new(ad_core_rs::AD_CORE_DIR).join("iocBoot/commonPlugins.cmd");
@@ -30,6 +33,7 @@ fn common_plugins_reads_only_the_macros_c_does() {
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .flat_map(|l| l.split("$(").skip(1))
+        .filter(|m| !m.starts_with(DEFAULTED))
         .map(|m| {
             m.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .next()

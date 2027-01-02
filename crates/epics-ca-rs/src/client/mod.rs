@@ -27,6 +27,8 @@ mod callbacks;
 mod circuit_breaker;
 #[cfg(exec_backend)]
 pub(crate) mod context;
+#[doc(hidden)]
+pub mod in_order;
 mod link_sets;
 mod search;
 mod search_dests;

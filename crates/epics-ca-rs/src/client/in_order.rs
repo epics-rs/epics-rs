@@ -1,0 +1,127 @@
+//! Unstable, for the programs of this workspace and for repics: one sink
+//! that is given the updates of many channels in the order their circuit
+//! carried them. It may change in any release.
+
+use super::{AccessRights, CaChannel, DbrType, EnumReadback, ReqCount};
+use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::DbFieldType;
+
+/// The monitor a subscription opens on the wire.
+#[derive(Clone, Copy, Debug)]
+pub struct Values {
+    pub form: Form,
+    /// `DBE_*`.
+    pub mask: u16,
+    /// As [`CaChannel::subscribe_with_deadband`]'s; `0.0` hands over every
+    /// update.
+    pub deadband: f64,
+}
+
+/// What the values are asked for as.
+#[derive(Clone, Copy, Debug)]
+pub enum Form {
+    /// From the native type, as
+    /// [`CaChannel::subscribe_with_mask_readback_count`] does.
+    Derived {
+        enum_readback: EnumReadback,
+        float_as_string: bool,
+        max_count: Option<u32>,
+    },
+    /// As [`CaChannel::subscribe_with_mask_dbr_type`] does.
+    Fixed { dbr_type: DbrType, count: ReqCount },
+}
+
+/// What a sink is given.
+#[derive(Debug)]
+pub enum Event {
+    Value(Box<Snapshot>),
+    /// A status the server sent in the place of a value, or a value that
+    /// could not be decoded. The subscription goes on.
+    Error(CaError),
+    /// With the type, the count and the rights of this connection; a PV may
+    /// come back with others.
+    Connected {
+        native: DbFieldType,
+        count: u32,
+        rights: AccessRights,
+    },
+    /// Changed while connected.
+    Rights(AccessRights),
+    /// There are no rights until the next `Connected`. Also the first event
+    /// of a subscription on a channel that is not connected.
+    Disconnected,
+    /// The last event: the client was shut down, or this sink panicked. A
+    /// subscription its owner drops gets none.
+    End,
+}
+
+/// One subscription; dropping it ends it.
+///
+/// The drop waits for nothing, not for the circuit, not for the client's
+/// coordinator and not for a call of the sink under way, so it may be made
+/// under a lock the sink takes. That one call may therefore still be made
+/// after the drop: the owner gives each subscription a generation and the
+/// sink drops what carries an old one.
+#[must_use = "dropping it ends the subscription"]
+pub struct Subscription {
+    _private: (),
+}
+
+impl Subscription {
+    /// Hold back the values: of those read from now on only the newest is
+    /// kept. Everything else is handed over as before, and an `Error` or a
+    /// `Disconnected` drops the kept value. Waits for nothing, as the drop
+    /// does; a call under way may still bring a value.
+    pub fn pause(&self) {
+        todo!()
+    }
+
+    /// Hand over the value kept since [`Self::pause`], in the place among the
+    /// circuit's updates that it gets now, and every later one. Waits for
+    /// nothing, as the drop does: the kept value comes from the coordinator
+    /// or ahead of the next value.
+    pub fn resume(&self) {
+        todo!()
+    }
+}
+
+impl CaChannel {
+    /// Give `sink` everything this channel's circuit brings for one
+    /// subscription. Channels whose sinks feed one queue have their updates
+    /// there in the order the circuit carried them, whatever the channel;
+    /// channels of different circuits have no order among each other.
+    ///
+    /// The circuit's read loop calls the sink with values and errors. What is
+    /// told of the connection comes from the client's coordinator while the
+    /// read loop stands still for it, so `Connected` is ahead of the first
+    /// value and `Disconnected` behind the last. The first event is
+    /// `Connected` or `Disconnected`, what the channel is when the
+    /// coordinator registers the subscription, told in the same step: no
+    /// change after it is missed. The monitor is asked for only then. With
+    /// `values` `None` none is asked for, and such a subscription, as one on
+    /// a channel without the right to read, is told of the connection all
+    /// the same.
+    ///
+    /// The `done` of [`CaChannel::get_arrival`] is called by the same read
+    /// loop, so an answer has its place among the updates too.
+    ///
+    /// What the sink may do: take a short plain lock, decide, hand on. While
+    /// it runs the whole circuit waits, and for `Connected`, `Rights`,
+    /// `Disconnected` and `End` the whole client. Nothing done under a lock
+    /// the sink takes may therefore wait for the circuit or for the client's
+    /// coordinator, and this method must not be awaited under one.
+    ///
+    /// The sink is called by one thread at a time, and may be called before
+    /// this returns: its owner has registered it by then. A panic in it is
+    /// contained: the subscription gets `End` and the circuit goes on.
+    #[doc(hidden)]
+    pub async fn subscribe_in_order_unstable(
+        &self,
+        values: Option<Values>,
+        sink: impl FnMut(Event) + Send + 'static,
+    ) -> CaResult<Subscription> {
+        let _ = (values, sink);
+        todo!()
+    }
+}

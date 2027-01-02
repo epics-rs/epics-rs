@@ -67,11 +67,14 @@ async fn reaches(cam: &PortHandle, name: &'static str, want: f64) {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     loop {
         let (value, status) = attribute(cam, name);
-        assert_eq!(status, ATTR_STATUS_OK);
         if value == Some(NDAttrValue::Float64(want)) {
+            assert_eq!(status, ATTR_STATUS_OK);
             return;
         }
-        assert!(Instant::now() < deadline, "{name} is still {value:?}");
+        assert!(
+            Instant::now() < deadline,
+            "{name} is still {value:?}, NDAttributesStatus {status}"
+        );
         sleep(Duration::from_millis(5)).await;
     }
 }

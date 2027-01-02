@@ -2026,6 +2026,37 @@ impl PvaClient {
         )
     }
 
+    /// [`Self::pvmonitor_raw_frames_handle_with_request`] for a callback that
+    /// queues and merges on its own: while it is behind, up to `local_depth`
+    /// updates wait for it instead of merging at the request's `queueSize`,
+    /// as long as they take at most 1 MiB together and the client's monitors
+    /// have at most 1,024 past their `queueSize` in all. The server never
+    /// learns it, and `SubscriptionStat::limit_queue` stays at `queueSize`.
+    #[doc(hidden)]
+    pub async fn pvmonitor_raw_frames_handle_with_local_depth<F, C>(
+        &self,
+        pv_name: &str,
+        pv_request: crate::pvdata::PvField,
+        local_depth: usize,
+        callback: F,
+        on_conn: C,
+    ) -> PvaResult<SubscriptionHandle>
+    where
+        F: FnMut(&Arc<FieldDesc>, bytes::Bytes, crate::proto::ByteOrder) + Send + 'static,
+        C: FnMut(MonitorConnEvent) + Send + 'static,
+    {
+        let ch = self.channel(pv_name).await?;
+        crate::client_native::ops_v2::spawn_raw_frames_handle(
+            ch,
+            Vec::new(),
+            Some(pv_request),
+            self.inner.config.pipeline_size,
+            local_depth,
+            callback,
+            on_conn,
+        )
+    }
+
     /// `pvmonitor` with a custom pvRequest. Common uses:
     ///   `record[queueSize=N]` — pipeline window size.
     ///   `record[pipeline=true]` — flow-control mode.

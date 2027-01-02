@@ -3276,6 +3276,8 @@ struct SubscriptionState {
     stats: parking_lot::Mutex<SubscriptionStat>,
     /// Kept across cycles, which each count into them.
     counters: Arc<super::monitor_queue::MonitorCounters>,
+    /// What each cycle's backlog is lengthened to; 0 leaves it at queueSize.
+    local_depth: usize,
     /// Wakes a monitor loop that is parked in `stream.recv().await` so a
     /// cancel issued while no server data is arriving takes effect
     /// immediately instead of waiting for the next (possibly never)
@@ -3302,6 +3304,7 @@ impl SubscriptionState {
                 ..Default::default()
             }),
             counters: Arc::default(),
+            local_depth: 0,
             cancel: tokio::sync::Notify::new(),
         }
     }
@@ -4325,6 +4328,7 @@ where
         fields_owned,
         None,
         pipeline_size,
+        0,
         callback,
         on_conn,
     )
@@ -4361,16 +4365,18 @@ where
         Vec::new(),
         Some(pv_request),
         pipeline_size,
+        0,
         callback,
         on_conn,
     )
 }
 
-fn spawn_raw_frames_handle<F, C>(
+pub(crate) fn spawn_raw_frames_handle<F, C>(
     channel: Arc<Channel>,
     fields_owned: Vec<String>,
     pv_request: Option<PvField>,
     pipeline_size: u32,
+    local_depth: usize,
     callback: F,
     on_conn: C,
 ) -> PvaResult<SubscriptionHandle>
@@ -4398,7 +4404,10 @@ where
         }
         None => MonitorFlow::window(pipeline_size),
     };
-    let state = Arc::new(SubscriptionState::new(flow.queue_size));
+    let state = Arc::new(SubscriptionState {
+        local_depth,
+        ..SubscriptionState::new(flow.queue_size)
+    });
     let state_for_task = state.clone();
 
     let task = DeliveryTask::spawn(&Arc::clone(&channel), move |on| {
@@ -4729,6 +4738,9 @@ where
         flow.queue_size as usize,
         flow.pipeline,
     );
+    if let Some(state) = &state {
+        stream.lengthen(state.local_depth, on.work());
+    }
     let op = Arc::new(MonitorOp::new(server.clone(), sid, ioid));
     // Single teardown owner for every exit below (see `MonitorTeardown`).
     let td = MonitorTeardown {

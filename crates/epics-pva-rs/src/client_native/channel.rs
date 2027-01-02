@@ -1115,7 +1115,8 @@ impl ClientThreadSlot {
     }
 }
 
-/// What a client's close waits out on one of its threads.
+/// What waits on one of a client's threads: what the client's close waits
+/// out, and the places taken there.
 #[derive(Default)]
 pub(crate) struct ThreadWork {
     /// The thread's one worker, once the first task it runs has recorded it.
@@ -1124,6 +1125,7 @@ pub(crate) struct ThreadWork {
     unended: parking_lot::Mutex<usize>,
     /// Told of each end, and of each callback that returned.
     moved: parking_lot::Condvar,
+    pub(super) places: super::monitor_queue::PlacesTaken,
 }
 
 impl ThreadWork {

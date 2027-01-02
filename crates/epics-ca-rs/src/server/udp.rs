@@ -4,8 +4,10 @@
 // driver its own (`server::blocking_serving`). The decode/shape logic
 // (`SearchReplyBatch`, `parse_search_datagram`, `shape_search_reply_dg`)
 // further down is shared the same way.
+use futures_util::FutureExt;
 #[cfg(tokio_backend)]
 use futures_util::future::select_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -28,6 +30,7 @@ use epics_base_rs::net::recv_from_with_drop_count_socket;
 #[cfg(all(tokio_backend, unix))]
 use epics_base_rs::net::udp_rx;
 use epics_base_rs::net::{PortOrigin, PortUse, port_held};
+use epics_base_rs::runtime::background::facility::contain_future;
 use epics_base_rs::server::database::{NameSearch, PvDatabase};
 
 /// Decide the UDP responder sockets to open: one `(bind_ip,
@@ -1004,6 +1007,8 @@ pub(crate) struct WaitingSearches {
 #[derive(Default)]
 struct Held {
     searches: HashSet<Arc<Asked>>,
+    /// How many have come in all.
+    entered: u64,
     all: usize,
     hosts: HashMap<IpAddr, HeldByHost>,
     circuits: HashMap<usize, usize>,
@@ -1103,9 +1108,11 @@ impl WaitingSearches {
         let mut held = self.held.lock();
         let room = held.add(&asked) <= self.limit;
         if room && held.searches.insert(asked.clone()) {
+            held.entered += 1;
             return Some(WaitingPlace {
                 waiting: self.clone(),
                 asked,
+                number: held.entered,
                 version,
             });
         }
@@ -1130,6 +1137,8 @@ impl WaitingSearches {
 pub(crate) struct WaitingPlace {
     waiting: Arc<WaitingSearches>,
     asked: Arc<Asked>,
+    /// Later searches have greater ones.
+    number: u64,
     /// The VERSION before the search. A repeated one's would have the client
     /// take the wait for a short round trip and search too often
     /// (`searchTimer.cpp:335-346`).
@@ -1173,12 +1182,36 @@ pub(crate) struct DeferredSearch {
 
 impl DeferredSearch {
     /// Whether the name exists, once the lookup says so, and the place, to be
-    /// kept until that is sent. `None` after [`LONGEST_LOOKUP`].
+    /// kept until that is sent. `None` after [`LONGEST_LOOKUP`], or a panic,
+    /// which is not to end the lookups beside it.
     pub(crate) async fn resolve(self) -> Option<(bool, WaitingPlace)> {
         let longest = self.place.waiting.longest;
-        let found = epics_base_rs::runtime::task::timeout(longest, self.lookup).await;
-        Some((found.ok()?, self.place))
+        let lookup = contain_future(std::panic::AssertUnwindSafe(self.lookup));
+        let found = epics_base_rs::runtime::task::timeout(longest, lookup).await;
+        Some((found.ok()?.ok()?, self.place))
     }
+}
+
+/// The next names to answer of the `lookups` that wait, in order; `None` while
+/// there is no lookup. A client keeps its names in the order of their answers,
+/// and asks for them in it after a restart.
+///
+/// The order is the one they are found in, but for what is found while the
+/// lookups are polled: a name may be polled just before it is found and a later
+/// one just after. All that is ready is taken together for that, and answered
+/// in the order it was asked for.
+pub(crate) async fn next_found<F>(lookups: &mut FuturesUnordered<F>) -> Option<Vec<WaitingPlace>>
+where
+    F: Future<Output = Option<(bool, WaitingPlace)>>,
+{
+    let mut end = Some(lookups.next().await?);
+    let mut found = Vec::new();
+    while let Some(ended) = end {
+        found.extend(ended.and_then(|(exists, place)| exists.then_some(place)));
+        end = lookups.next().now_or_never().flatten();
+    }
+    found.sort_unstable_by_key(|place| place.number);
+    Some(found)
 }
 
 /// The searches read off one interface's sockets that wait, for the caller of
@@ -1615,6 +1648,28 @@ impl SearchResponder {
         // No longer than the places it holds.
         let (found, mut answers) =
             epics_base_rs::runtime::sync::mpsc::unbounded_channel::<WaitingPlace>();
+        let (waiting, mut asked) =
+            epics_base_rs::runtime::sync::mpsc::unbounded_channel::<Vec<DeferredSearch>>();
+        // One task for all that wait, as the answers are to keep their order.
+        // Unconstrained: a lookup that is ready and finds the task's budget
+        // used up would be put off.
+        self.reactor.spawn(tokio::task::unconstrained(async move {
+            let mut lookups = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(places) = next_found(&mut lookups) => for place in places {
+                        let _ = found.send(place);
+                    },
+                    searches = asked.recv() => match searches {
+                        Some(searches) => {
+                            lookups.extend(searches.into_iter().map(DeferredSearch::resolve));
+                        }
+                        None => break,
+                    },
+                }
+            }
+        }));
 
         loop {
             // Here and not only in a wait: with datagrams queued there is none.
@@ -1698,28 +1753,9 @@ impl SearchResponder {
             for dg in ready.drain(..) {
                 self.send(src, &dg, waits)?;
             }
-            let waiting = deferred.drain().map(|search| {
-                let found = found.clone();
-                async move {
-                    tokio::select! {
-                        () = found.closed() => {}
-                        end = search.resolve() => if let Some((true, place)) = end {
-                            let _ = found.send(place);
-                        }
-                    }
-                }
-            });
-            let mut waiting = waiting.collect::<Vec<_>>().into_iter();
-            if let Some(first) = waiting.next() {
-                // One spawn from here, so that the reactor wakes once for a
-                // datagram and what its names ask for goes out together.
-                let reactor = self.reactor.clone();
-                self.reactor.spawn(async move {
-                    for search in waiting {
-                        reactor.spawn(search);
-                    }
-                    first.await;
-                });
+            let searches: Vec<_> = deferred.drain().collect();
+            if !searches.is_empty() {
+                let _ = waiting.send(searches);
             }
         }
     }
@@ -1972,6 +2008,20 @@ pub(in crate::server) mod waiting_search_tests {
             let (found, rest) = self.0.lock().drain(..).partition(|(n, _)| n == name);
             *self.0.lock() = rest;
             for (_, lookup) in found {
+                lookup.send(true).expect("a lookup that waits");
+            }
+        }
+
+        /// Every name is there now, and they are found in this order.
+        fn all_found(&self, db: &PvDatabase, names: &[Vec<u8>]) {
+            for name in names {
+                block_on_sync(db.add_pv(name, EpicsValue::Long(0)))
+                    .expect("no runtime on the test thread")
+                    .expect("add_pv");
+            }
+            let mut lookups: HashMap<_, _> = self.0.lock().drain(..).collect();
+            for name in names {
+                let lookup = lookups.remove(name).expect("it is looked up");
                 lookup.send(true).expect("a lookup that waits");
             }
         }
@@ -2296,6 +2346,91 @@ pub(in crate::server) mod waiting_search_tests {
         (server.stop)();
     }
 
+    /// Of two names, the one asked for first and found first is answered first.
+    /// They are found here turn about between two datagrams.
+    pub(in crate::server) fn names_are_answered_in_the_order_they_are_found(serve: Serve) {
+        const EACH: u32 = 40;
+        let (db, lookups, server) = served(serve, WaitingSearches::default());
+        let client = Client::on([127, 0, 0, 1], server.target);
+        let name = |n: &u32| format!("N{n}").into_bytes();
+        let names: Vec<_> = (0..2 * EACH).map(|n| name(&n)).collect();
+        let asked: Vec<_> = (0..).zip(names.iter().map(|n| &n[..])).collect();
+        for datagram in asked.chunks(EACH as usize) {
+            client.search(0, datagram);
+        }
+        client.is_read();
+        assert_eq!(lookups.waiting(), names.len());
+
+        let turn_about = (0..EACH).flat_map(|n| [name(&n), name(&(EACH + n))]);
+        lookups.all_found(&db, &turn_about.collect::<Vec<_>>());
+        let answers: Vec<_> = names.iter().map(|_| client.reply().1).collect();
+        let found = |n: u32| (n % EACH, n);
+        for (at, later) in answers.iter().enumerate() {
+            let overtaken = |n: &&u32| *n < later && found(**n) < found(*later);
+            assert_eq!(answers[at..].iter().find(overtaken), None, "{answers:?}");
+        }
+        (server.stop)();
+    }
+
+    /// Polled before it is found, a name keeps its place before the next one,
+    /// which is found at the same time but polled after.
+    #[test]
+    fn a_name_found_while_the_lookups_are_polled_is_answered_in_its_turn() {
+        let waiting = Arc::new(WaitingSearches::default());
+        let waits = |cid, lookup| {
+            let asked = Asked {
+                over: Over::Datagram {
+                    bind_ip: Ipv4Addr::UNSPECIFIED.into(),
+                },
+                peer: SocketAddr::from(([127, 0, 0, 1], 1)),
+                cid,
+                name: Box::default(),
+            };
+            let (lookup, place) = (NameSearch::Deciding(lookup), waiting.enter(asked, None));
+            let place = place.expect("room");
+            DeferredSearch { lookup, place }
+        };
+        let (tell, told) = oneshot::channel();
+        let first = waits(1, Box::pin(async { told.await.unwrap_or(false) }));
+        let next = waits(2, Box::pin(async { tell.send(true).is_ok() }));
+        let mut lookups = FuturesUnordered::new();
+        lookups.extend([first, next].map(DeferredSearch::resolve));
+
+        let found = next_found(&mut lookups).now_or_never().flatten();
+        let found = found.expect("both are found");
+        assert_eq!(
+            found.iter().map(|p| p.asked.cid).collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    /// The names of its own datagram and of the next are answered after it.
+    pub(in crate::server) fn a_lookup_that_panics_ends_no_other(serve: Serve) {
+        let (db, lookups, server) = served(serve, WaitingSearches::default());
+        let finds = lookups.resolver();
+        block_on_sync(db.set_search_resolver(Arc::new(move |name, peer, lookup| {
+            let panics = name.as_bytes() == b"PANICS";
+            let found = finds(name, peer, lookup);
+            Box::pin(async move {
+                let found = found.await;
+                assert!(!panics, "the lookup of the test");
+                found
+            })
+        })))
+        .expect("no runtime on the test thread");
+        let client = Client::on([127, 0, 0, 1], server.target);
+        client.search(1, &[(1, b"PANICS"), (2, b"BESIDE")]);
+        client.is_read();
+        lookups.found(&db, b"PANICS");
+        lookups.found(&db, b"BESIDE");
+        assert_eq!(client.reply(), (1, 2));
+        client.search(3, &[(3, b"AFTER")]);
+        client.is_read();
+        lookups.found(&db, b"AFTER");
+        assert_eq!(client.reply(), (3, 3));
+        (server.stop)();
+    }
+
     /// Asked again once its lookup has taken too long, a name is looked up
     /// anew.
     pub(in crate::server) fn a_hung_lookup_is_given_up(serve: Serve) {
@@ -2508,6 +2643,18 @@ pub(in crate::server) mod waiting_search_tests {
     #[test]
     fn a_repeated_search_joins_the_one_that_waits_at_a_responder() {
         a_repeated_search_joins_the_one_that_waits(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn names_are_answered_in_the_order_they_are_found_at_a_responder() {
+        names_are_answered_in_the_order_they_are_found(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_lookup_that_panics_ends_no_other_at_a_responder() {
+        a_lookup_that_panics_ends_no_other(serve);
     }
 
     #[cfg(tokio_backend)]

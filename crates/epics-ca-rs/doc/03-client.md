@@ -228,7 +228,7 @@ The search engine combines several layered policies:
    the current bucket of a ring of
    `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. A tick a round trip
    or more after the last rung sent expires that rung early
-   (`expire_into_the_ring_at_tick`), so its searches wait for the tick alone,
+   (`expire_into_the_ring`), so its searches wait for the tick alone,
    not for the expiry and then a tick. Each tick sends
    the current bucket; each search sent bumps its `attempt`, and
    `escalated_due` makes it due `min(attempt, 30)` buckets ahead. `SearchRing::insert` spills a
@@ -239,8 +239,8 @@ The search engine combines several layered policies:
    slower timers; the design note on `normal_tick_for` gives the trade.
 4. **Beacon anomaly** — one `SearchRequest::BeaconAnomaly` for the
    engine (`SearchEngineState::beacon_anomaly`) moves the ring's
-   searches to the tail of the recall rung in the order the ring would
-   send them, each `attempt` reset, as libca's `beaconAnomalyNotify`
+   searches to the tail of the recall rung in the order their channels
+   were made, each `attempt` reset, as libca's `beaconAnomalyNotify`
    moves the channels of its timers above `beaconAnomalyTimerIndex`.
    The recall rung has a period of 32 round trips, 1 s at the floor, and
    is of its own, so that a search on an early rung does not queue behind
@@ -309,22 +309,29 @@ The search engine combines several layered policies:
 
 ### Send loop
 
-`run_engine` sleeps until the earliest expiry of a rung holding a cid
-(`next_due`) and sends what `expire_due` packs, earliest rung first as
-C's timer queue runs them. A search joining a rung whose last round was
+`run_engine` sleeps until the ring's tick or the earliest expiry of a rung
+holding a cid, whichever comes first (`next_run`), and sends what `run_due`
+packs: the ring's bucket first, then the rungs from the last down, for their
+channels have searched longer. An IOC has its channels opened in the order it
+is asked for them, and a C one sends the values of more than 35 monitors in
+that order. A search joining a rung whose last round was
 answered in full, or that sent none, goes out at once
-(`restart_if_answered`); any other waits for the rung's next expiry. A round
+(`restart_if_answered`); any other waits for the rung's next expiry. The
+channels of a program so come one alone and then the rest: what a round sent
+at once in one datagram leaves unanswered waits for those behind it
+(`has_room_for_the_next`) and goes on with them, in one datagram and into one
+bucket. A round
 that a search left unanswered holds the next until the search has had a round
 trip (`Round::hold_next`), as a name just sent does the rung it moves to: the
 reply may be on the way, and a caller creating and clearing names nobody has
 sends no datagram for each.
 
-The ring's tick calls `process_bucket`, which expires penalties and then
+The ring's tick (`run_tick`) expires penalties and then
 the last early rung and the recall rung if their rounds have had a round
-trip to be answered in, takes
-the cids in the current bucket, re-arms each through `SearchRing::insert`
-at its `escalated_due` bucket, advances `current_bucket` and hands the cids
-to `fire_searches`, which sends them all, with no frames-per-try bound.
+trip to be answered in, and `send_bucket` takes
+the cids in the current bucket, sends them all, with no frames-per-try bound,
+re-arms each through `SearchRing::insert`
+at its `escalated_due` bucket and advances `current_bucket`.
 
 Both pack SEARCH payloads behind one VERSION header per datagram under
 `MAX_UDP_SEND` (1024 B; an oversized payload goes alone), bump the

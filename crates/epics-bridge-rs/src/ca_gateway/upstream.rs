@@ -1411,8 +1411,9 @@ struct Monitors {
     /// client has one of its own to hold it open.
     cached: bool,
     archive: bool,
-    /// See [`PvCore::wants`].
-    wants: Option<Arc<Attachments>>,
+    /// The clients' own, from when the PV has its entry, which it gets behind
+    /// its channel.
+    clients: std::sync::OnceLock<Arc<Attachments>>,
     /// Upstream monitor event mask (C `-mask`), for every value subscribe.
     event_mask: u16,
     value_hold: Hold,
@@ -1484,13 +1485,18 @@ impl Monitors {
         self.settle(&mut standing);
     }
 
+    fn follow_clients(&self, clients: Arc<Attachments>) {
+        let _ = self.clients.set(clients);
+        self.follow();
+    }
+
     /// A client's monitor came or went.
     fn follow(&self) {
         self.settle(&mut self.standing.lock());
     }
 
     fn settle(&self, standing: &mut Standing) {
-        let open = (self.wants.as_ref()).map_or_else(Open::default, |wants| wants.open());
+        let open = (self.clients.get()).map_or_else(Open::default, |clients| clients.open());
         for monitor in [Monitor::Value, Monitor::Property, Monitor::Log] {
             let wanted = match monitor {
                 // Any client's monitor may show metadata: the property monitor
@@ -3298,6 +3304,24 @@ enum Created {
     OtherUpstream,
 }
 
+/// What a create serves its name from.
+#[cfg(tokio_backend)]
+enum Source {
+    Own(Arc<ProcessVariable>),
+    Upstream(UpstreamChannel),
+}
+
+#[cfg(tokio_backend)]
+struct UpstreamChannel {
+    channel: Arc<CaChannel>,
+    conn_rx: broadcast::Receiver<ConnectionEvent>,
+    /// `conn_rx` began behind events the channel had already sent.
+    late: bool,
+    called: Arc<epics_base_rs::runtime::sync::Notify>,
+    station: Arc<Station<PvCore>>,
+    monitors: Arc<Monitors>,
+}
+
 /// Manages upstream CA client connections for the gateway.
 ///
 /// Holds a single shared `CaClient` and tracks per-PV channel +
@@ -3588,6 +3612,65 @@ impl UpstreamManager {
         }
     }
 
+    /// The channel of a PV's next life, `parked` or a new one, and what hears
+    /// of it. Called for each name in the order the names were asked for, and
+    /// no step of it waits: the order of the channels' creation is the order
+    /// they connect in, the one their monitors are opened in, and so the one a
+    /// C IOC brings their updates in (see [`Monitors`]).
+    fn open_upstream(
+        &self,
+        upstream_name: &str,
+        parked: Option<Arc<CaChannel>>,
+    ) -> BridgeResult<UpstreamChannel> {
+        // Create one CA channel and reuse it for both monitor and
+        // direct PUT/GET. Stored as Arc so the lifecycle guard fires
+        // exactly once when the subscription is dropped.
+        // The receiver is taken with the channel, before its search starts:
+        // a connect that wins the race publishes its rights only once. A
+        // parked channel's is taken now, so the task never replays what the
+        // channel did while parked.
+        let (channel, conn_rx, late) = match parked {
+            Some(channel) => {
+                let events = channel.connection_events();
+                (channel, events, true)
+            }
+            None => {
+                let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
+                (Arc::new(channel), events, false)
+            }
+        };
+        let called = Arc::new(epics_base_rs::runtime::sync::Notify::new());
+        let station = Arc::new(Station::aside(line_bound(), called.clone()));
+        let (value_hold, property_hold) = self.holds();
+        let monitors = Arc::new(Monitors {
+            channel: Arc::downgrade(&channel),
+            station: Arc::downgrade(&station),
+            // CACHED: the value and property monitors are armed for every life.
+            // NO-CACHE: none is armed until a downstream monitor holds it open,
+            // and it is dropped when the last one closes.
+            cached: !self.cache_mode.is_no_cache(),
+            archive: self.archive,
+            clients: Default::default(),
+            event_mask: self.event_mask,
+            value_hold,
+            property_hold,
+            standing: Default::default(),
+        });
+        // Ahead of the connect, which opens them: what they bring until the PV
+        // is served waits in its line.
+        if !monitors.attend(&channel) {
+            return Err(CaError::Shutdown.into());
+        }
+        Ok(UpstreamChannel {
+            channel,
+            conn_rx,
+            late,
+            called,
+            station,
+            monitors,
+        })
+    }
+
     /// `ensure_subscribed`, telling a name another upstream serves.
     async fn create(
         &self,
@@ -3662,6 +3745,14 @@ impl UpstreamManager {
             }
         };
 
+        let source = match own {
+            Some(own) => Source::Own(own),
+            None => Source::Upstream(self.open_upstream(upstream_name, parked)?),
+        };
+        // What is left may wait for a lock, and no other name's channel is to
+        // wait for it.
+        epics_base_rs::runtime::task::yield_now().await;
+
         // Add entry to cache (or get existing) and reset to Connecting
         let (entry, attachments) = {
             let mut cache = self.cache.write().await;
@@ -3670,60 +3761,31 @@ impl UpstreamManager {
                 let mut state = entry.write().await;
                 state.set_upstream(UpstreamState::Connecting);
                 state.clear_event_data();
-                state.follows_own = own.is_some();
+                state.follows_own = matches!(source, Source::Own(_));
                 state.attachments.clone()
             };
             (entry, attachments)
         };
         self.slots.follow(served_name, &attachments);
 
-        if let Some(own) = own {
-            return self
-                .follow_own(turn, served_name, own, judge, &entry, attachments)
-                .await;
-        }
-
-        // Create one CA channel and reuse it for both monitor and
-        // direct PUT/GET. Stored as Arc so the lifecycle guard fires
-        // exactly once when the subscription is dropped.
-        // The receiver is taken with the channel, before its search starts:
-        // a connect that wins the race publishes its rights only once. A
-        // parked channel's is taken now, so the task never replays what the
-        // channel did while parked.
-        let (channel, mut conn_rx, late) = match parked {
-            Some(channel) => {
-                let events = channel.connection_events();
-                (channel, events, true)
+        let UpstreamChannel {
+            channel,
+            mut conn_rx,
+            late,
+            called,
+            station,
+            monitors,
+        } = match source {
+            Source::Own(own) => {
+                return self
+                    .follow_own(turn, served_name, own, judge, &entry, attachments)
+                    .await;
             }
-            None => {
-                let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
-                (Arc::new(channel), events, false)
-            }
+            Source::Upstream(opened) => opened,
         };
-        // CACHED: the value and property monitors are armed for every life.
-        // NO-CACHE: none is armed until a downstream monitor holds it open, and
-        // it is dropped when the last one closes.
-        let cached = !self.cache_mode.is_no_cache();
+        let cached = monitors.cached;
         let wants = (!cached || self.archive).then(|| attachments.clone());
-        let called = Arc::new(epics_base_rs::runtime::sync::Notify::new());
-        let station = Arc::new(Station::aside(line_bound(), called.clone()));
-        let (value_hold, property_hold) = self.holds();
-        let monitors = Arc::new(Monitors {
-            channel: Arc::downgrade(&channel),
-            station: Arc::downgrade(&station),
-            cached,
-            archive: self.archive,
-            wants: wants.clone(),
-            event_mask: self.event_mask,
-            value_hold,
-            property_hold,
-            standing: Default::default(),
-        });
-        // Ahead of the connect, which opens them: what they bring until the PV
-        // is served waits in its line.
-        if !monitors.attend(&channel) {
-            return Err(CaError::Shutdown.into());
-        }
+        monitors.follow_clients(attachments.clone());
 
         // Only a connected upstream channel registers a shadow PV: one
         // registered for a name absent upstream would be advertised as
@@ -8739,8 +8801,12 @@ ASG(NewGroup) {
             .await
             .expect("the channel reconnects");
         // The client opens a monitor kept across the death anew as it connects,
-        // so by a probe's first event the upstream would have it beside the next
-        // life's.
+        // so by the first event of a probe behind the next life's monitors the
+        // upstream would have it beside them.
+        until("the next life's monitors reach the upstream", || {
+            returned.subscriber_count() >= armed
+        })
+        .await;
         let mut probe = channel
             .subscribe_with_mask_autosize(0.0, mgr.event_mask)
             .await
@@ -8829,7 +8895,7 @@ ASG(NewGroup) {
             station: Arc::downgrade(&station.0),
             cached: true,
             archive: false,
-            wants: None,
+            clients: Default::default(),
             event_mask: epics_ca_rs::protocol::DBE_VALUE | epics_ca_rs::protocol::DBE_ALARM,
             value_hold: Hold::default(),
             property_hold: Hold::default(),
@@ -12634,7 +12700,8 @@ ASG(NewGroup) {
         let mask = DBE_VALUE | DBE_LOG;
         let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask });
         let its = Arc::get_mut(&mut task.monitors).expect("the task's alone");
-        (its.archive, its.wants) = (true, Some(wants));
+        its.archive = true;
+        its.follow_clients(wants);
         assert!(task.monitors.attend(&channel));
         let mut both = shadow_monitor(&db, name, 1, DBE_VALUE | DBE_LOG);
         assert_eq!(taken(&mut both), [0.0]);

@@ -4646,7 +4646,7 @@ impl UpstreamManager {
 
 /// build the per-PV access hook the CA server's
 /// `compute_access` consults to report read/write rights and gate
-/// downstream reads. Symmetric to [`build_write_hook`]: it reads the
+/// downstream reads. Symmetric to `build_write_hook`: it reads the
 /// same single policy, [`WriteHookEnv::rights`], and the PV's `.pvlist` ASG/ASL,
 /// so a downstream `caget`/`camonitor` is gated by the same `can_read`
 /// the operator configured for `caput` — closing the gap where an ACF
@@ -5088,7 +5088,7 @@ fn putlog_outcome(scope: PutLogScope, audit: WriteAudit) -> Option<PutLogDecisio
 
 /// Emit (or suppress) the put-audit line for one write event via the
 /// single [`putlog_outcome`] owner. `old` is the event data
-/// ([`cached_old_for_audit`]), or what [`build_write_hook`] asked upstream
+/// ([`cached_old_for_audit`]), or what `build_write_hook` asked upstream
 /// for where that is a string. Errors from the
 /// log write itself are surfaced via `tracing` so a disk-full putlog
 /// doesn't silently disappear the audit trail.

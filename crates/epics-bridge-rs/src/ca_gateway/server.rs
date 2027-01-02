@@ -154,7 +154,8 @@ where
             let outcome = match works.outcomes.entry(key) {
                 Entry::Occupied(joined) => joined.get().clone(),
                 Entry::Vacant(free) => {
-                    let work = work()?;
+                    // Boxed here: the block below has room for it twice.
+                    let work = Box::pin(work()?);
                     let (tx, outcome) = watch::channel(None);
                     let done = JoinedDone {
                         joined: self.clone(),

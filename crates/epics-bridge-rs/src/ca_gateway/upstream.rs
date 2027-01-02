@@ -17437,7 +17437,10 @@ ASG(NewGroup) {
                 let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
                 let mut client = gateway.client().await;
                 let sid = client.channel("A").await;
-                client.channel("B").await;
+                let other = client.channel("B").await;
+                client.send([monitor(other, 1)]).await;
+                assert_eq!(client.told().await, Told::Event(1.0));
+                gateway.b.monitored(true).await;
                 client.send([put_callback(sid, 7, 2.0)]).await;
                 let done = bounded("the put reaches the upstream", puts.recv()).await;
                 let done = done.flatten().expect("a callback");
@@ -17448,12 +17451,14 @@ ASG(NewGroup) {
                 let held = gateway.a.asked().await;
                 assert_eq!(client.told().await, Told::Rights(3));
 
+                // The upstream sends a put's end ahead of the values it has
+                // queued. B's are on the same circuit, behind what it sent.
                 gateway.a.post(5.0);
+                gateway.b.post(2.0);
+                assert_eq!(client.told().await, Told::Event(2.0));
                 done.succeed();
-                // On the same circuit, as what is held holds A's later answers.
-                upstream_caught_up(&gateway.mgr, "B").await;
-                client.send([echo()]).await;
-                assert_eq!(client.told().await, Told::Echo);
+                gateway.b.post(3.0);
+                assert_eq!(client.told().await, Told::Event(3.0));
 
                 gateway.a.answer(held);
                 while client.told().await != Told::Put(7, ECA_NORMAL) {}

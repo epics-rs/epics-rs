@@ -95,6 +95,7 @@
 //! [`JoinError`] and the worker keeps draining, preserving the C loop's
 //! "one callback never stops the worker" property.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -351,6 +352,22 @@ impl<T> Shared<T> {
 
 type TaskFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+static TASKS: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    /// 0 until the thread has a number of its own.
+    static POLLED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The number of the task this thread is polling, or else the thread's own,
+/// which no task and no other thread has.
+pub(crate) fn polled_task_or_thread() -> usize {
+    if POLLED.get() == 0 {
+        POLLED.set(TASKS.fetch_add(1, Ordering::Relaxed));
+    }
+    POLLED.get()
+}
+
 /// A spawned future plus everything needed to re-schedule it: the executor's
 /// unit of work, and the [`Waker`] handed to its own polls.
 struct Task<T> {
@@ -367,6 +384,8 @@ struct Task<T> {
     /// `UNLISTED` before. Written by the poller and read by the `DONE`
     /// claimant, both ordered by `state`.
     list_key: AtomicUsize,
+    /// See [`polled_task_or_thread`].
+    number: usize,
     /// Test-only: how many times this task has been pushed onto a band ring.
     /// Backs the "a synchronously-completing future never round-trips the
     /// queue" boundary test. Not compiled into a production build.
@@ -465,9 +484,11 @@ impl<T: Send + 'static> Task<T> {
         let waker = Waker::from(Arc::clone(&self));
         // callback.c:210-235 drain-loop invariant: a panicking future must not
         // tear down the band worker.
+        let outer = POLLED.replace(self.number);
         let polled = contain(AssertUnwindSafe(|| {
             turn::run(&mut Context::from_waker(&waker), |cx| fut.as_mut().poll(cx))
         }));
+        POLLED.set(outer);
 
         match polled {
             Ok(Poll::Ready(value)) => self.finish(Some(fut), Ok(value)),
@@ -790,6 +811,7 @@ where
         callbacks: callbacks.clone(),
         priority,
         list_key: AtomicUsize::new(UNLISTED),
+        number: TASKS.fetch_add(1, Ordering::Relaxed),
         #[cfg(test)]
         enqueues: std::sync::atomic::AtomicUsize::new(0),
     });

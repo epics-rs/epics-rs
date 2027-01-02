@@ -47,6 +47,7 @@ use super::decode::{
     decode_op_response,
 };
 use super::monitor_queue::{DeliveryTask, FencePoint};
+use super::put_line::{PutPlace, Taken};
 use super::pvput_text::{
     bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
 };
@@ -364,7 +365,7 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// A GET_FIELD's reply ends it on the server too, which leaves its Drop
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
 /// instead, and [`Self::hold`] to a two-phase PUT's caller.
-struct IoidGuard {
+pub(super) struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
     stage: OpStage,
@@ -790,7 +791,7 @@ async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResul
             return Ok(read);
         }
     }
-    one_shot_on(channel, server, sid, order, get, &pv_req).await
+    one_shot_on(channel, server, sid, order, get, &pv_req, None).await
 }
 
 /// The GET through [`one_shot_on`]. `request` wins over `fields`; with
@@ -1182,7 +1183,7 @@ pub async fn op_put(
     value_str: &str,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    op_put_inner(channel, value_str, None, op_timeout).await
+    run_one_shot(channel, op_timeout, plain_put(value_str, None)).await
 }
 
 /// `op_put` variant carrying a caller pvRequest. Lets callers thread
@@ -1196,7 +1197,23 @@ pub async fn op_put_raw(
     value_str: &str,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    op_put_inner(channel, value_str, Some(pv_req), op_timeout).await
+    run_one_shot(channel, op_timeout, plain_put(value_str, Some(pv_req))).await
+}
+
+/// The put of a plain value. No get-first snapshot: the programmatic
+/// single-value put stays one round trip, so an enum `.value` takes an index,
+/// not a label.
+pub(super) fn plain_put(
+    value_str: &str,
+    request: Option<&dyn EncodePvRequest>,
+) -> impl OneShotOp<Out = ()> {
+    built_put(
+        request,
+        without_present,
+        move |intro: &FieldDesc, previous: Option<&PvField>| {
+            build_put_value_mode(intro, PlainValue::Text(value_str), previous)
+        },
+    )
 }
 
 /// PUT that writes no field: the DATA phase carries an EMPTY changed
@@ -1219,18 +1236,20 @@ pub async fn op_put_empty(
     pv_req: &dyn EncodePvRequest,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    op_put_inner_build(
-        channel,
+    run_one_shot(channel, op_timeout, empty_put(pv_req)).await
+}
+
+/// [`op_put_empty`]'s op.
+pub(super) fn empty_put(pv_req: &dyn EncodePvRequest) -> impl OneShotOp<Out = ()> {
+    built_put(
         Some(pv_req),
-        op_timeout,
         // Nothing is written, so no snapshot can inform the build.
-        |_intro| false,
+        without_present,
         // The empty bitset is the payload: `encode_pv_field_with_bitset`
         // emits no bytes for an unset bit, so the member-less value only
         // satisfies the builder signature and never reaches the wire.
-        |intro, _previous| Ok((delta_root(intro), BitSet::new())),
+        |intro: &FieldDesc, _: Option<&PvField>| Ok((delta_root(intro), BitSet::new())),
     )
-    .await
 }
 
 /// PUT the legacy pvAccessCPP positional bare-token form, classified
@@ -1240,7 +1259,7 @@ pub async fn op_put_empty(
 /// rest; a lone `[...]` token is the JSON-array `value=[...]` shortcut;
 /// a scalar `.value` takes exactly one token (more than one is an
 /// error, matching upstream's "Can't assign multiple values to
-/// scalar"). Token classification is deferred to `op_put_inner_build`
+/// scalar"). Token classification is deferred to `built_put`
 /// because the array-vs-scalar decision needs the prototype.
 pub async fn op_put_tokens(
     channel: &Arc<Channel>,
@@ -1249,14 +1268,21 @@ pub async fn op_put_tokens(
     op_timeout: Duration,
 ) -> PvaResult<()> {
     let tokens: Vec<&[u8]> = tokens.iter().map(String::as_bytes).collect();
-    op_put_inner_build(
-        channel,
+    run_one_shot(channel, op_timeout, tokens_put(&tokens, request)).await
+}
+
+/// [`op_put_tokens`]'s op.
+pub(super) fn tokens_put(
+    tokens: &[&[u8]],
+    request: Option<&dyn EncodePvRequest>,
+) -> impl OneShotOp<Out = ()> {
+    built_put(
         request,
-        op_timeout,
         value_target_is_enum,
-        |intro, previous| build_put_value_mode(intro, PlainValue::Tokens(&tokens), previous),
+        move |intro: &FieldDesc, previous: Option<&PvField>| {
+            build_put_value_mode(intro, PlainValue::Tokens(tokens), previous)
+        },
     )
-    .await
 }
 
 /// PUT the raw CLI value tokens, deferring every field-vs-bare
@@ -1275,36 +1301,29 @@ pub async fn op_put_args(
     request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    op_put_args_bytes(channel, tokens, request, op_timeout).await
+    run_one_shot(channel, op_timeout, args_put(tokens, request)).await
 }
 
-/// [`op_put_args`] of tokens that need not be UTF-8.
-pub(crate) async fn op_put_args_bytes<T: AsRef<[u8]>>(
-    channel: &Arc<Channel>,
+/// [`op_put_args`]'s op, of tokens that need not be UTF-8.
+pub(super) fn args_put<T: AsRef<[u8]>>(
     tokens: &[T],
     request: Option<&dyn EncodePvRequest>,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    run_one_shot(
-        channel,
-        op_timeout,
-        OneShotPut {
-            // Default to the select-all sentinel (not value-only) so the
-            // server returns every writable field for classification,
-            // matching pvAccessCPP's empty default request (pvutils.cpp:31).
-            pv_request: |order: ByteOrder| {
-                Ok(match request {
-                    Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)?),
-                    None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
-                })
-            },
-            fetch_present: value_target_is_enum,
-            delta: |intro: &FieldDesc, previous: Option<&PvField>| {
-                build_put_from_args(intro, tokens, previous)
-            },
+) -> impl OneShotOp<Out = ()> {
+    OneShotPut {
+        // Default to the select-all sentinel (not value-only) so the
+        // server returns every writable field for classification,
+        // matching pvAccessCPP's empty default request (pvutils.cpp:31).
+        pv_request: move |order: ByteOrder| {
+            Ok(match request {
+                Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)?),
+                None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+            })
         },
-    )
-    .await
+        fetch_present: value_target_is_enum,
+        delta: move |intro: &FieldDesc, previous: Option<&PvField>| {
+            build_put_from_args(intro, tokens, previous)
+        },
+    }
 }
 
 /// The parts of a one-call PUT that differ between the `op_put_*` entry
@@ -1332,7 +1351,7 @@ fn without_present(_: &FieldDesc) -> bool {
 impl<R, Q, W, D> OneShotOp for OneShotPut<R, W, D>
 where
     R: Fn(ByteOrder) -> PvaResult<Q> + Copy,
-    Q: AsRef<[u8]>,
+    Q: AsRef<[u8]> + Send + Sync,
     W: Fn(&FieldDesc) -> bool + Copy,
     D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)> + Copy,
 {
@@ -1384,14 +1403,15 @@ where
 
 /// What a GET or PUT brings to [`one_shot_on`]: the branches pvxs's `GPROp`
 /// takes on its `op` (`clientget.cpp:110`). Every hook is sync, so the
-/// engine stays one async body.
-trait OneShotOp: Copy {
-    type Request: AsRef<[u8]>;
+/// engine stays one async body. Its types are `Send` here, as the future of an
+/// `impl OneShotOp` is `Send` by these bounds alone.
+pub(super) trait OneShotOp: Copy {
+    type Request: AsRef<[u8]> + Send + Sync;
     /// The INIT prototype as the exec reply is decoded against it.
-    type Intro;
-    type Out;
+    type Intro: Send + Sync;
+    type Out: Send;
     /// [`PvaError`] for an op that only reads.
-    type Error: AttemptError;
+    type Error: AttemptError + Send;
     /// The command the op's frames carry.
     const COMMAND: Command;
     /// The command, as the op's error texts name it.
@@ -1450,21 +1470,39 @@ trait OneShotOp: Copy {
 /// pvxs's `GPROp` runs it (`clientget.cpp:110`), re-queued by
 /// [`requeue_on_disconnect`] on a channel lost before the exec. The ioid's
 /// [`IoidGuard`] releases its router slot on every exit but a kept op's.
-fn run_one_shot<O: OneShotOp>(
+async fn run_one_shot<O: OneShotOp>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
     op: O,
-) -> impl Future<Output = PvaResult<O::Out>> {
-    requeue_on_disconnect(channel, op_timeout, move || one_shot_attempt(channel, op))
+) -> PvaResult<O::Out> {
+    let place = PutPlace::take(&channel.put_line, op_timeout, Taken::AtFirstPoll);
+    run_in_place(channel, op_timeout, op, &place).await
 }
 
-/// One attempt of [`run_one_shot`].
-async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> Result<O::Out, O::Error> {
+/// [`run_one_shot`] in the `place` its caller took.
+pub(super) fn run_in_place<O: OneShotOp>(
+    channel: &Arc<Channel>,
+    op_timeout: Duration,
+    op: O,
+    place: &PutPlace,
+) -> impl Future<Output = PvaResult<O::Out>> {
+    requeue_on_disconnect(channel, op_timeout, move || {
+        one_shot_attempt(channel, op, place)
+    })
+}
+
+/// One attempt of [`run_in_place`].
+async fn one_shot_attempt<O: OneShotOp>(
+    channel: &Arc<Channel>,
+    op: O,
+    place: &PutPlace,
+) -> Result<O::Out, O::Error> {
     let unsent = O::Error::before_exec;
     let (server, sid) = channel.ensure_active().await.map_err(unsent)?;
     let order = server.byte_order();
     let pv_req = op.pv_request(order).map_err(unsent)?;
-    one_shot_on(channel, server, sid, order, op, pv_req.as_ref()).await
+    let pv_req = pv_req.as_ref();
+    one_shot_on(channel, server, sid, order, op, pv_req, Some(place)).await
 }
 
 /// The op on the circuit and SID the attempt resolved, with its INIT
@@ -1476,6 +1514,7 @@ async fn one_shot_on<O: OneShotOp>(
     order: ByteOrder,
     op: O,
     pv_req: &[u8],
+    place: Option<&PutPlace>,
 ) -> Result<O::Out, O::Error> {
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
@@ -1519,7 +1558,11 @@ async fn one_shot_on<O: OneShotOp>(
 
     let exec = op.exec_frame(&codec, sid, ioid, order, &intro, present.as_ref());
     let exec = ioid_guard.done_on_err(exec).map_err(unsent)?;
-    server.send_for_channel_sync(sid, exec).map_err(unsent)?;
+    let sent = match place {
+        Some(place) => place.send(|| server.queue_for_channel(sid, exec)).await,
+        None => server.send_for_channel_sync(sid, exec),
+    };
+    sent.map_err(unsent)?;
 
     let sent = O::Error::after_exec;
     let reply_frame = await_oneshot_frame(reply_rx).await.map_err(sent)?;
@@ -1651,29 +1694,29 @@ pub async fn op_put_field(
     value_str: &str,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    run_one_shot(
-        channel,
-        op_timeout,
-        OneShotPut {
-            // pvRequest selects exactly the target field so server-side bitset
-            // bookkeeping aligns with the descriptor we'll get back.
-            pv_request: |order: ByteOrder| {
-                Ok(if field_path.is_empty() {
-                    std::borrow::Cow::Borrowed(sentinel_all_fields())
-                } else {
-                    std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], order.is_big()))
-                })
-            },
-            fetch_present: without_present,
-            delta: |intro: &FieldDesc, _: Option<&PvField>| {
-                build_field_delta(
-                    intro,
-                    &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
-                )
-            },
+    run_one_shot(channel, op_timeout, field_put(field_path, value_str)).await
+}
+
+/// [`op_put_field`]'s op.
+pub(super) fn field_put(field_path: &str, value_str: &str) -> impl OneShotOp<Out = ()> {
+    OneShotPut {
+        // pvRequest selects exactly the target field so server-side bitset
+        // bookkeeping aligns with the descriptor we'll get back.
+        pv_request: move |order: ByteOrder| {
+            Ok(if field_path.is_empty() {
+                std::borrow::Cow::Borrowed(sentinel_all_fields())
+            } else {
+                std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], order.is_big()))
+            })
         },
-    )
-    .await
+        fetch_present: without_present,
+        delta: move |intro: &FieldDesc, _: Option<&PvField>| {
+            build_field_delta(
+                intro,
+                &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
+            )
+        },
+    }
 }
 
 /// Clone the member each of `names` leads to out of a value tree.
@@ -1803,11 +1846,16 @@ pub async fn op_put_fields(
     request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    let typed: Vec<(String, PutLeaf)> = assignments
+    let typed = text_leaves(assignments);
+    run_one_shot(channel, op_timeout, fields_put(&typed, request)?).await
+}
+
+/// The leaves of an [`op_put_fields`].
+pub(super) fn text_leaves(assignments: &[(String, String)]) -> Vec<(String, PutLeaf)> {
+    assignments
         .iter()
         .map(|(p, v)| (p.clone(), PutLeaf::Str(v.clone())))
-        .collect();
-    op_put_fields_inner(channel, &typed, request, op_timeout).await
+        .collect()
 }
 
 /// PUT multiple field assignments as a single delta, with each leaf
@@ -1823,45 +1871,34 @@ pub async fn op_put_fields_typed(
     request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    op_put_fields_inner(channel, assignments, request, op_timeout).await
+    run_one_shot(channel, op_timeout, fields_put(assignments, request)?).await
 }
 
-/// Shared machinery for the multi-field PUT: INIT (with the caller's
-/// `request` or one derived from the assigned paths),
-/// build the delta from the prototype via the single owner
-/// [`build_field_delta`], send, await completion. Both [`op_put_fields`]
-/// and [`op_put_fields_typed`] funnel through here so the INIT/await/
-/// destroy machinery has one owner and cannot drift between the text and
-/// typed paths.
-async fn op_put_fields_inner(
-    channel: &Arc<Channel>,
+/// The op of [`op_put_fields`] and [`op_put_fields_typed`]: INIT with the
+/// caller's `request` or one derived from the assigned paths, and the delta
+/// built from the prototype by [`build_field_delta`].
+pub(super) fn fields_put(
     assignments: &[(String, PutLeaf)],
     request: Option<&dyn EncodePvRequest>,
-    op_timeout: Duration,
-) -> PvaResult<()> {
+) -> PvaResult<impl OneShotOp<Out = ()>> {
     if assignments.is_empty() {
         return Err(PvaError::InvalidValue("no field assignments".into()));
     }
-    run_one_shot(
-        channel,
-        op_timeout,
-        OneShotPut {
-            pv_request: |order: ByteOrder| match request {
-                Some(req) => req.encode_pv_request(order),
-                None => {
-                    let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
-                    Ok(build_pv_request_fields(&paths, order.is_big()))
-                }
-            },
-            // Build the delta from the prototype default, marking only the
-            // assigned fields' bits. Shared with the deferred CLI token
-            // classifier (`build_put_from_args`) so both produce identical wire
-            // deltas for the same assignments.
-            fetch_present: without_present,
-            delta: |intro: &FieldDesc, _: Option<&PvField>| build_field_delta(intro, assignments),
+    Ok(OneShotPut {
+        pv_request: move |order: ByteOrder| match request {
+            Some(req) => req.encode_pv_request(order),
+            None => {
+                let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
+                Ok(build_pv_request_fields(&paths, order.is_big()))
+            }
         },
-    )
-    .await
+        // Build the delta from the prototype default, marking only the
+        // assigned fields' bits. Shared with the deferred CLI token
+        // classifier (`build_put_from_args`) so both produce identical wire
+        // deltas for the same assignments.
+        fetch_present: without_present,
+        delta: move |intro: &FieldDesc, _: Option<&PvField>| build_field_delta(intro, assignments),
+    })
 }
 
 /// PUT a single dotted-path field using a caller-provided pvRequest.
@@ -1883,18 +1920,27 @@ pub async fn op_put_field_with_request(
     run_one_shot(
         channel,
         op_timeout,
-        OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
-            fetch_present: without_present,
-            delta: |intro: &FieldDesc, _: Option<&PvField>| {
-                build_field_delta(
-                    intro,
-                    &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
-                )
-            },
-        },
+        field_put_with_request(field_path, pv_req, value_str),
     )
     .await
+}
+
+/// [`op_put_field_with_request`]'s op.
+pub(super) fn field_put_with_request(
+    field_path: &str,
+    pv_req: &dyn EncodePvRequest,
+    value_str: &str,
+) -> impl OneShotOp<Out = ()> {
+    OneShotPut {
+        pv_request: move |order: ByteOrder| pv_req.encode_pv_request(order),
+        fetch_present: without_present,
+        delta: move |intro: &FieldDesc, _: Option<&PvField>| {
+            build_field_delta(
+                intro,
+                &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
+            )
+        },
+    }
 }
 
 /// PUT a pre-built [`PvField`] into a single dotted-path field of the
@@ -1922,19 +1968,28 @@ pub async fn op_put_value_field_with_request(
     run_one_shot(
         channel,
         op_timeout,
-        OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
-            fetch_present: without_present,
-            delta: |intro: &FieldDesc, _: Option<&PvField>| {
-                let (target, _) = typed_put_target(intro, field_path)?;
-                let (mut delta, mut changed) = (delta_root(intro), BitSet::new());
-                let leaf = PutLeaf::Typed(value.clone());
-                assign_field(intro, &mut delta, &mut changed, target, &leaf)?;
-                Ok((delta, changed))
-            },
-        },
+        value_field_put(field_path, pv_req, value),
     )
     .await
+}
+
+/// [`op_put_value_field_with_request`]'s op.
+pub(super) fn value_field_put(
+    field_path: &str,
+    pv_req: &dyn EncodePvRequest,
+    value: &PvField,
+) -> impl OneShotOp<Out = ()> {
+    OneShotPut {
+        pv_request: move |order: ByteOrder| pv_req.encode_pv_request(order),
+        fetch_present: without_present,
+        delta: move |intro: &FieldDesc, _: Option<&PvField>| {
+            let (target, _) = typed_put_target(intro, field_path)?;
+            let (mut delta, mut changed) = (delta_root(intro), BitSet::new());
+            let leaf = PutLeaf::Typed(value.clone());
+            assign_field(intro, &mut delta, &mut changed, target, &leaf)?;
+            Ok((delta, changed))
+        },
+    }
 }
 
 /// The field a typed PUT to `field_path` writes, as pvxs `linkBuildPut` finds
@@ -2011,16 +2066,16 @@ pub async fn op_put_value(
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    run_one_shot(
-        channel,
-        op_timeout,
-        OneShotPut {
-            pv_request: |order: ByteOrder| Ok(build_pv_request_value_only(order.is_big())),
-            fetch_present: without_present,
-            delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
-        },
-    )
-    .await
+    run_one_shot(channel, op_timeout, value_put(value)).await
+}
+
+/// [`op_put_value`]'s op.
+pub(super) fn value_put(value: &PvField) -> impl OneShotOp<Out = ()> {
+    OneShotPut {
+        pv_request: move |order: ByteOrder| Ok(build_pv_request_value_only(order.is_big())),
+        fetch_present: without_present,
+        delta: move |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
+    }
 }
 
 /// PUT a pre-built [`PvField`] with a caller-provided pvRequest.
@@ -2034,38 +2089,22 @@ pub async fn op_put_value_raw(
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    run_one_shot(
-        channel,
-        op_timeout,
-        OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
-            fetch_present: without_present,
-            delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
-        },
-    )
-    .await
+    run_one_shot(channel, op_timeout, value_put_with_request(pv_req, value)).await
 }
 
-async fn op_put_inner(
-    channel: &Arc<Channel>,
-    value_str: &str,
-    request: Option<&dyn EncodePvRequest>,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    op_put_inner_build(
-        channel,
-        request,
-        op_timeout,
-        // No get-first snapshot: the programmatic single-value put stays one
-        // round trip, so an enum `.value` takes an index, not a label.
-        |_intro| false,
-        |intro, previous| build_put_value_mode(intro, PlainValue::Text(value_str), previous),
-    )
-    .await
+/// [`op_put_value_raw`]'s op.
+pub(super) fn value_put_with_request(
+    pv_req: &dyn EncodePvRequest,
+    value: &PvField,
+) -> impl OneShotOp<Out = ()> {
+    OneShotPut {
+        pv_request: move |order: ByteOrder| pv_req.encode_pv_request(order),
+        fetch_present: without_present,
+        delta: move |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
+    }
 }
 
-/// The one-call PUT through [`run_one_shot`] for a value built by the
-/// caller. The value to send is produced by `build_value` *after* the server returns the
+/// The op of a PUT whose value the caller builds. The value to send is produced by `build_value` *after* the server returns the
 /// prototype introspection, so callers whose value parsing depends on
 /// the prototype (e.g. the legacy positional array form, where
 /// "scalar array" vs "scalar" decides whether the first token is a
@@ -2086,30 +2125,23 @@ async fn op_put_inner(
 /// refused `GetOPut` (`clientget.cpp:520-529`). A transport failure (send /
 /// timeout / malformed reply) fails the op too, because the snapshot shares
 /// the op's ioid and a late reply would desync the exec await.
-pub(crate) async fn op_put_inner_build<FB, WP>(
-    channel: &Arc<Channel>,
+pub(super) fn built_put<W, D>(
     request: Option<&dyn EncodePvRequest>,
-    op_timeout: Duration,
-    wants_previous: WP,
-    build_value: FB,
-) -> PvaResult<()>
+    wants_previous: W,
+    build_value: D,
+) -> impl OneShotOp<Out = ()>
 where
-    FB: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)>,
-    WP: Fn(&FieldDesc) -> bool,
+    W: Fn(&FieldDesc) -> bool + Copy,
+    D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)> + Copy,
 {
-    run_one_shot(
-        channel,
-        op_timeout,
-        OneShotPut {
-            pv_request: |order: ByteOrder| match request {
-                Some(req) => req.encode_pv_request(order),
-                None => Ok(build_pv_request_value_only(order.is_big())),
-            },
-            fetch_present: &wants_previous,
-            delta: &build_value,
+    OneShotPut {
+        pv_request: move |order: ByteOrder| match request {
+            Some(req) => req.encode_pv_request(order),
+            None => Ok(build_pv_request_value_only(order.is_big())),
         },
-    )
-    .await
+        fetch_present: wants_previous,
+        delta: build_value,
+    }
 }
 
 // ── Two-phase PUT ──────────────────────────────────────────────────────
@@ -5776,7 +5808,7 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 ///   (pvput.cpp:205-206).
 ///
 /// The decision needs the prototype, so this runs from inside the PUT
-/// op after INIT (see [`op_put_inner_build`]).
+/// op after INIT (see [`built_put`]).
 fn build_put_value_from_tokens<T: AsRef<[u8]>>(
     intro: &FieldDesc,
     tokens: &[T],

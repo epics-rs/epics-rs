@@ -60,6 +60,7 @@ use super::ioid_map::IoidMap;
 use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::CircuitFault;
+use super::put_line::Queued;
 use super::turns::{Number, Op, Turns};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
@@ -713,6 +714,21 @@ impl Outbox {
         self.open.load(Ordering::SeqCst)
     }
 
+    /// Gives `frame` its place behind every frame sent before it. None if the
+    /// circuit is closed.
+    fn append(&self, frame: Vec<u8>) -> Option<Appended<'_>> {
+        let mut out = self.state.lock();
+        if !self.is_open() {
+            return None;
+        }
+        let number = out.append(frame);
+        Some(Appended {
+            outbox: self,
+            out,
+            number,
+        })
+    }
+
     /// Writes what waits, unless somebody writes already or a read holds it.
     /// False if the frame `number` was dropped with nothing of it on the wire;
     /// true of one left to who writes, whatever becomes of their write.
@@ -902,12 +918,28 @@ trait Sends {
 impl Sends for Outbox {
     /// Written here if nobody writes.
     fn send(&self, frame: Vec<u8>) -> bool {
-        let mut out = self.state.lock();
-        if !self.is_open() {
-            return false;
-        }
-        let number = out.append(frame);
-        self.write_out(out, number)
+        self.append(frame).is_some_and(Appended::write)
+    }
+}
+
+/// An [`Outbox::append`]: the frame has its place in the order, and nobody
+/// appends or writes until [`Self::write`].
+#[must_use = "the frame goes out on write"]
+pub(super) struct Appended<'a> {
+    outbox: &'a Outbox,
+    out: MutexGuard<'a, Outgoing>,
+    number: u64,
+}
+
+impl Appended<'_> {
+    fn write(self) -> bool {
+        self.outbox.write_out(self.out, self.number)
+    }
+}
+
+impl Queued for Appended<'_> {
+    fn finish(self) -> PvaResult<()> {
+        unless_refused(self.write())
     }
 }
 
@@ -923,11 +955,9 @@ struct Gathered<'a> {
 
 impl Sends for Gathered<'_> {
     fn send(&self, frame: Vec<u8>) -> bool {
-        let mut out = self.outbox.state.lock();
-        if !self.outbox.is_open() {
+        let Some(Appended { number, .. }) = self.outbox.append(frame) else {
             return false;
-        }
-        let number = out.append(frame);
+        };
         self.first.set(self.first.get().or(Some(number)));
         true
     }
@@ -2043,6 +2073,13 @@ impl ServerConn {
             .send_for_channel(&*self.circuit.outbox, sid, frame)
     }
 
+    /// [`Self::send_for_channel_sync`] with the write left to the caller, for
+    /// who queues the frame under a lock.
+    pub(super) fn queue_for_channel(&self, sid: u32, frame: Vec<u8>) -> PvaResult<Appended<'_>> {
+        let append = |frame| self.circuit.outbox.append(frame);
+        self.circuit.pass_for_channel(sid, frame, append)
+    }
+
     /// [`Self::send_for_channel_sync`] for a frame about the op on `ioid`,
     /// which is not queued once the server holds no such op.
     pub(crate) fn send_for_op(&self, ioid: u32, frame: Vec<u8>) -> bool {
@@ -2999,12 +3036,23 @@ impl Circuit {
 
     /// [`ServerConn::send_for_channel_sync`].
     fn send_for_channel(&self, to: &impl Sends, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
+        self.pass_for_channel(sid, frame, |frame| to.send(frame).then_some(()))
+    }
+
+    /// Passes a request of channel `sid` to `send`, which gives None if the
+    /// circuit refused it.
+    fn pass_for_channel<T>(
+        &self,
+        sid: u32,
+        frame: Vec<u8>,
+        send: impl FnOnce(Vec<u8>) -> Option<T>,
+    ) -> PvaResult<T> {
         self.while_sid_live(sid, |chan| {
             let len = frame.len() as u64;
             self.note_request(&frame);
-            unless_refused(to.send(frame))?;
+            let sent = send(frame).ok_or(PvaError::Disconnected)?;
             chan.count_tx(len);
-            Ok(())
+            Ok(sent)
         })
     }
 
@@ -3035,11 +3083,11 @@ impl Circuit {
     /// is queued only in here or by [`shut_sid_gate`]: the entry is held
     /// across `send`, so a frame goes out ahead of the SID's DESTROY_CHANNEL
     /// or, that queued, not at all.
-    fn while_sid_live(
+    fn while_sid_live<T>(
         &self,
         sid: u32,
-        send: impl FnOnce(&ChanStat) -> PvaResult<()>,
-    ) -> PvaResult<()> {
+        send: impl FnOnce(&ChanStat) -> PvaResult<T>,
+    ) -> PvaResult<T> {
         let Some(chan) = self.chan_stats.get(&sid) else {
             return Err(PvaError::Disconnected);
         };

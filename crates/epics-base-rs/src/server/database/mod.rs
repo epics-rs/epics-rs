@@ -2260,7 +2260,8 @@ impl PvDatabase {
     /// [`Self::set_search_resolver`] for a proxy, whose upstream applies the
     /// filter of `X.VAL[0:1]`: the resolver is asked about a channel's whole
     /// name on a create as well, and registers the PV serving it
-    /// [`ProcessVariable::under_whole_name`].
+    /// [`ProcessVariable::under_whole_name`]. Its answer to a
+    /// [`Lookup::Search`] may come before that; a create waits for the PV.
     pub async fn set_whole_name_resolver(&self, resolver: SearchResolver) {
         self.install_resolver(resolver, true);
     }
@@ -4895,11 +4896,14 @@ impl PvDatabase {
         if self.channel_test(name) {
             return NameSearch::Answered(true);
         }
-        let Some(resolver) = self.search_resolver() else {
+        let Some(installed) = self.inner.search_resolver.load_full() else {
             return NameSearch::Answered(false);
         };
         let removed = self.simple_pvs_removed();
-        let resolving = resolver(name.into(), peer, lookup);
+        let resolving = (installed.resolver)(name.into(), peer, lookup);
+        if installed.whole_names && lookup == Lookup::Search {
+            return NameSearch::Deciding(resolving);
+        }
         let (db, name) = (self.clone(), RecordName::from(name));
         NameSearch::Deciding(Box::pin(async move {
             resolving.await

@@ -1421,6 +1421,11 @@ struct Monitors {
     standing: parking_lot::Mutex<Standing>,
 }
 
+/// Told that a name's upstream is connected, and the pvlist it is being made
+/// under. Called in the order a circuit's names connect, so it must not wait.
+#[cfg(tokio_backend)]
+pub(crate) type OnConnect = Arc<dyn Fn(Arc<PvList>) + Send + Sync>;
+
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Standing {
@@ -1431,6 +1436,8 @@ struct Standing {
     open: [Option<(u64, Subscription)>; Monitor::ALL.len()],
     /// The channel's own events.
     channel: Option<Subscription>,
+    /// Told once, at the first connect.
+    connected: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[cfg(tokio_backend)]
@@ -1483,6 +1490,11 @@ impl Monitors {
         }
         deliver(&self.station, Told::Channel(event));
         self.settle(&mut standing);
+        if standing.link != Link::Down
+            && let Some(connected) = standing.connected.take()
+        {
+            connected();
+        }
     }
 
     fn follow_clients(&self, clients: Arc<Attachments>) {
@@ -3603,7 +3615,7 @@ impl UpstreamManager {
             },
             under: self.write_env.configuration(),
         };
-        match self.create(served_name, upstream_name, judge).await? {
+        match self.create(served_name, upstream_name, judge, None).await? {
             Created::Served => Ok(()),
             Created::OtherUpstream => Err(BridgeError::PutRejected(format!(
                 "served from another upstream: {}",
@@ -3621,6 +3633,7 @@ impl UpstreamManager {
         &self,
         upstream_name: &str,
         parked: Option<Arc<CaChannel>>,
+        connected: Option<Box<dyn FnOnce() + Send>>,
     ) -> BridgeResult<UpstreamChannel> {
         // Create one CA channel and reuse it for both monitor and
         // direct PUT/GET. Stored as Arc so the lifecycle guard fires
@@ -3654,7 +3667,10 @@ impl UpstreamManager {
             event_mask: self.event_mask,
             value_hold,
             property_hold,
-            standing: Default::default(),
+            standing: parking_lot::Mutex::new(Standing {
+                connected,
+                ..Default::default()
+            }),
         });
         // Ahead of the connect, which opens them: what they bring until the PV
         // is served waits in its line.
@@ -3677,6 +3693,7 @@ impl UpstreamManager {
         served_name: &[u8],
         upstream_name: &[u8],
         judge: PvJudge,
+        connected: Option<OnConnect>,
     ) -> BridgeResult<Created> {
         // `Limits` counts names, so none may be of any length: a search carries
         // up to 64 KB, and a missed name is held several times.
@@ -3747,7 +3764,13 @@ impl UpstreamManager {
 
         let source = match own {
             Some(own) => Source::Own(own),
-            None => Source::Upstream(self.open_upstream(upstream_name, parked)?),
+            None => {
+                let connected = connected.map(|connected| {
+                    let on = judge.under.pvlist.clone();
+                    Box::new(move || connected(on)) as Box<dyn FnOnce() + Send>
+                });
+                Source::Upstream(self.open_upstream(upstream_name, parked, connected)?)
+            }
         };
         // What is left may wait for a lock, and no other name's channel is to
         // wait for it.
@@ -4432,6 +4455,18 @@ impl UpstreamManager {
         name: &[u8],
         admitted: PvListMatch,
     ) -> BridgeResult<Option<Arc<PvList>>> {
+        self.subscribe_telling(admitted_on, name, admitted, None)
+            .await
+    }
+
+    /// [`Self::subscribe_admitted`], `connected` told as [`OnConnect`] says.
+    pub(crate) async fn subscribe_telling(
+        &self,
+        admitted_on: &Arc<PvList>,
+        name: &[u8],
+        admitted: PvListMatch,
+        connected: Option<OnConnect>,
+    ) -> BridgeResult<Option<Arc<PvList>>> {
         let (mut admitted_on, mut admitted) = (admitted_on.clone(), admitted);
         let mut name = RecordName::from(name);
         loop {
@@ -4453,7 +4488,9 @@ impl UpstreamManager {
                 acl: PvAcl::of(&admitted_on, name, &admitted),
                 under,
             };
-            let created = self.create(name, &admitted.resolved_name, judge).await;
+            let created = self
+                .create(name, &admitted.resolved_name, judge, connected.clone())
+                .await;
             let elsewhere = matches!(created, Ok(Created::OtherUpstream));
             let subscribed = created.map(|_| ());
             let behind = !self.is_served(&admitted_on)

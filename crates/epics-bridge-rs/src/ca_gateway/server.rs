@@ -34,7 +34,6 @@ use epics_base_rs::runtime::background::facility::contain;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::types::RecordName;
-use futures_util::future::{Either, ready};
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{RwLock, watch};
 use tokio::task::unconstrained;
@@ -58,9 +57,9 @@ use super::pvlist::{PvList, PvListMatch};
 use super::stats::Stats;
 #[cfg(tokio_backend)]
 use super::upstream::AbortOnDrop;
-#[cfg(tokio_backend)]
-use super::upstream::UpstreamManager;
 use super::upstream::UpstreamManagerConfig;
+#[cfg(tokio_backend)]
+use super::upstream::{OnConnect, UpstreamManager};
 
 /// How many preload names are connected at once: each has its own connect
 /// timeout, which the searches of a longer list would use up.
@@ -148,15 +147,31 @@ where
     where
         F: Future<Output = T> + Send + 'static,
     {
+        self.join_until(reactor, key, |_| work(), |_| true).await
+    }
+
+    /// [`Self::join`] of a work that may tell of an outcome before its last:
+    /// the first `enough` holds for.
+    async fn join_until<F>(
+        self: &Arc<Self>,
+        reactor: &Reactor,
+        key: K,
+        work: impl FnOnce(Early<T>) -> Option<F>,
+        enough: impl Fn(&T) -> bool,
+    ) -> Option<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
         let (mut outcome, unattended) = {
             let mut works = self.works.lock();
             let works = &mut *works;
             let outcome = match works.outcomes.entry(key) {
                 Entry::Occupied(joined) => joined.get().clone(),
                 Entry::Vacant(free) => {
-                    // Boxed here: the block below has room for it twice.
-                    let work = Box::pin(work()?);
                     let (tx, outcome) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    // Boxed here: the block below has room for it twice.
+                    let work = Box::pin(work(Early(Arc::downgrade(&tx)))?);
                     let done = JoinedDone {
                         joined: self.clone(),
                         key: free.key().clone(),
@@ -176,7 +191,7 @@ where
             drop(begin);
         }
         outcome
-            .wait_for(Option::is_some)
+            .wait_for(|outcome| outcome.as_ref().is_some_and(&enough))
             .await
             .ok()
             .and_then(|outcome| outcome.clone())
@@ -259,13 +274,40 @@ impl<F: FnOnce()> Drop for RunByDrop<F> {
 struct JoinedDone<K: Hash + Eq, T> {
     joined: Arc<Joined<K, T>>,
     key: K,
-    tx: watch::Sender<Option<T>>,
+    tx: Arc<watch::Sender<Option<T>>>,
 }
 
 impl<K: Hash + Eq, T> Drop for JoinedDone<K, T> {
     fn drop(&mut self) {
         self.joined.works.lock().outcomes.remove(&self.key);
     }
+}
+
+/// A [`Joined`] work's way to tell of an outcome ahead of its last, which
+/// stands whichever of them comes first.
+struct Early<T>(std::sync::Weak<watch::Sender<Option<T>>>);
+
+impl<T> Early<T> {
+    fn tell(&self, outcome: T) {
+        if let Some(tx) = self.0.upgrade() {
+            tx.send_if_modified(|told| {
+                let first = told.is_none();
+                if first {
+                    *told = Some(outcome);
+                }
+                first
+            });
+        }
+    }
+}
+
+/// What a name's connect comes to, with the pvlist it is served under.
+#[cfg(tokio_backend)]
+#[derive(Clone)]
+enum Connect {
+    /// Upstream is connected, and the PV that serves the name is being made.
+    Connected(Arc<PvList>),
+    Ended(Option<Arc<PvList>>),
 }
 
 /// A name on a pvlist, the list by identity, so work keyed by it after a
@@ -316,17 +358,18 @@ impl Admission {
 /// A lookup's pvlist admission and the work its match leads to. A name the
 /// list has decided runs at once, so the search responder answers it on its
 /// first poll; any other is matched on the lane, which begins what the match
-/// leads to, so the names' order outlasts it, and the whole is joined by every
-/// lookup of the admission meanwhile. It keeps a
-/// [`UpstreamManager::match_place`] until it is matched, however long its
-/// lookup waits for that; with none left the name is not found.
+/// leads to, so the names' order outlasts it, and the match is joined by every
+/// lookup of the admission meanwhile. Each then waits for what it leads to by
+/// itself: behind a task of its own the order it is told in would be lost. A
+/// name keeps a [`UpstreamManager::match_place`] until it is matched, however
+/// long its lookup waits for that; with none left it is not found.
 #[cfg(tokio_backend)]
 struct Admitting {
     matching: MatchLane,
     /// Holds the database the hooks are installed in.
     upstream: std::sync::Weak<UpstreamManager>,
     reactor: Reactor,
-    running: Arc<Joined<Admission, bool>>,
+    running: Arc<Joined<Admission, Option<PvListMatch>>>,
 }
 
 #[cfg(tokio_backend)]
@@ -341,12 +384,12 @@ impl Admitting {
     }
 
     /// Whether `key` admits `peer`, whose host it holds, and `then` of the
-    /// match it admits by holds.
+    /// match it admits by holds: one called twice joins what it began.
     async fn admit<F>(
         &self,
         key: Admission,
         peer: Option<SocketAddr>,
-        then: impl FnOnce(PvListMatch) -> F + Send + 'static,
+        then: impl FnOnce(PvListMatch) -> F + Clone + Send + 'static,
     ) -> bool
     where
         F: Future<Output = bool> + Send + 'static,
@@ -359,24 +402,24 @@ impl Admitting {
             None if !channel_name_is_creatable(name) => false,
             None => {
                 let (matching, pvlist, name) = (self.matching, pvlist.clone(), name.clone());
+                let begun = then.clone();
                 let admitted = || {
                     let place = self.upstream.upgrade()?.match_place(&name)?;
                     Some(async move {
                         let begin = move |admitted: Option<PvListMatch>| {
                             drop(place);
-                            let mut then = Box::pin(then(admitted?));
-                            Some(match unconstrained(&mut then).now_or_never() {
-                                Some(holds) => Either::Left(ready(holds)),
-                                None => Either::Right(then),
-                            })
+                            if let Some(m) = &admitted {
+                                let _ = unconstrained(begun(m.clone())).now_or_never();
+                            }
+                            admitted
                         };
-                        match matching.match_then(pvlist, &name, peer, begin).await {
-                            Some(then) => then.await,
-                            None => false,
-                        }
+                        matching.match_then(pvlist, &name, peer, begin).await
                     })
                 };
-                self.running.join(&self.reactor, key, admitted).await == Some(true)
+                match self.running.join(&self.reactor, key, admitted).await {
+                    Some(Some(m)) => then(m).await,
+                    _ => false,
+                }
             }
         }
     }
@@ -1047,7 +1090,7 @@ impl GatewayServer {
         let stats = self.stats.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, &self.upstream, reactor.clone()));
-        let connecting = Arc::new(Joined::<Listed, Option<Arc<PvList>>>::default());
+        let connecting = Arc::new(Joined::<Listed, Connect>::default());
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
 
@@ -1082,7 +1125,11 @@ impl GatewayServer {
                     //    list. It answers a list only when the upstream
                     //    connects, else this positive reply black-holes a
                     //    non-existent PV (C answers does-not-exist via
-                    //    gatePvData::death(), gatePv.cc:622). The PV is
+                    //    gatePvData::death(), gatePv.cc:622). A search is
+                    //    answered at the connect, as by C's life()
+                    //    (gatePv.cc:512-518): a client keeps its channels in
+                    //    the order of the answers and asks in it again. A
+                    //    create waits for the PV. The PV is
                     //    served under the searched name (the alias) from the
                     //    resolved real PV, and the requester's host is
                     //    matched again on the list it is served under.
@@ -1093,14 +1140,23 @@ impl GatewayServer {
                     let connected = move |m| async move {
                         let connect = {
                             let Listed { name, pvlist } = listed.clone();
-                            move || {
+                            move |early: Early<Connect>| {
+                                let connected: OnConnect =
+                                    Arc::new(move |on| early.tell(Connect::Connected(on)));
                                 Some(async move {
-                                    let upstream = upstream.upgrade()?;
-                                    let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
+                                    let Some(upstream) = upstream.upgrade() else {
+                                        return Connect::Ended(None);
+                                    };
+                                    let subscribed = upstream.subscribe_telling(
+                                        &pvlist,
+                                        &name,
+                                        m,
+                                        Some(connected),
+                                    );
                                     let served = subscribed.await.ok().flatten();
                                     #[cfg(test)]
                                     super::upstream::pause(&gates.served).await;
-                                    served
+                                    Connect::Ended(served)
                                 })
                             }
                         };
@@ -1109,9 +1165,13 @@ impl GatewayServer {
                         // than a joiner's own; on it each matches its own
                         // host, which it may deny.
                         let name = listed.name.clone();
-                        let served = connecting.join(&reactor, listed, connect).await;
-                        let Some(served) = served.flatten() else {
-                            return false;
+                        let enough = |told: &Connect| {
+                            lookup == Lookup::Search || matches!(told, Connect::Ended(_))
+                        };
+                        let served = connecting.join_until(&reactor, listed, connect, enough);
+                        let served = match served.await {
+                            Some(Connect::Connected(on) | Connect::Ended(Some(on))) => on,
+                            Some(Connect::Ended(None)) | None => return false,
                         };
                         matching.match_name(served, &name, peer).await.is_some()
                     };
@@ -2905,6 +2965,13 @@ mod tests {
         }
     }
 
+    /// Whether a create of `name` finds its PV. A search is no proof that
+    /// there is one yet: it is answered at the connect.
+    #[cfg(tokio_backend)]
+    async fn created(shadow_db: &PvDatabase, name: &str) -> bool {
+        shadow_db.find_entry_from(name, None).await.is_some()
+    }
+
     /// Until `gw` serves `want` for `name`, each look a search of it when
     /// `searching`, else only at what it holds.
     #[cfg(tokio_backend)]
@@ -3189,7 +3256,7 @@ mod tests {
         let (reached, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:present", None).await }
+            async move { created(&db, "GW:present").await }
         });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
             .await
@@ -3217,7 +3284,7 @@ mod tests {
         let (reached, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:present", None).await }
+            async move { created(&db, "GW:present").await }
         });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
             .await
@@ -3298,7 +3365,7 @@ mod tests {
         let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:x", None).await }
+            async move { created(&db, "GW:x").await }
         });
         until("the create runs", async || {
             gw.cache.read().await.get("GW:x").is_some()
@@ -3337,7 +3404,7 @@ mod tests {
         let (held, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:x", None).await }
+            async move { created(&db, "GW:x").await }
         });
         let _channel = held.await.expect("the create reaches its hold");
         reload(&gw, "GW:y ALLOW\n").await;
@@ -3424,7 +3491,7 @@ mod tests {
             (false, true, 1.0),
         ] {
             until(&format!("GW:x is served before {want}"), async || {
-                gw.shadow_db.has_name_from("GW:x", None).await
+                created(&gw.shadow_db, "GW:x").await
             })
             .await;
             let old = gw.shadow_db.find_pv("GW:x").expect("the shadow PV");
@@ -3895,7 +3962,7 @@ mod tests {
         let (reached, release) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:alias", None).await }
+            async move { created(&db, "GW:alias").await }
         });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
             .await
@@ -3922,7 +3989,7 @@ mod tests {
         let (reached, subscribe) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:present", None).await }
+            async move { created(&db, "GW:present").await }
         });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
             .await
@@ -4429,11 +4496,13 @@ mod tests {
         [h.to_bytes().as_slice(), name].concat()
     }
 
-    /// The names of one datagram have their monitors opened upstream in its
-    /// order, whether the pvlist has yet to match each or has decided it.
+    /// The names of one datagram have their monitors opened upstream, and are
+    /// answered, in its order, whether the pvlist has yet to match each or has
+    /// decided it: a client connects its channels in the order of the answers,
+    /// and searches in that order once the gateway has restarted.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_datagrams_names_are_opened_upstream_in_its_order() {
+    async fn a_datagrams_names_are_opened_and_answered_in_its_order() {
         use epics_base_rs::server::pv::Attach;
         use epics_ca_rs::protocol::{CA_MINOR_VERSION, CA_PROTO_VERSION, CaHeader};
         const NAMES: usize = 40;
@@ -4489,7 +4558,55 @@ mod tests {
             })
             .await;
             assert_eq!(*opened.lock(), names);
+            let mut answered = Vec::new();
+            while answered.len() < names.len() {
+                let mut reply = [0; 1024];
+                let len = client.recv(&mut reply).await.unwrap();
+                answered.extend(search_answers(&reply[..len]));
+            }
+            assert_eq!(answered, (0..NAMES as u32).collect::<Vec<_>>());
         }
+    }
+
+    /// The client ids a datagram of replies answers.
+    #[cfg(tokio_backend)]
+    fn search_answers(reply: &[u8]) -> Vec<u32> {
+        use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
+        let (mut answers, mut at) = (Vec::new(), 0);
+        while at < reply.len() {
+            let h = CaHeader::from_bytes(&reply[at..]).expect("a reply header");
+            if h.cmmd == CA_PROTO_SEARCH {
+                answers.push(h.available);
+            }
+            at += CaHeader::SIZE + usize::from(h.postsize);
+        }
+        answers
+    }
+
+    /// A search is answered once upstream is connected, as by C's `life()`
+    /// (gatePv.cc:512-518); a create of the name waits for the PV.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_is_answered_at_the_connect_and_a_create_waits_for_the_pv() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
+        let budget = fact_budget::FACT_BUDGET;
+        let db = &gw.shadow_db;
+        // The PV is registered under its entry's lock.
+        let entry = gw.cache.write().await.get_or_create("GW:present");
+        let held = entry.write().await;
+        let searched = tokio::time::timeout(budget, db.has_name_from("GW:present", None));
+        assert!(searched.await.expect("answered at the connect"));
+        let mut create = std::pin::pin!(db.find_entry_from("GW:present", None));
+        assert!(futures_util::poll!(&mut create).is_pending());
+        assert!(db.find_pv("GW:present").is_none());
+        drop(held);
+        let created = tokio::time::timeout(budget, create).await;
+        assert!(created.expect("the PV is made").is_some());
     }
 
     /// One datagram searching a name upstream lacks, then one it has: the
@@ -4946,7 +5063,7 @@ mod tests {
             writer.join().unwrap();
 
             assert_judged_in(&gw, "GW:a", "Old").await;
-            assert!(gw.shadow_db.has_name_from("GW:b", None).await);
+            assert!(created(&gw.shadow_db, "GW:b").await);
             assert_judged_in(&gw, "GW:b", "Old").await;
             assert!(!reload.is_finished(), "the lookup is held");
 
@@ -4971,7 +5088,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let (gw, _upstream) = gateway_of_both_files(port, dir.path()).await;
-        assert!(gw.shadow_db.has_name_from("GW:b", None).await);
+        assert!(created(&gw.shadow_db, "GW:b").await);
 
         let [acf, list] = both_files("New");
         let access = AccessConfig::from_string(&acf).expect("ACF parses");
@@ -4982,7 +5099,7 @@ mod tests {
             assert_judged_in(&gw, name, "Old").await;
         }
         for (looked_up, other, others_group) in [("GW:b", "GW:a", "Old"), ("GW:a", "GW:b", "New")] {
-            assert!(gw.shadow_db.has_name_from(looked_up, None).await);
+            assert!(created(&gw.shadow_db, looked_up).await);
             assert_judged_in(&gw, looked_up, "New").await;
             assert_judged_in(&gw, other, others_group).await;
         }
@@ -5000,7 +5117,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let (gw, _upstream) = gateway_of_both_files(port, dir.path()).await;
-        assert!(gw.shadow_db.has_name_from("GW:b", None).await);
+        assert!(created(&gw.shadow_db, "GW:b").await);
 
         let [acf, list] = both_files("New");
         let mut lane = MatchLane::ca_gateway().hold();
@@ -5040,7 +5157,7 @@ mod tests {
         let (reached, subscribe) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
-            async move { db.has_name_from("GW:b", None).await }
+            async move { created(&db, "GW:b").await }
         });
         epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
             .await
@@ -5466,12 +5583,13 @@ mod tests {
         tokio::runtime::Handle::current().block_on(shadow_db.has_name_from(name, None))
     }
 
-    /// Search for `name` until answered, as a client does: the upstream may
+    /// Ask for `name` until its PV is there, as a client does: the upstream may
     /// connect only after the search that asked for it was given up.
     #[cfg(tokio_backend)]
     fn find(shadow_db: &PvDatabase, name: &str) {
         let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !searched(shadow_db, name) {
+        let runtime = tokio::runtime::Handle::current();
+        while !runtime.block_on(created(shadow_db, name)) {
             assert!(std::time::Instant::now() < deadline, "{name} is not found");
             std::thread::sleep(Duration::from_millis(5));
         }

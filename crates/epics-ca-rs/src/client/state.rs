@@ -216,6 +216,33 @@ impl ChannelInner {
         self.link.state()
     }
 
+    /// `None` while it is in no server or its circuit does not answer.
+    pub fn connection(&self) -> Option<super::in_order::Connection> {
+        match &self.link {
+            Link::Connected(on) => Some(super::in_order::Connection {
+                native: on.native,
+                count: self.element_count,
+                rights: self.access_rights,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Where its subscriptions are asked for outside its connects, `None`
+    /// while it is in no server.
+    pub fn ask_on(&self, held: bool) -> Option<super::subscription::AskOn<'_>> {
+        let (native_type, circuit) = self.link.circuit_and_type()?;
+        Some(super::subscription::AskOn {
+            sid: self.sid,
+            native_type,
+            element_count: self.element_count,
+            native_changed: false,
+            server_addr: self.server_addr?,
+            circuit,
+            held,
+        })
+    }
+
     /// The only way a disconnect or a rights change leaves the coordinator.
     /// The snapshot `CaChannel` reads takes this channel's state first, and
     /// the rights of a rights change, so a receiver woken by the event, on

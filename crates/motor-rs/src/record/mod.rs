@@ -102,7 +102,7 @@ enum DolRead {
     /// [`MotorRecord::open_pass`] runs: do_work ends where it would read.
     Ahead,
     /// do_work ended there and goes on with what the read gives.
-    Due(ProcReason),
+    Due { reason: ProcReason, others: bool },
 }
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`

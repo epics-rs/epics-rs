@@ -138,6 +138,37 @@ async fn a_move_from_outside_takes_the_target_along() {
     assert_eq!(read(&db, "S:pos"), 0.0);
 }
 
+/// Others move the axis: no pass of the motor sends it back to the old target.
+#[epics_base_rs::epics_test]
+async fn an_axis_moved_from_outside_is_not_sent_back() {
+    for (field, value) in [("PROC", 1.0), ("HLM", 50.0), ("SPMG", 3.0), ("SYNC", 1.0)] {
+        let db = at_the_readback("").await;
+        put(&db, "S:done", 0.0).await;
+        put(&db, "S:fb", 3.0).await;
+        reach(&db, "S:m.RBV", 3.0).await;
+        put(&db, &format!("S:m.{field}"), value).await;
+        assert_eq!(read(&db, "S:pos"), 0.0, "{field}");
+        assert_eq!(read(&db, "S:m.DMOV"), 0.0, "{field}");
+        put(&db, "S:fb", 7.0).await;
+        reach(&db, "S:m.RBV", 7.0).await;
+        put(&db, "S:done", 1.0).await;
+        reach(&db, "S:m.DMOV", 1.0).await;
+        assert_eq!(read(&db, "S:m.VAL"), 7.0, "{field}");
+        assert_eq!(read(&db, "S:pos"), 0.0, "{field}");
+    }
+}
+
+/// A new target put while others move the axis goes out at once.
+#[epics_base_rs::epics_test]
+async fn a_target_put_during_a_move_from_outside_goes_out() {
+    let db = at_the_readback("").await;
+    put(&db, "S:done", 0.0).await;
+    put(&db, "S:fb", 3.0).await;
+    reach(&db, "S:m.RBV", 3.0).await;
+    put(&db, "S:m", 9.0).await;
+    reach(&db, "S:pos", 9.0).await;
+}
+
 #[epics_base_rs::epics_test]
 async fn a_locked_motor_leaves_a_move_from_outside_alone() {
     let db = at_the_readback(r#"field(LOCK, "YES")"#).await;

@@ -4707,7 +4707,7 @@ where
         flow.pipeline,
     );
     if let Some(state) = &state {
-        stream.lengthen(state.local_depth);
+        stream.lengthen(state.local_depth, on.work());
     }
     let op = Arc::new(MonitorOp::new(server.clone(), sid, ioid));
     // Single teardown owner for every exit below (see `MonitorTeardown`).

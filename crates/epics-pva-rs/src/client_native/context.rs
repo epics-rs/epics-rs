@@ -2026,8 +2026,9 @@ impl PvaClient {
     /// [`Self::pvmonitor_raw_frames_handle_with_request`] for a callback that
     /// queues and merges on its own: while it is behind, up to `local_depth`
     /// updates wait for it instead of merging at the request's `queueSize`,
-    /// as long as they take at most 1 MiB together. The server never learns
-    /// it, and `SubscriptionStat::limit_queue` stays at `queueSize`.
+    /// as long as they take at most 1 MiB together and the client's monitors
+    /// have at most 1,024 past their `queueSize` in all. The server never
+    /// learns it, and `SubscriptionStat::limit_queue` stays at `queueSize`.
     #[doc(hidden)]
     pub async fn pvmonitor_raw_frames_handle_with_local_depth<F, C>(
         &self,

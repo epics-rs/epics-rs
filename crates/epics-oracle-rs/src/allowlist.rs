@@ -180,6 +180,14 @@ pub struct Deviation {
     /// [`Allowlist::parse`]).
     #[serde(default)]
     pub ground_truth_adds_choices: Vec<String>,
+    /// Content constraint for a monitor's `update_events`: the deviation matches
+    /// ONLY if the port marks, in addition, the alarm that a get of the ground
+    /// truth shows for that update, and every update is otherwise equal. The
+    /// monitor phase decides it per update, because the rendered sequence does
+    /// not say which update a line belongs to. Mutually exclusive with the two
+    /// above.
+    #[serde(default)]
+    pub port_adds_read_alarm: bool,
     /// A REPRODUCED entry is carried in the file for traceability but must NOT
     /// match anything: the port reproduces C, so the oracle must see agreement.
     /// If it ever fires, that is itself a finding.
@@ -307,14 +315,20 @@ impl Allowlist {
                     ));
                 }
             }
-            // The two content constraints point in opposite directions (port adds
-            // vs. ground truth adds); a row that set both would have no coherent
-            // meaning, so reject it rather than silently honour one.
-            if !d.port_adds_leaves.is_empty() && !d.ground_truth_adds_choices.is_empty() {
+            // Each content constraint states the whole difference; a row that set
+            // two would have no coherent meaning, so reject it rather than
+            // silently honour one.
+            let constraints = [
+                !d.port_adds_leaves.is_empty(),
+                !d.ground_truth_adds_choices.is_empty(),
+                d.port_adds_read_alarm,
+            ];
+            if constraints.into_iter().filter(|set| *set).count() > 1 {
                 return Err(format!(
-                    "allowlist row {} sets both `port_adds_leaves` and \
-                     `ground_truth_adds_choices` — a row may use at most one content \
-                     constraint; they describe opposite directions",
+                    "allowlist row {} sets more than one of `port_adds_leaves`, \
+                     `ground_truth_adds_choices` and `port_adds_read_alarm` — a row \
+                     may use at most one content constraint; each states the whole \
+                     difference",
                     d.id
                 ));
             }
@@ -405,13 +419,38 @@ impl Allowlist {
         reference: &str,
         observed: &str,
     ) -> Option<String> {
+        self.match_monitor_diff(ctx, surface, reference, observed, false)
+    }
+
+    /// [`Self::match_pva_diff`] for a monitor case, whose phase says whether the
+    /// difference is what a row's `port_adds_read_alarm` stands for.
+    pub fn match_monitor_diff(
+        &mut self,
+        ctx: &MatchContext<'_>,
+        surface: &str,
+        reference: &str,
+        observed: &str,
+        adds_read_alarm: bool,
+    ) -> Option<String> {
         let hit = self
             .rows
             .iter()
-            .find(|row| row.enabled && row.matches_pva(ctx, surface, reference, observed))
+            .find(|row| {
+                row.enabled && row.matches_pva(ctx, surface, reference, observed, adds_read_alarm)
+            })
             .map(|row| row.id.clone())?;
         self.fired.insert(hit.clone());
         Some(hit)
+    }
+
+    /// Could a `port_adds_read_alarm` row justify a difference here?
+    pub fn rests_on_read_alarm(&self, ctx: &MatchContext<'_>, surface: &str) -> bool {
+        self.rows.iter().any(|row| {
+            row.enabled
+                && row.port_adds_read_alarm
+                && row.in_scope(ctx)
+                && row.covers_surface_str(surface)
+        })
     }
 
     /// Record that a case ran and that these surfaces were compared on it —
@@ -548,7 +587,9 @@ impl Deviation {
     /// sides actually said. One rule now decides both, with the CA
     /// [`Difference`]'s two readings standing in for the PVA renderings.
     fn matches(&self, ctx: &MatchContext<'_>, d: &Difference) -> bool {
-        self.in_scope(ctx) && self.covers_surface(d.surface) && self.content_ok(&d.c, &d.rust)
+        self.in_scope(ctx)
+            && self.covers_surface(d.surface)
+            && self.content_ok(&d.c, &d.rust, false)
     }
 
     /// Everything about a row except the surface: does this row point at the case
@@ -595,16 +636,20 @@ impl Deviation {
         surface: &str,
         reference: &str,
         observed: &str,
+        adds_read_alarm: bool,
     ) -> bool {
         self.in_scope(ctx)
             && self.covers_surface_str(surface)
-            && self.content_ok(reference, observed)
+            && self.content_ok(reference, observed, adds_read_alarm)
     }
 
     /// The coarse-blob content predicate: dispatches on whichever content
     /// constraint the row declared. At most one may be set (enforced by
-    /// [`Allowlist::parse`]); a row with neither imposes no constraint.
-    fn content_ok(&self, reference: &str, observed: &str) -> bool {
+    /// [`Allowlist::parse`]); a row with none imposes no constraint.
+    fn content_ok(&self, reference: &str, observed: &str, adds_read_alarm: bool) -> bool {
+        if self.port_adds_read_alarm {
+            return adds_read_alarm;
+        }
         if !self.port_adds_leaves.is_empty() {
             return self.port_adds_leaves_ok(reference, observed);
         }
@@ -1217,22 +1262,49 @@ why = "typo'd bucket must not silently become a wildcard"
         );
     }
 
-    /// The two content constraints point in opposite directions; a row may set
-    /// at most one.
+    /// Each content constraint states the whole difference; a row may set at
+    /// most one.
     #[test]
-    fn a_row_may_not_set_both_content_constraints() {
-        let toml = r#"
-schema = 1
-[[deviation]]
-id = "INSTR-BAD"
-bucket = "INSTRUMENT-SUPERSET"
-surface = ["value_marking"]
-port_adds_leaves = ["display.precision"]
-ground_truth_adds_choices = ["QSRV2 Demo"]
-why = "cannot point both directions at once"
-"#;
-        let err = Allowlist::parse(toml).unwrap_err();
-        assert!(err.contains("at most one content constraint"), "got: {err}");
+    fn a_row_may_not_set_two_content_constraints() {
+        let leaves = r#"port_adds_leaves = ["display.precision"]"#;
+        let choices = r#"ground_truth_adds_choices = ["QSRV2 Demo"]"#;
+        let alarm = "port_adds_read_alarm = true";
+        for (a, b) in [(leaves, choices), (leaves, alarm), (choices, alarm)] {
+            let toml = format!(
+                "schema = 1\n[[deviation]]\nid = \"INSTR-BAD\"\n\
+                 bucket = \"INSTRUMENT-SUPERSET\"\n{a}\n{b}\n\
+                 why = \"two whole differences at once\"\n"
+            );
+            let err = Allowlist::parse(&toml).unwrap_err();
+            assert!(err.contains("at most one content constraint"), "got: {err}");
+        }
+    }
+
+    /// Only a monitor case can say that the port added the alarm a get shows;
+    /// without its word the row matches nothing.
+    #[test]
+    fn a_read_alarm_row_matches_only_on_the_monitor_phases_word() {
+        let mut al = Allowlist::parse(
+            "schema = 1\n[[deviation]]\nid = \"CBUG-Z4\"\n\
+             bucket = \"NOT-REPRODUCED\"\nfields = [\"VAL\"]\n\
+             port_adds_read_alarm = true\n\
+             why = \"the port tells an alarm the ground truth withholds\"\n",
+        )
+        .unwrap();
+        let cx = ctx("ai", "VAL", DbfType::Double, None);
+        assert_eq!(al.match_pva_diff(&cx, "update_events", "a", "b"), None);
+        assert_eq!(
+            al.match_diff(&cx, &diff(Surface::ValueString, "0", "1")),
+            None
+        );
+        assert!(
+            al.match_monitor_diff(&cx, "update_events", "a", "b", true)
+                .is_some()
+        );
+
+        assert!(al.rests_on_read_alarm(&cx, "update_events"));
+        al.rows[0].port_adds_read_alarm = false;
+        assert!(!al.rests_on_read_alarm(&cx, "update_events"));
     }
 
     /// The shipped CBUG-F13 row: a setup no phase stages is unexercised, not stale.

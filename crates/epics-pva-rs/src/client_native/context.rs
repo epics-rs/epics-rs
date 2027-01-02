@@ -1790,6 +1790,36 @@ impl PvaClient {
         .await
     }
 
+    /// [`Self::pvput_begin`] for a caller that keeps its own puts in order.
+    /// It is `told(true)` as the circuit's reader has the last reply the value
+    /// is built from: the readback, or without one the INIT's. So a put with a
+    /// readback may be told of behind a later one without.
+    /// `told(false)` takes that back unless the value was sent: the circuit is
+    /// lost, be it before the future returned, which still gives the [`PutOp`]
+    /// that fails to send then; the put fails; or the future or its `PutOp` is
+    /// dropped, and then within that drop. `true` comes once an attempt: a last
+    /// reply that does not decode ends the circuit, and the put is begun
+    /// anew: `true`, `false`, `true`. Nothing is told behind the put's end.
+    ///
+    /// `told` may run in the circuit's reader, under a lock of this put: it
+    /// must not wait, call into the client or drop anything of it, nor take a
+    /// lock that is held around any of these. It may wake a task. The client
+    /// drops it, maybe in the reader under a lock of its tables: it may hold
+    /// plain data and an `Arc` of the caller's table only, no Python object,
+    /// no sender and nothing of the client.
+    #[doc(hidden)]
+    pub async fn pvput_begin_told(
+        &self,
+        pv_name: &str,
+        request: Option<&crate::pv_request::PvRequestExpr>,
+        fetch_present: bool,
+        told: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> PvaResult<PutOp> {
+        let ch = self.channel(pv_name).await?;
+        let bound = self.inner.config.timeout;
+        super::ops_v2::op_put_begin_told(&ch, request, fetch_present, bound, Some(&told)).await
+    }
+
     /// [`Self::pvput_begin`] with no deadline on the put
     /// (`op_put_begin_unbounded`),
     /// for a caller that ends it at the channel's disconnect.

@@ -144,7 +144,7 @@ fn deliver_update(
     if let Some(sink) = io.subscription(subid) {
         match deliver(&sink) {
             MonitorDeliveryOutcome::Slotted => {
-                metrics::counter!("ca_client_coalesced_monitors_total").increment(1);
+                super::in_order::count_left_out_unstable();
             }
             MonitorDeliveryOutcome::ConsumerGone => {
                 let _ = event_tx.send(TransportEvent::SubscriptionGone { subid });

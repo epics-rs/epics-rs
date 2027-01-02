@@ -74,6 +74,13 @@ pub struct Subscription {
     _private: (),
 }
 
+/// Count an update that a newer one of its key replaced before its consumer
+/// took it, where the client counts those of a `MonitorHandle`.
+#[doc(hidden)]
+pub fn count_left_out_unstable() {
+    metrics::counter!("ca_client_coalesced_monitors_total").increment(1);
+}
+
 impl CaChannel {
     /// Give `sink` everything this channel's circuit brings for one
     /// subscription. Channels whose sinks feed one queue have their updates

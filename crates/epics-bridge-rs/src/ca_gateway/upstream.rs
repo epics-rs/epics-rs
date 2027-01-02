@@ -8968,10 +8968,10 @@ ASG(NewGroup) {
     }
 
     /// Returns once the upstream has handled every request the gateway sent
-    /// on `name`'s channel before the call: one circuit carries them, and
-    /// the upstream answers a read on it only after the monitor adds and
-    /// cancels ahead of it. The value that made the PV current is with the
-    /// monitors by then.
+    /// on `name`'s channel before the call, not what the upstream posted. A
+    /// monitor's add or cancel reaches the circuit through the client's tasks,
+    /// which a read does not, so a channel created through them goes first.
+    /// The value that made the PV current is with the monitors by then.
     #[cfg(tokio_backend)]
     async fn upstream_caught_up(mgr: &UpstreamManager, name: &str) {
         let channel = mgr
@@ -8979,6 +8979,12 @@ ASG(NewGroup) {
             .live(name.as_bytes(), |sub| sub.channel.clone())
             .flatten()
             .expect("subscribed");
+        let of = channel.info().await.expect("connected").pv_name;
+        let behind = mgr.client().create_channel(of);
+        behind
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("connects behind the gateway's requests");
         let mut read = Box::pin(
             class_get(&channel, DbFieldType::time_dbr_type)
                 .await

@@ -4,7 +4,8 @@
 //! when read, which the reset leaves alone.
 //!
 //! The first update's callback is held while the server sends five more into
-//! a two-deep queue, so the last three squash onto its tail.
+//! a two-deep queue, so the last three squash onto its tail. With a local
+//! depth of four only the last does.
 
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -77,9 +78,9 @@ mod scripted {
         app_frame(Command::CreateChannel.code(), p)
     }
 
-    /// Answers INIT, and START with update 1; then sends updates
-    /// `pokes` names, each batch followed by a [`barrier`] whose answer it
-    /// reports on `passed`.
+    /// Answers INIT, and START with update 1; then sends the updates
+    /// `pokes` names to each monitor started, each batch followed by a [`barrier`] whose answer it
+    /// reports on `passed`. It closes the circuit once nobody pokes.
     pub(super) async fn serve(
         mut sock: tokio::net::TcpStream,
         mut pokes: mpsc::UnboundedReceiver<Vec<f64>>,
@@ -97,15 +98,21 @@ mod scripted {
         if sock.write_all(&hello).await.is_err() {
             return;
         }
-        let mut ioid = None;
+        let mut ioids = Vec::new();
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             let got = tokio::select! {
                 got = sock.read(&mut chunk) => got,
-                Some(values) = pokes.recv() => {
-                    let ioid = ioid.expect("poked before the monitor started");
-                    let mut out: Vec<u8> = values.into_iter().flat_map(|v| update(ioid, v)).collect();
+                values = pokes.recv() => {
+                    let Some(values) = values else {
+                        return;
+                    };
+                    assert!(!ioids.is_empty(), "poked before the monitor started");
+                    let mut out = Vec::new();
+                    for value in values {
+                        out.extend(ioids.iter().flat_map(|ioid| update(*ioid, value)));
+                    }
                     out.extend_from_slice(&barrier());
                     if sock.write_all(&out).await.is_err() {
                         return;
@@ -151,7 +158,7 @@ mod scripted {
                         epics_pva_rs::pvdata::encode::encode_type_desc(&pv_type(), ORDER, &mut p);
                         Some(app_frame(Command::Monitor.code(), p))
                     } else if subcmd & 0x40 != 0 {
-                        ioid = Some(op);
+                        ioids.push(op);
                         Some(update(op, 1.0))
                     } else {
                         None
@@ -271,5 +278,176 @@ async fn monitor_stats_reset_sticks() {
          in place, clientmon.cpp:162)"
     );
     handle.stop_sync().await;
+    drop(client);
+}
+
+/// The caller's local depth holds what the request's `queueSize` would merge,
+/// on every circuit, and a disconnect is told after all of it.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raw_monitor_waits_to_its_local_depth_on_every_circuit() {
+    use epics_base_rs::runtime::sync::mpsc;
+
+    use epics_pva_rs::client_native::context::PvaClient;
+    use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
+    use epics_pva_rs::pv_request::PvRequestExpr;
+    use fact_budget::FACT_BUDGET;
+    use scripted::{barrier_passed, serve};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted server");
+    let addr = listener.local_addr().expect("scripted server addr");
+    let (circuits, mut next_circuit) = mpsc::unbounded_channel();
+    let (passed_tx, mut passed) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(pokes) = next_circuit.recv().await {
+            let (sock, _) = listener.accept().await.expect("accept");
+            serve(sock, pokes, passed_tx.clone()).await;
+        }
+    });
+    let client = PvaClient::builder()
+        .server_addr(addr)
+        .timeout(FACT_BUDGET)
+        .build();
+
+    let (told, mut tells) = mpsc::unbounded_channel();
+    let told_conn = told.clone();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let request = PvRequestExpr::parse("record[queueSize=2]")
+        .expect("pvRequest")
+        .to_pv_field();
+    let (mut poke, pokes) = mpsc::unbounded_channel();
+    circuits.send(pokes).expect("server running");
+    let handle = tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_raw_frames_handle_with_local_depth(
+            "MON:PV",
+            request,
+            4,
+            move |_, body, _| {
+                // Behind the length and the one byte of `changed`.
+                let value = f64::from_le_bytes(body[2..10].try_into().expect("a double"));
+                let _ = told.send(value.to_string());
+                if value == 1.0 {
+                    let _ = held.recv();
+                }
+            },
+            move |event| {
+                let _ = told_conn.send(match event {
+                    MonitorConnEvent::Connected { .. } => "connected".into(),
+                    MonitorConnEvent::Initialized { .. } => "initialized".into(),
+                    MonitorConnEvent::Disconnected => "disconnected".into(),
+                    other => format!("{other:?}"),
+                });
+            },
+        ),
+    )
+    .await
+    .expect("monitor setup timed out")
+    .expect("subscribe");
+    let mut expect = async |wanted: &[&str]| {
+        for wanted in wanted {
+            let told = tokio::time::timeout(FACT_BUDGET, tells.recv()).await;
+            assert_eq!(told.expect("told in time").as_deref(), Some(*wanted));
+        }
+    };
+
+    for _circuit in 1..=2 {
+        expect(&["connected", "initialized", "1"]).await;
+        handle.stats(true);
+        poke.send(vec![2.0, 3.0, 4.0, 5.0, 6.0])
+            .expect("server running");
+        barrier_passed(&mut passed).await;
+        let s = handle.stats(false);
+        assert_eq!((s.n_cli_squash, s.max_queue, s.n_queue), (1, 4, 4));
+        assert_eq!(s.limit_queue, 2, "what the server was asked for");
+        let (next, pokes) = mpsc::unbounded_channel();
+        circuits.send(pokes).expect("server running");
+        drop(std::mem::replace(&mut poke, next));
+        release.send(()).expect("the callback waits");
+        expect(&["2", "3", "4", "6", "disconnected"]).await;
+    }
+    handle.stop_sync().await;
+    drop(client);
+}
+
+/// A client's monitors have 1,024 updates past their `queueSize` waiting in
+/// all, each time its callback thread falls behind.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_raw_monitors_of_a_client_wait_1024_longer_together() {
+    use epics_base_rs::runtime::sync::mpsc;
+
+    use epics_pva_rs::client_native::context::PvaClient;
+    use epics_pva_rs::pv_request::PvRequestExpr;
+    use fact_budget::FACT_BUDGET;
+    use scripted::{barrier_passed, serve};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted server");
+    let addr = listener.local_addr().expect("scripted server addr");
+    let (poke, pokes) = mpsc::unbounded_channel();
+    let (passed_tx, mut passed) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = listener.accept().await {
+            serve(sock, pokes, passed_tx).await;
+        }
+    });
+    let client = PvaClient::builder()
+        .server_addr(addr)
+        .timeout(FACT_BUDGET)
+        .build();
+
+    let (told, mut tells) = mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut held = Some(held);
+    let mut handles = Vec::new();
+    for monitor in 0..2 {
+        let (told, held) = (told.clone(), held.take());
+        let subscribed = client.pvmonitor_raw_frames_handle_with_local_depth(
+            "MON:PV",
+            PvRequestExpr::parse("record[queueSize=2]")
+                .expect("pvRequest")
+                .to_pv_field(),
+            1000,
+            move |_, body, _| {
+                // Behind the length and the one byte of `changed`.
+                let value = f64::from_le_bytes(body[2..10].try_into().expect("a double"));
+                let _ = told.send((monitor, value));
+                if let (Some(held), 0.0) = (&held, value) {
+                    let _ = held.recv();
+                }
+            },
+            |_| {},
+        );
+        let handle = tokio::time::timeout(FACT_BUDGET, subscribed).await;
+        handles.push(handle.expect("setup in time").expect("subscribe"));
+    }
+    let mut reached = async |mut wanted: Vec<(i32, f64)>| {
+        while !wanted.is_empty() {
+            let told = tokio::time::timeout(FACT_BUDGET, tells.recv()).await;
+            let told = told.expect("told in time").expect("callbacks alive");
+            wanted.retain(|w| *w != told);
+        }
+    };
+
+    reached(vec![(0, 1.0), (1, 1.0)]).await;
+    for _ in 0..2 {
+        poke.send(vec![0.0]).expect("server running");
+        barrier_passed(&mut passed).await;
+        reached(vec![(0, 0.0)]).await;
+        poke.send((1..=800).map(f64::from).collect())
+            .expect("server running");
+        barrier_passed(&mut passed).await;
+        let waiting: Vec<_> = handles.iter().map(|h| h.stats(false).n_queue).collect();
+        assert_eq!(waiting.iter().sum::<u32>(), 2 * 2 + 1024, "{waiting:?}");
+        release.send(()).expect("the callback waits");
+        reached(vec![(0, 800.0), (1, 800.0)]).await;
+    }
+    for handle in handles {
+        handle.stop_sync().await;
+    }
     drop(client);
 }

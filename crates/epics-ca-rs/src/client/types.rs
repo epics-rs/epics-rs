@@ -430,6 +430,26 @@ impl Drop for LinePlace {
     }
 }
 
+/// What a request [`CircuitIo::take`] took still waits for, and whom to tell
+/// whether it was queued: `sent` is set, if it was, as this drops, for only
+/// with the request out of the line is that settled.
+#[derive(Default)]
+pub(crate) struct Settling<'a> {
+    pub(crate) line: Option<LinePlace>,
+    pub(crate) sent: Option<&'a AtomicBool>,
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        let unsent = |line: &mut LinePlace| line.leave(|| ()).is_some();
+        if let Some(sent) = self.sent
+            && !self.line.as_mut().is_some_and(unsent)
+        {
+            sent.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Proof that a circuit's send queue admitted the request being queued, or
 /// that its line did: only [`CircuitIo`] makes one, for as long as the
 /// request's `enqueue` runs.

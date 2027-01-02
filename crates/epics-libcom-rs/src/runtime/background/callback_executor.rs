@@ -638,10 +638,11 @@ pub(super) trait Run: Send + Sync {
 }
 
 /// A task's run-queue entry. The task's state stays `SCHEDULED` while the
-/// entry exists, so no later wake re-queues it: dropped un-run — queued past
+/// entry exists, so no later wake re-queues it: dropped un-run — spawned past
 /// shutdown, left in a band that is torn down, refused by an exhausted arena —
 /// the entry cancels the task ([`cancel_refused`]), or its handle would never
-/// resolve.
+/// resolve. Who may hold a lock the task's destructor takes does not drop it
+/// but [`leave`](Self::leave)s it.
 pub(super) struct TaskEntry(Option<Arc<dyn Run>>);
 
 impl TaskEntry {
@@ -653,6 +654,12 @@ impl TaskEntry {
         if let Some(task) = self.0.take() {
             task.run();
         }
+    }
+
+    /// Let go of the entry of a task its band's [`OwnedTasks`] lists, which
+    /// ends it as the band shuts down.
+    pub(super) fn leave(mut self) {
+        self.0 = None;
     }
 }
 
@@ -1017,14 +1024,13 @@ impl PriorityQueue {
     }
 
     /// Queue a spawned future's run-queue entry. Never refused for capacity —
-    /// see [`Queued::Task`]. After shutdown `entry` is dropped un-run, which
-    /// is how the task learns it was cancelled. Counted on the word until a
-    /// worker runs it, as a request is, so `SHUTDOWN` either refuses the
-    /// entry or keeps a worker for it.
-    fn schedule_task(&self, entry: TaskEntry) {
+    /// see [`Queued::Task`]. After shutdown the caller gets `entry` back.
+    /// Counted on the word until a worker runs it, as a request is, so
+    /// `SHUTDOWN` either refuses the entry or keeps a worker for it.
+    fn schedule_task(&self, entry: TaskEntry) -> Result<(), TaskEntry> {
         if self.word.fetch_add(band_state::ONE, Ordering::AcqRel) & band_state::SHUTDOWN != 0 {
             self.unadmit();
-            return;
+            return Err(entry);
         }
         #[cfg(test)]
         admit_hook::fire();
@@ -1041,6 +1047,7 @@ impl PriorityQueue {
                 "callback band queue arena exhausted; task entry dropped"
             );
         }
+        Ok(())
     }
 
     /// C `callbackQueueStatus` for one band (`callback.c:115-139`):
@@ -1301,10 +1308,15 @@ impl CallbackHandle {
     }
 
     /// Queue a spawned future's run-queue entry on `priority`. Unlike
-    /// [`request`](Self::request) this cannot fail: the entry takes no ring
-    /// slot. The caller guarantees at most one such entry per task.
-    pub(super) fn schedule_task(&self, priority: CallbackPriority, entry: TaskEntry) {
-        self.queues[priority.index()].schedule_task(entry);
+    /// [`request`](Self::request) only a band that is shut down refuses it: the
+    /// entry takes no ring slot. The caller guarantees at most one such entry
+    /// per task.
+    pub(super) fn schedule_task(
+        &self,
+        priority: CallbackPriority,
+        entry: TaskEntry,
+    ) -> Result<(), TaskEntry> {
+        self.queues[priority.index()].schedule_task(entry)
     }
 
     /// The list that holds a future parked on `priority`.
@@ -2741,10 +2753,10 @@ mod tests {
         );
 
         let (tx, rx) = mpsc::channel();
-        pool.handle().schedule_task(
+        drop(pool.handle().schedule_task(
             CallbackPriority::Low,
             OnceRun::entry(move || tx.send(99u32).unwrap()),
-        );
+        ));
         gate_tx.send(()).unwrap();
         assert_eq!(
             rx.recv_timeout(T).unwrap(),
@@ -2800,10 +2812,10 @@ mod tests {
     fn a_task_pushed_across_shutdown_is_run() {
         let (tx, rx) = mpsc::channel();
         submit_across_shutdown(|handle| {
-            handle.schedule_task(
+            drop(handle.schedule_task(
                 CallbackPriority::Medium,
                 OnceRun::entry(move || tx.send(()).unwrap()),
-            );
+            ));
         });
         assert!(
             rx.try_recv().is_ok(),
@@ -3313,7 +3325,7 @@ mod tests {
             pq.request("cbLow", Box::new(|| {})),
             Err(CallbackError::QueueFull)
         );
-        pq.schedule_task(OnceRun::entry(|| {}));
+        drop(pq.schedule_task(OnceRun::entry(|| {})));
         assert_eq!(
             pq.stats(false).num_used,
             1,
@@ -3334,7 +3346,7 @@ mod tests {
         }
         let flag = Arc::new(Flag(AtomicBool::new(false)));
         let pq = PriorityQueue::new(1, 1, armed());
-        pq.schedule_task(TaskEntry::new(Arc::clone(&flag) as Arc<dyn Run>));
+        drop(pq.schedule_task(TaskEntry::new(Arc::clone(&flag) as Arc<dyn Run>)));
         assert!(!flag.0.load(Ordering::SeqCst), "cancelled while queued");
         drop(pq);
         assert!(

@@ -343,7 +343,9 @@ impl ClientChannel for NetChannel {
         done: AnswerCallback<()>,
     ) -> Result<(), String> {
         let done = self.answer(done, |put| put.map_err(|e: CaError| e.to_string()))?;
-        let sent = self.channel.put_direct(put_type(&value), &value, done);
+        let sent = self
+            .channel
+            .put_direct(put_type(&value), &value, None, done);
         sent.await.map_err(|e| e.to_string())
     }
 }

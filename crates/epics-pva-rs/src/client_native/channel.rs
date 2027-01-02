@@ -41,6 +41,7 @@ use super::login::{CertificateRequired, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::PutClaim;
 use super::owed::{Holder, Owed};
+use super::put_line::PutLine;
 use super::search_engine::{
     Entry, RING_HOLDOFF, SearchEngine, SearchHit, SearchReason, SearchWaiter,
 };
@@ -157,6 +158,7 @@ pub struct Channel {
     /// invalidated when `ensure_active` returns a different (server, sid) —
     /// no need to hook the state transition path. See `op_get_inner`.
     pub(crate) cached_get: parking_lot::Mutex<WarmGets>,
+    pub(super) put_line: Arc<PutLine>,
     /// This channel's report counters (pvxs `Channel::statTx` / `statRx`,
     /// clientimpl.h:213): every request sent and reply received for it,
     /// across every circuit it has been on.
@@ -1113,7 +1115,8 @@ impl ClientThreadSlot {
     }
 }
 
-/// What a client's close waits out on one of its threads.
+/// What waits on one of a client's threads: what the client's close waits
+/// out, and the places taken there.
 #[derive(Default)]
 pub(crate) struct ThreadWork {
     /// The thread's one worker, once the first task it runs has recorded it.
@@ -1122,6 +1125,7 @@ pub(crate) struct ThreadWork {
     unended: parking_lot::Mutex<usize>,
     /// Told of each end, and of each callback that returned.
     moved: parking_lot::Condvar,
+    pub(super) places: super::monitor_queue::PlacesTaken,
 }
 
 impl ThreadWork {
@@ -1871,7 +1875,8 @@ impl Channel {
     ) -> Self {
         let login = Arc::new(Login::own(user, host));
         let resolver = Resolver::Search(search);
-        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver)
+        let line = Arc::default();
+        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver, line)
     }
 
     /// Construct a channel that targets a fixed server address (no UDP search).
@@ -1886,7 +1891,8 @@ impl Channel {
     ) -> Self {
         let login = Arc::new(Login::own(user, host));
         let resolver = Resolver::Direct(addr);
-        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver)
+        let line = Arc::default();
+        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver, line)
     }
 
     pub(super) fn with_login(
@@ -1896,6 +1902,7 @@ impl Channel {
         tcp_timeout: std::time::Duration,
         pool: Arc<ConnectionPool>,
         resolver: Resolver,
+        put_line: Arc<PutLine>,
     ) -> Self {
         Self {
             reactor,
@@ -1917,6 +1924,7 @@ impl Channel {
             search: parking_lot::Mutex::default(),
             search_changed: Notify::new(),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
+            put_line,
             stats: ChanStat::new(&pv_name),
             pv_name,
         }

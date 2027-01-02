@@ -32,6 +32,7 @@ mod review_c3_r3_layout;
 mod std_arrays_configure_queue_size;
 mod time_series_array_callbacks;
 mod time_series_pool_buffer;
+mod zstd_choices_come_by_macro;
 
 #[cfg(test)]
 #[ctor::ctor(unsafe)]

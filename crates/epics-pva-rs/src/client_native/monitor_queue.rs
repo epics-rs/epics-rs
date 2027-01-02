@@ -40,7 +40,7 @@
 //! where `queueSize` is less.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 
@@ -60,6 +60,15 @@ use super::server_conn::Reply;
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
 const BODY_AT: usize = 5;
+
+/// The payload bytes that may wait in a backlog longer than its `queueSize`.
+/// Without it a slow reader of 8 MB images would hold as many as its depth.
+const LONG_BACKLOG_BYTES: usize = 1 << 20;
+
+/// The places past their `queueSize` that all backlogs of a client have
+/// together. Its replies wait on the callbacks of the updates before them, so
+/// without this bound a lasting overload makes every get and put time out.
+const CLIENT_PLACES: usize = 1024;
 
 /// Is this a MONITOR **DATA** frame — the only squashable kind?
 ///
@@ -109,12 +118,55 @@ struct Armed {
     counters: Arc<MonitorCounters>,
 }
 
+/// How many of its [`CLIENT_PLACES`] a client's backlogs have taken.
+#[derive(Default)]
+pub(super) struct PlacesTaken(AtomicUsize);
+
+/// A queue longer than its `limit`, as its subscriber asked for.
+struct Long {
+    /// How long it may get while all that waits is within
+    /// [`LONG_BACKLOG_BYTES`]. The server never learns it.
+    depth: usize,
+    /// Its share of `client`'s [`PlacesTaken`].
+    taken: usize,
+    client: Arc<ThreadWork>,
+}
+
+impl Long {
+    /// Takes a place of the client's, if one is left.
+    fn take_place(&mut self) -> bool {
+        let count = &self.client.places.0;
+        let taken = count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < CLIENT_PLACES).then_some(n + 1)
+            })
+            .is_ok();
+        self.taken += usize::from(taken);
+        taken
+    }
+
+    /// Gives back what a queue `past` its `limit` no longer needs.
+    fn keep(&mut self, past: usize) {
+        if let Some(back @ 1..) = self.taken.checked_sub(past) {
+            self.client.places.0.fetch_sub(back, Ordering::Relaxed);
+            self.taken = past;
+        }
+    }
+}
+
+impl Drop for Long {
+    fn drop(&mut self) {
+        self.keep(0);
+    }
+}
+
 struct Inner {
     /// Each frame with the number of its entry in the fence, 0 without.
     q: VecDeque<(u64, Frame)>,
     /// pvxs `MonitorOp::queueSize` (`clientmon.cpp:52`, set from
     /// `record._options.queueSize` at `:763-766`).
     limit: usize,
+    long: Option<Long>,
     /// pvxs `MonitorOp::pipeline`. See rule 2 in the module docs.
     pipeline: bool,
     /// Introspection from the MONITOR INIT reply and the subscription's
@@ -156,7 +208,10 @@ enum Life {
 
 impl Inner {
     /// Every change to `q` ends here, under the lock that made it.
-    fn publish_depth(&self) {
+    fn publish_depth(&mut self) {
+        if let Some(long) = &mut self.long {
+            long.keep(self.q.len().saturating_sub(self.limit));
+        }
         if let Some(armed) = &self.armed {
             armed
                 .counters
@@ -171,7 +226,11 @@ impl Inner {
     /// nothing merges for it.
     fn push(&mut self, at: u64, frame: Frame, waits: bool, replies: &Replies) -> bool {
         let last = self.q.len();
-        let full = last >= self.limit && is_data(&frame) && !self.pipeline && !waits;
+        let full = last >= self.limit
+            && is_data(&frame)
+            && !self.pipeline
+            && !waits
+            && !self.lengthened(&frame);
         self.q.push_back((at, frame));
         if !full {
             return true;
@@ -183,6 +242,17 @@ impl Inner {
             replies.range(parted).next().is_none()
         });
         !pair.is_some_and(|i| self.merge_into(i - 1) && i == last)
+    }
+
+    /// Takes `frame` a place past `limit`, if it may have one.
+    fn lengthened(&mut self, frame: &Frame) -> bool {
+        let Some(long) = &mut self.long else {
+            return false;
+        };
+        let waiting = self.q.iter().map(|(_, f)| f.payload.len());
+        self.q.len() < long.depth
+            && waiting.sum::<usize>() + frame.payload.len() <= LONG_BACKLOG_BYTES
+            && long.take_place()
     }
 
     /// Merges the frame behind `i` into the one at `i`.
@@ -274,6 +344,7 @@ impl MonitorBacklog {
             inner: Mutex::new(Inner {
                 q: VecDeque::new(),
                 limit: limit.max(1),
+                long: None,
                 pipeline,
                 armed: None,
                 taker: Taker::Cycle,
@@ -282,6 +353,17 @@ impl MonitorBacklog {
             notify: Notify::new(),
             step: Mutex::new(None),
         }
+    }
+
+    /// Lets small updates wait `depth` deep, if that is more than `limit`,
+    /// while `client` has places left.
+    pub(crate) fn lengthen(&self, depth: usize, client: Arc<ThreadWork>) {
+        let mut g = self.inner.lock();
+        g.long = (depth > g.limit).then(|| Long {
+            depth,
+            taken: 0,
+            client,
+        });
     }
 
     /// Install the INIT reply's introspection and the counters this cycle
@@ -604,12 +686,16 @@ impl DeliveryTask {
         Ok(thread.spawn(channel.reactor(), drain(on)))
     }
 
+    pub(crate) fn work(&self) -> Arc<ThreadWork> {
+        self.thread.work()
+    }
+
     /// Starts `fence`'s task on this thread, once.
     fn run_fence(&self, fence: &Arc<DeliveryFence>) {
         if std::mem::replace(&mut fence.ready.lock().started, true) {
             return;
         }
-        let task = deliver_ready(Arc::downgrade(fence), self.thread.work());
+        let task = deliver_ready(Arc::downgrade(fence), self.work());
         drop(self.thread.spawn_unawaited(&self.reactor, task));
     }
 }
@@ -948,7 +1034,7 @@ mod tests {
         changed_bitset_paths, decode_pv_field_with_bitset, encode_pv_field_with_bitset,
         marked_changed_bitset,
     };
-    use crate::pvdata::{PvField, PvStructure, ScalarType, ScalarValue};
+    use crate::pvdata::{PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 
     const IOID: u32 = 77;
     const ORDER: ByteOrder = ByteOrder::Little;
@@ -1105,6 +1191,267 @@ mod tests {
         assert_eq!(n_queue, 4, "the backlog must stop at queueSize");
         assert_eq!(max_queue, 4, "and must never have been deeper");
         assert_eq!(n_squash, 16, "every frame past the bound is one squash");
+    }
+
+    /// The frames left after `updates` reached a lagging consumer.
+    fn left_of(
+        intro: &FieldDesc,
+        limit: usize,
+        depth: usize,
+        updates: &[Frame],
+    ) -> (Vec<bytes::Bytes>, (u64, u32, u32)) {
+        left_for(&Arc::default(), intro, limit, depth, updates)
+    }
+
+    /// The same for a consumer of `client`'s.
+    fn left_for(
+        client: &Arc<ThreadWork>,
+        intro: &FieldDesc,
+        limit: usize,
+        depth: usize,
+        updates: &[Frame],
+    ) -> (Vec<bytes::Bytes>, (u64, u32, u32)) {
+        let (sink, q) = MonitorSink::new(limit, false, &DeliveryFence::new());
+        q.lengthen(depth, Arc::clone(client));
+        q.arm(Arc::new(intro.clone()), Arc::default());
+        for update in updates {
+            sink.push(update.clone());
+        }
+        let counted = q.counters();
+        let left = std::mem::take(&mut q.inner.lock().q);
+        (left.into_iter().map(|(_, f)| f.payload).collect(), counted)
+    }
+
+    /// Small updates wait as deep as the subscriber asked and then merge as
+    /// in a queue of that `queueSize`, overrun marks included; a depth within
+    /// `queueSize` changes nothing.
+    #[test]
+    fn small_updates_wait_to_the_local_depth_and_merge_there() {
+        let updates: Vec<Frame> = (1..=70)
+            .map(|i| {
+                let own = ["a", "b", "c"][i as usize % 3];
+                let mut body = data(&["a", own], (i, 2 * i, 3 * i)).payload[BODY_AT..].to_vec();
+                assert_eq!(body.pop(), Some(0), "no overrun");
+                marked_changed_bitset(&intro(), &[own.to_string()]).write_into(ORDER, &mut body);
+                frame(0x00, body)
+            })
+            .collect();
+        for n in [4, 5, 63, 64, 65, 70] {
+            let long = left_of(&intro(), 4, 64, &updates[..n]);
+            assert_eq!(long, left_of(&intro(), 64, 0, &updates[..n]), "{n} updates");
+            assert_eq!(long.0.len(), n.min(64));
+            for depth in [0, 3, 4] {
+                let plain = left_of(&intro(), 4, depth, &updates[..n]);
+                assert_eq!(plain, left_of(&intro(), 4, 4, &updates[..n]));
+                assert_eq!(plain.0.len(), 4);
+            }
+        }
+    }
+
+    /// Past `queueSize` an update has its own place only while all that
+    /// waits, itself included, is at most [`LONG_BACKLOG_BYTES`].
+    #[test]
+    fn large_updates_wait_no_deeper_than_queue_size() {
+        let image = FieldDesc::ScalarArray(ScalarType::Byte);
+        let holding = |elements: usize| {
+            let array = PvField::ScalarArrayTyped(TypedScalarArray::Byte(vec![7; elements].into()));
+            let mut changed = BitSet::new();
+            changed.set(0);
+            let mut body = Vec::new();
+            changed.write_into(ORDER, &mut body);
+            encode_pv_field_with_bitset(&array, &image, &changed, 0, ORDER, &mut body).unwrap();
+            BitSet::new().write_into(ORDER, &mut body);
+            frame(0x00, body)
+        };
+        let around = holding(1000).payload.len() - 1000;
+        let sized = |bytes: usize| holding(bytes - around);
+        let places = |updates: &[Frame]| left_of(&image, 4, 64, updates).0.len();
+
+        let camera = vec![sized(8 << 20); 7];
+        let held = left_of(&image, 4, 64, &camera);
+        assert!(held == left_of(&image, 4, 0, &camera));
+        assert_eq!(held.0.len(), 4);
+
+        let (quarter, eighth) = (LONG_BACKLOG_BYTES / 4, LONG_BACKLOG_BYTES / 8);
+        let mut updates = [quarter, quarter, quarter, eighth, eighth].map(sized);
+        assert_eq!(places(&updates), 5, "the bound itself");
+        updates[4] = sized(eighth + 1);
+        assert_eq!(places(&updates), 4, "a byte more");
+
+        let mut behind_small = vec![sized(1000); 10];
+        behind_small.push(sized(8 << 20));
+        assert_eq!(places(&behind_small), 10, "a large one behind small ones");
+    }
+
+    fn taken(client: &ThreadWork) -> usize {
+        client.places.0.load(Ordering::Relaxed)
+    }
+
+    /// A monitor of `client`'s on a circuit of its own, `queueSize` 4, as
+    /// deep as its client lets it, with `n` updates waiting.
+    fn long(client: &Arc<ThreadWork>, n: usize) -> (MonitorSink, MonitorStream) {
+        let (sink, q) = armed(4, false);
+        q.lengthen(usize::MAX, Arc::clone(client));
+        push_n(&sink, n);
+        (sink, q)
+    }
+
+    fn push_n(sink: &MonitorSink, n: usize) {
+        for i in 1..=n {
+            sink.push(data(&["a"], (i as i32, 0, 0)));
+        }
+    }
+
+    fn take_n(q: &MonitorStream, n: usize) {
+        for _ in 0..n {
+            assert!(ready(std::pin::pin!(q.recv())), "an entry waits");
+        }
+    }
+
+    /// At 1,023 taken places a client's next update has its own; at 1,024
+    /// it merges as at `queueSize`, until one is given back.
+    #[test]
+    fn the_monitors_of_a_client_share_their_places_past_queue_size() {
+        let updates: Vec<Frame> = (1..=8).map(|i| data(&["a"], (i, 0, 0))).collect();
+        let size_of = |client: &Arc<ThreadWork>| {
+            let left = left_for(client, &intro(), 4, 64, &updates);
+            (1..=8).find(|&size| left == left_of(&intro(), size, 0, &updates))
+        };
+        let client = Arc::default();
+        let (sink, q) = long(&client, 4 + CLIENT_PLACES - 2);
+        for (places_left, size) in [(2, 6), (1, 5), (0, 4)] {
+            assert_eq!(taken(&client), CLIENT_PLACES - places_left);
+            assert_eq!(size_of(&client), Some(size), "{places_left} places left");
+            push_n(&sink, 1);
+        }
+        assert_eq!(taken(&client), CLIENT_PLACES);
+        assert_eq!(
+            q.counters().2 as usize,
+            4 + CLIENT_PLACES,
+            "the last merged"
+        );
+        assert_eq!(
+            size_of(&Arc::default()),
+            Some(8),
+            "another client's monitor"
+        );
+
+        take_n(&q, 1);
+        assert_eq!(size_of(&client), Some(5), "one given back");
+        take_n(&q, CLIENT_PLACES - 2);
+        assert_eq!(taken(&client), 1);
+        assert_eq!(size_of(&client), Some(8));
+    }
+
+    /// The readers of a client's circuits take places at the same time.
+    #[test]
+    fn circuits_reading_at_once_take_no_place_twice() {
+        let client = Arc::default();
+        let queues: Vec<_> = (0..8).map(|_| long(&client, 4)).collect();
+        std::thread::scope(|s| {
+            for (sink, _) in &queues {
+                s.spawn(|| push_n(sink, 500));
+            }
+        });
+        let past: usize = queues
+            .iter()
+            .map(|(_, q)| q.counters().2 as usize - 4)
+            .sum();
+        assert_eq!((past, taken(&client)), (CLIENT_PLACES, CLIENT_PLACES));
+        drop(queues);
+        assert_eq!(taken(&client), 0);
+    }
+
+    /// Ten updates hold six places; each way the queue can empty gives them
+    /// back while what is left of the monitor is still there.
+    #[test]
+    fn every_end_of_a_wait_gives_the_places_back() {
+        fn handing_to(q: &MonitorStream, ends_after: usize) {
+            q.attach_unrun(Box::new(Recorder {
+                name: "q",
+                log: Log::default(),
+                ends_after,
+            }));
+        }
+        type Left = (Option<MonitorSink>, Option<MonitorStream>);
+        let ends: [(&str, fn(MonitorSink, MonitorStream) -> Left); 10] = [
+            ("taken by the cycle", |sink, q| {
+                take_n(&q, 10);
+                (Some(sink), Some(q))
+            }),
+            ("handed to the step", |sink, q| {
+                handing_to(&q, usize::MAX);
+                q.fence.hand_on_ready();
+                (Some(sink), Some(q))
+            }),
+            ("FINISH", |sink, q| {
+                handing_to(&q, 11);
+                sink.push(frame(0x10, Vec::new()));
+                q.fence.hand_on_ready();
+                (Some(sink), Some(q))
+            }),
+            ("the step ended first", |sink, q| {
+                handing_to(&q, 1);
+                q.fence.hand_on_ready();
+                (Some(sink), Some(q))
+            }),
+            ("cancelled", |sink, q| {
+                q.cancel();
+                push_n(&sink, 10);
+                (Some(sink), Some(q))
+            }),
+            ("cancelled with a step", |sink, q| {
+                handing_to(&q, usize::MAX);
+                q.cancel();
+                (Some(sink), Some(q))
+            }),
+            ("the cycle gone", |sink, q| {
+                drop(q);
+                push_n(&sink, 10);
+                (Some(sink), None)
+            }),
+            ("disconnected, then taken", |sink, q| {
+                drop(sink);
+                take_n(&q, 10);
+                (None, Some(q))
+            }),
+            ("disconnected, then gone", |sink, q| {
+                drop(sink);
+                drop(q);
+                (None, None)
+            }),
+            ("no longer than queueSize from now on", |sink, q| {
+                q.lengthen(4, Arc::default());
+                (Some(sink), Some(q))
+            }),
+        ];
+        for (how, end) in ends {
+            let client = Arc::default();
+            let (sink, q) = long(&client, 10);
+            assert_eq!(taken(&client), 6);
+            let left = end(sink, q);
+            assert_eq!(taken(&client), 0, "{how}");
+            drop(left);
+            assert_eq!(taken(&client), 0, "{how}, and dropped");
+        }
+    }
+
+    /// Only an update that is past `queueSize` because its subscriber asked
+    /// for it takes a place.
+    #[test]
+    fn a_monitor_that_is_no_longer_than_queue_size_takes_no_place() {
+        let client = Arc::default();
+        for (depth, pipeline, waiting) in
+            [(None, false, 4), (Some(4), false, 4), (Some(64), true, 50)]
+        {
+            let (sink, q) = armed(4, pipeline);
+            if let Some(depth) = depth {
+                q.lengthen(depth, Arc::clone(&client));
+            }
+            push_n(&sink, 50);
+            assert_eq!(q.counters().2, waiting);
+            assert_eq!(taken(&client), 0, "depth {depth:?}, pipeline {pipeline}");
+        }
     }
 
     /// The squash is `Value::assign`: the surviving tail carries the union

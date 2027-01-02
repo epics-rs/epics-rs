@@ -4833,8 +4833,10 @@ fn build_write_hook(
                             station.deliver(Told::Put(end));
                         }
                     };
+                    // `ended` hears of a put not sent, or `unsent` is dropped.
+                    let sent = std::sync::atomic::AtomicBool::default();
                     channel
-                        .put_in_order_unstable(Some(dbr_type), value, ended)
+                        .put_in_order_unstable(Some(dbr_type), value, &sent, ended)
                         .await
                 })
             });

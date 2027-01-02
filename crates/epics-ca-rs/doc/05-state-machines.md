@@ -88,8 +88,8 @@ and an `Undialable` one wait on the disconnect governor
                          ▼
               ┌──────────────────────┐
               │  buckets[slot]       │◀──┐ no response
-              │  process_bucket →    │───┘ → attempt += 1
-              │  fire_searches       │     → escalated_due
+              │  send_bucket         │───┘ → attempt += 1
+              │                      │     → escalated_due
               └──────────┬───────────┘
                          │ SEARCH response (from a rung or the ring,
                          │ UDP or nameserver)
@@ -106,8 +106,8 @@ Sources:
   `schedule_search_again` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
   `SearchRequest::BeaconAnomaly`, one for the engine; the ring's
-  searches move to the tail of the recall rung in the order the ring
-  would send them (`SearchEngineState::beacon_anomaly`); that rung
+  searches move to the tail of the recall rung in the order their
+  channels were made (`SearchEngineState::beacon_anomaly`); that rung
   resends them at its frames per try, or faster where
   `RequestLine::floor` must to send every one within the ring's 15-tick
   window; every other search keeps its place, and one that would enter

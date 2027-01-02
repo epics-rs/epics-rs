@@ -79,7 +79,6 @@ ca-gateway = [
     "dep:regex",
     "dep:regex-syntax",
     "dep:futures-util",
-    "dep:tokio-util",
 ]
 # CA gateway daemon binary (ca-gateway-rs)
 ca-gateway-bin = ["ca-gateway", "dep:clap", "dep:tracing-subscriber"]
@@ -200,7 +199,6 @@ arc-swap = "1"
 regex = { version = "1", optional = true }
 regex-syntax = { version = "0.8", optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false, features = ["std"] }
-tokio-util = { version = "0.7", optional = true, default-features = false }
 clap = { version = "4", features = ["derive"], optional = true }
 toml = { version = "0.8", optional = true }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"], optional = true }

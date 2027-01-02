@@ -4485,7 +4485,7 @@ mod tests {
             let entry = gw.cache.read().await.get(name).expect("a served entry");
             until(
                 "each served name's first value event is stored",
-                async || entry.read().await.event_count > 0,
+                async || entry.read().await.event_count() > 0,
             )
             .await;
         }

@@ -412,7 +412,7 @@ impl CommandHandler {
                 name: entry.name.to_string(),
                 state: entry.state(),
                 subscribers: entry.subscriber_count(),
-                events: entry.event_count,
+                events: entry.event_count(),
                 asg,
                 asl,
                 resolved_name,

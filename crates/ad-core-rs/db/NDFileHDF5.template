@@ -6,6 +6,7 @@
 # % macro, P, Device Prefix
 # % macro, R, Device Suffix
 # % macro, PORT, Asyn Port name
+# % macro, ZSTD, Empty adds ZSTD and BSZSTD to C's Compression menu; values 9 and 10 are taken either way
 
 # This associates the template with an edm screen
 # % gui, $(PORT), edmtab, NDFileHDF5.edl, P=$(P),R=$(R)
@@ -603,9 +604,9 @@ record(mbbo, "$(P)$(R)Compression")
     field(SXVL, "6")
     field(SVST, "JPEG")
     field(SVVL, "7")
-    field(EIST, "ZSTD")
+    $(ZSTD=#)field(EIST, "ZSTD")
     field(EIVL, "9")
-    field(NIST, "BSZSTD")
+    $(ZSTD=#)field(NIST, "BSZSTD")
     field(NIVL, "10")
     info(autosaveFields, "VAL")
 }
@@ -631,9 +632,9 @@ record(mbbi, "$(P)$(R)Compression_RBV")
     field(SXVL, "6")
     field(SVST, "JPEG")
     field(SVVL, "7")
-    field(EIST, "ZSTD")
+    $(ZSTD=#)field(EIST, "ZSTD")
     field(EIVL, "9")
-    field(NIST, "BSZSTD")
+    $(ZSTD=#)field(NIST, "BSZSTD")
     field(NIVL, "10")
 }
 

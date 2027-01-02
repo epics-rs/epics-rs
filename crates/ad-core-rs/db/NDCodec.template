@@ -4,6 +4,9 @@
 # Bruno Martins
 # June 18, 2018
 
+# Macros:
+# % macro, ZSTD, Empty adds Zstd and BSZstd to C's Compressor menu; values 7 and 8 are taken either way
+
 include "NDPluginBase.template"
 
 record(mbbo, "$(P)$(R)Mode")
@@ -48,9 +51,9 @@ record(mbbo, "$(P)$(R)Compressor")
     field(FVVL, "5")
     field(SXST, "BSLZ4")
     field(SXVL, "6")
-    field(SVST, "Zstd")
+    $(ZSTD=#)field(SVST, "Zstd")
     field(SVVL, "7")
-    field(EIST, "BSZstd")
+    $(ZSTD=#)field(EIST, "BSZstd")
     field(EIVL, "8")
     info(autosaveFields, "VAL")
 }
@@ -73,9 +76,9 @@ record(mbbi, "$(P)$(R)Compressor_RBV")
     field(FVVL, "5")
     field(SXST, "BSLZ4")
     field(SXVL, "6")
-    field(SVST, "Zstd")
+    $(ZSTD=#)field(SVST, "Zstd")
     field(SVVL, "7")
-    field(EIST, "BSZstd")
+    $(ZSTD=#)field(EIST, "BSZstd")
     field(EIVL, "8")
     field(SCAN, "I/O Intr")
 }

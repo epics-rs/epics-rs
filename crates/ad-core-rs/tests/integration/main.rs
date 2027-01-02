@@ -29,6 +29,7 @@ mod nd_stats_settings_saves_reset_sseqs;
 mod ndarray_tests;
 mod param_attribute_error_print;
 mod read_attributes_drv_user_create;
+mod reference_area_detector_menus;
 mod reference_nd_array_base_template;
 mod review_c3;
 mod review_c3_r2;

@@ -57,6 +57,8 @@ cargo run -p sim-detector --features ioc --bin sim-ioc -- examples/sim-detector/
   ad-plugins-rs sets. An IOC without `AdIoc` sets it to `ad_core_rs::AD_CORE_DIR`.
 - `commonPlugins.cmd` needs `PREFIX`, `PORT`, `QSIZE`, `XSIZE`, `YSIZE` and
   `NCHANS`. As in C, st.cmd creates `image1` itself.
+  `epicsEnvSet("ZSTD", "")` before it adds the zstd codecs to the HDF5 and codec
+  menus, which are C's otherwise.
 - A plugin of your own implements `plugin::runtime::NDPluginProcess`.
   `process_array` takes `&self`, as `NumThreads` threads call it at once.
 

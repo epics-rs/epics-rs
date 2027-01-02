@@ -75,6 +75,11 @@ Different from C:
 - `NDFileNetCDF` writes netCDF-4, not the classic format.
 - `NDFileMagick` writes PNG, JPEG, BMP, GIF, TIFF, TGA and PNM, chosen by the
   file extension. ImageMagick's other formats are not there.
+- The HDF5 and codec plugins can compress with zstd. The menus name it only
+  where the template is loaded with `ZSTD=`, or after
+  `epicsEnvSet("ZSTD", "")` in front of `commonPlugins.cmd`, because a client
+  such as ophyd-async refuses a menu with more choices than C's. By number
+  (`Compression` 8 and 9, `Compressor` 7 and 8) it is always taken.
 - `startPVAServer` is accepted and does nothing: `run_from_args_with_pva`
   starts the server.
 

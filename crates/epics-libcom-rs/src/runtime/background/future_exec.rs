@@ -38,7 +38,7 @@
 //! | State | Meaning | Who leaves it |
 //! |---|---|---|
 //! | `IDLE` | not queued, not running — waiting for a wake | a waker, an abort, or the band's shutdown |
-//! | `SCHEDULED` | sitting on a band ring | the worker that pops it, its entry dropped un-run, or the band's shutdown |
+//! | `SCHEDULED` | sitting on a band ring, or woken and refused by a band that shuts down | the worker that pops it, its entry dropped un-run, or the band's shutdown |
 //! | `RUNNING` | being polled right now | the polling worker |
 //! | `RUNNING_NOTIFIED` | being polled, and a wake landed mid-poll | the polling worker (re-enqueues) |
 //! | `DONE` | terminal | nobody |
@@ -58,6 +58,14 @@
 //! the same "cancel is observed at the next suspension point" contract the
 //! previous park-driver had (there, the abort unparked the parked worker); only
 //! the wake-up mechanism changed.
+//!
+//! ## A wake drops no future
+//!
+//! A waker, and who aborts, may hold a lock that the task's destructors take.
+//! So a wake that a shut-down band refuses leaves the task to the shutdown,
+//! which ends every listed task (`OwnedTasks::close`), as tokio's does.
+//! Only a spawn drops the future it was given where it is called, and a band
+//! with 4 G entries queued the one it has no entry for.
 //!
 //! ## Handle surface
 //!
@@ -375,10 +383,11 @@ struct Task<T> {
 }
 
 impl<T: Send + 'static> Task<T> {
-    /// Push this task onto its band ring. The caller must have just claimed the
-    /// `SCHEDULED` state, so exactly one ring entry exists per task at a time.
-    fn enqueue(self: &Arc<Self>) {
-        self.callbacks.schedule_task(self.priority, self.entry());
+    /// Push this task onto its band ring, or hand the entry back if the band
+    /// has shut down. The caller must have just claimed the `SCHEDULED` state,
+    /// so exactly one ring entry exists per task at a time.
+    fn enqueue(self: &Arc<Self>) -> Result<(), TaskEntry> {
+        self.callbacks.schedule_task(self.priority, self.entry())
     }
 
     /// The task's one run-queue entry for the `SCHEDULED` its caller claimed.
@@ -387,10 +396,9 @@ impl<T: Send + 'static> Task<T> {
         self.enqueues.fetch_add(1, Ordering::Relaxed);
 
         // The entry is this task's own `Arc`, so a wake allocates nothing under
-        // whatever lock its waker holds. Dropped without running — what the
-        // band does with it once shut down — it cancels the task
-        // (`cancel_unrun`). It holds no ring slot, so a full ring cannot turn
-        // a wake into the silent end of a long-lived task.
+        // whatever lock its waker holds. Dropped without running it cancels the
+        // task (`cancel_unrun`). It holds no ring slot, so a full ring cannot
+        // turn a wake into the silent end of a long-lived task.
         TaskEntry::new(Arc::clone(self) as Arc<dyn Run>)
     }
 
@@ -496,7 +504,8 @@ impl<T: Send + 'static> Task<T> {
                     // A swap: a wake joining this deferral after the failed
                     // exchange above is acquired here, not overwritten.
                     self.state.swap(SCHEDULED, Ordering::AcqRel);
-                    self.enqueue();
+                    // Refused, it ends here: the shutdown left it to this poll.
+                    drop(self.enqueue());
                 }
             }
         }
@@ -513,7 +522,12 @@ impl<T: Send + 'static> Schedulable for Task<T> {
                         .compare_exchange(IDLE, SCHEDULED, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        self.enqueue();
+                        // An idle task is listed, and its refused wake leaves it
+                        // to `OwnedTasks::close`: ended here, its future would
+                        // be dropped under whatever lock the waker holds.
+                        if let Err(refused) = self.enqueue() {
+                            refused.leave();
+                        }
                         return;
                     }
                 }
@@ -739,7 +753,7 @@ where
     let entry = task.entry();
     let fire = move || {
         if admit() {
-            task.callbacks.schedule_task(task.priority, entry);
+            drop(task.callbacks.schedule_task(task.priority, entry));
         }
     };
     if delay.is_zero() {
@@ -765,7 +779,7 @@ where
     F::Output: Send + 'static,
 {
     let (join, task) = new_task(callbacks, priority, fut);
-    task.enqueue();
+    drop(task.enqueue());
     (join, task)
 }
 
@@ -926,11 +940,11 @@ impl<R> Drop for FinalizeOnDrop<R> {
 mod tests {
     use super::*;
     use crate::runtime::background::callback_executor::{
-        CallbackPool, DEFAULT_QUEUE_SIZE, DEFAULT_THREADS_PER_PRIORITY,
+        CallbackPool, DEFAULT_QUEUE_SIZE, DEFAULT_THREADS_PER_PRIORITY, DedicatedExecutor,
     };
     use crate::runtime::background::delayed_timer::DelayedTimer;
     use crate::runtime::background::timer_sleep::sleep;
-    use crate::runtime::task::park_on_interruptible as drive;
+    use crate::runtime::task::{ThreadPriority, park_on_interruptible as drive};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1710,6 +1724,65 @@ mod tests {
             alive_rx.blocking_recv().is_err(),
             "the cancelled task's future was not dropped"
         );
+    }
+
+    /// Runs the closure as it is dropped.
+    struct AtDrop<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for AtDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// Whoever wakes or aborts a task may hold a lock its destructor takes,
+    /// and a band that shuts down refuses the wake.
+    #[test]
+    fn a_wake_or_an_abort_of_a_band_that_shuts_down_drops_no_future() {
+        for abort in [false, true] {
+            let pool = DedicatedExecutor::new("REFUSEDWAKE", ThreadPriority::Custom(18), 1);
+            let pool = pool.expect("executor starts");
+            let (in_drop_tx, in_drop_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            // Listed first: the shutdown is held in its drop, short of the second.
+            let holds = AtDrop(move || {
+                in_drop_tx.send(()).unwrap();
+                go_rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            });
+            let (_first, first) =
+                spawn_task(&pool.handle(), CallbackPriority::Medium, async move {
+                    let _holds = holds;
+                    std::future::pending::<()>().await;
+                });
+            parked(&first);
+            let lock = Arc::new(Mutex::new(()));
+            let (found_tx, found_rx) = mpsc::channel();
+            let takes = Arc::clone(&lock);
+            let takes = AtDrop(move || found_tx.send(takes.try_lock().is_ok()).unwrap());
+            let (join_second, second) =
+                spawn_task(&pool.handle(), CallbackPriority::Medium, async move {
+                    let _takes = takes;
+                    std::future::pending::<()>().await;
+                });
+            parked(&second);
+
+            let release = std::thread::spawn(move || pool.release());
+            in_drop_rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            let held = lock.lock().unwrap();
+            if abort {
+                join_second.abort();
+            } else {
+                second.schedule();
+            }
+            drop(held);
+            go_tx.send(()).unwrap();
+            assert!(join(join_second).unwrap_err().is_cancelled());
+            assert!(
+                found_rx.try_recv().unwrap(),
+                "dropped under the lock of who woke it (abort: {abort})"
+            );
+            release.join().unwrap();
+        }
     }
 
     #[test]

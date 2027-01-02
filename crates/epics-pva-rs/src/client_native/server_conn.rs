@@ -6496,6 +6496,136 @@ pub(crate) mod tests {
         .unwrap_or_else(|_| panic!("held: the wire has {} bytes", wire.len()));
     }
 
+    /// A send that fails under the SID's gate wakes the reader, whose end
+    /// shuts that gate: also with the circuit's executor shutting down, which
+    /// refuses the wake.
+    #[cfg(exec_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_send_that_fails_as_the_executor_shuts_down_returns() {
+        use epics_base_rs::runtime::background::DedicatedExecutor;
+        use std::pin::Pin;
+        use std::sync::mpsc;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncWrite, AsyncWriteExt};
+        const SID: u32 = 7;
+
+        struct Breaks(
+            tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            Arc<AtomicBool>,
+        );
+        impl AsyncWrite for Breaks {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        impl CircuitWrite for Breaks {
+            fn writer_owns_stall(&self) -> bool {
+                true
+            }
+
+            fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(if self.1.load(Ordering::SeqCst) {
+                    std::io::ErrorKind::BrokenPipe.into()
+                } else {
+                    std::io::ErrorKind::WouldBlock.into()
+                })
+            }
+        }
+
+        /// Holds the executor's shutdown until told to go on.
+        struct Holds(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Holds {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(2 * fact_budget::FACT_BUDGET);
+            }
+        }
+
+        let exec = DedicatedExecutor::new(
+            "PVACTASK-held",
+            epics_base_rs::runtime::task::ThreadPriority::Custom(18),
+            1,
+        )
+        .unwrap();
+        let reactor = crate::test_reactor().with_executor(&exec);
+        let (held_tx, held) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        let holds = Holds(held_tx, go_rx);
+        // Parked before the circuit's tasks, so it is the first to be ended.
+        let _first = reactor.spawn(async move {
+            let _holds = holds;
+            std::future::pending::<()>().await;
+        });
+
+        let order = ByteOrder::Little;
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let mut hello = Vec::new();
+        PvaHeader::control(true, order, ControlCommand::SetByteOrder.code(), 0)
+            .write_into(&mut hello);
+        hello.extend_from_slice(&validation_request(&["anonymous"]));
+        server.write_all(&hello).await.unwrap();
+        let answers = reactor.spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = server.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "the client closed before replying");
+            server.write_all(&validated(&[0xFF])).await.unwrap();
+            server
+        });
+        let (rd, wr) = tokio::io::split(client);
+        let broken = Arc::new(AtomicBool::new(false));
+        let connect = ServerConn::run_handshake_and_spawn(
+            &reactor,
+            ROUTER_PEER,
+            Dialed::plain(
+                Box::new(rd),
+                Box::new(Breaks(wr, Arc::clone(&broken))),
+                &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+            ),
+            Arc::new(Login::own("op", "box")),
+            ConnConfig {
+                tcp_timeout: Duration::from_secs(30),
+                max_message_size: None,
+            },
+            Arc::default(),
+        );
+        let conn = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connect)
+            .await
+            .expect("the validation reply reaches the server")
+            .unwrap();
+        let _server = answers.await.unwrap();
+        conn.circuit.chan_stats.insert(SID, ChanStat::new("X"));
+
+        let release = std::thread::spawn(move || exec.release());
+        held.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        broken.store(true, Ordering::SeqCst);
+        let (sent_tx, sent) = mpsc::channel();
+        let sender = Arc::clone(&conn);
+        std::thread::spawn(move || {
+            let _ = sent_tx.send(sender.send_for_channel_sync(SID, b"frame".to_vec()));
+        });
+        let sent = sent.recv_timeout(fact_budget::FACT_BUDGET);
+        go.send(()).unwrap();
+        assert!(sent.expect("the send never returned").is_err());
+        release.join().unwrap();
+        assert!(!conn.is_alive() && conn.circuit.chan_stats.is_empty());
+    }
+
     /// An undecodable frame ends the reader where it stands, as pvxs's
     /// dispatch `catch` resets the bufferevent and `bevRead` stops at
     /// `if(!bev) break` (conn.cpp:277-285): a reply behind it in the same read

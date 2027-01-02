@@ -51,7 +51,7 @@ use super::put_line::{PutPlace, Taken};
 use super::pvput_text::{
     bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
 };
-use super::server_conn::{Circuit, CircuitId, OpEnd, Reply, ServerConn};
+use super::server_conn::{Circuit, CircuitId, OpEnd, PutTold, Reply, ServerConn, ToldEnd};
 use super::turns::Number;
 
 /// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
@@ -370,6 +370,9 @@ pub(super) struct IoidGuard {
     ioid: u32,
     stage: OpStage,
     turn: Turn,
+    /// Of a PUT whose caller is told of it: the circuit's reader asks for its
+    /// readback then.
+    told: Option<ToldEnd>,
 }
 
 #[cfg(test)]
@@ -411,6 +414,7 @@ impl IoidGuard {
             ioid,
             stage: OpStage::Unsent,
             turn: Turn::None,
+            told: None,
         }
     }
 
@@ -445,7 +449,9 @@ impl IoidGuard {
         }
     }
 
-    fn end(&self, how: OpEnd) {
+    fn end(&mut self, how: OpEnd) {
+        // First, so the reader asks for no readback behind the op's DESTROY.
+        self.told = None;
         match self.turn {
             Turn::None => self.server.end_op(self.ioid, how),
             _ => self.server.end_in_turn(self.ioid, how),
@@ -2250,9 +2256,21 @@ pub async fn op_put_begin(
     fetch_present: bool,
     op_timeout: Duration,
 ) -> PvaResult<PutOp> {
+    op_put_begin_told(channel, request, fetch_present, op_timeout, None).await
+}
+
+/// [`op_put_begin`] for a caller that is `told` of its replies
+/// ([`PvaClient::pvput_begin_told`](super::PvaClient::pvput_begin_told)).
+pub(crate) async fn op_put_begin_told(
+    channel: &Arc<Channel>,
+    request: Option<&crate::pv_request::PvRequestExpr>,
+    fetch_present: bool,
+    op_timeout: Duration,
+    told: Option<&PutTold>,
+) -> PvaResult<PutOp> {
     requeue_on_disconnect(channel, op_timeout, || {
         let request = request.map(|r| r as &dyn EncodePvRequest);
-        let attempt = op_put_begin_attempt(channel, request, fetch_present, Some(op_timeout));
+        let attempt = op_put_begin_attempt(channel, request, fetch_present, Some(op_timeout), told);
         async { attempt.await.map_err(PvaError::from) }
     })
     .await
@@ -2272,6 +2290,7 @@ pub(crate) async fn op_put_begin_unbounded(
         request.map(|r| r as &dyn EncodePvRequest),
         fetch_present,
         None,
+        None,
     )
     .await
 }
@@ -2284,11 +2303,14 @@ async fn op_put_begin_attempt(
     request: Option<&dyn EncodePvRequest>,
     fetch_present: bool,
     commit_timeout: Option<Duration>,
+    told: Option<&PutTold>,
 ) -> Result<PutOp, PutEnd> {
     let at = channel.ensure_active().await?;
-    PutClaim::new(channel.clone(), at, None)
-        .begin(request, fetch_present, commit_timeout, || {})
-        .await
+    let claimed = match told {
+        None => PutClaim::new(channel.clone(), at, None),
+        Some(told) => PutClaim::told(channel.clone(), at, told, fetch_present),
+    };
+    (claimed.begin(request, fetch_present, commit_timeout, || {})).await
 }
 
 /// A PUT op with nothing sent yet. A link put claims its own where it starts,
@@ -2318,6 +2340,26 @@ impl PutClaim {
         };
         let mut op = IoidGuard::new(server.clone(), ioid);
         op.turn = turn.map_or(Turn::None, |(bound, _)| Turn::Next(bound));
+        Self {
+            channel,
+            server,
+            sid,
+            stream,
+            op,
+            late: None,
+        }
+    }
+
+    /// Of a put whose caller is `told` of it.
+    fn told(
+        channel: Arc<Channel>,
+        (server, sid): (Arc<ServerConn>, u32),
+        told: &PutTold,
+        fetch_present: bool,
+    ) -> Self {
+        let (ioid, stream, told) = server.register_put_told(sid, told.clone(), fetch_present);
+        let mut op = IoidGuard::new(server.clone(), ioid);
+        op.told = Some(told);
         Self {
             channel,
             server,
@@ -2375,7 +2417,10 @@ impl PutClaim {
 
         let present = if fetch_present {
             reads();
-            let waits = ioid_guard.send(sid, codec.build_put_get(sid, ioid))?;
+            let waits = match ioid_guard.told {
+                Some(_) => None,
+                None => ioid_guard.send(sid, codec.build_put_get(sid, ioid))?,
+            };
             let snap_frame =
                 await_put_reply(&mut ioid_guard, &mut stream, None, waits.or(late)).await?;
             let readback = put_readback_reply(&server, sid, &snap_frame, &intro)
@@ -2537,7 +2582,7 @@ impl PutOp {
             sid,
             ioid,
             stream,
-            held,
+            mut held,
             order,
             intro,
             op_timeout,
@@ -2550,6 +2595,9 @@ impl PutOp {
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
         superseded.iter().for_each(OpLife::cancel);
         let waits = held.op.send(sid, frame)?;
+        if let Some(told) = held.op.told.take() {
+            told.sent();
+        }
         Ok(PutSent {
             reply: PutReply {
                 circuit: server.circuit().clone(),
@@ -2800,7 +2848,7 @@ pub async fn op_put_open(
 ) -> PvaResult<PutSession> {
     let op = requeue_on_disconnect(channel, op_timeout, || {
         let request = pv_request.map(|r| r as &dyn EncodePvRequest);
-        let attempt = op_put_begin_attempt(channel, request, false, None);
+        let attempt = op_put_begin_attempt(channel, request, false, None, None);
         async { attempt.await.map_err(PvaError::from) }
     })
     .await?;

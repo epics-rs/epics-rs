@@ -198,6 +198,69 @@ enum GprState {
     Done,
 }
 
+/// What [`PvaClient::pvput_begin_told`](super::PvaClient::pvput_begin_told) is
+/// given.
+pub(crate) type PutTold = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// A PUT whose caller is told of it. What the reader does on its replies, its
+/// send and its end go one after another by `stage`, which is held while the
+/// caller is told: no step follows the end.
+struct Told {
+    tell: PutTold,
+    stage: Mutex<ToldStage>,
+}
+
+enum ToldStage {
+    /// The INIT is unanswered, and the readback is asked for then.
+    Init,
+    /// The next ok reply is the last before the exec.
+    Last,
+    /// The caller is told that it came.
+    Ready,
+    /// The DATA is sent, or the op ended.
+    Over,
+}
+
+impl Told {
+    /// On an ok INIT or readback reply, before the op has it. `ask` asks for
+    /// the readback here, in the reader, so those of several PUTs go out in
+    /// the order of their INIT replies, as pvxs sends them.
+    fn answered(&self, ask: impl FnOnce()) {
+        let mut stage = self.stage.lock();
+        match *stage {
+            ToldStage::Init => {
+                *stage = ToldStage::Last;
+                ask();
+            }
+            ToldStage::Last => {
+                *stage = ToldStage::Ready;
+                (self.tell)(true);
+            }
+            ToldStage::Ready | ToldStage::Over => {}
+        }
+    }
+}
+
+/// Ends a [`Told`] as it drops: its op's route has one and its op's owner the
+/// other, and whichever goes first tells the caller.
+pub(crate) struct ToldEnd(Arc<Told>);
+
+impl ToldEnd {
+    /// The DATA is sent: the caller is told no more.
+    pub(crate) fn sent(self) {
+        *self.0.stage.lock() = ToldStage::Over;
+    }
+}
+
+impl Drop for ToldEnd {
+    fn drop(&mut self) {
+        let mut stage = self.0.stage.lock();
+        if let ToldStage::Ready = std::mem::replace(&mut *stage, ToldStage::Over) {
+            (self.0.tell)(false);
+        }
+    }
+}
+
 /// Where a [`GprOp`]'s replies go.
 enum ReplyTo {
     /// One sender per reply, in request order: a one-call op's.
@@ -207,6 +270,9 @@ enum ReplyTo {
     /// A link's two-phase PUT's, whose requests go out in their [`Turns`], with
     /// when the last one but its exec did.
     InTurn(mpsc::UnboundedSender<Reply>, Option<Instant>),
+    /// A two-phase PUT's whose caller is told of it, and that before the lost
+    /// sender wakes the op.
+    Told(ToldEnd, mpsc::UnboundedSender<Reply>),
     /// A warm GET's: the sender of the GET in flight, armed by
     /// [`ServerConn::arm_ioid_reusable`] before each send. Like every slot,
     /// the entry is the sender's only owner, so whatever removes the op's
@@ -273,10 +339,29 @@ impl GprOp {
     fn recipient(&mut self) -> Option<Recipient> {
         match &mut self.to {
             ReplyTo::Each(q) => q.pop_front().map(Recipient::Once),
-            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx, _) => Some(Recipient::Stream(tx.clone())),
+            ReplyTo::Stream(tx) | ReplyTo::InTurn(tx, _) | ReplyTo::Told(_, tx) => {
+                Some(Recipient::Stream(tx.clone()))
+            }
             ReplyTo::Armed(slot) => slot.take().map(Recipient::Once),
         }
     }
+
+    /// Who is to know that another request of the op follows the reply it just
+    /// answered.
+    fn follow(&self) -> Follow {
+        match &self.to {
+            ReplyTo::InTurn(..) => Follow::Turns,
+            ReplyTo::Told(told, _) => Follow::Told(told.0.clone()),
+            _ => Follow::Nobody,
+        }
+    }
+}
+
+/// See [`GprOp::follow`].
+enum Follow {
+    Nobody,
+    Turns,
+    Told(Arc<Told>),
 }
 
 /// Where one reply goes: taken from its slot under the op table's guard and
@@ -2336,6 +2421,30 @@ impl ServerConn {
         (ioid, rx)
     }
 
+    /// [`Self::register_ioid_stream`] for a PUT whose caller is told of it,
+    /// whose readback the reader asks for if it is to `fetch` one.
+    pub(crate) fn register_put_told(
+        &self,
+        sid: u32,
+        tell: PutTold,
+        fetch: bool,
+    ) -> (u32, mpsc::UnboundedReceiver<Reply>, ToldEnd) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stage = if fetch {
+            ToldStage::Init
+        } else {
+            ToldStage::Last
+        };
+        let told = Arc::new(Told {
+            tell,
+            stage: Mutex::new(stage),
+        });
+        let to = ReplyTo::Told(ToldEnd(told.clone()), tx);
+        let slot = IoidSlot::Gpr(GprOp::new(false, to));
+        let ioid = self.claim_ioid(sid, Command::Put.code(), slot);
+        (ioid, rx, ToldEnd(told))
+    }
+
     /// [`Self::register_ioid_stream`] for a link's put, the place of its
     /// first request opened: at `number` if it has one, else behind all.
     pub(crate) fn register_ioid_in_turn(
@@ -3078,6 +3187,15 @@ impl Circuit {
             .is_some_and(|sid| self.send_for_channel(&*self.outbox, sid, frame).is_ok())
     }
 
+    /// Asks for the readback of the PUT on `ioid`, unless its channel ended.
+    fn ask_present(&self, ioid: u32, order: ByteOrder) {
+        let big_endian = matches!(order, ByteOrder::Big);
+        if let Some(sid) = self.ioid_to_sid.sid_of(ioid) {
+            let frame = crate::codec::PvaCodec { big_endian }.build_put_get(sid, ioid);
+            let _ = self.send_for_channel(&*self.outbox, sid, frame);
+        }
+    }
+
     /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
     /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
     /// is queued only in here or by [`shut_sid_gate`]: the entry is held
@@ -3543,12 +3661,19 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
         IoidSlot::Ended | IoidSlot::Retired => None,
     };
     // The INIT's and the readback's: another request of the op follows.
-    let opens = matches!(entry.value(), IoidSlot::Gpr(op) if matches!(op.to, ReplyTo::InTurn(..)));
-    let opens = gpr.filter(|(subcmd, ok)| opens && *ok && subcmd & 0x48 != 0);
+    let follow = match (entry.value(), gpr) {
+        (IoidSlot::Gpr(op), Some((subcmd, true))) if subcmd & 0x48 != 0 => op.follow(),
+        _ => Follow::Nobody,
+    };
     drop(entry);
     if let Some(to) = recipient {
-        if let Some((subcmd, _)) = opens {
-            circuit.open_turn(ioid, None, subcmd & 0x40 != 0);
+        match follow {
+            Follow::Nobody => {}
+            Follow::Turns => {
+                let readback = gpr.is_some_and(|(subcmd, _)| subcmd & 0x40 != 0);
+                circuit.open_turn(ioid, None, readback);
+            }
+            Follow::Told(told) => told.answered(|| circuit.ask_present(ioid, order)),
         }
         to.send(frame, fence);
     }
@@ -6658,6 +6783,8 @@ pub(crate) mod tests {
             .unwrap();
         let _server = answers.await.unwrap();
         conn.circuit.chan_stats.insert(SID, ChanStat::new("X"));
+        // One worker, one queue: the reader, spawned before this, is idle now.
+        reactor.spawn(async {}).await.unwrap();
 
         let release = std::thread::spawn(move || exec.release());
         held.recv_timeout(fact_budget::FACT_BUDGET).unwrap();

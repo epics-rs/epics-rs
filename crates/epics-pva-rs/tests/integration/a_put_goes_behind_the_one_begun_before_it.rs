@@ -490,7 +490,7 @@ async fn start_puts_go_in_the_order_of_the_calls() {
         // In one write, which wakes the two tasks together.
         let replies = ioids.map(|ioid| match init_reply(ioid) {
             Poke::Send(frame) => frame,
-            Poke::CloseCircuit => unreachable!(),
+            Poke::Read(_) | Poke::CloseCircuit => unreachable!(),
         });
         rig.poke(Poke::Send(replies.concat()));
 

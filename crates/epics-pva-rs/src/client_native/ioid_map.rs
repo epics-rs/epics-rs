@@ -3,7 +3,8 @@
 //! This client gives the IOIDs out in sequence, and one that a server sends
 //! only finds what is there. So no peer chooses the keys of such a map, as a
 //! server does the SIDs, and it can do without the standard, slower hash that
-//! is safe from chosen keys.
+//! is safe from chosen keys. Nor does one choose the keys of a
+//! [`PutLine`](super::put_line::PutLine), which goes by the same hash.
 
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -18,12 +19,20 @@ pub(super) struct IoidHasher(u64);
 impl Hasher for IoidHasher {
     /// Twice, as after one round the low bits still cluster for IOIDs some
     /// steps apart.
-    fn write_u32(&mut self, ioid: u32) {
-        self.0 ^= u64::from(ioid);
+    fn write_u64(&mut self, n: u64) {
+        self.0 ^= n;
         for _ in 0..2 {
             self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             self.0 ^= self.0 >> 32;
         }
+    }
+
+    fn write_u32(&mut self, ioid: u32) {
+        self.write_u64(ioid.into());
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
     }
 
     fn write(&mut self, bytes: &[u8]) {

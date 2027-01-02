@@ -41,6 +41,7 @@ use super::login::{CertificateRequired, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::PutClaim;
 use super::owed::{Holder, Owed};
+use super::put_line::PutLine;
 use super::search_engine::{
     Entry, RING_HOLDOFF, SearchEngine, SearchHit, SearchReason, SearchWaiter,
 };
@@ -157,6 +158,7 @@ pub struct Channel {
     /// invalidated when `ensure_active` returns a different (server, sid) —
     /// no need to hook the state transition path. See `op_get_inner`.
     pub(crate) cached_get: parking_lot::Mutex<WarmGets>,
+    pub(super) put_line: Arc<PutLine>,
     /// This channel's report counters (pvxs `Channel::statTx` / `statRx`,
     /// clientimpl.h:213): every request sent and reply received for it,
     /// across every circuit it has been on.
@@ -1871,7 +1873,8 @@ impl Channel {
     ) -> Self {
         let login = Arc::new(Login::own(user, host));
         let resolver = Resolver::Search(search);
-        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver)
+        let line = Arc::default();
+        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver, line)
     }
 
     /// Construct a channel that targets a fixed server address (no UDP search).
@@ -1886,7 +1889,8 @@ impl Channel {
     ) -> Self {
         let login = Arc::new(Login::own(user, host));
         let resolver = Resolver::Direct(addr);
-        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver)
+        let line = Arc::default();
+        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver, line)
     }
 
     pub(super) fn with_login(
@@ -1896,6 +1900,7 @@ impl Channel {
         tcp_timeout: std::time::Duration,
         pool: Arc<ConnectionPool>,
         resolver: Resolver,
+        put_line: Arc<PutLine>,
     ) -> Self {
         Self {
             reactor,
@@ -1917,6 +1922,7 @@ impl Channel {
             search: parking_lot::Mutex::default(),
             search_changed: Notify::new(),
             cached_get: parking_lot::Mutex::new(WarmGets::default()),
+            put_line,
             stats: ChanStat::new(&pv_name),
             pv_name,
         }

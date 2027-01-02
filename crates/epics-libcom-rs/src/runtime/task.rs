@@ -617,6 +617,30 @@ pub type TaskAbortHandle = crate::runtime::background::future_exec::AbortHandle;
 #[cfg(exec_backend)]
 pub type TaskJoinError = crate::runtime::background::future_exec::JoinError;
 
+/// Who begins an op: the polled task, or the thread where there is none. The
+/// ops of one issuer begin in its program's order; those of two in none.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Issuer(IssuerKind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IssuerKind {
+    #[cfg(tokio_backend)]
+    Tokio(tokio::task::Id),
+    Numbered(usize),
+}
+
+impl Issuer {
+    pub fn current() -> Self {
+        #[cfg(tokio_backend)]
+        if let Some(task) = tokio::task::try_id() {
+            return Self(IssuerKind::Tokio(task));
+        }
+        let number = crate::runtime::background::future_exec::polled_task_or_thread();
+        Self(IssuerKind::Numbered(number))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Process-global background executor (C `callbackInit` facilities)
 //
@@ -7614,6 +7638,28 @@ mod tests {
         })
         .await;
         assert!(r.is_err(), "a past deadline must not be raced either");
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_issuer_is_one_task_or_one_thread() {
+        let reactor = Reactor::current().expect("inside an executor");
+        let begin = || async {
+            let begun = Issuer::current();
+            yield_now().await;
+            (begun, Issuer::current())
+        };
+        // One after the other, so that both may run on one thread.
+        let one = reactor.spawn(begin()).await.unwrap();
+        let two = reactor.spawn(begin()).await.unwrap();
+        assert_eq!(one.0, one.1);
+        assert_eq!(two.0, two.1);
+        assert_ne!(one.0, two.0);
+
+        let here = std::thread::spawn(|| [Issuer::current(), Issuer::current()]);
+        let there = std::thread::spawn(Issuer::current);
+        let here = here.join().unwrap();
+        assert_eq!(here[0], here[1]);
+        assert_ne!(here[0], there.join().unwrap());
     }
 
     #[test]

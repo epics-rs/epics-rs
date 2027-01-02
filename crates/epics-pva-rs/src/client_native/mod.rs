@@ -27,6 +27,7 @@ pub(crate) mod monitor_queue;
 pub mod operation;
 pub mod ops_v2;
 mod owed;
+mod put_line;
 mod pvput_text;
 mod request_type;
 // `search` is the legacy standalone search path. It waits on a reactor, and
@@ -76,6 +77,7 @@ mod seam_guard {
         ("ops_v2.rs", "impl SubscriptionHandle"),
         ("owed.rs", "impl Owed"),
         ("request_type.rs", "fn type_of"),
+        ("put_line.rs", "impl PutPlace"),
         ("pvput_text.rs", "fn parse_to_pod"),
         ("search.rs", "pub async fn search"),
         ("search_engine.rs", "async fn run_engine"),

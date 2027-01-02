@@ -32,8 +32,10 @@ use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarVa
 use fact_budget::FACT_BUDGET;
 
 pub(crate) const ORDER: ByteOrder = ByteOrder::Little;
-/// Every channel's SID, on every circuit.
+/// The SID of [`PV`]'s channel, on every circuit.
 pub(crate) const SID: u32 = 42;
+/// Every other channel's.
+const OTHER_SID: u32 = 43;
 /// The SID of [`barrier`]'s channel, which no client channel waits for.
 const BARRIER_SID: u32 = 0xB0;
 pub(crate) const PV: &str = "UNANSWERED:PV";
@@ -128,7 +130,12 @@ async fn serve_conn(
                 sock.write_all(&app_frame(Command::ConnectionValidated, vec![0xFF]))
                     .await?;
             } else if cmd == Command::CreateChannel.code() {
-                sock.write_all(&create_channel(u32_at(&payload, 2), SID))
+                let sid = if payload.ends_with(PV.as_bytes()) {
+                    SID
+                } else {
+                    OTHER_SID
+                };
+                sock.write_all(&create_channel(u32_at(&payload, 2), sid))
                     .await?;
             } else if cmd == Command::DestroyChannel.code() && u32_at(&payload, 0) == BARRIER_SID {
                 let _ = seen.send(Seen::Barrier);

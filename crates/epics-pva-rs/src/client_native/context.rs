@@ -21,7 +21,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::task::{Period, Reactor};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -34,11 +34,13 @@ use super::channel::{
 };
 use super::login::Login;
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutClaim, PutEnd, PutOp, PutSession, RpcArg,
-    RpcOp, SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
-    op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
-    op_rpc_open, op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
+    self, MonitorConnEvent, MonitorEvent, MonitorEventMask, OneShotOp, PutClaim, PutEnd, PutOp,
+    PutSession, RpcArg, RpcOp, SubscriptionHandle, monitor_values, op_get_value, op_monitor_events,
+    op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
+    op_put, op_rpc, op_rpc_open, op_rpc_with_request_value, run_in_place, sentinel_all_fields,
+    take_cached_get, warm_exec_reply,
 };
+use super::put_line::{PutLines, PutPlace, Taken};
 use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
 
 /// The empty pvRequest pvxs sends by default for a parameterless RPC
@@ -381,6 +383,7 @@ impl PvaClientBuilder {
             inner: Arc::new(ClientInner {
                 pool,
                 channels: RwLock::new(HashMap::new()),
+                put_lines: Arc::default(),
                 ignore_guids,
                 search: Mutex::new(Some(search)),
                 threads: Mutex::new(Some(threads)),
@@ -485,6 +488,8 @@ struct ClientInner {
     config: PvaClientBuilder,
     pool: Arc<ConnectionPool>,
     channels: RwLock<HashMap<String, CacheEntry>>,
+    /// Never locked around `channels`, as a channel's end locks it.
+    put_lines: Arc<PutLines>,
     /// None once closed.
     search: Mutex<Option<Arc<SharedSearch>>>,
     /// None once closed.
@@ -871,11 +876,48 @@ impl PvaClient {
         Some(entry.chan.clone())
     }
 
-    async fn channel_with_forced(
+    /// The one-call put `op`: in the future of a put, as its place among the
+    /// puts to `pv_name` is taken in this call, before anything is awaited.
+    fn put(
         &self,
         pv_name: &str,
-        forced: Option<SocketAddr>,
-    ) -> PvaResult<Arc<Channel>> {
+        op: impl OneShotOp<Out = ()>,
+    ) -> impl Future<Output = PvaResult<()>> {
+        let (ch, place) = self.take_place(pv_name, Taken::AtFirstPoll);
+        self.put_in(pv_name, ch, place, op)
+    }
+
+    /// A place among the puts to `pv_name`, and its channel if there is one.
+    fn take_place(&self, pv_name: &str, taken: Taken) -> (Option<Arc<Channel>>, PutPlace) {
+        let ch = self.cached_channel(pv_name);
+        let take = |line| PutPlace::take(line, self.inner.config.timeout, taken);
+        let place = match &ch {
+            Some(ch) => take(&ch.put_line),
+            None => take(&self.inner.put_lines.of(pv_name)),
+        };
+        (ch, place)
+    }
+
+    async fn put_in(
+        &self,
+        pv_name: &str,
+        ch: Option<Arc<Channel>>,
+        place: PutPlace,
+        op: impl OneShotOp<Out = ()>,
+    ) -> PvaResult<()> {
+        let ch = match ch {
+            Some(ch) => {
+                self.may_use_channel(pv_name)?;
+                ch
+            }
+            None => self.channel(pv_name).await?,
+        };
+        run_in_place(&ch, self.inner.config.timeout, op, &place).await
+    }
+
+    /// The gate of every channel this client hands out, new or not, and the
+    /// reactor a new one is built on.
+    fn may_use_channel(&self, pv_name: &str) -> PvaResult<Reactor> {
         // pvxs adab53e (2025-10): reject empty PV names at the
         // builder boundary instead of letting them flow through
         // SEARCH and surface as a confusing late-stage timeout.
@@ -898,10 +940,17 @@ impl PvaClient {
         // plain `fn` that may run before any executor exists, so the client
         // cannot hold the capability; every channel is built from here,
         // inside `async`, and carries it from then on.
-        let reactor = self.inner.pool.bind(
-            epics_base_rs::runtime::task::Reactor::current()
-                .expect("channel construction is awaited on the client's executor"),
-        )?;
+        self.inner.pool.bind(
+            Reactor::current().expect("channel construction is awaited on the client's executor"),
+        )
+    }
+
+    async fn channel_with_forced(
+        &self,
+        pv_name: &str,
+        forced: Option<SocketAddr>,
+    ) -> PvaResult<Arc<Channel>> {
+        let reactor = self.may_use_channel(pv_name)?;
         // Forced-server channels skip the cache entirely — pinning is a
         // per-call request, not a global property of the PV name.
         if forced.is_none() {
@@ -924,6 +973,10 @@ impl PvaClient {
                 .expect("a client with no server_addr searches");
             Resolver::Search(search)
         };
+        let put_line = match forced {
+            Some(_) => Arc::default(),
+            None => self.inner.put_lines.of(pv_name),
+        };
         let ch = Arc::new(Channel::with_login(
             reactor.clone(),
             pv_name.to_string(),
@@ -931,6 +984,7 @@ impl PvaClient {
             self.inner.config.tcp_timeout,
             self.inner.pool.clone(),
             resolver,
+            put_line,
         ));
 
         if forced.is_some() {
@@ -1112,9 +1166,8 @@ impl PvaClient {
         pv_name: &str,
         value: &T,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        let pv_field = value.to_pv_field();
-        crate::client_native::ops_v2::op_put_value(&ch, &pv_field, self.inner.config.timeout).await
+        self.put(pv_name, ops_v2::value_put(&value.to_pv_field()))
+            .await
     }
 
     /// Like [`Self::pvput`] but takes a pre-built [`PvField`]. Skips
@@ -1128,8 +1181,7 @@ impl PvaClient {
         pv_name: &str,
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value(&ch, value, self.inner.config.timeout).await
+        self.put(pv_name, ops_v2::value_put(value)).await
     }
 
     /// Typed `pvmonitor` — every wire event is decoded into `T`
@@ -1205,6 +1257,8 @@ impl PvaClient {
     }
 
     /// Start a PUT and return a [`PvaOperation`](crate::client_native::PvaOperation) handle.
+    ///
+    /// It sends its value in the order of the calls, as [`Self::pvput`] says.
     pub fn start_put(
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
@@ -1214,8 +1268,10 @@ impl PvaClient {
         let client = self.clone();
         let name = pv_name.to_string();
         let val = value_str.to_string();
+        let (ch, place) = self.take_place(pv_name, Taken::InCall);
         crate::client_native::operation::PvaOperation::spawn(reactor, async move {
-            client.pvput(&name, &val).await
+            let op = ops_v2::plain_put(&val, None);
+            client.put_in(&name, ch, place, op).await
         })
     }
 
@@ -1484,9 +1540,18 @@ impl PvaClient {
     /// A one-call PUT. Like the others (`pvput_*`) it sends its value at most
     /// once: a channel lost before that is waited for again, one lost after it
     /// is [`PvaError::Disconnected`], the put executed or not.
+    ///
+    /// The one-call puts of one task to one PV (`join!`, `join_all`) send their
+    /// values in the order they were first polled in, and those of
+    /// [`Self::start_put`] in the order of the calls, from any thread. Tasks
+    /// spawned back to back start in no set order, so their puts and calls have
+    /// none either. A put that is ready to be sent waits for an earlier one for
+    /// 1 s, or for half of its time left if that is less, and once more so if the
+    /// earlier one is then ready too and waits for a still earlier one. Then it
+    /// goes ahead, and once it is sent the earlier one fails and sends nothing,
+    /// whichever fields the two write.
     pub async fn pvput(&self, pv_name: &str, value_str: &str) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        op_put(&ch, value_str, self.inner.config.timeout).await
+        self.put(pv_name, ops_v2::plain_put(value_str, None)).await
     }
 
     /// PUT the legacy pvAccessCPP positional bare-token form
@@ -1503,14 +1568,9 @@ impl PvaClient {
         tokens: &[String],
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_tokens(
-            &ch,
-            tokens,
-            request.map(|r| r as _),
-            self.inner.config.timeout,
-        )
-        .await
+        let tokens: Vec<&[u8]> = tokens.iter().map(String::as_bytes).collect();
+        let op = ops_v2::tokens_put(&tokens, request.map(|r| r as _));
+        self.put(pv_name, op).await
     }
 
     /// PUT the raw `pvput` CLI value tokens, deferring every
@@ -1530,14 +1590,8 @@ impl PvaClient {
         tokens: &[String],
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_args(
-            &ch,
-            tokens,
-            request.map(|r| r as _),
-            self.inner.config.timeout,
-        )
-        .await
+        let op = ops_v2::args_put(tokens, request.map(|r| r as _));
+        self.put(pv_name, op).await
     }
 
     /// [`pvput_args`](Self::pvput_args) of tokens as the shell gave them,
@@ -1549,14 +1603,8 @@ impl PvaClient {
         tokens: &[impl AsRef<[u8]>],
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_args_bytes(
-            &ch,
-            tokens,
-            request.map(|r| r as _),
-            self.inner.config.timeout,
-        )
-        .await
+        let op = ops_v2::args_put(tokens, request.map(|r| r as _));
+        self.put(pv_name, op).await
     }
 
     /// Value-only read-modify-write — fetch the channel's `.value`
@@ -1583,18 +1631,15 @@ impl PvaClient {
     where
         F: Fn(&mut crate::pvdata::PvField) -> Result<(), String>,
     {
-        let ch = self.channel(pv_name).await?;
         // The readback rides the put's own op (`GetOPut`), under the same
         // `field(value)` request the DATA phase writes through, so the
         // closure sees exactly what round-trips. `build` is `Fn` because a
         // put lost to a reconnect is rebuilt against the new channel's
         // prototype and readback (pvxs `GPROp::disconnected`).
-        crate::client_native::ops_v2::op_put_inner_build(
-            &ch,
+        let op = ops_v2::built_put(
             None,
-            self.inner.config.timeout,
             |_| true,
-            |intro, previous| {
+            |intro: &FieldDesc, previous: Option<&PvField>| {
                 let mut value = match previous {
                     Some(p) => p.clone(),
                     None => crate::pvdata::encode::default_value_for(intro),
@@ -1607,8 +1652,8 @@ impl PvaClient {
                 }
                 Ok((value, changed))
             },
-        )
-        .await
+        );
+        self.put(pv_name, op).await
     }
 
     /// PUT a single dotted-path field of the channel's structure.
@@ -1631,14 +1676,8 @@ impl PvaClient {
         field_path: &str,
         value_str: &str,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_field(
-            &ch,
-            field_path,
-            value_str,
-            self.inner.config.timeout,
-        )
-        .await
+        self.put(pv_name, ops_v2::field_put(field_path, value_str))
+            .await
     }
 
     /// `pvput` with a custom pvRequest. The most common use is
@@ -1651,8 +1690,7 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
         value_str: &str,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_raw(&ch, request, value_str, self.inner.config.timeout)
+        self.put(pv_name, ops_v2::plain_put(value_str, Some(request)))
             .await
     }
 
@@ -1667,8 +1705,7 @@ impl PvaClient {
         pv_name: &str,
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_empty(&ch, request, self.inner.config.timeout).await
+        self.put(pv_name, ops_v2::empty_put(request)).await
     }
 
     /// PUT a dotted-path sub-field using a custom pvRequest. Combines
@@ -1684,15 +1721,8 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
         value_str: &str,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_field_with_request(
-            &ch,
-            field_path,
-            request,
-            value_str,
-            self.inner.config.timeout,
-        )
-        .await
+        let op = ops_v2::field_put_with_request(field_path, request, value_str);
+        self.put(pv_name, op).await
     }
 
     /// PUT multiple `field=value` assignments as one prototype-based
@@ -1707,14 +1737,9 @@ impl PvaClient {
         assignments: &[(String, String)],
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_fields(
-            &ch,
-            assignments,
-            request.map(|r| r as _),
-            self.inner.config.timeout,
-        )
-        .await
+        let typed = ops_v2::text_leaves(assignments);
+        let op = ops_v2::fields_put(&typed, request.map(|r| r as _))?;
+        self.put(pv_name, op).await
     }
 
     /// Typed multi-field PUT: assign each `(path, PutLeaf)` into the PUT
@@ -1735,14 +1760,8 @@ impl PvaClient {
         assignments: &[(String, crate::client_native::ops_v2::PutLeaf)],
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_fields_typed(
-            &ch,
-            assignments,
-            request.map(|r| r as _),
-            self.inner.config.timeout,
-        )
-        .await
+        let op = ops_v2::fields_put(assignments, request.map(|r| r as _))?;
+        self.put(pv_name, op).await
     }
 
     /// Open a two-phase PUT: INIT (with `request`, or every field when
@@ -1752,6 +1771,9 @@ impl PvaClient {
     /// [`PutOp::commit`]s it, or drops the op to destroy it. pvxs
     /// `PutBuilder::fetchPresent` + `build` parity for a caller whose
     /// builder cannot run inside the library.
+    ///
+    /// The value goes out at the commit, in no order with other puts:
+    /// [`Self::pvput_build`] builds it in the order [`Self::pvput`] has.
     pub async fn pvput_begin(
         &self,
         pv_name: &str,
@@ -1854,14 +1876,8 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_raw(
-            &ch,
-            request,
-            value,
-            self.inner.config.timeout,
-        )
-        .await
+        self.put(pv_name, ops_v2::value_put_with_request(request, value))
+            .await
     }
 
     /// Like [`Self::pvput_pv_field_with_request`] but takes the PUT INIT
@@ -1878,14 +1894,8 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_raw(
-            &ch,
-            pv_request,
-            value,
-            self.inner.config.timeout,
-        )
-        .await
+        self.put(pv_name, ops_v2::value_put_with_request(pv_request, value))
+            .await
     }
 
     /// PUT a pre-built [`PvField`] into a single dotted-path sub-field
@@ -1908,15 +1918,8 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_value_field_with_request(
-            &ch,
-            field_path,
-            request,
-            value,
-            self.inner.config.timeout,
-        )
-        .await
+        let op = ops_v2::value_field_put(field_path, request, value);
+        self.put(pv_name, op).await
     }
 
     #[deprecated(

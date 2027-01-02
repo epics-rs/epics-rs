@@ -48,16 +48,16 @@ use std::borrow::Cow;
 #[cfg(tokio_backend)]
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-#[cfg(tokio_backend)]
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use epics_base_rs::error::{CaError, CaOp, CaResult, DbStatus};
+#[cfg(tokio_backend)]
+use epics_base_rs::runtime::sync::Notify;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::runtime::task::TaskHandle;
 #[cfg(tokio_backend)]
-use epics_base_rs::runtime::task::deadline_from_now;
+use epics_base_rs::runtime::task::{Instant, Reactor, deadline_from_now, sleep_until, timeout_at};
 use epics_base_rs::server::database::PvDatabase;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::database::filters::parse_channel_name;
@@ -66,7 +66,9 @@ use epics_base_rs::server::pv::{
     WriteHook,
 };
 #[cfg(tokio_backend)]
-use epics_base_rs::server::pv::{PvSubscription, ReadDone, ReadForward, ReadLine};
+use epics_base_rs::server::pv::{
+    Attach, AttachHook, PvSubscription, ReadDone, ReadForward, ReadLine,
+};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
 use epics_base_rs::server::snapshot::{DbrClass, EnumInfo, Snapshot};
@@ -74,11 +76,11 @@ use epics_base_rs::types::{
     DBR_PUT_ACKS, DBR_PUT_ACKT, DBR_STRING, DbFieldType, EpicsValue, PvString, RecordName,
     native_type_for_dbr,
 };
-use epics_ca_rs::client::{
-    AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle, ReqCount,
-};
 #[cfg(tokio_backend)]
-use epics_ca_rs::client::{Arrival, DbrType, RawGet, channel_name_is_creatable};
+use epics_ca_rs::client::in_order::{self, Subscription};
+use epics_ca_rs::client::{AccessRights, CaChannel, CaClient, ConnectionEvent, ReqCount};
+#[cfg(tokio_backend)]
+use epics_ca_rs::client::{Arrival, DbrType, EnumReadback, RawGet, channel_name_is_creatable};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
@@ -90,10 +92,14 @@ use crate::error::{BridgeError, BridgeResult};
 use crate::match_lane::MatchLane;
 
 use super::access::{AccessConfig, AccessSlot, Configuration, WritePermit};
-use super::cache::{Attachments, CacheTimeouts, GwPvEntry, Open, PvCache, UpstreamState};
+use super::cache::{
+    Attachments, CacheTimeouts, EventData, GwPvEntry, Open, PvCache, UpstreamState,
+};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{AsGroup, PolicyHost, PvList, PvListMatch};
 use super::server::CacheMode;
+#[cfg(tokio_backend)]
+use super::station::{self, Core as _, Line, Station};
 use super::stats::Stats;
 
 /// Build a zero-initialised [`EpicsValue`] of the upstream channel's
@@ -318,16 +324,6 @@ fn same_event(a: &Snapshot, b: &Snapshot) -> bool {
     same_reading(a, b) && same_alarm(a, b)
 }
 
-/// C `propMonitor()`: of the control type, so an event carries the metadata
-/// (gatePv.cc:839-880).
-#[cfg(tokio_backend)]
-async fn property_monitor(channel: &CaChannel) -> CaResult<MonitorHandle> {
-    let ctrl = DbrType::new(channel.native_field_type()?.ctrl_dbr_type())?;
-    channel
-        .subscribe_with_mask_dbr_type(DBE_PROPERTY, ctrl, 0)
-        .await
-}
-
 /// The `.pvlist` access-security identity (group + level) resolved for
 /// one shadow PV. Held in its [`PvAclCell`] so it
 /// is *mutable per-shadow-PV gateway metadata* rather than a value
@@ -420,60 +416,66 @@ struct UpstreamSubscription {
     attachments: Arc<Attachments>,
 }
 
-/// Test seam: while held, a monitor's events wait unread in its queue.
-#[cfg(test)]
-type Hold = Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>;
-#[cfg(not(test))]
-type Hold = ();
-
-#[cfg(test)]
-fn held(hold: &Hold) -> bool {
-    hold.is_some()
-}
-
-#[cfg(not(test))]
-fn held(_: &Hold) -> bool {
-    false
-}
-
-/// Ready when a held monitor is released, or its releaser dropped.
+/// Test seam: while held, what a monitor brings waits before its PV.
 #[cfg(all(test, tokio_backend))]
-fn poll_released(hold: &mut Hold, due: &mut Due, wait: Wait) -> Poll<()> {
-    match hold {
-        Some(release) => due.poll(wait, false, |cx| {
-            std::future::Future::poll(std::pin::Pin::new(release), cx).map(drop)
-        }),
-        None => Poll::Pending,
+#[derive(Clone, Default)]
+struct Hold(Arc<parking_lot::Mutex<Option<Passes>>>);
+
+#[cfg(all(test, tokio_backend))]
+impl Hold {
+    /// Held until `release` is sent to, or its sender dropped.
+    fn until(
+        release: Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>,
+        reactor: &Reactor,
+    ) -> Self {
+        let held = Arc::new(parking_lot::Mutex::new(release.is_some().then(Passes::new)));
+        if let Some(release) = release {
+            let held = held.clone();
+            reactor.spawn(async move {
+                let _ = release.await;
+                let mut held = held.lock();
+                for pass in held.take().into_iter().flatten() {
+                    pass();
+                }
+            });
+        }
+        Self(held)
+    }
+
+    fn pass(&self, station: &Weak<Station<PvCore>>, told: Told) {
+        let mut held = self.0.lock();
+        if let Some(held) = &mut *held {
+            let station = station.clone();
+            held.push(Box::new(move || deliver(&station, told)));
+        } else {
+            drop(held);
+            deliver(station, told);
+        }
     }
 }
 
+#[cfg(all(test, tokio_backend))]
+type Passes = Vec<Box<dyn FnOnce() + Send>>;
+
+#[cfg(all(test, tokio_backend))]
+type ReleaseGate = parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>;
+
 #[cfg(all(not(test), tokio_backend))]
-fn poll_released(_: &mut Hold, _: &mut Due, _: Wait) -> Poll<()> {
-    Poll::Pending
-}
+#[derive(Clone, Default)]
+struct Hold(());
 
-/// Test seam: an event a monitor reads at once, every time — a queue that is
-/// never empty.
-#[cfg(test)]
-type Flood = Option<Snapshot>;
-#[cfg(not(test))]
-type Flood = ();
-
-#[cfg(test)]
-fn flood_event(flood: &Flood) -> Option<&Snapshot> {
-    flood.as_ref()
-}
-
-#[cfg(not(test))]
-fn flood_event(_: &Flood) -> Option<&Snapshot> {
-    None
+#[cfg(all(not(test), tokio_backend))]
+impl Hold {
+    fn pass(&self, station: &Weak<Station<PvCore>>, told: Told) {
+        deliver(station, told);
+    }
 }
 
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// How long a PV waits for the event an IOC sends of itself before it asks
-/// for one ([`PvTask::ask`]).
+/// for one ([`PvCore::ask`]).
 #[cfg(tokio_backend)]
 const QUIET: Duration = Duration::from_millis(50);
 
@@ -483,335 +485,128 @@ const QUIET: Duration = Duration::from_millis(50);
 #[cfg(tokio_backend)]
 pub(super) const ENDS_BOUND: Duration = Duration::from_secs(2);
 
-/// One upstream monitor of a PV, the value or the property one, with the
-/// exponential re-subscribe backoff that C leaves to the CA library.
+/// What a PV knows of one of its upstream monitors, which [`Monitors`] opens
+/// and closes, with the exponential re-subscribe backoff that C leaves to the
+/// CA library.
 #[cfg(tokio_backend)]
 struct Follower {
-    /// Armed while the PV lives: always cached; no-cache while a
-    /// downstream monitor holds it open.
-    wanted: bool,
-    /// Given up — the CA coordinator is gone or the cache entry was
-    /// evicted — until it is wanted anew.
-    stopped: bool,
-    /// The subscription of the current life; `None` while dead.
-    monitor: Option<Listening>,
+    following: Following,
     backoff: Duration,
-    retry_at: Option<epics_base_rs::runtime::task::Instant>,
-    hold: Hold,
-    flood: Flood,
+}
+
+#[cfg(tokio_backend)]
+enum Following {
+    Off,
+    /// To be opened at the time, in the place of the one of this number if it
+    /// has one.
+    Due(Instant, Option<u64>),
+    /// Its time came, and the task has it opened.
+    Opening,
+    Open(Listening),
+}
+
+#[cfg(tokio_backend)]
+struct Listening {
+    /// By which its events are known.
+    id: u64,
+    stand: Stand,
+    /// When it is opened anew, unless its first event has come by then.
+    renew: Option<Instant>,
 }
 
 #[cfg(tokio_backend)]
 impl Follower {
-    fn new(wanted: bool, monitor: Option<MonitorHandle>, hold: Hold) -> Self {
+    fn new() -> Self {
         Self {
-            wanted,
-            monitor: monitor.map(listen),
-            hold,
-            ..Self::unwanted()
-        }
-    }
-
-    fn unwanted() -> Self {
-        Self {
-            wanted: false,
-            stopped: false,
-            monitor: None,
+            following: Following::Off,
             backoff: MIN_BACKOFF,
-            retry_at: None,
-            hold: Hold::default(),
-            flood: Flood::default(),
         }
     }
 
-    /// Whether its monitor's next event is to be read.
-    fn reading(&self) -> bool {
-        (self.monitor.is_some() || flood_event(&self.flood).is_some()) && !held(&self.hold)
+    fn listening(&mut self) -> Option<&mut Listening> {
+        match &mut self.following {
+            Following::Open(listening) => Some(listening),
+            _ => None,
+        }
     }
 
-    /// Re-subscribe after the backoff, which then doubles.
-    fn back_off(&mut self) {
-        self.retry_at = Some(epics_base_rs::runtime::task::deadline_from_now(
-            self.backoff,
-        ));
-        self.backoff = std::cmp::min(self.backoff * 2, MAX_BACKOFF);
+    fn is_open(&self) -> bool {
+        matches!(self.following, Following::Open(_))
     }
 
-    /// No-cache release: nothing of the monitor outlives it.
+    fn wanted(&self) -> bool {
+        !matches!(self.following, Following::Off)
+    }
+
+    fn opened(&mut self, id: u64) {
+        self.following = Following::Open(Listening {
+            id,
+            stand: Stand::New,
+            renew: None,
+        });
+    }
+
     fn release(&mut self) {
-        self.wanted = false;
-        self.stopped = false;
-        self.end_life();
+        *self = Self::new();
     }
 
-    /// The life it follows is over: its subscription goes, and so does the
-    /// backoff of that life's failures, so the next life subscribes at once.
-    fn end_life(&mut self) {
-        self.monitor = None;
-        self.backoff = MIN_BACKOFF;
-        self.retry_at = None;
+    /// When it is to be tried again, later each time.
+    fn later(&mut self) -> Instant {
+        let at = deadline_from_now(self.backoff);
+        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        at
     }
 
-    /// The turn of the monitor's next delivery, taken off its queue when due
-    /// unless one was.
-    fn peek(&mut self, due: &mut Due, wait: Wait) -> Option<Turn> {
-        if !self.reading() {
+    fn back_off(&mut self) {
+        let of = self.listening().map(|its| its.id);
+        self.following = Following::Due(self.later(), of);
+    }
+
+    /// Open it anew after the backoff, unless its first event comes by then.
+    fn renew_later(&mut self) {
+        if self.is_open() {
+            let renew = self.later();
+            if let Some(listening) = self.listening() {
+                listening.renew = Some(renew);
+            }
+        }
+    }
+
+    fn next_time(&self) -> Option<Instant> {
+        match &self.following {
+            Following::Due(at, _) => Some(*at),
+            Following::Open(listening) => listening.renew,
+            Following::Off | Following::Opening => None,
+        }
+    }
+
+    /// Whether it is to be opened `now`, and in the place of which one.
+    fn due(&mut self, now: Instant) -> Option<Option<u64>> {
+        if self.next_time().is_none_or(|at| at > now) {
             return None;
         }
-        if flood_event(&self.flood).is_some() {
-            return Some(Turn::Flood);
+        if let Some(listening) = self.listening() {
+            listening.renew = None;
+            return listening.stand.is_first().then_some(Some(listening.id));
         }
-        let listening = self.monitor.as_mut()?;
-        if listening.taken.is_none() {
-            let Poll::Ready((monitor, event)) = listening.next.poll(due, wait) else {
-                return None;
-            };
-            listening.next.set(next_of(monitor));
-            listening.taken = Some(match event {
-                Some((arrival, event)) => (Turn::At(arrival), Some(event)),
-                None => (Turn::End, None),
-            });
+        match std::mem::replace(&mut self.following, Following::Opening) {
+            Following::Due(_, of) => Some(of),
+            _ => None,
         }
-        listening.taken.as_ref().map(|(turn, _)| *turn)
     }
 
-    /// Whether the delivery [`Self::peek`] took is the monitor's first value
-    /// or ahead of it.
-    fn took_first(&self) -> bool {
-        let listening = self.monitor.as_ref().filter(|m| m.taken.is_some());
-        listening.is_some_and(|m| !matches!(m.stand, Stand::With))
-    }
-
-    /// The delivery [`Self::peek`] took, and whether it is a first one
-    /// ([`Stand::is_first`]).
-    fn next(&mut self) -> Option<(Option<CaResult<Snapshot>>, bool)> {
-        if let Some(event) = flood_event(&self.flood) {
-            return Some((Some(Ok(event.clone())), false));
-        }
-        let listening = self.monitor.as_mut()?;
+    /// Whether `event` is its first one since it was opened or outdated.
+    fn heard(&mut self, event: &Snapshot) -> bool {
+        let Some(listening) = self.listening() else {
+            return false;
+        };
         let first = listening.stand.is_first();
-        if let Some((_, Some(Ok(event)))) = &listening.taken {
-            listening.stand = match listening.stand {
-                Stand::Outdated => Stand::behind(event.clone(), false),
-                _ => Stand::With,
-            };
-        }
-        let (_, event) = listening.taken.take()?;
-        Some((event, first))
+        listening.stand = match listening.stand {
+            Stand::Outdated => Stand::behind(event.clone(), false),
+            _ => Stand::With,
+        };
+        first
     }
-
-    /// Pass over the delivery [`Self::peek`] took, from before an outage. It is
-    /// the newest known while the monitor brought nothing since.
-    fn drop_taken(&mut self) -> Option<Snapshot> {
-        let listening = self.monitor.as_mut()?;
-        let (_, event) = listening.taken.take()?;
-        event?
-            .ok()
-            .filter(|_| matches!(listening.stand, Stand::Outdated))
-    }
-}
-
-/// What a [`PvTask`] waits on, each with its own wake bit.
-#[cfg(tokio_backend)]
-#[derive(Clone, Copy)]
-enum Wait {
-    Connection,
-    Value,
-    Property,
-    Log,
-    Retry,
-    Wants,
-    Precision,
-    ConnectRead,
-    ValueHold,
-    PropertyHold,
-    Read,
-    Question,
-}
-
-#[cfg(tokio_backend)]
-impl Wait {
-    const ALL: [Self; 12] = [
-        Self::Connection,
-        Self::Value,
-        Self::Property,
-        Self::Log,
-        Self::Retry,
-        Self::Wants,
-        Self::Precision,
-        Self::ConnectRead,
-        Self::ValueHold,
-        Self::PropertyHold,
-        Self::Read,
-        Self::Question,
-    ];
-
-    fn bit(self) -> u16 {
-        1 << self as u16
-    }
-
-    /// The waker it is polled with. The monitors and the reads each have
-    /// their own; the rest share one, as an event on any of them is rare.
-    fn waker(self) -> usize {
-        match self {
-            Self::Value => 0,
-            Self::Property => 1,
-            Self::Log => 2,
-            Self::Read => 3,
-            _ => 4,
-        }
-    }
-}
-
-/// The waits that woke a [`PvTask`] since its last pass.
-#[cfg(tokio_backend)]
-#[derive(Default)]
-struct Wakes {
-    task: epics_base_rs::runtime::sync::AtomicWaker,
-    woken: std::sync::atomic::AtomicU16,
-}
-
-/// Marks due every wait polled with it.
-#[cfg(tokio_backend)]
-struct WaitWaker {
-    wakes: Arc<Wakes>,
-    bits: u16,
-}
-
-#[cfg(tokio_backend)]
-impl std::task::Wake for WaitWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.wakes
-            .woken
-            .fetch_or(self.bits, std::sync::atomic::Ordering::Release);
-        self.wakes.task.wake();
-    }
-}
-
-/// A [`PvTask`]'s waits, each polled with its own waker and only when due:
-/// woken since its last poll, or never polled. An event on one monitor so
-/// polls that monitor alone, not the connection events and the other
-/// monitors, whose every poll takes a lock.
-#[cfg(tokio_backend)]
-struct Due {
-    wakes: Arc<Wakes>,
-    wakers: [std::task::Waker; 5],
-    due: u16,
-}
-
-#[cfg(tokio_backend)]
-impl Due {
-    fn new() -> Self {
-        let wakes = Arc::new(Wakes::default());
-        Self {
-            wakers: std::array::from_fn(|waker| {
-                let bits = Wait::ALL
-                    .into_iter()
-                    .filter(|wait| wait.waker() == waker)
-                    .fold(0, |bits, wait| bits | wait.bit());
-                Arc::new(WaitWaker {
-                    wakes: wakes.clone(),
-                    bits,
-                })
-                .into()
-            }),
-            wakes,
-            due: u16::MAX,
-        }
-    }
-
-    /// Start a pass: any wait wakes the task from here on, and those woken
-    /// so far are due.
-    fn begin(&mut self, cx: &Context<'_>) {
-        self.wakes.task.register(cx.waker());
-        self.look(false);
-    }
-
-    /// Whether a wait was woken since the last look, or `all` are to be
-    /// polled; it is due then.
-    fn look(&mut self, all: bool) -> bool {
-        let woken = self
-            .wakes
-            .woken
-            .swap(0, std::sync::atomic::Ordering::Acquire);
-        let due = if all { u16::MAX } else { woken };
-        self.due |= due;
-        due != 0
-    }
-
-    fn waker(&self, wait: Wait) -> std::task::Waker {
-        self.wakers[wait.waker()].clone()
-    }
-
-    fn poll<T>(
-        &mut self,
-        wait: Wait,
-        fresh: bool,
-        poll: impl FnOnce(&mut Context<'_>) -> Poll<T>,
-    ) -> Poll<T> {
-        if !fresh && self.due & wait.bit() == 0 {
-            return Poll::Pending;
-        }
-        self.due &= !wait.bit();
-        poll(&mut Context::from_waker(&self.wakers[wait.waker()]))
-    }
-}
-
-/// A wait that owns what it waits on, so it stays armed from one pass of its
-/// [`PvTask`] to the next.
-#[cfg(tokio_backend)]
-struct Armed<T> {
-    future: tokio_util::sync::ReusableBoxFuture<'static, T>,
-    polled: bool,
-}
-
-#[cfg(tokio_backend)]
-impl<T> Armed<T> {
-    fn new(future: impl std::future::Future<Output = T> + Send + 'static) -> Self {
-        Self {
-            future: tokio_util::sync::ReusableBoxFuture::new(future),
-            polled: false,
-        }
-    }
-
-    fn set(&mut self, future: impl std::future::Future<Output = T> + Send + 'static) {
-        self.future.set(future);
-        self.polled = false;
-    }
-
-    fn poll(&mut self, due: &mut Due, wait: Wait) -> Poll<T> {
-        let fresh = !std::mem::replace(&mut self.polled, true);
-        due.poll(wait, fresh, |cx| self.future.poll(cx))
-    }
-}
-
-/// Where a delivery stands among those of its channel's monitors and the
-/// answers of its reads.
-#[cfg(tokio_backend)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Turn {
-    /// It ends its subscription, and waits for no other.
-    End,
-    At(Arrival),
-    /// A [`Flood`]'s: each arrives after every one there is.
-    Flood,
-}
-
-/// A monitor's delivery: its turn and the event.
-#[cfg(tokio_backend)]
-type Delivery = (Turn, Option<CaResult<Snapshot>>);
-
-/// A monitor's subscription: its next delivery awaited, and the one taken
-/// off its queue that waits for the other monitors' earlier arrivals.
-#[cfg(tokio_backend)]
-struct Listening {
-    next: Armed<(MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>)>,
-    taken: Option<Delivery>,
-    stand: Stand,
 }
 
 /// Where a monitor stands to what the shadow PV has told.
@@ -841,35 +636,16 @@ impl Stand {
     }
 }
 
-#[cfg(tokio_backend)]
-fn listen(monitor: MonitorHandle) -> Listening {
-    Listening {
-        next: Armed::new(next_of(monitor)),
-        taken: None,
-        stand: Stand::New,
-    }
-}
-
-#[cfg(tokio_backend)]
-async fn next_of(
-    mut monitor: MonitorHandle,
-) -> (MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>) {
-    let event = monitor.recv_arrival().await;
-    (monitor, event)
-}
-
-/// What upstream answered a client's read, where it stands among the
-/// monitors' deliveries, and whom to answer.
+/// What upstream answered a client's read, and whom to answer.
 #[cfg(tokio_backend)]
 struct ReadAnswer {
-    arrival: Arrival,
+    /// Its number in the PV's order ([`Station::beside`]).
+    number: u64,
     reply: CaResult<RawGet>,
     done: ReadDone,
 }
 
-/// What upstream answered and the [`PvTask`] has yet to take. No answer may
-/// look absent here, or a later event overtakes it: a tokio channel looks
-/// empty once its reader's budget is spent, or behind a send not yet over.
+/// What upstream answered and the PV has yet to take.
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Answers {
@@ -879,8 +655,7 @@ struct Answers {
     next: u64,
     /// The place of the last one, if only the PV asks for it.
     unasked: Option<u64>,
-    task: Option<std::task::Waker>,
-    /// The task is gone: an answer is dropped, which answers its read.
+    /// The PV is gone: an answer is dropped, which answers its read.
     closed: bool,
 }
 
@@ -902,37 +677,42 @@ impl AnswerLine {
         self.cached && answer.reply.is_ok()
     }
 
-    /// What puts a read's answer in the line.
+    /// What puts a read's answer in the line, for the PV of `station`. A read
+    /// whose PV is gone is answered as `done` drops.
     fn enter(
         self: Arc<Self>,
+        station: Weak<Station<PvCore>>,
         done: ReadDone,
     ) -> impl FnOnce(Arrival, CaResult<RawGet>) + Send + 'static {
-        move |arrival, reply| {
-            let answer = ReadAnswer {
-                arrival,
-                reply,
-                done,
-            };
-            let mut answers = self.answers.lock();
-            let place = answers.next;
-            let asked = answer.done.waits_in(&self, place);
-            if answers.closed || !(asked || self.keeps(&answer)) {
-                // The read is answered as this drops, off the lock.
-                drop(answers);
-                return drop(answer);
-            }
-            let unasked = (!asked).then_some(place);
-            let older = std::mem::replace(&mut answers.unasked, unasked)
-                .and_then(|older| answers.waiting.remove(&older));
-            answers.next += 1;
-            answers.waiting.insert(place, answer);
-            let task = answers.task.take();
-            drop(answers);
-            drop(older);
-            if let Some(task) = task {
-                task.wake();
+        move |_, reply| {
+            if let Some(station) = station.upgrade() {
+                station.beside(|number| {
+                    self.put(ReadAnswer {
+                        number,
+                        reply,
+                        done,
+                    })
+                });
             }
         }
+    }
+
+    fn put(self: &Arc<Self>, answer: ReadAnswer) {
+        let mut answers = self.answers.lock();
+        let place = answers.next;
+        let asked = answer.done.waits_in(self, place);
+        if answers.closed || !(asked || self.keeps(&answer)) {
+            // The read is answered as this drops, off the lock.
+            drop(answers);
+            return drop(answer);
+        }
+        let unasked = (!asked).then_some(place);
+        let older = std::mem::replace(&mut answers.unasked, unasked)
+            .and_then(|older| answers.waiting.remove(&older));
+        answers.next += 1;
+        answers.waiting.insert(place, answer);
+        drop(answers);
+        drop(older);
     }
 }
 
@@ -964,14 +744,18 @@ impl Reads {
     /// get, a [`ReqCount::Autosize`] one of the [`read_type`] that brings all
     /// the answer shows, where C forwards it too (gateVc.cc:1361-1369). A
     /// `cached` PV's brings what its value monitor does, to be stored.
-    fn through(channel: Arc<CaChannel>, cached: bool) -> (ReadForward, Self) {
+    fn through(
+        channel: Arc<CaChannel>,
+        cached: bool,
+        station: Weak<Station<PvCore>>,
+    ) -> (ReadForward, Self) {
         let reads = Self(Arc::new(AnswerLine {
             cached,
             answers: Default::default(),
         }));
         let line = reads.0.clone();
         let forward: ReadForward = Arc::new(move |dbr_type, done| {
-            let (channel, line) = (channel.clone(), line.clone());
+            let (channel, line, station) = (channel.clone(), line.clone(), station.clone());
             Box::pin(async move {
                 let native = match channel.native_field_type() {
                     Ok(native) => native,
@@ -983,117 +767,30 @@ impl Reads {
                     read_type(dbr_type, &native, || channel_elements(&channel))
                 };
                 channel
-                    .get_arrival(asked, ReqCount::Autosize(0), line.enter(done))
+                    .get_arrival(asked, ReqCount::Autosize(0), line.enter(station, done))
                     .await
             })
         });
         (forward, reads)
     }
 
-    /// The turn and the place of the next answer, woken for or not: its
-    /// sender may have yet to wake the task.
-    fn peek(&self, due: &mut Due) -> Option<(Turn, u64)> {
+    /// The next answer of those before `number`, or of that number.
+    fn take_to(&self, number: u64) -> Option<ReadAnswer> {
         let mut answers = self.0.answers.lock();
-        if let Some((place, answer)) = answers.waiting.first_key_value() {
-            return Some((Turn::At(answer.arrival), *place));
-        }
-        if answers.task.is_none() {
-            answers.task = Some(due.waker(Wait::Read));
-        }
-        None
-    }
-
-    /// The answer at `place`, unless its asker left since.
-    fn take(&self, place: u64) -> Option<ReadAnswer> {
-        self.0.answers.lock().waiting.remove(&place)
-    }
-
-    fn take_all(&self) -> impl Iterator<Item = ReadAnswer> + use<> {
-        std::mem::take(&mut self.0.answers.lock().waiting).into_values()
-    }
-
-    /// Drop the answers that came in the life that ended, off the lock.
-    fn end_life(&self) {
-        drop(self.take_all());
+        let first = answers.waiting.first_entry()?;
+        (first.get().number <= number).then(|| first.remove())
     }
 }
 
 #[cfg(tokio_backend)]
 impl Drop for Reads {
     fn drop(&mut self) {
-        self.0.answers.lock().closed = true;
-        self.end_life();
+        let mut answers = self.0.answers.lock();
+        answers.closed = true;
+        let waiting = std::mem::take(&mut answers.waiting);
+        drop(answers);
+        drop(waiting);
     }
-}
-
-#[cfg(tokio_backend)]
-type ConnectionWait = Armed<(
-    broadcast::Receiver<ConnectionEvent>,
-    Result<ConnectionEvent, broadcast::error::RecvError>,
-)>;
-
-#[cfg(tokio_backend)]
-async fn next_connection(
-    mut events: broadcast::Receiver<ConnectionEvent>,
-) -> (
-    broadcast::Receiver<ConnectionEvent>,
-    Result<ConnectionEvent, broadcast::error::RecvError>,
-) {
-    let event = events.recv().await;
-    (events, event)
-}
-
-#[cfg(tokio_backend)]
-async fn wants_changed(wants: Arc<Attachments>) -> Arc<Attachments> {
-    wants.interest_changed().await;
-    wants
-}
-
-/// The waits of a [`PvTask`] that are not its monitors'.
-#[cfg(tokio_backend)]
-struct Waits {
-    due: Due,
-    connection: ConnectionWait,
-    /// The earliest backoff deadline, and the sleep armed for it.
-    retry: Option<(epics_base_rs::runtime::task::Instant, Armed<()>)>,
-    /// Ready at the task's start as at every change: the counts live on the
-    /// cache entry, which a task can take over with monitors already open.
-    wants: Option<Armed<Arc<Attachments>>>,
-}
-
-#[cfg(tokio_backend)]
-impl Waits {
-    fn arm_retry(&mut self, at: Option<epics_base_rs::runtime::task::Instant>) {
-        match at {
-            Some(at) if self.retry.as_ref().is_some_and(|(armed, _)| *armed == at) => {}
-            Some(at) => {
-                self.retry = Some((
-                    at,
-                    Armed::new(epics_base_rs::runtime::task::sleep_until(at)),
-                ))
-            }
-            None => self.retry = None,
-        }
-    }
-}
-
-/// What woke a [`PvTask`].
-#[cfg(tokio_backend)]
-enum Input {
-    Connection(Result<ConnectionEvent, broadcast::error::RecvError>),
-    /// A delivery, for [`Follower::next`] to give.
-    Event(Monitor),
-    /// A property event whose value is outdated.
-    Metadata(Snapshot),
-    Read(ReadAnswer),
-    Retry,
-    WantsChanged,
-    /// The answer [`ZeroPrecision::Asked`] waits for.
-    Precision(CaResult<Snapshot>),
-    /// The answer a [`ShadowLife::Pending`] waits for.
-    ConnectRead(CaResult<Snapshot>),
-    ValueReleased,
-    PropertyReleased,
 }
 
 /// What is known, in a life, of a real upstream gives precision 0: that is a
@@ -1105,11 +802,11 @@ enum ZeroPrecision {
     Unknown,
     /// Upstream was asked for the value as a `DBR_STRING`; whether a value
     /// that is a number came since.
-    Asked(Armed<CaResult<Snapshot>>, bool),
+    Asked(bool),
     /// It was no number, such as a NaN, and showed no digits: the next value
     /// that is one asks.
     NoNumber,
-    /// [`PvTask::precision_seeded`] is this life's.
+    /// [`PvCore::precision_seeded`] is this life's.
     Known,
 }
 
@@ -1137,7 +834,7 @@ enum ShadowLife {
     /// next.
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
-    Pending(u64, Arc<ProcessVariable>, Option<Armed<CaResult<Snapshot>>>),
+    Pending(u64, Arc<ProcessVariable>),
     /// No PV registered and no monitor armed.
     Dead(u64),
 }
@@ -1147,7 +844,7 @@ impl ShadowLife {
     /// The life the monitors serve, a pending one included.
     fn armed(&self) -> Option<u64> {
         match self {
-            Self::Alive(n, _) | Self::Pending(n, ..) => Some(*n),
+            Self::Alive(n, _) | Self::Pending(n, _) => Some(*n),
             Self::Registered(..) | Self::Dead(_) => None,
         }
     }
@@ -1156,7 +853,7 @@ impl ShadowLife {
     /// no longer served is dropped.
     fn shadow(&self) -> Option<&Arc<ProcessVariable>> {
         match self {
-            Self::Registered(_, pv) | Self::Alive(_, pv) | Self::Pending(_, pv, _) => {
+            Self::Registered(_, pv) | Self::Alive(_, pv) | Self::Pending(_, pv) => {
                 (!pv.is_destroyed()).then_some(pv)
             }
             Self::Dead(_) => None,
@@ -1165,7 +862,7 @@ impl ShadowLife {
 
     /// Upstream is gone and the shadow PV removed: the PV the life held.
     fn die(&mut self) -> Option<Arc<ProcessVariable>> {
-        let (Self::Registered(n, pv) | Self::Alive(n, pv) | Self::Pending(n, pv, _)) = self else {
+        let (Self::Registered(n, pv) | Self::Alive(n, pv) | Self::Pending(n, pv)) = self else {
             return None;
         };
         let (n, pv) = (*n, pv.clone());
@@ -1183,33 +880,13 @@ impl ShadowLife {
     /// The registered life's monitors may be armed.
     fn arm(&mut self) {
         if let Self::Registered(n, pv) = self {
-            *self = Self::Pending(*n, pv.clone(), None);
+            *self = Self::Pending(*n, pv.clone());
         }
-    }
-
-    /// The connect read a pending life waits for beside its events, if any.
-    fn wait_for(&mut self, read: Option<Armed<CaResult<Snapshot>>>) {
-        if let Self::Pending(_, _, waiting) = self {
-            *waiting = read;
-        }
-    }
-
-    /// The connect read's answer, which it gives once.
-    fn poll_read(&mut self, due: &mut Due) -> Poll<CaResult<Snapshot>> {
-        let Self::Pending(_, _, waiting) = self else {
-            return Poll::Pending;
-        };
-        let Some(read) = waiting else {
-            return Poll::Pending;
-        };
-        let answer = std::task::ready!(read.poll(due, Wait::ConnectRead));
-        *waiting = None;
-        Poll::Ready(answer)
     }
 
     /// The pending life readied by its first event or its connect read.
     fn revive(&mut self) {
-        if let Self::Pending(n, pv, _) = self {
+        if let Self::Pending(n, pv) = self {
             *self = Self::Alive(*n, pv.clone());
         }
     }
@@ -1628,92 +1305,333 @@ enum Monitor {
     Value,
     Property,
     Log,
-    /// [`PvTask::question`].
+    /// [`PvCore::question`].
     Question,
 }
 
 #[cfg(tokio_backend)]
 impl Monitor {
     const ALL: [Self; 4] = [Self::Value, Self::Property, Self::Log, Self::Question];
+}
 
-    fn wait(self) -> Wait {
-        match self {
-            Self::Value => Wait::Value,
-            Self::Property => Wait::Property,
-            Self::Log => Wait::Log,
-            Self::Question => Wait::Question,
-        }
-    }
+/// What came off the PV's circuit, in the order it was read there, which is
+/// libca's order of C's `connectCB`, `accessCB`, `eventCB`, `propEventCB`,
+/// `logEventCB` and `putCB`. The answers of the clients' reads stand beside it
+/// ([`Station::beside`]).
+#[cfg(tokio_backend)]
+enum Told {
+    /// Of the channel itself: never a value or an error.
+    Channel(in_order::Event),
+    /// A monitor was opened, ahead of all it brings, or closed: the one of
+    /// this number.
+    Opened(Monitor, u64),
+    Closed(Monitor, u64),
+    /// Of the monitor opened with this number.
+    Monitor(Monitor, u64, Brought),
+    /// A client is answered as this drops.
+    Put(PutEnd),
+}
 
-    /// Whether the downstream monitors `open` hold this monitor open.
-    fn wanted(self, open: &Open) -> bool {
+#[cfg(tokio_backend)]
+enum Brought {
+    Value(Box<Snapshot>),
+    /// A lost update, or no first one.
+    Error,
+    /// The subscription is over.
+    End,
+}
+
+#[cfg(tokio_backend)]
+impl station::Event for Told {
+    type Key = (Monitor, u64);
+
+    fn newest_of(&self) -> Option<Self::Key> {
         match self {
-            // Any of them may show metadata: the property monitor keeps the
-            // PV's to what upstream has now.
-            Self::Value | Self::Property => open.monitors > 0,
-            Self::Log => open.log > 0,
-            Self::Question => false,
+            Self::Monitor(monitor, id, Brought::Value(_)) => Some((*monitor, *id)),
+            _ => None,
         }
     }
 }
 
-/// What a [`PvTask`] takes in the order it came off the circuit.
+/// How many of a monitor's updates wait for a PV that stands aside, as many as
+/// an upstream monitor's queue holds.
 #[cfg(tokio_backend)]
-#[derive(Clone, Copy)]
-enum Arriving {
-    Event(Monitor, Turn),
-    /// The answer at this place.
-    Read(u64),
+fn line_bound() -> usize {
+    epics_base_rs::runtime::env::get_lossy("EPICS_CA_MONITOR_QUEUE")
+        .and_then(|bound| bound.trim().parse().ok())
+        .unwrap_or(256)
+        .max(10)
 }
 
-/// One task per upstream PV — C `gatePvData` on its one callback thread:
-/// the one consumer of the channel's connection events (`connectCB`,
-/// `accessCB`), the only writer of the shadow PV's [`ShadowLife`], and the
-/// value, property and log monitors that follow the lives (`monitor()`,
-/// `propMonitor()`, `logMonitor()`, `eventCB`, `propEventCB`,
-/// `logEventCB`). A death drops every monitor and a revival arms them in
-/// the same step, so no event of an ended life is ever read.
 #[cfg(tokio_backend)]
-struct PvTask {
-    channel: std::sync::Weak<CaChannel>,
+fn deliver(station: &Weak<Station<PvCore>>, told: Told) {
+    if let Some(station) = station.upgrade()
+        && station.deliver(told).is_some()
+    {
+        in_order::count_left_out_unstable();
+    }
+}
+
+/// What a monitor brings. What becomes of its channel is for
+/// [`Monitors::heard`] to say.
+#[cfg(tokio_backend)]
+fn monitor_sink(
+    station: Weak<Station<PvCore>>,
+    monitor: Monitor,
+    id: u64,
+    hold: Hold,
+) -> impl FnMut(in_order::Event) + Send + 'static {
+    move |event| {
+        let brought = match event {
+            in_order::Event::Value(event) => Brought::Value(event),
+            in_order::Event::Error(_) => Brought::Error,
+            in_order::Event::End => Brought::End,
+            in_order::Event::Connected { .. }
+            | in_order::Event::Rights(_)
+            | in_order::Event::Disconnected => return,
+        };
+        hold.pass(&station, Told::Monitor(monitor, id, brought));
+    }
+}
+
+/// The upstream monitors of a PV, opened and closed in the step that brings the
+/// reason: its `Connected`, its read right, a client's monitor. An IOC empties
+/// the queues it has for a client one after the other, so the changes of two
+/// PVs come in their order only if the PVs' monitors were opened in it.
+///
+/// The PV hears of each in line with all else, ahead of what it brings. Its
+/// state has no way to here, as the locks go the other way: the channel's, then
+/// this one, then the [`Station`]'s. Nothing under any of them waits.
+#[cfg(tokio_backend)]
+struct Monitors {
+    channel: Weak<CaChannel>,
+    station: Weak<Station<PvCore>>,
+    /// Cached mode: the value and the property monitor stand as long as the
+    /// channel does. Otherwise, as the log monitor in archive mode, as long as a
+    /// client has one of its own to hold it open.
+    cached: bool,
+    archive: bool,
+    /// The clients' own, from when the PV has its entry, which it gets behind
+    /// its channel.
+    clients: std::sync::OnceLock<Arc<Attachments>>,
+    /// Upstream monitor event mask (C `-mask`), for every value subscribe.
+    event_mask: u16,
+    value_hold: Hold,
+    property_hold: Hold,
+    standing: parking_lot::Mutex<Standing>,
+}
+
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Standing {
+    link: Link,
+    /// How many were opened: each has its number, by which an event of one that
+    /// is gone is known.
+    opened: u64,
+    open: [Option<(u64, Subscription)>; Monitor::ALL.len()],
+    /// The channel's own events.
+    channel: Option<Subscription>,
+}
+
+#[cfg(tokio_backend)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Link {
+    #[default]
+    Down,
+    /// Connected, and upstream has denied the read right ever since.
+    Denied,
+    /// A monitor that was open once stays so without the right.
+    Readable,
+}
+
+#[cfg(tokio_backend)]
+impl Monitors {
+    /// Hear of the channel from now on. `false`: the CA client is shut down.
+    fn attend(self: &Arc<Self>, channel: &CaChannel) -> bool {
+        let monitors = Arc::downgrade(self);
+        let sink = move |event| {
+            if let Some(monitors) = monitors.upgrade() {
+                monitors.heard(event);
+            }
+        };
+        let attended = at_once(channel.subscribe_in_order_unstable(None, sink));
+        let attends = attended.is_some();
+        self.standing.lock().channel = attended;
+        attends
+    }
+
+    fn heard(&self, event: in_order::Event) {
+        let mut standing = self.standing.lock();
+        match &event {
+            in_order::Event::Connected { rights, .. } => {
+                standing.open = Default::default();
+                standing.link = if rights.read {
+                    Link::Readable
+                } else {
+                    Link::Denied
+                };
+            }
+            in_order::Event::Rights(now) if now.read && standing.link == Link::Denied => {
+                standing.link = Link::Readable;
+            }
+            in_order::Event::Disconnected if standing.link == Link::Down => return,
+            in_order::Event::Disconnected => {
+                standing.open = Default::default();
+                standing.link = Link::Down;
+            }
+            _ => {}
+        }
+        deliver(&self.station, Told::Channel(event));
+        self.settle(&mut standing);
+    }
+
+    fn follow_clients(&self, clients: Arc<Attachments>) {
+        let _ = self.clients.set(clients);
+        self.follow();
+    }
+
+    /// A client's monitor came or went.
+    fn follow(&self) {
+        self.settle(&mut self.standing.lock());
+    }
+
+    fn settle(&self, standing: &mut Standing) {
+        let open = (self.clients.get()).map_or_else(Open::default, |clients| clients.open());
+        for monitor in [Monitor::Value, Monitor::Property, Monitor::Log] {
+            let wanted = match monitor {
+                // Any client's monitor may show metadata: the property monitor
+                // keeps the PV's to what upstream has now.
+                Monitor::Value | Monitor::Property => self.cached || open.monitors > 0,
+                Monitor::Log => self.archive && open.log > 0,
+                Monitor::Question => false,
+            };
+            let opened = &mut standing.open[monitor as usize];
+            if wanted && opened.is_none() {
+                self.open(standing, monitor);
+            } else if !wanted && let Some((id, subscription)) = opened.take() {
+                drop(subscription);
+                deliver(&self.station, Told::Closed(monitor, id));
+            }
+        }
+    }
+
+    /// Autosize (wire count=0) with the configured `-mask`, `DBE_PROPERTY` or
+    /// `DBE_LOG`, as ca-gateway's
+    /// `ca_create_subscription(eventType(), 0, chID, mask, ...)`
+    /// (gatePv.cc:765-774, 816-817).
+    fn open(&self, standing: &mut Standing, monitor: Monitor) {
+        let Some(channel) = self.channel.upgrade() else {
+            return;
+        };
+        if standing.link != Link::Readable {
+            return;
+        }
+        let (mask, hold) = match monitor {
+            Monitor::Value => (self.event_mask, self.value_hold.clone()),
+            Monitor::Question => (self.event_mask, Hold::default()),
+            Monitor::Property => (DBE_PROPERTY, self.property_hold.clone()),
+            Monitor::Log => (DBE_LOG, Hold::default()),
+        };
+        // ca-gateway subscribes the metadata by the type upstream has now
+        // (gatePv.cc:839-880).
+        let form = match monitor {
+            Monitor::Property => in_order::Form::OnConnect(Box::new(|native, _| {
+                let ctrl = DbrType::new(native.ctrl_dbr_type()).ok()?;
+                Some((ctrl, ReqCount::Autosize(0)))
+            })),
+            _ => in_order::Form::Derived {
+                enum_readback: EnumReadback::Native,
+                float_as_string: false,
+                max_count: None,
+            },
+        };
+        let deadband = 0.0;
+        let values = in_order::Values {
+            form,
+            mask,
+            deadband,
+        };
+        standing.opened += 1;
+        let id = standing.opened;
+        standing.open[monitor as usize] = None;
+        deliver(&self.station, Told::Opened(monitor, id));
+        let sink = monitor_sink(self.station.clone(), monitor, id, hold);
+        let subscribed = at_once(channel.subscribe_in_order_unstable(Some(values), sink));
+        standing.open[monitor as usize] = subscribed.map(|subscription| (id, subscription));
+    }
+
+    /// Open `monitor` in the place of the one numbered `of`, unless that is
+    /// gone, or with `None` whatever is open.
+    fn renew(&self, monitor: Monitor, of: Option<u64>) {
+        let mut standing = self.standing.lock();
+        let open = (standing.open[monitor as usize].as_ref()).map(|(id, _)| *id);
+        if of.is_none() || open == of {
+            self.open(&mut standing, monitor);
+        }
+    }
+
+    /// The PV has its answer, or none to ask for.
+    fn end_question(&self) {
+        self.standing.lock().open[Monitor::Question as usize] = None;
+    }
+}
+
+/// A subscription made: that only tells the client's coordinator, and waits for
+/// nothing. `None`: the client is shut down.
+#[cfg(tokio_backend)]
+fn at_once(subscribed: impl Future<Output = CaResult<Subscription>>) -> Option<Subscription> {
+    subscribed.now_or_never()?.ok()
+}
+
+/// Counts what clients have open on a PV, and opens upstream what their
+/// monitors hold open.
+#[cfg(tokio_backend)]
+fn attach_hook(attachments: &Arc<Attachments>, monitors: &Arc<Monitors>) -> AttachHook {
+    let count = attachments.hook();
+    let monitors = Arc::downgrade(monitors);
+    Arc::new(move |what| {
+        let attached = count(what);
+        if let Attach::Monitor { .. } = what
+            && let Some(monitors) = monitors.upgrade()
+        {
+            monitors.follow();
+        }
+        attached
+    })
+}
+
+/// A PV's [`Station`], which ends with the PV's task: a delivery still on its
+/// way finds nobody.
+#[cfg(tokio_backend)]
+struct Served(Arc<Station<PvCore>>);
+
+#[cfg(tokio_backend)]
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The state of an upstream PV — C `gatePvData`, and what it does in its
+/// `eventCB`, `propEventCB`, `logEventCB`, `getTimeCB` and `accessCB`. The
+/// circuit's reader takes the events with it, so those of all its PVs are
+/// posted in the order it read them, or the PV's [`PvTask`] does while it has
+/// set the PV aside to wait for something.
+#[cfg(tokio_backend)]
+struct PvCore {
     name: RecordName,
-    /// See [`shadow_pv`].
-    long_string: bool,
-    cache: Arc<RwLock<PvCache>>,
-    /// The name's cache entry, which `ensure_subscribed` created with the
-    /// task.
-    entry: Arc<RwLock<GwPvEntry>>,
-    db: Arc<PvDatabase>,
     life: ShadowLife,
-    /// What the channel was connected with when the life began, read ahead of
-    /// its PV, so a change in between shows as one.
-    opened_as: Option<(DbFieldType, u32)>,
-    /// Where each life's PV is registered and removed.
-    shadow: Shadow,
-    /// The shadow PV the last death removed, kept for its hooks; `Some`
-    /// while dead.
-    retired: Option<Arc<ProcessVariable>>,
     notifier: Arc<ArcSwapOption<AccessRightsNotifier>>,
-    beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
-    /// Bound on each life's control get (`metadata_seed_timeout`); zero
-    /// skips it.
-    ctrl_timeout: Duration,
     /// Written only by [`Self::access`].
     rights: UpstreamRights,
-    /// The last loss of the read right upstream the shadow PV was outdated
-    /// for.
-    lost: Option<Arrival>,
-    /// The last time without the read right upstream whose end the task saw
-    /// ([`Self::regain`]) or armed the life behind.
-    regained: Option<Arrival>,
     /// Cached mode: a life is readied by its monitors' first event alone.
     cached: bool,
     stats: Arc<Stats>,
-    /// Upstream monitor event mask (C `-mask`), for every value subscribe.
-    event_mask: u16,
     /// Archive mode (C `-archive`): downstream `DBE_LOG` monitors hold the
     /// log monitor open, and the value monitor posts no `DBE_LOG`.
     archive: bool,
+    /// The name's cache entry's.
+    data: EventData,
     value: Follower,
     property: Follower,
     log: Follower,
@@ -1723,10 +1641,16 @@ struct PvTask {
     /// enables the monitor and a change in between reaches none but those
     /// that stand ([`Self::ask`]).
     question: Follower,
-    /// The clients' reads, each answered from this task in its turn among the
-    /// events. In cached mode the shadow PV answers them, all but a client's
-    /// behind a put of its own that the shadow may not show yet.
+    /// The clients' reads, each answered in its turn among the events. In
+    /// cached mode the shadow PV answers them, all but a client's behind a put
+    /// of its own that the shadow may not show yet.
     reads: Reads,
+    /// What the monitors brought while upstream denies the read right, which
+    /// is from after its return: an IOC's event of that can overtake the
+    /// notice. It waits for the metadata that goes first ([`PvTask::regain`]).
+    /// And what the log monitor brought ahead of the value monitor's first
+    /// value ([`Self::waits_for_value`]).
+    early: Line<Told>,
     /// Every downstream monitor selecting `DBE_LOG`, `DBE_PROPERTY` too or
     /// not, holds the snapshot the shadow stores: each took it at its
     /// `EVENT_ADD`, from the readying, or from the last post that reached
@@ -1752,240 +1676,149 @@ struct PvTask {
     /// `prop_get_state` in the constructor alone.
     initial_property: bool,
     /// What downstream clients have open on the PV, whose monitors hold
-    /// the upstream monitors this task follows: the value and property ones
-    /// in [`CacheMode::NoCache`], the log one in archive mode. `None` when
+    /// the upstream monitors open: the value and property ones in
+    /// [`CacheMode::NoCache`], the log one in archive mode. `None` when
     /// neither applies — cached and not archiving, where the value and
     /// property monitors are always armed and no log monitor is.
     wants: Option<Arc<Attachments>>,
+    /// Calls the task for what is to be done upstream: a monitor to open, now
+    /// or after its backoff, or a get.
+    called: Arc<Notify>,
     /// Where a shadow PV's held writes are sent from once it is ready.
-    reactor: epics_base_rs::runtime::task::Reactor,
+    reactor: Reactor,
 }
 
 #[cfg(tokio_backend)]
-impl PvTask {
-    /// The task, borrowing the PV's state from the future that owns it: an
-    /// `async fn` taking `self` would hold it twice, as its argument and as
-    /// the local it moves that into.
-    async fn run(&mut self, events: broadcast::Receiver<ConnectionEvent>) {
-        if let Some(channel) = self.channel.upgrade() {
-            self.activate(&channel).await;
+impl station::Core for PvCore {
+    type Event = Told;
+
+    fn take(&mut self, told: Told) -> Result<(), Told> {
+        match told {
+            Told::Channel(in_order::Event::Rights(now)) if !now.read || self.readable() => {
+                self.access(now);
+            }
+            Told::Channel(_) => return Err(told),
+            Told::Opened(monitor, id) => self.opened(monitor, id),
+            Told::Closed(monitor, id) => self.closed(monitor, id),
+            Told::Monitor(monitor, id, brought) => self.brought(monitor, id, brought),
+            Told::Put(end) => drop(end),
         }
-        let mut waits = Waits {
-            due: Due::new(),
-            connection: Armed::new(next_connection(events)),
-            retry: None,
-            wants: self
-                .wants
-                .clone()
-                .map(|wants| Armed::new(std::future::ready(wants))),
+        Ok(())
+    }
+
+    fn take_beside(&mut self, number: u64) {
+        while let Some(answer) = self.reads.take_to(number) {
+            self.read_answered(answer);
+        }
+    }
+}
+
+#[cfg(tokio_backend)]
+impl PvCore {
+    fn readable(&self) -> bool {
+        self.rights.lock().read
+    }
+
+    fn brought(&mut self, monitor: Monitor, id: u64, brought: Brought) {
+        if !matches!(self.follower(monitor).listening(), Some(its) if its.id == id) {
+            return;
+        }
+        let early = match (&brought, monitor) {
+            (Brought::Value(_), _) if !self.readable() => true,
+            (Brought::Value(_), Monitor::Log) => self.waits_for_value(),
+            _ => false,
         };
-        let mut arrived = false;
-        loop {
-            waits.arm_retry(
-                self.value
-                    .retry_at
-                    .into_iter()
-                    .chain(self.property.retry_at)
-                    .chain(self.log.retry_at)
-                    .chain(self.question.retry_at)
-                    .min(),
-            );
-            let input =
-                std::future::poll_fn(|cx| self.poll_input(&mut waits, &mut arrived, cx)).await;
-            match input {
-                // The connection, property, retry and wants paths are boxed:
-                // their futures, a revival's control get above all, would
-                // otherwise size every PV's task.
-                Input::Connection(event) => {
-                    if !Box::pin(self.connection(event)).await {
-                        break;
-                    }
+        if early {
+            let event = Told::Monitor(monitor, id, brought);
+            if self.early.push(event, line_bound()).is_some() {
+                in_order::count_left_out_unstable();
+            }
+            return;
+        }
+        match brought {
+            Brought::Value(event) => self.event(monitor, *event),
+            Brought::Error if !self.readable() => {}
+            Brought::Error => match monitor {
+                Monitor::Value => self.refused(),
+                Monitor::Question => self.back_off(monitor),
+                Monitor::Property | Monitor::Log => {}
+            },
+            Brought::End => {
+                self.back_off(monitor);
+                if monitor == Monitor::Value {
+                    self.outdate();
                 }
-                Input::Event(monitor) => {
-                    let Some((event, first)) = self.follower(monitor).next() else {
-                        continue;
-                    };
-                    if monitor == Monitor::Question {
-                        self.question.monitor = None;
-                    }
-                    match (monitor, event) {
-                        (Monitor::Property, event) => {
-                            Box::pin(self.property_event(event, first)).await
-                        }
-                        (Monitor::Log, event) => self.log_event(event, first).await,
-                        (_, Some(Ok(snapshot))) => {
-                            self.cache_value(&snapshot).await;
-                            self.post_value(snapshot, first);
-                        }
-                        (Monitor::Question, _) => self.question.back_off(),
-                        // A CA subscription survives a disconnect: it parks one
-                        // `Disconnected` here and resumes with the circuit. That
-                        // death drops the subscription, so an event the server held
-                        // across an unresponsive window lands on a cancelled subid.
-                        // Any other error is a lost update, or no first one.
-                        (_, Some(Err(_))) => self.refused(),
-                        // The subscription itself ended within this life — cancelled,
-                        // or the CA coordinator shut down: re-subscribe after the
-                        // backoff.
-                        (_, None) => {
-                            self.value.monitor = None;
-                            self.value.back_off();
-                            self.outdate();
-                        }
-                    }
+            }
+        }
+        if monitor != Monitor::Log {
+            self.take_early();
+        }
+    }
+
+    fn event(&mut self, monitor: Monitor, event: Snapshot) {
+        if self.told_ahead(monitor, &event) {
+            return;
+        }
+        let first = self.follower(monitor).heard(&event);
+        match monitor {
+            Monitor::Property => self.property_event(event, first),
+            Monitor::Log => self.log_event(event, first),
+            Monitor::Value | Monitor::Question => {
+                if monitor == Monitor::Question {
+                    self.end_question();
                 }
-                Input::Metadata(event) => self.keep_metadata(&event),
-                Input::Read(answer) => Box::pin(self.read_answered(answer)).await,
-                Input::Retry => Box::pin(self.retry()).await,
-                Input::WantsChanged => Box::pin(self.follow_wants()).await,
-                Input::Precision(answer) => self.precision_answered(answer),
-                Input::ConnectRead(answer) => Box::pin(self.connect_read_answered(answer)).await,
-                Input::ValueReleased => self.value.hold = Hold::default(),
-                Input::PropertyReleased => self.property.hold = Hold::default(),
+                self.cache_value(&event);
+                self.post_value(event, first);
             }
         }
     }
 
-    /// The first ready wait in priority order, polling only the due ones.
-    /// A monitor's queue holding an event is ready at once, so a round reads
-    /// one event, whether it `arrived`, and ends when no other wait is ready.
-    fn poll_input(
-        &mut self,
-        waits: &mut Waits,
-        arrived: &mut bool,
-        cx: &mut Context<'_>,
-    ) -> Poll<Input> {
-        let Waits {
-            due,
-            connection,
-            retry,
-            wants,
-        } = waits;
-        due.begin(cx);
-        loop {
-            if let Poll::Ready((events, event)) = connection.poll(due, Wait::Connection) {
-                connection.set(next_connection(events));
-                return Poll::Ready(Input::Connection(event));
-            }
-            if let ZeroPrecision::Asked(answer, _) = &mut self.zero_precision
-                && let Poll::Ready(answer) = answer.poll(due, Wait::Precision)
-            {
-                return Poll::Ready(Input::Precision(answer));
-            }
-            if let Poll::Ready(answer) = self.life.poll_read(due) {
-                return Poll::Ready(Input::ConnectRead(answer));
-            }
-            if !*arrived && let Some(input) = self.next_arrived(due) {
-                *arrived = true;
-                return Poll::Ready(input);
-            }
-            if let Some((_, sleep)) = retry
-                && sleep.poll(due, Wait::Retry).is_ready()
-            {
-                *retry = None;
-                return Poll::Ready(Input::Retry);
-            }
-            if let Some(changed) = wants
-                && let Poll::Ready(wants) = changed.poll(due, Wait::Wants)
-            {
-                changed.set(wants_changed(wants));
-                return Poll::Ready(Input::WantsChanged);
-            }
-            if poll_released(&mut self.value.hold, due, Wait::ValueHold).is_ready() {
-                return Poll::Ready(Input::ValueReleased);
-            }
-            if poll_released(&mut self.property.hold, due, Wait::PropertyHold).is_ready() {
-                return Poll::Ready(Input::PropertyReleased);
-            }
-            if !std::mem::take(arrived) {
-                return Poll::Pending;
+    /// Take what came [`Self::early`], but for what has to wait on.
+    fn take_early(&mut self) {
+        let mut early = std::mem::replace(&mut self.early, Line::new());
+        while let Some(told) = early.pop() {
+            if let Told::Monitor(monitor, id, brought) = told {
+                self.brought(monitor, id, brought);
             }
         }
     }
 
-    /// Of the monitors' next deliveries and the reads' next answer, the one
-    /// that arrived first, as libca runs C's `eventCB`, `propEventCB`,
-    /// `logEventCB` and `getTimeCB`. The circuit's reader queues a delivery
-    /// and wakes this task for it before it reads the next, so once one is
-    /// taken, those woken by then hold everything that arrived before it. Not
-    /// so behind a connect: the client holds what comes before its
-    /// `Connected` is sent, and lets it be read before it wakes the monitors,
-    /// whose first deliveries these are, and may answer a read meanwhile.
-    ///
-    /// An event from before a loss of the read right is dropped, whenever it
-    /// is read: stored, it would make the shadow PV current again. A property
-    /// event leaves its metadata, unless newer is in.
-    fn next_arrived(&mut self, due: &mut Due) -> Option<Input> {
-        loop {
-            let mut arriving = self.first_taken(due)?;
-            if due.look(match arriving {
-                Arriving::Event(monitor, _) => self.follower(monitor).took_first(),
-                Arriving::Read(_) => true,
-            }) {
-                arriving = self.first_taken(due)?;
-            }
-            match arriving {
-                Arriving::Event(monitor, Turn::At(at)) if self.outlived(at) => {
-                    let dropped = self.follower(monitor).drop_taken();
-                    if let (Monitor::Property, Some(event)) = (monitor, dropped) {
-                        return Some(Input::Metadata(event));
-                    }
-                }
-                Arriving::Event(monitor, turn)
-                    if self.waits_for_return(turn) || self.told_ahead(monitor) => {}
-                Arriving::Event(monitor, _) => return Some(Input::Event(monitor)),
-                Arriving::Read(place) => {
-                    if let Some(answer) = self.reads.take(place) {
-                        return Some(Input::Read(answer));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Whose next delivery or answer has the first turn.
-    fn first_taken(&mut self, due: &mut Due) -> Option<Arriving> {
-        let mut first: Option<(Turn, Arriving)> = None;
-        for monitor in Monitor::ALL {
-            if let Some(turn) = self.follower(monitor).peek(due, monitor.wait())
-                && first.is_none_or(|(least, _)| turn < least)
-                && !self.waits_for_return(turn)
-                && !(matches!(monitor, Monitor::Log) && self.waits_for_value())
-            {
-                first = Some((turn, Arriving::Event(monitor, turn)));
-            }
-        }
-        if let Some((turn, place)) = self.reads.peek(due)
-            && first.is_none_or(|(least, _)| turn < least)
+    /// The value monitor brings no first value any more: tell what waited for
+    /// it.
+    fn end_wait(&mut self) {
+        let mut early = std::mem::replace(&mut self.early, Line::new());
+        while self.readable()
+            && let Some(told) = early.pop()
         {
-            return Some(Arriving::Read(place));
+            if let Told::Monitor(monitor, _, Brought::Value(event)) = told {
+                self.event(monitor, *event);
+            }
         }
-        first.map(|(_, arriving)| arriving)
+    }
+
+    /// Whether the log monitor leaves the first value to the value monitor: an
+    /// IOC posts a return to that one first, so what it brings is never newer.
+    fn waits_for_value(&self) -> bool {
+        matches!(&self.value.following, Following::Open(its) if its.stand.is_first())
+            && !self.is_current()
     }
 
     /// C `getTimeCB` and `getCB`: what a client read is, without its
     /// metadata, the event data (gatePv.cc:1732-1736, 1789-1794), and the
     /// client is answered before the next event is posted. In cached mode the
     /// shadow PV shows it to its GETs until the next value, which may be one
-    /// from before it: to the monitors goes what upstream sends them. Not so
-    /// the answer from before a loss of the read right.
-    async fn read_answered(&mut self, answer: ReadAnswer) {
-        let ReadAnswer {
-            arrival,
-            reply,
-            done,
-        } = answer;
+    /// from before it: to the monitors goes what upstream sends them.
+    fn read_answered(&mut self, answer: ReadAnswer) {
+        let ReadAnswer { reply, done, .. } = answer;
         let mut read = match reply.and_then(RawGet::decode) {
             Ok(read) => read,
             Err(e) => return done.answer(Err(e)),
         };
         let metadata = (read.display.take(), read.control.take(), read.enums.take());
-        let mut entry = self.entry.write().await;
-        if entry.upstream() == UpstreamState::Connected {
-            entry.set_event_data(read.clone());
+        if !matches!(self.life, ShadowLife::Dead(_)) {
+            self.data.set(read.clone());
         }
-        drop(entry);
-        if self.cached && Some(arrival) >= self.lost {
+        if self.cached {
             self.note_number(&read.value);
             if let ShadowLife::Alive(_, pv) = &self.life {
                 read = match pv.show_read(read) {
@@ -2001,165 +1834,31 @@ impl PvTask {
         done.answer(Ok(read));
     }
 
-    /// `false` once the channel is gone.
-    async fn connection(
-        &mut self,
-        event: Result<ConnectionEvent, broadcast::error::RecvError>,
-    ) -> bool {
-        let Some(channel) = self.channel.upgrade() else {
-            return false;
-        };
-        match event {
-            Ok(ConnectionEvent::Disconnected) => self.death().await,
-            Ok(ConnectionEvent::Connected) => self.revive(&channel).await,
-            Ok(ConnectionEvent::AccessRightsChanged { .. }) => {
-                // In this order: rights read ahead of it may be from before
-                // a later loss.
-                let lost = channel.read_lost();
-                let now = channel.access_rights();
-                self.access(now);
-                match self.life {
-                    _ if !now.read => {}
-                    ShadowLife::Registered(..) => self.activate(&channel).await,
-                    _ => Box::pin(self.regain(&channel, lost)).await,
-                }
-            }
-            Ok(ConnectionEvent::NativeTypeChanged { .. }) => {}
-            // The lost events may have been a death, a revival or both, never
-            // the last rights: a connect or a disconnect sends its own, so
-            // they are among the events the receiver keeps.
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let connected = connected_as(&channel).await;
-                if connected.is_none() || connected != self.opened_as {
-                    self.death().await;
-                }
-                if connected.is_some() {
-                    self.revive(&channel).await;
-                }
-            }
-            Err(broadcast::error::RecvError::Closed) => return false,
-        }
-        true
-    }
-
-    /// `gatePvData::death` (gatePv.cc:575-601): mark the cache entry
-    /// disconnected and DELETE the downstream virtual channel.
-    ///
-    /// `delete vc; vc = NULL;` (`:600-601`) is the whole point — the
-    /// downstream monitors STOP. Removing the shadow PV destroys it, which
-    /// retires every downstream channel with `CA_PROTO_SERVER_DISCONN` and
-    /// drops the GETs parked on a pending one unanswered; while it is gone
-    /// the name answers does-not-exist, C's `pverDoesNotExistHere` (`:622`).
-    /// Every upstream monitor goes with it, as `death` unmonitors
-    /// (`:658-661`).
-    ///
-    /// A get upstream answered before it went is answered still, as C runs
-    /// that `getTimeCB` before this `connectCB`, and pcas sends its reply
-    /// ahead of the channel's end and drops the events queued there
-    /// (casEventSys.cc:95-160).
-    async fn death(&mut self) {
-        if let ShadowLife::Dead(_) = self.life {
-            return;
-        }
-        for answer in self.reads.take_all() {
-            self.read_answered(answer).await;
-        }
-        self.entry.write().await.death();
-        self.shadow.withdraw(&self.db);
-        self.retired = self.life.die();
+    /// The life is over: the PV it held. Every upstream monitor goes with it,
+    /// as `death` unmonitors (gatePv.cc:658-661).
+    fn die(&mut self) -> Option<Arc<ProcessVariable>> {
         self.zero_precision = ZeroPrecision::Unknown;
         for monitor in Monitor::ALL {
-            self.follower(monitor).end_life();
+            self.follower(monitor).release();
         }
-        self.question.release();
-        self.reads.end_life();
+        self.early = Line::new();
         self.initial_property = false;
-    }
-
-    /// `gatePvData::life` (gatePv.cc:505-556): a fresh shadow PV with the
-    /// dead one's hooks and metadata, registered [`pending`] at once so the
-    /// name is answered from the connect (`:512-518`, 543-545), then
-    /// [`Self::activate`]d. Its placeholder takes the type the channel
-    /// connected with, which the IOC may have changed.
-    ///
-    /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
-    async fn revive(&mut self, channel: &CaChannel) {
-        if !matches!(self.life, ShadowLife::Dead(_)) {
-            return;
-        }
-        let Some(dead) = self.retired.clone() else {
-            return;
-        };
-        self.opened_as = connected_as(channel).await;
-        let shadow = dead
-            .respawn(shadow_pv(self.name.clone(), self.long_string, channel))
-            .pending();
-        let Some(pv) = self.register(shadow).await else {
-            return;
-        };
-        self.life.register(pv);
-        self.activate(channel).await;
-    }
-
-    /// `activate` → `get(ctrlType)` → `getCB` → `setPvData`
-    /// (gatePv.cc:398-401, 1688-1706) for the registered life: the control
-    /// get's metadata, then, cached, `monitor()` + `propMonitor()`
-    /// (`:1703-1705`), whose first event readies the PV ([`Self::offer`]).
-    /// No-cache `activate` adds the vc with no wait for a value (`:397-398`):
-    /// upstream answers its GETs and takes its puts once the metadata that
-    /// converts them is here, and with no value monitor armed
-    /// [`connect_read`]'s value readies the PV. A failed control get leaves
-    /// the metadata to the property monitor, but one without the read right
-    /// is asked again once that is there: the monitors armed before it would
-    /// bring the first value ahead of its metadata.
-    async fn activate(&mut self, channel: &CaChannel) {
-        if !matches!(self.life, ShadowLife::Registered(..)) {
-            return;
-        }
-        let lost = channel.read_lost();
-        let readable = channel.access_rights().read;
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(self.ctrl_timeout);
-        let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
-        let Some(pv) = self.life.shadow().cloned() else {
-            return;
-        };
-        if let Some(snap) = &ctrl {
-            self.take_metadata(&pv, snap);
-        }
-        if let ZeroPrecision::Asked(answer, _) = &mut self.zero_precision {
-            let answer = std::future::poll_fn(|cx| answer.future.poll(cx));
-            if let Ok(answer) = epics_base_rs::runtime::task::timeout_at(deadline, answer).await {
-                self.precision_answered(answer);
-            }
-        }
-        if !self.cached {
-            pv.forward_pending(&self.reactor);
-        }
-        // In this order: a loss is in the rights before it has its place.
-        if !readable || !channel.access_rights().read || channel.read_lost() != lost {
-            return;
-        }
-        (self.lost, self.regained) = (lost, lost);
-        self.life.arm();
-        for monitor in Monitor::ALL {
-            self.subscribe(monitor).await;
-        }
-        if !self.cached && self.value.monitor.is_none() {
-            let read = Armed::new(connect_read(self.channel.clone()));
-            self.life.wait_for(Some(read));
-        }
+        self.life.die()
     }
 
     /// `getTimeCB` stores the value as the event data the first monitor
     /// event is compared against (gatePv.cc:1789-1794), unless a client's
     /// read, C's only one, was answered meanwhile. With no value the monitors
-    /// wait for upstream's next event, as C's do for its answer.
-    async fn connect_read_answered(&mut self, answer: CaResult<Snapshot>) {
+    /// wait for upstream's next event, as C's do for its answer. A life that
+    /// was readied meanwhile has no use for it, and beside a value monitor it
+    /// could be newer than that one's first event.
+    fn connect_read_answered(&mut self, answer: CaResult<Snapshot>) {
+        if !matches!(self.life, ShadowLife::Pending(..)) || self.value.is_open() {
+            return;
+        }
         match answer {
             Ok(snapshot) => {
-                let mut entry = self.entry.write().await;
-                entry.cached.get_or_insert_with(|| snapshot.clone());
-                drop(entry);
+                self.data.get_or_set(|| snapshot.clone());
                 self.offer(snapshot, false);
             }
             Err(error) => tracing::info!(
@@ -2169,17 +1868,6 @@ impl PvTask {
                  the monitors wait for the next upstream event"
             ),
         }
-    }
-
-    /// The revival's control get, bounded by `ctrl_timeout`.
-    async fn ctrl_get(ctrl_timeout: Duration, channel: &CaChannel) -> Option<Snapshot> {
-        if ctrl_timeout.is_zero() {
-            return None;
-        }
-        channel
-            .get_with_metadata(DbrClass::Ctrl, ctrl_timeout)
-            .await
-            .ok()
     }
 
     /// C `setPvData`: `pv` serves the metadata `snap` carries.
@@ -2202,20 +1890,16 @@ impl PvTask {
     }
 
     fn ask_precision(&mut self) {
-        let channel = self.channel.clone();
-        let answer = Armed::new(async move {
-            let channel = channel.upgrade().ok_or(CaError::Shutdown)?;
-            let answer = channel.get_with_completion(DBR_STRING, 1).await?;
-            drop(channel);
-            answer.await
-        });
-        self.zero_precision = ZeroPrecision::Asked(answer, false);
+        self.zero_precision = ZeroPrecision::Asked(false);
+        self.called.notify_one();
     }
 
     /// Any digits behind the point are those of a field without a precision,
     /// whose number depends on the value (`cvtDoubleToString`).
     fn precision_answered(&mut self, answer: CaResult<Snapshot>) {
-        let number_since = matches!(self.zero_precision, ZeroPrecision::Asked(_, true));
+        let ZeroPrecision::Asked(number_since) = self.zero_precision else {
+            return;
+        };
         let Ok(EpicsValue::String(text)) = answer.map(|answer| answer.value) else {
             self.zero_precision = ZeroPrecision::Unknown;
             return;
@@ -2248,128 +1932,56 @@ impl PvTask {
         }
     }
 
-    /// Whether downstream monitors hold `monitor` open, rather than the
-    /// PV's lives alone (cached value and property) or nothing (the log
-    /// monitor outside archive mode).
-    fn follows_wants(&self, monitor: Monitor) -> bool {
+    /// Only for a life that takes its events.
+    fn opened(&mut self, monitor: Monitor, id: u64) {
+        let asked = match monitor {
+            Monitor::Question => self.question.wanted(),
+            Monitor::Value | Monitor::Property | Monitor::Log => true,
+        };
+        if asked && self.life.armed().is_some() {
+            self.follower(monitor).opened(id);
+        }
+    }
+
+    /// The last client to hold it open went.
+    fn closed(&mut self, monitor: Monitor, id: u64) {
+        if !matches!(self.follower(monitor).listening(), Some(its) if its.id == id) {
+            return self.follower(monitor).release();
+        }
         match monitor {
-            Monitor::Value | Monitor::Property => !self.cached,
-            Monitor::Log => self.archive,
-            Monitor::Question => false,
+            Monitor::Value => self.outdate(),
+            Monitor::Log => self.step_log(self.log_in_step),
+            Monitor::Property | Monitor::Question => {}
         }
+        self.follower(monitor).release();
+        self.take_early();
     }
 
-    /// Arm a monitor of the current life, if it is wanted and not armed,
-    /// backing off, or given up. Autosize (wire count=0) with the
-    /// configured `-mask`, `DBE_PROPERTY` or `DBE_LOG`, as ca-gateway's
-    /// `ca_create_subscription(eventType(), 0, chID, mask, ...)`
-    /// (gatePv.cc:765-774, 816-817).
-    async fn subscribe(&mut self, monitor: Monitor) {
-        let mask = match monitor {
-            Monitor::Value | Monitor::Question => self.event_mask,
-            Monitor::Property => DBE_PROPERTY,
-            Monitor::Log => DBE_LOG,
-        };
-        let armed = self.life.armed().is_some();
-        let follower = self.follower(monitor);
-        let due = follower.wanted
-            && !follower.stopped
-            && follower.monitor.is_none()
-            && follower.retry_at.is_none()
-            && armed;
-        if !due {
-            return;
-        }
-        let Some(channel) = self.channel.upgrade() else {
-            return;
-        };
-        let result = match monitor {
-            Monitor::Property => property_monitor(&channel).await,
-            _ => channel.subscribe_with_mask_autosize(0.0, mask).await,
-        };
-        // A transient failure (e.g. upstream still reconnecting) backs off,
-        // unless the cache entry was evicted meanwhile (nobody cares anymore).
-        let evicted = matches!(result, Err(ref e) if !matches!(e, CaError::Shutdown))
-            && self.cache.read().await.get(&self.name).is_none();
-        let name = self.name.clone();
-        let follower = self.follower(monitor);
-        match result {
-            Ok(handle) => {
-                follower.monitor = Some(listen(handle));
-                if monitor == Monitor::Value {
-                    self.life.wait_for(None);
-                }
-            }
-            // Coordinator gone — retrying would spin forever.
-            Err(CaError::Shutdown) => {
-                tracing::debug!(
-                    pv = %name,
-                    ?monitor,
-                    "ca-gateway-rs: CA coordinator gone, stopping upstream monitor"
-                );
-                follower.stopped = true;
-            }
-            Err(_) if evicted => follower.stopped = true,
-            Err(_) => follower.back_off(),
-        }
+    /// Open `monitor` anew after its backoff.
+    fn back_off(&mut self, monitor: Monitor) {
+        self.follower(monitor).back_off();
+        self.called.notify_one();
     }
 
-    /// A backoff ended: re-subscribe, unless the cache entry was evicted.
-    async fn retry(&mut self) {
-        let now = epics_base_rs::runtime::task::Instant::now();
-        for monitor in Monitor::ALL {
-            let follower = self.follower(monitor);
-            if !follower.retry_at.is_some_and(|at| at <= now) {
-                continue;
-            }
-            follower.retry_at = None;
-            // One stands here when a return's control get failed: if it
-            // brought nothing since, a new one's first event has the metadata.
-            follower.monitor.take_if(|its| its.stand.is_first());
-            if self.cache.read().await.get(&self.name).is_none() {
-                self.follower(monitor).stopped = true;
-                continue;
-            }
-            self.subscribe(monitor).await;
-        }
+    /// When the next backoff ends.
+    fn next_time(&mut self) -> Option<Instant> {
+        (Monitor::ALL.into_iter())
+            .filter_map(|monitor| self.follower(monitor).next_time())
+            .min()
     }
 
-    /// Arm a monitor a downstream client now holds open, and drop one the
-    /// last such client released.
-    async fn follow_wants(&mut self) {
-        let Some(wants) = self.wants.clone() else {
-            return;
-        };
-        let open = wants.open();
-        for monitor in Monitor::ALL {
-            if !self.follows_wants(monitor) {
-                continue;
-            }
-            let on = monitor.wanted(&open);
-            if on == self.follower(monitor).wanted {
-                continue;
-            }
-            if !on {
-                match monitor {
-                    Monitor::Value => self.outdate(),
-                    Monitor::Log => self.step_log(self.log_in_step),
-                    Monitor::Property | Monitor::Question => {}
-                }
-                self.follower(monitor).release();
-                continue;
-            }
-            self.follower(monitor).wanted = true;
-            self.subscribe(monitor).await;
-        }
+    /// What is to be opened `now`, and in the place of which one.
+    fn due(&mut self, now: Instant) -> Vec<(Monitor, Option<u64>)> {
+        (Monitor::ALL.into_iter())
+            .filter_map(|monitor| Some((monitor, self.follower(monitor).due(now)?)))
+            .collect()
     }
 
     /// The gateway cache's half of C `eventCB` and `logEventCB`
-    /// (gatePv.cc:1432-1459, 1513): the event stored as the event data. It
-    /// borrows the snapshot, so the task's future holds the event once while
-    /// this waits on the cache.
-    async fn cache_value(&self, snapshot: &Snapshot) {
+    /// (gatePv.cc:1432-1459, 1513): the event stored as the event data.
+    fn cache_value(&self, snapshot: &Snapshot) {
         self.stats.record_event();
-        self.entry.write().await.update(snapshot.clone());
+        self.data.update(snapshot.clone());
     }
 
     /// The shadow PV's half of C `eventCB`: the value event goes to it —
@@ -2467,7 +2079,7 @@ impl PvTask {
     /// would come to them twice. So would a `property` event, which has no
     /// time either.
     fn make_ready(&mut self, pv: &ProcessVariable, snapshot: Snapshot, property: bool) {
-        if self.value.monitor.is_some() && !property {
+        if self.value.is_open() && !property {
             self.told(&snapshot);
             pv.make_ready(snapshot, &self.reactor);
         } else {
@@ -2483,52 +2095,40 @@ impl PvTask {
         if let Some(pv) = self.life.shadow() {
             pv.outdate();
         }
-        for listening in self.bringing_values() {
-            listening.stand = Stand::Outdated;
+        for stand in self.bringing_values() {
+            *stand = Stand::Outdated;
         }
-        self.question.release();
+        self.end_question();
     }
 
     /// The PV becomes current with `event`: nothing is left to ask, and the
     /// monitors that brought nothing yet are behind it.
     fn told(&mut self, event: &Snapshot) {
-        for listening in self.bringing_values() {
-            if listening.stand.is_first() {
-                let ahead = matches!(listening.stand, Stand::Outdated);
-                listening.stand = Stand::behind(event.clone(), ahead);
+        for stand in self.bringing_values() {
+            if stand.is_first() {
+                let ahead = matches!(stand, Stand::Outdated);
+                *stand = Stand::behind(event.clone(), ahead);
             }
+        }
+        self.end_question();
+    }
+
+    /// The task closes it ([`PvTask::tend`]).
+    fn end_question(&mut self) {
+        if self.question.is_open() {
+            self.called.notify_one();
         }
         self.question.release();
     }
 
-    fn bringing_values(&mut self) -> impl Iterator<Item = &mut Listening> {
-        let monitors = [&mut self.value.monitor, &mut self.log.monitor];
-        monitors.into_iter().flatten()
+    fn bringing_values(&mut self) -> impl Iterator<Item = &mut Stand> {
+        ([&mut self.value, &mut self.log].into_iter())
+            .filter_map(Follower::listening)
+            .map(|its| &mut its.stand)
     }
 
     fn is_current(&self) -> bool {
         self.life.shadow().is_some_and(|pv| pv.is_current())
-    }
-
-    /// The read right is back upstream after the PV was `lost` to it. An IOC
-    /// sends its monitors an event then, a CA gateway or another server of
-    /// pcas none until the value changes, so the PV asks for one. The metadata
-    /// goes first, as in [`Self::activate`]: an IOC sends it behind the value.
-    async fn regain(&mut self, channel: &CaChannel, lost: Option<Arrival>) {
-        if std::mem::replace(&mut self.regained, lost) < lost {
-            self.follow_loss(None);
-            if let Some(ctrl) = Self::ctrl_get(self.ctrl_timeout, channel).await {
-                self.keep_metadata(&ctrl);
-                if let Some(property) = &mut self.property.monitor {
-                    property.stand = Stand::behind(ctrl, true);
-                }
-            } else if self.property.monitor.is_some() {
-                self.property.back_off();
-            }
-            if self.value.monitor.is_some() {
-                self.ask();
-            }
-        }
     }
 
     /// The value monitor brought an error, which gives a PV that is not
@@ -2543,20 +2143,19 @@ impl PvTask {
     /// Put the [`Self::question`] in a moment, unless a monitor's event ends
     /// the need for it by then.
     fn ask(&mut self) {
-        if self.question.monitor.is_none() && self.question.retry_at.is_none() {
-            self.question.wanted = true;
-            self.question.retry_at = Some(deadline_from_now(QUIET));
+        if !self.question.wanted() {
+            self.question.following = Following::Due(deadline_from_now(QUIET), None);
+            self.called.notify_one();
         }
     }
 
     /// Whether the event `monitor` took is the one of another that made the PV
     /// current ahead of it, so the clients have it.
-    fn told_ahead(&mut self, monitor: Monitor) -> bool {
-        let Some(Listening { stand, taken, .. }) = &mut self.follower(monitor).monitor else {
+    fn told_ahead(&mut self, monitor: Monitor, event: &Snapshot) -> bool {
+        let Some(Listening { stand, .. }) = self.follower(monitor).listening() else {
             return false;
         };
-        let (Stand::Behind { told, ahead }, Some((_, Some(Ok(event))))) = (&mut *stand, &*taken)
-        else {
+        let Stand::Behind { told, ahead } = stand else {
             return false;
         };
         // A property event brings its metadata, which a control get can be
@@ -2568,42 +2167,7 @@ impl PvTask {
         } else if same {
             *stand = Stand::With;
         }
-        if same {
-            *taken = None;
-        }
         same
-    }
-
-    /// Whether what arrived `at` is from before a loss of the read right.
-    fn outlived(&mut self, at: Arrival) -> bool {
-        self.follow_loss(Some(at));
-        Some(at) < self.lost
-    }
-
-    /// Outdate the shadow PV for a loss of the read right upstream it was not
-    /// outdated for yet, unless that is behind `at`.
-    fn follow_loss(&mut self, at: Option<Arrival>) {
-        let lost = self.channel.upgrade().and_then(|c| c.read_lost());
-        if lost > self.lost && at.is_none_or(|at| Some(at) >= lost) {
-            self.lost = lost;
-            self.outdate();
-            if let Some(property) = &mut self.property.monitor {
-                property.stand = Stand::Outdated;
-            }
-        }
-    }
-
-    /// Whether a delivery is from behind a loss of the read right whose return
-    /// the task has yet to see: an IOC's event of it can overtake both notices.
-    fn waits_for_return(&self, turn: Turn) -> bool {
-        self.lost > self.regained && matches!(turn, Turn::At(at) if Some(at) >= self.lost)
-    }
-
-    /// Whether the log monitor leaves the first value to the value monitor: an
-    /// IOC posts a return to that one first, so what it brings is never newer.
-    fn waits_for_value(&self) -> bool {
-        matches!(&self.value.monitor, Some(value) if value.stand.is_first())
-            && self.life.shadow().is_none_or(|pv| !pv.is_current())
     }
 
     /// Set [`Self::log_in_step`] to whether the monitors a post reached or
@@ -2623,24 +2187,12 @@ impl PvTask {
 
     /// C `logEventCB` (gatePv.cc:1467-1530): a `DBE_LOG` event is stored as
     /// the event data, readying a pending PV, and posted to the downstream
-    /// `DBE_LOG` monitors alone, in its arrival order with the value
-    /// monitor's events ([`Self::next_arrived`]). A subscription's `first`
-    /// event is not posted when every one of those monitors holds it: the
+    /// `DBE_LOG` monitors alone. A subscription's `first` event is not posted when every one of those monitors holds it: the
     /// stored value and time while they are in step, as that event, the
     /// current value, usually is. Every later event is posted, as C posts
     /// each one.
-    async fn log_event(&mut self, result: Option<CaResult<Snapshot>>, first: bool) {
-        let snapshot = match result {
-            Some(Ok(snapshot)) => snapshot,
-            // A disconnect is the death the connection events report.
-            Some(Err(_)) => return,
-            None => {
-                self.log.monitor = None;
-                self.log.back_off();
-                return;
-            }
-        };
-        self.cache_value(&snapshot).await;
+    fn log_event(&mut self, snapshot: Snapshot, first: bool) {
+        self.cache_value(&snapshot);
         let Some(snapshot) = self.offer(snapshot, false) else {
             return;
         };
@@ -2664,24 +2216,12 @@ impl PvTask {
     /// the event carries (`setPvData`) and posts it to the downstream
     /// property monitors (`propertyEventMask()`), with upstream's status and
     /// severity and the undefined time a control type has. The value event
-    /// behind it so finds that metadata, in arrival order with it
-    /// ([`Self::next_arrived`]). Metadata that moved before the
+    /// behind it so finds that metadata. Metadata that moved before the
     /// subscription's `first` event was shown old to every monitor opened
     /// meanwhile, so the stored value is posted with it, by the value
     /// monitor's first event when that is still to come. The `DBE_LOG`
     /// monitors are passed by: to an archiver it would be a second sample.
-    async fn property_event(&mut self, result: Option<CaResult<Snapshot>>, first: bool) {
-        let event = match result {
-            None => {
-                self.property.monitor = None;
-                self.property.back_off();
-                return;
-            }
-            // A decode error is a lost update, and a disconnect is the death
-            // the connection events report.
-            Some(Err(_)) => return,
-            Some(Ok(event)) => event,
-        };
+    fn property_event(&mut self, event: Snapshot, first: bool) {
         self.property.backoff = MIN_BACKOFF;
         // On a pending life it readies the PV instead, unless it is such an
         // initial event: a pending PV takes that one's metadata and posts
@@ -2707,7 +2247,7 @@ impl PvTask {
         let held = first.then(|| pv.metadata());
         self.take_metadata(&pv, &event);
         let missed = held.is_some_and(|held| !same_metadata(&held, &pv.metadata()));
-        if first && !missed || self.value.monitor.is_some() && !pv.is_current() {
+        if first && !missed || self.value.is_open() && !pv.is_current() {
             return;
         }
         if missed && pv.post_metadata() {
@@ -2716,7 +2256,7 @@ impl PvTask {
         // The post moves the `DBE_LOG | DBE_PROPERTY` monitors to the event,
         // whose time is undefined, while the store keeps its own.
         let held = same_reading(&pv.posted(), &event);
-        if let Err(status) = pv.post_property(event).await {
+        if let Err(status) = pv.post_snapshot(event, EventMask::PROPERTY) {
             return self.unfit(status);
         }
         self.step_log(self.log_in_step && (held || self.open().log_property == 0));
@@ -2760,9 +2300,360 @@ impl PvTask {
 
     fn note_number(&mut self, value: &EpicsValue) {
         match &mut self.zero_precision {
-            ZeroPrecision::Asked(_, number_since) => *number_since |= is_number(value),
+            ZeroPrecision::Asked(number_since) => *number_since |= is_number(value),
             ZeroPrecision::NoNumber if is_number(value) => self.ask_precision(),
             _ => {}
+        }
+    }
+
+    /// C accessCB (gatePv.cc:1851-1852) updates BOTH read and write from
+    /// ca_read_access/ca_write_access; postAccessRights re-pushes when the
+    /// computed level changed on either bit. A client is only ever told
+    /// rights [`UpstreamRights`] held, so waking the clients at each change
+    /// of it leaves none on an earlier state. A loss of the read right they are
+    /// told outdates the PV before that.
+    fn access(&mut self, now: AccessRights) {
+        if !now.read && self.readable() {
+            self.end_wait();
+            self.outdate();
+            if let Some(property) = self.property.listening() {
+                property.stand = Stand::Outdated;
+            }
+        }
+        let before = std::mem::replace(&mut *self.rights.lock(), now);
+        if (now.read, now.write) != (before.read, before.write)
+            && let Some(n) = self.notifier.load_full()
+        {
+            n.notify();
+        }
+    }
+}
+
+/// One task per upstream PV: what its [`PvCore`] has to wait for, the lives of
+/// the shadow PV (`connectCB`) and the gets and monitors upstream. For a life
+/// or a read right that is back it sets the PV aside, so the metadata goes
+/// ahead of the values; its circuit goes on meanwhile. A death drops every
+/// monitor, so no event of an ended life is ever taken.
+#[cfg(tokio_backend)]
+struct PvTask {
+    station: Served,
+    /// They end with the task too.
+    monitors: Arc<Monitors>,
+    channel: Weak<CaChannel>,
+    name: RecordName,
+    /// See [`shadow_pv`].
+    long_string: bool,
+    cache: Arc<RwLock<PvCache>>,
+    /// The name's cache entry, which `ensure_subscribed` created with the
+    /// task.
+    entry: Arc<RwLock<GwPvEntry>>,
+    db: Arc<PvDatabase>,
+    /// What the channel was connected with when the life began, read ahead of
+    /// its PV, so a change in between shows as one.
+    opened_as: Option<(DbFieldType, u32)>,
+    /// Where each life's PV is registered and removed.
+    shadow: Shadow,
+    /// The shadow PV the last death removed, kept for its hooks; `Some`
+    /// while dead.
+    retired: Option<Arc<ProcessVariable>>,
+    beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
+    /// Bound on each life's control get (`metadata_seed_timeout`); zero
+    /// skips it.
+    ctrl_timeout: Duration,
+    /// See [`PvCore::wants`].
+    wants: Option<Arc<Attachments>>,
+    reactor: Reactor,
+    /// The answer [`ZeroPrecision::Asked`] waits for.
+    precision: Option<Answer>,
+    /// The answer that readies a [`ShadowLife::Pending`] with no value monitor
+    /// ([`connect_read`]).
+    connect_read: Option<Answer>,
+}
+
+/// A get's answer on its way.
+type Answer = futures_util::future::BoxFuture<'static, CaResult<Snapshot>>;
+
+/// The awaited one, if any.
+#[cfg(tokio_backend)]
+async fn answer(awaited: &mut Option<Answer>) -> CaResult<Snapshot> {
+    let Some(answer) = awaited else {
+        return std::future::pending().await;
+    };
+    let answer = answer.await;
+    *awaited = None;
+    answer
+}
+
+/// Ends at the time, if there is one.
+#[cfg(tokio_backend)]
+async fn ended(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(tokio_backend)]
+async fn interest_changed(wants: &Option<Arc<Attachments>>) {
+    match wants {
+        Some(wants) => wants.interest_changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(tokio_backend)]
+impl PvTask {
+    /// The task, borrowing what it has from the future that owns it: an
+    /// `async fn` taking `self` would hold it twice, as its argument and as
+    /// the local it moves that into.
+    async fn run(&mut self, core: Box<PvCore>) {
+        let mut aside = Some(core);
+        loop {
+            if let Some(core) = aside.take()
+                && !self.live(core).await
+            {
+                return;
+            }
+            self.tend();
+            let retry = (self.station.0.look(PvCore::next_time)).flatten();
+            tokio::select! {
+                biased;
+                () = self.station.0.called() => aside = self.station.0.set_aside(),
+                // Ahead of the interest, so the read goes out first.
+                answer = answer(&mut self.connect_read) => {
+                    self.station.0.look(|core| core.connect_read_answered(answer));
+                }
+                () = interest_changed(&self.wants) => self.monitors.follow(),
+                answer = answer(&mut self.precision) => {
+                    self.station.0.look(|core| core.precision_answered(answer));
+                }
+                () = ended(retry) => Box::pin(self.retry()).await,
+            }
+        }
+    }
+
+    /// Wait with what the PV was set aside for, and with what came behind it,
+    /// until it is live again. `false` once the channel is gone.
+    async fn live(&mut self, mut core: Box<PvCore>) -> bool {
+        while let Some((back, told)) = self.station.0.set_live(core) {
+            core = back;
+            // Boxed: a revival's control get would otherwise size every PV's
+            // task.
+            if !Box::pin(self.channel_event(&mut core, told)).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `false` once the channel is gone.
+    async fn channel_event(&mut self, core: &mut PvCore, told: Told) -> bool {
+        let Some(channel) = self.channel.upgrade() else {
+            return false;
+        };
+        let Told::Channel(event) = told else {
+            return true;
+        };
+        match event {
+            in_order::Event::Connected {
+                native,
+                count,
+                rights,
+            } => {
+                let opened_as = Some((native, count));
+                if self.opened_as != opened_as {
+                    self.death(core).await;
+                }
+                core.access(rights);
+                self.opened_as = opened_as;
+                match core.life {
+                    ShadowLife::Dead(_) => self.revive(core, &channel).await,
+                    _ => self.activate(core, &channel).await,
+                }
+            }
+            in_order::Event::Rights(now) => {
+                core.access(now);
+                match core.life {
+                    ShadowLife::Dead(_) => {}
+                    ShadowLife::Registered(..) => self.activate(core, &channel).await,
+                    ShadowLife::Pending(..) | ShadowLife::Alive(..) => {
+                        self.regain(core, &channel).await
+                    }
+                }
+            }
+            in_order::Event::Disconnected => self.death(core).await,
+            in_order::Event::End => return false,
+            in_order::Event::Value(_) | in_order::Event::Error(_) => {}
+        }
+        true
+    }
+
+    /// `gatePvData::death` (gatePv.cc:575-601): mark the cache entry
+    /// disconnected and DELETE the downstream virtual channel.
+    ///
+    /// `delete vc; vc = NULL;` (`:600-601`) is the whole point — the
+    /// downstream monitors STOP. Removing the shadow PV destroys it, which
+    /// retires every downstream channel with `CA_PROTO_SERVER_DISCONN` and
+    /// drops the GETs parked on a pending one unanswered; while it is gone
+    /// the name answers does-not-exist, C's `pverDoesNotExistHere` (`:622`).
+    ///
+    /// A get upstream answered before it went is answered still, as C runs
+    /// that `getTimeCB` before this `connectCB`, and pcas sends its reply
+    /// ahead of the channel's end and drops the events queued there
+    /// (casEventSys.cc:95-160).
+    async fn death(&mut self, core: &mut PvCore) {
+        if let ShadowLife::Dead(_) = core.life {
+            return;
+        }
+        core.end_wait();
+        core.take_beside(u64::MAX);
+        self.entry.write().await.death();
+        self.shadow.withdraw(&self.db);
+        self.retired = core.die();
+        self.precision = None;
+        self.connect_read = None;
+    }
+
+    /// `gatePvData::life` (gatePv.cc:505-556): a fresh shadow PV with the
+    /// dead one's hooks and metadata, registered [`pending`] at once so the
+    /// name is answered from the connect (`:512-518`, 543-545), then
+    /// [`Self::activate`]d. Its placeholder takes the type the channel
+    /// connected with, which the IOC may have changed.
+    ///
+    /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
+    async fn revive(&mut self, core: &mut PvCore, channel: &CaChannel) {
+        let Some(dead) = self.retired.clone() else {
+            return;
+        };
+        let shadow = dead
+            .respawn(shadow_pv(self.name.clone(), self.long_string, channel))
+            .pending();
+        let Some(pv) = self.register(shadow).await else {
+            return;
+        };
+        core.life.register(pv);
+        self.activate(core, channel).await;
+    }
+
+    /// `activate` → `get(ctrlType)` → `getCB` → `setPvData`
+    /// (gatePv.cc:398-401, 1688-1706) for the registered life: the control
+    /// get's metadata, then, cached, the first event of the monitors its
+    /// connect opened, which readies the PV ([`PvCore::offer`]).
+    /// No-cache `activate` adds the vc with no wait for a value (`:397-398`):
+    /// upstream answers its GETs and takes its puts once the metadata that
+    /// converts them is here, and with no value monitor armed
+    /// [`connect_read`]'s value readies the PV. A failed control get leaves
+    /// the metadata to the property monitor; one without the read right is
+    /// asked again at its return, which opens the monitors.
+    async fn activate(&mut self, core: &mut PvCore, channel: &CaChannel) {
+        if !matches!(core.life, ShadowLife::Registered(..)) {
+            return;
+        }
+        let deadline = deadline_from_now(self.ctrl_timeout);
+        let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
+        let Some(pv) = core.life.shadow().cloned() else {
+            return;
+        };
+        if let Some(snap) = &ctrl {
+            core.take_metadata(&pv, snap);
+        }
+        self.ask_precision(matches!(core.zero_precision, ZeroPrecision::Asked(_)));
+        if self.precision.is_some()
+            && let Ok(answer) = timeout_at(deadline, answer(&mut self.precision)).await
+        {
+            core.precision_answered(answer);
+        }
+        if !core.cached {
+            pv.forward_pending(&self.reactor);
+        }
+        if core.readable() {
+            core.life.arm();
+            self.ask_value(core);
+        }
+    }
+
+    /// Have [`connect_read`] ready a life that no value monitor will.
+    fn ask_value(&mut self, core: &PvCore) {
+        let pending = matches!(core.life, ShadowLife::Pending(..));
+        if pending && !core.cached && core.open().monitors == 0 {
+            self.connect_read = Some(Box::pin(connect_read(self.channel.clone())));
+        }
+    }
+
+    /// The revival's control get, bounded by `ctrl_timeout`.
+    async fn ctrl_get(ctrl_timeout: Duration, channel: &CaChannel) -> Option<Snapshot> {
+        if ctrl_timeout.is_zero() {
+            return None;
+        }
+        channel
+            .get_with_metadata(DbrClass::Ctrl, ctrl_timeout)
+            .await
+            .ok()
+    }
+
+    /// Get the value as a `DBR_STRING`, if its digits are `asked` for and not
+    /// on their way.
+    fn ask_precision(&mut self, asked: bool) {
+        if !asked || self.precision.is_some() {
+            return;
+        }
+        let channel = self.channel.clone();
+        self.precision = Some(Box::pin(async move {
+            let channel = channel.upgrade().ok_or(CaError::Shutdown)?;
+            let answer = channel.get_with_completion(DBR_STRING, 1).await?;
+            drop(channel);
+            answer.await
+        }));
+    }
+
+    /// The read right is back upstream. An IOC sends its monitors an event
+    /// then, a CA gateway or another server of pcas none until the value
+    /// changes, so the PV asks for one. The metadata goes first, as in
+    /// [`Self::activate`]: an IOC sends it behind the value.
+    async fn regain(&mut self, core: &mut PvCore, channel: &CaChannel) {
+        if let Some(ctrl) = Self::ctrl_get(self.ctrl_timeout, channel).await {
+            core.keep_metadata(&ctrl);
+            if let Some(property) = core.property.listening() {
+                property.stand = Stand::behind(ctrl, true);
+            }
+        } else {
+            core.property.renew_later();
+        }
+        if core.value.is_open() {
+            core.ask();
+        }
+        self.ask_value(core);
+        core.take_early();
+    }
+
+    /// Do upstream what the state has asked for: the get for its precision, and
+    /// the end of a question that is answered.
+    fn tend(&mut self) {
+        let asked = self.station.0.look(|core| {
+            let precision = matches!(core.zero_precision, ZeroPrecision::Asked(_));
+            (precision, core.question.wanted())
+        });
+        let Some((precision, question)) = asked else {
+            return;
+        };
+        self.ask_precision(precision);
+        if !question {
+            self.monitors.end_question();
+        }
+    }
+
+    /// A backoff ended: open anew, unless the cache entry was evicted and
+    /// nobody cares any more.
+    async fn retry(&mut self) {
+        let evicted = self.cache.read().await.get(&self.name).is_none();
+        let now = Instant::now();
+        let due = self
+            .station
+            .0
+            .look(|core| core.due(now))
+            .unwrap_or_default();
+        for (monitor, of) in due.into_iter().filter(|_| !evicted) {
+            self.monitors.renew(monitor, of);
         }
     }
 
@@ -2787,24 +2678,6 @@ impl PvTask {
         // `life()` for a disconnected PV (gatePv.cc:543-545).
         self.beacon_anomaly.request();
         Some(pv)
-    }
-
-    /// C accessCB (gatePv.cc:1851-1852) updates BOTH read and write from
-    /// ca_read_access/ca_write_access; postAccessRights re-pushes when the
-    /// computed level changed on either bit. A client is only ever told
-    /// rights [`UpstreamRights`] held, so waking the clients at each change
-    /// of it leaves none on an earlier state. A loss of the read right they are
-    /// told outdates the PV before that.
-    fn access(&mut self, now: AccessRights) {
-        if !(now.read && self.rights.lock().read) {
-            self.follow_loss(None);
-        }
-        let before = std::mem::replace(&mut *self.rights.lock(), now);
-        if (now.read, now.write) != (before.read, before.write)
-            && let Some(n) = self.notifier.load_full()
-        {
-            n.notify();
-        }
     }
 }
 
@@ -3431,6 +3304,24 @@ enum Created {
     OtherUpstream,
 }
 
+/// What a create serves its name from.
+#[cfg(tokio_backend)]
+enum Source {
+    Own(Arc<ProcessVariable>),
+    Upstream(UpstreamChannel),
+}
+
+#[cfg(tokio_backend)]
+struct UpstreamChannel {
+    channel: Arc<CaChannel>,
+    conn_rx: broadcast::Receiver<ConnectionEvent>,
+    /// `conn_rx` began behind events the channel had already sent.
+    late: bool,
+    called: Arc<epics_base_rs::runtime::sync::Notify>,
+    station: Arc<Station<PvCore>>,
+    monitors: Arc<Monitors>,
+}
+
 /// Manages upstream CA client connections for the gateway.
 ///
 /// Holds a single shared `CaClient` and tracks per-PV channel +
@@ -3494,10 +3385,10 @@ pub struct UpstreamManager {
     /// unread, so a test can read the shadow before the first property
     /// event seeds it.
     #[cfg(test)]
-    prop_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
+    prop_gate: ReleaseGate,
     /// Test-only hold on the next PV's value monitor, likewise.
     #[cfg(test)]
-    value_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
+    value_gate: ReleaseGate,
     /// Test-only hold on the next lookup that a reload has overtaken.
     #[cfg(test)]
     conform_gate: parking_lot::Mutex<Option<Pause>>,
@@ -3721,6 +3612,65 @@ impl UpstreamManager {
         }
     }
 
+    /// The channel of a PV's next life, `parked` or a new one, and what hears
+    /// of it. Called for each name in the order the names were asked for, and
+    /// no step of it waits: the order of the channels' creation is the order
+    /// they connect in, the one their monitors are opened in, and so the one a
+    /// C IOC brings their updates in (see [`Monitors`]).
+    fn open_upstream(
+        &self,
+        upstream_name: &str,
+        parked: Option<Arc<CaChannel>>,
+    ) -> BridgeResult<UpstreamChannel> {
+        // Create one CA channel and reuse it for both monitor and
+        // direct PUT/GET. Stored as Arc so the lifecycle guard fires
+        // exactly once when the subscription is dropped.
+        // The receiver is taken with the channel, before its search starts:
+        // a connect that wins the race publishes its rights only once. A
+        // parked channel's is taken now, so the task never replays what the
+        // channel did while parked.
+        let (channel, conn_rx, late) = match parked {
+            Some(channel) => {
+                let events = channel.connection_events();
+                (channel, events, true)
+            }
+            None => {
+                let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
+                (Arc::new(channel), events, false)
+            }
+        };
+        let called = Arc::new(epics_base_rs::runtime::sync::Notify::new());
+        let station = Arc::new(Station::aside(line_bound(), called.clone()));
+        let (value_hold, property_hold) = self.holds();
+        let monitors = Arc::new(Monitors {
+            channel: Arc::downgrade(&channel),
+            station: Arc::downgrade(&station),
+            // CACHED: the value and property monitors are armed for every life.
+            // NO-CACHE: none is armed until a downstream monitor holds it open,
+            // and it is dropped when the last one closes.
+            cached: !self.cache_mode.is_no_cache(),
+            archive: self.archive,
+            clients: Default::default(),
+            event_mask: self.event_mask,
+            value_hold,
+            property_hold,
+            standing: Default::default(),
+        });
+        // Ahead of the connect, which opens them: what they bring until the PV
+        // is served waits in its line.
+        if !monitors.attend(&channel) {
+            return Err(CaError::Shutdown.into());
+        }
+        Ok(UpstreamChannel {
+            channel,
+            conn_rx,
+            late,
+            called,
+            station,
+            monitors,
+        })
+    }
+
     /// `ensure_subscribed`, telling a name another upstream serves.
     async fn create(
         &self,
@@ -3795,6 +3745,14 @@ impl UpstreamManager {
             }
         };
 
+        let source = match own {
+            Some(own) => Source::Own(own),
+            None => Source::Upstream(self.open_upstream(upstream_name, parked)?),
+        };
+        // What is left may wait for a lock, and no other name's channel is to
+        // wait for it.
+        epics_base_rs::runtime::task::yield_now().await;
+
         // Add entry to cache (or get existing) and reset to Connecting
         let (entry, attachments) = {
             let mut cache = self.cache.write().await;
@@ -3803,36 +3761,31 @@ impl UpstreamManager {
                 let mut state = entry.write().await;
                 state.set_upstream(UpstreamState::Connecting);
                 state.clear_event_data();
-                state.follows_own = own.is_some();
+                state.follows_own = matches!(source, Source::Own(_));
                 state.attachments.clone()
             };
             (entry, attachments)
         };
         self.slots.follow(served_name, &attachments);
 
-        if let Some(own) = own {
-            return self
-                .follow_own(turn, served_name, own, judge, &entry, attachments)
-                .await;
-        }
-
-        // Create one CA channel and reuse it for both monitor and
-        // direct PUT/GET. Stored as Arc so the lifecycle guard fires
-        // exactly once when the subscription is dropped.
-        // The receiver is taken with the channel, before its search starts:
-        // a connect that wins the race publishes its rights only once. A
-        // parked channel's is taken now, so the task never replays what the
-        // channel did while parked.
-        let (channel, mut conn_rx, late) = match parked {
-            Some(channel) => {
-                let events = channel.connection_events();
-                (channel, events, true)
+        let UpstreamChannel {
+            channel,
+            mut conn_rx,
+            late,
+            called,
+            station,
+            monitors,
+        } = match source {
+            Source::Own(own) => {
+                return self
+                    .follow_own(turn, served_name, own, judge, &entry, attachments)
+                    .await;
             }
-            None => {
-                let (channel, events) = self.client.create_channel_with_events(upstream_name, 0);
-                (Arc::new(channel), events, false)
-            }
+            Source::Upstream(opened) => opened,
         };
+        let cached = monitors.cached;
+        let wants = (!cached || self.archive).then(|| attachments.clone());
+        monitors.follow_clients(attachments.clone());
 
         // Only a connected upstream channel registers a shadow PV: one
         // registered for a name absent upstream would be advertised as
@@ -3859,6 +3812,7 @@ impl UpstreamManager {
         let initial_rights = match connected {
             Ok(rights) => rights,
             Err(e) => {
+                drop(monitors);
                 // C `connectCleanup` → `death()` (gateServer.cc:1294-1370):
                 // the entry stays, dead, for the cache reaper to evict, and
                 // the channel goes on searching until then. The creates that
@@ -3913,14 +3867,18 @@ impl UpstreamManager {
         // new ASG/ASL is observed by every later read/write without
         // rebuilding the closures.
         let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(judge));
+        let target = WriteTarget {
+            served_name: served_name.into(),
+            pv_name: upstream_name.to_string(),
+            acl: acl.clone(),
+            env: self.write_env.clone(),
+        };
         let hook = build_write_hook(
-            served_name.into(),
-            upstream_name.to_string(),
+            target,
             channel.clone(),
-            acl.clone(),
-            self.write_env.clone(),
             self.reactor.clone(),
             Arc::downgrade(&turn.shadow.0),
+            Arc::downgrade(&station),
         );
         // install the read/write access hook alongside the
         // write hook, capturing the same ACF authority + this PV's
@@ -3946,9 +3904,8 @@ impl UpstreamManager {
         let pv = shadow_pv(served_name, long_string, &channel).pending();
         pv.set_write_hook(hook);
         pv.set_access_hook(access_hook);
-        pv.set_attach_hook(attachments.hook());
-        let cached = !self.cache_mode.is_no_cache();
-        let (forward, reads) = Reads::through(channel.clone(), cached);
+        pv.set_attach_hook(attach_hook(&attachments, &monitors));
+        let (forward, reads) = Reads::through(channel.clone(), cached, Arc::downgrade(&station));
         if cached {
             pv.set_read_refresh(forward);
         } else {
@@ -3978,50 +3935,51 @@ impl UpstreamManager {
             let _ = gate.reached.send(channel.clone());
             let _ = gate.release.await;
         }
-        // CACHED: the task arms the value and property monitors for every
-        // life. NO-CACHE: none is armed until a downstream monitor holds it
-        // open, and it is dropped when the last one closes.
-        let cached = !self.cache_mode.is_no_cache();
-        let wants = (!cached || self.archive).then(|| attachments.clone());
-        let (value_hold, property_hold) = self.holds();
+        let data = entry.read().await.event_data();
+        let core = Box::new(PvCore {
+            name: RecordName::from(served_name),
+            life: ShadowLife::Registered(0, pv),
+            notifier: self.access_notifier.clone(),
+            rights,
+            cached,
+            stats: self.write_env.stats.clone(),
+            archive: self.archive,
+            data,
+            value: Follower::new(),
+            property: Follower::new(),
+            log: Follower::new(),
+            question: Follower::new(),
+            reads,
+            early: Line::new(),
+            log_in_step: true,
+            alarm_in_step: true,
+            zero_precision: ZeroPrecision::Unknown,
+            precision_seeded: false,
+            initial_property: true,
+            wants: wants.clone(),
+            called,
+            reactor: self.reactor.clone(),
+        });
         let mut pv_task = PvTask {
+            station: Served(station),
+            monitors,
             channel: Arc::downgrade(&channel),
             name: RecordName::from(served_name),
             long_string,
             cache: self.cache.clone(),
             entry,
             db: self.shadow_db.clone(),
-            life: ShadowLife::Registered(0, pv),
             opened_as,
             shadow: turn.shadow.clone(),
             retired: None,
-            notifier: self.access_notifier.clone(),
             beacon_anomaly: self.write_env.beacon_anomaly.clone(),
             ctrl_timeout: self.metadata_seed_timeout,
-            rights,
-            cached,
-            stats: self.write_env.stats.clone(),
-            event_mask: self.event_mask,
-            archive: self.archive,
-            value: Follower::new(cached, None, value_hold),
-            property: Follower::new(cached, None, property_hold),
-            log: Follower::unwanted(),
-            question: Follower::unwanted(),
-            reads,
-            log_in_step: true,
-            alarm_in_step: true,
-            zero_precision: ZeroPrecision::Unknown,
-            precision_seeded: false,
-            initial_property: true,
-            lost: None,
-            regained: None,
             wants,
             reactor: self.reactor.clone(),
+            precision: None,
+            connect_read: None,
         };
-        let task = AbortOnDrop(
-            self.reactor
-                .spawn(async move { pv_task.run(conn_rx).await }),
-        );
+        let task = AbortOnDrop(self.reactor.spawn(async move { pv_task.run(core).await }));
 
         // The slot keys on `served_name`, so a repeat search for the same
         // alias is served at once and a `.pvlist` reload prunes by the served
@@ -4139,12 +4097,13 @@ impl UpstreamManager {
     /// The test holds on the next PV's value and property monitors.
     #[cfg(test)]
     fn holds(&self) -> (Hold, Hold) {
-        (self.value_gate.lock().take(), self.prop_gate.lock().take())
+        let hold = |gate: &ReleaseGate| Hold::until(gate.lock().take(), &self.reactor);
+        (hold(&self.value_gate), hold(&self.prop_gate))
     }
 
     #[cfg(not(test))]
     fn holds(&self) -> (Hold, Hold) {
-        ((), ())
+        Default::default()
     }
 
     /// Take `served_name` out of `cache` with what its slot holds of an
@@ -4687,7 +4646,7 @@ impl UpstreamManager {
 
 /// build the per-PV access hook the CA server's
 /// `compute_access` consults to report read/write rights and gate
-/// downstream reads. Symmetric to [`build_write_hook`]: it reads the
+/// downstream reads. Symmetric to `build_write_hook`: it reads the
 /// same single policy, [`WriteHookEnv::rights`], and the PV's `.pvlist` ASG/ASL,
 /// so a downstream `caget`/`camonitor` is gated by the same `can_read`
 /// the operator configured for `caput` — closing the gap where an ACF
@@ -4761,40 +4720,49 @@ fn put_callback_ended(done: WriteDone, result: CaResult<()>) {
     }
 }
 
+/// The end of a client's put callback. The client is answered when it is let
+/// go, in its turn of the PV's line or with that line.
+#[cfg(tokio_backend)]
+struct PutEnd {
+    done: Option<WriteDone>,
+    result: CaResult<()>,
+}
+
+#[cfg(tokio_backend)]
+impl Drop for PutEnd {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            put_callback_ended(done, std::mem::replace(&mut self.result, Ok(())));
+        }
+    }
+}
+
 /// Build the [`WriteHook`] closure for one upstream PV. Called once
 /// per `ensure_subscribed`; the resulting `Arc<dyn Fn …>` is installed
 /// on the shadow `ProcessVariable` so every client `caput` runs this
 /// pipeline.
 ///
-/// `served_name` is the cache/shadow-DB key (== `upstream_name` when no
-/// alias) used to read the prior cached value for the putlog `old=`
-/// field; `pv_name` is the upstream PV name written to the putlog.
-///
 /// A write [`ClientWrite::admit`] lets through goes upstream over the shared
 /// channel by the [`WriteForward`] returned, and [`ClientWrite::record`]
 /// takes its outcome, or [`Unsent`] that it never went. `shadow` holds the PV
-/// the hook is on.
+/// the hook is on, `station` its place in the order of its circuit, which the
+/// end of a put callback passes as its updates do.
+#[cfg(tokio_backend)]
 fn build_write_hook(
-    served_name: RecordName,
-    pv_name: String,
+    target: WriteTarget,
     channel: Arc<CaChannel>,
-    acl: PvAclCell,
-    env: WriteHookEnv,
     reactor: epics_base_rs::runtime::task::Reactor,
     shadow: Weak<parking_lot::Mutex<Registered>>,
+    station: Weak<Station<PvCore>>,
 ) -> WriteHook {
-    let target = Arc::new(WriteTarget {
-        served_name,
-        pv_name,
-        acl,
-        env,
-    });
+    let target = Arc::new(target);
     Arc::new(move |write: PvWrite, ctx: WriteContext| {
         let target = target.clone();
         let channel = channel.clone();
         let reactor = reactor.clone();
         let pv = shadow.upgrade().map(|held| Shadow(held).pv());
         let pv = pv.unwrap_or_default();
+        let station = station.clone();
         Box::pin(async move {
             let mut old_is_string = false;
             let old = async {
@@ -4815,6 +4783,7 @@ fn build_write_hook(
             // held, not its thread.
             let mut unsent = Unsent {
                 write: Some(client_write),
+                replaced: None,
                 pv,
                 begun: false,
                 reactor: reactor.clone(),
@@ -4830,48 +4799,45 @@ fn build_write_hook(
                     // C has a native value there whatever was read
                     // (gatePv.cc:1732-1736, :1789-1794). The get goes ahead
                     // of the put on its circuit, to be answered before it.
-                    let get = if old_is_string
+                    if old_is_string
                         && channel
                             .native_field_type()
                             .is_ok_and(|native| native != DbFieldType::String)
                     {
                         // Boxed, or the task of every put has room for it.
                         let get = class_get(&channel, DbFieldType::time_dbr_type).await;
-                        get.ok().map(Box::pin)
-                    } else {
-                        None
-                    };
-                    let replaced = async move { get?.await.ok() };
+                        unsent.replaced = get.ok().map(|get| Box::pin(get) as Answer);
+                    }
                     let Some(done) = done else {
-                        let sent = channel.put_as_dbr_nowait(dbr_type, value).await;
-                        let ok = sent.is_ok();
-                        let client_write = unsent.end();
+                        channel.put_as_dbr_nowait(dbr_type, value).await?;
+                        let (write, replaced) = unsent.end();
                         reactor.spawn(async move {
-                            client_write.record(ok, replaced.await).await;
+                            write.record(true, answered(replaced).await).await;
                         });
-                        return sent;
+                        return Ok(());
                     };
-                    let completion = match channel.put_as_dbr_with_completion(dbr_type, value).await
-                    {
-                        Ok(completion) => completion,
-                        Err(e) => {
-                            let client_write = unsent.end();
-                            reactor.spawn(async move {
-                                client_write.record(false, replaced.await).await;
-                            });
-                            return Err(e);
+                    let ended = move |result: CaResult<()>| {
+                        let (write, replaced) = unsent.end();
+                        let ok = result.is_ok();
+                        reactor.spawn(async move {
+                            // The client waits, and a get the put has passed
+                            // may answer the new value.
+                            let replaced = answered(replaced).now_or_never().flatten();
+                            write.record(ok, replaced).await;
+                        });
+                        let end = PutEnd {
+                            done: Some(done),
+                            result,
+                        };
+                        if let Some(station) = station.upgrade() {
+                            station.deliver(Told::Put(end));
                         }
                     };
-                    let client_write = unsent.end();
-                    reactor.spawn(async move {
-                        let result = completion.await;
-                        // The client waits, and a get the put has passed
-                        // may answer the new value.
-                        let replaced = replaced.now_or_never().flatten();
-                        client_write.record(result.is_ok(), replaced).await;
-                        put_callback_ended(done, result);
-                    });
-                    Ok(())
+                    // `ended` hears of a put not sent, or `unsent` is dropped.
+                    let sent = std::sync::atomic::AtomicBool::default();
+                    channel
+                        .put_in_order_unstable(Some(dbr_type), value, &sent, ended)
+                        .await
                 })
             });
             Ok(forward)
@@ -5006,15 +4972,22 @@ impl ClientWrite {
 /// uncalled: that postponed it, and the CA server runs the request again.
 struct Unsent {
     write: Option<ClientWrite>,
+    /// Upstream's answer to what the put replaces, if that was asked for.
+    replaced: Option<Answer>,
     pv: Weak<ProcessVariable>,
     begun: bool,
     reactor: epics_base_rs::runtime::task::Reactor,
 }
 
 impl Unsent {
-    fn end(mut self) -> ClientWrite {
-        self.write.take().expect("only the end takes it")
+    fn end(mut self) -> (ClientWrite, Option<Answer>) {
+        let write = self.write.take().expect("only the end takes it");
+        (write, self.replaced.take())
     }
+}
+
+async fn answered(replaced: Option<Answer>) -> Option<Snapshot> {
+    replaced?.await.ok()
 }
 
 impl Drop for Unsent {
@@ -5024,8 +4997,9 @@ impl Drop for Unsent {
         };
         // Runs under the locks of the PV's removal: `is_destroyed` takes none.
         if self.begun || self.pv.upgrade().is_none_or(|pv| pv.is_destroyed()) {
+            let replaced = self.replaced.take();
             self.reactor
-                .spawn(async move { write.log(WriteAudit::Forwarded { ok: false }).await });
+                .spawn(async move { write.record(false, answered(replaced).await).await });
         }
     }
 }
@@ -5042,7 +5016,7 @@ impl Drop for Unsent {
 async fn cached_old_for_audit(env: &WriteHookEnv, key: &[u8]) -> (String, bool) {
     let entry = env.cache.read().await.get(key);
     if let Some(entry) = entry
-        && let Some(snap) = &entry.read().await.cached
+        && let Some(snap) = &entry.read().await.cached()
     {
         let is_string = matches!(snap.value, EpicsValue::String(_));
         return (format_value_for_audit(&snap.value, 256), is_string);
@@ -5116,7 +5090,7 @@ fn putlog_outcome(scope: PutLogScope, audit: WriteAudit) -> Option<PutLogDecisio
 
 /// Emit (or suppress) the put-audit line for one write event via the
 /// single [`putlog_outcome`] owner. `old` is the event data
-/// ([`cached_old_for_audit`]), or what [`build_write_hook`] asked upstream
+/// ([`cached_old_for_audit`]), or what `build_write_hook` asked upstream
 /// for where that is a string. Errors from the
 /// log write itself are surfaced via `tracing` so a disk-full putlog
 /// doesn't silently disappear the audit trail.
@@ -5228,47 +5202,6 @@ mod tests {
             };
             assert_eq!(format_value_for_audit(&v, LIMIT), expected, "{n} chars");
         }
-    }
-    /// A pass of a [`PvTask`] polls a wait that was just armed and then only
-    /// once something woke it; the waits the woken one shares a waker with
-    /// come along, the others stay unpolled.
-    #[cfg(tokio_backend)]
-    #[test]
-    fn a_pass_polls_only_the_waits_that_woke_it() {
-        #[derive(Default)]
-        struct Probe {
-            polls: std::sync::atomic::AtomicUsize,
-            waker: parking_lot::Mutex<Option<std::task::Waker>>,
-        }
-        fn armed(probe: &Arc<Probe>) -> Armed<()> {
-            let probe = probe.clone();
-            Armed::new(std::future::poll_fn(move |cx| {
-                probe.polls.fetch_add(1, Ordering::Relaxed);
-                *probe.waker.lock() = Some(cx.waker().clone());
-                Poll::Pending
-            }))
-        }
-        let waits = [Wait::Value, Wait::Property, Wait::Wants, Wait::Retry];
-        let probes: [Arc<Probe>; 4] = Default::default();
-        let mut armed = probes.each_ref().map(armed);
-        let mut due = Due::new();
-        let mut pass = || {
-            due.begin(&Context::from_waker(std::task::Waker::noop()));
-            for (wait, armed) in waits.iter().zip(&mut armed) {
-                assert!(armed.poll(&mut due, *wait).is_pending());
-            }
-            probes
-                .each_ref()
-                .map(|probe| probe.polls.load(Ordering::Relaxed))
-        };
-        let wake = |at: usize| probes[at].waker.lock().take().unwrap().wake();
-
-        assert_eq!(pass(), [1, 1, 1, 1]);
-        assert_eq!(pass(), [1, 1, 1, 1]);
-        wake(0);
-        assert_eq!(pass(), [2, 1, 1, 1]);
-        wake(3);
-        assert_eq!(pass(), [2, 1, 2, 2]);
     }
 
     // Only the eight gated tests below host a real async CA server, so the
@@ -8610,15 +8543,13 @@ ASG(NewGroup) {
         }
     }
 
-    /// A property event and a newer value event that wait together are posted
-    /// in the order they came, however far the task was with the property
-    /// event: a monitor selecting `DBE_PROPERTY` never goes back to the value
-    /// and alarm from before the newer one, and does not end on them.
+    /// A property event and the newer value event behind it are posted in the
+    /// order they came: a monitor selecting `DBE_PROPERTY` never goes back to
+    /// the value and alarm from before the newer one, and does not end on them.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_property_monitor_never_returns_to_an_older_value() {
         use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
-        use std::future::Future;
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
         else {
@@ -8667,52 +8598,23 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
             .expect("shadow PV");
-        let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
-        let value = subscribe(DBE_VALUE | DBE_ALARM)
-            .await
-            .expect("value monitor");
-        let property = property_monitor(&channel).await.expect("property monitor");
-        // Subscribed last, it takes each event after the other two.
-        let mut probe = subscribe(DBE_VALUE | DBE_PROPERTY).await.expect("probe");
-        let mut arrived = async |v: u16| {
-            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, probe.recv()).await;
-            let event = event.expect("a probe event").expect("a live probe");
-            assert_eq!(
-                event.expect("no error").value,
-                EpicsValue::Double(f64::from(v))
-            );
-        };
-        // Whatever the task sent upstream was answered once this is.
-        let round_trip = async || {
-            let read = class_get(&channel, DbFieldType::time_dbr_type).await;
-            read.expect("read").await.expect("the read is answered");
-        };
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache,
             db.clone(),
             ShadowLife::Alive(0, pv.clone()),
-            Follower::new(true, Some(value), None),
-            Follower::new(true, Some(property), None),
         )
         .await;
-        task.initial_property = false;
-        let (_events, events_rx) = broadcast::channel(8);
-        let mut run = Box::pin(task.run(events_rx));
-        let mut pass = async || {
-            std::future::poll_fn(|cx| {
-                assert!(run.as_mut().poll(cx).is_pending(), "the task ended");
-                Poll::Ready(())
-            })
-            .await
-        };
-
-        arrived(0).await;
-        for _ in 0..4 {
-            pass().await;
-            round_trip().await;
-        }
+        task.opened_as = connected_as(&channel).await;
+        core.initial_property = false;
+        let station = task.station.0.clone();
+        assert!(task.monitors.attend(&channel));
+        let run = tokio::spawn(async move { task.run(core).await });
+        until("both monitors brought their first event", || {
+            heard(&station, [Monitor::Value, Monitor::Property])
+        })
+        .await;
         let masks = [
             DBE_PROPERTY,
             DBE_VALUE | DBE_PROPERTY,
@@ -8727,34 +8629,33 @@ ASG(NewGroup) {
         }
 
         for v in 1..=12 {
-            let passes = (v - 1) % 4 + 1;
             let held = v - 1;
             let mut ctrl = in_units(f64::from(held), &format!("u{v}"));
             ctrl.alarm = update(held).alarm;
             let post = upstream_db.post_pv_property(name, ctrl).await;
             post.expect("upstream property event");
-            arrived(held).await;
-            for _ in 0..passes {
-                pass().await;
-                round_trip().await;
-            }
             upstream
                 .set_snapshot(update(v))
                 .expect("a value of the PV's type");
-            arrived(v).await;
-            pass().await;
+            let posted = fact_budget::FACT_BUDGET;
             for (mask, rx) in &mut readers {
-                let took: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
-                    .map(|event| (event.value().as_value().cloned(), event.sevr()))
-                    .collect();
                 let read = |v: u16| (Some(EpicsValue::Double(f64::from(v))), severity(v));
                 let expected = match *mask {
                     DBE_PROPERTY => vec![read(held)],
                     _ => vec![read(held), read(v)],
                 };
-                assert_eq!(took, expected, "mask {mask}, after {passes} passes");
+                for told in expected {
+                    let event = tokio::time::timeout(posted, rx.recv()).await;
+                    let event = event.expect("an event").expect("a live monitor");
+                    let took = (event.value().as_value().cloned(), event.sevr());
+                    assert_eq!(took, told, "mask {mask}");
+                }
             }
         }
+        for (mask, rx) in &mut readers {
+            assert!(rx.try_recv().is_err(), "mask {mask}: one more");
+        }
+        run.abort();
         mgr.shutdown().await;
     }
 
@@ -8769,8 +8670,8 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "PROP:initial").await;
-        let pv = task.life.shadow().cloned().expect("alive");
+        let (task, mut core, _log, _kept, mgr) = archiving_task(port, "PROP:initial").await;
+        let pv = core.life.shadow().cloned().expect("alive");
         let mut property = shadow_monitor(&task.db, "PROP:initial", 2, DBE_PROPERTY);
         taken(&mut property);
         for (held, posts) in [("mm", 0), ("cm", 1), ("", 1)] {
@@ -8778,12 +8679,12 @@ ASG(NewGroup) {
                 "" => Default::default(),
                 units => ctrl_metadata(&in_units(1.0, units)),
             });
-            task.initial_property = true;
+            core.initial_property = true;
             let event = in_units(1.0, "mm");
-            task.property_event(Some(Ok(event.clone())), true).await;
+            core.property_event(event.clone(), true);
             assert_eq!(taken(&mut property).len(), posts, "over {held:?}");
             assert!(same_metadata(&pv.metadata(), &ctrl_metadata(&event)));
-            assert!(!task.initial_property, "over {held:?}");
+            assert!(!core.initial_property, "over {held:?}");
         }
         mgr.shutdown().await;
     }
@@ -8901,16 +8802,20 @@ ASG(NewGroup) {
             .wait_connected(fact_budget::FACT_BUDGET)
             .await
             .expect("the channel reconnects");
-        // The client re-installs a monitor kept across the death as it
-        // connects, ahead of any subscribe made after the connect on the
-        // same circuit, so the upstream holds it by a probe's first event.
+        // The client opens a monitor kept across the death anew as it connects,
+        // so by the first event of a probe behind the next life's monitors the
+        // upstream would have it beside them.
+        until("the next life's monitors reach the upstream", || {
+            returned.subscriber_count() >= armed
+        })
+        .await;
         let mut probe = channel
             .subscribe_with_mask_autosize(0.0, mgr.event_mask)
             .await
             .expect("the probe subscribes");
         fact_budget::barrier::until_async(
-            "no monitor is on the wire before the revival",
-            |&monitors: &usize| monitors != 1,
+            "no monitor but the next life's is on the wire",
+            |&monitors: &usize| monitors != armed + 1,
             |_| true,
             async |remaining| {
                 let first = tokio::time::timeout(remaining, probe.recv()).await.ok()??;
@@ -8922,7 +8827,7 @@ ASG(NewGroup) {
         drop(probe);
         // So the count the revival is checked by is the gateway's alone.
         until("the probe leaves the upstream", || {
-            returned.subscriber_count() == 0
+            returned.subscriber_count() == armed
         })
         .await;
         drop(hold);
@@ -8936,18 +8841,13 @@ ASG(NewGroup) {
             );
             epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
         }
-        // The revival's control get lands the metadata before it arms the
-        // monitors, so the units say nothing about them.
-        until("the revival re-arms the upstream monitors", || {
-            returned.subscriber_count() == armed
-        })
-        .await;
+        assert_eq!(returned.subscriber_count(), armed, "the revival's monitors");
 
         mgr.shutdown().await;
     }
 
-    /// A PV's task in `life`, cached, with no channel events of its own: the
-    /// test plays them.
+    /// A PV's task in `life`, cached. Its monitors hear of the channel what
+    /// the test plays, or all once it has them attend it.
     #[cfg(tokio_backend)]
     async fn played_task(
         channel: std::sync::Weak<CaChannel>,
@@ -8955,53 +8855,106 @@ ASG(NewGroup) {
         cache: Arc<RwLock<PvCache>>,
         db: Arc<PvDatabase>,
         life: ShadowLife,
-        value: Follower,
-        property: Follower,
-    ) -> PvTask {
+    ) -> (PvTask, Box<PvCore>) {
         let entry = cache.write().await.get_or_create(name);
         let shadow = Shadow(Arc::new(parking_lot::Mutex::new(
             life.shadow()
                 .cloned()
                 .map_or(Registered::Nothing, Registered::Pv),
         )));
-        PvTask {
-            channel,
+        let reactor = Reactor::current().expect("the gateway tests run on a reactor");
+        let called = Arc::new(Notify::new());
+        let core = Box::new(PvCore {
             name: RecordName::from(name),
-            long_string: false,
-            cache,
-            entry,
-            db,
             life,
-            opened_as: None,
-            shadow,
-            retired: None,
             notifier: Arc::new(ArcSwapOption::empty()),
-            beacon_anomaly: Arc::new(super::super::beacon::BeaconAnomaly::new()),
-            ctrl_timeout: Duration::ZERO,
+            data: entry.read().await.event_data(),
+            early: Line::new(),
+            called: called.clone(),
+            reactor: reactor.clone(),
             rights: UpstreamRights::new(parking_lot::Mutex::new(AccessRights {
                 read: true,
                 write: true,
             })),
             cached: true,
             stats: Arc::new(Stats::new(String::new())),
-            event_mask: epics_ca_rs::protocol::DBE_VALUE | epics_ca_rs::protocol::DBE_ALARM,
             archive: false,
-            value,
-            property,
-            log: Follower::unwanted(),
-            question: Follower::unwanted(),
+            value: Follower::new(),
+            property: Follower::new(),
+            log: Follower::new(),
+            question: Follower::new(),
             reads: Reads::default(),
             log_in_step: true,
             alarm_in_step: true,
             zero_precision: ZeroPrecision::Unknown,
             precision_seeded: false,
             initial_property: true,
-            lost: None,
-            regained: None,
             wants: None,
-            reactor: epics_base_rs::runtime::task::Reactor::current()
-                .expect("the gateway tests run on a reactor"),
+        });
+        let station = Served(Arc::new(Station::aside(line_bound(), called)));
+        let monitors = Arc::new(Monitors {
+            channel: channel.clone(),
+            station: Arc::downgrade(&station.0),
+            cached: true,
+            archive: false,
+            clients: Default::default(),
+            event_mask: epics_ca_rs::protocol::DBE_VALUE | epics_ca_rs::protocol::DBE_ALARM,
+            value_hold: Hold::default(),
+            property_hold: Hold::default(),
+            standing: Default::default(),
+        });
+        let task = PvTask {
+            station,
+            monitors,
+            channel,
+            name: RecordName::from(name),
+            long_string: false,
+            cache,
+            entry,
+            db,
+            opened_as: None,
+            shadow,
+            retired: None,
+            beacon_anomaly: Arc::new(super::super::beacon::BeaconAnomaly::new()),
+            ctrl_timeout: Duration::ZERO,
+            wants: None,
+            reactor,
+            precision: None,
+            connect_read: None,
+        };
+        (task, core)
+    }
+
+    /// What `channel` tells at a connect, for the test to play.
+    #[cfg(tokio_backend)]
+    async fn played_connect(channel: &CaChannel) -> impl Fn() -> in_order::Event + use<> {
+        let info = channel.info().await.expect("connected");
+        move || in_order::Event::Connected {
+            native: info.native_type,
+            count: info.element_count,
+            rights: info.access_rights,
         }
+    }
+
+    /// A monitor of the current life whose events the test plays, by number.
+    #[cfg(tokio_backend)]
+    fn played_monitor(core: &mut PvCore, monitor: Monitor) -> u64 {
+        let id = 1;
+        assert!(core.take(Told::Opened(monitor, id)).is_ok());
+        assert!(core.follower(monitor).is_open());
+        id
+    }
+
+    /// Whether the PV of `station` is live and had each monitor's first event.
+    #[cfg(tokio_backend)]
+    fn heard(station: &Station<PvCore>, monitors: [Monitor; 2]) -> bool {
+        let heard = |core: &mut PvCore| {
+            monitors.map(|monitor| {
+                let its = core.follower(monitor).listening();
+                its.is_some_and(|its| !its.stand.is_first())
+            })
+        };
+        station.look(heard) == Some([true; 2])
     }
 
     /// Polls `done` until it holds, failing with `what` after FACT_BUDGET.
@@ -9015,10 +8968,10 @@ ASG(NewGroup) {
     }
 
     /// Returns once the upstream has handled every request the gateway sent
-    /// on `name`'s channel before the call: one circuit carries them, and
-    /// the upstream answers a read on it only after the monitor adds and
-    /// cancels ahead of it. The value that made the PV current is with the
-    /// monitors by then.
+    /// on `name`'s channel before the call, not what the upstream posted. A
+    /// monitor's add or cancel reaches the circuit through the client's tasks,
+    /// which a read does not, so a channel created through them goes first.
+    /// The value that made the PV current is with the monitors by then.
     #[cfg(tokio_backend)]
     async fn upstream_caught_up(mgr: &UpstreamManager, name: &str) {
         let channel = mgr
@@ -9026,6 +8979,12 @@ ASG(NewGroup) {
             .live(name.as_bytes(), |sub| sub.channel.clone())
             .flatten()
             .expect("subscribed");
+        let of = channel.info().await.expect("connected").pv_name;
+        let behind = mgr.client().create_channel(of);
+        behind
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("connects behind the gateway's requests");
         let mut read = Box::pin(
             class_get(&channel, DbFieldType::time_dbr_type)
                 .await
@@ -9097,48 +9056,49 @@ ASG(NewGroup) {
             .await
             .expect("the first life's PV");
         let shadow = db.find_pv(name).expect("the first life's PV");
-        let first = channel
-            .subscribe_with_mask_autosize(0.0, mgr.event_mask)
-            .await
-            .expect("the first life's monitor");
 
-        // The test plays the connection events, and holds the value monitor
-        // so a pending life's first event waits unread.
-        let (events, events_rx) = broadcast::channel(8);
+        // The test plays the connection events, and holds the monitors so a
+        // pending life's first event waits unread.
         let (release_value, value_hold) = epics_base_rs::runtime::sync::oneshot::channel();
-        let mut pv_task = played_task(
+        let (mut pv_task, core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache.clone(),
             db.clone(),
             ShadowLife::Alive(0, shadow),
-            Follower::new(true, Some(first), Some(value_hold)),
-            Follower::new(false, None, None),
         )
         .await;
-        let task = tokio::spawn(async move { pv_task.run(events_rx).await });
-        monitors(1, "the first life's monitor").await;
+        pv_task.opened_as = connected_as(&channel).await;
+        let its = Arc::get_mut(&mut pv_task.monitors).expect("the task's alone");
+        its.value_hold = Hold::until(Some(value_hold), &mgr.reactor);
+        its.property_hold = its.value_hold.clone();
+        let connected = played_connect(&channel).await;
+        let its = pv_task.monitors.clone();
+        let play = |event| its.heard(event);
+        let task = tokio::spawn(async move { pv_task.run(core).await });
+        play(connected());
+        monitors(2, "the first life's monitors").await;
 
         let parked_get = |pv: Arc<epics_base_rs::server::pv::ProcessVariable>| {
             tokio::spawn(async move { pv.read_snapshot(DBR_TIME_DOUBLE).await })
         };
-        events.send(ConnectionEvent::Disconnected).unwrap();
+        play(in_order::Event::Disconnected);
         until("the death removes the PV", || db.find_pv(name).is_none()).await;
         monitors(0, "the death unmonitors").await;
 
-        events.send(ConnectionEvent::Connected).unwrap();
+        play(connected());
         until("registered at the connect", || db.find_pv(name).is_some()).await;
         let pv = db.find_pv(name).expect("registered");
         assert!(pv.is_pending(), "nothing readied it yet");
         assert!(entry.read().await.state().is_existent());
-        monitors(1, "the revival arms the value monitor").await;
+        monitors(2, "the revival opens its monitors").await;
         let get = parked_get(pv);
-        events.send(ConnectionEvent::Disconnected).unwrap();
+        play(in_order::Event::Disconnected);
         until("the death removes a pending PV", || {
             db.find_pv(name).is_none()
         })
         .await;
-        monitors(0, "a death while pending drops the armed monitor").await;
+        monitors(0, "a death while pending drops them").await;
         assert!(
             tokio::time::timeout(bound, get)
                 .await
@@ -9152,7 +9112,7 @@ ASG(NewGroup) {
             crate::ca_gateway::PvState::Disconnect
         );
 
-        events.send(ConnectionEvent::Connected).unwrap();
+        play(connected());
         until("the next life registers at its connect", || {
             db.find_pv(name).is_some()
         })
@@ -9160,10 +9120,8 @@ ASG(NewGroup) {
         let pv = db.find_pv(name).expect("registered");
         assert!(pv.is_pending());
         let get = parked_get(pv.clone());
-        monitors(1, "the next life's monitor").await;
-        release_value
-            .send(())
-            .expect("the task holds the value monitor");
+        monitors(2, "the next life's monitors").await;
+        release_value.send(()).expect("the monitors are held");
         let got = tokio::time::timeout(bound, get)
             .await
             .expect("the parked GET is answered")
@@ -9191,14 +9149,12 @@ ASG(NewGroup) {
                     .pending(),
             )
             .expect("registered");
-        let mut task = played_task(
+        let (_task, mut core) = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
-            ShadowLife::Pending(3, pv.clone(), None),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
+            ShadowLife::Pending(3, pv.clone()),
         )
         .await;
         let event = |value: f64| {
@@ -9212,21 +9168,21 @@ ASG(NewGroup) {
 
         assert!(pv.is_pending());
         assert!(
-            task.offer(event(2.0), false).is_none(),
+            core.offer(event(2.0), false).is_none(),
             "the first event is taken"
         );
-        assert!(matches!(task.life, ShadowLife::Alive(3, _)));
+        assert!(matches!(core.life, ShadowLife::Alive(3, _)));
         assert!(!pv.is_pending());
         assert_eq!(pv.snapshot().value, EpicsValue::Double(2.0));
         assert_eq!(
-            task.offer(event(4.0), false).map(|s| s.value),
+            core.offer(event(4.0), false).map(|s| s.value),
             Some(EpicsValue::Double(4.0)),
             "a raced event comes back to post"
         );
         assert_eq!(pv.snapshot().value, EpicsValue::Double(2.0));
-        task.life.die();
+        core.life.die();
         assert!(
-            task.offer(event(5.0), false).is_none(),
+            core.offer(event(5.0), false).is_none(),
             "an ended life's event is dropped"
         );
     }
@@ -9241,14 +9197,12 @@ ASG(NewGroup) {
         let db = Arc::new(PvDatabase::new());
         let fresh = || ProcessVariable::new(name, EpicsValue::Double(0.0));
         let pv = db.add_simple_pv(fresh()).expect("registered");
-        let mut task = played_task(
+        let (_task, mut core) = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
             ShadowLife::Alive(0, pv.clone()),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
         let event = |value: f64| {
@@ -9259,26 +9213,26 @@ ASG(NewGroup) {
                 std::time::SystemTime::UNIX_EPOCH,
             )
         };
-        let posted = |task: &PvTask| {
-            task.stats
+        let posted = |core: &PvCore| {
+            core.stats
                 .post_event_count
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
 
-        task.post_value(event(1.0), false);
+        core.post_value(event(1.0), false);
         assert_eq!(pv.snapshot().value, EpicsValue::Double(1.0));
-        assert_eq!(posted(&task), 1);
+        assert_eq!(posted(&core), 1);
 
         db.remove_simple_pv(name).await.expect("removed");
         let successor = db.add_simple_pv(fresh()).expect("re-registered");
-        task.post_value(event(2.0), false);
-        task.log_event(Some(Ok(event(3.0))), false).await;
+        core.post_value(event(2.0), false);
+        core.log_event(event(3.0), false);
         assert_eq!(
             successor.snapshot().value,
             EpicsValue::Double(0.0),
             "the successor took the old life's post"
         );
-        assert_eq!(posted(&task), 1, "a post to a removed PV was counted");
+        assert_eq!(posted(&core), 1, "a post to a removed PV was counted");
     }
 
     /// An event whose value the shadow PV's type does not take posts nothing,
@@ -9291,14 +9245,12 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("registered");
-        let mut task = played_task(
+        let (_task, mut core) = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
             ShadowLife::Alive(0, pv.clone()),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
         let event = || {
@@ -9309,10 +9261,10 @@ ASG(NewGroup) {
                 std::time::SystemTime::UNIX_EPOCH,
             )
         };
-        task.post_value(event(), false);
-        task.log_event(Some(Ok(event())), false).await;
+        core.post_value(event(), false);
+        core.log_event(event(), false);
         assert_eq!(pv.get(), EpicsValue::Double(1.0));
-        let posted = &task.stats.post_event_count;
+        let posted = &core.stats.post_event_count;
         assert_eq!(posted.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
@@ -9334,14 +9286,12 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("registered");
-        let mut task = played_task(
+        let (_task, mut core) = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
             ShadowLife::Alive(0, pv.clone()),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
         for (meta, served) in [
@@ -9349,7 +9299,7 @@ ASG(NewGroup) {
             (units("cm", EpicsValue::String("abc".into())), "mm"),
             (units("cm", EpicsValue::Double(1.0)), "cm"),
         ] {
-            task.property_event(Some(Ok(meta)), false).await;
+            core.property_event(meta, false);
             assert_eq!(pv.snapshot().display.expect("units").units, served);
         }
     }
@@ -9364,14 +9314,12 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("registered");
-        let mut task = played_task(
+        let (_task, mut core) = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
             ShadowLife::Alive(1, pv),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
         let digits = |text: &str| {
@@ -9389,7 +9337,7 @@ ASG(NewGroup) {
                 precision: 1,
                 ..Default::default()
             });
-            Some(Ok(event))
+            event
         };
         let mut monitor = shadow_monitor(&db, name, 1, epics_ca_rs::protocol::DBE_VALUE);
         let mut told = || {
@@ -9400,25 +9348,26 @@ ASG(NewGroup) {
             events.map(value).collect::<Vec<_>>()
         };
         assert_eq!(told(), [Some(1.0)]);
-        task.outdate();
-        task.precision_answered(digits("1.5"));
-        task.property_event(units("mm"), true).await;
+        core.outdate();
+        core.zero_precision = ZeroPrecision::Asked(false);
+        core.precision_answered(digits("1.5"));
+        core.property_event(units("mm"), true);
         assert_eq!(told(), []);
-        task.post_value(no_alarm(2.0), false);
+        core.post_value(no_alarm(2.0), false);
         assert_eq!(told(), [Some(2.0)]);
-        task.property_event(units("cm"), true).await;
+        core.property_event(units("cm"), true);
         assert_eq!(told(), [Some(2.0)]);
-        task.precision_answered(digits("1.5"));
+        core.zero_precision = ZeroPrecision::Asked(false);
+        core.precision_answered(digits("1.5"));
         assert_eq!(told(), [Some(2.0)]);
     }
 
-    /// A lag can hide an outage the upstream came back from with another type
-    /// or element count. The life then ends as in the outage, and the next one
-    /// has what the channel is connected with. It goes on while the channel is
-    /// connected with what it began with, however long its value has become.
+    /// A life ends at a connect with another type or element count than it
+    /// began with, and the next one has what the channel is connected with.
+    /// It goes on over the same ones, however long its value has become.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_lag_ends_a_life_only_over_a_retyping() {
+    async fn a_connect_ends_a_life_only_over_a_retyping() {
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
         else {
@@ -9429,38 +9378,38 @@ ASG(NewGroup) {
         let one = || EpicsValue::Double(1.0);
         let text = EpicsValue::String("abc".into());
         // The upstream PV and its value at the connect, the value its monitor
-        // brings, the value it is reopened with behind the lag, and whether
+        // brings, the value it is reopened with after that, and whether
         // the life goes on.
         let cases = [
-            ("LAG:none", Some(one()), None, None, true),
+            ("RETYPE:none", Some(one()), None, None, true),
             (
-                "LAG:grown",
+                "RETYPE:grown",
                 Some(doubles(&[1.0])),
                 Some(doubles(&[1.0; 3])),
                 None,
                 true,
             ),
             (
-                "LAG:empty",
+                "RETYPE:empty",
                 Some(doubles(&[])),
                 Some(doubles(&[1.0; 3])),
                 None,
                 true,
             ),
-            ("LAG:rec.VAL$", None, Some(chars(b"abc\0")), None, true),
-            ("LAG:rec.VAL$[7:2]", None, Some(chars(b"\0")), None, true),
-            ("LAG:same", Some(one()), None, Some(one()), true),
+            ("RETYPE:rec.VAL$", None, Some(chars(b"abc\0")), None, true),
+            ("RETYPE:rec.VAL$[7:2]", None, Some(chars(b"\0")), None, true),
+            ("RETYPE:same", Some(one()), None, Some(one()), true),
             (
-                "LAG:count",
+                "RETYPE:count",
                 Some(doubles(&[1.0])),
                 None,
                 Some(doubles(&[1.0; 3])),
                 false,
             ),
-            ("LAG:type", Some(one()), None, Some(text), false),
+            ("RETYPE:type", Some(one()), None, Some(text), false),
         ];
         let mut server = CaServer::builder().port(port).tcp_port(0).record(
-            "LAG:rec",
+            "RETYPE:rec",
             epics_base_rs::server::records::stringin::StringinRecord::new("abc"),
         );
         for (name, connected, ..) in &cases {
@@ -9486,18 +9435,17 @@ ASG(NewGroup) {
                 .wait_connected(fact_budget::FACT_BUDGET)
                 .await
                 .expect("upstream connects");
-            let mut task = played_task(
+            let (mut task, mut core) = played_task(
                 Arc::downgrade(&channel),
                 name,
                 cache.clone(),
                 db.clone(),
                 ShadowLife::Dead(0),
-                Follower::new(true, None, None),
-                Follower::new(true, None, None),
             )
             .await;
             task.retired = Some(Arc::new(ProcessVariable::new(name, one())));
-            assert!(task.connection(Ok(ConnectionEvent::Connected)).await);
+            let connect = Told::Channel((played_connect(&channel).await)());
+            assert!(task.channel_event(&mut core, connect).await);
             let pv = db.find_pv(name).expect("the life's PV");
             if let Some(value) = brought {
                 pv.set(value).expect("a value of the PV's type");
@@ -9515,8 +9463,8 @@ ASG(NewGroup) {
                 .expect("the upstream channel comes back");
             }
 
-            let lag = broadcast::error::RecvError::Lagged(1);
-            assert!(task.connection(Err(lag)).await, "{name}");
+            let connect = Told::Channel((played_connect(&channel).await)());
+            assert!(task.channel_event(&mut core, connect).await, "{name}");
             let now = db.find_pv(name).expect("served");
             assert_eq!(Arc::ptr_eq(&now, &pv), stays, "{name}");
             assert_eq!(pv.is_destroyed(), !stays, "{name}");
@@ -9607,24 +9555,26 @@ ASG(NewGroup) {
         let first = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("the first life's PV");
-        let (events, events_rx) = broadcast::channel(8);
-        let mut pv_task = played_task(
+        let (mut pv_task, core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache.clone(),
             db.clone(),
             ShadowLife::Alive(0, first),
-            Follower::new(false, None, None),
-            Follower::new(false, None, None),
         )
         .await;
-        let task = tokio::spawn(async move { pv_task.run(events_rx).await });
+        pv_task.opened_as = connected_as(&channel).await;
+        let connected = played_connect(&channel).await;
+        let monitors = pv_task.monitors.clone();
+        let play = |event| monitors.heard(event);
+        let task = tokio::spawn(async move { pv_task.run(core).await });
+        play(connected());
 
         db.remove_simple_pv(name)
             .await
             .expect("another remover takes it");
-        events.send(ConnectionEvent::Disconnected).unwrap();
-        events.send(ConnectionEvent::Connected).unwrap();
+        play(in_order::Event::Disconnected);
+        play(connected());
         until("the revival registers the name", || {
             db.find_pv(name).is_some()
         })
@@ -9634,9 +9584,9 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// A task that comes late finds behind its monitor's `Disconnected` what
-    /// the next connection sent already: the PV of the life that ended is
-    /// never fed it.
+    /// A PV that stands aside works its line off in the order it came: the
+    /// value ahead of a loss goes to the life that ends with it, and what its
+    /// monitor brings behind the loss to neither that life nor the next one.
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -9664,20 +9614,6 @@ ASG(NewGroup) {
         )
         .await;
 
-        async fn told(monitor: &mut MonitorHandle, value: f64) {
-            let told = async {
-                loop {
-                    let event = monitor.recv().await.expect("the monitor lives");
-                    if event.is_ok_and(|event| event.value == EpicsValue::Double(value)) {
-                        break;
-                    }
-                }
-            };
-            tokio::time::timeout(fact_budget::FACT_BUDGET, told)
-                .await
-                .expect("the monitor is told the value");
-        }
-
         let name = "BR3:late";
         let serve = |value| upstream.add_pv(name, EpicsValue::Double(value));
         serve(1.0).await.expect("the upstream PV");
@@ -9686,55 +9622,56 @@ ASG(NewGroup) {
             .wait_connected(fact_budget::FACT_BUDGET)
             .await
             .expect("upstream connects");
-        let monitor = channel.subscribe().await.expect("the value monitor");
-        let mut probe = channel.subscribe().await.expect("a monitor behind it");
-        told(&mut probe, 1.0).await;
-        let (events, events_rx) = broadcast::channel(8);
         let first = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
             .expect("the first life's PV");
-        let mut task = played_task(
+        let (mut task, core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache.clone(),
             db.clone(),
             ShadowLife::Alive(0, first.clone()),
-            Follower::new(true, Some(monitor), None),
-            Follower::new(false, None, None),
         )
         .await;
         task.opened_as = connected_as(&channel).await;
 
         upstream.remove_simple_pv(name).await.expect("was served");
         serve(9.0).await.expect("the upstream PV again");
-        told(&mut probe, 9.0).await;
-        for event in [
-            ConnectionEvent::Disconnected,
-            ConnectionEvent::Connected,
-            ConnectionEvent::AccessRightsChanged {
-                read: true,
-                write: true,
-            },
-        ] {
-            events.send(event).expect("the task's receiver");
-        }
+        until("the channel is back", || {
+            channel.element_count().is_ok() && upstream.find_pv(name).is_some()
+        })
+        .await;
+        let station = Arc::downgrade(&task.station.0);
+        // Of the connection before the one the task's own monitors are of.
+        let monitor = u64::MAX;
+        let value = |v| {
+            let brought = Brought::Value(Box::new(no_alarm(v)));
+            deliver(&station, Told::Monitor(Monitor::Value, monitor, brought));
+        };
+        let connected = (played_connect(&channel).await)();
+        deliver(&station, Told::Opened(Monitor::Value, monitor));
+        value(1.0);
+        deliver(&station, Told::Channel(in_order::Event::Disconnected));
+        value(8.0);
+        task.monitors.heard(connected);
+        value(8.5);
 
-        let task = tokio::spawn(async move { task.run(events_rx).await });
+        let task = tokio::spawn(async move { task.run(core).await });
         until("the next life shows the value", || {
             db.find_pv(name).is_some_and(|pv| {
                 !pv.is_pending() && pv.snapshot().value == EpicsValue::Double(9.0)
             })
         })
         .await;
-        assert_ne!(first.snapshot().value, EpicsValue::Double(9.0));
+        assert_eq!(first.snapshot().value, EpicsValue::Double(1.0));
         task.abort();
         mgr.shutdown().await;
     }
 
     /// A pending revival's property event readies it as well, as C
     /// `propEventCB` `vcAdd`s on a revival's initial event (gatePv.cc:1580-
-    /// 1602), with the metadata it carries in place first. Only the
-    /// property monitor is armed, so nothing else can ready the PV.
+    /// 1602), with the metadata it carries in place first. What the value
+    /// monitor brings is held, so nothing else can ready the PV.
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -9791,26 +9728,32 @@ ASG(NewGroup) {
             .await
             .expect("the first life's PV");
         let shadow = db.find_pv(name).expect("the first life's PV");
-        let first = property_monitor(&channel)
-            .await
-            .expect("the first life's property monitor");
-
-        let (events, events_rx) = broadcast::channel(8);
-        let mut pv_task = played_task(
+        let (mut pv_task, core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache.clone(),
             db.clone(),
             ShadowLife::Alive(0, shadow),
-            Follower::new(false, None, None),
-            Follower::new(true, Some(first), None),
         )
         .await;
-        let task = tokio::spawn(async move { pv_task.run(events_rx).await });
+        pv_task.opened_as = connected_as(&channel).await;
+        let (_held, value_hold) = epics_base_rs::runtime::sync::oneshot::channel();
+        let its = Arc::get_mut(&mut pv_task.monitors).expect("the task's alone");
+        its.value_hold = Hold::until(Some(value_hold), &mgr.reactor);
+        let connected = played_connect(&channel).await;
+        let station = pv_task.station.0.clone();
+        let its = pv_task.monitors.clone();
+        let play = |event| its.heard(event);
+        let task = tokio::spawn(async move { pv_task.run(core).await });
+        play(connected());
+        until("the first life's monitor brought its first event", || {
+            heard(&station, [Monitor::Property; 2])
+        })
+        .await;
 
-        events.send(ConnectionEvent::Disconnected).unwrap();
+        play(in_order::Event::Disconnected);
         until("the death removes the PV", || db.find_pv(name).is_none()).await;
-        events.send(ConnectionEvent::Connected).unwrap();
+        play(connected());
         until("the property event readies the revival", || {
             db.find_pv(name).is_some_and(|pv| !pv.is_pending())
         })
@@ -9826,8 +9769,8 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// A value monitor whose queue is never empty is ready at every poll;
-    /// the property event queued behind it is still applied.
+    /// A circuit that brings a PV value upon value leaves its task the lock:
+    /// the property monitor is opened under the flood, and its event posted.
     // Same in-process `CaServer` gate as the tests above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -9883,31 +9826,30 @@ ASG(NewGroup) {
             .await
             .expect("the shadow PV");
         let shadow = db.find_pv(name).expect("the shadow PV");
-        let property = property_monitor(&channel)
-            .await
-            .expect("the property monitor");
-
-        let mut value = Follower::new(true, None, None);
-        value.flood = Some(Snapshot::new(
-            EpicsValue::Double(2.0),
-            0,
-            0,
-            std::time::SystemTime::UNIX_EPOCH,
-        ));
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache.clone(),
             db.clone(),
             ShadowLife::Alive(0, shadow),
-            value,
-            Follower::new(true, Some(property), None),
         )
         .await;
         // Its first event posts, as a revival's does.
-        task.initial_property = false;
-        let (_events, events_rx) = broadcast::channel(8);
-        let task = tokio::spawn(async move { task.run(events_rx).await });
+        core.initial_property = false;
+        task.opened_as = connected_as(&channel).await;
+        let station = Arc::downgrade(&task.station.0);
+        let flooded = Arc::new(AtomicBool::new(true));
+        let flood = std::thread::spawn({
+            let flooded = flooded.clone();
+            move || {
+                while flooded.load(Ordering::Relaxed) {
+                    let brought = Brought::Value(Box::new(no_alarm(2.0)));
+                    deliver(&station, Told::Monitor(Monitor::Value, 1, brought));
+                }
+            }
+        });
+        assert!(task.monitors.attend(&channel));
+        let task = tokio::spawn(async move { task.run(core).await });
 
         until(
             "the property event is applied under the value flood",
@@ -9924,6 +9866,8 @@ ASG(NewGroup) {
         })
         .await;
 
+        flooded.store(false, Ordering::Relaxed);
+        flood.join().expect("the flood ends");
         task.abort();
         mgr.shutdown().await;
     }
@@ -11738,7 +11682,7 @@ ASG(NewGroup) {
             .expect("the read forwards");
         assert_eq!(read.value, EpicsValue::Double(5.0));
         let entry = cache.read().await.get(name).expect("its entry");
-        let stored = entry.read().await.cached.clone().expect("event data");
+        let stored = entry.read().await.cached().expect("event data");
         assert_eq!(stored.value, EpicsValue::Double(5.0));
         mgr.shutdown().await;
     }
@@ -11924,12 +11868,9 @@ ASG(NewGroup) {
         let end = put(pv, state(2), true).await.expect("a put callback");
         let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, end).await;
         assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
-        assert!(
-            logged()
-                .pop()
-                .expect("its line")
-                .ends_with(" 2 old=shut OK")
-        );
+        until("the put is logged", || logged().len() > lines).await;
+        let line = logged().pop().expect("its line");
+        assert!(line.ends_with(" 2 old=shut OK"), "{line}");
         mgr.shutdown().await;
     }
 
@@ -12727,7 +12668,7 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn value_and_log_events_are_handled_in_arrival_order() {
-        use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_VALUE};
+        use epics_ca_rs::protocol::{DBE_LOG, DBE_VALUE};
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
         else {
@@ -12753,27 +12694,36 @@ ASG(NewGroup) {
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
             .expect("shadow PV");
         let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
-        let value = subscribe(DBE_VALUE | DBE_ALARM)
-            .await
-            .expect("value monitor");
-        let log = subscribe(DBE_LOG).await.expect("log monitor");
-        // Subscribed last, it takes each write after the other two.
-        let mut probe = subscribe(DBE_LOG).await.expect("probe");
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache,
             db.clone(),
             ShadowLife::Alive(0, pv.clone()),
-            Follower::new(true, Some(value), None),
-            Follower::new(false, None, None),
         )
         .await;
-        task.archive = true;
-        task.log = Follower::new(true, Some(log), None);
+        task.opened_as = connected_as(&channel).await;
+        core.archive = true;
+        let wants = Arc::new(Attachments::default());
+        let mask = DBE_VALUE | DBE_LOG;
+        let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask });
+        let its = Arc::get_mut(&mut task.monitors).expect("the task's alone");
+        its.archive = true;
+        its.follow_clients(wants);
+        assert!(task.monitors.attend(&channel));
         let mut both = shadow_monitor(&db, name, 1, DBE_VALUE | DBE_LOG);
         assert_eq!(taken(&mut both), [0.0]);
+        let station = task.station.0.clone();
+        let run = tokio::spawn(async move { task.run(core).await });
+        until("both monitors brought their first event", || {
+            heard(&station, [Monitor::Value, Monitor::Log])
+        })
+        .await;
+        // Subscribed last, it takes each write after the other two.
+        let mut probe = subscribe(DBE_LOG).await.expect("probe");
+        taken(&mut both);
 
+        let core = station.hold();
         for v in 1..=11 {
             channel
                 .put_with_timeout(&EpicsValue::Double(f64::from(v)), fact_budget::FACT_BUDGET)
@@ -12790,129 +12740,12 @@ ASG(NewGroup) {
             },
         )
         .await;
-        let (_events, events_rx) = broadcast::channel(8);
-        let run = tokio::spawn(async move { task.run(events_rx).await });
+        assert_eq!(taken(&mut both), [] as [f64; 0]);
+        assert!(station.set_live(core).is_none(), "nothing to wait for");
         let took = values_through(&mut both, 11.0).await;
         assert!(took.is_sorted(), "taken out of write order: {took:?}");
         assert_eq!(pv.snapshot().value, EpicsValue::Double(11.0));
         run.abort();
-        mgr.shutdown().await;
-    }
-
-    /// Two events of which a pass reads the later first, as it is on a
-    /// monitor whose wait was just armed, which is polled woken or not: the
-    /// earlier is still handled first, whether its wake comes behind the
-    /// pass's look at them or, for a first event, has yet to come.
-    // Same in-process `CaServer` gate as the tests above.
-    #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_event_that_wakes_its_monitor_mid_pass_keeps_its_turn() {
-        use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
-        let Some([port]) =
-            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
-        else {
-            return;
-        };
-        let name = "AR:midpass";
-        let server = CaServer::builder()
-            .port(port)
-            .tcp_port(0)
-            .pv(name, EpicsValue::Double(0.0))
-            .build()
-            .await
-            .expect("CA server");
-        let upstream_db = server.database().clone();
-        tokio::spawn(async move { server.run().await });
-        let upstream = upstream_db.find_pv(name).expect("upstream PV");
-
-        let db = Arc::new(PvDatabase::new());
-        let cache = Arc::new(RwLock::new(PvCache::new()));
-        let mgr = pinned_manager_full(
-            db.clone(),
-            cache.clone(),
-            CacheMode::Cached,
-            NO_CONNECT_DEADLINE,
-        )
-        .await;
-        let channel = Arc::new(mgr.client.create_channel(name));
-        channel
-            .wait_connected(fact_budget::FACT_BUDGET)
-            .await
-            .expect("upstream connects");
-        let pv = db
-            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
-            .expect("shadow PV");
-        let subscribe = |mask| channel.subscribe_with_mask_autosize(0.0, mask);
-        let value = subscribe(DBE_VALUE | DBE_ALARM)
-            .await
-            .expect("value monitor");
-        // A probe takes each event after the monitors subscribed before it.
-        let arrived = async |probe: &mut MonitorHandle| {
-            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, probe.recv()).await;
-            let event = event.expect("a probe event").expect("a live probe");
-            event.expect("no error");
-        };
-        let mut probe = subscribe(DBE_VALUE).await.expect("probe");
-        arrived(&mut probe).await;
-        let property = property_monitor(&channel).await.expect("property monitor");
-        let mut probe = subscribe(DBE_VALUE | DBE_PROPERTY).await.expect("probe");
-        arrived(&mut probe).await;
-        let mut task = played_task(
-            Arc::downgrade(&channel),
-            name,
-            cache,
-            db.clone(),
-            ShadowLife::Alive(0, pv),
-            Follower::new(true, Some(value), None),
-            Follower::new(true, Some(property), None),
-        )
-        .await;
-        // The value monitor as a pass left it that found its event held, and
-        // no monitor woken since.
-        let listening = task.value.monitor.as_mut().expect("the value monitor");
-        listening.next.polled = true;
-        let mut due = Due::new();
-        due.due = 0;
-        let cx = Context::from_waker(std::task::Waker::noop());
-        let mut next = |due: &mut Due| {
-            let Input::Event(monitor) = task.next_arrived(due)? else {
-                panic!("no event");
-            };
-            let event = task.follower(monitor).next();
-            assert!(matches!(event, Some((Some(Ok(_)), _))), "{monitor:?}");
-            Some(monitor)
-        };
-
-        let took = [(); 3].map(|()| next(&mut due));
-        assert_eq!(took, [Some(Monitor::Value), Some(Monitor::Property), None]);
-        let mut v = 0;
-        let mut send = async |event| {
-            v += 1;
-            match event {
-                Monitor::Value => upstream
-                    .set_snapshot(stamped(v))
-                    .expect("a value of the PV's type"),
-                _ => {
-                    let ctrl = in_units(f64::from(v), &format!("u{v}"));
-                    let post = upstream_db.post_pv_property(name, ctrl).await;
-                    post.expect("upstream property event");
-                }
-            }
-            arrived(&mut probe).await;
-        };
-        for (earlier, later) in [
-            (Monitor::Property, Monitor::Value),
-            (Monitor::Value, Monitor::Property),
-        ] {
-            send(later).await;
-            due.begin(&cx);
-            assert_eq!(next(&mut due), Some(later));
-            due.begin(&cx);
-            send(earlier).await;
-            send(later).await;
-            let took = [(); 3].map(|()| next(&mut due));
-            assert_eq!(took, [Some(earlier), Some(later), None]);
-        }
         mgr.shutdown().await;
     }
 
@@ -12975,32 +12808,27 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("shadow PV");
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache,
             db.clone(),
             ShadowLife::Alive(0, pv),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
-        while task.value.backoff < MAX_BACKOFF {
-            task.value.back_off();
+        while core.value.backoff < MAX_BACKOFF {
+            core.back_off(Monitor::Value);
         }
-        task.ask();
-        task.death().await;
-        task.revive(&channel).await;
+        core.ask();
+        task.death(&mut core).await;
+        task.revive(&mut core, &channel).await;
         assert!(
             db.find_pv(name).is_some_and(|pv| pv.is_pending()),
             "the revival registers its PV pending"
         );
+        played_monitor(&mut core, Monitor::Value);
         assert!(
-            task.value.monitor.is_some(),
-            "the revival arms its value monitor"
-        );
-        assert!(
-            task.question.monitor.is_none(),
+            !core.question.wanted(),
             "the question ended with the life that asked it"
         );
         mgr.shutdown().await;
@@ -13043,23 +12871,26 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("shadow PV");
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache,
             db.clone(),
             ShadowLife::Alive(0, pv),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
-        task.entry.write().await.event_count = 5;
-        task.death().await;
-        assert_eq!(task.entry.read().await.event_count, 0, "after the death");
-        task.entry.write().await.event_count = 3;
-        task.revive(&channel).await;
+        core.cache_value(&stamped(1));
+        assert_eq!(task.entry.read().await.event_count(), 1);
+        task.death(&mut core).await;
+        assert_eq!(task.entry.read().await.event_count(), 0, "after the death");
+        core.cache_value(&stamped(2));
+        task.revive(&mut core, &channel).await;
         assert!(db.find_pv(name).is_some(), "the revival registers its PV");
-        assert_eq!(task.entry.read().await.event_count, 0, "after the revival");
+        assert_eq!(
+            task.entry.read().await.event_count(),
+            0,
+            "after the revival"
+        );
         mgr.shutdown().await;
     }
 
@@ -13100,20 +12931,18 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
             .expect("shadow PV");
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache,
             db.clone(),
             ShadowLife::Alive(0, pv),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
-        task.death().await;
+        task.death(&mut core).await;
         db.add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(9.0)))
             .expect("another PV takes the name");
-        task.revive(&channel).await;
+        task.revive(&mut core, &channel).await;
         assert_eq!(
             task.entry.read().await.upstream(),
             UpstreamState::Disconnect
@@ -13131,9 +12960,9 @@ ASG(NewGroup) {
         name: &'static str,
     ) -> (
         PvTask,
+        Box<PvCore>,
         epics_base_rs::server::event_queue::EventReader,
-        Arc<CaChannel>,
-        epics_base_rs::server::pv::Attached,
+        (Arc<CaChannel>, epics_base_rs::server::pv::Attached),
         UpstreamManager,
     ) {
         use epics_ca_rs::protocol::DBE_LOG;
@@ -13162,27 +12991,23 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
             .expect("shadow PV");
-        let mut task = played_task(
+        let (task, mut core) = played_task(
             Arc::downgrade(&channel),
             name,
             cache,
             db.clone(),
             ShadowLife::Alive(0, pv),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
         let wants = Arc::new(Attachments::default());
-        task.archive = true;
-        task.wants = Some(wants.clone());
-        task.post_value(stamped(0), false);
+        core.archive = true;
+        core.wants = Some(wants.clone());
+        core.post_value(stamped(0), false);
         let open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
         let mut log = shadow_monitor(&db, name, 1, DBE_LOG);
         assert_eq!(taken(&mut log), [0.0]);
-        task.log.wanted = true;
-        task.subscribe(Monitor::Log).await;
-        assert!(task.log.monitor.is_some(), "the log monitor subscribes");
-        (task, log, channel, open, mgr)
+        played_monitor(&mut core, Monitor::Log);
+        (task, core, log, (channel, open), mgr)
     }
 
     /// A log event carrying the value and time every DBE_LOG monitor holds
@@ -13195,8 +13020,8 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:held").await;
-        task.log_event(Some(Ok(stamped(0))), true).await;
+        let (_task, mut core, mut log, _kept, mgr) = archiving_task(port, "LOG:held").await;
+        core.log_event(stamped(0), true);
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -13205,23 +13030,18 @@ ASG(NewGroup) {
     /// one that brought its event since is kept, or its next would be a first
     /// one.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn only_a_monitor_that_brought_nothing_is_opened_anew() {
-        let Some([port]) =
-            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
-        else {
-            return;
-        };
-        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "META:retry").await;
-        task.subscribe(Monitor::Property).await;
+    #[test]
+    fn only_a_monitor_that_brought_nothing_is_opened_anew() {
         for (stand, anew) in [(Stand::With, false), (Stand::Outdated, true)] {
-            task.property.monitor.as_mut().expect("it subscribes").stand = stand;
-            task.property.retry_at = Some(deadline_from_now(Duration::ZERO));
-            task.retry().await;
-            let monitor = task.property.monitor.as_ref().expect("it subscribes");
-            assert_eq!(matches!(monitor.stand, Stand::New), anew);
+            let mut property = Follower::new();
+            property.opened(1);
+            let now = Instant::now();
+            let listening = property.listening().expect("open");
+            listening.stand = stand;
+            listening.renew = Some(now);
+            assert_eq!(property.due(now), anew.then_some(Some(1)));
+            assert_eq!(property.due(now), None, "twice");
         }
-        mgr.shutdown().await;
     }
 
     /// The first log event of a resubscribe after a gap in which the value
@@ -13235,14 +13055,12 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:gap").await;
-        task.log_event(Some(Ok(stamped(0))), true).await;
-        task.log_event(None, false).await;
-        task.post_value(stamped(1), false);
-        task.log.retry_at = None;
-        task.subscribe(Monitor::Log).await;
-        assert!(task.log.monitor.is_some(), "the log monitor resubscribes");
-        task.log_event(Some(Ok(stamped(1))), true).await;
+        let (_task, mut core, mut log, _kept, mgr) = archiving_task(port, "LOG:gap").await;
+        core.log_event(stamped(0), true);
+        core.brought(Monitor::Log, 1, Brought::End);
+        core.post_value(stamped(1), false);
+        played_monitor(&mut core, Monitor::Log);
+        core.log_event(stamped(1), true);
         assert_eq!(
             taken(&mut log),
             [1.0],
@@ -13263,22 +13081,18 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, log, _channel, open, mgr) = archiving_task(port, "LOG:reopen").await;
-        task.post_value(stamped(1), false);
+        let (task, mut core, log, (_channel, open), mgr) = archiving_task(port, "LOG:reopen").await;
+        core.post_value(stamped(1), false);
         drop((open, log));
-        task.follow_wants().await;
-        assert!(task.log.monitor.is_none(), "the log monitor is released");
+        assert!(core.take(Told::Closed(Monitor::Log, 1)).is_ok());
+        assert!(!core.log.wanted(), "the log monitor is released");
 
-        let wants = task.wants.clone().expect("archiving");
+        let wants = core.wants.clone().expect("archiving");
         let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
         let mut log = shadow_monitor(&task.db, "LOG:reopen", 2, DBE_LOG);
         assert_eq!(taken(&mut log), [1.0]);
-        task.follow_wants().await;
-        assert!(
-            task.log.monitor.is_some(),
-            "the log monitor subscribes anew"
-        );
-        task.log_event(Some(Ok(stamped(1))), true).await;
+        played_monitor(&mut core, Monitor::Log);
+        core.log_event(stamped(1), true);
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -13293,10 +13107,10 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "LOG:count").await;
-        let before = task.entry.read().await.event_count;
-        task.log_event(Some(Ok(stamped(1))), false).await;
-        assert_eq!(task.entry.read().await.event_count, before + 1);
+        let (task, mut core, _log, _kept, mgr) = archiving_task(port, "LOG:count").await;
+        let before = task.entry.read().await.event_count();
+        core.log_event(stamped(1), false);
+        assert_eq!(task.entry.read().await.event_count(), before + 1);
         mgr.shutdown().await;
     }
 
@@ -13312,11 +13126,11 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:repeat").await;
-        task.log_event(Some(Ok(stamped(0))), true).await;
-        task.post_value(stamped(1), false);
-        task.log_event(Some(Ok(stamped(1))), false).await;
-        task.log_event(Some(Ok(stamped(1))), false).await;
+        let (_task, mut core, mut log, _kept, mgr) = archiving_task(port, "LOG:repeat").await;
+        core.log_event(stamped(0), true);
+        core.post_value(stamped(1), false);
+        core.log_event(stamped(1), false);
+        core.log_event(stamped(1), false);
         assert_eq!(taken(&mut log), [1.0, 1.0], "a repeat was dropped");
         mgr.shutdown().await;
     }
@@ -13333,9 +13147,9 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:restore").await;
-        task.post_value(stamped(0), false);
-        task.log_event(Some(Ok(stamped(0))), true).await;
+        let (_task, mut core, mut log, _kept, mgr) = archiving_task(port, "LOG:restore").await;
+        core.post_value(stamped(0), false);
+        core.log_event(stamped(0), true);
         assert_eq!(taken(&mut log), [] as [f64; 0], "the held value came twice");
         mgr.shutdown().await;
     }
@@ -13350,9 +13164,11 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, mut log, _channel, _open, mgr) = archiving_task(port, "LOG:err").await;
-        task.log_event(Some(Err(CaError::Disconnected)), true).await;
-        task.log_event(Some(Ok(stamped(1))), false).await;
+        let (_task, mut core, mut log, _kept, mgr) = archiving_task(port, "LOG:err").await;
+        let next = Brought::Value(Box::new(stamped(1)));
+        for brought in [Brought::Error, next] {
+            core.brought(Monitor::Log, 1, brought);
+        }
         assert_eq!(
             taken(&mut log),
             [1.0],
@@ -13380,6 +13196,7 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     fn log_property_monitor(
         task: &PvTask,
+        core: &PvCore,
         name: &str,
         sid: u32,
     ) -> (
@@ -13388,13 +13205,13 @@ ASG(NewGroup) {
     ) {
         use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY};
         let mask = DBE_LOG | DBE_PROPERTY;
-        let open = task
+        let open = core
             .wants
             .as_ref()
             .expect("archiving")
             .attach(epics_base_rs::server::pv::Attach::Monitor { mask });
         let mut both = shadow_monitor(&task.db, name, sid, mask);
-        let stored = task.life.shadow().expect("alive").snapshot();
+        let stored = core.life.shadow().expect("alive").snapshot();
         assert_eq!(taken_stamped(&mut both), [(0.0, stored.timestamp)]);
         (both, open)
     }
@@ -13410,13 +13227,13 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "LOG:prop").await;
-        let (mut both, _both) = log_property_monitor(&task, "LOG:prop", 2);
+        let (task, mut core, _log, _kept, mgr) = archiving_task(port, "LOG:prop").await;
+        let (mut both, _both) = log_property_monitor(&task, &core, "LOG:prop", 2);
         let undefined = std::time::SystemTime::UNIX_EPOCH;
         let ctrl = Snapshot::new(EpicsValue::Double(0.0), 0, 0, undefined);
-        task.initial_property = false;
-        task.property_event(Some(Ok(ctrl)), false).await;
-        task.log_event(Some(Ok(stamped(0))), true).await;
+        core.initial_property = false;
+        core.property_event(ctrl, false);
+        core.log_event(stamped(0), true);
         assert_eq!(
             taken_stamped(&mut both),
             [(0.0, undefined.into()), (0.0, stamped(0).timestamp)],
@@ -13437,21 +13254,17 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, log, _channel, open, mgr) = archiving_task(port, "LOG:pass").await;
-        let (mut both, _both) = log_property_monitor(&task, "LOG:pass", 2);
+        let (task, mut core, log, (_channel, open), mgr) = archiving_task(port, "LOG:pass").await;
+        let (mut both, _both) = log_property_monitor(&task, &core, "LOG:pass", 2);
         drop((open, log));
-        task.follow_wants().await;
-        assert!(task.log.monitor.is_none(), "the log monitor is released");
+        assert!(core.take(Told::Closed(Monitor::Log, 1)).is_ok());
+        assert!(!core.log.wanted(), "the log monitor is released");
 
-        task.post_value(stamped(1), false);
-        let wants = task.wants.clone().expect("archiving");
+        core.post_value(stamped(1), false);
+        let wants = core.wants.clone().expect("archiving");
         let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
-        task.follow_wants().await;
-        assert!(
-            task.log.monitor.is_some(),
-            "the log monitor subscribes anew"
-        );
-        task.log_event(Some(Ok(stamped(1))), true).await;
+        played_monitor(&mut core, Monitor::Log);
+        core.log_event(stamped(1), true);
         assert_eq!(taken(&mut both), [1.0], "the log event was dropped as held");
         mgr.shutdown().await;
     }
@@ -13468,21 +13281,18 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, log, _channel, open, mgr) = archiving_task(port, "LOG:release").await;
-        let (mut both, _both) = log_property_monitor(&task, "LOG:release", 2);
-        task.post_value(stamped(1), false);
+        let (task, mut core, log, (_channel, open), mgr) =
+            archiving_task(port, "LOG:release").await;
+        let (mut both, _both) = log_property_monitor(&task, &core, "LOG:release", 2);
+        core.post_value(stamped(1), false);
         drop((open, log));
-        task.follow_wants().await;
-        assert!(task.log.monitor.is_none(), "the log monitor is released");
+        assert!(core.take(Told::Closed(Monitor::Log, 1)).is_ok());
+        assert!(!core.log.wanted(), "the log monitor is released");
 
-        let wants = task.wants.clone().expect("archiving");
+        let wants = core.wants.clone().expect("archiving");
         let _open = wants.attach(epics_base_rs::server::pv::Attach::Monitor { mask: DBE_LOG });
-        task.follow_wants().await;
-        assert!(
-            task.log.monitor.is_some(),
-            "the log monitor subscribes anew"
-        );
-        task.log_event(Some(Ok(stamped(1))), true).await;
+        played_monitor(&mut core, Monitor::Log);
+        core.log_event(stamped(1), true);
         assert_eq!(taken(&mut both), [1.0], "the log event was dropped as held");
         mgr.shutdown().await;
     }
@@ -13499,24 +13309,24 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "AL:stored").await;
+        let (task, mut core, _log, _kept, mgr) = archiving_task(port, "AL:stored").await;
         let mut alarm = shadow_monitor(&task.db, "AL:stored", 2, DBE_ALARM);
         assert_eq!(taken(&mut alarm), [0.0]);
 
         let entry = task.entry.clone();
         entry.write().await.set_event_data(major(1.0));
-        task.cache_value(&major(1.0)).await;
-        task.post_value(major(1.0), false);
+        core.cache_value(&major(1.0));
+        core.post_value(major(1.0), false);
         assert_eq!(taken(&mut alarm), [1.0], "a read hid the alarm");
-        task.post_value(major(2.0), false);
+        core.post_value(major(2.0), false);
         assert_eq!(taken(&mut alarm), [] as [f64; 0], "the same alarm");
 
-        task.log_event(Some(Ok(no_alarm(3.0))), false).await;
-        task.log_event(Some(Ok(no_alarm(4.0))), false).await;
+        core.log_event(no_alarm(3.0), false);
+        core.log_event(no_alarm(4.0), false);
         assert_eq!(taken(&mut alarm), [] as [f64; 0], "a log event");
-        task.post_value(no_alarm(4.0), false);
+        core.post_value(no_alarm(4.0), false);
         assert_eq!(taken(&mut alarm), [4.0], "a log event hid the alarm");
-        task.post_value(no_alarm(5.0), false);
+        core.post_value(no_alarm(5.0), false);
         assert_eq!(taken(&mut alarm), [] as [f64; 0], "the same alarm");
         mgr.shutdown().await;
     }
@@ -13533,17 +13343,17 @@ ASG(NewGroup) {
         else {
             return;
         };
-        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "FIRST:moved").await;
+        let (task, mut core, _log, _kept, mgr) = archiving_task(port, "FIRST:moved").await;
         let mut others = [DBE_ALARM, DBE_PROPERTY]
             .map(|mask| shadow_monitor(&task.db, "FIRST:moved", mask.into(), mask));
-        let mut took = |task: &mut PvTask, v: u32, first: bool| {
-            task.post_value(stamped(v), first);
+        let mut took = |core: &mut PvCore, v: u32, first: bool| {
+            core.post_value(stamped(v), first);
             others.each_mut().map(taken)
         };
-        assert_eq!(took(&mut task, 0, true), [[0.0], [0.0]], "unmoved");
-        assert_eq!(took(&mut task, 1, true), [[1.0], [1.0]], "moved");
+        assert_eq!(took(&mut core, 0, true), [[0.0], [0.0]], "unmoved");
+        assert_eq!(took(&mut core, 1, true), [[1.0], [1.0]], "moved");
         assert_eq!(
-            took(&mut task, 2, false),
+            took(&mut core, 2, false),
             [[] as [f64; 0]; 2],
             "a later one"
         );
@@ -14003,29 +13813,27 @@ ASG(NewGroup) {
         let pv = db
             .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)).pending())
             .expect("registered");
-        let mut task = played_task(
+        let (_task, mut core) = played_task(
             std::sync::Weak::new(),
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
-            ShadowLife::Pending(1, pv.clone(), None),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
+            ShadowLife::Pending(1, pv.clone()),
         )
         .await;
-        task.cached = false;
+        core.cached = false;
         let mut property = no_alarm(3.0);
         property.timestamp = std::time::SystemTime::UNIX_EPOCH.into();
         property.display = Some(DisplayInfo {
             units: "mm".into(),
             ..DisplayInfo::default()
         });
-        task.property_event(Some(Ok(property)), true).await;
+        core.property_event(property, true);
         assert!(pv.is_pending(), "readied with an undefined time");
         assert_eq!(pv.metadata().display.expect("the metadata").units, "mm");
 
         let value = no_alarm(4.0);
-        assert!(task.offer(value.clone(), false).is_none());
+        assert!(core.offer(value.clone(), false).is_none());
         assert!(!pv.is_pending());
         assert_eq!(pv.snapshot().timestamp, value.timestamp);
     }
@@ -14041,21 +13849,21 @@ ASG(NewGroup) {
             let pv = db
                 .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)).pending())
                 .expect("registered");
-            let mut task = played_task(
+            let (task, mut core) = played_task(
                 std::sync::Weak::new(),
                 name,
                 Arc::new(RwLock::new(PvCache::new())),
                 db.clone(),
-                ShadowLife::Pending(0, pv.clone(), None),
-                Follower::new(false, None, None),
-                Follower::new(false, None, None),
+                ShadowLife::Pending(0, pv.clone()),
             )
             .await;
-            task.cached = false;
-            task.entry.write().await.cached = read.map(no_alarm);
-            task.connect_read_answered(Ok(no_alarm(1.0))).await;
+            core.cached = false;
+            if let Some(read) = read {
+                task.entry.write().await.set_event_data(no_alarm(read));
+            }
+            core.connect_read_answered(Ok(no_alarm(1.0)));
             assert!(!pv.is_pending());
-            let stored = task.entry.read().await.cached.clone().expect("event data");
+            let stored = task.entry.read().await.cached().expect("event data");
             assert_eq!(stored.value, EpicsValue::Double(expected));
         }
     }
@@ -14075,17 +13883,15 @@ ASG(NewGroup) {
             let pv = db
                 .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)).pending())
                 .expect("registered");
-            let mut task = played_task(
+            let (_task, mut core) = played_task(
                 std::sync::Weak::new(),
                 name,
                 Arc::new(RwLock::new(PvCache::new())),
                 db.clone(),
-                ShadowLife::Pending(0, pv.clone(), None),
-                Follower::new(false, None, None),
-                Follower::new(false, None, None),
+                ShadowLife::Pending(0, pv.clone()),
             )
             .await;
-            task.cached = false;
+            core.cached = false;
             let mut open = Vec::new();
             let attach = |open: &mut Vec<_>, when: &'static str| {
                 for mask in masks {
@@ -14094,13 +13900,13 @@ ASG(NewGroup) {
                 }
             };
             attach(&mut open, "before the read is answered");
-            task.connect_read_answered(Ok(read.clone())).await;
+            core.connect_read_answered(Ok(read.clone()));
             assert!(!pv.is_pending());
             attach(&mut open, "between the answer and the event");
             for (when, mask, monitor) in &mut open {
                 assert!(monitor.try_recv().is_err(), "{when}, {mask}");
             }
-            task.post_value(event.clone(), true);
+            core.post_value(event.clone(), true);
             attach(&mut open, "after the event");
             for (when, mask, monitor) in &mut open {
                 let first = monitor.try_recv().expect("a first value");
@@ -14185,8 +13991,8 @@ ASG(NewGroup) {
     }
 
     /// No-cache, upstream takes the read right or the PV itself behind the
-    /// connect read's answer, the value monitor's first event still unread:
-    /// no monitor gets the value from before, each gets that from after once.
+    /// connect read's answer: each monitor gets the value from after once, and
+    /// that from before only where it was told ahead of the loss.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_loss_ahead_of_the_first_event_leaves_one_first_value() {
@@ -14217,7 +14023,8 @@ ASG(NewGroup) {
             };
             let mut upstream = hosts(7.0);
             let (release, held) = epics_base_rs::runtime::sync::oneshot::channel();
-            *mgr.value_gate.lock() = Some(held);
+            // The circuit itself tells a value from before ahead of the loss.
+            *mgr.value_gate.lock() = (name == "LOST:pv").then_some(held);
             mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
                 .await
                 .expect("upstream connects");
@@ -14269,19 +14076,25 @@ ASG(NewGroup) {
                 .await;
             }
             upstream_caught_up(&mgr, name).await;
-            release.send(()).expect("the monitor is held");
+            let before = match release.send(()) {
+                Ok(()) => &[][..],
+                Err(()) => &[7.0],
+            };
             let pv = db.find_pv(name).expect("shadow PV");
             until("the value from after is stored", || pv.is_current()).await;
             upstream_caught_up(&mgr, name).await;
             upstream.set_snapshot(no_alarm(9.0)).expect("a double");
             let [value, log, alarm, property] = &mut monitors;
             for monitor in [value, log] {
-                assert_eq!(values_through(monitor, 9.0).await, [8.0, 9.0], "{name}");
+                let told = values_through(monitor, 9.0).await;
+                assert_eq!(told, [before, &[8.0, 9.0]].concat(), "{name}");
             }
-            assert_eq!(values_through(alarm, 8.0).await, [8.0], "{name}");
+            let told = values_through(alarm, 8.0).await;
+            assert_eq!(told, [before, &[8.0]].concat(), "{name}");
             assert!(alarm.try_recv().is_err(), "{name}: twice");
             // The property monitor's own event of the return may be behind it.
-            assert_eq!(values_through(property, 8.0).await, [8.0], "{name}");
+            let told = values_through(property, 8.0).await;
+            assert_eq!(told, [before, &[8.0]].concat(), "{name}");
         }
         mgr.shutdown().await;
     }
@@ -14516,12 +14329,12 @@ ASG(NewGroup) {
             .await
             .expect("upstream connects");
         let pv = db.find_pv(name).expect("shadow PV");
-        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
-        let _open = open_monitor(&db, name, DBE_VALUE);
         until("the connect reads fail", || {
             reads.load(std::sync::atomic::Ordering::SeqCst) >= 2
         })
         .await;
+        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let _open = open_monitor(&db, name, DBE_VALUE);
         got(shadow_get(&db, name))
             .await
             .expect_err("the IOC's error reaches the GET");
@@ -14775,7 +14588,7 @@ ASG(NewGroup) {
         let monitor = open_monitor(&db, name, DBE_VALUE);
         let entry = cache.read().await.get(name).expect("cache entry");
         until("the first life takes its first event", || {
-            entry.try_read().is_ok_and(|e| e.event_count == 1)
+            entry.try_read().is_ok_and(|e| e.event_count() == 1)
         })
         .await;
 
@@ -15068,6 +14881,21 @@ ASG(NewGroup) {
             }
 
             async fn start_archiving(mode: CacheMode, archive: bool) -> Option<Self> {
+                Self::start_with(mode, |mgr| mgr.archive = archive).await
+            }
+
+            /// One whose PVs stand aside for as long as a control get is held.
+            async fn start_patient(mode: CacheMode) -> Option<Self> {
+                let patient = |mgr: &mut UpstreamManager| {
+                    mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+                };
+                Self::start_with(mode, patient).await
+            }
+
+            async fn start_with(
+                mode: CacheMode,
+                set: impl FnOnce(&mut UpstreamManager),
+            ) -> Option<Self> {
                 let [up, down] = ioc_and_gateway_ports()?;
                 let server = CaServer::builder()
                     .port(up)
@@ -15093,7 +14921,7 @@ ASG(NewGroup) {
                     NO_CONNECT_DEADLINE,
                 )
                 .await;
-                mgr.archive = archive;
+                set(&mut mgr);
                 for name in ["A", "B", "WF"] {
                     mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
                         .await
@@ -15120,6 +14948,14 @@ ASG(NewGroup) {
                     tcp_port,
                     mgr,
                 })
+            }
+
+            /// The rights to `A` upstream, both or none.
+            fn grant_a(&self, granted: bool) {
+                let (read, write) = (granted, granted);
+                let granted = AccessDecision { read, write };
+                self.a.pv.set_access_hook(Arc::new(move |_, _| granted));
+                self.upstream_rights.notify();
             }
 
             /// The gateway's own upstream channel.
@@ -15446,36 +15282,6 @@ ASG(NewGroup) {
             }
         }
 
-        /// An answer counts from its place in the queue on: its sender wakes the
-        /// task only after it has let go of that, and may come to it late.
-        #[cfg(tokio_backend)]
-        #[tokio::test]
-        async fn an_answer_is_seen_before_its_sender_wakes_the_task() {
-            let Some(gateway) = Gateway::start().await else {
-                return;
-            };
-            let channel = Arc::new(gateway.mgr.client.create_channel("A"));
-            let connected = channel.wait_connected(fact_budget::FACT_BUDGET).await;
-            connected.expect("connects upstream");
-            let (forward, reads) = Reads::through(channel, false);
-            let pv = ProcessVariable::new("P", EpicsValue::Double(0.0));
-            pv.set_read_forward(forward);
-            let (done, _asker) = ReadDone::new(|_| ());
-            Arc::new(pv)
-                .read_with(epics_base_rs::types::DBR_DOUBLE, done)
-                .await;
-            let answered = || !reads.0.answers.lock().waiting.is_empty();
-            until("the upstream answers", answered).await;
-            let mut due = Due::new();
-            let (_, place) = reads.peek(&mut due).expect("an answer");
-            let answer = reads.take(place).expect("it waits still");
-
-            assert!(reads.peek(&mut due).is_none());
-            assert!(reads.peek(&mut due).is_none());
-            reads.0.answers.lock().waiting.insert(place, answer);
-            assert!(reads.peek(&mut due).is_some());
-        }
-
         /// The answers that wait for a PV's task are those of the channels
         /// that live: a cleared one's leave, so do those of a client that
         /// goes, and one still on its way is dropped on arrival. With a cache
@@ -15499,7 +15305,9 @@ ASG(NewGroup) {
             };
             let cached = mode == CacheMode::Cached;
             // Nothing takes these.
-            let (forward, reads) = Reads::through(gateway.channel("A"), cached);
+            let station = Arc::new(Station::aside(line_bound(), Arc::new(Notify::new())));
+            let its = Arc::downgrade(&station);
+            let (forward, reads) = Reads::through(gateway.channel("A"), cached, its);
             let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
             if cached {
                 shadow.set_read_refresh(forward);
@@ -15547,15 +15355,17 @@ ASG(NewGroup) {
             assert_eq!(waiting(), 2, "it came to nobody");
         }
 
-        /// An asker that leaves between the look at its answer and the taking
-        /// of it holds up nothing that arrived behind it.
+        /// An asker that leaves while its answer waits holds up nothing that
+        /// arrived behind it.
         #[cfg(tokio_backend)]
         #[tokio::test]
         async fn an_answer_that_leaves_takes_only_its_own_place() {
             let Some(gateway) = Gateway::start().await else {
                 return;
             };
-            let (forward, reads) = Reads::through(gateway.channel("A"), false);
+            let station = Arc::new(Station::aside(line_bound(), Arc::new(Notify::new())));
+            let its = Arc::downgrade(&station);
+            let (forward, reads) = Reads::through(gateway.channel("A"), false, its);
             let pv = Arc::new(ProcessVariable::new("P", EpicsValue::Double(0.0)));
             pv.set_read_forward(forward);
             let mut askers = Vec::new();
@@ -15566,13 +15376,9 @@ ASG(NewGroup) {
                 read.await;
             }
             until("both answers", || reads.0.answers.lock().waiting.len() == 2).await;
-            let mut due = Due::new();
-            let (first_turn, first) = reads.peek(&mut due).expect("the first");
             drop(askers.remove(0));
-            assert!(reads.take(first).is_none(), "nobody asks for it");
-            let (turn, next) = reads.peek(&mut due).expect("the second");
-            assert!(turn > first_turn);
-            assert!(reads.take(next).is_some());
+            assert!(reads.take_to(u64::MAX).is_some(), "the second");
+            assert!(reads.take_to(u64::MAX).is_none());
         }
 
         /// An answer the shadow PV cannot hold is an error to the client that
@@ -15588,22 +15394,21 @@ ASG(NewGroup) {
             let channel = Arc::new(gateway.mgr.client.create_channel("S"));
             let connected = channel.wait_connected(fact_budget::FACT_BUDGET).await;
             connected.expect("connects upstream");
-            let (forward, reads) = Reads::through(channel.clone(), true);
             let pv = Arc::new(ProcessVariable::new("S", EpicsValue::Double(1.0)));
-            pv.set_read_refresh(forward);
-            let mut task = played_task(
+            let (mut task, mut core) = played_task(
                 Arc::downgrade(&channel),
                 "S",
                 gateway.mgr.cache.clone(),
                 gateway.shadow.clone(),
                 ShadowLife::Alive(0, pv.clone()),
-                Follower::unwanted(),
-                Follower::unwanted(),
             )
             .await;
-            task.reads = reads;
-            let (_events, events_rx) = broadcast::channel(8);
-            let task = tokio::spawn(async move { task.run(events_rx).await });
+            let its = Arc::downgrade(&task.station.0);
+            let (forward, reads) = Reads::through(channel.clone(), true, its);
+            pv.set_read_refresh(forward);
+            core.reads = reads;
+            task.opened_as = connected_as(&channel).await;
+            let task = tokio::spawn(async move { task.run(core).await });
 
             let (told, answer) = tokio::sync::oneshot::channel();
             let (done, _asker) = ReadDone::new(|read: Result<Snapshot, _>| {
@@ -15764,9 +15569,8 @@ ASG(NewGroup) {
             assert_eq!(client.told().await, Told::Gone);
         }
 
-        /// A PV's task that comes late finds its upstream gone behind answers
-        /// and events: the client is told of each answer before its channel
-        /// goes. Events still queued go with the channel, as with pcas.
+        /// The client is told of each answer that arrived before the upstream
+        /// went, and then that its channel is gone. Events still queued go with the channel, as with pcas.
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread")]
         async fn what_arrived_before_the_upstream_went_is_told_first() {
@@ -15776,7 +15580,6 @@ ASG(NewGroup) {
             let channel = gateway.mgr.slots.live(b"A", |sub| sub.channel.clone());
             let channel = channel.flatten().expect("its channel");
             let mut connection = channel.connection_events();
-            let entry = gateway.mgr.cache.read().await.get("A").expect("its entry");
             let mut client = gateway.client().await;
             let sid = client.channel("A").await;
             client.send([monitor(sid, 1)]).await;
@@ -15788,7 +15591,6 @@ ASG(NewGroup) {
             client.send([get(sid, 1), get(sid, 2)]).await;
             let (first, second) = (gateway.a.asked().await, gateway.a.asked().await);
 
-            let busy = entry.read().await;
             gateway.a.answer(first);
             gateway.a.post(2.0);
             gateway.a.answer(second);
@@ -15804,7 +15606,6 @@ ASG(NewGroup) {
                 while connection.recv().await != Ok(ConnectionEvent::Disconnected) {}
             })
             .await;
-            drop(busy);
 
             for expected in [reply(1, 1.5), reply(2, 2.0), Told::Gone] {
                 let mut told = client.told().await;
@@ -15862,6 +15663,12 @@ ASG(NewGroup) {
 
                 async fn start_archiving(mode: CacheMode, archive: bool) -> Option<Self> {
                     let gateway = Gateway::start_archiving(mode, archive).await?;
+                    Some(Self { gateway })
+                }
+
+                /// For [`Self::return_held`].
+                async fn start_patient() -> Option<Self> {
+                    let gateway = Gateway::start_patient(CacheMode::Cached).await?;
                     Some(Self { gateway })
                 }
 
@@ -15927,6 +15734,17 @@ ASG(NewGroup) {
                     until("the gateway's question", || source.opened() == before + 1).await;
                 }
 
+                /// The right to `name` comes back, and the gateway's PV stands
+                /// aside until its control get, returned here, is answered.
+                async fn return_held(&mut self, name: &str) -> ReadDone {
+                    self.source(name).hold(true);
+                    self.grant(name, true, true);
+                    match name {
+                        "A" => self.gateway.a.asked().await,
+                        _ => self.gateway.b.asked().await,
+                    }
+                }
+
                 /// The gateway has sent nothing for `name` that its upstream
                 /// has yet to handle.
                 async fn caught_up(&self, name: &str) {
@@ -15936,7 +15754,9 @@ ASG(NewGroup) {
 
             /// The value of the next event of a monitor upstream, `None`
             /// without the read right.
-            async fn arrived(monitor: &mut MonitorHandle) -> Option<EpicsValue> {
+            async fn arrived(
+                monitor: &mut epics_ca_rs::client::MonitorHandle,
+            ) -> Option<EpicsValue> {
                 let event = bounded("an event arrives", monitor.recv()).await;
                 event.expect("lives").map(|event| event.value).ok()
             }
@@ -16183,54 +16003,64 @@ ASG(NewGroup) {
                 a_late_right_gives_one_first_value(CacheMode::NoCache).await;
             }
 
-            /// The metadata is to be there before the first value, so a life
-            /// whose control get may have been refused for want of the read
-            /// right arms its monitors behind the return, once.
+            /// A life begun without the read right has no monitor and waits for
+            /// it; one that lost it under its control get keeps those it has.
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_life_is_armed_behind_a_control_get_that_had_the_right() {
+            async fn a_life_opens_its_monitors_once_it_has_the_right() {
                 let Some(mut rig) = Rig::start(CacheMode::Cached).await else {
                     return;
                 };
                 let channel = rig.gateway.channel("A");
                 let mut rights = channel.connection_events();
+                let granted = |granted| AccessRights {
+                    read: granted,
+                    write: granted,
+                };
                 for lost_meanwhile in [false, true] {
                     let case = format!("lost meanwhile: {lost_meanwhile}");
                     let db = Arc::new(PvDatabase::new());
                     let pv = ProcessVariable::new("LIFE", EpicsValue::Double(0.0)).pending();
                     let pv = db.add_simple_pv(pv).expect("a new PV");
-                    let mut task = played_task(
+                    let (mut task, core) = played_task(
                         Arc::downgrade(&channel),
                         "LIFE",
                         Arc::new(RwLock::new(PvCache::new())),
                         db,
                         ShadowLife::Registered(0, pv),
-                        Follower::new(true, None, None),
-                        Follower::new(true, None, None),
                     )
                     .await;
                     task.ctrl_timeout = fact_budget::FACT_BUDGET;
+                    task.opened_as = Some((DbFieldType::Double, 1));
+                    let monitors = task.monitors.clone();
+                    let connected = |rights| in_order::Event::Connected {
+                        native: DbFieldType::Double,
+                        count: 1,
+                        rights: granted(rights),
+                    };
                     rig.gateway.a.hold(lost_meanwhile);
-                    let refused = async {
-                        let asked = match lost_meanwhile {
-                            true => Some(rig.gateway.a.asked().await),
-                            false => None,
+                    if lost_meanwhile {
+                        monitors.heard(connected(true));
+                        let lost = async {
+                            let asked = rig.gateway.a.asked().await;
+                            rig.grant("A", false, false);
+                            read_right_comes_to(&mut rights, false).await;
+                            monitors.heard(in_order::Event::Rights(granted(false)));
+                            rig.gateway.a.answer(asked);
                         };
+                        assert!(tokio::join!(task.live(core), lost).0);
+                    } else {
                         rig.grant("A", false, false);
                         read_right_comes_to(&mut rights, false).await;
-                        if let Some(asked) = asked {
-                            rig.gateway.a.answer(asked);
-                        }
-                    };
-                    if lost_meanwhile {
-                        tokio::join!(task.activate(&channel), refused);
-                    } else {
-                        refused.await;
-                        task.activate(&channel).await;
+                        monitors.heard(connected(false));
+                        assert!(task.live(core).await);
                     }
-                    assert_eq!(task.life.armed(), None, "{case}");
+                    let armed = |task: &PvTask| task.station.0.look(|core| core.life.armed());
+                    let begun = lost_meanwhile.then_some(0);
+                    assert_eq!(armed(&task), Some(begun), "{case}");
 
                     rig.gateway.a.hold(false);
+                    rig.caught_up("B").await;
                     let source = &rig.gateway.a;
                     let before = source.opened();
                     source.pv.outdate();
@@ -16238,16 +16068,15 @@ ASG(NewGroup) {
                     read_right_comes_to(&mut rights, true).await;
                     let gateway_s = || source.opened() == before + 1;
                     until("the rig's own question", gateway_s).await;
-                    for armed in ["by the return", "already"] {
-                        let event = ConnectionEvent::AccessRightsChanged {
-                            read: true,
-                            write: true,
-                        };
-                        assert!(task.connection(Ok(event)).await);
-                        assert_eq!(task.life.armed(), Some(0), "{case}, {armed}");
-                    }
+                    monitors.heard(in_order::Event::Rights(granted(true)));
+                    task.station.0.called().await;
+                    let core = task.station.0.set_aside().expect("called");
+                    assert!(task.live(core).await);
+                    assert_eq!(armed(&task), Some(Some(0)), "{case}");
+                    monitors.heard(in_order::Event::Rights(granted(true)));
                     rig.caught_up("A").await;
-                    assert_eq!(source.opened(), before + 2, "{case}");
+                    let opened = source.opened() - before - 1;
+                    assert_eq!(opened, usize::from(!lost_meanwhile), "{case}");
                 }
             }
 
@@ -16616,11 +16445,10 @@ ASG(NewGroup) {
                 evicted_before_the_value(CacheMode::NoCache).await;
             }
 
-            /// Nor is a first value told that the task finds arrived behind the
-            /// notice of the next loss.
+            /// Nor is a first value told behind the notice of the next loss.
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_late_task_tells_no_first_value_from_before_another_loss() {
+            async fn no_first_value_is_told_behind_another_loss() {
                 let Some(rig) = Rig::start(CacheMode::Cached).await else {
                     return;
                 };
@@ -16635,16 +16463,12 @@ ASG(NewGroup) {
                 let before = source.opened();
                 let mut probe = channel.subscribe().await.expect("a monitor");
                 until("the probe", || source.opened() == before + 1).await;
-                let entry = rig.gateway.mgr.cache.read().await.get("A");
-                let entry = entry.expect("its entry");
-                let busy = entry.write().await;
                 source.post(7.0);
                 assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(7.0)));
                 while rights.try_recv().is_ok() {}
                 rig.grant("A", false, false);
                 read_right_comes_to(&mut rights, false).await;
                 source.pv.outdate();
-                drop(busy);
                 let mut told = Vec::new();
                 while !told.contains(&Told::Rights(0)) || !told.contains(&Told::NoReadAccess) {
                     told.push(client.told().await);
@@ -16660,12 +16484,13 @@ ASG(NewGroup) {
                 assert!(!behind.contains(&Told::Event(7.0)), "{told:?}");
             }
 
-            /// The task of the PV comes late: what arrived before the loss it
-            /// tells its clients of is not told behind it, and around a loss
-            /// that is `over` by then the value of the return is the newest.
+            /// The PV stands aside for the metadata of a return when values and
+            /// the next loss come: none of them is told behind that loss, and
+            /// around one that is `over` by then the value of its return is the
+            /// newest.
             #[cfg(tokio_backend)]
-            async fn a_late_task_comes_to_a_loss(name: &str, over: bool) {
-                let Some(rig) = Rig::start(CacheMode::Cached).await else {
+            async fn a_pv_aside_comes_to_a_loss(name: &str, over: bool) {
+                let Some(mut rig) = Rig::start_patient().await else {
                     return;
                 };
                 let source = rig.source(name).pv.clone();
@@ -16674,73 +16499,74 @@ ASG(NewGroup) {
                 assert_eq!(client.told().await, Told::Event(1.0));
                 let channel = rig.gateway.channel(name);
                 let mut rights = channel.connection_events();
+                rig.lose(name, [&mut client]).await;
+                let aside = rig.return_held(name).await;
+                assert_eq!(client.told().await, Told::Rights(3));
                 let mut probe = channel.subscribe().await.expect("a monitor");
-                assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(1.0)));
-                let entry = rig.gateway.mgr.cache.read().await.get(name);
-                let entry = entry.expect("its entry");
-                let busy = entry.read().await;
                 for value in [2.0, 3.0] {
                     post(value);
-                    assert_eq!(arrived(&mut probe).await, Some(EpicsValue::Double(value)));
-                    until("the task waits for the entry", || entry.try_read().is_err()).await;
+                    while arrived(&mut probe).await != Some(EpicsValue::Double(value)) {}
                 }
+                while rights.try_recv().is_ok() {}
                 rig.grant(name, false, false);
                 read_right_comes_to(&mut rights, false).await;
-                assert_eq!(arrived(&mut probe).await, None);
+                if source.is_relay() {
+                    source.outdate();
+                }
                 if over {
-                    if source.is_relay() {
-                        source.outdate();
-                    }
                     change(&source, 4.0);
                     rig.grant(name, true, true);
                     read_right_comes_to(&mut rights, true).await;
                 }
-                drop(busy);
+                rig.source(name).hold(false);
+                rig.source(name).answer(aside);
 
-                if over {
-                    // 3.0 waited on the monitor from before the loss.
-                    for value in [2.0, 4.0] {
-                        assert_eq!(client.told().await, Told::Event(value));
-                    }
-                } else {
-                    let mut told = Vec::new();
+                let mut told = Vec::new();
+                if !over {
                     while !told.contains(&Told::Rights(0)) || !told.contains(&Told::NoReadAccess) {
                         told.push(client.told().await);
                     }
-                    client.send([echo()]).await;
-                    while told.last() != Some(&Told::Echo) {
-                        told.push(client.told().await);
-                    }
-                    source.outdate();
                     change(&source, 4.0);
                     rig.grant(name, true, true);
-                    while !told.contains(&Told::Rights(3)) || !told.contains(&Told::Event(4.0)) {
-                        told.push(client.told().await);
-                    }
-                    assert!(!told.contains(&Told::Event(3.0)), "{told:?}");
                 }
+                while told.last() != Some(&Told::Event(4.0)) {
+                    told.push(client.told().await);
+                }
+                let denied = told.iter().position(|told| *told == Told::NoReadAccess);
+                let behind = told.iter().skip(denied.unwrap_or(told.len()));
+                let stale = |told: &&Told| matches!(told, Told::Event(v) if *v != 4.0);
+                assert_eq!(behind.filter(stale).count(), 0, "{told:?}");
                 post(5.0);
-                assert_eq!(client.told().await, Told::Event(5.0));
+                loop {
+                    match client.told().await {
+                        Told::Event(5.0) => break,
+                        Told::Event(value) => assert_eq!(value, 4.0),
+                        told => assert!(
+                            matches!(told, Told::Rights(_) | Told::NoReadAccess),
+                            "{told:?}"
+                        ),
+                    }
+                }
             }
 
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_late_task_tells_no_value_from_before_a_told_loss() {
+            async fn a_pv_aside_tells_no_value_from_before_a_told_loss() {
                 // Its upstream sends no event at the return that would hide an
                 // old value.
-                a_late_task_comes_to_a_loss("A", false).await;
+                a_pv_aside_comes_to_a_loss("A", false).await;
             }
 
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_late_task_tells_the_newest_value_around_a_loss_that_is_over() {
-                a_late_task_comes_to_a_loss("B", true).await;
+            async fn a_pv_aside_tells_the_newest_value_around_a_loss_that_is_over() {
+                a_pv_aside_comes_to_a_loss("B", true).await;
             }
 
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_late_task_asks_for_the_value_behind_a_loss_that_is_over() {
-                a_late_task_comes_to_a_loss("A", true).await;
+            async fn a_pv_aside_asks_for_the_value_behind_a_loss_that_is_over() {
+                a_pv_aside_comes_to_a_loss("A", true).await;
             }
 
             /// Metadata that changed before a loss the clients were told of is
@@ -16758,14 +16584,7 @@ ASG(NewGroup) {
                 property.send([monitor_of(sid, 1, DBE_PROPERTY)]).await;
                 assert_eq!(client.told().await, Told::Event(1.0));
                 assert_eq!(property.told().await, Told::Event(1.0));
-                let channel = rig.gateway.channel("A");
-                let mut rights = channel.connection_events();
-                let mut probe = property_monitor(&channel).await.expect("a monitor");
-                let entry = rig.gateway.mgr.cache.read().await.get("A");
-                let entry = entry.expect("its entry");
-                let busy = entry.read().await;
                 source.set(EpicsValue::Double(2.0)).expect("a double");
-                until("the task waits for the entry", || entry.try_read().is_err()).await;
                 source.set_metadata(PvMetadata {
                     display: Some(DisplayInfo {
                         units: "mm".into(),
@@ -16775,17 +16594,7 @@ ASG(NewGroup) {
                 });
                 let posted = source.post_property(source.snapshot()).await;
                 posted.expect("a double");
-                let arrived = async {
-                    while let Some(event) = probe.recv().await {
-                        if event.is_ok_and(|e| e.display.is_some_and(|d| d.units == "mm")) {
-                            break;
-                        }
-                    }
-                };
-                bounded("the metadata arrives", arrived).await;
                 rig.grant("A", false, false);
-                read_right_comes_to(&mut rights, false).await;
-                drop(busy);
 
                 // Its 2.0 is told ahead of the loss or not at all.
                 for client in [&mut client, &mut property] {
@@ -16896,13 +16705,13 @@ ASG(NewGroup) {
                 metadata_that_moved_without_the_right(CacheMode::NoCache).await;
             }
 
-            /// The right goes and comes twice before the PV's task sees any of
-            /// it: an IOC's monitors bring an event for each return, and each
-            /// client is told what they show once.
+            /// The right goes and comes again while the PV stands aside for the
+            /// metadata of its return: an IOC's monitors bring an event for each
+            /// return, and no client is told more of them than that.
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
-            async fn two_returns_a_late_task_sees_at_once_are_told_once() {
-                let Some(rig) = Rig::start(CacheMode::Cached).await else {
+            async fn a_return_behind_a_pv_aside_is_told_once() {
+                let Some(mut rig) = Rig::start_patient().await else {
                     return;
                 };
                 let source = rig.source("B").pv.clone();
@@ -16916,30 +16725,28 @@ ASG(NewGroup) {
                 }
                 let channel = rig.gateway.channel("B");
                 let mut rights = channel.connection_events();
-                let mut probe = property_monitor(&channel).await.expect("a monitor");
-                assert!(arrived(&mut probe).await.is_some());
-                let entry = rig.gateway.mgr.cache.read().await.get("B");
-                let entry = entry.expect("its entry");
-                for now in [2.0, 3.0, 4.0] {
-                    let busy = entry.read().await;
-                    rig.gateway.b.post(now - 0.5);
-                    until("the task waits", || entry.try_read().is_err()).await;
+                for (now, returns) in [(2.0, 2), (3.0, 2), (4.0, 1)] {
                     change(&source, now);
-                    for _ in 0..2 {
+                    rig.grant("B", false, false);
+                    read_right_comes_to(&mut rights, false).await;
+                    let aside = rig.return_held("B").await;
+                    read_right_comes_to(&mut rights, true).await;
+                    if returns == 2 {
                         rig.grant("B", false, false);
                         read_right_comes_to(&mut rights, false).await;
-                        assert_eq!(arrived(&mut probe).await, None);
                         rig.grant("B", true, true);
                         read_right_comes_to(&mut rights, true).await;
-                        let event = arrived(&mut probe).await;
-                        assert_eq!(event, Some(EpicsValue::Double(now)));
                     }
-                    drop(busy);
+                    rig.source("B").hold(false);
+                    rig.source("B").answer(aside);
                     for client in &mut clients {
-                        while client.told().await != Told::Event(now) {}
+                        let mut events = 0;
+                        while events == 0 {
+                            events += usize::from(client.told().await == Told::Event(now));
+                        }
                     }
-                    nothing_more(&rig, "B", &mut clients).await;
                 }
+                nothing_more(&rig, "B", &mut clients).await;
             }
 
             /// The gateway's question stands upstream unanswered when the
@@ -17178,6 +16985,530 @@ ASG(NewGroup) {
                 for client in [&mut stays, &mut next] {
                     assert_eq!(client.told().await, Told::Event(3.0));
                 }
+            }
+        }
+
+        /// What one upstream circuit brings reaches the clients in its order,
+        /// whichever PV it is of.
+        mod circuit_order {
+            use super::*;
+            use epics_base_rs::server::pv::{PvMetadata, forward_at_once};
+            use epics_base_rs::server::snapshot::DisplayInfo;
+
+            /// The PV has the new units and says so.
+            async fn post_units(source: &Source, units: u32) {
+                source.pv.set_metadata(PvMetadata {
+                    display: Some(DisplayInfo {
+                        units: units.to_string().into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                let posted = source.pv.post_property(source.pv.snapshot()).await;
+                posted.expect("its own value");
+            }
+
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn two_pvs_change_in_the_order_of_their_circuit() {
+                two_pvs_change_in_order(CacheMode::NoCache).await;
+            }
+
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn two_cached_pvs_change_in_the_order_of_their_circuit() {
+                two_pvs_change_in_order(CacheMode::Cached).await;
+            }
+
+            /// What a gateway attached to one of [`Many`]: the channel, or a
+            /// monitor for the value or for the metadata alone.
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum On {
+                Channel,
+                Value,
+                Property,
+            }
+
+            /// PVs of one IOC that keep what was attached to them, in order,
+            /// and every get asked while [`Self::held`]. `gate`, one more, does
+            /// neither.
+            struct Many {
+                upstream: Arc<PvDatabase>,
+                attached: Arc<parking_lot::Mutex<Vec<(usize, On)>>>,
+                held: Arc<parking_lot::Mutex<Option<Vec<(usize, ReadDone)>>>>,
+                shadow: Arc<PvDatabase>,
+                mgr: UpstreamManager,
+            }
+
+            impl Many {
+                const COUNT: usize = 40;
+
+                async fn start(mode: CacheMode) -> Option<Arc<Self>> {
+                    let [port] = named_port::rerun_holding_ports(
+                        [named_port::HeldPort::udp],
+                        own_process::ca_search,
+                    )?;
+                    let server = CaServer::builder()
+                        .port(port)
+                        .tcp_port(0)
+                        .pv("gate", EpicsValue::Double(0.0))
+                        .build()
+                        .await
+                        .expect("upstream CA server");
+                    let upstream = server.database().clone();
+                    tokio::spawn(async move { server.run().await });
+                    let shadow = Arc::new(PvDatabase::new());
+                    let mut mgr = pinned_manager_full(
+                        shadow.clone(),
+                        Arc::new(RwLock::new(PvCache::new())),
+                        mode,
+                        NO_CONNECT_DEADLINE,
+                    )
+                    .await;
+                    mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+                    let many = Self {
+                        upstream,
+                        attached: Arc::default(),
+                        held: Arc::new(parking_lot::Mutex::new(Some(Vec::new()))),
+                        shadow,
+                        mgr,
+                    };
+                    for of in 0..Self::COUNT {
+                        many.serve(of);
+                    }
+                    many.subscribe("gate").await;
+                    Some(Arc::new(many))
+                }
+
+                fn name(of: usize) -> String {
+                    format!("P{of}")
+                }
+
+                fn serve(&self, of: usize) {
+                    let pv = ProcessVariable::new(Self::name(of), EpicsValue::Double(1.0));
+                    let pv = self.upstream.add_simple_pv(pv).expect("a new PV");
+                    let (source, held) = (Arc::downgrade(&pv), self.held.clone());
+                    pv.set_read_forward(Arc::new(move |_, done| {
+                        match &mut *held.lock() {
+                            Some(held) => held.push((of, done)),
+                            None => done.answer(Ok(source.upgrade().expect("served").snapshot())),
+                        }
+                        Box::pin(std::future::ready(()))
+                    }));
+                    let attached = self.attached.clone();
+                    pv.set_attach_hook(Arc::new(move |what| {
+                        let on = match what {
+                            Attach::Channel => On::Channel,
+                            Attach::Monitor {
+                                mask: DBE_PROPERTY, ..
+                            } => On::Property,
+                            Attach::Monitor { .. } => On::Value,
+                        };
+                        attached.lock().push((of, on));
+                        Box::new(())
+                    }));
+                }
+
+                async fn subscribe(&self, name: &str) {
+                    let subscribed = (self.mgr)
+                        .ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                        .await;
+                    subscribed.expect("subscribes");
+                }
+
+                async fn subscribe_all(self: &Arc<Self>) {
+                    let mut all = tokio::task::JoinSet::new();
+                    for of in 0..Self::COUNT {
+                        let many = self.clone();
+                        all.spawn(async move { many.subscribe(&Self::name(of)).await });
+                    }
+                    all.join_all().await;
+                }
+
+                /// The PVs by what was attached to them since the last call,
+                /// once the value and the property monitor of each are.
+                async fn attached(&self) -> Vec<(usize, On)> {
+                    until("two monitors for each", || {
+                        let attached = self.attached.lock();
+                        let monitors = attached.iter().filter(|(_, on)| *on != On::Channel);
+                        monitors.count() >= 2 * Self::COUNT
+                    })
+                    .await;
+                    upstream_caught_up(&self.mgr, "gate").await;
+                    std::mem::take(&mut *self.attached.lock())
+                }
+
+                async fn post(&self, value: f64) {
+                    for of in 0..Self::COUNT {
+                        let pv = self.upstream.find_pv(Self::name(of)).expect("served");
+                        pv.set(EpicsValue::Double(value)).expect("a double");
+                    }
+                    upstream_caught_up(&self.mgr, "gate").await;
+                }
+
+                fn answer(&self) {
+                    for (of, done) in self.held.lock().take().expect("held") {
+                        let pv = self.upstream.find_pv(Self::name(of)).expect("served");
+                        done.answer(Ok(pv.snapshot()));
+                    }
+                }
+            }
+
+            fn both_monitors(of: usize) -> [(usize, On); 2] {
+                [(of, On::Value), (of, On::Property)]
+            }
+
+            /// A C IOC empties a client's monitors queue by queue, so two PVs
+            /// keep their order over more than a queue of them only if the one
+            /// that changes first was opened first (dbEvent.c:453-468). So the
+            /// monitors open in the order of the channels, with no get awaited,
+            /// at the connect and again at a return; what they bring ahead of a
+            /// PV's metadata waits for it.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn monitors_open_in_the_order_of_their_channels() {
+                let Some(many) = Many::start(CacheMode::Cached).await else {
+                    return;
+                };
+                for returned in [false, true] {
+                    if returned {
+                        *many.held.lock() = Some(Vec::new());
+                        for of in 0..Many::COUNT {
+                            let removed = many.upstream.remove_simple_pv(&Many::name(of)).await;
+                            removed.expect("served");
+                        }
+                        until("every PV's death", || {
+                            (0..Many::COUNT).all(|of| many.shadow.find_pv(Many::name(of)).is_none())
+                        })
+                        .await;
+                        for of in 0..Many::COUNT {
+                            many.serve(of);
+                        }
+                    } else {
+                        many.subscribe_all().await;
+                    }
+                    let attached = many.attached().await;
+                    let (channels, monitors): (Vec<_>, Vec<_>) =
+                        attached.into_iter().partition(|(_, on)| *on == On::Channel);
+                    let in_order: Vec<_> = channels
+                        .into_iter()
+                        .flat_map(|(of, _)| both_monitors(of))
+                        .collect();
+                    assert_eq!(in_order.len(), 2 * Many::COUNT, "returned: {returned}");
+                    assert_eq!(monitors, in_order, "returned: {returned}");
+
+                    until("every shadow PV", || {
+                        (0..Many::COUNT).all(|of| many.shadow.find_pv(Many::name(of)).is_some())
+                    })
+                    .await;
+                    let mut clients: Vec<_> = (0..Many::COUNT)
+                        .map(|of| shadow_monitor(&many.shadow, &Many::name(of), 1, DBE_VALUE))
+                        .collect();
+                    for value in [2.0, 3.0] {
+                        many.post(value).await;
+                    }
+                    for client in &mut clients {
+                        assert!(client.try_recv().is_err(), "a value ahead of its metadata");
+                    }
+                    many.answer();
+                    many.post(4.0).await;
+                    for (of, client) in clients.iter_mut().enumerate() {
+                        let told = values_through(client, 4.0).await;
+                        assert_eq!(told, [1.0, 2.0, 3.0, 4.0], "P{of}, returned: {returned}");
+                    }
+                }
+            }
+
+            /// With no cache they open with the client's, in its order, also
+            /// while the PV waits for its metadata.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn monitors_open_in_the_order_of_the_clients() {
+                let Some(many) = Many::start(CacheMode::NoCache).await else {
+                    return;
+                };
+                many.subscribe_all().await;
+                let order = |step: usize| (0..Many::COUNT).map(move |i| i * step % Many::COUNT);
+                many.attached.lock().clear();
+                for (step, aside) in [(17, true), (23, false)] {
+                    let open: Vec<_> = order(step)
+                        .map(|of| open_monitor(&many.shadow, &Many::name(of), DBE_VALUE))
+                        .collect();
+                    let in_order: Vec<_> = order(step).flat_map(both_monitors).collect();
+                    assert_eq!(many.attached().await, in_order, "step {step}");
+                    drop(open);
+                    if aside {
+                        many.answer();
+                    }
+                    until("none is left", || {
+                        (0..Many::COUNT).all(|of| {
+                            let pv = many.upstream.find_pv(Many::name(of)).expect("served");
+                            pv.subscriber_count() == 0
+                        })
+                    })
+                    .await;
+                }
+            }
+
+            /// A readback and the done bit behind it, as a motor record posts
+            /// them.
+            async fn two_pvs_change_in_order(mode: CacheMode) {
+                let Some(gateway) = Gateway::start_in(mode).await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                for (name, source, id) in [("A", &gateway.a, 1), ("B", &gateway.b, 2)] {
+                    let sid = client.channel(name).await;
+                    client.send([monitor(sid, id)]).await;
+                    source.monitored(true).await;
+                    source.post(2.0);
+                    while client.told().await != Told::Event(2.0) {}
+                }
+                for round in 2..=500 {
+                    let readback = 2.0 * f64::from(round);
+                    gateway.a.post(readback);
+                    gateway.b.post(readback + 1.0);
+                    let told = [client.told().await, client.told().await];
+                    let posted = [readback, readback + 1.0].map(Told::Event);
+                    assert_eq!(told, posted, "round {round}");
+                }
+            }
+
+            /// Every mix of four values, notices of new units and answers of
+            /// gets: the events come in the order of the circuit, and an answer
+            /// ahead of the events behind it. An IOC sends the units it has by
+            /// then, which may be newer than the notice.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn values_notices_and_answers_keep_the_order_of_their_circuit() {
+                #[derive(Clone, Copy, Debug)]
+                enum Step {
+                    Value,
+                    Units,
+                    Answer,
+                }
+                const VALUE: Of = Of::Monitor(1);
+                const UNITS: Of = Of::Monitor(2);
+                let Some(mut gateway) = Gateway::start_patient(CacheMode::NoCache).await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("B").await;
+                client.send([monitor(sid, 1)]).await;
+                client.send([ctrl_monitor(sid, 2, DBE_PROPERTY)]).await;
+                gateway.b.monitored(true).await;
+                let (mut value, mut units) = (2.0, 1);
+                gateway.b.post(value);
+                post_units(&gateway.b, units).await;
+                let mut behind = [false; 2];
+                while behind != [true; 2] {
+                    let told = reading(&mut client).await;
+                    behind[0] |= told == (VALUE, value, None);
+                    behind[1] |= told == (UNITS, value, Some(units));
+                }
+                gateway.b.hold(true);
+                for word in 0..81 {
+                    let steps = [1, 3, 9, 27]
+                        .map(|digit| [Step::Value, Step::Units, Step::Answer][word / digit % 3]);
+                    let mut asked = std::collections::VecDeque::new();
+                    for id in 0..4 {
+                        if let Step::Answer = steps[id as usize] {
+                            client.send([get(sid, id)]).await;
+                            asked.push_back((id, gateway.b.asked().await));
+                        }
+                    }
+                    let (mut events, mut answers) = (Vec::new(), Vec::new());
+                    for step in steps {
+                        match step {
+                            Step::Value => {
+                                value += 1.0;
+                                gateway.b.post(value);
+                                events.push((VALUE, value, None));
+                            }
+                            Step::Units => {
+                                units += 1;
+                                post_units(&gateway.b, units).await;
+                                events.push((UNITS, value, Some(units)));
+                            }
+                            Step::Answer => {
+                                let (id, done) = asked.pop_front().expect("one for each");
+                                gateway.b.answer(done);
+                                answers.push((Of::Get(id), value, events.len()));
+                            }
+                        }
+                    }
+                    let (mut events_told, mut shown) = (0, 0);
+                    let mut answers = answers.into_iter();
+                    for _ in steps {
+                        let told = reading(&mut client).await;
+                        let (of, value, its_units) = told;
+                        if let Of::Get(_) = of {
+                            let (asked, read, ahead) = answers.next().expect("one for each");
+                            assert_eq!((of, value), (asked, read), "{steps:?}");
+                            assert!(events_told <= ahead, "{steps:?}: {told:?} too late");
+                            continue;
+                        }
+                        let (monitor, posted, at_least) = events[events_told];
+                        events_told += 1;
+                        assert_eq!((of, value), (monitor, posted), "{steps:?}");
+                        assert!(its_units >= at_least, "{steps:?}: {told:?}");
+                        let its_units = its_units.unwrap_or(shown);
+                        assert!((shown..=units).contains(&its_units), "{steps:?}: {told:?}");
+                        shown = its_units;
+                    }
+                }
+            }
+
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Of {
+                Monitor(u32),
+                Get(u32),
+            }
+
+            /// The next event or answer: whose it is, its value and, of a
+            /// control type, its units, 0 before there are any.
+            async fn reading(client: &mut Client) -> (Of, f64, Option<u32>) {
+                loop {
+                    let (header, body) = client.message().await;
+                    let of = match header.cmmd {
+                        CA_PROTO_EVENT_ADD => Of::Monitor(header.available),
+                        CA_PROTO_READ_NOTIFY => Of::Get(header.available),
+                        _ => continue,
+                    };
+                    let units = body.get(8..16).map(|units| {
+                        let units = units.split(|&byte| byte == 0).next();
+                        let units = std::str::from_utf8(units.expect("one part"));
+                        units.expect("text").parse().unwrap_or(0)
+                    });
+                    let at = units.map_or(0, |_| 80);
+                    let value = f64::from_be_bytes(body[at..at + 8].try_into().unwrap());
+                    return (of, value, units);
+                }
+            }
+
+            /// The clients of a PV whose control get hangs wait for it, those
+            /// of another do not.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pv_aside_keeps_no_other_waiting() {
+                let Some(mut gateway) = Gateway::start_patient(CacheMode::NoCache).await else {
+                    return;
+                };
+                gateway.grant_a(false);
+                let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
+                let readable = || {
+                    let hook = shadow.access_hook().expect("the gateway's");
+                    hook(b"", b"").read
+                };
+                until("the gateway has the loss", || !readable()).await;
+                let mut client = gateway.client().await;
+                let sid = client.channel("B").await;
+                client.send([monitor(sid, 1)]).await;
+                gateway.b.monitored(true).await;
+                gateway.b.post(2.0);
+                while client.told().await != Told::Event(2.0) {}
+
+                gateway.a.hold(true);
+                gateway.grant_a(true);
+                let held = gateway.a.asked().await;
+                for value in (3..100).map(f64::from) {
+                    gateway.b.post(value);
+                    assert_eq!(client.told().await, Told::Event(value));
+                }
+                gateway.a.answer(held);
+                gateway.a.hold(false);
+                until("the gateway has the return", readable).await;
+            }
+
+            /// The IOC ends a put callback behind the value it left, and the PV
+            /// stands aside: the client hears of the end once the shadow PV has
+            /// that value, and not before.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_put_ends_behind_the_values_before_its_end() {
+                let Some(mut gateway) = Gateway::start_patient(CacheMode::Cached).await else {
+                    return;
+                };
+                let (took, mut puts) = mpsc::unbounded_channel();
+                gateway.a.pv.set_write_hook(Arc::new(move |_, _| {
+                    let took = took.clone();
+                    Box::pin(async move {
+                        let forward: WriteForward = forward_at_once(move |done| {
+                            let _ = took.send(done);
+                            Ok(())
+                        });
+                        Ok(forward)
+                    })
+                }));
+                let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                let other = client.channel("B").await;
+                client.send([monitor(other, 1)]).await;
+                assert_eq!(client.told().await, Told::Event(1.0));
+                gateway.b.monitored(true).await;
+                client.send([put_callback(sid, 7, 2.0)]).await;
+                let done = bounded("the put reaches the upstream", puts.recv()).await;
+                let done = done.flatten().expect("a callback");
+                gateway.grant_a(false);
+                assert_eq!(client.told().await, Told::Rights(0));
+                gateway.a.hold(true);
+                gateway.grant_a(true);
+                let held = gateway.a.asked().await;
+                assert_eq!(client.told().await, Told::Rights(3));
+
+                // The upstream sends a put's end ahead of the values it has
+                // queued. B's are on the same circuit, behind what it sent.
+                gateway.a.post(5.0);
+                gateway.b.post(2.0);
+                assert_eq!(client.told().await, Told::Event(2.0));
+                done.succeed();
+                gateway.b.post(3.0);
+                assert_eq!(client.told().await, Told::Event(3.0));
+
+                gateway.a.answer(held);
+                while client.told().await != Told::Put(7, ECA_NORMAL) {}
+                assert_eq!(shadow.get(), EpicsValue::Double(5.0));
+            }
+
+            /// Clients come and go while the PV changes as fast as it can: the
+            /// gateway lets its monitors go as their events come in.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn monitors_close_while_their_events_come_in() {
+                let Some(gateway) = Gateway::start().await else {
+                    return;
+                };
+                let over = Arc::new(AtomicBool::new(false));
+                let posts = {
+                    let (pv, over) = (gateway.b.pv.clone(), over.clone());
+                    std::thread::spawn(move || {
+                        for value in (2..).map(f64::from) {
+                            pv.set(EpicsValue::Double(value)).expect("its type");
+                            if over.load(Ordering::SeqCst) {
+                                return value;
+                            }
+                            std::thread::yield_now();
+                        }
+                        unreachable!("it ends when it is over")
+                    })
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("B").await;
+                let mut last = 0.0;
+                for id in 1..=300 {
+                    client.send([monitor(sid, id)]).await;
+                    let (of, value, _) = reading(&mut client).await;
+                    assert_eq!(of, Of::Monitor(id));
+                    assert!(value >= last, "{value} behind {last}");
+                    last = value;
+                    client.send([cancel(sid, id), echo()]).await;
+                    while client.told().await != Told::Echo {}
+                }
+                over.store(true, Ordering::SeqCst);
+                let newest = posts.join().expect("the posts end");
+                client.send([monitor(sid, 301)]).await;
+                while reading(&mut client).await.1 != newest {}
             }
         }
 
@@ -19273,10 +19604,10 @@ ASG(NewGroup) {
     }
 
     /// A life whose control get was open while the right went and came back
-    /// behind a full callback queue is told to arm its monitors.
+    /// behind a full callback queue asks again before it opens its monitors.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_life_is_armed_behind_a_right_that_turned_in_a_full_queue() {
+    async fn a_life_asks_again_behind_a_right_that_turned_under_its_control_get() {
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::tcp], with_a_short_queue)
         else {
@@ -19293,34 +19624,53 @@ ASG(NewGroup) {
         let db = Arc::new(PvDatabase::new());
         let pv = ProcessVariable::new("LIFE", EpicsValue::Double(0.0)).pending();
         let pv = db.add_simple_pv(pv).expect("a new PV");
-        let mut task = played_task(
+        let (mut task, mut core) = played_task(
             Arc::downgrade(&channel),
             "LIFE",
             Arc::new(RwLock::new(PvCache::new())),
             db,
             ShadowLife::Registered(0, pv),
-            Follower::new(true, None, None),
-            Follower::new(true, None, None),
         )
         .await;
         task.ctrl_timeout = fact_budget::FACT_BUDGET;
-        let mut told = channel.connection_events();
+        let (tell, mut told) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
+        let sink = move |event| drop(tell.send(event));
+        let _told = channel
+            .subscribe_in_order_unstable(None, sink)
+            .await
+            .expect("the client runs");
         let (go, gone) = tokio::sync::oneshot::channel();
         tokio::join!(
             async {
                 gone.await.expect("the callbacks are held");
-                task.activate(&channel).await;
+                let connected = told.recv().await.expect("the client runs");
+                assert!(matches!(connected, in_order::Event::Connected { .. }));
+                assert!(
+                    task.channel_event(&mut core, Told::Channel(connected))
+                        .await
+                );
             },
             turn_the_right_behind_a_full_queue(&ioc, &channel, async {
                 go.send(()).expect("the life waits");
                 ioc.reads(StallingIoc::CONTROL_GET).await;
             }),
         );
-        assert_eq!(task.life.armed(), None, "the get may have been refused");
-        while task.life.armed().is_none() {
+        let asked = |what| ioc.read.lock().iter().filter(|r| **r == what).count();
+        let gets = asked(StallingIoc::CONTROL_GET);
+        let mut turned = vec![core.readable()];
+        while turned != [true, false, true] {
             let event = tokio::time::timeout(fact_budget::FACT_BUDGET, told.recv()).await;
-            assert!(task.connection(event.expect("the return is told")).await);
+            let event = event.expect("the return is told").expect("it lives");
+            if let Err(told) = core.take(Told::Channel(event)) {
+                assert!(task.channel_event(&mut core, told).await);
+            }
+            turned.push(core.readable());
+            turned.dedup();
         }
+        let again = asked(StallingIoc::CONTROL_GET);
+        assert_eq!(again, gets + 1, "the first may have been refused");
+        assert!(core.life.armed().is_some());
+        assert_eq!(asked(StallingIoc::VALUE_MONITOR), 0);
     }
 
     /// The upstream sends no event of the read right's return, as one of pcas,
@@ -19423,10 +19773,7 @@ ASG(NewGroup) {
             .live(name.as_bytes(), |sub| sub.channel.clone())
             .flatten()
             .expect("subscribed");
-        let entry = cache.read().await.get(name).expect("its entry");
-        let busy = entry.read().await;
         ioc.event(1.5);
-        until("the task waits", || entry.try_read().is_err()).await;
         let [_, mut property] = ioc.its_monitors();
         StallingIoc::send_on(&mut property, |asked| {
             StallingIoc::event_with(asked, &StallingIoc::shown(5, 1.5), ECA_NORMAL)
@@ -19435,7 +19782,6 @@ ASG(NewGroup) {
         until("the loss", || channel.read_lost().is_some()).await;
         ioc.rights(3);
         until("the return", || channel.access_rights().read).await;
-        drop(busy);
         assert_eq!(values_through(&mut client, 1.5).await, [1.0, 1.5]);
         assert_eq!(values_through(&mut client, 1.0).await, [1.0]);
         ioc.event(2.0);
@@ -19620,11 +19966,61 @@ ASG(NewGroup) {
         }
     }
 
-    /// A PV's task that keeps a read it started, and then subscribes, on a
-    /// circuit the IOC does not read: both go out once it reads on, as from
-    /// libca, whose requests wait for the circuit and not for each other.
-    /// Cached the read is the question for the digits, which outlasts its
-    /// deadline; no-cache it is the connect read.
+    /// So is one the value monitor brings no first value for, as the right or
+    /// the IOC goes before it: it is told with that.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_event_with_no_first_value_to_come_is_told() {
+        use epics_ca_rs::protocol::*;
+        let Some([port]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::tcp],
+            own_process::ca_name_servers,
+        ) else {
+            return;
+        };
+        let mut ioc = StallingIoc::start(port, 3);
+        ioc.go = std::sync::mpsc::channel().0;
+        for lost in [false, true] {
+            let db = Arc::new(PvDatabase::new());
+            let cache = Arc::new(RwLock::new(PvCache::new()));
+            let mode = CacheMode::Cached;
+            let mut mgr = pinned_manager_full(db.clone(), cache, mode, NO_CONNECT_DEADLINE).await;
+            mgr.archive = true;
+            let name = &format!("S:lost:{lost}");
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("the IOC has it");
+            let pv = db.find_pv(name).expect("a shadow PV");
+            let mut log = shadow_monitor(&db, name, 1, DBE_LOG);
+            let _open = [DBE_VALUE, DBE_LOG].map(|mask| open_monitor(&db, name, mask));
+            let monitors = || ioc.monitors_of(StallingIoc::VALUE_MONITOR);
+            until("the value and the log monitor", || monitors().len() == 2).await;
+            until("the first value", || pv.is_current()).await;
+            upstream_caught_up(&mgr, name).await;
+            taken(&mut log);
+            let mut monitors = monitors();
+            ioc.rights(0);
+            until("the loss", || !pv.is_current()).await;
+            ioc.rights(3);
+            StallingIoc::send_on(&mut monitors[1], |asked| {
+                StallingIoc::event_with(asked, &StallingIoc::shown(3, 3.0), ECA_NORMAL)
+            });
+            if lost {
+                let circuit = &monitors[0].0;
+                circuit.shutdown(std::net::Shutdown::Both).expect("open");
+            } else {
+                ioc.rights(0);
+            }
+            assert_eq!(values_through(&mut log, 3.0).await, [3.0], "lost: {lost}");
+            mgr.shutdown().await;
+        }
+    }
+
+    /// A PV's task that started a read, and then subscribes, on a circuit the
+    /// IOC does not read: its requests go out once it reads on, as from libca,
+    /// whose requests wait for the circuit and not for each other. Cached the
+    /// read is the question for the digits, which outlasts its deadline;
+    /// no-cache it is the connect read, which the monitor makes needless.
     #[cfg(tokio_backend)]
     async fn a_kept_read_and_a_monitor_reach_an_ioc_that_reads_on(cache_mode: CacheMode) {
         use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, DBE_VALUE};
@@ -19668,14 +20064,10 @@ ASG(NewGroup) {
         }
         tokio::time::sleep(deadline * 2).await; // not-a-wait: how long the IOC does not read
         ioc.go.send(()).expect("the IOC runs");
-        let (kept, monitor) = if cached {
-            (DBR_STRING, DBR_TIME_DOUBLE)
-        } else {
-            (DBR_TIME_DOUBLE, DBR_TIME_DOUBLE)
-        };
-        for request in [(CA_PROTO_READ_NOTIFY, kept), (CA_PROTO_EVENT_ADD, monitor)] {
-            ioc.reads(request).await;
+        if cached {
+            ioc.reads((CA_PROTO_READ_NOTIFY, DBR_STRING)).await;
         }
+        ioc.reads((CA_PROTO_EVENT_ADD, DBR_TIME_DOUBLE)).await;
         drop(open);
         mgr.shutdown().await;
     }

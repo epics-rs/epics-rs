@@ -17,23 +17,27 @@
 //! }
 //! ```
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use epics_base_rs::runtime::background::facility::contain;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::types::RecordName;
+use futures_util::future::{Either, ready};
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{RwLock, watch};
+use tokio::task::unconstrained;
 
 use crate::error::BridgeResult;
 #[cfg(tokio_backend)]
@@ -92,29 +96,34 @@ pub enum CacheMode {
     NoCache,
 }
 
-/// Each key's work until it ends, on a task of its own so a lookup that
-/// stops waiting for it does not end it, and joined by every lookup of the
-/// key meanwhile.
+/// Each key's work until it ends, joined by every lookup of the key meanwhile.
+///
+/// One task begins the works, in the order their keys were asked for: it polls
+/// each once, and one that waits then goes on on a task of its own. So what a
+/// work does before it first waits is done in that order, no work waits for
+/// another, and a lookup that stops waiting does not end it.
 struct Joined<K, T> {
-    running: parking_lot::Mutex<HashMap<K, JoinedWork<T>>>,
+    works: parking_lot::Mutex<Works<K, T>>,
 }
 
-struct JoinedWork<T> {
-    /// Until one of its lookups starts it, which each does past its first
-    /// poll, so it waits for none that is not polled again.
-    unstarted: Option<Unstarted<T>>,
-    outcome: watch::Receiver<Option<T>>,
+struct Works<K, T> {
+    outcomes: HashMap<K, watch::Receiver<Option<T>>>,
+    /// In the order asked for.
+    unbegun: VecDeque<Work>,
+    /// Whether a [`Beginner`] takes them.
+    beginning: bool,
 }
 
-type Unstarted<T> = (
-    watch::Sender<Option<T>>,
-    Pin<Box<dyn Future<Output = T> + Send>>,
-);
+type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl<K, T> Default for Joined<K, T> {
     fn default() -> Self {
         Self {
-            running: parking_lot::Mutex::new(HashMap::new()),
+            works: parking_lot::Mutex::new(Works {
+                outcomes: HashMap::new(),
+                unbegun: VecDeque::new(),
+                beginning: false,
+            }),
         }
     }
 }
@@ -124,13 +133,12 @@ where
     K: Hash + Eq + Clone + Send + 'static,
     T: Clone + Send + Sync + 'static,
 {
-    /// The outcome of the work `key` has, else of what `work` gives, spawned
-    /// on `reactor`; `None` if it gives none, or its task ended without an
-    /// outcome.
+    /// The outcome of the work `key` has, else of what `work` gives, run on
+    /// `reactor`; `None` if it gives none, or it ended without an outcome.
     ///
-    /// It is spawned past a lookup's first poll, or when one is dropped then:
-    /// that poll is on a search thread, whose spawn would wake the reactor for
-    /// each name of a datagram.
+    /// The works are begun past a lookup's first poll, or when one is dropped
+    /// then: that poll is on a search thread, whose spawn would wake the
+    /// reactor for each name of a datagram.
     async fn join<F>(
         self: &Arc<Self>,
         reactor: &Reactor,
@@ -140,25 +148,32 @@ where
     where
         F: Future<Output = T> + Send + 'static,
     {
-        let (mut outcome, started) = match self.running.lock().entry(key.clone()) {
-            Entry::Occupied(joined) => {
-                let joined = joined.get();
-                (joined.outcome.clone(), joined.unstarted.is_none())
-            }
-            Entry::Vacant(free) => {
-                let work = Box::pin(work()?);
-                let (tx, outcome) = watch::channel(None);
-                free.insert(JoinedWork {
-                    unstarted: Some((tx, work)),
-                    outcome: outcome.clone(),
-                });
-                (outcome, false)
-            }
+        let (mut outcome, unattended) = {
+            let mut works = self.works.lock();
+            let works = &mut *works;
+            let outcome = match works.outcomes.entry(key) {
+                Entry::Occupied(joined) => joined.get().clone(),
+                Entry::Vacant(free) => {
+                    // Boxed here: the block below has room for it twice.
+                    let work = Box::pin(work()?);
+                    let (tx, outcome) = watch::channel(None);
+                    let done = JoinedDone {
+                        joined: self.clone(),
+                        key: free.key().clone(),
+                        tx,
+                    };
+                    works.unbegun.push_back(Box::pin(async move {
+                        done.tx.send_replace(Some(work.await));
+                    }));
+                    free.insert(outcome).clone()
+                }
+            };
+            (outcome, !works.beginning && !works.unbegun.is_empty())
         };
-        if !started {
-            let start = RunByDrop(Some(|| self.start(reactor, key)));
+        if unattended {
+            let begin = RunByDrop(Some(|| self.begin(reactor)));
             epics_base_rs::runtime::task::yield_now().await;
-            drop(start);
+            drop(begin);
         }
         outcome
             .wait_for(Option::is_some)
@@ -167,21 +182,65 @@ where
             .and_then(|outcome| outcome.clone())
     }
 
-    /// Spawn `key`'s work on `reactor`, unless it has been.
-    fn start(self: &Arc<Self>, reactor: &Reactor, key: K) {
-        let unstarted = match self.running.lock().get_mut(&key) {
-            Some(joined) => joined.unstarted.take(),
-            None => None,
-        };
-        if let Some((tx, work)) = unstarted {
-            let done = JoinedDone {
-                joined: self.clone(),
-                key,
-                tx,
+    /// Have the works begun on `reactor`, unless they are being or none waits.
+    fn begin(self: &Arc<Self>, reactor: &Reactor) {
+        {
+            let mut works = self.works.lock();
+            if works.beginning || works.unbegun.is_empty() {
+                return;
+            }
+            works.beginning = true;
+        }
+        let beginner = Beginner(Some(self.clone()));
+        reactor.spawn(beginner.run(reactor.clone()));
+    }
+}
+
+/// How many works a [`Beginner`] begins before other tasks have their turn.
+const BEGUN_AT_ONCE: usize = 64;
+
+/// The one that begins a [`Joined`]'s works, until none is left. Dropped
+/// before, it drops them, and their lookups hear of no outcome.
+struct Beginner<K: Hash + Eq, T>(Option<Arc<Joined<K, T>>>);
+
+impl<K: Hash + Eq, T> Beginner<K, T> {
+    async fn run(mut self, reactor: Reactor) {
+        let mut begun = 0;
+        while let Some(mut work) = self.next() {
+            // The task that takes it polls it anew, so no wake is lost, and
+            // none of a budget spent on the works before it makes it wait.
+            let first = AssertUnwindSafe(|| unconstrained(&mut work).now_or_never());
+            if let Ok(None) = contain(first) {
+                reactor.spawn(work);
+            }
+            begun += 1;
+            if begun % BEGUN_AT_ONCE == 0 {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<Work> {
+        let mut works = self.0.as_ref()?.works.lock();
+        let next = works.unbegun.pop_front();
+        if next.is_none() {
+            works.beginning = false;
+            drop(works);
+            self.0 = None;
+        }
+        next
+    }
+}
+
+impl<K: Hash + Eq, T> Drop for Beginner<K, T> {
+    fn drop(&mut self) {
+        if let Some(joined) = self.0.take() {
+            let left = {
+                let mut works = joined.works.lock();
+                works.beginning = false;
+                std::mem::take(&mut works.unbegun)
             };
-            reactor.spawn(async move {
-                done.tx.send_replace(Some(work.await));
-            });
+            drop(left);
         }
     }
 }
@@ -196,8 +255,7 @@ impl<F: FnOnce()> Drop for RunByDrop<F> {
     }
 }
 
-/// Running work's place in [`Joined`], freed when the work ends or its task
-/// is dropped.
+/// A work's place in [`Joined`], freed when the work ends or is dropped.
 struct JoinedDone<K: Hash + Eq, T> {
     joined: Arc<Joined<K, T>>,
     key: K,
@@ -206,7 +264,7 @@ struct JoinedDone<K: Hash + Eq, T> {
 
 impl<K: Hash + Eq, T> Drop for JoinedDone<K, T> {
     fn drop(&mut self) {
-        self.joined.running.lock().remove(&self.key);
+        self.joined.works.lock().outcomes.remove(&self.key);
     }
 }
 
@@ -257,8 +315,9 @@ impl Admission {
 
 /// A lookup's pvlist admission and the work its match leads to. A name the
 /// list has decided runs at once, so the search responder answers it on its
-/// first poll; any other is matched on the lane, and the whole runs on a task
-/// of its own, joined by every lookup of the admission meanwhile. It keeps a
+/// first poll; any other is matched on the lane, which begins what the match
+/// leads to, so the names' order outlasts it, and the whole is joined by every
+/// lookup of the admission meanwhile. It keeps a
 /// [`UpstreamManager::match_place`] until it is matched, however long its
 /// lookup waits for that; with none left the name is not found.
 #[cfg(tokio_backend)]
@@ -303,10 +362,16 @@ impl Admitting {
                 let admitted = || {
                     let place = self.upstream.upgrade()?.match_place(&name)?;
                     Some(async move {
-                        let admitted = matching.match_name(pvlist, &name, peer).await;
-                        drop(place);
-                        match admitted {
-                            Some(m) => then(m).await,
+                        let begin = move |admitted: Option<PvListMatch>| {
+                            drop(place);
+                            let mut then = Box::pin(then(admitted?));
+                            Some(match unconstrained(&mut then).now_or_never() {
+                                Some(holds) => Either::Left(ready(holds)),
+                                None => Either::Right(then),
+                            })
+                        };
+                        match matching.match_then(pvlist, &name, peer, begin).await {
+                            Some(then) => then.await,
                             None => false,
                         }
                     })
@@ -1624,22 +1689,12 @@ mod tests {
     /// of them is polled again, however late the others are; one alone that
     /// leaves by then leaves no entry. Joined on the thread a blocking server
     /// parks, which has no scheduler to yield to.
-    // RTEMS-EXEC-MODEL-ALLOW(1): checked - it builds a runtime on the tokio
-    // backend alone, and passes in the exec-backend suite.
     #[test]
     fn joins_before_the_work_starts_share_one_run_and_leave_no_entry() {
         use epics_base_rs::runtime::task::block_on_sync;
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::task::{Context, Poll, Waker};
-        #[cfg(tokio_backend)]
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        #[cfg(tokio_backend)]
-        let reactor = {
-            let _entered = runtime.enter();
-            Reactor::current().unwrap()
-        };
-        #[cfg(not(tokio_backend))]
-        let reactor = Reactor::current().unwrap();
+        let (_runtime, reactor) = reactor_with_its_runtime();
         let joined = Arc::new(Joined::<u32, u32>::default());
         let (asked, runs) = (AtomicU32::new(0), Arc::new(AtomicU32::new(0)));
         let join = |key| {
@@ -1649,16 +1704,7 @@ mod tests {
                 Some(async move { runs.fetch_add(1, Ordering::Relaxed) })
             }))
         };
-        let until_none_runs = || {
-            let ended = std::time::Instant::now();
-            while !joined.running.lock().is_empty() {
-                assert!(
-                    ended.elapsed() < fact_budget::FACT_BUDGET,
-                    "its entry stays"
-                );
-                std::thread::yield_now();
-            }
-        };
+        let until_none_runs = || until_no_work_is_left(&joined);
 
         let mut lookups = [join(1), join(1), join(1)];
         let mut cx = Context::from_waker(Waker::noop());
@@ -1676,10 +1722,122 @@ mod tests {
 
         let mut leaves = join(2);
         assert_eq!(leaves.as_mut().poll(&mut cx), Poll::Pending);
-        assert_eq!(joined.running.lock().len(), 1);
+        assert_eq!(joined.works.lock().outcomes.len(), 1);
         drop(leaves);
         until_none_runs();
         assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - it builds a runtime on the tokio
+    // backend alone, and its tests pass in the exec-backend suite.
+    #[cfg(tokio_backend)]
+    fn reactor_with_its_runtime() -> (tokio::runtime::Runtime, Reactor) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let reactor = {
+            let _entered = runtime.enter();
+            Reactor::current().unwrap()
+        };
+        (runtime, reactor)
+    }
+
+    #[cfg(not(tokio_backend))]
+    fn reactor_with_its_runtime() -> ((), Reactor) {
+        ((), Reactor::current().unwrap())
+    }
+
+    fn until_no_work_is_left<K: Hash + Eq, T>(joined: &Joined<K, T>) {
+        let asked = std::time::Instant::now();
+        while !joined.works.lock().outcomes.is_empty() {
+            assert!(
+                asked.elapsed() < fact_budget::FACT_BUDGET,
+                "a work's entry stays"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Works begin in the order their keys were asked for, in whichever order
+    /// their lookups are polled again, and however many free locks each takes
+    /// before; neither one that waits nor one that panics keeps the next back.
+    #[test]
+    fn works_begin_in_the_order_asked_for() {
+        use epics_base_rs::runtime::task::block_on_sync;
+        use std::task::{Context, Poll, Waker};
+        const WORKS: u32 = 3 * BEGUN_AT_ONCE as u32;
+        const WAITS: u32 = 3;
+        const PANICS: u32 = 5;
+        let (_runtime, reactor) = reactor_with_its_runtime();
+        let joined = Arc::new(Joined::<u32, u32>::default());
+        let begun = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let free = Arc::new(RwLock::new(()));
+        let (release, _) = watch::channel(false);
+        let mut lookups: Vec<_> = (0..WORKS)
+            .map(|key| {
+                let (begun, free) = (begun.clone(), free.clone());
+                let mut released = release.subscribe();
+                Box::pin(joined.join(&reactor, key, move || {
+                    Some(async move {
+                        for _ in 0..3 {
+                            drop(free.read().await);
+                        }
+                        begun.lock().push(key);
+                        match key {
+                            WAITS => drop(released.wait_for(|released| *released).await),
+                            PANICS => panic!("the work's own"),
+                            _ => {}
+                        }
+                        key
+                    })
+                }))
+            })
+            .collect();
+        let mut cx = Context::from_waker(Waker::noop());
+        for lookup in &mut lookups {
+            assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Pending);
+        }
+        assert!(begun.lock().is_empty(), "begun by a first poll");
+
+        let waits = lookups.remove(WAITS as usize);
+        let others = (0..WORKS).rev().filter(|key| *key != WAITS);
+        for (key, lookup) in others.zip(lookups.into_iter().rev()) {
+            let outcome = (key != PANICS).then_some(key);
+            assert_eq!(block_on_sync(lookup).unwrap(), outcome);
+        }
+        assert_eq!(*begun.lock(), (0..WORKS).collect::<Vec<_>>());
+        release.send_replace(true);
+        assert_eq!(block_on_sync(waits).unwrap(), Some(WAITS));
+        until_no_work_is_left(&joined);
+    }
+
+    /// A reactor that ends before it has begun the works: each lookup hears of
+    /// no outcome, and nothing is left of them.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn works_an_ended_reactor_never_began_are_dropped() {
+        use std::task::{Context, Poll, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reactor = {
+            let _entered = runtime.enter();
+            Reactor::current().unwrap()
+        };
+        let joined = Arc::new(Joined::<u32, u32>::default());
+        let mut lookups = [1, 2]
+            .map(|key| Box::pin(joined.join(&reactor, key, move || Some(async move { key }))));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..2 {
+            for lookup in &mut lookups {
+                assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Pending);
+            }
+        }
+        assert!(joined.works.lock().beginning);
+        drop(runtime);
+        for lookup in &mut lookups {
+            assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Ready(None));
+        }
+        let works = joined.works.lock();
+        assert!(works.outcomes.is_empty() && works.unbegun.is_empty() && !works.beginning);
     }
 
     #[test]
@@ -4271,6 +4429,69 @@ mod tests {
         [h.to_bytes().as_slice(), name].concat()
     }
 
+    /// The names of one datagram have their monitors opened upstream in its
+    /// order, whether the pvlist has yet to match each or has decided it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_datagrams_names_are_opened_upstream_in_its_order() {
+        use epics_base_rs::server::pv::Attach;
+        use epics_ca_rs::protocol::{CA_MINOR_VERSION, CA_PROTO_VERSION, CaHeader};
+        const NAMES: usize = 40;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let names = |kind| (0..NAMES).map(move |of| format!("GW:{kind}{of:02}"));
+        let [unknown, decided] = ["new", "old"].map(|kind| names(kind).collect::<Vec<_>>());
+        let hosted: Vec<_> = (unknown.iter().chain(&decided))
+            .map(|name| (name.as_str(), 1.0))
+            .collect();
+        let (gw, upstream) = gateway_over(port, &hosted, "GW:.* ALLOW\n", Duration::MAX).await;
+        let opened = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for (name, _) in &hosted {
+            let pv = upstream.database().find_pv(name).expect("hosted");
+            let (opened, name) = (opened.clone(), name.to_string());
+            pv.set_attach_hook(Arc::new(move |what| {
+                if let Attach::Monitor { mask } = what
+                    && mask & DBE_VALUE != 0
+                {
+                    opened.lock().push(name.clone());
+                }
+                Box::new(())
+            }));
+        }
+        let (search_port, _) = serve_downstream(&gw).await;
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = Some(client.local_addr().unwrap());
+        let pvlist = gw.pvlist.load_full();
+        for name in &decided {
+            assert!(pvlist.match_name(name).is_some());
+        }
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        for (names, known) in [(unknown, false), (decided, true)] {
+            opened.lock().clear();
+            let mut datagram = version.to_bytes().to_vec();
+            for (cid, name) in names.iter().enumerate() {
+                let is = MatchLane::decided(&pvlist, name.as_bytes(), peer).is_some();
+                assert_eq!(is, known, "{name}");
+                let mut padded = [0; 16];
+                padded[..name.len()].copy_from_slice(name.as_bytes());
+                datagram.extend(search_frame(cid as u32, &padded));
+            }
+            client
+                .send_to(&datagram, ("127.0.0.1", search_port))
+                .await
+                .unwrap();
+            until("each name's value monitor is opened", async || {
+                opened.lock().len() >= names.len()
+            })
+            .await;
+            assert_eq!(*opened.lock(), names);
+        }
+    }
+
     /// One datagram searching a name upstream lacks, then one it has: the
     /// present name is answered while the missing one is still connecting,
     /// as C ca-gateway's `pverAsyncCompletion` lets cas answer each name on
@@ -4485,7 +4706,7 @@ mod tests {
             let entry = gw.cache.read().await.get(name).expect("a served entry");
             until(
                 "each served name's first value event is stored",
-                async || entry.read().await.event_count > 0,
+                async || entry.read().await.event_count() > 0,
             )
             .await;
         }
@@ -5430,6 +5651,7 @@ mod tests {
             ..Default::default()
         };
         beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            let mut puts = 0;
             for (field, text) in [
                 ("so.VAL", ""),
                 ("so.VAL", "abc"),
@@ -5451,7 +5673,18 @@ mod tests {
                     let (.., stored) = channel_on(direct, &plain).expect("served");
                     let stored = stored.split(|byte| *byte == 0).next().unwrap();
                     assert_eq!(stored, text.as_bytes(), "{name}");
-                    let log = std::fs::read_to_string(&putlog).unwrap();
+                    puts += 1;
+                    // Logged beside the put's answer, which may be here first.
+                    let deadline =
+                        epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                    let log = loop {
+                        let log = std::fs::read_to_string(&putlog).unwrap_or_default();
+                        if log.lines().count() == puts && log.ends_with('\n') {
+                            break log;
+                        }
+                        assert!(std::time::Instant::now() < deadline, "{name}: {log:?}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
                     let last = log.lines().last().expect("the put is logged");
                     assert!(last.contains(&format!(" {plain} ")), "{name}: {last}");
                     assert!(last.ends_with(" OK"), "{name}: {last}");

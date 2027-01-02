@@ -222,6 +222,8 @@ struct Args {
     /// Tokio worker threads [default: TOKIO_WORKER_THREADS if set, else 2].
     /// Over 10,000 PVs two forwarded 240k events/s where one lost events
     /// above 160k, for 20 % more CPU per event; four went no further.
+    /// Above four the order of the PVs costs throughput: ten clients got 3.5M
+    /// events/s with four and 2.2M with eight.
     #[arg(long)]
     workers: Option<NonZeroUsize>,
 

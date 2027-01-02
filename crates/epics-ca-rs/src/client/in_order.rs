@@ -5,7 +5,7 @@
 use super::{AccessRights, CaChannel, DbrType, EnumReadback, ReqCount};
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
-use epics_base_rs::types::DbFieldType;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 /// The monitor a subscription opens on the wire.
 pub struct Values {
@@ -115,5 +115,26 @@ impl CaChannel {
     ) -> CaResult<Subscription> {
         let _ = (values, sink);
         todo!()
+    }
+
+    /// Put `value` with completion, under `dbr_type` or the channel's own
+    /// type, and have `done` called in the completion's place among
+    /// everything the circuit brings: behind each update and each answer read
+    /// before it, ahead of each read after it.
+    ///
+    /// The circuit's read loop calls `done`, so the sink's rules are its too,
+    /// and it must not panic; it may be called before this returns. A circuit
+    /// that is lost calls it with `Disconnected`, ahead of the subscriptions'
+    /// own. `Err` is a put that was never sent, of which `done` hears nothing.
+    /// The put has its place in the circuit's send order from the first poll,
+    /// and is sent when this resolves.
+    #[doc(hidden)]
+    pub async fn put_in_order_unstable(
+        &self,
+        dbr_type: Option<u16>,
+        value: &EpicsValue,
+        done: impl FnOnce(CaResult<()>) + Send + 'static,
+    ) -> CaResult<()> {
+        self.put_direct(dbr_type, value, done).await
     }
 }

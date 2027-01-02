@@ -12749,6 +12749,84 @@ mod review_race_tests {
             is_sent(&sent(&mut r), &[]);
         }
 
+        fn put_answer(ioid: u32, status: u32) -> Vec<u8> {
+            let mut answer = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+            answer.data_type = epics_base_rs::types::DBR_DOUBLE;
+            answer.count = 1;
+            answer.cid = status;
+            answer.available = ioid;
+            answer.to_bytes().to_vec()
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn an_in_order_puts_answer_keeps_its_place_among_the_updates() {
+            let mut r = rig();
+            let (io, mut frames) = connected(&mut r).await;
+            let mut s = Subscriber::new(&r);
+            let seen: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+            let sees = seen.clone();
+            let _monitor = at_once(s.ch.subscribe_direct_dbr_type(
+                DBE_VALUE,
+                double(),
+                0,
+                Box::new(move |got: CaResult<Snapshot>| {
+                    sees.lock().push(match got {
+                        Ok(s) => format!("{:?}", s.value),
+                        Err(e) => format!("{e:?}"),
+                    });
+                }),
+            ))
+            .unwrap();
+            s.hand_over(&mut r).await;
+            let subid = queued(&mut frames)[0].2;
+
+            let put = |dbr_type, name: &'static str| {
+                let sees = seen.clone();
+                let done = move |ended| sees.lock().push(format!("{name} {ended:?}"));
+                let value = EpicsValue::Double(7.0);
+                at_once(s.ch.put_in_order_unstable(dbr_type, &value, done))
+            };
+            put(None, "native").unwrap();
+            put(Some(epics_base_rs::types::DBR_DOUBLE), "typed").unwrap();
+            put(None, "lost").unwrap();
+            let puts = queued(&mut frames);
+            assert!(
+                puts.iter()
+                    .all(|put| (put.0, put.1) == (CA_PROTO_WRITE_NOTIFY, 5))
+            );
+
+            let (mut server, _reader) = transport::spawn_reader(io.clone(), r.event_tx.clone());
+            let value = |value| transport::monitor_frame(subid, ECA_NORMAL, value);
+            let read = [
+                value(1.0),
+                put_answer(puts[0].2, ECA_NORMAL),
+                value(2.0),
+                put_answer(puts[1].2, epics_base_rs::error::eca::ECA_PUTFAIL),
+                value(3.0),
+            ];
+            server.write_all(&read.concat()).await.unwrap();
+            r.settle_reader(&mut server).await;
+            let refused = CaError::WriteFailed(epics_base_rs::error::eca::ECA_PUTFAIL);
+            assert_eq!(
+                std::mem::take(&mut *seen.lock()),
+                [
+                    "Double(1.0)".to_string(),
+                    "native Ok(())".into(),
+                    "Double(2.0)".into(),
+                    format!("typed Err({refused:?})"),
+                    "Double(3.0)".into(),
+                ]
+            );
+
+            r.event_tx.send(closed(&io)).unwrap();
+            r.settle().await;
+            let ended = "lost Err(Disconnected)".to_string();
+            assert!(seen.lock().contains(&ended), "{:?}", seen.lock());
+            seen.lock().clear();
+            assert!(matches!(put(None, "unsent"), Err(CaError::Disconnected)));
+            assert!(seen.lock().is_empty());
+        }
+
         #[epics_macros_rs::epics_test]
         async fn a_monitor_dropped_ahead_of_the_take_over_is_cancelled_once() {
             let mut r = rig();

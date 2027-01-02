@@ -13,6 +13,7 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
 use super::callbacks::ChannelLane;
+use super::in_order;
 use super::state::ConnEventsView;
 use super::types::{CircuitIo, Installation, Subid, TransportCommand};
 
@@ -616,6 +617,9 @@ pub(crate) enum Consumer {
     /// ([`super::CaChannel::subscribe_direct`]), and whether its handle
     /// dropped.
     Direct(DirectSink, Arc<AtomicBool>),
+    /// An [`in_order::Subscription`]'s sink, told of its channel among its
+    /// updates.
+    InOrder(in_order::Key),
 }
 
 pub(crate) type DirectSink = Box<dyn FnMut(CaResult<Snapshot>) + Send>;
@@ -653,6 +657,7 @@ impl Consumer {
             Consumer::Handle(queue) => queue.is_closed(),
             Consumer::Callback(sub) => sub.gone.load(Ordering::Acquire),
             Consumer::Direct(_, gone) => gone.load(Ordering::Acquire),
+            Consumer::InOrder(key) => key.is_gone(),
         }
     }
 
@@ -664,6 +669,7 @@ impl Consumer {
                 sink(Ok(snapshot));
                 MonitorDeliveryOutcome::Delivered
             }
+            Consumer::InOrder(key) => key.tell(in_order::Event::Value(Box::new(snapshot))),
         }
     }
 
@@ -675,6 +681,7 @@ impl Consumer {
                 sink(Err(err));
                 MonitorDeliveryOutcome::Delivered
             }
+            Consumer::InOrder(key) => key.tell(in_order::Event::Error(err)),
         }
     }
 }
@@ -783,11 +790,67 @@ impl SubscriptionSink {
         })
     }
 
+    /// The disconnect as the end of this IO, ahead of the channel's own. An
+    /// in-order key is told of the channel alone ([`Self::channel_is`]).
     pub(super) fn disconnected(&self) {
-        self.deliver(|delivering| delivering.error(CaError::Disconnected));
+        self.deliver(|delivering| match delivering.consumer {
+            Consumer::InOrder(_) => MonitorDeliveryOutcome::Filtered,
+            _ => delivering.error(CaError::Disconnected),
+        });
     }
 
-    fn is_gone(&self) -> bool {
+    /// `with` an in-order key that is not gone, and its deadband's value.
+    fn in_order<R>(
+        &self,
+        with: impl FnOnce(&mut in_order::Key, &mut Option<f64>) -> R,
+    ) -> Option<R> {
+        match self.0.lock().as_mut()? {
+            Delivering {
+                consumer: Consumer::InOrder(key),
+                last_value,
+                ..
+            } if !key.is_gone() => Some(with(key, last_value)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_in_order(&self) -> bool {
+        matches!(
+            self.0.lock().as_ref(),
+            Some(Delivering {
+                consumer: Consumer::InOrder(_),
+                ..
+            })
+        )
+    }
+
+    /// Tell an in-order key whether its channel is connected, and as what.
+    pub(super) fn channel_is(&self, connected: Option<in_order::Connection>) {
+        self.in_order(|key, last_value| {
+            *last_value = None;
+            key.channel_is(connected);
+        });
+    }
+
+    fn rights_are(&self, rights: super::AccessRights) {
+        self.in_order(|key, _| key.rights_are(rights));
+    }
+
+    /// Tell an in-order key that its monitor was not asked for.
+    fn not_asked(&self, why: CaError) {
+        self.in_order(|key, _| key.tell(in_order::Event::Error(why)));
+    }
+
+    /// What an [`SubscribeType::OnConnect`] key asks for on this connection.
+    fn choose(&self, native: DbFieldType, count: u32) -> Option<SubscribeRequest> {
+        let (dbr_type, req_count) = self.in_order(|key, _| key.choose(native, count))??;
+        Some(SubscribeRequest {
+            data_type: dbr_type.code(),
+            count: req_count.resolve(count),
+        })
+    }
+
+    pub(super) fn is_gone(&self) -> bool {
         self.0
             .lock()
             .as_ref()
@@ -831,7 +894,13 @@ impl std::ops::Deref for OwnedSink {
 impl Drop for OwnedSink {
     fn drop(&mut self) {
         let closed = self.0.0.lock().take();
-        drop(closed);
+        if let Some(Delivering {
+            consumer: Consumer::InOrder(mut key),
+            ..
+        }) = closed
+        {
+            key.end();
+        }
     }
 }
 
@@ -882,7 +951,9 @@ pub(crate) struct NewSubscription {
     pub mask: u16,
     pub sink: OwnedSink,
     pub processes_record: bool,
-    pub begun: Beginning,
+    /// `None` leaves the asking, and all that is told of the channel, to the
+    /// coordinator.
+    pub begun: Option<Beginning>,
 }
 
 /// The EVENT_ADD a caller queued on its channel's circuit.
@@ -1083,9 +1154,14 @@ impl SubscriptionRecord {
         // A redefined record re-derives a derived pair, the `-#`
         // cap re-clamped to the new native count; without a native
         // type change it stays locked to its first-connect value.
-        let request = self
-            .kind
-            .connect(on.native_type, on.element_count, on.native_changed);
+        let Some(request) = self.kind.connect(
+            &self.sink,
+            on.native_type,
+            on.element_count,
+            on.native_changed,
+        ) else {
+            return false;
+        };
         self.held = on.held && self.processes_record;
         if self.held {
             return true;
@@ -1105,6 +1181,7 @@ impl SubscriptionRecord {
                     "failed to send subscription request during channel connect"
                 );
                 self.needs_restore = true;
+                self.sink.not_asked(e);
                 return false;
             }
         };
@@ -1216,6 +1293,11 @@ pub(crate) enum SubscribeType {
         dbr_type: super::DbrType,
         count: u32,
     },
+    /// An in-order key's answer at each connect
+    /// ([`in_order::Form::OnConnect`]); `chosen` is the last one.
+    OnConnect { chosen: Option<SubscribeRequest> },
+    /// No monitor: an in-order key told of its channel alone.
+    NoValues,
 }
 
 impl SubscribeType {
@@ -1233,10 +1315,11 @@ impl SubscribeType {
         }
     }
 
-    /// `None` while a derived pair waits for a connect.
+    /// `None` without a monitor and while the pair waits for a connect.
     pub(crate) fn request(&self) -> Option<SubscribeRequest> {
         match *self {
-            Self::Derived { chosen, .. } => chosen,
+            Self::Derived { chosen, .. } | Self::OnConnect { chosen } => chosen,
+            Self::NoValues => None,
             Self::Fixed { dbr_type, count } => Some(SubscribeRequest {
                 data_type: dbr_type.code(),
                 count,
@@ -1246,13 +1329,14 @@ impl SubscribeType {
 
     /// The request on a connect to a channel of `native_type` and
     /// `element_count`. A derived pair is chosen on the first connect and
-    /// again when `native_changed`.
+    /// again when `native_changed`. `None` when `sink` wants no monitor.
     pub(crate) fn connect(
         &mut self,
+        sink: &SubscriptionSink,
         native_type: DbFieldType,
         element_count: u32,
         native_changed: bool,
-    ) -> SubscribeRequest {
+    ) -> Option<SubscribeRequest> {
         match self {
             Self::Derived {
                 enum_readback,
@@ -1263,19 +1347,20 @@ impl SubscribeType {
                 if native_changed {
                     *chosen = None;
                 }
-                *chosen.get_or_insert_with(|| SubscribeRequest {
+                Some(*chosen.get_or_insert_with(|| SubscribeRequest {
                     data_type: super::subscription_readback_dbr(
                         native_type,
                         *enum_readback,
                         *float_as_string,
                     ),
                     count: resolve_subscription_count(*req_count, element_count),
-                })
+                }))
             }
-            Self::Fixed { dbr_type, count } => SubscribeRequest {
-                data_type: dbr_type.code(),
-                count: *count,
-            },
+            Self::Fixed { .. } | Self::NoValues => self.request(),
+            Self::OnConnect { chosen } => {
+                *chosen = sink.choose(native_type, element_count);
+                *chosen
+            }
         }
     }
 }
@@ -1362,6 +1447,25 @@ impl SubscriptionRegistry {
         for sink in begun {
             sink.disconnected();
         }
+    }
+
+    /// Tell the in-order keys of `ch` what it is now.
+    pub fn channel_is(&self, ch: &super::state::ChannelInner) {
+        for rec in self.of(ch.cid) {
+            rec.sink.channel_is(ch.connection());
+        }
+    }
+
+    /// Tell them that its rights changed.
+    pub fn rights_are(&self, cid: u32, rights: super::AccessRights) {
+        for rec in self.of(cid) {
+            rec.sink.rights_are(rights);
+        }
+    }
+
+    fn of(&self, cid: u32) -> impl Iterator<Item = &SubscriptionRecord> {
+        (self.by_cid.get(&cid).into_iter().flatten())
+            .filter_map(|subid| self.subscriptions.get(subid))
     }
 
     /// The channels `cids` left the circuits they were on: no update read

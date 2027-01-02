@@ -5718,7 +5718,17 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
     io: std::sync::Arc<CircuitIo>,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
-    let (write_tx, _) = mpsc::unbounded_channel();
+    test_read_loop_of(reader, io, mpsc::unbounded_channel().0, event_tx)
+}
+
+/// [`test_read_loop`] of a circuit whose sends go to `write_tx`.
+#[cfg(test)]
+fn test_read_loop_of<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    io: std::sync::Arc<CircuitIo>,
+    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    event_tx: mpsc::UnboundedSender<TransportEvent>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     let (_, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
     read_loop(
         reader,
@@ -5743,10 +5753,23 @@ pub(super) fn spawn_reader(
     tokio::io::DuplexStream,
     epics_base_rs::runtime::task::TaskHandle<()>,
 ) {
+    spawn_reader_of(io, mpsc::unbounded_channel().0, event_tx)
+}
+
+/// [`spawn_reader`] of a circuit whose sends go to `write_tx`.
+#[cfg(test)]
+pub(super) fn spawn_reader_of(
+    io: std::sync::Arc<CircuitIo>,
+    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    event_tx: mpsc::UnboundedSender<TransportEvent>,
+) -> (
+    tokio::io::DuplexStream,
+    epics_base_rs::runtime::task::TaskHandle<()>,
+) {
     let (server_end, client_end) = tokio::io::duplex(4096);
     let task = epics_base_rs::runtime::task::Reactor::current()
         .expect("reactor")
-        .spawn(test_read_loop(client_end, io, event_tx));
+        .spawn(test_read_loop_of(client_end, io, write_tx, event_tx));
     (server_end, task)
 }
 

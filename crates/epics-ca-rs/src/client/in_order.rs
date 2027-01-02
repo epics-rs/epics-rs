@@ -2,8 +2,16 @@
 //! that is given the updates of many channels in the order their circuit
 //! carried them. It may change in any release.
 
-use super::{AccessRights, CaChannel, DbrType, EnumReadback, ReqCount};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::subscription::{MonitorDeliveryOutcome, NewSubscription, OwnedSink, SubscribeType};
+use super::{
+    AccessRights, CaChannel, CoordRequest, DbrType, EnumReadback, ReqCount, mpsc, subscription,
+};
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::background::facility::contain;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
@@ -26,10 +34,10 @@ pub enum Form {
         float_as_string: bool,
         max_count: Option<u32>,
     },
-    /// What this answers for the native type and the element count, asked at
-    /// each connect behind its `Connected` and ahead of the monitor; `None`
-    /// opens no monitor on that connection. Rules as the sink's. A panic in
-    /// it is contained: an `Error` and no monitor on that connection.
+    /// What this answers for the native type and the element count, asked
+    /// behind each `Connected` that finds no monitor open and ahead of the
+    /// monitor; `None` opens none until the next one. Rules as the sink's. A
+    /// panic in it is contained: an `Error` and, as for `None`, no monitor.
     OnConnect(OnConnect),
 }
 
@@ -40,7 +48,9 @@ pub type OnConnect = Box<dyn FnMut(DbFieldType, u32) -> Option<(DbrType, ReqCoun
 pub enum Event {
     Value(Box<Snapshot>),
     /// A status the server sent in the place of a value, or a value that
-    /// could not be decoded. The subscription goes on.
+    /// could not be decoded. The subscription goes on. Behind `Connected`,
+    /// at every connect, also a monitor this circuit cannot carry
+    /// (`TooLarge`): none is open then on that connection.
     Error(CaError),
     /// With the type, the count and the rights of this connection; a PV may
     /// come back with others. Its monitor is asked for behind this, so no
@@ -51,11 +61,14 @@ pub enum Event {
         count: u32,
         rights: AccessRights,
     },
-    /// Changed while connected.
+    /// Changed while connected, behind every value read before the change
+    /// and ahead of every later one.
     Rights(AccessRights),
     /// The channel is gone or its circuit does not answer; there are no
-    /// rights until the next `Connected`. Also the first event of a
-    /// subscription on a channel that is either.
+    /// rights until the next `Connected`. Told once, and never as an `Error`,
+    /// behind the `done` of each GET and put the loss ends. Also the first
+    /// event of a subscription on a channel that is either. A circuit that
+    /// answers again may bring what it had queued ahead of its `Connected`.
     Disconnected,
     /// The last event: the client was shut down, or this sink panicked. A
     /// subscription its owner drops gets none.
@@ -69,9 +82,112 @@ pub enum Event {
 /// under a lock the sink takes. That one call may therefore still be made
 /// after the drop: the owner gives each subscription a generation and the
 /// sink drops what carries an old one.
+///
+/// It keeps its channel alive.
 #[must_use = "dropping it ends the subscription"]
 pub struct Subscription {
-    _private: (),
+    subid: u32,
+    gone: Arc<AtomicBool>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
+    _channel: CaChannel,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Release);
+        let _ = self
+            .coord_tx
+            .send(CoordRequest::Unsubscribe { subid: self.subid });
+    }
+}
+
+/// What a channel's connection brought.
+pub(super) struct Connection {
+    pub native: DbFieldType,
+    pub count: u32,
+    pub rights: AccessRights,
+}
+
+#[derive(PartialEq)]
+enum Told {
+    Nothing,
+    Connected,
+    Disconnected,
+}
+
+/// A [`Subscription`]'s sink, in its record. Only this calls it, and what it
+/// was told last decides what it is told of its channel.
+pub(super) struct Key {
+    sink: Box<dyn FnMut(Event) + Send>,
+    on_connect: Option<OnConnect>,
+    /// Dropped by its owner, or given its `End`.
+    gone: Arc<AtomicBool>,
+    told: Told,
+}
+
+impl Key {
+    pub(super) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    pub(super) fn tell(&mut self, event: Event) -> MonitorDeliveryOutcome {
+        match contain(AssertUnwindSafe(|| (self.sink)(event))) {
+            Ok(()) => MonitorDeliveryOutcome::Delivered,
+            Err(_) => {
+                self.end();
+                MonitorDeliveryOutcome::ConsumerGone
+            }
+        }
+    }
+
+    pub(super) fn channel_is(&mut self, connected: Option<Connection>) {
+        let event = match connected {
+            Some(Connection {
+                native,
+                count,
+                rights,
+            }) => {
+                self.told = Told::Connected;
+                Event::Connected {
+                    native,
+                    count,
+                    rights,
+                }
+            }
+            None if self.told == Told::Disconnected => return,
+            None => {
+                self.told = Told::Disconnected;
+                Event::Disconnected
+            }
+        };
+        self.tell(event);
+    }
+
+    pub(super) fn rights_are(&mut self, rights: AccessRights) {
+        if self.told == Told::Connected {
+            self.tell(Event::Rights(rights));
+        }
+    }
+
+    pub(super) fn choose(
+        &mut self,
+        native: DbFieldType,
+        count: u32,
+    ) -> Option<(DbrType, ReqCount)> {
+        let on_connect = self.on_connect.as_mut()?;
+        contain(AssertUnwindSafe(|| on_connect(native, count))).unwrap_or_else(|_| {
+            self.tell(Event::Error(CaError::InvalidValue(
+                "no type to ask for: OnConnect panicked".into(),
+            )));
+            None
+        })
+    }
+
+    pub(super) fn end(&mut self) {
+        if !self.gone.swap(true, Ordering::AcqRel) {
+            let _ = contain(AssertUnwindSafe(|| (self.sink)(Event::End)));
+        }
+    }
 }
 
 /// Count an update that a newer one of its key replaced before its consumer
@@ -99,8 +215,9 @@ impl CaChannel {
     /// the same. One subscription serves for the channel's life, whatever
     /// type it comes back with.
     ///
-    /// The `done` of [`CaChannel::get_arrival`] is called by the same read
-    /// loop, so an answer has its place among the updates too.
+    /// The `done` of [`CaChannel::get_arrival`] and of
+    /// [`CaChannel::put_in_order_unstable`] is called by the same read loop,
+    /// so an answer has its place among the updates too.
     ///
     /// What the sink may do: take a short plain lock, decide, hand on. While
     /// it runs the whole circuit waits, and for `Connected`, `Rights`,
@@ -112,16 +229,70 @@ impl CaChannel {
     /// this returns: its owner has registered it by then. A panic in it is
     /// contained: the subscription gets `End` and the circuit goes on.
     ///
-    /// `Err` is a client that was shut down, and the sink is never called. A
-    /// channel that is not connected is none.
+    /// `Err` is a client that was shut down, and the sink is never called; one
+    /// that shuts down meanwhile gives it `End` alone. A channel that is not
+    /// connected is no error. This waits for nothing, not for the circuit's
+    /// send backlog either, and dropping its future drops the subscription.
     #[doc(hidden)]
     pub async fn subscribe_in_order_unstable(
         &self,
         values: Option<Values>,
         sink: impl FnMut(Event) + Send + 'static,
     ) -> CaResult<Subscription> {
-        let _ = (values, sink);
-        todo!()
+        let (kind, mask, deadband, on_connect) = match values {
+            None => (SubscribeType::NoValues, 0, 0.0, None),
+            Some(Values {
+                form,
+                mask,
+                deadband,
+            }) => match form {
+                Form::Derived {
+                    enum_readback,
+                    float_as_string,
+                    max_count,
+                } => (
+                    SubscribeType::derived(enum_readback, float_as_string, max_count),
+                    mask,
+                    deadband,
+                    None,
+                ),
+                Form::OnConnect(ask) => (
+                    SubscribeType::OnConnect { chosen: None },
+                    mask,
+                    deadband,
+                    Some(ask),
+                ),
+            },
+        };
+        let subid = self.subids.take()?;
+        let gone = Arc::new(AtomicBool::new(false));
+        let key = Key {
+            sink: Box::new(sink),
+            on_connect,
+            gone: gone.clone(),
+            told: Told::Nothing,
+        };
+        let id = subid.get();
+        let registered = self.coord_tx.send(CoordRequest::Subscribe(NewSubscription {
+            subid,
+            cid: self.cid,
+            kind,
+            mask,
+            sink: OwnedSink::new(subscription::Consumer::InOrder(key), deadband),
+            processes_record: false,
+            begun: None,
+        }));
+        if registered.is_err() {
+            // Ahead of the drop of what was not sent, which would tell `End`.
+            gone.store(true, Ordering::Release);
+            return Err(CaError::Shutdown);
+        }
+        Ok(Subscription {
+            subid: id,
+            gone,
+            coord_tx: self.coord_tx.clone(),
+            _channel: self.clone(),
+        })
     }
 
     /// Put `value` with completion, under `dbr_type` or the channel's own

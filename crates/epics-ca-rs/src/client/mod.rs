@@ -3453,10 +3453,12 @@ impl CaChannel {
     /// this channel's monitor deliveries, as
     /// [`MonitorHandle::recv_arrival`] gives theirs: the lower one was read
     /// off the circuit first. `done` is called exactly once, by the circuit's
-    /// read loop, so it must neither block nor wait; with the refusal when
-    /// nothing was sent, and `Disconnected` when the get ends unanswered. The
-    /// request has its place in the circuit's send order from the first poll,
-    /// and is sent when this resolves.
+    /// read loop, so it must neither block nor wait; with `Disconnected` when
+    /// the get ends unanswered. Only of a get that is never sent does it hear
+    /// elsewhere: of a refusal in the task that polls this, and of this being
+    /// dropped on the thread that drops it, so never drop it under a lock
+    /// `done` takes. The request has its place in the circuit's send order
+    /// from the first poll, and is sent when this resolves.
     pub async fn get_arrival(
         &self,
         dbr_type: u16,
@@ -4527,7 +4529,7 @@ impl CaChannel {
                 mask,
                 sink,
                 processes_record,
-                begun,
+                begun: Some(begun),
             }))
             .map_err(|_| CaError::Shutdown)?;
         Ok(id)
@@ -4552,9 +4554,10 @@ impl CaChannel {
         let peer_minor = snap.writer.io.server_minor();
         // C `tcpiiu::subscriptionRequest` (`tcpiiu.cpp:1572-1585`): past what
         // the circuit can carry, `ca_create_subscription` returns ECA_TOLARGE.
-        let (data_type, count) = kind
-            .connect(snap.native_type, snap.element_count, false)
-            .wire(snap.element_count, peer_minor)?;
+        let Some(request) = kind.connect(sink, snap.native_type, snap.element_count, false) else {
+            return Ok(());
+        };
+        let (data_type, count) = request.wire(snap.element_count, peer_minor)?;
         let frame =
             transport::event_add_frame(snap.sid, data_type, count, subid.get(), mask, peer_minor)
                 .ok_or(CaError::BadCount)?;
@@ -5333,6 +5336,7 @@ async fn run_coordinator(
                             }
 
                             released = link_sets.connected(cid, std::time::Instant::now());
+                            subscriptions.channel_is(ch);
                             // Restore subscriptions
                             let (restored, stale) = subscriptions.restore_for_channel(
                                 cid,
@@ -5453,6 +5457,7 @@ async fn run_coordinator(
                         {
                             ch.access_rights = access;
                             ch.announce(&snapshots, state::Announce::Rights(access));
+                            subscriptions.rights_are(cid, access);
                         }
                         applied.done();
                     }
@@ -5556,8 +5561,16 @@ async fn run_coordinator(
                             let Some(ch) = channels.get(&cid) else {
                                 continue;
                             };
+                            subscriptions.channel_is(ch);
                             for sub_id in subscriptions.for_cid(cid) {
-                                if let Some(rec) = subscriptions.get(sub_id) {
+                                let Some(rec) = subscriptions.get(sub_id) else {
+                                    continue;
+                                };
+                                if rec.installed.is_none() && rec.sink.is_in_order() {
+                                    if let Some(on) = ch.ask_on(false) {
+                                        subscriptions.ask_for(sub_id, &on, &transport_tx);
+                                    }
+                                } else {
                                     read_again(rec, ch, &in_flight, &transport_tx);
                                 }
                             }
@@ -5713,6 +5726,7 @@ fn disconnect_channels(
         let Some(ch) = channels.get_mut(cid) else {
             continue;
         };
+        subscriptions.channel_is(ch);
         // Steps 2 and 3 — C `disconnectNotify` then
         // `accessRightsNotify(noRights)` (`nciu.cpp:170-177`), in that
         // order. Both kinds emit `Disconnected`: C has no third connection
@@ -6128,7 +6142,7 @@ fn keep_subscription(
         needs_restore: true,
         held: false,
     };
-    if let Some(begun) = new.begun.take()
+    if let Some(begun) = new.begun.as_ref().and_then(subscription::Beginning::take)
         && let Some(asked) = begun.asked
     {
         rec.kind = asked.kind;
@@ -6141,17 +6155,20 @@ fn keep_subscription(
         subscriptions.add(rec);
         return;
     }
+    let in_order = rec.sink.is_in_order();
+    if in_order {
+        rec.sink.channel_is(ch.connection());
+        if rec.sink.is_gone() {
+            return;
+        }
+    }
     subscriptions.add(rec);
-    if let Some((native_type, circuit)) = ch.link.circuit_and_type() {
-        let on = subscription::AskOn {
-            sid: ch.sid,
-            native_type,
-            element_count: ch.element_count,
-            native_changed: false,
-            server_addr: ch.server_addr.unwrap(),
-            circuit,
-            held: link_sets.holds(cid),
-        };
+    // An in-order key is asked behind its `Connected`, which a circuit that
+    // does not answer owes until it does.
+    if in_order && !matches!(ch.link, Link::Connected(_)) {
+        return;
+    }
+    if let Some(on) = ch.ask_on(link_sets.holds(cid)) {
         subscriptions.ask_for(subid, &on, transport_tx);
     }
 }
@@ -6197,17 +6214,8 @@ fn subscribe_released(
     transport_tx: &mpsc::UnboundedSender<TransportCommand>,
 ) {
     if let Some(ch) = channels.get(&cid)
-        && let Some((native, circuit)) = ch.link.circuit_and_type()
+        && let Some(on) = ch.ask_on(false)
     {
-        let on = subscription::AskOn {
-            sid: ch.sid,
-            native_type: native,
-            element_count: ch.element_count,
-            native_changed: false,
-            server_addr: ch.server_addr.unwrap(),
-            circuit,
-            held: false,
-        };
         subscriptions.ask_held(cid, &on, transport_tx);
     }
 }
@@ -12072,7 +12080,7 @@ mod review_race_tests {
                 mask: DBE_VALUE,
                 sink,
                 processes_record,
-                begun,
+                begun: Some(begun),
             }))
             .unwrap();
         r.read_requests().await;
@@ -13387,6 +13395,762 @@ mod review_race_tests {
                 let carried = connects.last().unwrap().2;
                 is_sent(&sent(&mut r), &cancel[..usize::from(carried)]);
                 assert_eq!((r.subids.live_len(), r.subids.begun().len()), (0, 0));
+            }
+        }
+
+        /// [`CaChannel::subscribe_in_order_unstable`].
+        mod one_sink {
+            use super::super::super::in_order::{Event, Form, OnConnect, Subscription, Values};
+            use super::*;
+            use crate::protocol::{
+                CA_PROTO_ACCESS_RIGHTS, CA_PROTO_READ_NOTIFY, CA_PROTO_WRITE_NOTIFY,
+            };
+            use epics_base_rs::error::eca::ECA_BADSTR;
+            use epics_base_rs::runtime::task::TaskHandle;
+            use epics_base_rs::types::{DBR_DOUBLE, DBR_TIME_DOUBLE, DBR_TIME_LONG};
+
+            type Seen = Arc<parking_lot::Mutex<Vec<String>>>;
+
+            fn line(event: Event) -> String {
+                let may = |rights: AccessRights| (rights.read, rights.write);
+                match event {
+                    Event::Value(s) => format!("{:?}", s.value),
+                    Event::Error(e) => format!("{e:?}"),
+                    Event::Connected {
+                        native,
+                        count,
+                        rights,
+                    } => format!("Connected {native:?} {count} {:?}", may(rights)),
+                    Event::Rights(rights) => format!("Rights {:?}", may(rights)),
+                    end => format!("{end:?}"),
+                }
+            }
+
+            fn sink(seen: &Seen, key: &str) -> impl FnMut(Event) + Send + 'static {
+                let (seen, key) = (seen.clone(), key.to_string());
+                move |event| seen.lock().push(format!("{key}{}", line(event)))
+            }
+
+            fn take(seen: &Seen) -> Vec<String> {
+                std::mem::take(&mut *seen.lock())
+            }
+
+            fn channel(r: &Rig, cid: u32) -> CaChannel {
+                let mut ch = CaChannel::for_test(r.coord_tx.clone());
+                ch.cid = cid;
+                ch.subids = r.subids.clone();
+                ch.snapshots = r.snapshots.clone();
+                ch._lifecycle = Arc::new(ChannelLifecycle {
+                    cid,
+                    coord_tx: r.coord_tx.clone(),
+                });
+                ch
+            }
+
+            fn derived(deadband: f64) -> Option<Values> {
+                Some(Values {
+                    form: Form::Derived {
+                        enum_readback: EnumReadback::Native,
+                        float_as_string: false,
+                        max_count: None,
+                    },
+                    mask: DBE_VALUE,
+                    deadband,
+                })
+            }
+
+            fn on_connect(ask: OnConnect) -> Option<Values> {
+                Some(Values {
+                    form: Form::OnConnect(ask),
+                    mask: DBE_VALUE,
+                    deadband: 0.0,
+                })
+            }
+
+            fn subscribe(
+                ch: &CaChannel,
+                values: Option<Values>,
+                sink: impl FnMut(Event) + Send + 'static,
+            ) -> Subscription {
+                at_once(ch.subscribe_in_order_unstable(values, sink)).unwrap()
+            }
+
+            /// A circuit whose server the test is.
+            struct Circuit {
+                io: Arc<CircuitIo>,
+                minor: u16,
+                server: tokio::io::DuplexStream,
+                reader: TaskHandle<()>,
+                frames: Frames,
+            }
+
+            impl Circuit {
+                fn new(r: &Rig, minor: u16) -> Self {
+                    let io = CircuitIo::with_minor(minor);
+                    let (write_tx, frames) = mpsc::unbounded_channel();
+                    let (server, reader) =
+                        transport::spawn_reader_of(io.clone(), write_tx, r.event_tx.clone());
+                    Self {
+                        io,
+                        minor,
+                        server,
+                        reader,
+                        frames,
+                    }
+                }
+
+                async fn send(&mut self, r: &mut Rig, frames: &[Vec<u8>]) {
+                    let mut probe = transport::versioned_create_reply(PROBE);
+                    probe[6..8].copy_from_slice(&self.minor.to_be_bytes());
+                    let bytes = [frames.concat(), probe].concat();
+                    self.server.write_all(&bytes).await.unwrap();
+                    r.cleared().await;
+                }
+
+                /// What the server makes of channel `cid`, its sid `10 + cid`.
+                async fn create(&mut self, r: &mut Rig, cid: u32, what: (DbFieldType, u16, u32)) {
+                    let (native, count, rights) = what;
+                    let mut reply = frame(CA_PROTO_CREATE_CHAN, cid, 10 + cid);
+                    reply[4..6].copy_from_slice(&(native as u16).to_be_bytes());
+                    reply[6..8].copy_from_slice(&count.to_be_bytes());
+                    let rights = frame(CA_PROTO_ACCESS_RIGHTS, cid, rights);
+                    self.send(r, &[rights, reply]).await;
+                }
+
+                async fn lose(&self, r: &mut Rig) {
+                    r.event_tx.send(closed(&self.io)).unwrap();
+                    r.settle().await;
+                }
+            }
+
+            const PLAIN: (DbFieldType, u16, u32) = (DbFieldType::Double, 1, 3);
+
+            async fn find(r: &mut Rig, cid: u32) {
+                let (conn_tx, conn_rx) =
+                    state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
+                std::mem::forget(conn_rx);
+                r.coord_tx
+                    .send(CoordRequest::RegisterChannel {
+                        cid,
+                        pv_name: format!("RACE:PV{cid}").into(),
+                        priority: 0,
+                        search: SearchReason::Initial,
+                        pass: None,
+                        conn_tx,
+                    })
+                    .unwrap();
+                while !matches!(
+                    r.search_rx.recv().await,
+                    Some(SearchRequest::Schedule { cid: searched, .. }) if searched == cid
+                ) {}
+                found_again(r, cid).await;
+            }
+
+            async fn found_again(r: &mut Rig, cid: u32) {
+                r.found_tx
+                    .send(SearchResponse::Found {
+                        cid,
+                        server_addr: addr(),
+                        set_up: types::ReplySetUp::CURRENT,
+                    })
+                    .unwrap();
+                r.settle().await;
+            }
+
+            /// The coordinator has registered what was asked of it.
+            async fn registered(r: &mut Rig) {
+                r.read_requests().await;
+                r.settle().await;
+            }
+
+            /// `(subid, sid, type, count)` of each EVENT_ADD sent.
+            fn asked(r: &mut Rig) -> Vec<(u32, u32, u16, u32)> {
+                std::iter::from_fn(|| r.try_command())
+                    .filter_map(|command| match command {
+                        TransportCommand::Subscribe {
+                            subid,
+                            sid,
+                            data_type,
+                            count,
+                            ..
+                        } => Some((subid, sid, data_type, count)),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            fn frame(cmmd: u16, cid: u32, available: u32) -> Vec<u8> {
+                let mut hdr = CaHeader::new(cmmd);
+                hdr.data_type = DBR_DOUBLE;
+                hdr.count = 1;
+                hdr.cid = cid;
+                hdr.available = available;
+                hdr.to_bytes().to_vec()
+            }
+
+            fn read_answer(ioid: u32, value: f64) -> Vec<u8> {
+                let mut frame = frame(CA_PROTO_READ_NOTIFY, ECA_NORMAL, ioid);
+                frame[2..4].copy_from_slice(&8u16.to_be_bytes());
+                frame.extend_from_slice(&value.to_be_bytes());
+                frame
+            }
+
+            /// A DBR_TIME_DOUBLE or DBR_TIME_LONG update.
+            fn update(subid: u32, value: f64, long: bool) -> Vec<u8> {
+                let bytes = if long {
+                    (value as i32).to_be_bytes().to_vec()
+                } else {
+                    [&[0; 4][..], &value.to_be_bytes()].concat()
+                };
+                let mut frame = frame(CA_PROTO_EVENT_ADD, ECA_NORMAL, subid);
+                frame[2..4].copy_from_slice(&(12 + bytes.len() as u16).to_be_bytes());
+                let dbr_type = if long { DBR_TIME_LONG } else { DBR_TIME_DOUBLE };
+                frame[4..6].copy_from_slice(&dbr_type.to_be_bytes());
+                frame.extend_from_slice(&[0; 12]);
+                frame.extend_from_slice(&bytes);
+                frame
+            }
+
+            /// Channel 1 found, connected on a circuit with a reader, and its
+            /// one subscription of `values` registered.
+            struct One {
+                r: Rig,
+                circuit: Circuit,
+                seen: Seen,
+                ch: CaChannel,
+                subscription: Option<Subscription>,
+                subid: u32,
+            }
+
+            impl One {
+                async fn new(values: Option<Values>) -> Self {
+                    let mut r = rig();
+                    find(&mut r, 1).await;
+                    let mut circuit = Circuit::new(&r, CA_MINOR_VERSION);
+                    circuit.create(&mut r, 1, PLAIN).await;
+                    let seen = Seen::default();
+                    let ch = channel(&r, 1);
+                    let subscription = Some(subscribe(&ch, values, sink(&seen, "")));
+                    registered(&mut r).await;
+                    assert_eq!(take(&seen), ["Connected Double 1 (true, true)"]);
+                    let subid = asked(&mut r).first().map_or(0, |asked| asked.0);
+                    Self {
+                        r,
+                        circuit,
+                        seen,
+                        ch,
+                        subscription,
+                        subid,
+                    }
+                }
+
+                async fn send(&mut self, frames: &[Vec<u8>]) -> Vec<String> {
+                    self.circuit.send(&mut self.r, frames).await;
+                    take(&self.seen)
+                }
+
+                async fn update(&mut self, value: f64) -> Vec<String> {
+                    self.send(&[update(self.subid, value, false)]).await
+                }
+
+                async fn hear(&mut self, event: TransportEvent) -> Vec<String> {
+                    self.r.event_tx.send(event).unwrap();
+                    self.r.settle().await;
+                    take(&self.seen)
+                }
+
+                /// The channel's next connect, on a circuit of its own.
+                async fn reconnect(&mut self) -> Vec<String> {
+                    found_again(&mut self.r, 1).await;
+                    self.circuit = Circuit::new(&self.r, CA_MINOR_VERSION);
+                    self.circuit.create(&mut self.r, 1, PLAIN).await;
+                    take(&self.seen)
+                }
+            }
+
+            /// Two keys with values, one with none and one without the right
+            /// to read, on three channels of one circuit.
+            #[epics_macros_rs::epics_test]
+            async fn what_one_circuit_brings_keeps_its_order_whatever_the_channel() {
+                let mut r = rig();
+                let mut circuit = Circuit::new(&r, CA_MINOR_VERSION);
+                let seen = Seen::default();
+                let mut channels = Vec::new();
+                for (cid, rights) in [(1, 3), (2, 3), (3, 0)] {
+                    find(&mut r, cid).await;
+                    let what = (DbFieldType::Double, 1, rights);
+                    circuit.create(&mut r, cid, what).await;
+                    channels.push(channel(&r, cid));
+                }
+                let _subscriptions = [
+                    subscribe(&channels[0], derived(0.0), sink(&seen, "a ")),
+                    subscribe(&channels[1], derived(0.0), sink(&seen, "b ")),
+                    subscribe(&channels[1], None, sink(&seen, "n ")),
+                    subscribe(&channels[2], derived(0.0), sink(&seen, "u ")),
+                ];
+                registered(&mut r).await;
+                assert_eq!(
+                    take(&seen),
+                    [
+                        "a Connected Double 1 (true, true)",
+                        "b Connected Double 1 (true, true)",
+                        "n Connected Double 1 (true, true)",
+                        "u Connected Double 1 (false, false)",
+                    ]
+                );
+                let asked = asked(&mut r);
+                let sids: Vec<u32> = asked.iter().map(|asked| asked.1).collect();
+                assert_eq!(sids, [11, 12, 13]);
+                let (a, b) = (asked[0].0, asked[1].0);
+
+                let done = |name: &'static str| {
+                    let seen = seen.clone();
+                    move |failed: Option<CaError>| seen.lock().push(format!("{name} {failed:?}"))
+                };
+                let get = |name| {
+                    let done = done(name);
+                    let done = move |got: CaResult<Snapshot>| done(got.err());
+                    at_once(channels[0].get_direct(DBR_DOUBLE, 1, done)).unwrap();
+                };
+                let put = |name| {
+                    let done = done(name);
+                    let done = move |put: CaResult<()>| done(put.err());
+                    let value = EpicsValue::Double(0.0);
+                    at_once(channels[1].put_in_order_unstable(None, &value, done)).unwrap();
+                };
+                get("get");
+                put("put");
+                get("get2");
+                put("put2");
+                let sent = queued(&mut circuit.frames);
+                let of = |cmmd| sent.iter().find(|sent| sent.0 == cmmd).unwrap().2;
+                let (get, put) = (of(CA_PROTO_READ_NOTIFY), of(CA_PROTO_WRITE_NOTIFY));
+
+                let brought = [
+                    update(a, 1.0, false),
+                    update(b, 1.0, false),
+                    update(a, 2.0, false),
+                    frame(CA_PROTO_ACCESS_RIGHTS, 2, 1),
+                    update(b, 2.0, false),
+                    read_answer(get, 9.0),
+                    update(a, 3.0, false),
+                    put_answer(put, ECA_NORMAL),
+                    update(b, 3.0, false),
+                    transport::monitor_frame(a, ECA_BADSTR, 0.0),
+                    frame(CA_PROTO_ACCESS_RIGHTS, 3, 3),
+                    update(a, 4.0, false),
+                ];
+                circuit.send(&mut r, &brought).await;
+                assert_eq!(
+                    take(&seen),
+                    [
+                        "a Double(1.0)".to_string(),
+                        "b Double(1.0)".into(),
+                        "a Double(2.0)".into(),
+                        "b Rights (true, false)".into(),
+                        "n Rights (true, false)".into(),
+                        "b Double(2.0)".into(),
+                        "get None".into(),
+                        "a Double(3.0)".into(),
+                        "put None".into(),
+                        "b Double(3.0)".into(),
+                        format!("a {:?}", CaError::ServerError(ECA_BADSTR)),
+                        "u Rights (true, true)".into(),
+                        "a Double(4.0)".into(),
+                    ]
+                );
+
+                circuit.lose(&mut r).await;
+                let mut told = take(&seen);
+                told[..2].sort();
+                told[2..].sort();
+                assert_eq!(
+                    told,
+                    [
+                        "get2 Some(Disconnected)",
+                        "put2 Some(Disconnected)",
+                        "a Disconnected",
+                        "b Disconnected",
+                        "n Disconnected",
+                        "u Disconnected",
+                    ]
+                );
+            }
+
+            /// A change between the owner's look at its channel and the
+            /// registration is not missed.
+            #[epics_macros_rs::epics_test]
+            async fn the_first_event_is_what_the_channel_is_at_the_registration() {
+                for values in [|| None, || derived(0.0)] {
+                    for lost in [true, false] {
+                        let mut r = rig();
+                        find(&mut r, 1).await;
+                        let mut circuit = Circuit::new(&r, CA_MINOR_VERSION);
+                        if lost {
+                            circuit.create(&mut r, 1, PLAIN).await;
+                        }
+                        let mut s = Subscriber::new(&r);
+                        let seen = Seen::default();
+                        let _subscription = subscribe(&s.ch, values(), sink(&seen, ""));
+                        if lost {
+                            circuit.lose(&mut r).await;
+                        } else {
+                            circuit.create(&mut r, 1, PLAIN).await;
+                        }
+                        assert_eq!(take(&seen), [""; 0]);
+                        s.hand_over(&mut r).await;
+                        let first = if lost {
+                            "Disconnected"
+                        } else {
+                            "Connected Double 1 (true, true)"
+                        };
+                        assert_eq!(take(&seen), [first]);
+                        let monitors = usize::from(!lost && values().is_some());
+                        assert_eq!(asked(&mut r).len(), monitors);
+                    }
+                }
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn a_monitor_the_circuit_cannot_carry_is_an_error_at_every_connect() {
+                let mut r = rig();
+                find(&mut r, 1).await;
+                let seen = Seen::default();
+                let ch = channel(&r, 1);
+                let _subscription = subscribe(&ch, derived(0.0), sink(&seen, ""));
+                registered(&mut r).await;
+                assert_eq!(take(&seen), ["Disconnected"]);
+                for _ in 0..2 {
+                    let mut old = Circuit::new(&r, 8);
+                    let large = (DbFieldType::Double, 50_000, 3);
+                    old.create(&mut r, 1, large).await;
+                    let refused = [
+                        "Connected Double 50000 (true, true)".to_string(),
+                        format!("{:?}", CaError::TooLarge),
+                    ];
+                    assert_eq!(take(&seen), refused);
+                    for event in [unresponsive(&old.io), responsive(&old.io)] {
+                        r.event_tx.send(event).unwrap();
+                        r.settle().await;
+                    }
+                    assert_eq!(take(&seen)[1..], refused);
+                    old.lose(&mut r).await;
+                    assert_eq!(take(&seen), ["Disconnected"]);
+                    assert_eq!(asked(&mut r), []);
+                    found_again(&mut r, 1).await;
+                }
+                let mut current = Circuit::new(&r, CA_MINOR_VERSION);
+                current.create(&mut r, 1, PLAIN).await;
+                assert_eq!(take(&seen), ["Connected Double 1 (true, true)"]);
+                assert_eq!(asked(&mut r).len(), 1);
+            }
+
+            type Answers = std::collections::VecDeque<Option<(u16, ReqCount)>>;
+
+            /// Answers in turn, a panic when none is left, and notes each
+            /// question.
+            fn answering(seen: &Seen, answers: impl Into<Answers>) -> Option<Values> {
+                let (seen, mut answers) = (seen.clone(), answers.into());
+                on_connect(Box::new(move |native, count| {
+                    seen.lock().push(format!("asked {native:?} {count}"));
+                    let (code, count) = answers.pop_front().expect("an answer left")?;
+                    Some((DbrType::new(code).unwrap(), count))
+                }))
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn a_key_registered_on_a_silent_circuit_is_asked_at_its_recovery() {
+                let mut r = rig();
+                find(&mut r, 1).await;
+                let mut circuit = Circuit::new(&r, CA_MINOR_VERSION);
+                circuit.create(&mut r, 1, PLAIN).await;
+                let io = circuit.io.clone();
+                r.event_tx.send(unresponsive(&io)).unwrap();
+                r.settle().await;
+                let seen = Seen::default();
+                let ch = channel(&r, 1);
+                let values = answering(&seen, [Some((DBR_DOUBLE, ReqCount::Autosize(0)))]);
+                let _subscriptions = [
+                    subscribe(&ch, values, sink(&seen, "")),
+                    subscribe(&ch, None, sink(&seen, "n ")),
+                ];
+                registered(&mut r).await;
+                assert_eq!(take(&seen), ["Disconnected", "n Disconnected"]);
+                assert_eq!(asked(&mut r), []);
+
+                r.event_tx.send(responsive(&io)).unwrap();
+                r.settle().await;
+                let connected = "Connected Double 1 (true, true)";
+                let n_connected = format!("n {connected}");
+                assert_eq!(
+                    take(&seen),
+                    [connected, n_connected.as_str(), "asked Double 1"]
+                );
+                let sent = asked(&mut r);
+                assert_eq!(sent[0], (sent[0].0, 11, DBR_DOUBLE, 0));
+                assert_eq!(sent.len(), 1);
+
+                // Its monitor is there: read again as it was asked for.
+                r.event_tx.send(unresponsive(&io)).unwrap();
+                r.event_tx.send(responsive(&io)).unwrap();
+                r.settle().await;
+                assert_eq!(
+                    take(&seen),
+                    [
+                        "Disconnected",
+                        "n Disconnected",
+                        connected,
+                        n_connected.as_str()
+                    ]
+                );
+                let read: Vec<_> = std::iter::from_fn(|| r.try_command())
+                    .filter_map(|command| match command {
+                        TransportCommand::Subscribe { .. } => Some(("add", 0, 0)),
+                        TransportCommand::SubscriptionUpdate {
+                            data_type, count, ..
+                        } => Some(("read", data_type, count)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(read, [("read", DBR_DOUBLE, 0)]);
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn a_loss_is_told_once_behind_what_was_read_before_it() {
+                let mut one = One::new(derived(10.0)).await;
+                let error = transport::monitor_frame(one.subid, ECA_BADSTR, 0.0);
+                let first = update(one.subid, 1.0, false);
+                let within = update(one.subid, 2.0, false);
+                assert_eq!(
+                    one.send(&[first, within, error]).await,
+                    [
+                        "Double(1.0)".to_string(),
+                        format!("{:?}", CaError::ServerError(ECA_BADSTR))
+                    ]
+                );
+                let io = one.circuit.io.clone();
+                assert_eq!(one.hear(unresponsive(&io)).await, ["Disconnected"]);
+                let connected = "Connected Double 1 (true, true)";
+                assert_eq!(one.hear(responsive(&io)).await, [connected]);
+                // The deadband has no value from before the outage.
+                assert_eq!(one.update(1.0).await, ["Double(1.0)"]);
+
+                assert_eq!(one.hear(unresponsive(&io)).await, ["Disconnected"]);
+                assert_eq!(one.hear(closed(&io)).await, [""; 0]);
+                assert_eq!(one.reconnect().await, [connected]);
+                assert_eq!(one.update(1.0).await, ["Double(1.0)"]);
+                assert_eq!(one.update(2.0).await, [""; 0]);
+
+                let io = one.circuit.io.clone();
+                assert_eq!(one.hear(server_disconnect(&io)).await, ["Disconnected"]);
+                assert_eq!(one.hear(closed(&io)).await, [""; 0]);
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn the_type_is_asked_at_each_connect_behind_its_connected() {
+                let seen = Seen::default();
+                let answers = [
+                    Some((DBR_TIME_DOUBLE, ReqCount::Fixed(0))),
+                    None,
+                    Some((DBR_TIME_LONG, ReqCount::Autosize(0))),
+                ];
+                let mut r = rig();
+                find(&mut r, 1).await;
+                let ch = channel(&r, 1);
+                let values = answering(&seen, answers);
+                let _subscription = subscribe(&ch, values, sink(&seen, ""));
+                registered(&mut r).await;
+                assert_eq!(take(&seen), ["Disconnected"]);
+
+                let (double, long) = (DbFieldType::Double, DbFieldType::Long);
+                let mut old: Option<(Circuit, u32)> = None;
+                for (native, count, sent) in [
+                    (double, 2, Some((DBR_TIME_DOUBLE, 2))),
+                    (double, 2, None),
+                    (long, 5, Some((DBR_TIME_LONG, 0))),
+                    (long, 5, None),
+                ] {
+                    let mut circuit = Circuit::new(&r, CA_MINOR_VERSION);
+                    circuit.create(&mut r, 1, (native, count, 3)).await;
+                    // What the circuit before still had is of the old type.
+                    if let Some((
+                        Circuit {
+                            mut server, reader, ..
+                        },
+                        subid,
+                    )) = old.take()
+                    {
+                        let late = update(subid, 7.0, false);
+                        server.write_all(&late).await.unwrap();
+                        drop(server);
+                        reader.await.unwrap();
+                    }
+                    let mut told = vec![
+                        format!("Connected {native:?} {count} (true, true)"),
+                        format!("asked {native:?} {count}"),
+                    ];
+                    let asked = asked(&mut r);
+                    let types: Vec<_> = asked.iter().map(|asked| (asked.2, asked.3)).collect();
+                    assert_eq!(types, Vec::from_iter(sent));
+                    if let Some(&(subid, ..)) = asked.first() {
+                        let is_long = native == long;
+                        let value = update(subid, 3.0, is_long);
+                        circuit.send(&mut r, &[value]).await;
+                        told.push(if is_long { "Long(3)" } else { "Double(3.0)" }.into());
+                    } else if native == long {
+                        let panicked = "no type to ask for: OnConnect panicked".into();
+                        told.push(format!("{:?}", CaError::InvalidValue(panicked)));
+                    }
+                    assert_eq!(take(&seen), told);
+                    circuit.lose(&mut r).await;
+                    assert_eq!(take(&seen), ["Disconnected"]);
+                    old = asked.first().map(|asked| (circuit, asked.0));
+                    found_again(&mut r, 1).await;
+                }
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn a_sink_that_panics_is_ended_and_its_circuit_goes_on() {
+                for at in ["Connected", "Double", "Rights", "Disconnected"] {
+                    let mut one = One::new(derived(0.0)).await;
+                    let seen = Seen::default();
+                    let mut sees = sink(&seen, "");
+                    let _bad = subscribe(&one.ch, derived(0.0), move |event| {
+                        let panics = format!("{event:?}").starts_with(at)
+                            || at == "Double" && matches!(event, Event::Value(_));
+                        sees(event);
+                        assert!(!panics, "a panic the test wants");
+                    });
+                    registered(&mut one.r).await;
+                    let bad = asked(&mut one.r).first().map(|asked| asked.0);
+                    assert_eq!(bad.is_none(), at == "Connected");
+                    let mut frames = vec![
+                        frame(CA_PROTO_ACCESS_RIGHTS, 1, 1),
+                        update(one.subid, 1.0, false),
+                    ];
+                    if let Some(bad) = bad {
+                        frames.insert(0, update(bad, 1.0, false));
+                        frames.push(update(bad, 2.0, false));
+                    }
+                    let good = ["Rights (true, false)", "Double(1.0)"];
+                    assert_eq!(one.send(&frames).await, good);
+                    let io = one.circuit.io.clone();
+                    assert_eq!(one.hear(closed(&io)).await, ["Disconnected"]);
+                    let told = take(&seen);
+                    let all = [
+                        "Connected Double 1 (true, true)",
+                        "Double(1.0)",
+                        "Rights (true, false)",
+                        "Double(2.0)",
+                        "Disconnected",
+                    ];
+                    let last = all.iter().position(|told| told.starts_with(at)).unwrap();
+                    assert_eq!(told[..=last], all[..=last]);
+                    assert_eq!(told[last + 1..], ["End"]);
+                }
+            }
+
+            /// The owner drops under a lock at which a call of its sink
+            /// stands, from the read loop and from the coordinator.
+            #[epics_macros_rs::epics_test]
+            async fn a_drop_waits_for_no_call_of_the_sink_under_way() {
+                for loss in [false, true] {
+                    let mut one = One::new(derived(0.0)).await;
+                    one.subscription = None;
+                    let seen = Seen::default();
+                    let (at_lock, stands) = std::sync::mpsc::channel();
+                    let takes = seen.clone();
+                    let subscription = subscribe(&one.ch, derived(0.0), move |event| {
+                        let _ = at_lock.send(());
+                        if let Some(mut seen) = takes.try_lock_for(fact_budget::FACT_BUDGET) {
+                            seen.push(line(event));
+                        }
+                    });
+                    registered(&mut one.r).await;
+                    let subid = asked(&mut one.r)[0].0;
+                    take(&seen);
+                    while stands.try_recv().is_ok() {}
+
+                    let (holds_tx, holds) = std::sync::mpsc::channel();
+                    let held = seen.clone();
+                    let owner = std::thread::spawn(move || {
+                        let mut seen = held.lock();
+                        holds_tx.send(()).unwrap();
+                        stands.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+                        drop(subscription);
+                        seen.push("dropped".into());
+                    });
+                    holds.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+                    let io = one.circuit.io.clone();
+                    if loss {
+                        one.hear(closed(&io)).await;
+                    } else {
+                        one.send(&[update(subid, 1.0, false), update(subid, 2.0, false)])
+                            .await;
+                        one.hear(closed(&io)).await;
+                    }
+                    owner.join().unwrap();
+                    let under_way = if loss { "Disconnected" } else { "Double(1.0)" };
+                    assert_eq!(take(&seen), ["dropped", under_way]);
+                    assert_eq!(one.r.subids.live_len(), 0);
+                }
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn a_client_that_is_shut_down_is_the_end_and_a_drop_is_none() {
+                let mut one = One::new(derived(0.0)).await;
+                let (of_dropped, of_none) = (Seen::default(), Seen::default());
+                let dropped = subscribe(&one.ch, None, sink(&of_dropped, ""));
+                let _none = subscribe(&one.ch, None, sink(&of_none, ""));
+                registered(&mut one.r).await;
+                drop(dropped);
+                registered(&mut one.r).await;
+                one.r.coord_tx.send(CoordRequest::Shutdown).unwrap();
+                fact_budget::barrier::until_async(
+                    "the coordinator ends",
+                    |_: &bool| false,
+                    |ended: &bool| *ended,
+                    async |_| {
+                        epics_base_rs::runtime::task::yield_now().await;
+                        Some(one.r.coord_tx.is_closed())
+                    },
+                )
+                .await;
+                assert_eq!(take(&one.seen), ["End"]);
+                let connected = "Connected Double 1 (true, true)";
+                assert_eq!(take(&of_none), [connected, "End"]);
+                assert_eq!(take(&of_dropped), [connected]);
+
+                let late = Seen::default();
+                let refused = at_once(
+                    one.ch
+                        .subscribe_in_order_unstable(derived(0.0), sink(&late, "")),
+                );
+                assert!(matches!(refused, Err(CaError::Shutdown)));
+                assert_eq!(take(&late), [""; 0]);
+            }
+
+            #[epics_macros_rs::epics_test]
+            async fn a_subscription_keeps_its_channel_and_its_drop_cancels_it() {
+                fn is_send_and_sync(_: &(impl Send + Sync)) {}
+                let mut one = One::new(derived(0.0)).await;
+                is_send_and_sync(&one.subscription);
+                let other = CaChannel::for_test(one.r.coord_tx.clone());
+                drop(std::mem::replace(&mut one.ch, other));
+                registered(&mut one.r).await;
+                assert_eq!(one.update(1.0).await, ["Double(1.0)"]);
+
+                one.subscription = None;
+                registered(&mut one.r).await;
+                let ended: Vec<_> = std::iter::from_fn(|| one.r.try_command())
+                    .filter_map(|command| match command {
+                        TransportCommand::Unsubscribe { sid, subid, .. } => Some((sid, subid)),
+                        TransportCommand::ClearChannel { cid: 1, sid, .. } => Some((sid, 0)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ended, [(11, one.subid), (11, 0)]);
+                assert_eq!(take(&one.seen), [""; 0]);
             }
         }
     }

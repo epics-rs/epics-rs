@@ -22,6 +22,7 @@ impl MotorRecord {
     /// buttons came last.
     pub(super) fn do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
         let written = self.last_write.take();
+        let others = self.moved_by_others();
         let res_reanchor = self.take_resolution();
         let stopped = self.stop_or_mode_change(effects);
         if res_reanchor {
@@ -46,7 +47,7 @@ impl MotorRecord {
         // buttons nor the relative and raw fields; they keep what was put.
         if self.closed_loop_dol_collection() {
             if self.dol_read == DolRead::Ahead {
-                self.dol_read = DolRead::Due(reason);
+                self.dol_read = DolRead::Due { reason, others };
                 return;
             }
         } else {
@@ -54,11 +55,29 @@ impl MotorRecord {
                 return;
             }
         }
-        self.finish_do_work(effects, reason);
+        self.finish_do_work(effects, reason, others);
+    }
+
+    /// Whether DMOV is 0 for no order: others move the axis
+    /// (devSoft.cc:241-244), or the status after a limit switch's end is still
+    /// to come (1367-1378). C 2241 takes that for an order and sends the axis
+    /// back to its last target.
+    fn moved_by_others(&self) -> bool {
+        let (mip, phase) = (self.stat.mip, self.internal.sent.phase);
+        let goes_on = matches!(phase, Phase::Running | Phase::Paused | Phase::GivenUp);
+        // What `end_short` leaves of a move by others at a Pause.
+        let paused = mip == MipFlags::STOP && phase == Phase::Short;
+        // PP alone may be left of a motion whose last status answered STUP.
+        let moves = self.reports_motion(self.stat.msta);
+        let at_limit = matches!(phase, Phase::Stopping | Phase::Barred);
+        self.stat.dmov == 0
+            && self.internal.pp != 0
+            && (moves || at_limit)
+            && (mip.is_empty() && !goes_on || paused)
     }
 
     /// do_work past its collection of the drive fields (2204-2546).
-    fn finish_do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
+    fn finish_do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason, others: bool) {
         // C 2237: Stop and Pause end the pass after the collection, so what
         // it folded waits in VAL and DVAL for Go or Move.
         if self.collect() {
@@ -69,6 +88,9 @@ impl MotorRecord {
             return;
         }
         let waits = self.target_waits();
+        if others && !waits {
+            return;
+        }
         if self.internal.sent.is_over() && !waits {
             self.leave_standing();
             // C's stop under way does not get to its GET_INFO either, whose
@@ -87,7 +109,7 @@ impl MotorRecord {
 
     /// C 1999-2005: DOL into VAL, and UDF by the read's status.
     pub(super) fn take_dol(&mut self, read: LinkRead) {
-        let DolRead::Due(reason) = std::mem::take(&mut self.dol_read) else {
+        let DolRead::Due { reason, others } = std::mem::take(&mut self.dol_read) else {
             return;
         };
         let Some(mut effects) = self.opened.take() else {
@@ -103,9 +125,9 @@ impl MotorRecord {
             self.collect_dol(value);
         }
         if failed && !self.loads_position() {
-            self.leave_at_failed_dol(&mut effects);
+            self.leave_at_failed_dol(&mut effects, others);
         } else {
-            self.finish_do_work(&mut effects, reason);
+            self.finish_do_work(&mut effects, reason, others);
         }
         self.use_dol_up();
         self.opened = Some(effects);
@@ -221,9 +243,11 @@ impl MotorRecord {
     /// C returns ERROR here (2004), with DMOV 0 for good where the pass was
     /// to send a retry or to answer a put. The retry needs no DOL, and the
     /// put has nothing to move to.
-    fn leave_at_failed_dol(&mut self, effects: &mut ProcessEffects) {
+    fn leave_at_failed_dol(&mut self, effects: &mut ProcessEffects, others: bool) {
         if self.stat.mip.is_empty() {
-            self.leave_standing();
+            if !others {
+                self.leave_standing();
+            }
         } else if self.stat.mip == MipFlags::RETRY && self.can_accept_command() {
             self.plan_absolute_move(effects);
         }
@@ -1289,6 +1313,7 @@ impl MotorRecord {
     /// changes: the target waits for the axis to go on, or it is given up.
     pub(super) fn end_short(&mut self, end: End) {
         let pursued = self.pursues_target();
+        let others = self.moved_by_others();
         let driven = self.closed_loop_dol_collection();
         let sent = &mut self.internal.sent;
         match end {
@@ -1302,6 +1327,8 @@ impl MotorRecord {
                 let running = pursued || sent.phase == Phase::Running;
                 if running || paused && sent.phase == Phase::Refused {
                     sent.phase = held;
+                } else if paused && others && sent.phase == Phase::Rested {
+                    sent.phase = Phase::Short;
                 }
             }
             End::Stop | End::LimitSwitch => {

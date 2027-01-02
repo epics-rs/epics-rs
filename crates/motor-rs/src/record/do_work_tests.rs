@@ -50,6 +50,7 @@ use Sent::*;
 
 mod after_go;
 mod encoders;
+mod moved_by_others;
 mod orders;
 
 impl Axis {
@@ -2736,7 +2737,7 @@ fn a_limit_switch_ends_a_closed_loop_without_a_link_as_an_open_one() {
     axis.write("VAL", 5.0);
     assert_eq!(axis.pass(), [Move(5.0)]);
     assert_eq!(axis.report(0.8, false, true), []);
-    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.report(0.8, false, true), []);
     assert_eq!((axis.target(), axis.rec.stat.dmov), ([0.8; 4], 1));
 }
 

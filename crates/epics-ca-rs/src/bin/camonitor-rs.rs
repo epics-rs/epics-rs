@@ -1,17 +1,17 @@
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use epics_base_rs::error::CaError;
-use epics_base_rs::runtime::sync::{Notify, broadcast};
+use epics_base_rs::runtime::sync::Notify;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{PvString, WallTime};
 use epics_ca_rs::cli::{
     CountPrefix, FloatFormat, FloatStyle, ValueFormat, format_time, format_value_segment,
     named_line, sevr_to_str, stat_to_str, value_name_column,
 };
-use epics_ca_rs::client::{CaClient, ConnectionEvent, EnumReadback, MonitorHandle};
+use epics_ca_rs::client::in_order::{self, Form, Values};
+use epics_ca_rs::client::{CaClient, EnumReadback};
 use epics_ca_rs::copt::{self, CTool};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
@@ -364,27 +364,28 @@ async fn main() {
         epics_ca_rs::cli::timeout_duration(ca_timeout),
     );
     let feed = Arc::new(Feed::new(pv_names.len()));
-    let mut connections = Vec::with_capacity(pv_names.len());
-    for (pv, (channel, conn_rx)) in channels.into_iter().enumerate() {
-        connections.push(conn_rx);
+    let mut subscriptions = Vec::with_capacity(pv_names.len());
+    for (pv, (channel, _)) in channels.into_iter().enumerate() {
+        let values = Values {
+            form: Form::Derived {
+                enum_readback,
+                float_as_string,
+                max_count: req_count,
+            },
+            mask,
+            deadband: 0.0,
+        };
         let feed = feed.clone();
-        tokio::spawn(async move {
-            let Ok(monitor) = channel
-                .subscribe_with_mask_readback_count(
-                    0.0,
-                    mask,
-                    enum_readback,
-                    float_as_string,
-                    req_count,
-                )
-                .await
-            else {
-                return;
-            };
-            feed_updates(monitor, pv, &feed).await;
-        });
+        let subscription = channel
+            .subscribe_in_order_unstable(Some(values), move |event| feed.hear(pv, event))
+            .await;
+        subscriptions.push(subscription.expect("the client runs as long as this loop"));
     }
-    tokio::spawn(feed_unconnected(connections, deadline, feed.clone()));
+    let waited = feed.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        waited.initial_wait_over();
+    });
 
     let mut printer = Printer::new(pv_names, fmt, spec, start);
     loop {
@@ -416,37 +417,39 @@ enum Event {
 /// a later one.
 const MAX_QUEUED_VALUES: usize = 256;
 
-/// The events of every PV in the order they arrived, for the one printer: C
-/// prints from both its handlers on one thread, so a PV's last line is its
-/// last state however long stdout was blocked. Only a value is ever
-/// replaced, and only by a later one with no disconnect of its PV between.
+/// The events of every PV in the order their circuits carried them, for the
+/// one printer: C prints from both its handlers on one thread, so a PV's last
+/// line is its last state however long stdout was blocked, and a PV's line
+/// stands behind those of the PVs that changed before it. Only a value is
+/// ever replaced, and only by a later one with no disconnect of its PV
+/// between, which stands in its own place.
 struct Feed {
     queue: Mutex<Queue>,
     ready: Notify,
 }
 
 struct Queue {
-    events: VecDeque<(usize, Event)>,
-    /// The position of `events[0]` among all events ever queued.
-    front: u64,
+    /// By place.
+    events: BTreeMap<u64, (usize, Event)>,
+    next: u64,
     pvs: Vec<Queued>,
 }
 
 #[derive(Clone, Default)]
 struct Queued {
     values: usize,
-    /// The position of the newest value, while a later one may replace it.
+    /// The place of the newest value, while a later one may replace it.
     newest: Option<u64>,
-    /// Something of this PV was queued, so it has been connected.
-    heard: bool,
+    /// C's `onceConnected`.
+    once_connected: bool,
 }
 
 impl Feed {
     fn new(pvs: usize) -> Self {
         Self {
             queue: Mutex::new(Queue {
-                events: VecDeque::new(),
-                front: 0,
+                events: BTreeMap::new(),
+                next: 0,
                 pvs: vec![Queued::default(); pvs],
             }),
             ready: Notify::new(),
@@ -457,36 +460,60 @@ impl Feed {
         self.queue.lock().expect("camonitor feed poisoned")
     }
 
+    /// The sink of `pv`'s subscription. It never waits for stdout.
+    fn hear(&self, pv: usize, event: in_order::Event) {
+        match event {
+            in_order::Event::Value(snapshot) => {
+                self.push(pv, Event::Value(snapshot, SystemTime::now()));
+            }
+            in_order::Event::Connected { .. } => self.lock().pvs[pv].once_connected = true,
+            in_order::Event::Disconnected => {
+                self.push(pv, Event::Disconnected(SystemTime::now()));
+            }
+            // C `camonitor.c:108-124` `event_handler` prints ONLY when the
+            // status is ECA_NORMAL.
+            in_order::Event::Error(_) | in_order::Event::Rights(_) | in_order::Event::End => {}
+        }
+    }
+
+    /// Queue a "Not connected" line for each PV that has never connected, in
+    /// argv order.
+    fn initial_wait_over(&self) {
+        let pvs = self.lock().pvs.len();
+        for pv in 0..pvs {
+            self.push(pv, Event::NotConnected);
+        }
+    }
+
     fn push(&self, pv: usize, event: Event) {
         let mut guard = self.lock();
-        let Queue { events, front, pvs } = &mut *guard;
+        let Queue { events, next, pvs } = &mut *guard;
         let queued = &mut pvs[pv];
         match &event {
             Event::Value(..) => {
-                if queued.values >= MAX_QUEUED_VALUES
-                    && let Some(newest) = queued.newest
-                {
-                    events[(newest - *front) as usize].1 = event;
-                    return;
+                match queued.newest {
+                    Some(newest) if queued.values >= MAX_QUEUED_VALUES => {
+                        events.remove(&newest);
+                    }
+                    _ => queued.values += 1,
                 }
-                queued.values += 1;
-                queued.newest = Some(*front + events.len() as u64);
+                queued.newest = Some(*next);
             }
+            // The first event of a PV not found yet.
+            Event::Disconnected(_) if !queued.once_connected => return,
             Event::Disconnected(_) => queued.newest = None,
-            Event::NotConnected if queued.heard => return,
+            Event::NotConnected if queued.once_connected => return,
             Event::NotConnected => {}
         }
-        queued.heard = true;
-        events.push_back((pv, event));
+        events.insert(*next, (pv, event));
+        *next += 1;
         drop(guard);
         self.ready.notify_one();
     }
 
     fn take(&self) -> Option<(usize, Event)> {
         let mut queue = self.lock();
-        let (pv, event) = queue.events.pop_front()?;
-        let taken = queue.front;
-        queue.front += 1;
+        let (taken, (pv, event)) = queue.events.pop_first()?;
         if let Event::Value(..) = event {
             let queued = &mut queue.pvs[pv];
             queued.values -= 1;
@@ -501,49 +528,6 @@ impl Feed {
                 return event;
             }
             self.ready.notified().await;
-        }
-    }
-}
-
-/// Queue what `monitor` receives for the printer. It never waits for stdout,
-/// so the client's own queue holds nothing back.
-async fn feed_updates(mut monitor: MonitorHandle, pv: usize, feed: &Feed) {
-    while let Some(update) = monitor.recv().await {
-        match update {
-            Ok(snapshot) => feed.push(pv, Event::Value(Box::new(snapshot), SystemTime::now())),
-            Err(CaError::Disconnected) => feed.push(pv, Event::Disconnected(SystemTime::now())),
-            // C `camonitor.c:108-124` `event_handler` prints ONLY when the
-            // status is ECA_NORMAL.
-            Err(_) => {}
-        }
-    }
-}
-
-/// At `deadline`, queue a "Not connected" line for each PV that has never
-/// connected, in argv order. `connections` are the receivers the channels
-/// were created with, so no connect is missed.
-async fn feed_unconnected(
-    connections: Vec<broadcast::Receiver<ConnectionEvent>>,
-    deadline: Instant,
-    feed: Arc<Feed>,
-) {
-    for (pv, mut events) in connections.into_iter().enumerate() {
-        let connected = async {
-            loop {
-                match events.recv().await {
-                    // A receiver lags only on a channel that has connected.
-                    Ok(ConnectionEvent::Connected)
-                    | Err(broadcast::error::RecvError::Lagged(_)) => return,
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
-                }
-            }
-        };
-        if tokio::time::timeout_at(deadline.into(), connected)
-            .await
-            .is_err()
-        {
-            feed.push(pv, Event::NotConnected);
         }
     }
 }
@@ -945,11 +929,12 @@ mod tests {
     }
     use super::{
         Args, Event, Feed, MAX_QUEUED_VALUES, TOOL, TimestampKind, TimestampSpec, TimestampState,
-        parse_event_mask, parse_timestamp_spec, render_timestamp,
+        in_order, parse_event_mask, parse_timestamp_spec, render_timestamp,
     };
     use clap::CommandFactory;
     use epics_base_rs::server::snapshot::Snapshot;
-    use epics_base_rs::types::EpicsValue;
+    use epics_base_rs::types::{DbFieldType, EpicsValue};
+    use epics_ca_rs::client::AccessRights;
     use std::time::{Duration, SystemTime};
 
     /// The real command line, parsed by the real spec — the only way to reach a
@@ -1333,6 +1318,26 @@ mod tests {
         Event::Value(Box::new(snapshot), SystemTime::UNIX_EPOCH)
     }
 
+    fn connected() -> in_order::Event {
+        in_order::Event::Connected {
+            native: DbFieldType::Long,
+            count: 1,
+            rights: AccessRights {
+                read: true,
+                write: true,
+            },
+        }
+    }
+
+    /// Of `pvs` PVs that have connected.
+    fn feed_of(pvs: usize) -> Feed {
+        let feed = Feed::new(pvs);
+        for pv in 0..pvs {
+            feed.hear(pv, connected());
+        }
+        feed
+    }
+
     /// What `feed` holds, as `(pv, Some(value))`, or `None` for a line of no
     /// value.
     fn drain(feed: &Feed) -> Vec<(usize, Option<EpicsValue>)> {
@@ -1348,7 +1353,7 @@ mod tests {
     /// came before it on any of them.
     #[test]
     fn the_feed_keeps_the_arrival_order_across_pvs() {
-        let feed = Feed::new(2);
+        let feed = feed_of(2);
         feed.push(0, value(1));
         feed.push(1, value(2));
         feed.push(0, value(3));
@@ -1367,12 +1372,12 @@ mod tests {
         );
     }
 
-    /// At the bound a value replaces the newest one queued of its PV, and
-    /// never one queued before a disconnect. No disconnect is dropped,
-    /// whatever their number.
+    /// At the bound a value replaces the newest one queued of its PV, in its
+    /// own place, and never one queued before a disconnect. No disconnect is
+    /// dropped, whatever their number.
     #[test]
     fn a_full_feed_drops_values_and_no_disconnect() {
-        let feed = Feed::new(2);
+        let feed = feed_of(2);
         let full = MAX_QUEUED_VALUES as i32;
         for v in 0..full {
             feed.push(0, value(v));
@@ -1389,8 +1394,8 @@ mod tests {
         let lines = drain(&feed);
         let long = |v| Some(EpicsValue::Long(v));
         let mut want: Vec<_> = (0..full - 1).map(|v| (0, long(v))).collect();
-        want.push((0, long(full + 1)));
         want.push((1, long(-1)));
+        want.push((0, long(full + 1)));
         for outage in 0..100 {
             want.push((0, None));
             want.push((0, long(1001 + 2 * outage)));
@@ -1403,72 +1408,19 @@ mod tests {
         assert_eq!(drain(&feed), [(0, long(1)), (0, long(2))]);
     }
 
-    /// "Not connected" is decided at the deadline, by when the PV's first
-    /// line may already be queued.
+    /// A PV that is not found prints one line, at the deadline; one that has
+    /// connected prints none there, whether a line of it waits or not.
     #[test]
-    fn a_pv_heard_of_is_never_queued_as_not_connected() {
-        let feed = Feed::new(2);
-        feed.push(0, value(1));
-        feed.push(0, Event::NotConnected);
-        feed.push(1, Event::NotConnected);
-        assert_eq!(drain(&feed), [(0, Some(EpicsValue::Long(1))), (1, None)]);
-    }
-
-    /// "*** Not connected" is decided from the receiver `create_pvs` made
-    /// with the channel, so a connect over before anything looked at it
-    /// counts. One taken now holds nothing.
-    #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_connect_that_beat_the_wait_counts() {
-        let Some([port]) =
-            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
-        else {
-            return;
-        };
-        use epics_base_rs::runtime::sync::broadcast::error::TryRecvError;
-        use epics_ca_rs::client::{CaClient, CaClientConfig};
-        use epics_ca_rs::server::CaServer;
-        use std::sync::Arc;
-
-        let server = CaServer::builder()
-            .port(port)
-            .tcp_port(0)
-            .pv("CAMON:PIN", EpicsValue::Double(1.0))
-            .build()
-            .await
-            .expect("CA server");
-        tokio::spawn(async move { server.run().await });
-        let client = CaClient::new_with_config(CaClientConfig::default())
-            .await
-            .expect("CA client");
-
-        let names = ["CAMON:PIN".into(), "CAMON:ABSENT".into()];
-        let (channels, connections): (Vec<_>, Vec<_>) =
-            epics_ca_rs::cli::create_pvs(&client, &names, 0)
-                .expect("creatable names")
-                .into_iter()
-                .unzip();
-        // `wait_connected`, then a second `WaitConnected` the coordinator
-        // answers after the handler that sent `Connected`.
-        for _ in 0..2 {
-            channels[0]
-                .wait_connected(fact_budget::FACT_BUDGET)
-                .await
-                .expect("connects");
+    fn only_a_pv_that_never_connected_is_not_connected() {
+        let feed = Feed::new(3);
+        for pv in 0..3 {
+            feed.hear(pv, in_order::Event::Disconnected);
         }
-        assert_eq!(
-            channels[0].connection_events().try_recv(),
-            Err(TryRecvError::Empty),
-            "a receiver taken after the connect holds nothing"
-        );
-
-        let feed = Arc::new(Feed::new(2));
-        super::feed_unconnected(connections, std::time::Instant::now(), feed.clone()).await;
-        assert_eq!(
-            drain(&feed),
-            [(1, None)],
-            "only the PV that never connected is reported"
-        );
+        feed.hear(0, connected());
+        feed.push(0, value(1));
+        feed.hear(1, connected());
+        feed.initial_wait_over();
+        assert_eq!(drain(&feed), [(0, Some(EpicsValue::Long(1))), (2, None)]);
     }
 }
 

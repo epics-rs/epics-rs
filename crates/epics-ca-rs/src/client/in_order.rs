@@ -65,13 +65,16 @@ pub enum Event {
     /// and ahead of every later one.
     Rights(AccessRights),
     /// The channel is gone or its circuit does not answer; there are no
-    /// rights until the next `Connected`. Told once, and never as an `Error`,
-    /// behind the `done` of each GET and put the loss ends. Also the first
-    /// event of a subscription on a channel that is either. A circuit that
-    /// answers again may bring what it had queued ahead of its `Connected`.
+    /// rights until the next `Connected`, whatever
+    /// [`CaChannel::access_rights`] still gives inside the sink. Told once,
+    /// and never as an `Error`, behind the `done` of each GET and put the loss
+    /// ends. Also the first event of a subscription on a channel that is
+    /// either. A circuit that answers again may bring what it had queued ahead
+    /// of its `Connected`.
     Disconnected,
     /// The last event: the client was shut down, or this sink panicked. A
-    /// subscription its owner drops gets none.
+    /// subscription its owner drops gets none. At a shutdown the `done` of an
+    /// open GET or put may come after it.
     End,
 }
 
@@ -204,8 +207,9 @@ impl CaChannel {
     /// channels of different circuits have no order among each other.
     ///
     /// The circuit's read loop calls the sink with values and errors. What is
-    /// told of the connection comes from the client's coordinator while the
-    /// read loop stands still for it, so `Connected` is ahead of the first
+    /// told of the connection comes from the client's coordinator, ahead of
+    /// the monitor at the registration and later while the read loop stands
+    /// still for it, so `Connected` is ahead of the first
     /// value and `Disconnected` behind the last. The first event is
     /// `Connected` or `Disconnected`, what the channel is when the
     /// coordinator registers the subscription, told in the same step: no

@@ -4751,6 +4751,8 @@ impl RawGet {
 }
 
 /// Handle for a monitor subscription. Dropping it cancels the subscription.
+/// It keeps the order of its own updates only: of two handles on one circuit
+/// either may bring its update first.
 pub struct MonitorHandle {
     subid: u32,
     /// The bounded FIFO and its coalesce cells, so the latest

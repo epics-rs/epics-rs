@@ -5430,6 +5430,7 @@ mod tests {
             ..Default::default()
         };
         beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            let mut puts = 0;
             for (field, text) in [
                 ("so.VAL", ""),
                 ("so.VAL", "abc"),
@@ -5451,7 +5452,18 @@ mod tests {
                     let (.., stored) = channel_on(direct, &plain).expect("served");
                     let stored = stored.split(|byte| *byte == 0).next().unwrap();
                     assert_eq!(stored, text.as_bytes(), "{name}");
-                    let log = std::fs::read_to_string(&putlog).unwrap();
+                    puts += 1;
+                    // Logged beside the put's answer, which may be here first.
+                    let deadline =
+                        epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                    let log = loop {
+                        let log = std::fs::read_to_string(&putlog).unwrap_or_default();
+                        if log.lines().count() == puts && log.ends_with('\n') {
+                            break log;
+                        }
+                        assert!(std::time::Instant::now() < deadline, "{name}: {log:?}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
                     let last = log.lines().last().expect("the put is logged");
                     assert!(last.contains(&format!(" {plain} ")), "{name}: {last}");
                     assert!(last.ends_with(" OK"), "{name}: {last}");

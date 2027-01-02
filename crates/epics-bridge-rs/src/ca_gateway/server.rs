@@ -25,7 +25,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ use epics_base_rs::runtime::background::facility::contain;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::types::RecordName;
+use futures_util::future::{Either, select};
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{RwLock, watch};
 use tokio::task::unconstrained;
@@ -142,16 +143,15 @@ where
         self: &Arc<Self>,
         reactor: &Reactor,
         key: K,
-        work: impl FnOnce() -> Option<F>,
+        work: impl FnOnce(Early<T>) -> Option<F>,
     ) -> Option<T>
     where
         F: Future<Output = T> + Send + 'static,
     {
-        self.join_until(reactor, key, |_| work(), |_| true).await
+        self.join_until(reactor, key, work, |_| true).await
     }
 
-    /// [`Self::join`] of a work that may tell of an outcome before its last:
-    /// the first `enough` holds for.
+    /// [`Self::join`], of the first outcome `enough` holds for.
     async fn join_until<F>(
         self: &Arc<Self>,
         reactor: &Reactor,
@@ -185,16 +185,25 @@ where
             };
             (outcome, !works.beginning && !works.unbegun.is_empty())
         };
+        let told = pin!(async {
+            let told = outcome.wait_for(|outcome| outcome.as_ref().is_some_and(&enough));
+            told.await.ok().and_then(|outcome| outcome.clone())
+        });
         if unattended {
             let begin = RunByDrop(Some(|| self.begin(reactor)));
-            epics_base_rs::runtime::task::yield_now().await;
-            drop(begin);
+            // Hears of its outcome meanwhile, or a later name's could be taken
+            // before it.
+            let polled_again = pin!(epics_base_rs::runtime::task::yield_now());
+            match select(told, polled_again).await {
+                Either::Left((told, _)) => told,
+                Either::Right(((), told)) => {
+                    drop(begin);
+                    told.await
+                }
+            }
+        } else {
+            told.await
         }
-        outcome
-            .wait_for(|outcome| outcome.as_ref().is_some_and(&enough))
-            .await
-            .ok()
-            .and_then(|outcome| outcome.clone())
     }
 
     /// Have the works begun on `reactor`, unless they are being or none waits.
@@ -403,11 +412,12 @@ impl Admitting {
             None => {
                 let (matching, pvlist, name) = (self.matching, pvlist.clone(), name.clone());
                 let begun = then.clone();
-                let admitted = || {
+                let admitted = |early: Early<Option<PvListMatch>>| {
                     let place = self.upstream.upgrade()?.match_place(&name)?;
                     Some(async move {
                         let begin = move |admitted: Option<PvListMatch>| {
                             drop(place);
+                            early.tell(admitted.clone());
                             if let Some(m) = &admitted {
                                 let _ = unconstrained(begun(m.clone())).now_or_never();
                             }
@@ -1758,7 +1768,7 @@ mod tests {
         let joined = Arc::new(Joined::<u32, u32>::default());
         let (asked, runs) = (AtomicU32::new(0), Arc::new(AtomicU32::new(0)));
         let join = |key| {
-            Box::pin(joined.join(&reactor, key, || {
+            Box::pin(joined.join(&reactor, key, |_| {
                 asked.fetch_add(1, Ordering::Relaxed);
                 let runs = runs.clone();
                 Some(async move { runs.fetch_add(1, Ordering::Relaxed) })
@@ -1816,6 +1826,35 @@ mod tests {
         }
     }
 
+    /// A lookup that has only been polled once is woken by its outcome, told
+    /// before its work is begun.
+    #[test]
+    fn a_lookup_hears_of_its_outcome_from_its_first_poll_on() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+        #[derive(Default)]
+        struct Wakes(AtomicU32);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let (_runtime, reactor) = reactor_with_its_runtime();
+        let joined = Arc::new(Joined::<u32, u32>::default());
+        let (early, wakes) = (std::cell::Cell::new(None), Arc::new(Wakes::default()));
+        let mut lookup = Box::pin(joined.join(&reactor, 1, |tells| {
+            early.set(Some(tells));
+            Some(std::future::pending())
+        }));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Pending);
+        let polled = wakes.0.load(Ordering::Relaxed);
+        early.take().expect("asked for the work").tell(7);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), polled + 1);
+        assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Ready(Some(7)));
+    }
+
     /// Works begin in the order their keys were asked for, in whichever order
     /// their lookups are polled again, and however many free locks each takes
     /// before; neither one that waits nor one that panics keeps the next back.
@@ -1835,7 +1874,7 @@ mod tests {
             .map(|key| {
                 let (begun, free) = (begun.clone(), free.clone());
                 let mut released = release.subscribe();
-                Box::pin(joined.join(&reactor, key, move || {
+                Box::pin(joined.join(&reactor, key, move |_| {
                     Some(async move {
                         for _ in 0..3 {
                             drop(free.read().await);
@@ -1884,7 +1923,7 @@ mod tests {
         };
         let joined = Arc::new(Joined::<u32, u32>::default());
         let mut lookups = [1, 2]
-            .map(|key| Box::pin(joined.join(&reactor, key, move || Some(async move { key }))));
+            .map(|key| Box::pin(joined.join(&reactor, key, move |_| Some(async move { key }))));
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..2 {
             for lookup in &mut lookups {
@@ -2732,6 +2771,38 @@ mod tests {
             "handed out a PV the served list denies"
         );
         assert_eq!(holds(&server, "PV:x").await, (false, false, false));
+    }
+
+    /// A lookup hears of its match from the lane, before what the match leads
+    /// to begins. Told by a task of the reactor's, which may run late, it could
+    /// be found behind the names whose connects came after its own.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_match_is_told_from_the_lane_before_what_it_leads_to_begins() {
+        use std::task::{Context, Poll, Waker};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let server = gateway_caching("PV.* ALLOW\n", &[]).await;
+        let lane = MatchLane::ca_gateway();
+        let admitting = Admitting::new(lane, &server.upstream, Reactor::current().unwrap());
+        let (begins, begun) = std::sync::mpsc::channel();
+        let key = Admission::now(&server.pvlist, "PV:x".into(), None);
+        let mut lookup = Box::pin(admitting.admit(key, None, move |_| {
+            begins.send(()).unwrap();
+            std::future::ready(true)
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        let held = lane.hold();
+        until("its match waits for the lane", async || {
+            assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Pending);
+            held.waiting() == 1
+        })
+        .await;
+        drop(held);
+        // Blocking, so the reactor runs no task of its own.
+        begun.recv_timeout(fact_budget::FACT_BUDGET).expect("begun");
+        assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Ready(true));
     }
 
     /// A request made once a reload stored its list matches on the new one,

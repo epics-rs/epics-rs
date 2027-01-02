@@ -412,6 +412,60 @@ posts 8 updates (each put, and an alarm event per scan) and the port 5 (each
 put, and the first scan clearing UDF).
 """
 
+[[deviation]]
+id = "CBUG-AP315-ASUB"
+bucket = "NOT-REPRODUCED"
+upstream = "pvxs / QSRV2"
+record_types = ["aSub"]
+fields = ["VAL"]
+surface = ["update_events"]
+classes = ["scanned"]
+port_adds_read_alarm = true
+why = """
+CBUG-AP315: subscriptionValueCallback (pvxs ioc/singlesource.cpp:81) takes what
+an update marks from the mask of the post, and getTimeAlarm
+(ioc/iocsource.cpp:183) sends the alarm only when that mask has DBE_ALARM. aSub,
+asyn and transform post VAL without it although processing changed the alarm, so
+a QSRV2 monitor keeps the old one while CA and a get of the same channel show the
+new. The port adds the alarm to a post that carries another one than the stream
+told last (epics-rs PR #435, MarkedAlarm::widen).
+
+`port_adds_read_alarm` holds the row to that: the alarm in addition must be the
+one a pvxget of softIocPVX shows for the very update, and all the rest of the
+updates must be equal. One row per record type: where the port adds no alarm the
+case agrees with QSRV2, and only a row of its own going stale tells that.
+Expect: driven 1,2,2,3 with a harness-posted scan after each put, both sides post
+4 updates and only the first one after a scan differs: aSub clears UDF.
+"""
+
+[[deviation]]
+id = "CBUG-AP315-ASYN"
+bucket = "NOT-REPRODUCED"
+upstream = "pvxs / QSRV2"
+record_types = ["asyn"]
+fields = ["VAL"]
+surface = ["update_events"]
+classes = ["scanned"]
+port_adds_read_alarm = true
+why = """
+CBUG-AP315 on asyn, see CBUG-AP315-ASUB.
+Expect: the first update after a scan marks MINOR/STATE in addition.
+"""
+
+[[deviation]]
+id = "CBUG-AP315-TRANSFORM"
+bucket = "NOT-REPRODUCED"
+upstream = "pvxs / QSRV2"
+record_types = ["transform"]
+fields = ["VAL"]
+surface = ["update_events"]
+classes = ["scanned"]
+port_adds_read_alarm = true
+why = """
+CBUG-AP315 on transform, see CBUG-AP315-ASUB.
+Expect: the first update after a scan marks the cleared UDF alarm in addition.
+"""
+
 # --------------------------------------------------------------------------
 
 [[deviation]]

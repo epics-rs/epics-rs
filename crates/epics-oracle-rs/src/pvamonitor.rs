@@ -118,6 +118,15 @@
 //! sub-second resolution, therefore still shows as a DEFECT; only the instant
 //! itself is dropped. Nothing else is normalized — not the alarm, not the value,
 //! not which leaves were framed.
+//!
+//! # The alarm ground truth does not tell
+//!
+//! QSRV2 marks the alarm only in a `DBE_ALARM` post, so its stream cannot say
+//! whether an alarm the port marks in addition is the right one. A get can: the
+//! ground-truth lane reads each channel before and after every scan, and the
+//! alarm of an update is the one in the get that shows all the update marked,
+//! time stamp included ([`MonTrace::read_alarms`]). A lost get leaves only a case
+//! unmeasured whose verdict rests on that alarm.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -129,7 +138,7 @@ use crate::dbd::DbfType;
 use crate::diff::Verdict;
 use crate::ioc::{Ioc, PvaPair, PvxTools, Side};
 use crate::ntshape::{NT_ENUM, NtShape};
-use crate::pvatool::{PvaEvent, PvaTools};
+use crate::pvatool::{PvaEvent, PvaTools, Readings};
 use crate::report::{Counts, StaleRow};
 use crate::surface::{Coverage, Surface, ValStatus, drives_val, val_status};
 use epics_libcom_rs::cfmt::CFloat;
@@ -256,6 +265,9 @@ pub struct MonTrace {
     pub seed: String,
     /// Every event after the seed, in order.
     pub updates: Vec<String>,
+    /// For each update, the alarm leaves of the gets that show it, or why there
+    /// is no such reading. The port's side is never read.
+    pub read_alarms: Vec<Result<String, ToolError>>,
 }
 
 /// Everything one side reported about one monitored channel.
@@ -693,6 +705,12 @@ fn observe(t: &PvaTools, pvs: &[String], scanned: &str, shape: &NtShape) -> Vec<
     // A trigger that failed left the scanned reproducer unprocessed, so it is
     // that case's error even though the message names another PV.
     let trigger_errors: RefCell<Vec<ToolError>> = RefCell::new(Vec::new());
+    let gets: RefCell<Vec<Readings>> = RefCell::new(Vec::new());
+    let read = |t: &PvaTools| {
+        if t.side() == Side::C {
+            gets.borrow_mut().push(t.pvxget_batch(pvs));
+        }
+    };
     let drive = |t: &PvaTools| {
         for v in SEQ {
             for pv in pvs {
@@ -700,18 +718,21 @@ fn observe(t: &PvaTools, pvs: &[String], scanned: &str, shape: &NtShape) -> Vec<
                     drive_errors.borrow_mut().push(e);
                 }
             }
+            read(t);
             if let Err(e) = t.pvxput(&format!("{TRIGGER_PV}.PROC"), "1") {
                 trigger_errors.borrow_mut().push(e);
             }
             // Space the steps so a server that posts per change has time to
             // emit each one before the next put lands.
             std::thread::sleep(PUT_SPACING);
+            read(t);
         }
     };
 
     let events = t.pvxmonitor(pvs, MONITOR_SETTLE, MONITOR_CONNECT_TIMEOUT, drive);
     let drive_errors = drive_errors.into_inner();
     let trigger_errors = trigger_errors.into_inner();
+    let gets = gets.into_inner();
 
     match events {
         // The subscription never established: nothing was measured for any PV
@@ -725,8 +746,10 @@ fn observe(t: &PvaTools, pvs: &[String], scanned: &str, shape: &NtShape) -> Vec<
             .collect(),
         Ok(events) => pvs
             .iter()
-            .map(|pv| {
-                let mut o = split_trace(pv, &events);
+            .enumerate()
+            .map(|(i, pv)| {
+                let gets: Vec<_> = gets.iter().map(|g| &g[i]).collect();
+                let mut o = split_trace(pv, &events, &gets);
                 // A drive that was refused is attributed to the PV it named, so
                 // one undrivable channel never errors its reproducer-mates.
                 o.errors.extend(
@@ -744,17 +767,28 @@ fn observe(t: &PvaTools, pvs: &[String], scanned: &str, shape: &NtShape) -> Vec<
     }
 }
 
-/// One PV's events out of the shared stream, normalized for comparison.
-fn split_trace(pv: &str, events: &[PvaEvent]) -> MonObservation {
+/// One PV's events out of the shared stream, normalized for comparison, each
+/// with the alarm that `gets` of the same PV show for it.
+fn split_trace(
+    pv: &str,
+    events: &[PvaEvent],
+    gets: &[&Result<String, ToolError>],
+) -> MonObservation {
     let mut mine = events.iter().filter(|e| e.pv == pv);
     match mine.next() {
-        Some(seed) => MonObservation {
-            trace: Some(MonTrace {
-                seed: normalize(&seed.body),
-                updates: mine.map(|e| normalize(&e.body)).collect(),
-            }),
-            errors: Vec::new(),
-        },
+        Some(seed) => {
+            let (updates, read_alarms) = mine
+                .map(|e| (normalize(&e.body), read_alarm(&e.body, gets)))
+                .unzip();
+            MonObservation {
+                trace: Some(MonTrace {
+                    seed: normalize(&seed.body),
+                    updates,
+                    read_alarms,
+                }),
+                errors: Vec::new(),
+            }
+        }
         // `subscribe` returns only once every PV has seeded, so this is
         // unreachable in practice — but it is not an empty trace either, and the
         // two must not be confused.
@@ -763,6 +797,70 @@ fn split_trace(pv: &str, events: &[PvaEvent]) -> MonObservation {
             errors: Vec::new(),
         },
     }
+}
+
+fn is_alarm_leaf(line: &str) -> bool {
+    line.trim_start().starts_with("alarm.")
+}
+
+fn alarm_leaves(body: &str) -> String {
+    let leaves: Vec<&str> = body.lines().filter(|l| is_alarm_leaf(l)).collect();
+    leaves.join("\n")
+}
+
+/// The alarm of the gets that show every leaf `update` marked. Both are the
+/// tools' own text: the time stamp is what ties a get to the update.
+fn read_alarm(update: &str, gets: &[&Result<String, ToolError>]) -> Result<String, ToolError> {
+    let unread = |message: &str| ToolError {
+        side: Side::C,
+        tool: "pvxget".into(),
+        message: message.into(),
+    };
+    let stamped = update.contains("timeStamp.nanoseconds");
+    let mut alarms = gets
+        .iter()
+        .filter_map(|g| g.as_ref().ok())
+        .filter(|g| stamped && update.lines().all(|l| g.lines().any(|x| x == l)))
+        .map(|g| alarm_leaves(g));
+    match alarms.next() {
+        Some(first) if alarms.all(|a| a == first) => Ok(first),
+        Some(_) => Err(unread("two gets of one update show different alarms")),
+        None => Err(gets
+            .iter()
+            .find_map(|g| g.as_ref().err().cloned())
+            .unwrap_or_else(|| unread("no get shows the update"))),
+    }
+}
+
+/// Is an alarm marked in addition, where ground truth's get shows that alarm
+/// and the port had not told it yet, all that the port's updates differ in?
+///
+/// At every update the alarm the port told last must be the one of the get, so
+/// an alarm the port leaves out is no less a difference than a wrong one. An
+/// update without a reading leaves the question open, unless another one
+/// answers it with no.
+fn adds_only_the_read_alarm(c: &MonTrace, r: &MonTrace) -> Result<bool, ToolError> {
+    if c.updates.len() != r.updates.len() {
+        return Ok(false);
+    }
+    let mut told = alarm_leaves(&r.seed);
+    let mut unread = None;
+    for ((cu, read), ru) in c.updates.iter().zip(&c.read_alarms).zip(&r.updates) {
+        let marked = alarm_leaves(ru);
+        let added = marked != told && ru.lines().filter(|l| !is_alarm_leaf(l)).eq(cu.lines());
+        if cu != ru && !added {
+            return Ok(false);
+        }
+        if !marked.is_empty() {
+            told = marked;
+        }
+        match read {
+            Ok(alarm) if *alarm != told => return Ok(false),
+            Ok(_) => {}
+            Err(e) => unread = Some(e.clone()),
+        }
+    }
+    unread.map_or(Ok(true), Err)
 }
 
 /// Replace each timestamp reading with the contract class it belongs to.
@@ -828,7 +926,8 @@ fn errored_cases(refs: &[CaseRef], errors: &[ToolError]) -> Vec<MonCase> {
 /// `getProperties` leaves a read does, so a marking deviation on a read shows
 /// again on `MonSurface::SeedEvent`, and a row that covers both names both
 /// surfaces. As on the read side, a case is EXPECTED DEVIATION only if EVERY
-/// difference is justified — one unjustified diff makes it a DEFECT.
+/// difference is justified — one unjustified diff makes it a DEFECT. If all that
+/// is missing is the get a `port_adds_read_alarm` row rests on, it is an ERROR.
 pub fn adjudicate(
     cr: &CaseRef,
     c: &MonObservation,
@@ -870,16 +969,24 @@ pub fn adjudicate(
         // reproducer processes a record whose VAL put does not.
         class: Some(cr.drive.as_str()),
     };
+    let update_events = MonSurface::UpdateEvents.as_str();
+    let adds_read_alarm =
+        if ct.updates != rt.updates && allowlist.rests_on_read_alarm(&ctx, update_events) {
+            adds_only_the_read_alarm(ct, rt)
+        } else {
+            Ok(false)
+        };
     // Record what this case looked at before the agreed early-out, so a row that
-    // stopped firing reads as stale, not unexercised.
-    allowlist.note_compared_pva(
-        &ctx,
-        &[
-            MonSurface::SeedEvent.as_str(),
-            MonSurface::EventCount.as_str(),
-            MonSurface::UpdateEvents.as_str(),
-        ],
-    );
+    // stopped firing reads as stale, not unexercised. Updates that could not be
+    // judged were not looked at.
+    let mut compared = vec![
+        MonSurface::SeedEvent.as_str(),
+        MonSurface::EventCount.as_str(),
+    ];
+    if adds_read_alarm.is_ok() {
+        compared.push(update_events);
+    }
+    allowlist.note_compared_pva(&ctx, &compared);
 
     if ct.seed != rt.seed {
         case.differences.push(MonDifference {
@@ -911,14 +1018,31 @@ pub fn adjudicate(
     let hits: Vec<Option<String>> = case
         .differences
         .iter()
-        .map(|d| allowlist.match_pva_diff(&ctx, d.surface.as_str(), &d.reference, &d.observed))
+        .map(|d| {
+            allowlist.match_monitor_diff(
+                &ctx,
+                d.surface.as_str(),
+                &d.reference,
+                &d.observed,
+                d.surface == MonSurface::UpdateEvents && adds_read_alarm == Ok(true),
+            )
+        })
         .collect();
-    let all_justified = hits.iter().all(Option::is_some);
+    let unjustified: Vec<MonSurface> = case
+        .differences
+        .iter()
+        .zip(&hits)
+        .filter(|(_, hit)| hit.is_none())
+        .map(|(d, _)| d.surface)
+        .collect();
     case.allowlisted = hits.into_iter().flatten().collect();
-    case.verdict = if all_justified {
-        Verdict::ExpectedDeviation
-    } else {
-        Verdict::Defect
+    case.verdict = match adds_read_alarm {
+        _ if unjustified.is_empty() => Verdict::ExpectedDeviation,
+        Err(e) if unjustified == [MonSurface::UpdateEvents] => {
+            case.errors.push(e);
+            Verdict::Errored
+        }
+        _ => Verdict::Defect,
     };
     case
 }
@@ -1027,6 +1151,7 @@ mod tests {
             trace: Some(MonTrace {
                 seed: seed.to_string(),
                 updates: updates.iter().map(|u| u.to_string()).collect(),
+                read_alarms: vec![Err(tool_error("no get")); updates.len()],
             }),
             errors: Vec::new(),
         }
@@ -1172,6 +1297,182 @@ mod tests {
         assert!(surfaces.contains(&MonSurface::EventCount));
         assert!(surfaces.contains(&MonSurface::UpdateEvents));
         assert!(!surfaces.contains(&MonSurface::SeedEvent));
+    }
+
+    const STAMP: &str = "timeStamp.nanoseconds int32_t = <set>";
+
+    fn alarm(severity: i32, status: i32, message: &str) -> String {
+        format!(
+            "alarm.severity int32_t = {severity}\nalarm.status int32_t = {status}\n\
+             alarm.message string = \"{message}\""
+        )
+    }
+
+    /// The seed is an UNDEFINED record; each update is its value, what it marks
+    /// of the alarm, and a time stamp.
+    fn told(updates: &[(i32, &str)]) -> MonObservation {
+        let bodies: Vec<String> = updates
+            .iter()
+            .map(|(v, alarm)| {
+                let value = format!("value int32_t = {v}");
+                let mut lines = vec![value.as_str(), alarm, STAMP];
+                lines.retain(|l| !l.is_empty());
+                lines.join("\n")
+            })
+            .collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        obs(
+            &format!("value int32_t = 0\n{}", alarm(3, 2, "UDF")),
+            &bodies,
+        )
+    }
+
+    fn read_alarm_row() -> Allowlist {
+        Allowlist::parse(
+            "schema = 1\n\
+             [[deviation]]\n\
+             id = \"CBUG-PROBE\"\n\
+             bucket = \"NOT-REPRODUCED\"\n\
+             fields = [\"VAL\"]\n\
+             surface = [\"update_events\"]\n\
+             port_adds_read_alarm = true\n\
+             why = \"the port tells an alarm the ground truth withholds\"\n",
+        )
+        .expect("valid allowlist")
+    }
+
+    /// Judge `c` against `r` under a `port_adds_read_alarm` row, with `reads` as
+    /// the alarms the ground truth's gets show.
+    fn judge(c: &MonObservation, reads: &[Option<&str>], r: &MonObservation) -> Verdict {
+        let mut c = c.clone();
+        c.trace.as_mut().unwrap().read_alarms = reads
+            .iter()
+            .map(|a| a.map(str::to_string).ok_or_else(|| tool_error("no get")))
+            .collect();
+        adjudicate(&cref(Drive::Scanned), &c, r, &mut read_alarm_row()).verdict
+    }
+
+    /// One boundary per case. Ground truth marks no alarm in either update; its
+    /// gets show UDF for the first and NO_ALARM for the second.
+    #[test]
+    fn only_the_alarm_a_get_shows_may_be_marked_in_addition() {
+        let (udf, none) = (alarm(3, 2, "UDF"), alarm(0, 0, ""));
+        let reads = [Some(udf.as_str()), Some(none.as_str())];
+        let c = told(&[(1, ""), (2, "")]);
+        let ours = |second: &str| judge(&c, &reads, &told(&[(1, ""), (2, second)]));
+
+        assert_eq!(ours(&none), Verdict::ExpectedDeviation);
+        for (what, wrong) in [
+            ("severity", alarm(1, 0, "")),
+            ("status", alarm(0, 1, "")),
+            ("message", alarm(0, 0, "STATE")),
+            ("half an alarm", "alarm.severity int32_t = 0".to_string()),
+            (
+                "another leaf",
+                format!("{none}\ndisplay.units string = \"\""),
+            ),
+        ] {
+            assert_eq!(ours(&wrong), Verdict::Defect, "{what}");
+        }
+
+        let port = told(&[(1, ""), (2, &none)]);
+        for (what, reads) in [
+            ("the get shows another alarm", [Some(&*udf), Some(&*udf)]),
+            ("the port left out an alarm", [Some(&none), Some(&none)]),
+            ("wrong in one, no get for the other", [None, Some(&udf)]),
+        ] {
+            assert_eq!(judge(&c, &reads, &port), Verdict::Defect, "{what}");
+        }
+        assert_eq!(
+            judge(&c, &reads, &told(&[(1, &udf), (2, &none)])),
+            Verdict::Defect,
+            "an alarm the port had already told"
+        );
+        assert_eq!(
+            judge(&c, &reads, &told(&[(1, ""), (3, &none)])),
+            Verdict::Defect,
+            "another value"
+        );
+        assert_eq!(
+            judge(&c, &reads, &told(&[(1, ""), (2, &none), (2, "")])),
+            Verdict::Defect,
+            "one update more"
+        );
+    }
+
+    /// A lost get is no word on the port: the case is unmeasured, and the row
+    /// neither fired nor went stale. Where no row rests on it, it changes nothing.
+    #[test]
+    fn a_lost_get_errors_only_a_case_that_rests_on_it() {
+        let (udf, none) = (alarm(3, 2, "UDF"), alarm(0, 0, ""));
+        let c = told(&[(1, ""), (2, "")]);
+        let port = told(&[(1, ""), (2, &none)]);
+        for reads in [[None, Some(&*none)], [Some(&*udf), None], [None, None]] {
+            assert_eq!(judge(&c, &reads, &port), Verdict::Errored, "{reads:?}");
+        }
+        let mut other_seed = port.clone();
+        other_seed.trace.as_mut().unwrap().seed += "\ndisplay.units string = \"\"";
+        assert_eq!(judge(&c, &[None, None], &other_seed), Verdict::Defect);
+
+        let mut al = read_alarm_row();
+        let case = adjudicate(&cref(Drive::Scanned), &c, &port, &mut al);
+        assert_eq!(case.verdict, Verdict::Errored);
+        assert_eq!(case.errors, [tool_error("no get")]);
+        assert!(al.stale_rows().is_empty(), "an unread case is no silence");
+
+        assert_eq!(
+            adj(&cref(Drive::Scanned), &c, &port).verdict,
+            Verdict::Defect
+        );
+        let case = adjudicate(&cref(Drive::Scanned), &c, &c, &mut al);
+        assert_eq!(case.verdict, Verdict::Agreed);
+        assert_eq!(al.stale_rows().len(), 1, "the port stopped adding it");
+    }
+
+    /// Where ground truth marks the alarm itself, the port must mark the same.
+    #[test]
+    fn an_alarm_ground_truth_marks_is_compared_as_it_is() {
+        let (udf, none) = (alarm(3, 2, "UDF"), alarm(0, 0, ""));
+        let reads = [Some(none.as_str()), Some(udf.as_str())];
+        let c = told(&[(1, ""), (2, &udf)]);
+        let ours = |second: &str| judge(&c, &reads, &told(&[(1, &none), (2, second)]));
+        assert_eq!(ours(&udf), Verdict::ExpectedDeviation);
+        assert_eq!(ours(""), Verdict::Defect, "left out");
+        assert_eq!(ours(&none), Verdict::Defect, "wrong");
+    }
+
+    /// The raw time stamp is what says that a get shows an update.
+    #[test]
+    fn a_get_shows_an_update_only_with_its_time_stamp() {
+        let body = |v: i32, alarm: &str, nano: i32| {
+            format!(
+                "value int32_t = {v}\n{alarm}\ntimeStamp.nanoseconds int32_t = {nano}\n\
+                 display.units string = \"\""
+            )
+        };
+        let (udf, none) = (alarm(3, 2, "UDF"), alarm(0, 0, ""));
+        let update = "value int32_t = 2\ntimeStamp.nanoseconds int32_t = 7";
+        let (shows, other_stamp, other_value, other_alarm, failed) = (
+            Ok(body(2, &none, 7)),
+            Ok(body(2, &udf, 8)),
+            Ok(body(1, &udf, 7)),
+            Ok(body(2, &udf, 7)),
+            Err(tool_error("timeout")),
+        );
+        assert_eq!(
+            read_alarm(
+                update,
+                &[&other_stamp, &failed, &shows, &other_value, &shows]
+            ),
+            Ok(none)
+        );
+        assert!(read_alarm(update, &[&other_stamp, &other_value]).is_err());
+        assert!(read_alarm(update, &[&shows, &other_alarm]).is_err());
+        assert!(read_alarm("value int32_t = 2", &[&shows]).is_err());
+        assert_eq!(
+            read_alarm(update, &[&other_stamp, &failed]),
+            Err(tool_error("timeout"))
+        );
     }
 
     /// Two IOCs process at different instants, so an un-normalized timestamp

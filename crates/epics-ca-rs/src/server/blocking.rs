@@ -147,8 +147,8 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use epics_base_rs::server::database::PvDatabase;
+use futures_util::FutureExt;
 use futures_util::stream::FuturesUnordered;
-use futures_util::{FutureExt, StreamExt};
 
 use crate::protocol::{
     CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ,
@@ -167,9 +167,7 @@ use crate::server::tcp::{
     on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
     serve_write_head, socket_end, start_reply_owner, table_changes,
 };
-use crate::server::udp::{
-    self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
-};
+use crate::server::udp::{self, Deferred, DeferredSearch, SearchReplyBatch, WaitingSearches};
 
 /// The EPICS priority the TCP accept loop runs at.
 ///
@@ -1256,11 +1254,9 @@ fn handle_udp_search_blocking(
     let mut batch_addr: Option<SocketAddr> = None;
 
     while !run.state().is_stopped() {
-        while !lookups.is_empty()
-            && let Some(Some(found)) = lookups.next().now_or_never()
-        {
-            if let Some((true, place)) = found {
-                let (peer, dg) = WaitingPlace::reply(&place, tcp_port);
+        if let Some(Some(places)) = udp::next_found(&mut lookups).now_or_never() {
+            for place in places {
+                let (peer, dg) = place.reply(tcp_port);
                 send_udp_reply(run, reply, peer, &dg);
             }
         }
@@ -4146,6 +4142,16 @@ mod tests {
     #[test]
     fn a_repeated_search_joins_the_one_that_waits_at_a_blocking_responder() {
         udp::waiting_search_tests::a_repeated_search_joins_the_one_that_waits(serve_searches);
+    }
+
+    #[test]
+    fn names_are_answered_in_the_order_they_are_found_at_a_blocking_responder() {
+        udp::waiting_search_tests::names_are_answered_in_the_order_they_are_found(serve_searches);
+    }
+
+    #[test]
+    fn a_lookup_that_panics_ends_no_other_at_a_blocking_responder() {
+        udp::waiting_search_tests::a_lookup_that_panics_ends_no_other(serve_searches);
     }
 
     #[test]

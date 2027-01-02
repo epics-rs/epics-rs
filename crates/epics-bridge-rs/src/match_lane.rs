@@ -82,6 +82,34 @@ impl MatchLane {
         }
     }
 
+    /// What `next` makes of [`Self::match_name`]'s answer on the lane's thread,
+    /// which it must not hold up: so what it does for each name is done in the
+    /// order the names were asked for. `None` if the thread did not start.
+    #[cfg(all(feature = "ca-gateway", tokio_backend))]
+    pub(crate) async fn match_then<T: Send + 'static>(
+        &self,
+        pvlist: Arc<PvList>,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+        next: impl FnOnce(Option<PvListMatch>) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        let name = name.to_vec();
+        let host = peer.map(PolicyHost::from_peer);
+        let matched = self.0.run(move || {
+            next(match host {
+                Some(host) => pvlist.match_name_for_host(&name, &host),
+                None => pvlist.match_name(&name),
+            })
+        });
+        match matched {
+            Ok(next) => next.await,
+            Err(e) => {
+                tracing::error!(error = %e, "pvlist match thread did not start");
+                None
+            }
+        }
+    }
+
     /// Keep the lane's thread until the returned [`Held`] drops, so a match
     /// asked for meanwhile waits behind it.
     #[cfg(all(test, tokio_backend))]

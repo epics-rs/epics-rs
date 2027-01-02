@@ -241,6 +241,54 @@ impl Drop for Detach {
     }
 }
 
+/// What a PV's events leave in its entry, under a lock of its own that
+/// nothing waits under: an event is stored where waiting for the entry's lock
+/// would hold up the events of every other PV.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EventData(Arc<parking_lot::Mutex<Stored>>);
+
+#[derive(Debug, Default)]
+struct Stored {
+    last: Option<Snapshot>,
+    count: u64,
+}
+
+impl EventData {
+    /// [`GwPvEntry::update`].
+    pub(crate) fn update(&self, snap: Snapshot) -> bool {
+        self.store(snap, 1)
+    }
+
+    /// [`GwPvEntry::set_event_data`].
+    pub(crate) fn set(&self, snap: Snapshot) -> bool {
+        self.store(snap, 0)
+    }
+
+    fn store(&self, snap: Snapshot, events: u64) -> bool {
+        let alarm = |s: &Snapshot| (s.alarm.status, s.alarm.severity);
+        let new = alarm(&snap);
+        let mut stored = self.0.lock();
+        stored.count += events;
+        let old = stored.last.replace(snap);
+        drop(stored);
+        old.is_none_or(|old| alarm(&old) != new)
+    }
+
+    /// The event data, `first` made it while there is none.
+    pub(crate) fn get_or_set(&self, first: impl FnOnce() -> Snapshot) {
+        self.0.lock().last.get_or_insert_with(first);
+    }
+
+    fn clear(&self) {
+        let old = self.0.lock().last.take();
+        drop(old);
+    }
+
+    fn end_life(&self) {
+        drop(std::mem::take(&mut *self.0.lock()));
+    }
+}
+
 /// One PV in the gateway cache.
 ///
 /// Tracks the upstream connection state, the most recent value snapshot
@@ -256,15 +304,10 @@ pub struct GwPvEntry {
     /// keeps its stats out of its `pv_list`.
     pub(crate) follows_own: bool,
     pub attachments: Arc<Attachments>,
-    /// The event data, C vc `event_data`: the current life's last value
-    /// event, or the no-cache connect read before one. `None` before
-    /// either, and from the life's death.
-    pub cached: Option<Snapshot>,
+    data: EventData,
     /// When the current state was entered. Used by cleanup to evict
     /// PVs that have been Inactive/Dead/Disconnect for too long.
     pub state_since: Instant,
-    /// Total events received from upstream (for stats).
-    pub event_count: u64,
     /// cumulative time spent in any "upstream alive" state
     /// (Inactive or Active). Updated by `set_upstream` whenever the
     /// previous state was alive and we transition out.
@@ -282,9 +325,8 @@ impl GwPvEntry {
             upstream: UpstreamState::Connecting,
             follows_own: false,
             attachments: Arc::default(),
-            cached: None,
+            data: EventData::default(),
             state_since: Instant::now(),
-            event_count: 0,
             total_alive: Duration::ZERO,
             total_dead: Duration::ZERO,
         }
@@ -337,41 +379,49 @@ impl GwPvEntry {
     /// `setEventData` returns `stat_sevr_changed` (gateVc.cc:572-666) —
     /// true with none stored.
     pub fn update(&mut self, snap: Snapshot) -> bool {
-        self.event_count += 1;
-        self.set_event_data(snap)
+        self.data.update(snap)
     }
 
     /// [`Self::update`] for a read, which is no event: C `getTimeCB`
     /// stores its value the same way (gatePv.cc:1789-1794).
     pub fn set_event_data(&mut self, snap: Snapshot) -> bool {
-        let alarm = |s: &Snapshot| (s.alarm.status, s.alarm.severity);
-        let changed = self
-            .cached
-            .as_ref()
-            .is_none_or(|old| alarm(old) != alarm(&snap));
-        self.cached = Some(snap);
-        changed
+        self.data.set(snap)
+    }
+
+    /// The event data, C vc `event_data`: the current life's last value
+    /// event, or the no-cache connect read before one. `None` before
+    /// either, and from the life's death.
+    pub fn cached(&self) -> Option<Snapshot> {
+        self.data.0.lock().last.clone()
+    }
+
+    /// The events received from upstream in this life.
+    pub fn event_count(&self) -> u64 {
+        self.data.0.lock().count
+    }
+
+    pub(crate) fn event_data(&self) -> EventData {
+        self.data.clone()
     }
 
     /// End the event data with the life it belongs to, as C `death` deletes
     /// the vc holding it (gatePv.cc:599-601).
     pub fn clear_event_data(&mut self) {
-        self.cached = None;
+        self.data.clear();
     }
 
     /// C `gatePvData::life` on the entry: connected, its event count the new
     /// life's (gatePv.cc:467).
     pub(crate) fn life(&mut self) {
         self.set_upstream(UpstreamState::Connected);
-        self.event_count = 0;
+        self.data.0.lock().count = 0;
     }
 
     /// C `gatePvData::death` on the entry: disconnected, with neither the
     /// dead life's event data nor its event count (gatePv.cc:577, 599-601).
     pub(crate) fn death(&mut self) {
         self.set_upstream(UpstreamState::Disconnect);
-        self.clear_event_data();
-        self.event_count = 0;
+        self.data.end_life();
     }
 
     /// Time elapsed in the current state: an `Inactive` PV's from the later
@@ -695,15 +745,15 @@ mod tests {
     #[test]
     fn entry_update_increments_event_count() {
         let mut e = GwPvEntry::new_connecting("TEMP");
-        assert_eq!(e.event_count, 0);
-        assert!(e.cached.is_none());
+        assert_eq!(e.event_count(), 0);
+        assert!(e.cached().is_none());
 
         e.update(dummy_snapshot(1.0));
-        assert_eq!(e.event_count, 1);
-        assert!(e.cached.is_some());
+        assert_eq!(e.event_count(), 1);
+        assert!(e.cached().is_some());
 
         e.update(dummy_snapshot(2.0));
-        assert_eq!(e.event_count, 2);
+        assert_eq!(e.event_count(), 2);
     }
 
     #[tokio::test]

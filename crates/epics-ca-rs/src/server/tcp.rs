@@ -4496,11 +4496,13 @@ pub(crate) async fn dispatch_message(
                             #[cfg(tokio_backend)]
                             if let Some(reactor) = delivery.spawn_on() {
                                 let hdr = *hdr;
-                                let answer =
-                                    move |found| search_answer_tcp(&hdr, found, tcp_port, minor);
+                                let answer = async move {
+                                    let (found, place) = search.resolve().await?;
+                                    Some((search_answer_tcp(&hdr, found, tcp_port, minor), place))
+                                };
                                 state
                                     .searches
-                                    .spawn(reactor, search, answer, writer.clone());
+                                    .answer_later(reactor, writer, Box::pin(answer));
                                 return Ok(Dispatched::Done);
                             }
                             let Some((found, _)) = search.resolve().await else {
@@ -8966,14 +8968,75 @@ fn search_answer_tcp(hdr: &CaHeader, found: bool, tcp_port: u16, minor: u16) -> 
 }
 
 /// A circuit's SEARCHes whose lookup did not answer at once, held in the
-/// server's [`WaitingSearches`](crate::server::udp::WaitingSearches). Each resolves on a task of its own, so it
-/// holds up no other request, and ends with the circuit.
+/// server's [`WaitingSearches`](crate::server::udp::WaitingSearches).
 pub(crate) struct CircuitSearches {
     run: Arc<RunControl>,
     circuit: usize,
-    /// Closed with the circuit.
+    /// From the first of them on.
     #[cfg(tokio_backend)]
-    open: tokio::sync::watch::Sender<()>,
+    answering: Option<SearchesAnswering>,
+}
+
+/// The reply of a SEARCH that waits, `None` where it is to have none, and its
+/// place.
+#[cfg(tokio_backend)]
+type SearchAnswer = futures_util::future::BoxFuture<
+    'static,
+    Option<(Option<Vec<u8>>, crate::server::udp::WaitingPlace)>,
+>;
+
+/// The one task that answers them, as the answers are to keep their order. It
+/// holds up no other request, and ends with the circuit.
+#[cfg(tokio_backend)]
+struct SearchesAnswering {
+    /// No longer than the places it holds.
+    waiting: mpsc::UnboundedSender<SearchAnswer>,
+    task: epics_base_rs::runtime::task::TaskAbortHandle,
+}
+
+#[cfg(tokio_backend)]
+impl SearchesAnswering {
+    fn start(
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        run: Arc<RunControl>,
+        outbox: Outbox,
+    ) -> Self {
+        let (waiting, mut asked) = mpsc::unbounded_channel();
+        // Unconstrained as the responder's, see `answer_searches`.
+        let answering = tokio::task::unconstrained(async move {
+            let mut lookups = futures_util::stream::FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(ended) = crate::server::udp::next_ended(&mut lookups) => {
+                        for (frame, place) in ended {
+                            let Some(frame) = frame else { continue };
+                            let credit = outbox.reserve().await;
+                            // Before the answer, which the client may ask again on.
+                            drop(place);
+                            if run.is_running() {
+                                outbox.push_with(frame, credit);
+                            }
+                        }
+                        outbox.flush();
+                    }
+                    search = asked.recv() => match search {
+                        Some(search) => lookups.push(search),
+                        None => break,
+                    },
+                }
+            }
+        });
+        let task = reactor.spawn(answering).abort_handle();
+        Self { waiting, task }
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Drop for SearchesAnswering {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl CircuitSearches {
@@ -8982,7 +9045,7 @@ impl CircuitSearches {
             circuit: run.waiting.circuit(),
             run,
             #[cfg(tokio_backend)]
-            open: tokio::sync::watch::Sender::default(),
+            answering: None,
         }
     }
 
@@ -9007,35 +9070,16 @@ impl CircuitSearches {
     }
 
     #[cfg(tokio_backend)]
-    fn spawn(
-        &self,
+    fn answer_later(
+        &mut self,
         reactor: &epics_base_rs::runtime::task::Reactor,
-        search: crate::server::udp::DeferredSearch,
-        answer: impl FnOnce(bool) -> Option<Vec<u8>> + Send + 'static,
-        outbox: Outbox,
+        outbox: &Outbox,
+        search: SearchAnswer,
     ) {
-        let mut open = self.open.subscribe();
-        let run = self.run.clone();
-        reactor.spawn(async move {
-            tokio::select! {
-                biased;
-                _ = open.changed() => {}
-                () = async {
-                    let Some((found, place)) = search.resolve().await else {
-                        return;
-                    };
-                    if let Some(frame) = answer(found) {
-                        let credit = outbox.reserve().await;
-                        // Before the answer, which the client may ask again on.
-                        drop(place);
-                        if run.is_running() {
-                            outbox.push_with(frame, credit);
-                            outbox.flush();
-                        }
-                    }
-                } => {}
-            }
+        let answering = self.answering.get_or_insert_with(|| {
+            SearchesAnswering::start(reactor, self.run.clone(), outbox.clone())
         });
+        let _ = answering.waiting.send(search);
     }
 }
 

@@ -221,7 +221,7 @@ A search still unanswered on the last rung at a tick moves to a fixed
 pending cid in exactly one bucket, so the per-tick datagram count is
 O(N / 30) rather than O(N): there the load shaping is
 structural rather than a response-rate feedback loop
-(`client/search.rs::process_bucket`). The tick is derived so one full
+(`SearchEngineState::send_bucket`). The tick is derived so one full
 revolution equals the resolved `EPICS_CA_MAX_SEARCH_PERIOD`:
 `tick = period / N_SEARCH_BUCKETS` (`client/search.rs::normal_tick_for`),
 which is 10 s at the 300 s default and never below 2 s.

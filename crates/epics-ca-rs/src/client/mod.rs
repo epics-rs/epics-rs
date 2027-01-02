@@ -14275,6 +14275,7 @@ mod review_race_tests {
                     owner.join().unwrap();
                     let under_way = if loss { "Disconnected" } else { "Double(1.0)" };
                     assert_eq!(take(&seen), ["dropped", under_way]);
+                    one.r.read_requests().await;
                     assert_eq!(one.r.subids.live_len(), 0);
                 }
             }

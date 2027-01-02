@@ -1597,20 +1597,27 @@ impl Drop for PendingRead {
 }
 
 /// A get or a put no future waits on, until it is sent: dropped before, it
-/// takes the waiter out, which answers `Disconnected`.
+/// takes the waiter out, for `dropped` to end.
 struct Unsent<W> {
     io: Arc<CircuitIo>,
     ioid: Option<u32>,
     claim: fn(&CircuitIo, u32) -> Option<W>,
+    dropped: fn(W),
     line: Option<LinePlace>,
 }
 
 impl<W> Unsent<W> {
-    fn new(io: &Arc<CircuitIo>, ioid: u32, claim: fn(&CircuitIo, u32) -> Option<W>) -> Self {
+    fn new(
+        io: &Arc<CircuitIo>,
+        ioid: u32,
+        claim: fn(&CircuitIo, u32) -> Option<W>,
+        dropped: fn(W),
+    ) -> Self {
         Self {
             io: io.clone(),
             ioid: Some(ioid),
             claim,
+            dropped,
             line: None,
         }
     }
@@ -1635,8 +1642,12 @@ impl<W> Unsent<W> {
 
 impl<W> Drop for Unsent<W> {
     fn drop(&mut self) {
-        if self.line.as_mut().is_none_or(LinePlace::leave) {
-            drop(self.take());
+        let waiter = match self.line.take() {
+            Some(mut line) => line.leave(|| self.take()).flatten(),
+            None => self.take(),
+        };
+        if let Some(waiter) = waiter {
+            (self.dropped)(waiter);
         }
     }
 }
@@ -3410,7 +3421,7 @@ impl CaChannel {
             done(reply.and_then(Self::decode_raw_read_reply))
         });
         let mut waiter = Some(self.ordered(done));
-        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter);
+        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter, drop);
         if let (Err(e), Some(waiter)) = (sent.await, waiter) {
             waiter.send(types::Answer::local(Err(e)));
         }
@@ -3419,7 +3430,7 @@ impl CaChannel {
     /// [`Self::get_ordered`] with `done` called by the circuit's read loop,
     /// as [`Self::subscribe_direct`]'s sink is, in the place of the answer
     /// among everything the circuit delivers. `Err` is a get never sent, of
-    /// which `done` hears nothing.
+    /// which `done` hears nothing, as of one dropped before it is.
     pub(crate) async fn get_direct(
         &self,
         dbr_type: u16,
@@ -3430,7 +3441,7 @@ impl CaChannel {
             done(reply.and_then(Self::decode_raw_read_reply))
         });
         let mut waiter = Some(self.ordered(done));
-        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter);
+        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter, ReadWaiter::refuse);
         if let (Err(e), Some(waiter)) = (sent.await, waiter) {
             waiter.refuse();
             return Err(e);
@@ -3457,7 +3468,7 @@ impl CaChannel {
             done(Arrival(lane.next_arrival()), reply.map(RawGet))
         });
         let mut waiter = Some(self.ordered(done));
-        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter);
+        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter, drop);
         if let (Err(e), Some(waiter)) = (sent.await, waiter) {
             waiter.send(types::Answer::local(Err(e)));
         }
@@ -3472,12 +3483,13 @@ impl CaChannel {
 
     /// A get that was not sent has its `waiter` back, out of the admission,
     /// as `done` may send on the same circuit; one its circuit's end has
-    /// answered has not.
+    /// answered has not. One dropped before it is sent goes to `dropped`.
     async fn read_ordered(
         &self,
         dbr_type: u16,
         count: ReqCount,
         waiter: &mut Option<ReadWaiter>,
+        dropped: fn(ReadWaiter),
     ) -> CaResult<()> {
         let mut line = None;
         let mut read = self.taken(&mut line, |snap| {
@@ -3491,7 +3503,7 @@ impl CaChannel {
             Self::build_read_notify_frame(snap, &admit, ioid)
                 .and_then(|frame| snap.send(frame))
                 .inspect_err(|_| *waiter = io.take_read(ioid))?;
-            Ok(Unsent::new(io, ioid, CircuitIo::take_read))
+            Ok(Unsent::new(io, ioid, CircuitIo::take_read, dropped))
         })?;
         read.line = line;
         read.sent(waiter).await
@@ -3651,8 +3663,9 @@ impl CaChannel {
 
     /// `ca_array_put_callback` of `value` under `dbr_type`, `None` for the
     /// channel's own, with `done` called as [`Self::get_direct`]'s is: in the
-    /// place of the completion among everything the circuit delivers. `Err`
-    /// is a put never sent, of which `done` hears nothing.
+    /// place of the completion among everything the circuit delivers. `Ok` is
+    /// a put its circuit took, of which `done` hears the end; `Err` is one
+    /// never sent, of which it hears nothing, as of one dropped before it is.
     pub(crate) async fn put_direct(
         &self,
         dbr_type: Option<u16>,
@@ -3669,7 +3682,8 @@ impl CaChannel {
                 }
                 None => self.queue_native_put(snap, value, &mut waiter)?,
             };
-            let put = Unsent::new(&snap.writer.io, ioid, CircuitIo::claim_write);
+            let io = &snap.writer.io;
+            let put = Unsent::new(io, ioid, CircuitIo::claim_write, WriteWaiter::refuse);
             Ok((put, held))
         });
         let sent = match taken {
@@ -9414,6 +9428,79 @@ mod deadline_tests {
         }
     }
 
+    /// A get or a put answered on the read loop that ends while it waits for
+    /// its circuit to drain is told of once: by `done`, or by its `Err` or its
+    /// drop with `done` uncalled.
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_request_in_its_backlog_wait_ends_by_its_caller_or_by_done() {
+        type Ended = std::sync::mpsc::Sender<Option<CaError>>;
+        type Ask = fn(CaChannel, Ended) -> futures_util::future::BoxFuture<'static, CaResult<()>>;
+        let asks: [(&str, Ask); 3] = [
+            ("get", |ch, tx| {
+                let done = move |got: CaResult<Snapshot>| tx.send(got.err()).unwrap();
+                Box::pin(async move { ch.get_direct(DBR_TIME_DOUBLE, 1, done).await })
+            }),
+            ("native put", |ch, tx| {
+                let done = move |got: CaResult<()>| tx.send(got.err()).unwrap();
+                let value = EpicsValue::Double(1.0);
+                Box::pin(async move { ch.put_in_order_unstable(None, &value, done).await })
+            }),
+            ("typed put", |ch, tx| {
+                let done = move |got: CaResult<()>| tx.send(got.err()).unwrap();
+                let value = EpicsValue::Double(1.0);
+                Box::pin(async move { ch.put_in_order_unstable(Some(6), &value, done).await })
+            }),
+        ];
+        type End = fn(&types::CircuitIo);
+        let ends: [(&str, End); 2] = [
+            ("closed", |io| io.close(FencePoint::none())),
+            ("unresponsive", |io| io.set_unresponsive(true)),
+        ];
+        for (what, ask) in asks {
+            let begin = || {
+                let (ch, mut frames) = connected();
+                congest(&ch, &mut frames);
+                let (tx, ended) = std::sync::mpsc::channel();
+                let mut call = ask(ch.clone(), tx);
+                in_its_backlog_wait(call.as_mut());
+                (ch, frames, call, ended)
+            };
+
+            let (ch, mut frames, call, ended) = begin();
+            drop(call);
+            let uncalled = std::sync::mpsc::TryRecvError::Disconnected;
+            assert_eq!(ended.try_recv().unwrap_err(), uncalled, "{what}");
+            let io = circuit(&ch);
+            io.sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+            assert_eq!(next_command(&mut frames), None, "{what}");
+            assert!(io.pending_reads().is_empty() && io.pending_writes().is_empty());
+
+            for (how, end) in ends {
+                let (ch, _frames, call, ended) = begin();
+                end(&circuit(&ch));
+                let told = call.await.err().into_iter();
+                let told: Vec<_> = told.chain(ended.try_iter().flatten()).collect();
+                assert!(
+                    matches!(told[..], [CaError::Disconnected]),
+                    "{what} {how}: {told:?}"
+                );
+            }
+
+            let (ch, mut frames, call, ended) = begin();
+            circuit(&ch).sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+            assert!(next_command(&mut frames).is_some(), "{what}");
+            drop(call);
+            let owed = std::sync::mpsc::TryRecvError::Empty;
+            assert_eq!(ended.try_recv().unwrap_err(), owed, "{what}");
+            circuit(&ch).close(FencePoint::none());
+            let told: Vec<_> = ended.try_iter().collect();
+            assert!(
+                matches!(told[..], [Some(CaError::Disconnected)]),
+                "{what}: {told:?}"
+            );
+        }
+    }
+
     /// An ordered get the drain sent before its caller was polled again is
     /// answered by the server alone, its caller dropped or not.
     #[tokio::test(start_paused = true)]
@@ -10000,6 +10087,35 @@ mod held_put_tests {
         ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
         assert_eq!(next_sent(&mut frames).await, "state 6");
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A put whose completion the read loop calls, dropped while the read of
+    /// its states waits for the backlog, is not sent and its completion not
+    /// called.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_put_dropped_in_its_backlog_wait_hears_nothing() {
+        let (ch, mut frames) = connected();
+        let backlog = types::SEND_BACKLOG_WAIT_ABOVE + 1;
+        ch.with_snapshot(|s| s.writer.send_frame(vec![0; backlog]))
+            .expect("the backlog");
+        frames.try_recv().expect("the backlog");
+        let (tx, ended) = std::sync::mpsc::channel();
+        let text = EpicsValue::String("010".into());
+        let asked = ch.clone();
+        let mut put: Put = Box::pin(async move {
+            let done = move |got: CaResult<()>| tx.send(got.err()).unwrap();
+            asked.put_in_order_unstable(None, &text, done).await
+        });
+        assert!(start(&mut put).is_pending());
+        drop(put);
+        let uncalled = std::sync::mpsc::TryRecvError::Disconnected;
+        assert_eq!(ended.try_recv().unwrap_err(), uncalled);
+        circuit(&ch).sent(backlog);
+        task::yield_now().await;
+        assert!(frames.try_recv().is_err());
+        ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+        assert_eq!(next_sent(&mut frames).await, "state 6");
+        assert!(circuit(&ch).pending_writes().is_empty());
     }
 
     /// A completion handed over is dropped without taking the put back.

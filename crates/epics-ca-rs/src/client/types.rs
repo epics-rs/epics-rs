@@ -401,11 +401,12 @@ impl LinePlace {
         (&mut self.reached).await.map_err(|_| Refused::Gone)
     }
 
-    /// Take the request out of the line: whether it goes unsent. One the
-    /// drain queued is sent, though its caller was not told yet.
-    pub(crate) fn leave(&mut self) -> bool {
-        self.withdraw();
-        !self.sent.load(Ordering::Relaxed)
+    /// Take the request out of the line, and `unsent` if that leaves it
+    /// unsent: one the drain queued is sent, though its caller was not told
+    /// yet. `unsent` runs ahead of whoever else the request tells by its drop.
+    pub(crate) fn leave<R>(&mut self, unsent: impl FnOnce() -> R) -> Option<R> {
+        let _request = self.withdraw();
+        (!self.sent.load(Ordering::Relaxed)).then(unsent)
     }
 
     /// Hands the request out of the admission, to be dropped after it.
@@ -3305,7 +3306,7 @@ mod send_backlog_tests {
         impl Drop for Leaves {
             fn drop(&mut self) {
                 let mut place = self.0.lock().take().expect("in the line");
-                assert!(place.leave());
+                assert!(place.leave(|| ()).is_some());
             }
         }
         let circuit = Congested::new();

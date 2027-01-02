@@ -125,9 +125,16 @@ impl CaChannel {
     /// The circuit's read loop calls `done`, so the sink's rules are its too,
     /// and it must not panic; it may be called before this returns. A circuit
     /// that is lost calls it with `Disconnected`, ahead of the subscriptions'
-    /// own. `Err` is a put that was never sent, of which `done` hears nothing.
-    /// The put has its place in the circuit's send order from the first poll,
-    /// and is sent when this resolves.
+    /// own.
+    ///
+    /// `Ok` is a put that was accepted, and `done` hears one end of it, an
+    /// error when it could not be sent after all: its circuit was lost while
+    /// it waited there, or its text turned out to name no state of an ENUM.
+    /// `Err` is a put never sent, of which `done` hears nothing. The put has
+    /// its place in the circuit's send order from the first poll. Dropped
+    /// while it waits there for the send backlog, it is not sent, and `done`
+    /// is dropped uncalled unless the circuit ended first; dropped later, it
+    /// is sent, and `done` hears its end.
     #[doc(hidden)]
     pub async fn put_in_order_unstable(
         &self,

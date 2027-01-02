@@ -531,7 +531,8 @@ impl<T> OpeningHold for T {}
 /// Returning `true` causes `has_name` to re-check the database. The
 /// resolver may take some time (TCP search, upstream connect handshake);
 /// the caller (UDP search responder, TCP CREATE_CHANNEL handler) will
-/// `.await` it.
+/// `.await` it. The CA server polls the lookups that wait of a socket, or of a
+/// circuit, in one task: one that blocks its thread holds the others.
 ///
 /// On a CA search the name is the channel's as the client spelled it, `$`
 /// modifier and filter suffix included. On a PVA search and on a create it is

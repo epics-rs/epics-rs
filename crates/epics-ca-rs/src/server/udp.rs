@@ -1204,11 +1204,23 @@ pub(crate) async fn next_found<F>(lookups: &mut FuturesUnordered<F>) -> Option<V
 where
     F: Future<Output = Option<(bool, WaitingPlace)>>,
 {
-    let mut found = Vec::new();
-    let mut add = |ended: Option<(bool, WaitingPlace)>| {
-        found.extend(ended.and_then(|(exists, place)| exists.then_some(place)));
-    };
-    add(lookups.next().await?);
+    let ended = next_ended(lookups).await?.into_iter();
+    Some(
+        ended
+            .filter_map(|(exists, place)| exists.then_some(place))
+            .collect(),
+    )
+}
+
+/// [`next_found`], with the names that do not exist.
+pub(crate) async fn next_ended<F, A>(
+    lookups: &mut FuturesUnordered<F>,
+) -> Option<Vec<(A, WaitingPlace)>>
+where
+    F: Future<Output = Option<(A, WaitingPlace)>>,
+{
+    let mut all = Vec::new();
+    all.extend(lookups.next().await?);
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(woken.clone());
     let mut cx = Context::from_waker(&waker);
@@ -1216,13 +1228,13 @@ where
     // one, so these reach them all, and one that always wakes itself ends them.
     for _ in 0..=lookups.len() {
         match lookups.poll_next_unpin(&mut cx) {
-            Poll::Ready(Some(ended)) => add(ended),
+            Poll::Ready(Some(ended)) => all.extend(ended),
             Poll::Pending if woken.0.swap(false, Ordering::AcqRel) => {}
             _ => break,
         }
     }
-    found.sort_unstable_by_key(|place| place.number);
-    Some(found)
+    all.sort_unstable_by_key(|(_, place)| place.number);
+    Some(all)
 }
 
 #[derive(Default)]
@@ -2844,6 +2856,25 @@ pub(in crate::server) mod waiting_search_tests {
         assert_eq!(other.answer(), (CA_PROTO_SEARCH, 1000));
         lookups.found(&db, &long_name(1001));
         assert_eq!(datagrams.reply(), (1001, 1001));
+        (server.stop)();
+    }
+
+    /// A circuit's names keep their order, whichever thread each is found on.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_circuits_names_are_answered_in_the_order_they_are_found() {
+        let (db, lookups, server) = served(serve, WaitingSearches::default());
+        let mut client = Circuit::to(&server);
+        let names: Vec<_> = (0..300).map(|n| format!("N{n}").into_bytes()).collect();
+        for (cid, name) in (0..).zip(&names) {
+            client.search(cid, name);
+        }
+        client.is_read();
+        assert_eq!(lookups.waiting(), names.len());
+
+        lookups.all_found(&db, &names);
+        let answers: Vec<_> = names.iter().map(|_| client.answer().1).collect();
+        assert!(answers.is_sorted(), "{answers:?}");
         (server.stop)();
     }
 
